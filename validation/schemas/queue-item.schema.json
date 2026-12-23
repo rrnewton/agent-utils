@@ -238,6 +238,14 @@
       "$ref": "#/$defs/DeliveryOrder",
       "description": "How a drainer must order this item against the rest of its queue:\na barrier only the lowest sequence of which may type, or a\ndependency on one named item. Absent is absent, but `null` is a\nmalformed order a drainer files invalid, so the schema doesn't\noffer it. Writers put it on an ordinary `inbox/` item; a drainer\nolder than the field ignores it."
     },
+    "delivery_order_held_at": {
+      "description": "Unix seconds when a drainer first recorded a barrier holding\nthis ordinary item. The stamp exempts it from the pending bound\nfor good, so releasing the barrier can't expire work whose\nreceipt promised no deadline; its own `not_after` still ends it.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
     "delivery_order_release_reason": {
       "description": "Why the operator released a failed barrier.",
       "type": [

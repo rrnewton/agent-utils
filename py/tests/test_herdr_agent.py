@@ -1298,9 +1298,9 @@ def test_a_typed_raw_slash_filing_is_never_rechecked_requeued_or_reclassified(
     proof, verdict, _evidence = agent_api.arrival_recheck(client(fake), info, document)
     assert proof is None and verdict == agent_api.REACHED_UNPROVEN
     assert agent_api.reclassify_unproven(client(fake), info, str(root)) == []
-    assert not agent_api.reclassify_failed_delivered(str(root), "raw-1", "echo", "w1:p1")
+    assert not agent_api.reclassify_failed_delivered(str(root), "raw-1", str(failed / "raw-1.json"), "echo", "w1:p1")
     with pytest.raises(AgentDeliveryError, match="only the Rust edition"):
-        agent_api.requeue_failed_id(str(root), "raw-1")
+        agent_api.requeue_failed_id(str(root), "raw-1", str(failed / "raw-1.json"))
     with pytest.raises(AgentPossiblySubmitted, match="only the Rust edition"):
         send(client(fake), target(), str(root), "again", message_id="raw-1")
     assert fake.runs == []

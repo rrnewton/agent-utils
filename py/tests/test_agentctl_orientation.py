@@ -189,13 +189,18 @@ def test_markers_the_parsers_could_never_match_are_refused_with_a_reason() -> No
         ["\u00a0DONE:"], ["DONE:\u00a0"], ["DO\nNE:"], ["DO\tNE:"],
         ["DONE:\x1b"], ["DONE:\u202e"], ["DONE:\u2066"],
         # Typed as a line feed, then the default-ignorables a screen
-        # may render away.
+        # may render away, and the interlinear-annotation format
+        # characters Unicode leaves out of that set.
         ["DO\u2028NE:"], ["DO\u2029NE:"], ["DO\u200bNE:"],
         ["DONE:\ufeff"], ["DONE:\ufe0f"], ["DONE:\u00ad"], ["DONE:\U000e0041"],
+        ["DO\ufff9NE:"], ["DO\ufffaNE:"], ["DO\ufffbNE:"],
         ["*DONE:"], ["_DONE:"], ["#DONE:"],
         ["\u25c6DONE:"], ["\u25cfDONE:"], ["\u23faDONE:"], ["\u2022DONE:"],
     ):
         assert orientation.validate_markers(bad) is not None, bad
+    assert orientation.validate_markers(["DO\ufff9NE:"]) == (
+        "marker 1 holds a control, direction, line-separator, "
+        "default-ignorable or interlinear-annotation character")
 
 
 @pytest.mark.parametrize("brief,slash", [
@@ -772,7 +777,7 @@ def test_delivery_order_shapes_and_releases(tmp_path: Path) -> None:
     assert (aged / "inbox" / "teach-1.json").exists()
     # A requeue copies the whole document into the ordinary lane.
     os.replace(aged / "inbox" / "teach-1.json", aged / "failed" / "teach-1.json")
-    delivery.requeue_failed_id(str(aged), "teach-1")
+    delivery.requeue_failed_id(str(aged), "teach-1", str(aged / "failed" / "teach-1.json"))
     assert json.loads((aged / "inbox" / "teach-1.json").read_text())["delivery_order"] == {
         "kind": "barrier", "sequence": 0}
 
@@ -958,6 +963,80 @@ def test_receipts_refuse_what_they_cannot_read_and_hold_what_a_journal_holds(
         "order held this copy, so no live drain will settle that order or type it")
 
 
+def test_an_archived_receipt_offers_no_cancel_recheck_or_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The Rust edition pins these same words. Only pending and held
+    # advice used to be rewritten, so a filed barrier in an archived
+    # queue still offered the Rust cancel and a same-id recheck
+    # against an agent that no longer exists, and an in-flight copy
+    # claimed a drain was typing it now.
+    manager, _fake = setup(tmp_path, monkeypatch)
+    archive = manager.registry / "archive"
+    _record(manager.registry, "stopped", created_at=3.0, directory=archive / "stopped-1")
+    queue = archive / "stopped-1" / "queue"
+
+    def put(lane: str, identifier: str, **fields: object) -> None:
+        (queue / lane).mkdir(mode=0o700, parents=True, exist_ok=True)
+        document: dict[str, object] = {
+            "id": identifier, "text": "work", "queued_at": 1_700_000_000.0}
+        document.update(fields)
+        (queue / lane / f"{identifier}.json").write_text(
+            json.dumps(document), encoding="utf-8")
+
+    put("inbox", "plain-1", not_after=1_800_000_000_000)
+    pending, _code = manager.receipt("stopped", "plain-1")
+    assert pending["state"] == "pending" and pending["deadline"] is None
+    put("inflight", "barrier-1", delivery_order={"kind": "barrier", "sequence": 0})
+    put("inflight", "typing-1")
+    put("failed", "teach-1", delivery_order={"kind": "barrier", "sequence": 0},
+        delivery_error="possibly submitted", reached_target="unproven")
+    put("failed", "never-1", delivery_error="blocked", reached_target="proven_not")
+    put("failed", "there-1", delivery_error="misroute", reached_target="proven")
+    put("failed", "bare-1", delivery_error="old filing")
+    put("cancelled", "aside-1", cancel_reason="expired", cancel_detail="too old")
+
+    for identifier in ("barrier-1", "typing-1"):
+        inflight, code = manager.receipt("stopped", identifier)
+        assert code == 75 and inflight["deadline"] is None, inflight
+        assert inflight["resend"] == (
+            "not yet: the recipient was archived while this copy was in "
+            "flight, so no live drain will settle it and whether it typed "
+            "is unknown; inspect the archived record before sending it again")
+    failed, code = manager.receipt("stopped", "teach-1")
+    assert code == 76 and failed["state"] == "failed"
+    assert failed["resend"] == (
+        "not yet: whether it reached the target pane is unproven, and the "
+        "recipient was archived, so no cancel or same-id recheck can run "
+        "against it; inspect the archived record before sending it again")
+    assert manager.receipt("stopped", "never-1")[0]["resend"] == (
+        "yes, if still wanted, to a live agent: it never reached the target "
+        "pane, and the recipient was archived, so there's no queue left to "
+        "cancel or recheck against")
+    assert manager.receipt("stopped", "there-1")[0]["resend"] == (
+        "no: it reached the target pane before the recipient was archived, "
+        "so sending it again would duplicate it")
+    assert manager.receipt("stopped", "bare-1")[0]["resend"] == (
+        "not yet: this filing records no reach verdict, and the recipient "
+        "was archived, so no cancel or same-id recheck can run against it; "
+        "inspect the archived record before sending it again")
+    assert manager.receipt("stopped", "aside-1")[0]["resend"] == (
+        "yes, if still wanted, to a live agent: the recipient was archived "
+        "and this copy was set aside untyped")
+    # A live in-flight barrier keeps its exemption too, while
+    # ordinary in-flight work keeps the deadline it always had.
+    live = str(tmp_path / "live-queue")
+    delivery.enqueue(live, "work", message_id="typing-1")
+    delivery.enqueue(live, "the teaching", message_id="teach-1",
+                     delivery_order=delivery.DeliveryBarrier(0))
+    (Path(live) / "inflight").mkdir(mode=0o700, exist_ok=True)
+    for identifier in ("typing-1", "teach-1"):
+        os.replace(Path(live) / "inbox" / f"{identifier}.json",
+                   Path(live) / "inflight" / f"{identifier}.json")
+    assert delivery.receipt_document(live, "teach-1")[0]["deadline"] is None
+    assert isinstance(delivery.receipt_document(live, "typing-1")[0]["deadline"], float)
+
+
 def test_a_near_limit_brief_refuses_before_the_record_exists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1130,7 +1209,7 @@ def test_crash_recovery_and_an_archive_keep_holding_the_queue(
     assert manager.drain("worker").delivered == ()
     assert fake.submitted == []
     # A requeue reaches the archive and the queue goes in order.
-    delivery.requeue_failed_id(str(queue), "teach-1")
+    delivery.requeue_failed_id(str(queue), "teach-1", str(archive / "teach-1.json"))
     assert manager.drain("worker").delivered == ("teach-1", "old-1")
     assert fake.submitted == ["the teaching", "carried work"]
 
@@ -1402,7 +1481,7 @@ def test_python_carry_keeps_an_acknowledged_barrier_and_a_fresh_revive_supersede
     assert _copies(queue, "old-failed") == [] and _copies(queue, "after-1") == []
     # An operator's requeue is the word that ends the hold, which
     # also proves this pane would have typed all along.
-    delivery.requeue_failed_id(str(queue), "teach-1")
+    delivery.requeue_failed_id(str(queue), "teach-1", str(queue / _ACKED / "teach-1.json"))
     assert cast(Sessions, manager).drain("worker").delivered == ("teach-1", "m-1")
     assert fake.submitted == ["the teaching", "carried work"]
 
@@ -1508,7 +1587,318 @@ def test_python_finish_judges_the_teaching_pair_whole(
     assert _copies(queue, identifier) == [queue / "failed" / f"{identifier}.json"]
     # Once an operator requeues the teaching, the same journal
     # finishes in order, exactly as the Rust rerun would.
-    delivery.requeue_failed_id(str(queue), identifier)
+    delivery.requeue_failed_id(str(queue), identifier, str(queue / "failed" / f"{identifier}.json"))
     result = cast(Sessions, manager).revive("worker", expected_token=old.token)
     assert fake.submitted == [taught, notice, "carried work"], result
     assert not list((cast(Sessions, manager).registry / ".revives").glob("*.json"))
+
+
+def _failed_teaching(manager: object, fake: FakeManagedClient,
+                     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                     *, aged: bool = False) -> Path:
+    """A queue whose teaching filed at the attempt bound, work held behind it."""
+    cast(Sessions, manager).start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    _queue_ordered(manager, "worker", "teach-1", "the teaching", delivery.DeliveryBarrier(0))
+    queue = _queue_path(manager, "worker", "inbox", "old-1").parent.parent
+    if aged:
+        _edit(queue / "inbox" / "old-1.json", queued_at=time.time() - 7 * 3600)
+    _edit(queue / "inbox" / "teach-1.json", delivery_attempts=3, tui_delivery_attempts=3,
+          typing_began=True)
+    cast(Sessions, manager).drain("worker")
+    assert (queue / "failed" / "teach-1.json").is_file() and fake.submitted == []
+    return queue
+
+
+def test_an_archived_barriers_recheck_writes_the_archive_it_read(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The recheck used to derive failed/ from the identifier, so a
+    # verdict-changing resend of an acknowledged barrier duplicated
+    # it, and transcript proof then moved the copy while the archive
+    # kept holding the queue with cancel answering too late.
+    manager, fake = setup(tmp_path, monkeypatch)
+    queue = _failed_teaching(manager, fake, monkeypatch, tmp_path, aged=True)
+    archive = queue / _ACKED
+    archive.mkdir(mode=0o700)
+    os.replace(queue / "failed" / "teach-1.json", archive / "teach-1.json")
+    pane = manager.get("worker").pane_id
+    assert pane is not None
+    fake.staged[pane] = "the teaching"
+    monkeypatch.setattr(fake, "read_screen", fake.read_scrollback)
+    with pytest.raises(AgentDeliveryError, match="reached the target pane") as raised:
+        manager.send("worker", "the teaching", message_id="teach-1")
+    assert f"retained under {archive}" in str(raised.value), raised.value
+    assert _copies(queue, "teach-1") == [archive / "teach-1.json"]
+    stored = json.loads((archive / "teach-1.json").read_text())
+    assert stored["reached_target"] == "proven", stored
+    assert manager.receipt("worker", "teach-1")[0]["reached_target"] == "proven"
+
+    # Transcript proof reclassifies that same archive copy, and the
+    # ancient work it held drains rather than expiring.
+    fake.staged.pop(pane)
+    fake.transcripts.setdefault(pane, []).append("the teaching")
+    assert manager.send("worker", "the teaching", message_id="teach-1").outcome == "delivered"
+    assert _copies(queue, "teach-1") == [queue / "processed" / "teach-1.json"]
+    assert manager.drain("worker").delivered == ("old-1",)
+    assert fake.submitted == ["carried work"]
+
+
+def test_held_work_keeps_its_exemption_after_the_barrier_settles(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Cancelling a failed barrier is meant to release the backlog.
+    # It used to expire ancient carried work at the next drain,
+    # although its held receipt had promised no deadline.
+    manager, fake = setup(tmp_path, monkeypatch)
+    queue = _failed_teaching(manager, fake, monkeypatch, tmp_path, aged=True)
+    held = manager.receipt("worker", "old-1")[0]
+    assert held["state"] == "held" and held["deadline"] is None
+    old = json.loads((queue / "inbox" / "old-1.json").read_text())
+    assert isinstance(old["delivery_order_held_at"], float), old
+    # The release the Rust cancel records on the filing.
+    _edit(queue / "failed" / "teach-1.json",
+          delivery_order_released_at=time.time(),
+          delivery_order_release_reason="not wanted")
+    pending = manager.receipt("worker", "old-1")[0]
+    assert pending["state"] == "pending" and pending["deadline"] is None
+    assert manager.drain("worker").delivered == ("old-1",)
+    assert fake.submitted == ["carried work"]
+    assert not (queue / "cancelled" / "old-1.json").exists()
+
+    # A limited drain that types the teaching and stops doesn't leave
+    # the backlog to expire at a blocked pane or the drain after it.
+    manager, fake = setup(tmp_path / "limited", monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    _queue_ordered(manager, "worker", "teach-1", "the teaching", delivery.DeliveryBarrier(0))
+    queue = _queue_path(manager, "worker", "inbox", "old-1").parent.parent
+    _edit(queue / "inbox" / "old-1.json", queued_at=time.time() - 7 * 3600)
+    assert manager.drain("worker", stop_after="teach-1").delivered == ("teach-1",)
+    _pane(fake, monkeypatch, "blocked", _DIALOG)
+    assert manager.drain("worker", ready_timeout=0).delivered == ()
+    assert (queue / "inbox" / "old-1.json").is_file()
+    _pane(fake, monkeypatch, "idle")
+    assert manager.drain("worker").delivered == ("old-1",)
+
+    # A barrier that settled before the stamp existed still rescues
+    # the work it held, while work queued after it keeps the bound
+    # and a writer's own not_after still ends stamped work.
+    legacy = tmp_path / "legacy"
+    delivery.enqueue(str(legacy), "old", message_id="old-1")
+    delivery.enqueue(str(legacy), "later", message_id="later-1")
+    delivery.enqueue(str(legacy), "bounded", message_id="bounded-1")
+    delivery.enqueue(str(legacy), "teaching", message_id="teach-1",
+                     delivery_order=delivery.DeliveryBarrier(0))
+    os.replace(legacy / "inbox" / "teach-1.json", legacy / "failed" / "teach-1.json")
+    _edit(legacy / "failed" / "teach-1.json", delivery_order_released_at=50000.0)
+    _edit(legacy / "inbox" / "old-1.json", queued_at=0.0)
+    _edit(legacy / "inbox" / "later-1.json", queued_at=60000.0)
+    _edit(legacy / "inbox" / "bounded-1.json", queued_at=0.0,
+          delivery_order_held_at=50000.0, not_after=1000)
+    assert delivery.expire_pending(str(legacy), 3600.0, 100000.0) == [
+        "bounded-1", "later-1"]
+    old = json.loads((legacy / "inbox" / "old-1.json").read_text())
+    assert old["delivery_order_held_at"] == 100000.0, old
+
+
+def test_an_attempt_bound_filing_never_qualifies_for_a_requeue(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A settled empty composer judges only the latest attempt, and an
+    # earlier one may have typed what has since scrolled away.
+    manager, fake = setup(tmp_path, monkeypatch)
+    queue = _failed_teaching(manager, fake, monkeypatch, tmp_path)
+    pane = manager.get("worker").pane_id
+    assert pane is not None
+    monkeypatch.setattr(fake, "read_screen", fake.read_scrollback)
+    with pytest.raises(
+            AgentDeliveryError,
+            match="reached the delivery-attempt bound, so a later look cannot "
+                  "prove non-arrival: earlier attempts may have typed"):
+        manager.send("worker", "the teaching", message_id="teach-1")
+    assert _copies(queue, "teach-1") == [queue / "failed" / "teach-1.json"]
+    with pytest.raises(AgentDeliveryError, match="it will not be requeued"):
+        delivery.requeue_failed_id(
+            str(queue), "teach-1", str(queue / "failed" / "teach-1.json"))
+
+    # The same shape without the out_of_attempts words is barred too,
+    # while a never-typed filing at the count still requeues.
+    document = json.loads((queue / "failed" / "teach-1.json").read_text())
+    assert delivery._attempt_bound_filing(
+        {**document, "delivery_error": "delivery stopped after 3 attempts"})
+    assert not delivery._attempt_bound_filing(
+        {**document, "delivery_error": "blocked", "possibly_submitted": False})
+
+    # Transcript proof still reclassifies the filing delivered.
+    fake.transcripts.setdefault(pane, []).append("the teaching")
+    assert manager.send("worker", "the teaching", message_id="teach-1").outcome == "delivered"
+    assert _copies(queue, "teach-1") == [queue / "processed" / "teach-1.json"]
+
+
+def test_a_queue_only_recheck_requeues_the_archived_barrier_itself(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    _queue_ordered(manager, "worker", "teach-1", "the teaching", delivery.DeliveryBarrier(0))
+    queue = _queue_path(manager, "worker", "inbox", "old-1").parent.parent
+    archive = queue / _ACKED
+    archive.mkdir(mode=0o700)
+    os.replace(queue / "inbox" / "teach-1.json", archive / "teach-1.json")
+    _edit(archive / "teach-1.json", delivery_attempts=1, possibly_submitted=True,
+          typing_began=True, delivery_error="the paste may have been submitted",
+          reached_target="unproven", reached_pane="yes")
+    monkeypatch.setattr(fake, "read_screen", fake.read_scrollback)
+    assert manager.queue_only(
+        "worker", "the teaching", message_id="teach-1").outcome == "pending"
+    assert _copies(queue, "teach-1") == [queue / "inbox" / "teach-1.json"]
+    assert manager.drain("worker").delivered == ("teach-1", "old-1")
+
+
+def _mark_fresh(record: AgentRecord) -> None:
+    record._unknown["fresh_revive"] = {
+        "schema": "agentctl-fresh-revive/v1", "session": "fresh-session",
+        "reason": "the operator asked for a fresh revive (--fresh)"}
+
+
+def test_python_refuses_a_fresh_mark_it_didnt_journal(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A Rust `revive --fresh` that dies between the mark and the
+    # journal. This edition used to resume the old session, write
+    # a journal with no fresh field, and then fall back to the
+    # stopped record's mark and teach that old conversation as
+    # fresh, superseding its queue.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch)
+    queue = manager._directory("worker") / "queue"
+    delivery.enqueue(str(queue), "carried work", message_id="m-1")
+    _mark_fresh(old)
+    manager._save(old)
+    plan = cast(Sessions, manager).revive("worker", dry_run=True)
+    assert plan["action"] == "blocked", plan
+    assert "fresh-revive mark" in str(plan["reason"]), plan
+    assert "Rust edition" in str(plan["reason"]), plan
+    with pytest.raises(AgentDeliveryError, match="fresh-revive mark"):
+        cast(Sessions, manager).revive("worker")
+    with pytest.raises(AgentDeliveryError, match="fresh-revive mark"):
+        cast(Sessions, manager).restart("worker")
+    # Nothing launched, nothing journalled, and the queue the old
+    # conversation still owns is where it was.
+    assert fake.submitted == []
+    assert not list((manager.registry / ".revives").glob("*.json")) \
+        if (manager.registry / ".revives").is_dir() else True
+    assert (queue / "inbox" / "m-1.json").is_file()
+    assert manager.get("worker").token == old.token
+
+
+def test_python_fences_a_switch_or_replace_journal_by_its_rust_rerun(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # This edition has neither verb, so its refusals name the
+    # edition and the command that actually works. A plain restart
+    # here used to exit the lane and revive it past the owed
+    # handoff without naming it.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    for label, document, words in (
+            ("switch", {"harness_switch": {"from": "muse", "harness": "codex",
+                                           "profile": "codex-fast",
+                                           "session": "fresh-session"}},
+             ("harness switch", "--switch-profile codex-fast",
+              "--orientation-inspected")),
+            ("replace", {"harness_switch": {"from": "codex", "harness": "codex",
+                                            "profile": None,
+                                            "session": "fresh-session"},
+                         "replace": {"brief": "b", "message_id": "brief-1"}},
+             ("replace", "agentctl replace worker", "--brief-inspected"))):
+        (tmp_path / label).mkdir(parents=True)
+        manager, fake, old = prepare_revive(tmp_path / label, monkeypatch)
+        restarts = manager.registry / ".restarts"
+        restarts.mkdir(mode=0o700, parents=True, exist_ok=True)
+        journal = restarts / f"{old.token}.json"
+        delivery._atomic_json(str(journal), {
+            "schema": "agentctl-restart/v1", "name": "worker", "token": old.token,
+            "phase": "handoff", "session": "fresh-session", **document})
+        owed = journal.read_bytes()
+        plan = cast(Sessions, manager).revive("worker", dry_run=True)
+        assert plan["action"] == "blocked", (label, plan)
+        for word in (*words, "Rust edition", "this edition has no"):
+            assert word in str(plan["reason"]), (label, plan)
+        with pytest.raises(AgentDeliveryError, match="interrupted"):
+            cast(Sessions, manager).revive("worker")
+        with pytest.raises(AgentDeliveryError, match="interrupted"):
+            cast(Sessions, manager).restart("worker")
+        assert journal.read_bytes() == owed, label
+        assert manager.get("worker").token == old.token, label
+        assert fake.submitted == [], label
+
+
+def test_a_mark_fallback_needs_the_candidates_agreement() -> None:
+    # The mirror cases. A journal with no fresh field whose
+    # candidate asserted the old conversation was written by an
+    # edition that never read the mark, in whichever edition now
+    # finishes it; an older Rust candidate really did start on
+    # the mark, and a harness that mints its own ids asserts
+    # nothing at all.
+    from agentctl import revive as recovery
+
+    old = AgentRecord("worker", "tok", "claude", "/tmp", 1.0)
+    _mark_fresh(old)
+
+    def candidate(native: dict[str, str] | None, resume: str | None) -> AgentRecord:
+        record = AgentRecord("worker", "tok-2", "claude", "/tmp", 1.0)
+        record.native_session, record.resume = native, resume
+        return record
+
+    def native(session: str, source: str = "asserted") -> dict[str, str]:
+        return {"schema": "agentctl-native-session/v1", "agent": "claude",
+                "value": session, "source": source}
+
+    assert recovery._fresh_start(
+        {}, old, candidate(native("old-session"), "old-session")) is None
+    assert recovery._fresh_start({}, old, candidate(None, "old-session")) is None
+    fresh = recovery._fresh_start(
+        {}, old, candidate(native("fresh-session"), "fresh-session"))
+    assert fresh is not None and fresh["session"] == "fresh-session"
+    assert recovery._fresh_start(
+        {}, old, candidate(native("minted", "observed"), "minted")) is not None
+    assert recovery._fresh_start({}, old, candidate(None, None)) is not None
+    # The journal's own field still decides on its own, so a Rust
+    # auto-fresh journal finishes here exactly as before.
+    journal: dict[str, object] = {"fresh": {"session": "minted", "reason": "not recorded"}}
+    assert recovery._fresh_start(
+        journal, old, candidate(native("old-session"), "old-session")) == journal["fresh"]
+
+
+def test_python_finishing_a_revive_names_the_handoff_it_leaves_owed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Finishing a pending revive honours the teaching its journal
+    # decided, but this edition can't finish the switch beside
+    # it, and a clean result used to be the last anyone heard.
+    manager, fake, old = _published_revive(
+        tmp_path, monkeypatch,
+        {"session": "fresh-session", "reason": "harness switch"},
+        [("m-1", "carried work", None)])
+    restarts = cast(Sessions, manager).registry / ".restarts"
+    restarts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    delivery._atomic_json(str(restarts / f"{old.token}.json"), {
+        "schema": "agentctl-restart/v1", "name": "worker", "token": old.token,
+        "phase": "exited", "session": "fresh-session",
+        "harness_switch": {"from": "muse", "harness": "codex",
+                           "profile": "codex-fast", "session": "fresh-session"}})
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert result["revived"] is True, result
+    notes = str(result["notes"])
+    assert "handoff is still owed" in notes, result
+    assert "--switch-profile codex-fast" in notes and "Rust edition" in notes, result
+    # The teaching still landed first, exactly as the journal said.
+    taught = orientation.render("worker", None, ["DONE:", "BLOCKED:"])
+    assert fake.submitted == [taught, "carried work"], result
+
+
+def test_python_refuses_the_inspected_switch_flag_by_name(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # The flag exists here so the refusal can name the edition,
+    # as --switch-profile already did, rather than reading as a
+    # typo in a command the operator copied from a refusal.
+    assert cli.main(["--registry", str(tmp_path / "registry"), "restart", "worker",
+                     "--orientation-inspected"]) == 2
+    assert "Rust edition" in capsys.readouterr().err

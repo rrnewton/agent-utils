@@ -7,9 +7,161 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.51.2] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. The strict
+  journal fences 0.50.0 brought already refused the real routes
+  around a standing switch or replace journal — a plain restart, a
+  bare revive, a fresh mark, a profile refresh, a turnover, and
+  planning a new switch or replace — and what changes here is that
+  no dry or live row walks past one either, so restore and
+  `revive --all` block a live lane rather than skipping it, a dry
+  restore won't promise a promote, and the refusals name the rerun
+  that works with its inspected escape instead of a generic pin.
+  Python refuses a `fresh_revive` mark it didn't journal, and
+  refuses that journal by its Rust rerun too, so a lane it used to
+  resume and then teach as fresh now needs the Rust revive. An
+  attempt-bound filing never requeues in code, so a same-id resend
+  that could requeue one on a latest-attempt look now leaves it
+  failed, and a journal whose candidate asserted the old conversation
+  isn't taught from the stopped record's mark. Markers holding
+  U+FFF9–U+FFFB become unusable, with the registry's default whole
+  where the key held them and a usage error where a watcher pinned
+  them. Receipt documents change where they invented an ending:
+  ordinary headless work and an in-flight barrier lose the pane
+  pending bound, and an archived copy loses its deadline and every
+  live cancel, recheck or typing promise beside it. Work a barrier
+  has held also stops expiring when the barrier settles, so old
+  carried work types where a cancel used to expire it, and a cancel
+  beside a processed copy answers `set_aside` rather than `too_late`.
+  The escapes are in the same commit, because the fence on its own
+  would have turned silent loss into an identical wedge.
+
+- The queue remembers what a barrier held, and a resend writes the
+  filing it read (owner 358 review). Both editions found an
+  acknowledged barrier in its dated archive and then wrote
+  `failed/<id>.json` unconditionally, so a verdict-changing recheck
+  duplicated the filing and transcript proof could leave the archived
+  copy holding beside a `processed/` copy, with a receipt saying
+  delivered. The actual filing path now travels through the recheck,
+  the requeue, the reclassification and the error, and cancel releases
+  a holding filing beside any other copy, since older queues may
+  already hold that shape, while keeping the tombstone a pending or
+  in-flight copy still needs and stamping the filing either way. A
+  released filing beside a processed copy holds nothing and stays
+  `too_late`, and `queue retire --dry-run` judges a failed barrier as
+  the real run does. Held work takes a durable
+  `delivery_order_held_at` stamp before recovery, a tombstone, expiry
+  or typing can settle the barrier — both pane editions, the wrapper
+  scan, cancel with the lock free, and a contended cancel's tombstone
+  time when it settles — so cancelling the barrier, a priority or
+  limited drain, and a blocked pane after the teaching lands can't
+  expire work whose receipt promised no deadline. Work queued after
+  the release keeps its ordinary bound, its own valid `not_after`
+  still ends it, and expiry also recognises a barrier that settled
+  under a build that wrote no stamp. An attempt-bound filing never
+  qualifies for a requeue now, in the recheck and again in the requeue
+  itself: transcript proof can still reclassify it delivered, but an
+  earlier attempt may have typed what the latest look can't see. A
+  never-typed filing at the same count isn't one.
+
+- A handoff journal fences every row as well as every route, and
+  inspection closes it (owner 358 review). The strict readers
+  decide, in every phase and whatever harness the record names,
+  since a published switch has already made the harnesses equal,
+  and the loose discovery behind a refusal only words which rerun
+  it is; the stale sweep won't take a switch journal either,
+  because it carries `token` rather than `old_token`. A pending
+  revive beside a restart journal isn't an exception, because
+  only the operation that owns exactly that restart journal may
+  finish the revive under it, so a bare revive, its dry plan,
+  restore, a promote and the gentle shutdown all refuse or block
+  rather than publishing a candidate the owner didn't relaunch,
+  and a shutdown row still names the handoff it leaves owed. An
+  archived record's dry plan names the fence where it sits when a
+  switch or replace is its only pin, while a real interactive
+  revive renames that one shape back first and then refuses, so
+  the rerun can find a live record; any other stranger, and a
+  headless lane, keeps the strict error before the rename. A
+  switch takes the new `--orientation-inspected` (it
+  needs `--switch-profile` and conflicts with `--dry-run`), covering a
+  teaching judged failed, cancelled or unknown beside a handoff
+  notice filed failed or cancelled, and a replace's
+  `--brief-inspected` covers the teaching and the brief together,
+  which matters for a legacy brief that needed a teaching in front of
+  it. Only settled filings close this way, so a pending, held or
+  in-flight item still keeps the journal for a drain to land, as does
+  other owed work; the result keeps `orientation.inspected: true`, so
+  a closed journal doesn't read as a taught lane. A handoff rerun also
+  revives a lane that died after its journal was kept, under ordinary
+  revive rules, which is what makes a dead legacy replace reachable at
+  all. A handoff-phase journal never takes the exit path, whatever the
+  marker says, with success removing the journal before the marker and
+  reporting an unlink failure instead of ignoring it.
+
+- Python refuses a fresh mark it didn't journal, the way Rust's
+  headless preflight does, because its revive would resume the old
+  conversation and then teach it as fresh, superseding its queue. A
+  journal Rust already wrote still finishes there, where no restart
+  journal or coordination makes the lane the Rust edition's. The
+  mark fallback
+  for a journal with no `fresh` field now needs the candidate's
+  agreement in both editions, so a candidate that asserted the old
+  conversation isn't taught, while an older Rust candidate and a
+  harness that mints its own ids still count as fresh. Python's journal
+  refusals name the Rust rerun and its inspected escape, since this
+  edition has neither verb, and it refuses `--orientation-inspected`
+  itself rather than calling it unknown.
+
+- Receipts stop inventing deadlines and live escapes. Ordinary
+  headless work no longer carries the six-hour pane bound the wrapper
+  doesn't enforce, a journal hold over a wrapper queue won't promise
+  it either, and an in-flight barrier keeps its exemption in both
+  editions, a hand-edited valid `not_after` still honoured. Work a
+  barrier has held keeps a null pending deadline after the release,
+  and a journal hold over stamped work says the bound won't set it
+  aside. An archived receipt drops every live promise beside the held
+  reason it already kept: no deadline, no drain typing an in-flight
+  copy now, and no cancel or same-id recheck against an agent that no
+  longer exists, only the reach verdict the filing recorded, with a
+  cancelled copy saying it was set aside untyped. The Rust receipt also
+  sorts dated archives the way Python does, so a duplicated id answers
+  from the same copy in both editions.
+
+- The docs catch up with what the code already did, and the 0.51.1
+  entry below now says only what that commit carried, with this one's
+  fixes named where they touch it. Relationship sends were never the
+  shared printer's to judge, the batch commands print no undelivered
+  document at all, the strict handoff judgement is a switch or
+  replace rule alone beside 0.50.0's strict journal fences, and a
+  missing teaching is queued again before the judging.
+  Markers also refuse the interlinear-annotation characters above, in
+  the same table and the same words in both editions. The guide,
+  matrix, quickstart, skills and the queue crate's own docs now carry
+  the fence and its escapes, the held stamp and its rollback cost, and
+  the attempt bound as code rather than as a promise.
+
 ## [0.51.1] - 2026-12-24
 
 ### Fixed
+
+- **Breaking**, and the bullets below are what breaks. A queue that
+  drained behind a failed or archived barrier now waits for an
+  operator, a headless receipt can answer `held`, and Python's drain
+  changes both its exit ranking and what it files at the attempt
+  bound. Markers holding a line separator or a default-ignorable
+  character become unusable — the registry's default whole where the
+  key held them, a usage error where a watcher pinned them — a
+  whitespace-only brief refuses in every start path, and a fresh
+  replace refuses a taken brief id while an oversized one is the
+  caller's usage error again. A journal rerun that finds a failed,
+  expired, wrong-lane or mismatched copy errors before it writes
+  anything, where it used to carry on. The 0.51.0 entry below
+  describes only what that commit carried, with this one's
+  extensions named where they touch it, so none of these read as
+  having arrived a version earlier than they did.
 
 - A failed teaching keeps holding its queue until an operator
   answers it (owner 358 review). An in-flight barrier holds everything,
@@ -48,24 +200,49 @@ the change that earns it, with every version copy (manifests, runtime constants,
   that exist — the Rust cancel verb for a failed barrier, since a
   same-id resend requeues only on proven non-arrival and an
   attempt-bound filing never qualifies — instead of leaving a half
-  pair or carrying anything.
-- The journal decides a fresh conversation's teaching, whoever
-  finishes it (owner 358 review). A bare revive, a restore or a
-  restart that publishes a replace candidate no longer teaches it a
-  second time under its old name, because the replace brief stands as
-  a barrier of its own and work arriving during the relaunch waits
-  behind it. A handoff rerun judges the queue itself, so a cancelled
-  or failed barrier keeps its journal instead of letting the notice
-  close it over an untaught lane. A brief a watcher delivered clears
+  pair or carrying anything. (Three of those sentences weren't true of
+  this commit, and 0.51.2 makes them true. A recheck of an archived
+  barrier wrote `failed/` from the identifier and duplicated the
+  filing, so transcript proof could leave the archive holding beside a
+  processed copy that cancel called `too_late`; held work escaped the
+  pending bound only while the gate still returned held, so cancelling
+  a failed barrier usually expired the work behind it; and nothing in
+  the recheck tested the attempt count, so an attempt-bound filing
+  could qualify for a requeue.)
+- The journal decides a fresh conversation's teaching, whichever
+  owner finishes it (owner 358 review). A bare revive, a restore or
+  a plain restart refuses a replace journal it doesn't own, and the
+  replace rerun that does own it no longer teaches the candidate a
+  second time under its old name, because the replace brief stands
+  as a barrier of its own and work arriving during the relaunch
+  waits behind it. A switch or replace handoff rerun judges the queue
+  itself, so a teaching or brief still pending, cancelled or failed
+  keeps that journal owed instead of letting the notice close it
+  over an untaught lane, while a missing teaching is queued again
+  before the judging and a missing replace brief is ensured the same
+  way. That strictness is the switch and replace rule alone: a plain
+  restart deletes its journal either way once the relaunch is done,
+  noting an undelivered teaching and leaving the barrier as the
+  fence. A brief a watcher delivered clears
   its own debt without an inspection flag, and cancelling a failed
   barrier releases the queue without closing an owed brief, which
   still needs `--brief-inspected`. A legacy replace takes a teaching
   barrier at sequence 0 in front of its undelivered brief at 1, and a
   delivered brief carries whole to `processed/` with no late barrier,
-  naming `orientation_gap` in the result and its warnings.
-- Python finishes Rust revive journals inside the journal, teaching
-  included, and a failed carry leaves the journal for a rerun rather
-  than losing the queue. Both editions supersede the old
+  naming `orientation_gap` in the result and its warnings. (The
+  strict fences already refused the real routes around the journal
+  here, but a live lane's dry row still read as a skip restore could
+  walk past, a stale sweep could delete the journal, a cancelled
+  teaching had no inspected escape, and a dead legacy replace
+  wedged for good; 0.51.2 blocks those rows by name and adds the
+  inspection beside the fence. Python could also resume a lane
+  carrying a fresh-revive mark and then teach that old conversation
+  as fresh, which 0.51.2 refuses.)
+- Python finishes a Rust revive journal inside the journal,
+  teaching included, where no restart journal or coordination
+  makes the lane the Rust edition's, and a failed carry leaves the
+  journal for a rerun rather than losing the queue. Both editions
+  supersede the old
   conversation's delivery order in every copied phase, queue paused
   lanes' notices behind their barriers, bring archived barriers and the
   replace brief over in their dated directory so an ack and a revive can't
@@ -81,21 +258,36 @@ the change that earns it, with every version copy (manifests, runtime constants,
   wording rather than claiming a pane proof. An archived held copy
   drops the live drain's promise in both editions, and a journal hold
   won't promise the pending bound will end a teaching that bound
-  exempts.
+  exempts. (Ordinary headless work still carried that pane bound here,
+  an in-flight barrier still lost its exemption in the receipt, and an
+  archived copy still offered a cancel and a recheck against an agent
+  that no longer existed; 0.51.2 drops all three.)
 - Verdict markers refuse the characters a screen rewrites or renders
   away. An interior U+2028 or U+2029 types as a line feed, so the word
   would be taught across two lines while the watcher kept the raw
   bytes; default-ignorable characters go the same way, in both
-  editions and in the same words. A whitespace-only brief also refuses
+  editions and in the same words (0.51.2 adds U+FFF9–U+FFFB, which
+  Unicode leaves out of that set). A whitespace-only brief also refuses
   in every start path, on its own bytes.
 - A Rust start whose brief stayed pending names its recipient, as a
   send always did and as the Python edition's start did all along
-  (owner 358 review). The document stays narrower than that sounds: only
-  a typed undelivered error with a message id and one statically known
-  target names the recipient, through the send's own document builder and
-  record reader. Relationship sends, `revive --all`, `restart --team`,
-  handover, restore, services, the compatibility commands and id-less
-  lock waits keep the sparse form, and a revive or replace usually folds
+  (owner 358 review). The document stays narrower than that sounds: the
+  shared printer names the recipient only for a typed undelivered error
+  with a message id and one statically known target, through the send's
+  own document builder and record reader; a manager grant's charter,
+  a revoke, a departure cancel and a named org move or speaker verb
+  are single-agent targets there, while park and unpark stay batches
+  even at one name, a manager decline names only its proved caller,
+  and an org audit reads the whole registry. Relationship sends were never
+  the printer's to judge, because only the send knows whom it resolved,
+  and the send names them — `--to-manager` always, `--to-children` for
+  each child it queued or typed for, an errored child staying agent and
+  error alone. `revive --all` and `restart --team` print no such
+  document in either edition, since each agent's failure becomes that
+  agent's report row; what stays sparse is a typed outcome that bubbles
+  up with no one target, a handover, restore, services, the
+  compatibility commands or an id-less lock wait. A revive or replace
+  usually folds
   its drains into its report, and an unknown pane is omitted at the
   top level with
   `recipient.pane` and the token null. Python's orientation help also
@@ -126,10 +318,14 @@ the change that earns it, with every version copy (manifests, runtime constants,
   lane, and a cloud session with a paragraph that admits no watcher
   reads its verdict — while a fresh revive or switch queues it as a
   barrier before the carried queue, inside its journal, and a replace
-  and a turnover successor carry it in their journalled prompts, the
-  replace's as a barrier of its own. Restore rides the revive, and a
-  legacy in-flight replace gets a teaching barrier in front of a brief
-  that hasn't been delivered yet. A slash brief travels bare with its
+  and a turnover successor carry it in their journalled prompts.
+  Restore rides the revive. (0.51.1 makes the replace brief a barrier
+  of its own, gives a legacy in-flight replace a teaching barrier in
+  front of an undelivered brief, and lets the journal decide the
+  teaching whichever owner finishes it; this commit's replace brief
+  carried
+  no barrier, so work arriving during the relaunch could reach the
+  fresh conversation first.) A slash brief travels bare with its
   teaching ordered after it by name. Ordinary work may pass a held
   slash, and a filed, cancelled or missing brief releases its
   teaching, so only the cloud refuses to teach after a goal it
@@ -166,9 +362,9 @@ the change that earns it, with every version copy (manifests, runtime constants,
   either, although it leaves the bytes intact for a current one.
 - The registry owns its verdict words. `done_markers` in
   `settings.json` holds 1 to 16 markers of 1 to 64 bytes, with the
-  duplicates, whitespace, control, direction, line-separator,
-  default-ignorable and stripped-first-character refusals the parsers
-  require; both the orientation and `watch-agents` read it, the
+  duplicates, whitespace, control, direction and
+  stripped-first-character refusals the parsers require (0.51.1 adds
+  the line-separator and default-ignorable refusals); both the orientation and `watch-agents` read it, the
   watcher at the top of every pass, with `DONE:` / `BLOCKED:` where
   the key is missing and that default whole, with a warning, where a
   present value is unusable. Exactly two means finished, then blocked.
@@ -193,8 +389,8 @@ the change that earns it, with every version copy (manifests, runtime constants,
   where a start used to queue a prompt a Rust drain later refused,
   and it's scoped to interactive start briefs, since the turn-runner
   has no typed limit. A replace checks its whole composed first
-  prompt in the plan and the run alike, and a whitespace-only brief
-  refuses in every start path.
+  prompt in the plan and the run alike. (A whitespace-only brief still
+  started a lane here; 0.51.1 refuses it in every start path.)
 - The manager an orientation names and the kind its queue item
   carries both follow 0.50.0 rather than the raw records. A recorded
   chain is read through the role-effective tree, with the nearest

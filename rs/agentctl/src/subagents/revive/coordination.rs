@@ -301,7 +301,9 @@ pub(super) enum RoundForm {
     /// transaction.
     Plain,
     /// A severing replace round that may run the evicted-token
-    /// transaction, because its candidate hasn't truncated anything.
+    /// transaction. It runs one only when no journal stands under the
+    /// locks, though, since a standing journal's candidate already
+    /// truncated the tokens and may already have published.
     Ordinary,
     /// A journal resume: the candidate already truncated the tokens,
     /// so the transaction never runs and the journal takes the new
@@ -328,11 +330,13 @@ pub(super) enum RoundOutcome {
     Abandoned(Value),
     /// Norce or pins didn't stand under the locks.
     Mismatch(String),
-    /// No transaction judged the record under the locks at all. A
-    /// resume round whose journal disappeared is the case that
-    /// matters — the candidate it was resuming is gone, so the
-    /// record wants an ordinary judgement, not another resume
-    /// round with no pins to compare.
+    /// No transaction judged the record under the locks at all,
+    /// because the journal a round skipped it for then disappeared.
+    /// A resume round is the case that matters most — the candidate
+    /// it was resuming is gone, so the record wants an ordinary
+    /// judgement, not another resume round with no pins to compare —
+    /// and a plain or ordinary round that met the same gap simply
+    /// judges again in its own form.
     Unjudged(String),
     /// The revive published, or proved whatever it was going to prove.
     Finished(Value),
@@ -408,9 +412,9 @@ impl RoundLoop {
                 // Nothing was judged, so nothing mismatched. A
                 // resume round goes back to a whole ordinary round
                 // — departure check, evicted-token transaction and
-                // pins included — and a plain revive restarts its
-                // judgement, both in the round they were already
-                // in. Repeating the resume form instead could only
+                // pins included — and a plain or ordinary round
+                // restarts its judgement, each in the round it was
+                // already in. Repeating the resume form instead could only
                 // meet the same missing pins, which is how one
                 // vanished journal used to burn all three rounds.
                 if self.form == RoundForm::Resume {

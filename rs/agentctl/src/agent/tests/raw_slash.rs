@@ -342,7 +342,13 @@ fn only_an_untyped_slash_filing_requeues_and_no_transcript_proves_one() {
             json!("blocked_dialog: never typed"),
         );
     });
-    requeue_failed_id(root, "slash-1", &FakeRuntime::default()).unwrap();
+    requeue_failed_id(
+        root,
+        "slash-1",
+        &root.join("failed/slash-1.json"),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
     let stored = read_json(&root.join("inbox.v2/slash-1.json")).unwrap();
     assert_eq!(stored["raw_slash"]["sender"], "lead", "{stored}");
     assert!(!root.join("inbox/slash-1.json").exists());
@@ -359,7 +365,13 @@ fn only_an_untyped_slash_filing_requeues_and_no_transcript_proves_one() {
         document.insert("possibly_submitted".to_owned(), Value::Bool(true));
         document.insert("inflight_at".to_owned(), json!(200.0));
     });
-    let error = requeue_failed_id(root, "slash-1", &FakeRuntime::default()).unwrap_err();
+    let error = requeue_failed_id(
+        root,
+        "slash-1",
+        &root.join("failed/slash-1.json"),
+        &FakeRuntime::default(),
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("will not be requeued"),
         "{error}"
@@ -387,6 +399,7 @@ fn only_an_untyped_slash_filing_requeues_and_no_transcript_proves_one() {
     assert!(!reclassify_failed_delivered(
         root,
         "slash-1",
+        &root.join("failed/slash-1.json"),
         "a transcript",
         "w1:p1",
         &FakeRuntime::default()

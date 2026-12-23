@@ -1521,6 +1521,9 @@ impl Wrapper {
     /// after queueing fails closed below and is quarantined at the next wrapper start.
     fn recover(&mut self, quarantine: bool) -> Result<()> {
         let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+        // Transcript proof below can settle an inflight barrier, so
+        // the work it held takes its exemption while it still stands.
+        queue::record_delivery_order_holds(&self.directories)?;
         let transcript = self.config.transcript();
         let mut items = Vec::new();
         for path in queue::json_paths(&self.directories.inflight)? {
@@ -1732,6 +1735,15 @@ impl Wrapper {
     /// below is filing before scheduling, not a reaper, and an item that
     /// expires while an input is in flight is filed at the next scan.
     fn pending(&mut self) -> Result<Vec<(PathBuf, Map<String, Value>)>> {
+        // The wrapper doesn't enforce the pending bound, but the queue
+        // can change hands, and this scan can settle the barrier by
+        // filing dead work or a tombstone. Record the hold first, as a
+        // pane drain does; the lock is taken only when there's a stamp
+        // to write, since this scan runs often.
+        if queue::unrecorded_delivery_order_holds(&self.directories) {
+            let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+            queue::record_delivery_order_holds(&self.directories)?;
+        }
         let scan_now = queue::now_millis();
         let mut items = Vec::new();
         let mut dead: Vec<(PathBuf, Map<String, Value>, &'static str, String)> = Vec::new();

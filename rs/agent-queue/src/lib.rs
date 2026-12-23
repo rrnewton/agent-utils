@@ -213,15 +213,23 @@
 //! a proven non-arrival, crash recovery, or a malformed order filing
 //! invalid at its own turn. Acknowledging the failure doesn't end the
 //! hold either. Only a same-id resend that proves non-arrival, an explicit
-//! [`queue::cancel`] (which records the release on the filing rather than
-//! relabelling it untyped), or transcript proof reclassifying it delivered
+//! [`queue::cancel`] (which records the release on every filing rather
+//! than relabelling it untyped, an archived barrier beside a processed
+//! copy included), or transcript proof reclassifying it delivered
 //! does, because every other ending would type the backlog into a
-//! conversation nobody taught. The field stays out of `inbox.v2/`
+//! conversation nobody taught. A pending or inflight copy beside the
+//! filing keeps its tombstone, since the tombstone is what stops that
+//! copy. The field stays out of `inbox.v2/`
 //! deliberately, because both editions must drain their own pair; a drainer
 //! older than the field ignores it and types in its own order, and it can
 //! also expire or blocked-file the teaching outright, since the exemptions
-//! live in the new code. That's the rollback cost. Ordering items, and work
-//! a barrier holds, are exempt from the pending bound; ordering items are
+//! live in the new code. That's the rollback cost. Ordering items are
+//! exempt from the pending bound, and ordinary work takes a durable
+//! `delivery_order_held_at` stamp the first time a drainer records a
+//! barrier holding it, so releasing the barrier can't expire work whose
+//! receipt promised no deadline; expiry also recognises a barrier that
+//! settled under a build that wrote no stamp. An item's own `not_after`
+//! still ends it either way. Ordering items are
 //! also exempt from blocked-pass filing, pacing passes them, and they never
 //! join a batch, since a lane that is paused or blocked for a while still
 //! needs its teaching when it resumes. An item no drainer can parse holds

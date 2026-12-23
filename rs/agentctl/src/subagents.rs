@@ -21496,7 +21496,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // again (#2874): transcript proof reclassifies it delivered, proven non-arrival
         // requeues the same id for the next drain, anything else answers the filing.
         if let Some(identifier) = message_id {
-            if let Ok(Some(agent::ExistingId::Failed(document))) =
+            if let Ok(Some(agent::ExistingId::Failed { path, document })) =
                 agent::existing_id(&queue, identifier)
             {
                 let client = WorkspaceClient {
@@ -21519,6 +21519,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                             agent::reclassify_failed_delivered(
                                 &queue,
                                 identifier,
+                                &path,
                                 &proof,
                                 &info.pane_id,
                                 &runtime,
@@ -21526,7 +21527,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                             return Ok(agent::delivered_result(identifier));
                         }
                         if reach.verdict == agent_queue::queue::ReachedTarget::ProvenNot {
-                            agent::requeue_failed_id(&queue, identifier, &runtime)?;
+                            agent::requeue_failed_id(&queue, identifier, &path, &runtime)?;
                             return Ok(agent::QueueResult {
                                 message_id: identifier.to_owned(),
                                 delivered: Vec::new(),
@@ -21542,7 +21543,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                             });
                         }
                         return Err(agent::failed_existing_error(
-                            &queue,
+                            &path,
                             identifier,
                             &document,
                             Some(&reach),
@@ -21550,7 +21551,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     }
                     Err(_) => {
                         return Err(agent::failed_existing_error(
-                            &queue,
+                            &path,
                             identifier,
                             &document,
                             Some(&agent::Reach::unproven(
@@ -23799,6 +23800,15 @@ its drain would also type, so it was not queued",
             let item = agent::read_private_json(Path::new(path)).ok()?;
             agent_queue::queue::delivery_order(item.as_object()?)
         };
+        // Ordinary work a barrier has held keeps its pending-bound
+        // exemption on the item itself, after the barrier settles.
+        let receipt_delivery_held = |document: &Value| {
+            document["record"]
+                .as_str()
+                .and_then(|path| agent::read_private_json(Path::new(path)).ok())
+                .and_then(|item| item.as_object().cloned())
+                .is_some_and(|item| agent_queue::queue::delivery_order_held(&item))
+        };
         let effective = match self.resolve_alias(agent_name)? {
             Some((resolved, alias)) => {
                 self.note_alias(agent_name, &alias);
@@ -23849,7 +23859,9 @@ its drain would also type, so it was not queued",
                     Some(agent::QueueMessageState::Pending | agent::QueueMessageState::Inflight)
                 ) =>
             {
-                let (mut document, code) = agent::receipt(queue, message_id)?;
+                // The wrapper honours `not_after` alone, so the pane
+                // pending bound mustn't ride in on the shared reader.
+                let (mut document, code) = agent::receipt_without_pending_bound(queue, message_id)?;
                 match document["state"].as_str() {
                     Some("held") => {
                         document["resend"] = json!(
@@ -24006,6 +24018,28 @@ its drain would also type, so it was not queued",
                      bound won't set it aside; a drain then delivers it under its \
                      delivery order"
                     }
+                } else if headless_queue.is_some() {
+                    // The wrapper never enforces the pane pending
+                    // bound, so a journal hold over its queue can't
+                    // promise that ending either. A deadline here is
+                    // the item's own valid not_after.
+                    if document["deadline"].is_number() {
+                        "no: it is held untyped until that completes, then the wrapper \
+                     delivers it; the wrapper doesn't enforce the pane pending \
+                     bound, though its own not_after may set it aside"
+                    } else {
+                        "no: it is held untyped until that completes, then the wrapper \
+                     delivers it; the wrapper doesn't enforce the pane pending bound"
+                    }
+                } else if receipt_delivery_held(&document) {
+                    if document["deadline"].is_number() {
+                        "no: it is held untyped until that completes; the pending bound \
+                     won't set it aside, though its own not_after may, and a drain \
+                     then delivers it"
+                    } else {
+                        "no: it is held untyped until that completes, and the pending \
+                     bound won't set it aside; a drain then delivers it"
+                    }
                 } else {
                     "no: it is held untyped until that completes, then delivered, or set \
                  aside at the pending bound and told"
@@ -24083,18 +24117,64 @@ its drain would also type, so it was not queued",
         // or strands there: either way no drain will type it, and the receipt says so.
         // A held one keeps its reason, which names the order it waited
         // on, but not the live promise that a drain types it once that
-        // settles: nothing settles an archived queue.
-        if document["state"] == "pending" {
-            document["resend"] = json!(
-                "yes, if still wanted: the recipient was archived and this copy was never \
-                 typed by a live drain"
-            );
-        } else if document["state"] == "held" {
-            document["resend"] = json!(
-                "yes, if still wanted: the recipient was archived while a delivery \
-                 order held this copy, so no live drain will settle that order or \
-                 type it"
-            );
+        // settles: nothing settles an archived queue. The same goes for
+        // every other live promise the queue reader made — a drain
+        // typing an in-flight copy now, a cancel or a same-id recheck
+        // against an agent that no longer exists, and a deadline no
+        // drain will enforce — so each state that carried one gets
+        // archived words, in the Python edition's spelling whole.
+        if document.get("deadline").is_some() {
+            document["deadline"] = Value::Null;
+        }
+        match document["state"].as_str() {
+            Some("pending") => {
+                document["resend"] = json!(
+                    "yes, if still wanted: the recipient was archived and this copy was never \
+                     typed by a live drain"
+                );
+            }
+            Some("held") => {
+                document["resend"] = json!(
+                    "yes, if still wanted: the recipient was archived while a delivery \
+                     order held this copy, so no live drain will settle that order or \
+                     type it"
+                );
+            }
+            Some("inflight") => {
+                document["resend"] = json!(
+                    "not yet: the recipient was archived while this copy was in \
+                     flight, so no live drain will settle it and whether it typed \
+                     is unknown; inspect the archived record before sending it again"
+                );
+            }
+            Some("failed") => {
+                document["resend"] = json!(match document["reached_pane"].as_str() {
+                    Some("yes") =>
+                        "no: it reached the target pane before the recipient was \
+                         archived, so sending it again would duplicate it",
+                    Some("no") =>
+                        "yes, if still wanted, to a live agent: it never reached the \
+                         target pane, and the recipient was archived, so there's no \
+                         queue left to cancel or recheck against",
+                    Some("unproven") =>
+                        "not yet: whether it reached the target pane is unproven, and \
+                         the recipient was archived, so no cancel or same-id recheck \
+                         can run against it; inspect the archived record before \
+                         sending it again",
+                    _ =>
+                        "not yet: this filing records no reach verdict, and the \
+                         recipient was archived, so no cancel or same-id recheck can \
+                         run against it; inspect the archived record before sending \
+                         it again",
+                });
+            }
+            Some("cancelled") => {
+                document["resend"] = json!(
+                    "yes, if still wanted, to a live agent: the recipient was \
+                     archived and this copy was set aside untyped"
+                );
+            }
+            _ => {}
         }
         Ok(Some((document, code)))
     }

@@ -743,6 +743,40 @@ def _policy(
             or record.harness not in ("claude", "codex", "muse")):
         raise AgentDeliveryError("revive requires a running Claude, Codex, or Muse interactive Herdr record")
     _refuse_masked_record(record)
+    # New plans only, which is every caller here: a dry plan, a bare
+    # revive and a restart before its exit. A pending revive journal
+    # never reaches _policy, but it isn't an exception beside a
+    # restart journal either: the neighbour fence refuses this
+    # edition's completion there, and only the Rust operation that
+    # owns that restart journal may finish the revive under it.
+    #
+    # A switch or replace journal fences in every phase, through
+    # the strict restart reader that also fails closed on a
+    # malformed journal; the loose discovery behind the refusal
+    # only words the rerun. This edition has neither verb, so the
+    # refusal names the Rust rerun and its inspected escape. The
+    # journal goes first because a switch target also carries a
+    # fresh mark, and the journal is the specific word about which
+    # conversation it decided.
+    if (refusal := _switch_journal_refusal(manager, record)) is not None:
+        raise AgentDeliveryError(refusal)
+    # A fresh mark this edition didn't journal refuses the way
+    # Rust's headless preflight refuses one. Nothing here reads the
+    # mark when it plans, so honouring the revive would resume the
+    # old conversation; the journal it then wrote carried no fresh
+    # field, and the finish fell back to the stopped record's mark
+    # and taught that old conversation as fresh, superseding its
+    # queue. A journal Rust already wrote still finishes here,
+    # because it never reaches a new plan.
+    if (marker := _fresh_mark(record)) is not None:
+        reason = marker.get("reason")
+        raise AgentDeliveryError(
+            f"agent {record.name!r} carries a fresh-revive mark"
+            + (f" ({reason})" if isinstance(reason, str) and reason else "")
+            + ", which this edition can't plan: its revive would resume the old "
+            "conversation and then teach it as fresh. Revive it with the Rust "
+            f"edition (`agentctl revive {record.name}`), which starts the marked "
+            "conversation; a journal Rust already wrote still finishes here")
     # New plans only (#1603 agentctl-orphaned-harness): a pending journal
     # never reaches _policy, and this precedes any profile refresh.
     _refuse_native_session_disagreement(record)
@@ -1324,11 +1358,16 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
         except (HerdrRunError, OSError, ValueError) as exc:
             result = _plan(record, "blocked", str(exc))
         result["transaction_phase"] = journal["phase"]
+        _note_owed_switch_journal(manager, record, result)
         return result
     record, content, identity = _read_record(manager, manager._directory(name), name)
     if expected_token is not None and not token_matches(expected_token, record.token):
         raise AgentDeliveryError("agent was replaced before revive")
     try:
+        # As in Rust: a live skip doesn't make an owed handoff a
+        # row `revive --all` may walk past.
+        if (refusal := _switch_journal_refusal(manager, record)) is not None:
+            return _plan(record, "blocked", refusal)
         if record.lifecycle != "running":
             return _plan(record, "skip", "record lifecycle is not running")
         if manager.client.process_liveness(_old_process(record)) == "alive":
@@ -1339,12 +1378,13 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
             return skipped
         # After the skips, so `--all` doesn't call every live
         # coordinated lane blocked when there's nothing to revive,
-        # the journals this route doesn't own block the row in the
-        # real command's own words and order: a pending rename
-        # first, then the journal pin (a restart journal here,
-        # since this branch has no revive journal of its own).
-        # Rust fences strangers at exactly this point too, after
-        # its skips and before its preflight. The except below
+        # the remaining journals this route doesn't own block the
+        # row in the real command's own words and order: a pending
+        # rename first, then the journal pin (an ordinary restart
+        # journal here, since a switch or replace already blocked
+        # the row above and this branch has no revive journal of
+        # its own). Rust fences strangers at exactly this point
+        # too, after its skips and before its preflight. The except below
         # turns each refusal, an unreadable journal included,
         # into the blocked row; a departure still reaches the
         # coordination refusal, which names the Rust command.
@@ -1401,6 +1441,11 @@ def _new_candidate(old: AgentRecord, token: str, policy: _LaunchPolicy) -> Agent
     marker = ManagedAgents._record_field(old.to_document(), "unowned")
     if _has_unowned_marker(marker):
         candidate._unknown["unowned"] = copy.deepcopy(marker)
+    # A mark never reaches a candidate here, since _policy refuses
+    # one; dropping it anyway keeps a future policy from handing
+    # the next generation a mark its own revive would refuse, as
+    # the Rust candidate drops it.
+    candidate._unknown.pop("fresh_revive", None)
     candidate._unknown["revived_from"] = old.token
     previous = old.launch_spec
     _spec = launch_spec.build(
@@ -1608,7 +1653,19 @@ _LEGACY_REPLACE_ORIENTATION_GAP = (
     "and the lane should run `agentctl orientation` itself before its verdicts are relied on")
 
 
-def _fresh_start(journal: dict[str, object], old: AgentRecord) -> dict[str, object] | None:
+def _fresh_mark(record: AgentRecord) -> dict[str, object] | None:
+    """The record's explicit fresh-revive mark, when it carries one."""
+    marker = record._unknown.get("fresh_revive")
+    if (isinstance(marker, dict) and marker.get("schema") == "agentctl-fresh-revive/v1"
+            and isinstance(marker.get("session"), str) and marker["session"]
+            and "\0" not in cast(str, marker["session"])):
+        return cast(dict[str, object], marker)
+    return None
+
+
+def _fresh_start(
+        journal: dict[str, object], old: AgentRecord,
+        candidate: AgentRecord | None = None) -> dict[str, object] | None:
     """The fresh conversation this journal starts, when it starts one.
 
     The journal's own ``fresh`` field decides, since only it knows
@@ -1619,21 +1676,42 @@ def _fresh_start(journal: dict[str, object], old: AgentRecord) -> dict[str, obje
     This edition used to keep and ignore the field, so a Rust crash
     after publication let it delete the journal and drain the old
     queue into an untaught conversation.
+
+    The candidate still has to agree with the mark. An older Rust
+    candidate really did start on it, while a journal this edition
+    wrote before it learned to refuse a mark resumed the old
+    conversation, and teaching that lane as fresh would supersede
+    its queue. An asserted selector naming another conversation is
+    the proof either way; a fresh harness that mints its own ids
+    asserts nothing, so its observed session still counts.
     """
     fresh = journal.get("fresh")
     if isinstance(fresh, dict) and isinstance(fresh.get("session"), str) and fresh["session"]:
         return cast(dict[str, object], fresh)
-    marker = old._unknown.get("fresh_revive")
-    if (isinstance(marker, dict) and marker.get("schema") == "agentctl-fresh-revive/v1"
-            and isinstance(marker.get("session"), str) and marker["session"]
-            and "\0" not in cast(str, marker["session"])):
-        return {"session": marker["session"], "reason": marker.get("reason") or "",
-                "brief_id": marker.get("brief_id")}
-    return None
+    marker = _fresh_mark(old)
+    if marker is None:
+        return None
+    if candidate is not None:
+        native = candidate.native_session
+        asserted = (
+            native.get("value") if native is not None and native.get("source") == "asserted"
+            else candidate.resume if native is None else None)
+        if asserted is not None and asserted != marker["session"]:
+            return None
+    return {"session": marker["session"], "reason": marker.get("reason") or "",
+            "brief_id": marker.get("brief_id")}
 
 
 def _switch_journal(manager: ManagedAgents, name: str) -> dict[str, object] | None:
-    """The standing switch or replace journal for ``name``, wherever it stands."""
+    """A switch or replace journal for ``name``, wherever it stands.
+
+    Discovery only, never a fence: this reader skips what it can't
+    parse and takes the first match it finds, so a caller that
+    refuses or reports on its answer asks the strict restart
+    reader first. The replace queue work is the one other caller,
+    and the neighbour fence has already judged the journals
+    beside that revive before it runs.
+    """
     directory = manager.registry / ".restarts"
     if not directory.is_dir():
         return None
@@ -1649,6 +1727,93 @@ def _switch_journal(manager: ManagedAgents, name: str) -> dict[str, object] | No
                 isinstance(replace, dict) and replace.get("new_name") == name):
             return cast(dict[str, object], document)
     return None
+
+
+def _switch_journal_what(document: dict[str, object]) -> tuple[str, str]:
+    """What the journal is, and the verb this edition hasn't got."""
+    if isinstance(document.get("replace"), dict):
+        return "replace", "replace"
+    switch = document.get("harness_switch")
+    harness = switch.get("harness") if isinstance(switch, dict) else None
+    return (f"harness switch to {harness if isinstance(harness, str) and harness else 'another harness'}",
+            "harness switch")
+
+
+def _switch_journal_rerun(record: AgentRecord, document: dict[str, object]) -> str:
+    """The Rust rerun that finishes one standing journal.
+
+    This edition has neither verb, so its refusals name the
+    edition and the command that actually works, escape included,
+    rather than telling the operator to rerun something it will
+    only refuse again.
+    """
+    if isinstance(document.get("replace"), dict):
+        return (f"rerun `agentctl replace {record.name}` with the same brief in the Rust "
+                "edition (add --brief-inspected after inspecting the pane if its "
+                "teaching or brief was cancelled, failed or lost)")
+    switch = document.get("harness_switch")
+    profile = switch.get("profile") if isinstance(switch, dict) else None
+    if isinstance(profile, str) and profile:
+        return (f"rerun `agentctl restart {record.name} --switch-profile {profile} "
+                f"--expected-token {token_marker(record.token)}` in the Rust edition "
+                "(add --orientation-inspected after inspecting the pane if its "
+                "teaching was cancelled, failed or lost)")
+    return ("rerun that harness switch in the Rust edition (add "
+            "--orientation-inspected after inspecting the pane if its teaching "
+            "was cancelled, failed or lost)")
+
+
+def _standing_switch_journal(
+        manager: ManagedAgents, name: str) -> dict[str, object] | None:
+    """The switch or replace journal the strict reader pins on ``name``.
+
+    The strict reader decides whether anything stands, malformed
+    journals included, because it raises on a document nobody can
+    say which record it pins. Only then does the loose discovery
+    say which switch or replace it is, so an ordinary restart
+    journal answers ``None`` here and keeps the strict pin's own
+    words at the caller's fence.
+    """
+    if name not in manager._restart_journal_names():
+        return None
+    return _switch_journal(manager, name)
+
+
+def _switch_journal_refusal(manager: ManagedAgents, record: AgentRecord) -> str | None:
+    document = _standing_switch_journal(manager, record.name)
+    if document is None:
+        return None
+    what, verb = _switch_journal_what(document)
+    return (f"agent {record.name!r} has an interrupted {what}, and this edition has "
+            f"no {verb}; {_switch_journal_rerun(record, document)}; this edition "
+            "won't revive or restart it meanwhile")
+
+
+def _note_owed_switch_journal(
+        manager: ManagedAgents, record: AgentRecord, result: dict[str, object]) -> None:
+    """Name a handoff journal still standing beside a result, if one does.
+
+    A pending revive beside a restart journal refuses at the
+    neighbour fence, so this isn't the exception that lets one
+    finish; it's the snapshot's honesty where a journal stands
+    by the time a plan or a result is worded. A journal nobody
+    can read leaves no note rather than failing work that already
+    landed, since the strict fences refuse it by name.
+    """
+    try:
+        document = _standing_switch_journal(manager, record.name)
+    except AgentDeliveryError:
+        return
+    if document is None:
+        return
+    what, _verb = _switch_journal_what(document)
+    note = (f"its interrupted {what} journal still stands, so the handoff is still "
+            f"owed: {_switch_journal_rerun(record, document)}")
+    notes = result.get("notes")
+    if isinstance(notes, list):
+        notes.append(note)
+    else:
+        result["notes"] = [note]
 
 
 def _brief_carries_orientation(prompt: str) -> bool:
@@ -1896,7 +2061,7 @@ def _finish_queue(
     """
     name = candidate.name
     queue = manager._directory(name) / "queue"
-    fresh = _fresh_start(journal, original)
+    fresh = _fresh_start(journal, original, candidate)
     orientation: dict[str, object] | None = None
     gap: str | None = None
     brief: tuple[str, int] | None = None
@@ -2159,6 +2324,11 @@ def _complete_locked(manager: ManagedAgents, journal: dict[str, object]) -> dict
         result["orientation"] = orientation
     if orientation_gap is not None:
         result["orientation_gap"] = orientation_gap
+    # The neighbour fence refused a restart journal before this
+    # completion, so a note here can only name one that stands by
+    # the time the result is worded; this edition can't finish
+    # that half either way.
+    _note_owed_switch_journal(manager, candidate, result)
     return result
 
 
@@ -2642,8 +2812,14 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     """
     _name(name)
     record = manager._load(name)
-    # Before any wait or input: a switch, replace, or departure
-    # beside this restart refuses it with that rerun named.
+    # Before the session checks, any wait or any input: a switch or
+    # replace journal names its Rust rerun and inspected escape,
+    # and the strict pin set behind that wording also fences a
+    # rename, an ordinary restart journal and a departure. A lane
+    # with no captured session still hears which journal fences it
+    # and which rerun works; _policy fences again before the exit.
+    if (refusal := _switch_journal_refusal(manager, record)) is not None:
+        raise AgentDeliveryError(refusal)
     manager._refuse_pinned_record("restart", record)
     # A restart ends in a revive, so a coordinated lane refuses here,
     # before any wait or input, rather than exiting its harness first

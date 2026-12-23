@@ -944,6 +944,12 @@ def _agent_orientation(harness: Harness, report: Report) -> None:
         "--queue-only", *_COMMON))
     for root in (barrier.python_root, barrier.rust_root):
         inbox = root / "registry/agents/worker/queue/inbox"
+        # Ancient carried work: cancelling the barrier below must
+        # release it, not expire it at the next drain, because the
+        # drain that filed the teaching stamped its exemption.
+        carried = json.loads((inbox / "old-1.json").read_text(encoding="utf-8"))
+        carried["queued_at"] = 1700000000.0
+        (inbox / "old-1.json").write_text(json.dumps(carried), encoding="utf-8")
         for identifier, text, sequence, attempts in (
                 ("teach-1", "the teaching", 0, 3), ("notice-1", "the fresh notice", 1, 0)):
             (inbox / f"{identifier}.json").write_text(json.dumps({

@@ -613,7 +613,13 @@ fn a_requeued_barrier_keeps_its_order_and_gates_again() {
     });
     document["delivery_order"] = barrier(0).unwrap();
     fs::write(root.join("failed/teach.json"), document.to_string()).unwrap();
-    requeue_failed_id(root, "teach", &SystemRuntime::default()).unwrap();
+    requeue_failed_id(
+        root,
+        "teach",
+        &root.join("failed/teach.json"),
+        &SystemRuntime::default(),
+    )
+    .unwrap();
     assert!(
         root.join("inbox/teach.json").exists(),
         "inbox, not the v2 lane"
@@ -707,11 +713,26 @@ fn a_barrier_filed_at_the_attempt_bound_holds_the_same_drain() {
     assert!(expire_pending(root, Duration::from_secs(60), now_millis())
         .unwrap()
         .is_empty());
-    // A requeue is the way back, and the whole queue then goes in order.
-    requeue_failed_id(root, "teach", &SystemRuntime::default()).unwrap();
+    // An attempt-bound filing never requeues, so cancel is the way
+    // back, and the rest of the queue then goes in order.
+    let error = requeue_failed_id(
+        root,
+        "teach",
+        &root.join("failed/teach.json"),
+        &SystemRuntime::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("it will not be requeued"),
+        "{error}"
+    );
+    assert_eq!(
+        cancel(root, "teach", "go without it").unwrap(),
+        CancelOutcome::SetAside
+    );
     assert_eq!(
         drain(&fake, "w1:p-order-attempts", root, quick()).delivered,
-        ["teach", "notice", "older"]
+        ["notice", "older"]
     );
 }
 
@@ -770,6 +791,40 @@ fn every_failed_barrier_holds_and_an_explicit_cancel_releases_it() {
             "{label}"
         );
     }
+}
+
+#[test]
+fn a_duplicated_acknowledged_id_answers_from_the_first_dated_archive() {
+    // Python sorts the archive names; this reader used read_dir
+    // order, so the same duplicated id could answer from different
+    // copies in the two editions. Create the later archive first,
+    // because directory order is exactly what mustn't decide it.
+    let directory = TestDirectory::new("order-archive-sort");
+    let root = directory.path();
+    prepare(root).unwrap();
+    for (lane, why) in [
+        ("failed-archive-2026-12-23", "the later copy"),
+        ("failed-archive-2026-12-16", "the earlier copy"),
+    ] {
+        put_failed(root, lane, "teach", "the orientation", barrier(0));
+        let path = root.join(lane).join("teach.json");
+        let mut document = load_message(&path).unwrap();
+        document.insert("delivery_error".to_owned(), json!(why));
+        atomic_json(&path, &Value::Object(document)).unwrap();
+    }
+    let (archived, code) = receipt(root, "teach").unwrap();
+    assert_eq!(code, RECEIPT_FAILED, "{archived}");
+    assert_eq!(archived["acknowledged"], true, "{archived}");
+    assert_eq!(archived["reason"], "the earlier copy", "{archived}");
+    assert!(
+        archived["record"]
+            .as_str()
+            .is_some_and(|path| path.contains("failed-archive-2026-12-16")),
+        "{archived}"
+    );
+    // An in-flight barrier in a pane queue keeps its exemption too.
+    put_failed(root, "inflight", "typing", "the teaching", barrier(0));
+    assert_eq!(receipt(root, "typing").unwrap().0["deadline"], Value::Null);
 }
 
 #[test]
@@ -1036,4 +1091,278 @@ fn a_priority_drain_brings_the_whole_dependency_chain() {
         "{result:?}"
     );
     assert_eq!(result.pending, ["backlog"], "{result:?}");
+}
+
+fn claude_order_fake(pane: &str) -> (FakeAgent, Target) {
+    let fake = FakeAgent::with_screen(crate::submission::fake::FakeScreen::new("claude", false))
+        .on_pane(pane);
+    {
+        let mut state = fake.state.lock().unwrap();
+        let info = state.infos.get_mut(pane).expect("fake pane");
+        info.agent = Some("claude".to_owned());
+        info.session_agent = Some("claude".to_owned());
+    }
+    let target = Target {
+        session_agent: Some("claude".to_owned()),
+        expected_agent: Some("claude".to_owned()),
+        ..target_for(pane)
+    };
+    (fake, target)
+}
+
+fn expiring() -> DrainOptions {
+    DrainOptions {
+        pending_expiry: Some(Duration::from_secs(60)),
+        ..quick()
+    }
+}
+
+#[test]
+fn an_archived_barriers_recheck_writes_the_archive_it_read() {
+    // The recheck used to derive `failed/` from the identifier, so a
+    // verdict-changing resend duplicated an acknowledged barrier and
+    // transcript proof then moved the copy, leaving the archive
+    // holding beside a processed record.
+    let directory = TestDirectory::new("order-archived-recheck");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older carried work", None);
+    put_failed(
+        root,
+        "failed-archive-2026-12-16",
+        "teach",
+        "the orientation",
+        barrier(0),
+    );
+    let archived = root.join("failed-archive-2026-12-16/teach.json");
+    let mut document = load_message(&archived).unwrap();
+    document.insert("typing_began".to_owned(), json!(true));
+    document.insert("inflight_at".to_owned(), json!(1.0));
+    atomic_json(&archived, &Value::Object(document)).unwrap();
+    let (fake, target) = claude_order_fake("w1:p-order-archived");
+    fake.screen.as_ref().unwrap().leave_draft("the orientation");
+    let error = send_identified_with_runtime(
+        &fake,
+        &target,
+        root,
+        "the orientation",
+        expiring(),
+        &FakeRuntime::default(),
+        Some("teach"),
+    )
+    .unwrap_err();
+    let archive = root.join("failed-archive-2026-12-16");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("retained under {}", archive.display())),
+        "{error}"
+    );
+    assert!(!root.join("failed/teach.json").exists(), "no duplicate");
+    let stored = load_message(&archive.join("teach.json")).unwrap();
+    assert_eq!(stored["reached_target"], "proven", "{stored:?}");
+    assert_eq!(
+        receipt(root, "teach").unwrap().0["reached_target"],
+        "proven"
+    );
+
+    // Transcript proof reclassifies that same copy, and the ancient
+    // work it held drains rather than expiring.
+    fake.screen.as_ref().unwrap().state().composer.clear();
+    fake.state.lock().unwrap().transcript_proof =
+        Some("the fake transcript records the prompt as a user turn".to_owned());
+    let result = send_identified_with_runtime(
+        &fake,
+        &target,
+        root,
+        "the orientation",
+        expiring(),
+        &FakeRuntime::default(),
+        Some("teach"),
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["teach"], "{result:?}");
+    assert!(root.join("processed/teach.json").exists());
+    assert!(!archive.join("teach.json").exists() && !root.join("failed/teach.json").exists());
+    fake.state.lock().unwrap().transcript_proof = None;
+    assert_eq!(
+        drain_with_runtime(&fake, &target, root, expiring(), &FakeRuntime::default())
+            .unwrap()
+            .delivered,
+        ["older"]
+    );
+}
+
+#[test]
+fn held_work_keeps_its_exemption_after_the_barrier_settles() {
+    // Cancelling a failed barrier is meant to release the backlog. It
+    // used to expire ancient carried work at the next drain, although
+    // its held receipt had promised no deadline.
+    let directory = TestDirectory::new("order-held-cancel");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older carried work", None);
+    put_failed(root, "failed", "teach", "the orientation", barrier(0));
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-held-cancel");
+    assert!(drain(&fake, "w1:p-order-held-cancel", root, expiring())
+        .delivered
+        .is_empty());
+    let old = load_message(&root.join("inbox/older.json")).unwrap();
+    assert!(old["delivery_order_held_at"].is_number(), "{old:?}");
+    assert_eq!(
+        cancel(root, "teach", "go without it").unwrap(),
+        CancelOutcome::SetAside
+    );
+    let pending = receipt(root, "older").unwrap().0;
+    assert_eq!(pending["state"], "pending", "{pending}");
+    assert!(pending["deadline"].is_null(), "{pending}");
+    assert_eq!(
+        drain(&fake, "w1:p-order-held-cancel", root, expiring()).delivered,
+        ["older"]
+    );
+    assert!(!root.join("cancelled/older.json").exists());
+
+    // A priority drain stamps the backlog it skips, and a limited
+    // drain plus a blocked pane can't leave it to expire either.
+    for label in ["priority", "limited"] {
+        let directory = TestDirectory::new(&format!("order-held-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        put(root, "backlog", 1.0, "carried backlog", None);
+        put(root, "urgent", 2.0, "the urgent prompt", None);
+        put(root, "teach", 3.0, "the orientation", barrier(0));
+        let pane = format!("w1:p-order-held-{label}");
+        let fake = FakeAgent::with_pane(&["idle"], &pane);
+        if label == "priority" {
+            let result = drain_with_runtime_binding(
+                &fake,
+                &target_for(&pane),
+                root,
+                expiring(),
+                &FakeRuntime::default(),
+                false,
+                Some("urgent".to_owned()),
+            )
+            .unwrap();
+            assert_eq!(result.delivered, ["teach", "urgent"], "{result:?}");
+        } else {
+            let result = drain(
+                &fake,
+                &pane,
+                root,
+                DrainOptions {
+                    max_items: Some(1),
+                    ..expiring()
+                },
+            );
+            assert_eq!(result.delivered, ["teach"], "{result:?}");
+            let blocked = FakeAgent::with_pane(&["blocked"], &pane);
+            assert!(drain(&blocked, &pane, root, expiring())
+                .delivered
+                .is_empty());
+            assert!(root.join("inbox/backlog.json").exists(), "{label}");
+        }
+        let backlog = load_message(&root.join("inbox/backlog.json")).unwrap();
+        assert!(
+            backlog["delivery_order_held_at"].is_number(),
+            "{label}: {backlog:?}"
+        );
+        assert!(
+            drain(&fake, &pane, root, expiring())
+                .delivered
+                .contains(&"backlog".to_owned()),
+            "{label}"
+        );
+    }
+
+    // A barrier that settled before the stamp existed still rescues
+    // the work it held, while work queued after it keeps the bound
+    // and a writer's own not_after still ends stamped work.
+    let directory = TestDirectory::new("order-held-legacy");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 0.0, "older work", None);
+    put(root, "later", 60_000.0, "later work", None);
+    put(root, "bounded", 0.0, "bounded work", None);
+    let bounded = root.join("inbox/bounded.json");
+    let mut document = load_message(&bounded).unwrap();
+    document.insert("delivery_order_held_at".to_owned(), json!(50_000.0));
+    document.insert("not_after".to_owned(), json!(1000));
+    atomic_json(&bounded, &Value::Object(document)).unwrap();
+    put_failed(root, "failed", "teach", "the orientation", barrier(0));
+    let teach = root.join("failed/teach.json");
+    let mut document = load_message(&teach).unwrap();
+    document.insert("delivery_order_released_at".to_owned(), json!(50_000.0));
+    atomic_json(&teach, &Value::Object(document)).unwrap();
+    assert_eq!(
+        expire_pending(root, Duration::from_secs(3600), 100_000_000).unwrap(),
+        ["bounded", "later"]
+    );
+    let old = load_message(&root.join("inbox/older.json")).unwrap();
+    assert_eq!(old["delivery_order_held_at"], 100_000.0, "{old:?}");
+}
+
+#[test]
+fn an_attempt_bound_filing_never_qualifies_for_a_requeue() {
+    // A settled empty composer judges only the latest attempt, and an
+    // earlier one may have typed what has since scrolled away.
+    let directory = TestDirectory::new("order-attempt-recheck");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older work", None);
+    put_failed(root, "failed", "teach", "the orientation", barrier(0));
+    let teach = root.join("failed/teach.json");
+    let mut document = load_message(&teach).unwrap();
+    document.insert("typing_began".to_owned(), json!(true));
+    document.insert("inflight_at".to_owned(), json!(1.0));
+    atomic_json(&teach, &Value::Object(document.clone())).unwrap();
+    let (fake, target) = claude_order_fake("w1:p-order-attempt-recheck");
+    let error = send_identified_with_runtime(
+        &fake,
+        &target,
+        root,
+        "the orientation",
+        quick(),
+        &FakeRuntime::default(),
+        Some("teach"),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains(
+            "reached the delivery-attempt bound, so a later look cannot prove \
+             non-arrival: earlier attempts may have typed"
+        ),
+        "{error}"
+    );
+    assert!(teach.exists() && !root.join("inbox/teach.json").exists());
+
+    // The same shape without the out_of_attempts words is barred too,
+    // while a never-typed filing at the count still requeues.
+    let mut stopped = document.clone();
+    stopped.insert(
+        "delivery_error".to_owned(),
+        json!("delivery stopped after 3 attempts"),
+    );
+    assert!(attempt_bound_filing(&stopped));
+    stopped.insert("possibly_submitted".to_owned(), json!(false));
+    assert!(!attempt_bound_filing(&stopped));
+
+    // Transcript proof still reclassifies the filing delivered.
+    fake.state.lock().unwrap().transcript_proof =
+        Some("the fake transcript records the prompt as a user turn".to_owned());
+    assert_eq!(
+        send_identified_with_runtime(
+            &fake,
+            &target,
+            root,
+            "the orientation",
+            quick(),
+            &FakeRuntime::default(),
+            Some("teach"),
+        )
+        .unwrap()
+        .delivered,
+        ["teach"]
+    );
+    assert!(root.join("processed/teach.json").exists());
 }

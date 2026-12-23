@@ -701,9 +701,14 @@ impl Registry {
                                 // even when the structured journal entry cannot
                                 // be formed (#2743 r9/r10).
                                 registry.loose_tokens.extend(document_tokens(&value));
-                                if let (Some(agent), Some(old_token)) =
-                                    (text(&value, "name"), text(&value, "old_token"))
-                                {
+                                // A switch or replace journal in
+                                // `.restarts/` carries `token`, not
+                                // `old_token`, and it's an incomplete
+                                // restart here rather than damage.
+                                if let (Some(agent), Some(old_token)) = (
+                                    text(&value, "name"),
+                                    text(&value, "old_token").or_else(|| text(&value, "token")),
+                                ) {
                                     let entry = (agent.to_owned(), old_token.to_owned());
                                     if kind == "revive" {
                                         registry.revive_journals.push(entry);

@@ -176,7 +176,9 @@ fn load_artifact(path: &Path, id: &str) -> Result<(), String> {
 /// without that, a corrupt one removed the pending copy and then errored. With no pending
 /// copy a sole artifact is loaded the same way, and several are
 /// judged by presence, as `cancel` resolves them without loading
-/// them. A tombstone in `cancel/` is no artifact: it holds no
+/// them; this identifier's failed barrier copies are the one
+/// exception, since a cancel still releases a barrier filing. A
+/// tombstone in `cancel/` is no artifact: it holds no
 /// text, and the primitive keeps or consumes it as it finds it.
 ///
 /// A dry run still cannot predict a held delivery lock, a
@@ -225,6 +227,29 @@ fn inspected_outcome(root: &Path, id: &str) -> Result<&'static str, String> {
             }
         }
         return Ok("would_retire");
+    }
+    // A failed barrier is the filing a cancel still reaches, in
+    // `failed/` or a dated archive and even beside a processed copy,
+    // so the dry run mustn't call it too late. An inflight copy beside
+    // it may already have typed, and a released filing beside a
+    // processed copy holds nothing.
+    let copies = queue::failed_barrier_copies_for(&directories, id);
+    if !copies.is_empty() && !in_state(MessageState::Cancelled) {
+        if let [(path, _)] = present.as_slice() {
+            load_artifact(path, id)?;
+        }
+        if in_state(MessageState::Inflight) {
+            return Ok("inflight");
+        }
+        let unreleased = copies.iter().any(|barrier| {
+            !barrier
+                .document
+                .get(queue::DELIVERY_ORDER_RELEASED_AT)
+                .is_some_and(serde_json::Value::is_number)
+        });
+        if unreleased || !in_state(MessageState::Processed) {
+            return Ok("would_retire");
+        }
     }
     Ok(match present.as_slice() {
         [] => "unknown",
@@ -882,6 +907,48 @@ mod tests {
         assert_eq!(all.len(), 1, "{all:#?}");
         assert_eq!(all[0].outcome, "retired");
         assert!(pending_entries(&root).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dry_run_calls_a_failed_barrier_would_retire_as_the_real_run_does() {
+        let barrier = r#"{"id":"teach","text":"teaching","queued_at":1,"delivery_order":{"kind":"barrier","sequence":0},"possibly_submitted":true}"#;
+        for (phases, dry, real) in [
+            (vec!["failed"], "would_retire", "retired"),
+            (vec!["failed-archive-2026-12-16"], "would_retire", "retired"),
+            (
+                vec!["processed", "failed-archive-2026-12-16"],
+                "would_retire",
+                "retired",
+            ),
+            (vec!["inflight", "failed"], "inflight", "inflight"),
+        ] {
+            let root = temp_queue();
+            for phase in &phases {
+                write_body(&root, phase, "teach", barrier);
+            }
+            assert_eq!(
+                named(&root, "teach", true).unwrap()[0].outcome,
+                dry,
+                "{phases:?}"
+            );
+            assert_eq!(
+                named(&root, "teach", false).unwrap()[0].outcome,
+                real,
+                "{phases:?}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        // A released filing beside a processed copy holds nothing.
+        let root = temp_queue();
+        write_body(
+            &root,
+            "failed",
+            "teach",
+            r#"{"id":"teach","text":"teaching","queued_at":1,"delivery_order":{"kind":"barrier","sequence":0},"delivery_order_released_at":1.0}"#,
+        );
+        write_body(&root, "processed", "teach", barrier);
+        assert_eq!(named(&root, "teach", true).unwrap()[0].outcome, "too_late");
         let _ = fs::remove_dir_all(&root);
     }
 }

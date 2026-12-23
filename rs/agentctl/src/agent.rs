@@ -3397,6 +3397,14 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         Ok((queue_lock, true))
     };
     let mut queue_lock = take_queue_lock(lock_runtime)?;
+    // The work a standing barrier holds takes its pending-bound
+    // exemption before anything below can settle that barrier —
+    // recovery, a tombstone, expiry, transcript proof, or this drain
+    // typing the teaching and then stopping at a limit or a blocked
+    // pane. Priority and limited drains come through here too, so the
+    // backlog they skip is stamped exactly as the backlog a full
+    // drain would have typed.
+    agent_queue::queue::record_delivery_order_holds(&directories)?;
     let mut delivered = Vec::new();
     // An item a previous process may have typed goes back to pending as
     // stranded before anything is quarantined: this drain presses Enter on
@@ -3649,9 +3657,11 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             // or not its slash has typed. The raw slash filing above keeps
             // its precedence, since a command typing may have reached must
             // file possibly-submitted rather than be relabelled untyped. A
-            // held prompt isn't written back, because its hold is a fact
-            // about the queue rather than a pass it failed, and the next
-            // drain derives it again. A malformed head files invalid here,
+            // held prompt isn't written back here, because its hold is a
+            // fact about the queue rather than a pass it failed; the one
+            // durable part, its pending-bound exemption, was stamped
+            // before this drain could settle the barrier. A malformed
+            // head files invalid here,
             // at its own turn, and then keeps holding the queue from
             // `failed/` until an operator requeues or cancels it.
             match delivery_order_gate(&directories, &filename_id, &document) {
@@ -5593,8 +5603,17 @@ pub(crate) enum ExistingId {
     Pending,
     /// A drain is typing it now.
     Inflight,
-    /// Filed failed, with its record.
-    Failed(Map<String, Value>),
+    /// Filed failed, with the file that holds the filing and its
+    /// record. The path travels with the document because an
+    /// acknowledged barrier sits in a dated archive, and a recheck
+    /// that wrote `failed/` from the identifier alone would leave
+    /// the archived copy holding beside whatever the recheck made.
+    Failed {
+        /// `failed/<id>.json`, or the dated archive copy.
+        path: PathBuf,
+        /// The filing as read from `path`.
+        document: Map<String, Value>,
+    },
     /// Set aside untyped, with its record.
     Cancelled(Map<String, Value>),
 }
@@ -5611,7 +5630,7 @@ pub(crate) fn existing_id(root: &Path, message_id: &str) -> AgentResult<Option<E
         return Ok(
             agent_queue::queue::archived_failed(&directories, message_id)
                 .filter(|(_, document)| barrier_rank(document, message_id).is_some())
-                .map(|(_, document)| ExistingId::Failed(document)),
+                .map(|(path, document)| ExistingId::Failed { path, document }),
         );
     };
     let filename = format!("{message_id}.json");
@@ -5622,7 +5641,10 @@ pub(crate) fn existing_id(root: &Path, message_id: &str) -> AgentResult<Option<E
         MessageState::Processed => ExistingId::Delivered,
         MessageState::Pending => ExistingId::Pending,
         MessageState::Inflight => ExistingId::Inflight,
-        MessageState::Failed => ExistingId::Failed(load(&directories.failed)?),
+        MessageState::Failed => ExistingId::Failed {
+            path: directories.failed.join(&filename),
+            document: load(&directories.failed)?,
+        },
         MessageState::Cancelled => ExistingId::Cancelled(load(&directories.cancelled)?),
     }))
 }
@@ -5680,6 +5702,24 @@ pub(crate) fn delivered_result(message_id: &str) -> QueueResult {
     }
 }
 
+/// Whether this filing reached the queue's delivery-attempt bound:
+/// an `out_of_attempts:` filing, or a possibly-submitted one whose
+/// recorded attempts reached the default bound. A never-typed filing
+/// at the same count — blocked passes, a malformed order — isn't one,
+/// because nothing of it was typed and a resend stays safe.
+fn attempt_bound_filing(document: &Map<String, Value>) -> bool {
+    document
+        .get("delivery_error")
+        .and_then(Value::as_str)
+        .is_some_and(agent_queue::text::is_out_of_attempts)
+        || (document.get("possibly_submitted") == Some(&Value::Bool(true))
+            && document
+                .get("delivery_attempts")
+                .or_else(|| document.get("tui_delivery_attempts"))
+                .and_then(Value::as_u64)
+                .is_some_and(|attempts| attempts >= DEFAULT_MAX_ATTEMPTS))
+}
+
 /// Recheck a failed filing's arrival evidence (#2874/#2875): the harness transcript first,
 /// then the filing's own input stamps and one look at the target's composer now. Returns
 /// the transcript proof when it proves delivery, else the three-state verdict: only
@@ -5690,7 +5730,11 @@ pub(crate) fn delivered_result(message_id: &str) -> QueueResult {
 /// verdict needs, so a computed proven-not stands down to unproven — positive
 /// wrong-pane evidence (a peer newly showing the prompt) is arrival evidence and
 /// still decides — and a two-state proven verdict is never talked down by a later
-/// unreadable composer.
+/// unreadable composer. An attempt-bound filing never qualifies for a
+/// requeue either: transcript proof can still reclassify it delivered
+/// and a composer holding the prompt still proves arrival, but no
+/// later look proves non-arrival, because earlier attempts may have
+/// typed what the latest look can't see.
 pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
     client: &A,
     info: &AgentPaneInfo,
@@ -5759,6 +5803,29 @@ pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
         probable_misroute,
         recipient_changed,
     );
+    // An attempt-bound filing's proven-not would be the same kind of
+    // assumption, wrong-pane evidence included: the look above judges
+    // the latest attempt, and an earlier one may have typed what has
+    // since scrolled away or what the baseline already counted. A
+    // recorded legacy proven verdict still wins below, and transcript
+    // proof above still reclassifies, so only the requeue is barred.
+    if attempt_bound_filing(document)
+        && reach.verdict == agent_queue::queue::ReachedTarget::ProvenNot
+        && !(agent_queue::queue::ReachedTarget::is_legacy(document)
+            && agent_queue::queue::ReachedTarget::from_document(document)
+                == Some(agent_queue::queue::ReachedTarget::Proven))
+    {
+        let mut barred = Reach::unproven(format!(
+            "this filing reached the delivery-attempt bound, so a later look cannot \
+             prove non-arrival: earlier attempts may have typed; {}",
+            reach.evidence
+        ));
+        barred.reached_other = reach.reached_other;
+        barred.written = reach.written;
+        barred.typing_began = reach.typing_began;
+        barred.legacy = agent_queue::queue::ReachedTarget::is_legacy(document);
+        return (None, barred);
+    }
     // A legacy filing's proven-not would be an assumption, not a proof: its drain
     // stamped what it typed to the binary standard whose `no` also covered unproven
     // cases (or stamped nothing at all). Arrival can still be proved above and by the
@@ -5817,6 +5884,7 @@ pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
 pub(crate) fn requeue_failed_id(
     root: &Path,
     message_id: &str,
+    filing: &Path,
     runtime: &dyn AgentRuntime,
 ) -> AgentResult<()> {
     let directories = QueueDirectories::new(root);
@@ -5827,13 +5895,11 @@ pub(crate) fn requeue_failed_id(
         &waiter,
     )?;
     let filename = format!("{message_id}.json");
-    let failed_path = if directories.failed.join(&filename).is_file() {
-        directories.failed.join(&filename)
-    } else {
-        agent_queue::queue::archived_failed(&directories, message_id)
-            .map(|(path, _)| path)
-            .unwrap_or_else(|| directories.failed.join(&filename))
-    };
+    // The caller names the filing it rechecked, archive included:
+    // deriving `failed/` from the identifier here could move a
+    // different copy and leave the rechecked one holding.
+    let failed_path = filing.to_owned();
+    agent_queue::queue::record_delivery_order_holds(&directories)?;
     let mut document = load_message(&failed_path)?;
     // #2838, weighed before the stamps below are cleared: a slash command
     // typing may have reached is never requeued, whatever verdict a caller
@@ -5842,6 +5908,14 @@ pub(crate) fn requeue_failed_id(
         return Err(AgentError::delivery(format!(
             "message {message_id} is a raw slash command typing may already have reached; \
              it will not be requeued or typed again (#2838)"
+        )));
+    }
+    // Defence in depth beside the recheck: an attempt-bound filing
+    // never qualifies, whatever verdict a caller brought.
+    if attempt_bound_filing(&document) {
+        return Err(AgentError::delivery(format!(
+            "message {message_id} reached the delivery-attempt bound, so it will not be \
+             requeued: earlier attempts may have typed, and its failed filing stands"
         )));
     }
     for field in [
@@ -5916,6 +5990,7 @@ pub(crate) fn requeue_failed_id(
 pub(crate) fn reclassify_failed_delivered(
     root: &Path,
     message_id: &str,
+    filing: &Path,
     proof: &str,
     pane: &str,
     runtime: &dyn AgentRuntime,
@@ -5926,25 +6001,29 @@ pub(crate) fn reclassify_failed_delivered(
         agent_queue::queue::directory_identity(root)?,
         &waiter,
     )?;
-    reclassify_failed_delivered_locked(root, message_id, proof, pane)
+    reclassify_failed_delivered_locked(root, message_id, filing, proof, pane)
 }
 
 /// [`reclassify_failed_delivered`] with the queue's delivery lock already held.
 fn reclassify_failed_delivered_locked(
     root: &Path,
     message_id: &str,
+    filing: &Path,
     proof: &str,
     pane: &str,
 ) -> AgentResult<bool> {
     let directories = QueueDirectories::new(root);
     let filename = format!("{message_id}.json");
-    let failed_path = if directories.failed.join(&filename).is_file() {
-        directories.failed.join(&filename)
-    } else if let Some((path, _)) = agent_queue::queue::archived_failed(&directories, message_id) {
-        path
-    } else {
+    if !filing.is_file() {
         return Ok(false);
-    };
+    }
+    // The filing the caller proved, never a same-id copy derived
+    // from the identifier: moving the wrong copy would leave the
+    // proved archived barrier holding beside a processed record.
+    // The work it held takes its exemption first, since proof can
+    // release a queue without any drain running.
+    let failed_path = filing.to_owned();
+    agent_queue::queue::record_delivery_order_holds(&directories)?;
     let mut document = load_message(&failed_path)?;
     if document.contains_key("raw_slash") {
         // #2838: a transcript never reclassifies a slash command.
@@ -5983,8 +6062,8 @@ pub(crate) fn reclassify_unproven<A: AgentApi + ?Sized>(
         info,
         root,
         runtime,
-        |root, identifier, proof, pane| {
-            reclassify_failed_delivered(root, identifier, proof, pane, runtime)
+        |root, identifier, filing, proof, pane| {
+            reclassify_failed_delivered(root, identifier, filing, proof, pane, runtime)
         },
     )
 }
@@ -6002,8 +6081,8 @@ fn reclassify_unproven_locked<A: AgentApi + ?Sized>(
         info,
         root,
         runtime,
-        |root, identifier, proof, pane| {
-            reclassify_failed_delivered_locked(root, identifier, proof, pane)
+        |root, identifier, filing, proof, pane| {
+            reclassify_failed_delivered_locked(root, identifier, filing, proof, pane)
         },
     )
 }
@@ -6013,7 +6092,7 @@ fn reclassify_unproven_with<A: AgentApi + ?Sized>(
     info: &AgentPaneInfo,
     root: &Path,
     runtime: &dyn AgentRuntime,
-    reclassify: impl Fn(&Path, &str, &str, &str) -> AgentResult<bool>,
+    reclassify: impl Fn(&Path, &str, &Path, &str, &str) -> AgentResult<bool>,
 ) -> Vec<String> {
     let directories = QueueDirectories::new(root);
     let mut paths = agent_queue::queue::json_paths(&directories.failed).unwrap_or_default();
@@ -6037,7 +6116,7 @@ fn reclassify_unproven_with<A: AgentApi + ?Sized>(
         };
         let (proof, _) = arrival_recheck(client, info, &document, runtime);
         if let Some(proof) = proof {
-            if reclassify(root, &identifier, &proof, &info.pane_id).unwrap_or(false) {
+            if reclassify(root, &identifier, &path, &proof, &info.pane_id).unwrap_or(false) {
                 reclassified.push(identifier);
             }
         }
@@ -6355,8 +6434,8 @@ fn answer_existing_queue_only(
             still_queued: true,
             blocked_id: None,
         })),
-        ExistingId::Failed(document) => {
-            Err(failed_existing_error(root, message_id, &document, None))
+        ExistingId::Failed { path, document } => {
+            Err(failed_existing_error(&path, message_id, &document, None))
         }
         ExistingId::Cancelled(document) => {
             Err(cancelled_existing_error(root, message_id, &document))
@@ -6392,7 +6471,7 @@ fn cancelled_existing_error(
 /// The error answering a same-id resend of a failed filing that stays filed: the filing's
 /// verdict and resend decision, with the recheck's evidence when one ran. Types nothing.
 pub(crate) fn failed_existing_error(
-    root: &Path,
+    filing: &Path,
     message_id: &str,
     document: &Map<String, Value>,
     recheck: Option<&Reach>,
@@ -6430,16 +6509,16 @@ pub(crate) fn failed_existing_error(
     AgentError::PossiblySubmitted(UndeliveredMessage {
         message: format!(
             "message {message_id} was already filed failed: {detail}; {decision}{}; it is \
-             retained under {}/failed and nothing new was typed",
+             retained under {} and nothing new was typed",
             if evidence.is_empty() {
                 String::new()
             } else {
                 format!(" ({evidence})")
             },
-            root.display()
+            filing.parent().unwrap_or(filing).display()
         ),
         message_id: message_id.to_owned(),
-        artifact: root.join("failed").join(format!("{message_id}.json")),
+        artifact: filing.to_owned(),
         still_queued: false,
         blocked_id: None,
     })
@@ -6489,12 +6568,12 @@ fn answer_existing_id<A: AgentApi + ?Sized>(
         ExistingId::Cancelled(document) => {
             Err(cancelled_existing_error(root, message_id, &document))
         }
-        ExistingId::Failed(document) => {
+        ExistingId::Failed { path, document } => {
             // The recheck needs the target as it is now; a target that cannot be resolved
             // cannot prove non-arrival, so the filing stands and is answered as filed.
             let Ok(info) = resolve_target_with_runtime(client, target, runtime) else {
                 return Err(failed_existing_error(
-                    root,
+                    &path,
                     message_id,
                     &document,
                     Some(&Reach::unproven(
@@ -6505,13 +6584,20 @@ fn answer_existing_id<A: AgentApi + ?Sized>(
             };
             let (proof, reach) = arrival_recheck(client, &info, &document, runtime);
             if let Some(proof) = proof {
-                reclassify_failed_delivered(root, message_id, &proof, &info.pane_id, runtime)?;
+                reclassify_failed_delivered(
+                    root,
+                    message_id,
+                    &path,
+                    &proof,
+                    &info.pane_id,
+                    runtime,
+                )?;
                 return Ok(delivered_result(message_id));
             }
             if reach.verdict == agent_queue::queue::ReachedTarget::ProvenNot {
                 // Proven non-arrival: the same id goes back to pending and this send drains
                 // it, so the prompt is typed once, under the id its sender already holds.
-                requeue_failed_id(root, message_id, runtime)?;
+                requeue_failed_id(root, message_id, &path, runtime)?;
                 let result = drain_with_runtime_binding(
                     client,
                     target,
@@ -6523,16 +6609,18 @@ fn answer_existing_id<A: AgentApi + ?Sized>(
                 )?;
                 return send_outcome(root, message_id.to_owned(), result);
             }
-            // Record the recheck's verdict on the filing when it decides more than the
-            // filing recorded, so the receipt and the sender's notice quote it.
+            // Record the recheck's verdict on the filing it read when it
+            // decides more than the filing recorded, so the receipt and
+            // the sender's notice quote it. The archive copy is that
+            // filing for an acknowledged barrier; writing `failed/`
+            // instead would duplicate it and leave the archive holding.
             if agent_queue::queue::ReachedTarget::from_document(&document) != Some(reach.verdict) {
-                let failed_path = root.join("failed").join(format!("{message_id}.json"));
                 let mut updated = document.clone();
                 reach.record(&mut updated, &info.pane_id);
-                let _ = atomic_json(&failed_path, &Value::Object(updated));
+                let _ = atomic_json(&path, &Value::Object(updated));
             }
             Err(failed_existing_error(
-                root,
+                &path,
                 message_id,
                 &document,
                 Some(&reach),
@@ -7342,9 +7430,13 @@ fn expire_pending_locked(
     bound: Duration,
     now_millis: u64,
 ) -> AgentResult<Vec<String>> {
+    // A standalone expiry pass records the hold itself, as a drain
+    // does before it can settle the barrier.
+    agent_queue::queue::record_delivery_order_holds(directories)?;
     let mut expired = Vec::new();
+    let mut settled: Option<Option<f64>> = None;
     for path in pending_in_queue_order(directories)? {
-        let Ok(document) = load_message(&path) else {
+        let Ok(mut document) = load_message(&path) else {
             continue;
         };
         if ever_typed(&document) {
@@ -7359,14 +7451,17 @@ fn expire_pending_locked(
         let detail = match own {
             Some((_, detail)) => Some(detail),
             // The pending bound never ends an ordering item, or work a
-            // barrier holds. A paused or long-blocked lane would otherwise
-            // lose its teaching after the bound and then drain its queue
-            // untaught, which is the failure the order exists to prevent,
-            // and a failed barrier can hold carried work for as long as an
-            // operator takes to answer it. An item's own not_after above
-            // still ends it, because that deadline was its writer's
-            // explicit word.
+            // barrier holds or has held. A paused or long-blocked lane
+            // would otherwise lose its teaching after the bound and then
+            // drain its queue untaught, which is the failure the order
+            // exists to prevent, and a failed barrier can hold carried
+            // work for as long as an operator takes to answer it. The
+            // held stamp is what survives the barrier, so cancelling it
+            // can't expire the work it was meant to release. An item's
+            // own not_after above still ends it, because that deadline
+            // was its writer's explicit word.
             None if document.contains_key(agent_queue::queue::DELIVERY_ORDER)
+                || agent_queue::queue::delivery_order_held(&document)
                 || matches!(
                     delivery_order_gate(directories, &identifier, &document),
                     OrderGate::Held(_)
@@ -7387,6 +7482,29 @@ fn expire_pending_locked(
                     )
                 }),
         };
+        // A barrier that settled under a build that wrote no held stamp
+        // still held this work, and its settled artifact says when.
+        // Only work the bound would set aside pays for that scan, and
+        // the stamp lands now so later passes and receipts agree.
+        if detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with("pending_expiry:"))
+        {
+            let queued_at = document.get("queued_at").and_then(Value::as_f64);
+            let latest = *settled
+                .get_or_insert_with(|| agent_queue::queue::latest_settled_barrier(directories));
+            if queued_at
+                .zip(latest)
+                .is_some_and(|(queued_at, settled_at)| queued_at <= settled_at)
+            {
+                document.insert(
+                    agent_queue::queue::DELIVERY_ORDER_HELD_AT.to_owned(),
+                    json!(now_millis as f64 / 1000.0),
+                );
+                atomic_json(&path, &Value::Object(document))?;
+                continue;
+            }
+        }
         if let Some(detail) = detail {
             expired.push(agent_queue::queue::set_aside(
                 root,
@@ -7419,6 +7537,25 @@ pub const RECEIPT_UNKNOWN: i32 = 1;
 /// document and its exit status ([`RECEIPT_IN_TRANSIT`], [`RECEIPT_FAILED`],
 /// [`RECEIPT_SET_ASIDE`], [`RECEIPT_UNKNOWN`], or 0 for delivered).
 pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
+    receipt_bounded(root, message_id, true)
+}
+
+/// [`receipt`] for a queue no pane drain expires: the headless
+/// wrapper honours an item's own `not_after`, but it doesn't enforce
+/// the registry's pending bound, so an ordinary pending item there
+/// has no deadline to promise beyond a valid `not_after`.
+pub(crate) fn receipt_without_pending_bound(
+    root: &Path,
+    message_id: &str,
+) -> AgentResult<(Value, i32)> {
+    receipt_bounded(root, message_id, false)
+}
+
+fn receipt_bounded(
+    root: &Path,
+    message_id: &str,
+    pending_bound: bool,
+) -> AgentResult<(Value, i32)> {
     agent_queue::queue::validate_message_id(message_id)?;
     let filename = format!("{message_id}.json");
     let directories = QueueDirectories::new(root);
@@ -7433,8 +7570,12 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
         }
         if found.is_none() {
             // An acknowledged failure (`agentctl failed ack`) moved to a dated archive.
+            // The archives are sorted, as Python sorts them and as
+            // `failed_directories` does, so a duplicated id answers
+            // from the same copy in both editions rather than from
+            // whatever order the directory happened to read in.
             found = fs::read_dir(root).ok().and_then(|entries| {
-                entries
+                let mut archives: Vec<PathBuf> = entries
                     .flatten()
                     .filter(|entry| {
                         entry
@@ -7443,6 +7584,10 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
                             .starts_with("failed-archive-")
                     })
                     .map(|entry| entry.path().join(&filename))
+                    .collect();
+                archives.sort();
+                archives
+                    .into_iter()
                     .find(|path| path.is_file())
                     .map(|path| (QueueMessageState::Failed, path, true))
             });
@@ -7474,21 +7619,25 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
         "recipient_token": text_field("recipient_token"),
     });
     // When a pending prompt ends: its own not_after, else the registry's pending bound
-    // from its queued_at. The registry is the queue's grandparent's parent
-    // (`<registry>/agents/<name>/queue`); a bare queue root keeps the default bound.
-    let deadline = document
+    // from its queued_at, where a drain enforces that bound at all. The registry is the
+    // queue's grandparent's parent (`<registry>/agents/<name>/queue`); a bare queue root
+    // keeps the default bound.
+    let writer_bound = document
         .get(agent_queue::queue::NOT_AFTER)
         .and_then(Value::as_u64)
-        .map(|millis| millis as f64 / 1000.0)
-        .or_else(|| {
-            let queued_at = document.get("queued_at").and_then(Value::as_f64)?;
-            let bound = root
-                .ancestors()
-                .nth(3)
-                .map(|registry| crate::profiles::pending_expiry(registry).0)
-                .unwrap_or(crate::profiles::DEFAULT_PENDING_EXPIRY);
-            Some(queued_at + bound.as_secs_f64())
-        });
+        .map(|millis| millis as f64 / 1000.0);
+    let deadline = writer_bound.or_else(|| {
+        if !pending_bound {
+            return None;
+        }
+        let queued_at = document.get("queued_at").and_then(Value::as_f64)?;
+        let bound = root
+            .ancestors()
+            .nth(3)
+            .map(|registry| crate::profiles::pending_expiry(registry).0)
+            .unwrap_or(crate::profiles::DEFAULT_PENDING_EXPIRY);
+        Some(queued_at + bound.as_secs_f64())
+    });
     let code = match state {
         QueueMessageState::Pending => {
             // A gated prompt is held, not pending: the next drain won't
@@ -7504,20 +7653,20 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
                 .cloned()
                 .unwrap_or(Value::Null);
             receipt["queued_at"] = document.get("queued_at").cloned().unwrap_or(Value::Null);
-            receipt["deadline"] = json!(
-                if document.contains_key(agent_queue::queue::DELIVERY_ORDER) || gate.is_some() {
+            receipt["deadline"] =
+                json!(if document.contains_key(agent_queue::queue::DELIVERY_ORDER)
+                    || gate.is_some()
+                    || agent_queue::queue::delivery_order_held(&document)
+                {
                     // The pending bound never ends an ordering item or work
-                    // a barrier holds, so neither has a deadline to promise
+                    // a barrier holds or has held, so neither has a
+                    // deadline to promise
                     // except a valid `not_after` on ordinary held work. Writers can't
                     // set one on an ordering item, so that shape there is a hand edit.
-                    document
-                        .get(agent_queue::queue::NOT_AFTER)
-                        .and_then(Value::as_u64)
-                        .map(|millis| millis as f64 / 1000.0)
+                    writer_bound
                 } else {
                     deadline
-                }
-            );
+                });
             receipt["resend"] = json!(if gate.is_some() {
                 "no: it is held untyped by a delivery order, and a drain types it when \
                  that order allows; the reason names what has to change first"
@@ -7529,7 +7678,16 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
         QueueMessageState::Inflight => {
             receipt["state"] = json!("inflight");
             receipt["queued_at"] = document.get("queued_at").cloned().unwrap_or(Value::Null);
-            receipt["deadline"] = json!(deadline);
+            // An ordering item's exemption doesn't end when a drain
+            // claims it, so an in-flight barrier carries no bound
+            // the pending one wouldn't have promised it either.
+            receipt["deadline"] = json!(
+                if document.contains_key(agent_queue::queue::DELIVERY_ORDER) {
+                    writer_bound
+                } else {
+                    deadline
+                }
+            );
             receipt["resend"] = json!("no: a drain is typing it now");
             RECEIPT_IN_TRANSIT
         }

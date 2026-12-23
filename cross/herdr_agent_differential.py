@@ -2098,6 +2098,11 @@ def _queue_snapshot(root: Path, queue: str) -> dict[str, object]:
                     "stranded_at",
                 ):
                     value.pop(key, None)
+                # When a barrier first held an item is a clock reading,
+                # but its presence is the pending-bound exemption both
+                # editions owe, so only the reading is masked.
+                if isinstance(value.get("delivery_order_held_at"), (int, float)):
+                    value["delivery_order_held_at"] = "<HELD>"
                 # The recipient generation token is minted per start (a
                 # uuid in one edition, a timestamp-pid in the other), so its
                 # marker can never agree across roots; presence and marker

@@ -999,6 +999,55 @@ fn a_gone_slot_refuses_a_turnover_before_a_journal_or_a_stop() {
 }
 
 #[test]
+fn a_switch_journal_refuses_a_turnover_before_a_journal_or_a_stop() {
+    // No switch journal should stand beside a headless record, and
+    // turnover mustn't be the verb that walks past one if a record
+    // ever carries both.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    let restarts = manager.registry.join(".restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    agent::atomic_json(
+        &restarts.join(format!("{}.json", record.token)),
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "lead",
+            "token": record.token, "phase": "handoff", "session": "fresh",
+            "harness_switch": {"from": "muse", "harness": "claude",
+                               "profile": "claude-fast", "session": "fresh"},
+        }),
+    )
+    .unwrap();
+    let options = crate::subagents::headless::TurnoverOptions {
+        handoff_timeout: Duration::from_secs(1),
+        wait: Duration::from_secs(1),
+        interrupt: false,
+        handoff_file: None,
+        no_ask: true,
+        abort: false,
+    };
+    let error = manager
+        .turnover_headless("lead", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert!(error.contains("instead of a turnover"), "{error}");
+    assert!(
+        !crate::lineage::turnover_path(&manager.registry, "lead").exists(),
+        "a turnover journal stands"
+    );
+}
+
+#[test]
 fn a_stop_rejudges_a_slot_its_wrapper_could_have_respawned_into() {
     // #3328 review: a clean verdict beside a live wrapper means the
     // harness stood in restart backoff, and the backoff can end while

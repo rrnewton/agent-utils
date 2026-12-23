@@ -4052,6 +4052,37 @@ fn recover_agent<A: ManagedApi + ?Sized>(
                        `agentctl status` and stop or start it by hand"});
     }
     if lifecycle.as_deref() == Some("launch_failed") {
+        // This row is judged before the revive plan, which is where
+        // every other row meets the journal fence. A real promote
+        // refuses a pinned record itself, but a dry run promised
+        // the promote anyway, with nothing in the row about the
+        // handoff the lane still owed. A pending revive beside a
+        // restart journal isn't an exception here or anywhere
+        // else: only the operation that owns that restart journal
+        // may finish the revive under it, and promote owns
+        // nothing. The strict journal set decides whether
+        // anything stands, malformed journals included; the
+        // switch wording then names the rerun and its inspected
+        // escape where a switch or replace is what stands.
+        match manager.pending_journal_names() {
+            Ok(names) if names.contains(name) => {
+                let reason =
+                    match manager.switch_journal_refusal_for(name, "promoting it in a restore") {
+                        Ok(Some(reason)) => reason,
+                        Ok(None) => format!(
+                            "promote refused: {name:?} carries a pending revive, rename, or \
+                         restart journal, which pins its exact record bytes; rerun that \
+                         operation to finish it first; nothing was changed"
+                        ),
+                        Err(error) => error.to_string(),
+                    };
+                return json!({"name": name, "action": "refused", "reason": reason});
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return json!({"name": name, "action": "refused", "reason": error.to_string()});
+            }
+        }
         if options.dry_run {
             return json!({"name": name, "action": "promote", "dry_run": true});
         }
@@ -4157,7 +4188,15 @@ fn recover_agent<A: ManagedApi + ?Sized>(
             "name": name, "action": "revive-fresh", "dry_run": true, "reason": unresumable,
         }),
         "revive" | "recover" if options.dry_run => {
-            json!({"name": name, "action": "revive", "dry_run": true})
+            // A pending revive beside a restart journal blocks in
+            // the plan itself, since only that journal's owner may
+            // finish it; whatever notes a plan that does revive
+            // carries still belong in the row.
+            let mut row = json!({"name": name, "action": "revive", "dry_run": true});
+            if let Some(notes) = plan.get("notes") {
+                row["notes"] = notes.clone();
+            }
+            row
         }
         "revive" if unresumable.is_some() => {
             let reason = unresumable.unwrap_or_default();
@@ -4194,6 +4233,9 @@ fn recover_agent<A: ManagedApi + ?Sized>(
                         "orientation": result.get("orientation").cloned().unwrap_or(Value::Null),
                         "orientation_gap": result.get("orientation_gap").cloned().unwrap_or(Value::Null),
                         "queued_drain_error": result.get("queued_drain_error").cloned().unwrap_or(Value::Null),
+                        // Whatever notes the revive itself carried,
+                        // by name, rather than a clean row over them.
+                        "notes": result.get("notes").cloned().unwrap_or_else(|| json!([])),
                     });
                     // Finishing a journal is what amends the debt
                     // beside it, and an amendment that couldn't run
@@ -4225,6 +4267,13 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     // when the answer was owed, with the rebind remedy in it.
     if !settled_debts.is_empty() && row.get("revive_debts").is_none() {
         row["revive_debts"] = json!(settled_debts);
+    }
+    // A blocked plan's notes name the handoff its journal still
+    // owes, and the refused row is what restore's reader sees.
+    if row.get("notes").is_none() {
+        if let Some(notes) = plan.get("notes") {
+            row["notes"] = notes.clone();
+        }
     }
     if let Some(carried) = plan.get("carried_edge") {
         row["carried_edge"] = carried.clone();

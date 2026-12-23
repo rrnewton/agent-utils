@@ -231,6 +231,11 @@ DELIVERY_ORDER = "delivery_order"
 #: Fields an operator's cancel of a failed barrier records on the filing.
 DELIVERY_ORDER_RELEASED_AT = "delivery_order_released_at"
 DELIVERY_ORDER_RELEASE_REASON = "delivery_order_release_reason"
+#: When a drainer first recorded a barrier holding this ordinary item.
+#: The stamp is the item's durable exemption from the pending bound,
+#: so releasing the barrier can't expire work whose receipt had
+#: promised no deadline.
+DELIVERY_ORDER_HELD_AT = "delivery_order_held_at"
 
 
 @dataclass(frozen=True)
@@ -465,6 +470,92 @@ def _holding_failed_barriers(
     return holding
 
 
+def _delivery_order_held(document: dict[str, object]) -> bool:
+    """Whether a barrier has been recorded holding this item.
+
+    Only a number is a stamp, as in Rust: a hand-written string
+    mustn't become an exemption only one edition keeps.
+    """
+    held = document.get(DELIVERY_ORDER_HELD_AT)
+    return isinstance(held, (int, float)) and not isinstance(held, bool)
+
+
+def _record_delivery_order_holds(
+    root: str, max_artifact_bytes: int | None = None,
+) -> list[str]:
+    """Stamp the pending work a standing barrier holds, under the lock.
+
+    An ordinary item is held exactly when some barrier stands, because
+    the gate ranks every barrier ahead of it, so this needs no per-item
+    gate. Drainers call it before recovery, expiry or typing can settle
+    the barrier, since the exemption has to be durable before the hold
+    it answers can end.
+    """
+    standing = _standing_items(root, max_artifact_bytes=max_artifact_bytes)
+    if not any(_barrier_rank(item.document, item.id) is not None for item in standing) \
+            and not _holding_failed_barriers(root, max_artifact_bytes=max_artifact_bytes):
+        return []
+    stamped = []
+    for item in standing:
+        if item.phase != "pending" or DELIVERY_ORDER in item.document \
+                or _delivery_order_held(item.document):
+            continue
+        item.document[DELIVERY_ORDER_HELD_AT] = time.time()
+        _atomic_json(item.path, item.document, max_artifact_bytes=max_artifact_bytes)
+        stamped.append(item.id)
+    return stamped
+
+
+def _latest_settled_barrier(
+    root: str, max_artifact_bytes: int | None = None,
+) -> float | None:
+    """When the latest barrier in this queue settled, if one records it.
+
+    Expiry asks this only for work it would otherwise set aside, so a
+    queue whose barrier settled under a build that wrote no held stamp
+    still keeps the work that barrier held.
+    """
+    latest: float | None = None
+
+    def note(value: object) -> None:
+        nonlocal latest
+        if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and math.isfinite(value):
+            latest = float(value) if latest is None else max(latest, float(value))
+
+    def readable(directory: str) -> list[tuple[str, dict[str, object]]]:
+        found: list[tuple[str, dict[str, object]]] = []
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            return found
+        for name in names:
+            if not name.endswith(".json") or _MESSAGE_ID.fullmatch(name[:-5]) is None:
+                continue
+            try:
+                found.append((name[:-5], _load(
+                    os.path.join(directory, name), max_artifact_bytes=max_artifact_bytes)))
+            except (AgentDeliveryError, OSError):
+                continue
+        return found
+
+    for phase, field in (("processed", "confirmed_at"), ("cancelled", "cancelled_at")):
+        for identifier, document in readable(os.path.join(root, phase)):
+            if _barrier_rank(document, identifier) is not None:
+                note(document.get(field))
+    for directory in _failed_directories(root):
+        for identifier, document in readable(directory):
+            if _barrier_rank(document, identifier) is None:
+                continue
+            note(document.get(DELIVERY_ORDER_RELEASED_AT))
+            try:
+                note(_load(os.path.join(root, "cancel", f"{identifier}.json"),
+                           max_artifact_bytes=max_artifact_bytes).get("cancelled_at"))
+            except (AgentDeliveryError, OSError):
+                continue
+    return latest
+
+
 def _archived_failed(
     root: str, message_id: str, max_artifact_bytes: int | None = None,
 ) -> tuple[str, dict[str, object]] | None:
@@ -674,6 +765,7 @@ _UPDATE_ENVELOPE: dict[str, object] = {
     "reached_legacy": True,
     "typing_began": True,
     "delivery_pane": "x" * 255,
+    DELIVERY_ORDER_HELD_AT: _LONGEST_JSON_FLOAT,
     "blocked_reason": "recipient_refused",
     "blocked_passes": 100000,
     "blocked_screen": "f" * 64,
@@ -2101,11 +2193,11 @@ def _enqueue_kind(
 
 
 def _answer_existing_queue_only(
-    root: str, message_id: str, existing: tuple[str, dict[str, object] | None], *,
+    root: str, message_id: str, existing: tuple[str, dict[str, object] | None, str], *,
     max_artifact_bytes: int | None,
 ) -> QueueResult:
     """The queue-only answer for a same-id resend: the existing state (#2874)."""
-    state, document = existing
+    state, document, filing = existing
     if state == "delivered":
         return QueueResult(message_id, (message_id,), (), (), None, "delivered")
     if state == "pending":
@@ -2125,7 +2217,7 @@ def _answer_existing_queue_only(
             f"it is retained under {root}/cancelled and nothing new was queued"
         )
     assert document is not None
-    raise _failed_existing_error(root, message_id, document, None, max_artifact_bytes)
+    raise _failed_existing_error(filing, message_id, document, None, max_artifact_bytes)
 
 
 def queue_only(
@@ -3872,6 +3964,21 @@ def _reached_pane(
     )
 
 
+def _attempt_bound_filing(document: dict[str, object]) -> bool:
+    """Whether this filing reached the queue's delivery-attempt bound.
+
+    An ``out_of_attempts:`` filing, or a possibly-submitted one whose
+    recorded attempts reached the default bound. A never-typed filing
+    at the same count isn't one, because a resend of it stays safe.
+    """
+    error = document.get("delivery_error")
+    if isinstance(error, str) and error.startswith("out_of_attempts:"):
+        return True
+    attempts = document.get("delivery_attempts", document.get("tui_delivery_attempts"))
+    return (document.get("possibly_submitted") is True
+            and type(attempts) is int and attempts >= DEFAULT_MAX_ATTEMPTS)
+
+
 def arrival_recheck(
     client: HerdrClient, info: AgentPaneInfo, document: dict[str, object],
     *, probable_misroute: bool | None = None, screen_proof_allowed: bool = True,
@@ -3915,7 +4022,11 @@ def _arrival_recheck(
     but never non-arrival from absence: a computed ``proven_not`` stands
     down to ``unproven`` unless positive wrong-pane evidence (a peer newly
     showing the prompt) decides it, and a proven verdict on such a record
-    is never talked down by a later unreadable composer.
+    is never talked down by a later unreadable composer. An attempt-bound
+    filing never qualifies for a requeue either: transcript proof can
+    still reclassify it and a composer holding the prompt still proves
+    arrival, but no later look proves non-arrival, because earlier
+    attempts may have typed what the latest look can't see.
 
     The screen proof is pane-level evidence, so it never overrides a
     probable-misroute verdict: the prompt showing in the pane does not say
@@ -3964,6 +4075,16 @@ def _arrival_recheck(
     # that reclassifies (the Rust edition's harness-transcript proof likewise).
     if verdict == REACHED_PROVEN:
         return None, verdict, evidence
+    if _attempt_bound_filing(document) and verdict == REACHED_PROVEN_NOT \
+            and not (_is_legacy_reach(document)
+                     and reached_target_of(document) == REACHED_PROVEN):
+        # The look above judges the latest attempt, wrong-pane evidence
+        # included, and an earlier one may have typed what has since
+        # scrolled away or what the baseline already counted.
+        return None, REACHED_UNPROVEN, (
+            "this filing reached the delivery-attempt bound, so a later look cannot "
+            "prove non-arrival: earlier attempts may have typed; " + evidence
+        )
     if _is_legacy_reach(document) and (probable_misroute or not recipient_changed):
         if reached_target_of(document) == REACHED_PROVEN:
             recorded_evidence = str(document.get("reached_pane_evidence") or "")
@@ -4083,8 +4204,14 @@ def _phase_paths(root: str, message_id: str) -> list[tuple[str, str]]:
 
 def existing_id(
     root: str, message_id: str, *, max_artifact_bytes: int | None = None,
-) -> tuple[str, dict[str, object] | None] | None:
-    """Where an explicit id already stands: ``(state, document)`` or ``None`` (#2874)."""
+) -> tuple[str, dict[str, object] | None, str] | None:
+    """Where an explicit id already stands: ``(state, document, path)`` or ``None``.
+
+    The path travels with the document because an acknowledged barrier
+    sits in a dated archive, and a recheck that wrote ``failed/`` from
+    the identifier alone would leave the archived copy holding beside
+    whatever the recheck made (#2874).
+    """
     if _MESSAGE_ID.fullmatch(message_id) is None:
         raise AgentDeliveryError(
             "message id must be 1-255 ASCII letters, digits, dots, underscores, or hyphens "
@@ -4096,10 +4223,10 @@ def existing_id(
         # resend answers that filing rather than queue a second teaching.
         archived = _archived_failed(root, message_id, max_artifact_bytes)
         if archived is not None and _barrier_rank(archived[1], message_id) is not None:
-            return "failed", archived[1]
+            return "failed", archived[1], archived[0]
         return None
     state, path = found[0]
-    return state, _load(path, max_artifact_bytes=max_artifact_bytes)
+    return state, _load(path, max_artifact_bytes=max_artifact_bytes), path
 
 
 def id_still_queued(root: str, message_id: str) -> bool:
@@ -4291,11 +4418,13 @@ def receipt_document(
             "blocked_passes": document.get("blocked_passes"),
             "queued_at": queued_at,
             # The pending bound never ends an ordering item or work a
-            # barrier holds, so neither has a deadline to promise
-            # except a valid not_after on ordinary held work. Writers can't
-            # set one on an ordering item, so that shape there is a hand edit.
+            # barrier holds or has held, so neither has a deadline to
+            # promise except a valid not_after on ordinary held work.
+            # Writers can't set one on an ordering item, so that shape
+            # there is a hand edit.
             "deadline": (not_after / 1000.0 if not_after is not None else None)
-            if DELIVERY_ORDER in document or gate is not None else deadline,
+            if DELIVERY_ORDER in document or gate is not None
+            or _delivery_order_held(document) else deadline,
             "resend": ("no: it is held untyped by a delivery order, and a drain types "
                        "it when that order allows; the reason names what has to "
                        "change first" if gate is not None
@@ -4304,7 +4433,12 @@ def receipt_document(
         return receipt, RECEIPT_IN_TRANSIT
     if state == "inflight":
         receipt.update({
-            "state": "inflight", "queued_at": queued_at, "deadline": deadline,
+            "state": "inflight", "queued_at": queued_at,
+            # An ordering item's exemption doesn't end when a drain
+            # claims it, so an in-flight barrier carries no bound
+            # the pending one wouldn't have promised it either.
+            "deadline": (not_after / 1000.0 if not_after is not None else None)
+            if DELIVERY_ORDER in document else deadline,
             "resend": "no: a drain is typing it now",
         })
         return receipt, RECEIPT_IN_TRANSIT
@@ -4376,18 +4510,17 @@ def receipt_document(
 
 
 def requeue_failed_id(
-    root: str, message_id: str, *, max_artifact_bytes: int | None = None,
+    root: str, message_id: str, filing: str, *, max_artifact_bytes: int | None = None,
 ) -> None:
     """Move a failed filing back to a pending lane under its same id (#2874).
 
     Only a same-id resend whose recheck proved non-arrival calls this. The caller
     holds the queue's delivery lock (the send paths serialize explicit ids).
     """
-    failed_path = os.path.join(root, "failed", f"{message_id}.json")
-    if not os.path.isfile(failed_path):
-        archived = _archived_failed(root, message_id, max_artifact_bytes)
-        if archived is not None:
-            failed_path = archived[0]
+    # The caller names the filing it rechecked, archive included:
+    # deriving failed/ from the identifier could move a different copy.
+    failed_path = filing
+    _record_delivery_order_holds(root, max_artifact_bytes)
     document = _load(failed_path, max_artifact_bytes=max_artifact_bytes)
     if "raw_slash" in document:
         # #2838, defence in depth beside arrival_recheck: stripping a typed
@@ -4396,6 +4529,13 @@ def requeue_failed_id(
         raise AgentDeliveryError(
             f"message {message_id} is a raw_slash command only the Rust edition "
             "may recheck or requeue; its failed filing stands"
+        )
+    # Defence in depth beside the recheck: an attempt-bound filing
+    # never qualifies, whatever verdict a caller brought.
+    if _attempt_bound_filing(document):
+        raise AgentDeliveryError(
+            f"message {message_id} reached the delivery-attempt bound, so it will not "
+            "be requeued: earlier attempts may have typed, and its failed filing stands"
         )
     for field in (
         "possibly_submitted", "delivery_error", "delivery_failed_at", "probable_misroute",
@@ -4435,16 +4575,17 @@ def requeue_failed_id(
 
 
 def reclassify_failed_delivered(
-    root: str, message_id: str, proof: str, pane: str, *,
+    root: str, message_id: str, filing: str, proof: str, pane: str, *,
     max_artifact_bytes: int | None = None,
 ) -> bool:
     """Reclassify a failed filing as delivered on transcript proof (#2875)."""
-    failed_path = os.path.join(root, "failed", f"{message_id}.json")
-    if not os.path.isfile(failed_path):
-        archived = _archived_failed(root, message_id, max_artifact_bytes)
-        if archived is None:
-            return False
-        failed_path = archived[0]
+    if not os.path.isfile(filing):
+        return False
+    # The filing the caller proved, never a same-id copy derived from
+    # the identifier. The work it held takes its exemption first, since
+    # proof can release a queue without any drain running.
+    failed_path = filing
+    _record_delivery_order_holds(root, max_artifact_bytes)
     document = _load(failed_path, max_artifact_bytes=max_artifact_bytes)
     if "raw_slash" in document:
         return False  # #2838: an echo never reclassifies a bare slash command
@@ -4498,7 +4639,7 @@ def reclassify_unproven(
             # it never aborts the drain that asked.
             continue
         if proof and reclassify_failed_delivered(
-            root, name[:-5], proof, info.pane_id, max_artifact_bytes=max_artifact_bytes,
+            root, name[:-5], path, proof, info.pane_id, max_artifact_bytes=max_artifact_bytes,
         ):
             reclassified.append(name[:-5])
     return reclassified
@@ -4735,7 +4876,10 @@ def expire_pending(
 
     The caller holds the queue's delivery lock. Returns the identifiers set aside.
     """
+    _record_delivery_order_holds(root, max_artifact_bytes)
     expired: list[str] = []
+    settled: float | None = None
+    settled_read = False
     cancelled = os.path.join(root, "cancelled")
     for lane in ("inbox", "inbox.v2"):
         lane_path = os.path.join(root, lane)
@@ -4756,13 +4900,16 @@ def expire_pending(
                     detail = "expired: not_after passed; never typed"
             queued_at = document.get("queued_at")
             # The pending bound never ends an ordering item, or work a
-            # barrier holds: a paused or long-blocked lane would otherwise
-            # lose its teaching after the bound and then drain its queue
-            # untaught, and a failed barrier can hold carried work for as
-            # long as an operator takes to answer it. An item's own
+            # barrier holds or has held: a paused or long-blocked lane
+            # would otherwise lose its teaching after the bound and then
+            # drain its queue untaught, and a failed barrier can hold
+            # carried work for as long as an operator takes to answer it.
+            # The held stamp survives the barrier, so cancelling it can't
+            # expire the work it was meant to release. An item's own
             # not_after above still ends it, because that deadline was its
             # writer's explicit word.
             if (detail is None and DELIVERY_ORDER not in document
+                    and not _delivery_order_held(document)
                     and _delivery_order_gate(
                         root, name[:-5], document, max_artifact_bytes).kind != "held"
                     and isinstance(queued_at, (int, float))
@@ -4775,6 +4922,17 @@ def expire_pending(
                     )
             if detail is None:
                 continue
+            if detail.startswith("pending_expiry:"):
+                # A barrier that settled under a build that wrote no held
+                # stamp still held this work, and its artifact says when.
+                if not settled_read:
+                    settled = _latest_settled_barrier(root, max_artifact_bytes)
+                    settled_read = True
+                if settled is not None and isinstance(queued_at, (int, float)) \
+                        and float(queued_at) <= settled:
+                    document[DELIVERY_ORDER_HELD_AT] = now_seconds
+                    _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+                    continue
             os.makedirs(cancelled, mode=0o700, exist_ok=True)
             _validate_private_directory(cancelled, "queue state directory", tighten=True)
             document["delivery_state"] = "cancelled"
@@ -5298,11 +5456,11 @@ def _file_out_of_attempts(
 ) -> None:
     """File an item at the queue's attempt bound, as the Rust edition does.
 
-    The reach verdict comes from the stamps its earlier attempts left, so
-    a same-id recheck can still decide a requeue. Filing a barrier is safe
-    only because the gate ranks it in ``failed/``: retaining it pending at
-    the bound, as this edition used to, left the operator no way out but
-    cancel, since only a failed item can be requeued.
+    The reach verdict comes from the stamps its earlier attempts left.
+    The filing never qualifies for a requeue, because an earlier attempt
+    may have typed what a later look can't see; transcript proof can
+    still reclassify it, and cancel releases a barrier it holds. Filing
+    a barrier is safe only because the gate ranks it in ``failed/``.
     """
     typing_began = any(field in document for field in
                        ("typing_began", "paste_started_at", *_WRITTEN_STAMPS))
@@ -5517,6 +5675,11 @@ def _drain(
             # can mistake that committed prompt for an unsafe hardlink.
             with atomic_write_recovery(policy):
                 pass
+        # The work a standing barrier holds takes its pending-bound
+        # exemption before recovery, expiry, proof or typing can settle
+        # that barrier, as in Rust. This drain already refused the
+        # lanes it doesn't honour, so no inbox.v2 copy is written here.
+        _record_delivery_order_holds(root, max_artifact_bytes)
         quarantined.extend(_recover_inflight(inflight, failed, max_artifact_bytes=max_artifact_bytes))
         # Prompts past the pending bound end set aside untyped before this drain
         # types anything (#2874), and a filing the transcript now proves delivered
@@ -6410,13 +6573,13 @@ def drain_queued(
 
 def _answer_existing_id(
     client: HerdrClient, target: Target, root: str, message_id: str,
-    existing: tuple[str, dict[str, object] | None], *,
+    existing: tuple[str, dict[str, object] | None, str], *,
     drain_kwargs: dict[str, object], max_artifact_bytes: int | None,
 ) -> QueueResult:
     """Answer a send naming an existing explicit id (#2874): its definite state,
     typing nothing new. Pending drains its one queued copy; a failed filing is
     rechecked and requeued under the same id only on proven non-arrival."""
-    state, document = existing
+    state, document, filing = existing
     if state == "delivered":
         return QueueResult(message_id, (message_id,), (), (), None, "delivered")
     if state == "pending":
@@ -6448,13 +6611,13 @@ def _answer_existing_id(
                 max_artifact_bytes,
             ),
             message_id=message_id,
-            artifact=os.path.join(root, "failed", f"{message_id}.json"),
+            artifact=filing,
         )
     try:
         info = resolve_target(client, target)
     except (AgentDeliveryError, HerdrUnavailable):
         raise _failed_existing_error(
-            root, message_id, document,
+            filing, message_id, document,
             (REACHED_UNPROVEN,
              "the target could not be resolved to recheck arrival, so the filing "
              "stands unrequeued"),
@@ -6462,10 +6625,10 @@ def _answer_existing_id(
     proof, verdict, evidence = arrival_recheck(client, info, document)
     if proof:
         reclassify_failed_delivered(
-            root, message_id, proof, info.pane_id, max_artifact_bytes=max_artifact_bytes)
+            root, message_id, filing, proof, info.pane_id, max_artifact_bytes=max_artifact_bytes)
         return QueueResult(message_id, (message_id,), (), (), None, "delivered")
     if verdict == REACHED_PROVEN_NOT:
-        requeue_failed_id(root, message_id, max_artifact_bytes=max_artifact_bytes)
+        requeue_failed_id(root, message_id, filing, max_artifact_bytes=max_artifact_bytes)
         result = drain(client, target, root, **drain_kwargs)  # type: ignore[arg-type]
         return _send_outcome(root, message_id, result, max_artifact_bytes=max_artifact_bytes)
     if reached_target_of(document) != verdict:
@@ -6473,16 +6636,15 @@ def _answer_existing_id(
         _record_reach(updated, verdict, evidence, info.pane_id,
                       reached_other=_fresh_peer_in(str(document.get("delivery_error") or "")),
                       typing_began=True, legacy=_is_legacy_reach(document))
-        _atomic_json(
-            os.path.join(root, "failed", f"{message_id}.json"), updated,
-            max_artifact_bytes=max_artifact_bytes,
-        )
+        # The filing the recheck read: writing failed/ for an archived
+        # barrier would duplicate it and leave the archive holding.
+        _atomic_json(filing, updated, max_artifact_bytes=max_artifact_bytes)
     raise _failed_existing_error(
-        root, message_id, document, (verdict, evidence), max_artifact_bytes)
+        filing, message_id, document, (verdict, evidence), max_artifact_bytes)
 
 
 def _failed_existing_error(
-    root: str, message_id: str, document: dict[str, object],
+    filing: str, message_id: str, document: dict[str, object],
     recheck: tuple[str, str] | None, max_artifact_bytes: int | None,
 ) -> AgentPossiblySubmitted:
     """The error answering a same-id resend of a filing that stays filed (#2874)."""
@@ -6512,11 +6674,11 @@ def _failed_existing_error(
         _bounded_error(
             f"message {message_id} was already filed failed: {detail}; {decision}"
             + (f" ({evidence})" if evidence else "")
-            + f"; it is retained under {root}/failed and nothing new was typed",
+            + f"; it is retained under {os.path.dirname(filing)} and nothing new was typed",
             max_artifact_bytes,
         ),
         message_id=message_id,
-        artifact=os.path.join(root, "failed", f"{message_id}.json"),
+        artifact=filing,
     )
 
 

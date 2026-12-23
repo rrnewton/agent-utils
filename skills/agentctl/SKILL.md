@@ -97,8 +97,13 @@ Use the installed command as the authority:
   `reached_pane`: `yes` never resend, `no` resend under the same id, `unproven` resend under
   the same id only to recheck arrival, since there's no requeue verb and only proven non-arrival
   requeues, while transcript proof reclassifies a filing delivered) or set aside. A failed
-  teaching barrier keeps holding its queue, archived or not, and `agentctl adv delivery cancel
-  NAME ID` in the Rust edition is the escape; the watcher tells you once if
+  teaching barrier keeps holding its queue, archived or not and beside any other copy, an
+  attempt-bound filing never requeues, and `agentctl adv delivery cancel
+  NAME ID` in the Rust edition is the escape. Work a barrier has held keeps its pending-bound
+  exemption after the release, so cancelling won't expire the backlog behind it. A standing
+  switch or replace journal fences restart, bare revive, restore and `revive --all` by name;
+  inspect the pane and rerun that switch with `--orientation-inspected` or that replace with
+  `--brief-inspected`, which covers the pair and closes settled filings only. The watcher tells you once if
   it is filed failed (#2874 agentctl-send-pending-no-recipient). Where `watch-agents` runs, send
   no completion message at all (#3014 agentctl-notice-digest): your verdict, reply, and handoff
   are the report, with the idle episode as backstop; still send for a question, or when no

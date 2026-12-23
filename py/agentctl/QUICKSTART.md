@@ -76,7 +76,11 @@ while keeping their terminals available for direct inspection.
    one stays filed rather than being retyped, archived barriers included,
    so a failed teaching still holds its queue until an operator cancels
    it with `agentctl adv delivery cancel NAME ID` — only one edition has
-   that verb, and `agentctl userguide` says which:
+   that verb, and `agentctl userguide` says which. A lane with a standing
+   switch or replace journal won't revive this way at all, live or dead:
+   the plan is blocked and names the rerun that finishes its handoff, with
+   the inspected escape for a teaching or brief an operator already
+   answered, and that rerun is what brings a dead lane back:
 
    ```sh
    agentctl revive reviewer --dry-run

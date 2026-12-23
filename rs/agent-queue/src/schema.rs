@@ -506,6 +506,12 @@ pub struct QueueItem {
     /// Why the operator released a failed barrier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_order_release_reason: Option<String>,
+    /// Unix seconds when a drainer first recorded a barrier holding
+    /// this ordinary item. The stamp exempts it from the pending bound
+    /// for good, so releasing the barrier can't expire work whose
+    /// receipt promised no deadline; its own `not_after` still ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_order_held_at: Option<f64>,
     /// Why the item was set aside, when it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<CancelReason>,
@@ -581,6 +587,7 @@ impl QueueItem {
             delivery_order: None,
             delivery_order_released_at: None,
             delivery_order_release_reason: None,
+            delivery_order_held_at: None,
             cancel_reason: None,
             cancel_detail: None,
             cancelled_at: None,

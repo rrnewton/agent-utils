@@ -48,21 +48,23 @@ MAX_MARKER_BYTES = 64
 DEFAULT_MARKERS: tuple[str, str] = ("DONE:", "BLOCKED:")
 
 
-#: Unicode's ``Default_Ignorable_Code_Point`` ranges, spelled out
-#: because neither edition's standard library exposes the property
-#: and the rule has to mean the same bytes in both.
-_DEFAULT_IGNORABLE: tuple[tuple[int, int], ...] = (
+#: Unicode's ``Default_Ignorable_Code_Point`` ranges, plus the
+#: interlinear-annotation format characters U+FFF9-U+FFFB that
+#: Unicode leaves out of them, spelled out because neither edition's
+#: standard library exposes the property and the rule has to mean
+#: the same bytes in both.
+_RENDERED_AWAY: tuple[tuple[int, int], ...] = (
     (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C),
     (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
     (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F),
     (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
-    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFB), (0x1BCA0, 0x1BCA3),
     (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
 )
 
 
-def _default_ignorable(character: str) -> bool:
-    return any(low <= ord(character) <= high for low, high in _DEFAULT_IGNORABLE)
+def _rendered_away(character: str) -> bool:
+    return any(low <= ord(character) <= high for low, high in _RENDERED_AWAY)
 
 
 def validate_markers(words: Sequence[str]) -> str | None:
@@ -75,11 +77,12 @@ def validate_markers(words: Sequence[str]) -> str | None:
     text while a watcher would keep the raw bytes -- it escapes
     control and direction characters, and it types U+2028 and
     U+2029 as a line feed, so an interior separator would teach one
-    word across two lines. Default-ignorable characters go the same
-    way, since a screen may render them away. So: 1 to 16 markers,
-    no duplicates, each 1 to 64 bytes with no leading or trailing
-    whitespace, no control, direction, line-separator or
-    default-ignorable character anywhere (tabs and newlines
+    word across two lines. Default-ignorable and
+    interlinear-annotation characters go the same way, since a screen
+    may render them away. So: 1 to 16 markers, no duplicates, each 1
+    to 64 bytes with no leading or trailing whitespace, no control,
+    direction, line-separator, default-ignorable or
+    interlinear-annotation character anywhere (tabs and newlines
     included), and a first character that isn't whitespace, ``*``,
     ``_``, ``#``
     or a reply bullet. A marker that's a prefix of another still
@@ -104,9 +107,9 @@ def validate_markers(words: Sequence[str]) -> str | None:
                or "\u202a" <= character <= "\u202e"
                or "\u2066" <= character <= "\u2069"
                or character in "\u2028\u2029"
-               or _default_ignorable(character) for character in marker):
-            return (f"{at} holds a control, direction, line-separator or "
-                    "default-ignorable character")
+               or _rendered_away(character) for character in marker):
+            return (f"{at} holds a control, direction, line-separator, "
+                    "default-ignorable or interlinear-annotation character")
         # The whitespace test is redundant after the trim test above;
         # it stays so this list reads as the whole first-character
         # rule in one place.

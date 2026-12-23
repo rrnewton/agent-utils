@@ -12736,3 +12736,131 @@ fn the_watch_remounts_a_shell_only_lane_with_no_registry_manager() {
         host.commands_with_cwd()
     );
 }
+
+#[test]
+fn restore_refuses_a_lane_whose_switch_handoff_is_still_owed() {
+    // Restore acts on the dry revive plan, so a plan that called
+    // this dead lane revivable would let a boot restore revive it
+    // past its owed handoff, or mark it fresh first when its
+    // conversation looked unresumable. The row names the rerun
+    // that works instead, in a dry run and a real one alike.
+    let fixture = Fixture::new();
+    let record = dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    let restarts = registry.join(".restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    let journal = restarts.join(format!("{}.json", record.token));
+    agent::atomic_json(
+        &journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "lane",
+            "token": record.token, "phase": "handoff", "session": "fresh",
+            "harness_switch": {"from": "muse", "harness": "codex",
+                               "profile": "codex-fast", "session": "fresh"},
+        }),
+    )
+    .unwrap();
+    let owed = fs::read(&journal).unwrap();
+    let host = ScriptedHost::new();
+    let config = config(&fixture, None);
+    for dry_run in [true, false] {
+        let report = restore(
+            &fixture.client,
+            &registry,
+            &host,
+            &config,
+            &RestoreOptions {
+                dry_run,
+                ..options(None)
+            },
+        )
+        .unwrap();
+        let row = agent_row(&report, "lane");
+        assert_eq!(row["action"], "refused", "dry_run={dry_run}: {report}");
+        let reason = row["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains("interrupted harness switch"), "{reason}");
+        assert!(reason.contains("--orientation-inspected"), "{reason}");
+        assert_eq!(fs::read(&journal).unwrap(), owed);
+        let record = fixture.manager().load("lane").unwrap();
+        assert!(
+            !record.extra.contains_key("fresh_revive"),
+            "a restore marked the lane fresh behind its journal"
+        );
+    }
+}
+
+#[test]
+fn restore_refuses_to_promote_a_launch_failed_lane_whose_handoff_is_owed() {
+    // A launch_failed row is the one restore judges before the
+    // revive plan, so the journal fence in that plan never saw it:
+    // a harness promote could prove live came back promoted, with
+    // nothing in the row about the handoff it still owed. Only
+    // finishing a pending revive earns an owed note instead of a
+    // refusal, because it honours the teaching the journal
+    // decided; promote honours nothing, so this row refuses like
+    // every other one, in a dry run and a real one alike.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "lane",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                resume: Some("lane-conversation".to_owned()),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let mut record = fixture.manager().load("lane").unwrap();
+    record.lifecycle = "launch_failed".to_owned();
+    record.error = Some("agent start: timed out waiting for agent startup".to_owned());
+    fixture.manager().save(&record).unwrap();
+    let registry = fixture.root.join("registry");
+    let restarts = registry.join(".restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    let journal = restarts.join(format!("{}.json", record.token));
+    agent::atomic_json(
+        &journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "lane",
+            "token": record.token, "phase": "handoff", "session": "fresh",
+            "harness_switch": {"from": "muse", "harness": "codex",
+                               "profile": "codex-fast", "session": "fresh"},
+        }),
+    )
+    .unwrap();
+    let owed = fs::read(&journal).unwrap();
+    let host = ScriptedHost::new();
+    let config = config(&fixture, None);
+    for dry_run in [true, false] {
+        let report = restore(
+            &fixture.client,
+            &registry,
+            &host,
+            &config,
+            &RestoreOptions {
+                dry_run,
+                ..options(None)
+            },
+        )
+        .unwrap();
+        let row = agent_row(&report, "lane");
+        assert_eq!(row["action"], "refused", "dry_run={dry_run}: {report}");
+        let reason = row["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains("interrupted harness switch"), "{reason}");
+        assert!(reason.contains("--orientation-inspected"), "{reason}");
+        assert_eq!(fs::read(&journal).unwrap(), owed);
+        let after = fixture.manager().load("lane").unwrap();
+        assert_eq!(
+            after.lifecycle, "launch_failed",
+            "a restore promoted the lane behind its journal"
+        );
+        assert_eq!(after.token, record.token);
+    }
+}

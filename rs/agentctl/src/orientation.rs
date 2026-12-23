@@ -30,12 +30,14 @@ pub(crate) fn default_markers() -> Vec<String> {
     vec!["DONE:".to_owned(), "BLOCKED:".to_owned()]
 }
 
-/// Unicode's `Default_Ignorable_Code_Point` set, spelled out
-/// because neither edition's standard library exposes the property
-/// and the rule has to mean the same bytes in both. A screen may
-/// render these away entirely, so a marker holding one would be
-/// taught in one shape and listened for in another.
-fn default_ignorable(character: char) -> bool {
+/// Unicode's `Default_Ignorable_Code_Point` set, plus the
+/// interlinear-annotation format characters U+FFF9-U+FFFB that
+/// Unicode leaves out of it, spelled out because neither edition's
+/// standard library exposes the property and the rule has to mean
+/// the same bytes in both. A screen may render these away entirely,
+/// so a marker holding one would be taught in one shape and
+/// listened for in another.
+fn rendered_away(character: char) -> bool {
     matches!(
         character,
         '\u{ad}' | '\u{34f}' | '\u{61c}'
@@ -48,7 +50,7 @@ fn default_ignorable(character: char) -> bool {
             | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fff8}'
+            | '\u{fff0}'..='\u{fffb}'
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}'
@@ -63,10 +65,11 @@ fn default_ignorable(character: char) -> bool {
 /// would keep the raw bytes — it escapes control and direction
 /// characters, and it types U+2028 and U+2029 as a line feed, so an
 /// interior separator would teach one word across two lines.
-/// Default-ignorable characters go the same way, since a screen may
-/// render them away. So: 1 to 16 markers, no duplicates, each 1 to
-/// 64 bytes with no leading or trailing whitespace, no control,
-/// direction, line-separator or default-ignorable character anywhere
+/// Default-ignorable and interlinear-annotation characters go
+/// the same way, since a screen may render them away. So: 1 to 16
+/// markers, no duplicates, each 1 to 64 bytes with no leading or
+/// trailing whitespace, no control, direction, line-separator,
+/// default-ignorable or interlinear-annotation character anywhere
 /// (tabs and newlines included), and a first character that isn't
 /// whitespace, `*`, `_`, `#` or a reply bullet. A marker
 /// that's a prefix of another still matches, so it isn't refused.
@@ -98,11 +101,11 @@ pub(crate) fn validate_markers(markers: &[String]) -> Result<(), String> {
             character.is_control()
                 || agent_queue::text::is_direction_control(character)
                 || matches!(character, '\u{2028}' | '\u{2029}')
-                || default_ignorable(character)
+                || rendered_away(character)
         }) {
             return Err(format!(
-                "{at} holds a control, direction, line-separator or \
-                 default-ignorable character"
+                "{at} holds a control, direction, line-separator, \
+                 default-ignorable or interlinear-annotation character"
             ));
         }
         // The whitespace test is redundant after the trim test above;
@@ -434,6 +437,11 @@ mod tests {
             words(&["DONE:\u{fe0f}"]),
             words(&["DONE:\u{ad}"]),
             words(&["DONE:\u{e0041}"]),
+            // The interlinear-annotation format characters Unicode
+            // leaves out of that set render away just the same.
+            words(&["DO\u{fff9}NE:"]),
+            words(&["DO\u{fffa}NE:"]),
+            words(&["DO\u{fffb}NE:"]),
             words(&["*DONE:"]),
             words(&["_DONE:"]),
             words(&["#DONE:"]),
@@ -444,6 +452,11 @@ mod tests {
         ] {
             assert!(validate_markers(&bad).is_err(), "{bad:?}");
         }
+        assert_eq!(
+            validate_markers(&words(&["DO\u{fff9}NE:"])).unwrap_err(),
+            "marker 1 holds a control, direction, line-separator, \
+             default-ignorable or interlinear-annotation character"
+        );
     }
 
     #[test]

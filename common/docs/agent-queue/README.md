@@ -43,10 +43,22 @@ means nothing types until transcript proof, a proven non-arrival, or an
 operator's cancel ends the hold. Only barriers join the gate from `failed/`,
 which is why a failed ordinary dependency releases what waited on it.
 Cancelling a failed barrier stamps `delivery_order_released_at` and its reason
-on the filing where it stands rather than moving it, and a tombstone a
-contended cancel leaves is honoured by the gate at once, then settled onto the
-copies by the next Rust drain or wrapper scan. Acknowledging a failure only
-archives it, so it releases nothing.
+on every filing where it stands rather than moving it, and a holding filing
+is released beside any other copy: an archived barrier beside a processed
+copy isn't too late, while a pending or in-flight copy beside it keeps the
+tombstone that stops that copy. A tombstone a contended cancel leaves is
+honoured by the gate at once, then settled onto the copies by the next Rust
+drain or wrapper scan, which removes it unless a live copy still needs it.
+Acknowledging a failure only archives it, so it releases nothing. The crate
+also records what a barrier held: `delivery_order_held_at` on the pending
+ordinary work a standing barrier holds, written before recovery, a tombstone,
+expiry or typing can settle the barrier, and `latest_settled_barrier` for a
+queue whose barrier settled under a build that wrote no stamp. That stamp is
+the item's durable exemption from a pending bound, so releasing the barrier
+can't expire the work it was meant to release; work queued after the release
+keeps its ordinary bound, and an item's own `not_after` still ends it. The
+attempt bound and the arrival recheck aren't the crate's, since they need a
+pane, so the consuming program's guide states which filings may requeue.
 
 The queue item, cancellation tombstone and quarantine sidecar formats are
 defined once by the types in `src/schema.rs`; the JSON Schemas generated

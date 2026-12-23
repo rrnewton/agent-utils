@@ -542,7 +542,7 @@ def parser() -> argparse.ArgumentParser:
         "is new in this edition, and its turn-runner has none, since numbered turns go to its "
         "runner rather than a pane. A whitespace-only brief refuses either way. The verdict words are "
         "done_markers in REGISTRY/settings.json (1 to 16 markers of 1 to 64 bytes each, no "
-        "duplicates, no leading or trailing whitespace, no control, direction, line-separator or default-ignorable character, and no "
+        "duplicates, no leading or trailing whitespace, no control, direction, line-separator, default-ignorable or interlinear-annotation character, and no "
         "first character the verdict parsers strip (whitespace, *, _, # or a reply bullet); with "
         "exactly two the order is finished, then blocked; absent is DONE: and BLOCKED:, and a "
         "present but unusable value is the default whole with a warning)."
@@ -774,14 +774,24 @@ def parser() -> argparse.ArgumentParser:
         "acknowledged archive copy too, until an operator answers it) or the brief it follows, or one "
         "behind an incomplete rename or revive, which wins where both apply, reads held with the reason "
         "named. An ordering item is exempt from the pending bound and blocked-pass filing and writers "
-        "can't give it a not_after, so its deadline is null; ordinary work an order holds is exempt "
-        "from that bound too, though its own not_after still ends it. There's no requeue verb and this "
+        "can't give it a not_after, so its deadline is null in flight any more than pending; ordinary work an order holds is exempt "
+        "from that bound too, though its own not_after still ends it, and work carrying a "
+        "delivery_order_held_at stamp keeps that exemption for good, so its pending deadline "
+        "stays null after the barrier that held it is released too, apart from its own "
+        "not_after. There's no requeue verb and this "
         "edition has no cancel or failed ack either: the Rust edition's `agentctl cancel` always "
-        "releases a failed barrier, while a same-id resend only requeues on proven non-arrival and "
+        "releases a holding failed or archived barrier, a processed copy beside it included, "
+        "keeping the tombstone a live copy still needs, while a same-id resend only requeues on proven non-arrival and "
         "reclassifies it delivered on transcript proof, and acknowledging a filing doesn't release "
         "anything. `agentctl status NAME --message ID` prints "
         "the same document with the same exit status, and a stopped agent's prompts answer from its newest archive "
-        "record. Exit 0 delivered, 75 pending, held or inflight, 76 failed, 65 cancelled, 1 unknown. This edition "
+        "record, where nothing live survives into the receipt: no deadline, no drain typing an in-flight copy now, "
+        "and no cancel or same-id recheck against an agent that no longer exists, only the reach verdict the filing "
+        "recorded. The undelivered document a sender follows here comes from the shared printer, which names the "
+        "recipient only for a typed error with a message id and one statically known target, a start whose brief "
+        "stayed pending included; revive --all and restart --team print no such document, since each agent's failure "
+        "becomes that agent's report row, and this edition has no relationship sends, handover, restore or services "
+        "to describe beside them. Exit 0 delivered, 75 pending, held or inflight, 76 failed, 65 cancelled, 1 unknown. This edition "
         "refuses a harness-wrapper or agentcloud lane by name, because its journal isn't an interactive queue "
         "directory and the Rust agentctl reads it, and it refuses a turn-runner lane differently, since its turns "
         "are numbered and carry no message id; tmux records hold a queue and answer normally.",
@@ -880,6 +890,8 @@ def parser() -> argparse.ArgumentParser:
         help="print the harness-switch plan without changing anything (Rust edition)")
     restart.add_argument("--expected-token", metavar="TOKEN",
         help="exact record generation for a harness-switch plan (Rust edition)")
+    restart.add_argument("--orientation-inspected", action="store_true",
+        help="you inspected the pane after a switch's teaching was cancelled, failed or lost, or its handoff notice was filed cancelled or failed, so an interrupted switch's journal may close; a notice that couldn't be queued at all still keeps the journal, because there's no filing anyone inspected, and so does a pending, held or in-flight item (the Rust edition only; this edition refuses it because it has no harness switch)")
     restart.add_argument("--when-idle", action="store_true",
         help="wait until the agent finishes its turn and is idle with nothing queued, instead of refusing")
     restart.add_argument("--wait-idle", type=_ascii_float, default=3600.0, metavar="SECONDS",
@@ -1153,8 +1165,8 @@ def parser() -> argparse.ArgumentParser:
         "words it may claim, and how to message other agents; an unknown caller gets the same text with blanks "
         "rather than an error, and every record class counts, so a headless coordinator can be named and a cloud "
         "caller gets the cloud paragraph. The verdict words are done_markers in REGISTRY/settings.json (1 to 16 "
-        "markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control, direction, line-separator or default-ignorable "
-        "character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet); with "
+        "markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control, direction, line-separator, default-ignorable or "
+        "interlinear-annotation character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet); with "
         "exactly two the order is finished, then blocked; absent is DONE: and BLOCKED:, and a present but unusable "
         "value is the default whole with a warning). Nothing routine repeats this text: a fresh brief carries it once, "
         "resumed conversations and ordinary sends don't, and this command renders the template from the registry's current settings rather than replaying what a lane taught earlier received. It reads "
@@ -1930,7 +1942,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = sessions.revive(name, dry_run=args.dry_run, expected_token=args.expected_token,
                                      startup_timeout=args.startup_timeout)
         elif args.command == "restart":
-            if args.switch_profile or args.dry_run or args.expected_token:
+            if args.switch_profile or args.dry_run or args.expected_token or args.orientation_inspected:
                 raise ValueError("harness switch is implemented only by the Rust edition; this edition has no same-pane reuse")
             if args.refresh_profile:
                 raise ValueError("--refresh-profile is implemented only by the Rust edition")

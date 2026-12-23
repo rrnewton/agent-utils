@@ -369,10 +369,25 @@ fn a_headless_receipt_names_the_order_holding_it() {
             .contains("wrapper delivers it"),
         "{receipt}"
     );
-    // Ordinary pending work beside it keeps its deadline and wording.
+    // Ordinary pending work beside it carries no deadline either:
+    // the wrapper doesn't enforce the six-hour pane bound the shared
+    // reader used to lend it, though a writer's own not_after is a
+    // bound the wrapper does honour.
     let (receipt, _) = manager.receipt("lead", "brief-1").unwrap();
     assert_eq!(receipt["state"], "pending", "{receipt}");
-    assert!(receipt["deadline"].is_number(), "{receipt}");
+    assert!(receipt["deadline"].is_null(), "{receipt}");
+    fs::create_dir_all(queue.join("inbox.v2")).unwrap();
+    fs::set_permissions(queue.join("inbox.v2"), fs::Permissions::from_mode(0o700)).unwrap();
+    agent::atomic_json(
+        &queue.join("inbox.v2/bounded-1.json"),
+        &json!({"id": "bounded-1", "text": "bounded work",
+                "queued_at": 1_700_000_000.0, "delivery_attempts": 0,
+                "not_after": 1_800_000_000_000u64}),
+    )
+    .unwrap();
+    let (receipt, _) = manager.receipt("lead", "bounded-1").unwrap();
+    assert_eq!(receipt["deadline"], 1_800_000_000.0, "{receipt}");
+    fs::remove_file(queue.join("inbox.v2/bounded-1.json")).unwrap();
 
     // An in-flight barrier holds everything pending, and its own
     // receipt names the recovery that quarantines an unproven one.
@@ -394,6 +409,7 @@ fn a_headless_receipt_names_the_order_holding_it() {
     let (receipt, code) = manager.receipt("lead", "barrier-1").unwrap();
     assert_eq!(code, agent::RECEIPT_IN_TRANSIT, "{receipt}");
     assert_eq!(receipt["state"], "inflight", "{receipt}");
+    assert!(receipt["deadline"].is_null(), "{receipt}");
     assert!(
         receipt["reason"]
             .as_str()
@@ -408,6 +424,50 @@ fn a_headless_receipt_names_the_order_holding_it() {
     assert_eq!(code, 0, "{receipt}");
     assert_eq!(receipt["resend"], "no: it was delivered", "{receipt}");
     assert!(receipt.get("proof").is_none(), "{receipt}");
+}
+
+#[test]
+fn a_journal_hold_over_a_headless_queue_promises_no_pane_bound() {
+    // The journal sentence used to lend ordinary wrapper work the
+    // pane pending bound even after its deadline stopped claiming it.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    let queue = manager.queue("lead").unwrap();
+    plant(&queue, "inbox", "plain-1", 1_700_000_000.0);
+    // A headless rename refuses before it journals, so the journal a
+    // conversion could leave standing is written the way the Python
+    // test writes its own: through the manager's journal writer.
+    let record = manager.load("lead").unwrap();
+    manager
+        .write_rename_journal(&RenameJournal {
+            token: record.token.clone(),
+            old: "lead".to_owned(),
+            new: "chief".to_owned(),
+            adapter: record.adapter.clone(),
+            pane_id: String::new(),
+            tab_id: String::new(),
+            terminal_id: None,
+            workspace_id: None,
+            journal_id: "0".repeat(32),
+            started_at: 1_700_000_000.0,
+            keep_alias_until: None,
+            bindings_action: None,
+            binding_bridges: Vec::new(),
+            bindings_unchecked: Vec::new(),
+            binding_scope: false,
+            binding_targets: None,
+        })
+        .unwrap();
+    let (receipt, code) = manager.receipt("lead", "plain-1").unwrap();
+    assert_eq!(code, agent::RECEIPT_IN_TRANSIT, "{receipt}");
+    assert_eq!(receipt["state"], "held", "{receipt}");
+    assert!(receipt["deadline"].is_null(), "{receipt}");
+    assert_eq!(
+        receipt["resend"],
+        "no: it is held untyped until that completes, then the wrapper \
+         delivers it; the wrapper doesn't enforce the pane pending bound",
+        "{receipt}"
+    );
 }
 
 #[test]

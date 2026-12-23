@@ -3292,6 +3292,14 @@ fn a_failed_barrier_ends_the_headless_pass_until_an_operator_answers_it() {
     .unwrap();
     let mut wrapper = bare_wrapper(&fixture);
     assert!(wrapper.pending().unwrap().is_empty());
+    // The wrapper doesn't enforce the pending bound, but the queue
+    // can change hands, so the scan records the hold as a pane
+    // drain does before anything settles the barrier.
+    assert!(
+        queue::load_message(&directories.inbox_v2.join("owner-1.json"))
+            .unwrap()
+            .contains_key(queue::DELIVERY_ORDER_HELD_AT)
+    );
     assert_eq!(drive_idle(&mut wrapper), None);
     // A contended cancel's tombstone, planted by hand: the scan
     // moves the release onto the filing instead of leaving the
@@ -6207,6 +6215,11 @@ fn a_turn_that_failed_before_it_started_files_its_input_at_once() {
     fixture.enqueue("m1", "NOSPAWN please", json!({}));
     fixture.wait("m1 failed at once", || {
         fixture.state("m1") == Some(queue::MessageState::Failed)
+    });
+    // The filing lands before the event, so wait on the event too:
+    // on a hot machine the state alone can win that race.
+    fixture.wait("turn.completed", || {
+        fixture.has_event("turn.completed", |_| true)
     });
     let completed = fixture.event_data("turn.completed");
     assert_eq!(completed["before_start"], true, "{completed}");

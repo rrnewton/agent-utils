@@ -1116,7 +1116,8 @@ an agent at `agentctl orientation` when it matters.
 The registry owns the verdict words. `done_markers` in
 `REGISTRY/settings.json` holds 1 to 16 markers of 1 to 64 bytes each,
 with no duplicates, no leading or trailing whitespace, no control,
-direction, line-separator or default-ignorable character anywhere, and
+direction, line-separator, default-ignorable or
+interlinear-annotation character anywhere, and
 no first character the verdict parsers strip (whitespace, `*`, `_`,
 `#` or a reply bullet). Those refusals aren't fussiness: a marker a
 parser strips, or one the queue's text rule rewrites on its way to the
@@ -1576,19 +1577,103 @@ pending, in flight and failed, landing in `cancelled/` as `superseded` —
 while the replace brief itself is exempt and a resumed conversation keeps
 the order it had. Work already cancelled keeps its own reason rather than
 taking that one. Paused lanes aren't skipped here either: a restore or
-restart notice for one queues internally behind its barrier. A restart
-journal may go either way on a rerun, since it carries the old token; the
-barrier is the fence, and the note the command prints says so.
+restart notice for one queues internally behind its barrier.
 
-The journal's own standing is stricter than the queue's. A teaching or a
-brief that's pending, cancelled, failed or missing keeps the journal owed,
-while a brief the watcher delivered clears `brief_owed` without
-`--brief-inspected`. Cancelling a failed barrier releases the queue, but a
-replace rerun still needs `--brief-inspected` to close an owed brief,
-because releasing work isn't evidence anyone read it. A carry that fails
-propagates its error with the journal standing in both editions, a Python
-command finishing a Rust journal included.
+A standing switch or replace journal fences every new plan for that
+lane, in every phase and whatever harness the record now names. The
+journal alone decides, because a published switch has already made
+the harnesses equal: the old comparison let a plain restart overwrite
+an owed handoff journal with its own new restart journal and remove
+it on success, and a
+stale sweep delete the copy a bare revive had left under an earlier
+token, since a switch journal carries `token` rather than
+`old_token`. In the Rust edition a plain restart (`restart --team`
+reports the lane failed by name), a bare revive and its dry plan —
+a live lane is blocked there rather than skipped, so `revive --all`
+counts it blocked and restore refuses that row instead of walking
+past it or marking it fresh — a fresh mark (`revive --fresh` and
+restore's fresh start alike), a profile refresh, and planning a new
+switch or replace, `--dry-run` included, all refuse by name. A
+headless record shouldn't carry such a journal, but its revive, its
+plan and a turnover refuse one too if it ever does, with turnover's
+`--abort` staying an escape. The stale sweep won't take the journal
+either. An archived record's dry plan names the fence where the
+record sits, while a real `revive --archived` renames it back first
+on purpose and then refuses, because the rerun it names needs a live
+record to find. Every refusal names that rerun and its inspected
+escape below, so the fence isn't a wedge with hand edits as the only
+way out.
 
+Finishing a pending revive journal beside it is the one exception,
+because that revive honours the teaching the journal decided. Its
+result, its dry plan and the restore row all carry a note saying the
+handoff is still owed, since the notice, the rebind or the rename
+still belongs to the switch or replace rerun. A team shutdown may
+still exit such a lane, and its row carries the same note rather than
+reporting a clean exit over it.
+
+A switch or replace journal's standing is stricter than the queue's,
+and that strictness belongs to those two alone. Without an inspection
+flag, a teaching or a brief that's still pending, cancelled or failed
+when the handoff is judged keeps the journal owed, while a brief the
+watcher delivered clears `brief_owed` on its own. A missing teaching
+owes nothing on its own, because a handoff rerun queues it again
+before it judges anything, and it ensures a missing replace brief
+the same way; what the rerun then judges is the copy it just queued,
+usually still pending. Inspection is the escape for the settled
+filings, and only for those:
+
+- A switch takes `--orientation-inspected`, as in `agentctl restart
+  NAME --switch-profile PROFILE --expected-token TOKEN
+  --orientation-inspected`. The flag needs `--switch-profile` and
+  conflicts with `--dry-run`. It covers a teaching judged failed,
+  cancelled or unknown, and a handoff notice filed failed or
+  cancelled; the result keeps `orientation.inspected: true`, so a
+  closed journal doesn't read as a taught lane. A notice that couldn't
+  be queued at all still keeps the journal, because there's no filing
+  anyone inspected.
+- A replace's `--brief-inspected` covers the teaching and the brief
+  together, which matters most for an older build's replace, whose brief
+  needed a separate teaching in front of it, since either filing
+  alone used to keep the journal owed with no escape for the teaching
+  half. It covers a brief failed, cancelled or missing from every
+  queue, beside the settled teaching above.
+
+A pending, held or in-flight teaching or brief keeps the journal
+either way, flags included, because a drain can still land it and
+inspection isn't a word about work nobody has answered yet. Other
+owed work keeps it too — a slot rebind, a rename, a notice still
+queued — since the flag answers the filings and nothing else.
+Cancelling a failed barrier releases the queue without closing any
+of this, because releasing work isn't evidence anyone read it; inspect
+the pane first, then rerun with the flag.
+
+The rerun also brings back a lane that died after its journal was
+kept, under ordinary revive rules, so a pane that's gone lands in a
+fresh tab rather than failing the switch's reuse promise about a
+launch that already happened. That's what makes a dead lane with an older build's replace journal
+reachable at all: the journal fenced bare revive, restart and restore,
+and the one verb that could touch it used to drain a dead pane and
+keep the journal. A handoff-phase journal never takes the exit path,
+whatever the marker says, and success removes the journal before the
+marker and reports an unlink failure instead of ignoring it, so a
+crash in that window can't make a rerun exit the live lane.
+
+Python has neither verb, so its half of this is refusing clearly. Its
+bare revive plan and `revive --all` report the lane blocked, its
+restart refuses before the session checks, and every one of those
+words names the Rust rerun and its inspected escape rather than
+telling you to rerun something this edition will only refuse again.
+It also refuses `--orientation-inspected` itself, as it refuses
+`--switch-profile` and `replace`. Finishing a pending revive journal
+still works there, with the owed-handoff note in the result and the
+plan. A plain restart isn't held to any of this once no switch
+journal stands: its own journal stands under the old token, the next
+restart's stale sweep would delete it whatever the teaching did, and
+the restart deletes it either way once the relaunch is done, noting
+an undelivered teaching and leaving the barrier as the fence. A carry
+that fails propagates its error with the journal standing in both
+editions, a Python command finishing a Rust journal included.
 Before a rerun writes internal work, it judges what's already standing.
 Only an exact pending, in-flight or processed copy counts as done, beside
 one an operator cancelled or released; a failed, expired, wrong-lane or
@@ -1605,7 +1690,9 @@ replacement. If a launch was interrupted before usable process and terminal
 anchors were saved, recovery remains blocked and identifies the retained
 candidate record and terminal for inspection. `--dry-run` does not change
 records, locks, tabs, or processes. Batch recovery skips live and non-running
-records, continues past blocked names, and exits 75 if any name remains blocked.
+records — a live lane with a standing switch or replace journal is
+blocked instead, as above — continues past blocked names, and exits
+75 if any name remains blocked.
 
 A Rust dry revive is advice from the evidence it could judge without locks,
 not a promise that the real command will launch. Where a row carries
@@ -1696,6 +1783,25 @@ conversation ID chosen in advance (Codex, Muse). The request is written into the
 dead record before the launch, so an interrupted fresh revive finishes on the
 same new conversation, and the revived record no longer carries it. The lineage
 records the step as `fresh` (`agentctl history NAME`).
+
+Python refuses that mark when it didn't journal it. Nothing in its
+revive plan reads `fresh_revive`, so honouring the revive would
+resume the old conversation, and the journal it then wrote carried
+no `fresh` field, which let the finish fall back to the stopped
+record's mark and teach that old conversation as fresh, superseding
+its queue. A new Python plan — a bare revive, its dry plan where the
+lane isn't live, or a restart before its exit — therefore refuses a
+marked record by name and points at the Rust revive, which starts
+the marked conversation. A journal Rust already wrote still finishes
+in Python, because a pending journal never reaches a new plan. The
+mark fallback for a journal with no `fresh` field also needs the
+candidate's agreement in both editions now: an asserted selector
+naming another conversation proves the candidate resumed, so it
+isn't taught, while an older Rust candidate that really did start on
+the mark, and a harness that mints its own ids and asserts nothing,
+still count as fresh. A switch target carries a mark too, and there
+the journal refusal above comes first, since it's the specific word
+about which conversation was decided.
 
 ### Restart a live harness
 
@@ -2048,7 +2154,8 @@ In order, it:
    NAME`. A hold with another reason is never touched. A Claude Code agent (the coordinator included) whose
    conversation cannot be resumed, because its transcript is in none of the
    configuration directories that exist (`$CLAUDE_CONFIG_DIR`, `~/.claude`),
-   does not block the restore: it is revived fresh, as `revive --fresh` does.
+   does not block the restore: it is revived fresh, as `revive --fresh` does,
+   unless a standing switch or replace journal already blocked its plan.
    The restore then says so loudly: the report's row has action `revived-fresh`
    with the reason and a warning, the report lists every such warning under
    `fresh_starts` and prints each one to standard error, the recovery notice
@@ -2075,7 +2182,21 @@ record instead. The desired set is registry-derived by default: with no
 `agents` key in `restore.json`, every record that was running at shutdown is
 restored (the coordinator first), stopped records are reported as skipped, and
 a record whose shutdown liveness cannot be decided (unreadable, unparseable,
-or with no recorded lifecycle) is refused with its evidence. An explicit
+or with no recorded lifecycle) is refused with its evidence. A lane with a
+standing switch or replace journal is refused too, live or dead, because
+its revive plan is blocked rather than skipped and restore acts on that
+plan; the row names the Rust rerun and its inspected escape, which is the
+command that revives such a lane. A `launch_failed` record is the one row
+restore judges before that plan, through `promote`, so restore asks the
+journal fence itself there rather than inheriting it from the plan: a lane
+whose handoff is owed is refused with the same rerun named, in a dry run
+and a real one alike, instead of coming back promoted with nothing said
+about what it still owes. Finishing a pending revive beside the journal is
+the one exception, because it honours the teaching the journal decided and
+promote honours nothing. Where a pending revive journal stands
+beside a lane restore reaches through the plan, restore finishes that
+revive and the row — dry or real — carries the note saying the handoff is
+still owed. An explicit
 `agents` list is an opt-in pin instead: only those agents, plus the
 coordinator, are restored. The report and the coordinator's notice name the
 choice under `desired_state_source` (`registry-derived` or `pinned-list`).
@@ -5992,10 +6113,24 @@ back. A failed or archived barrier is the exception, because it's still
 holding its queue: cancel returns `set_aside`, and the copy stays where it
 was filed, in `failed/` or its `failed-archive-*/` directory, gaining
 `delivery_order_released_at` and `delivery_order_release_reason` rather
-than losing its stamps to a move. Its receipt still says failed. When the
-lock is contended that cancel answers `pending` and leaves the tombstone,
-which the gate honours at once; the next Rust pane drain or wrapper scan
-moves the release onto the copies and removes the tombstone. Just before it
+than losing its stamps to a move. Its receipt still says failed. A holding
+filing is released beside any other copy, too, since older queues may
+already hold that shape — an archived barrier beside the `processed/` copy
+an older resend reclassified used to answer `too_late` and hold for good,
+while a released filing beside a processed copy holds nothing and stays
+`too_late`. A pending or in-flight copy beside the filing keeps its
+tombstone, because the tombstone is what stops that copy, and the filing
+still takes the release, so setting the live copy aside can't let the
+barrier hold again afterwards. Cancel tries the lock without waiting for
+it, and with the lock free it records the held stamp below while the
+barrier still stands. When the lock is contended that cancel answers
+`pending` and leaves the tombstone, which the gate honours at once; the
+next Rust pane drain or wrapper scan moves the release onto every failed
+copy, stamps the work queued by the tombstone's own time, and removes the
+tombstone unless a live copy still needs it. `queue retire --dry-run`
+judges a named failed barrier the same way, as `would_retire` in
+`failed/`, in a dated archive and beside a processed copy, with an
+in-flight copy beside it still reading `inflight`. Just before it
 types each prompt, after moving it to `inflight/`, a drain checks for a
 tombstone and for a passed `not_after`, and moves such an ordinary prompt to
 `cancelled/` instead; a `send` whose prompt was set aside fails with that
@@ -6008,13 +6143,28 @@ again, and an archived barrier holds exactly as it did before. The ack
 doesn't release anything; `agentctl adv delivery cancel` does.
 
 There's no requeue verb, so don't go looking for one. Sending the same id
-again rechecks arrival and requeues only on proven non-arrival. Transcript
-proof reclassifies the filing as delivered instead, which belongs in any
-list of the ways a prompt can end, while a prompt that reached the pane or
-whose arrival can't be proved stays failed. Attempt-bound filings are
-proven or unproven, never proven-not, so a resend can't be promised there;
-the Rust cancel above is the guaranteed escape from a barrier that won't
-clear.
+again rechecks arrival and requeues only on proven non-arrival, and the
+filing the recheck read is the one it writes — its verdict, its requeue,
+its reclassification and its error all name that path, a dated archive
+included. Deriving `failed/` from the identifier alone used to duplicate
+an acknowledged barrier, so transcript proof could leave the archived
+copy holding beside a processed record and a receipt saying delivered.
+Transcript proof reclassifies the filing as delivered instead, which
+belongs in any list of the ways a prompt can end, while a prompt that
+reached the pane or whose arrival can't be proved stays failed.
+
+An attempt-bound filing never qualifies for that requeue, and that's in
+the code now rather than only in these words: the recheck won't return
+proven-not for one, and the requeue itself refuses one as defence in
+depth. Transcript proof can still reclassify it delivered and a composer
+holding the prompt still proves arrival, so those filings are proven or
+unproven, but no later look proves non-arrival, because the look judges
+the latest attempt and an earlier one may have typed what it can't see.
+The bound means an `out_of_attempts:` filing, or a possibly-submitted one
+whose recorded attempts reached the default bound; a never-typed filing
+at the same count — blocked passes, a malformed order — isn't one, since
+nothing of it was typed and a resend stays safe. The Rust cancel above is
+the guaranteed escape from a barrier that won't clear.
 
 The same `agentctl adv delivery cancel NAME ID` withdraws a queued headless
 turn by its queue
@@ -6101,7 +6251,12 @@ inflight,
 failed (with `reached_pane`: `yes`, `no`, or `unproven`) or cancelled.
 A stopped agent's prompts answer from its newest archived generation,
 held copies included: the reason still names the order the copy waited
-on, and the resend advice says no live drain will settle it. The
+on, and the resend advice says no live drain will settle it. Nothing
+else live survives into that receipt either, because nothing could act
+on it — an archived copy carries no deadline, an in-flight one doesn't
+claim a drain is typing it now, and a filed barrier offers neither a
+cancel nor a same-id recheck against an agent that no longer exists,
+only the reach verdict the filing recorded. The
 editions don't read the same lanes, and a refusal says which one can.
 Rust reads interactive queues, headless wrapper queues — a teaching
 waiting on its slash, and everything behind an in-flight barrier, read
@@ -6138,13 +6293,27 @@ delivered rather than failed:
   typed, so sending it again is safe. A prompt's own `--ttl` wins when set.
   A prompt an earlier pass typed (stranded in the composer) is never set
   aside this way, and neither is an ordering item or ordinary work a barrier
-  is holding: a lane that stayed paused or blocked past the bound would
-  otherwise lose its teaching, or the work waiting on it, and then drain
-  what's left untaught. A valid `not_after` on ordinary held work still ends
+  is holding or has held: a lane that stayed paused or blocked past the bound
+  would otherwise lose its teaching, or the work waiting on it, and then
+  drain what's left untaught. That exemption is durable rather than a fact
+  about the current gate. A drainer stamps `delivery_order_held_at` on the
+  pending ordinary work a standing barrier holds before recovery, a
+  tombstone, expiry or typing can settle the barrier, so cancelling it, a
+  priority or limited drain, and a blocked pane after the teaching lands
+  can't let the next drain expire work whose receipt promised no deadline.
+  Work queued after the release was never held and keeps its ordinary
+  bound. A queue whose barrier settled under a build that wrote no stamp
+  still keeps the work it held: expiry asks when the latest barrier settled
+  — delivered, cancelled, or a released filing and its tombstone — only for
+  work it would otherwise set aside, and stamps it then. Only a number is a
+  stamp, as with the release stamp. A valid `not_after` on ordinary held
+  work still ends
   it, because that deadline belongs to the prompt itself. Writers can't set
   one on an ordering item; a hand-edited valid value is a damaged shape, and
   expiry and the receipt still honour it rather than pretending it isn't
-  there.
+  there. It's a pane bound, though: the headless wrapper honours an item's
+  own `not_after` and nothing else, so ordinary pending wrapper work
+  carries no deadline in its receipt rather than this one.
 - `queue_stale_seconds` (default 600): a prompt still pending this long is a
   watch finding, and its registered sender is told once that it is still
   pending, not typed, and why its last attempt stopped.
@@ -6207,13 +6376,17 @@ the wedge looking like backlog.
 
 Ordering items get exemptions, and each one exists so a lane can't lose
 its teaching to a bound meant for ordinary work. The pending bound never
-sets one aside, and it doesn't set aside ordinary work a barrier holds
-either. Blocked passes never file one, because a pane's permanent block
+sets one aside, and it doesn't set aside ordinary work a barrier holds or
+has held either: `delivery_order_held_at`, recorded before anything can
+settle the barrier, is what survives the release, and a pending receipt keeps
+agreeing with it afterwards instead of inventing a deadline the drain
+won't enforce. Blocked passes never file one, because a pane's permanent block
 isn't evidence the teaching should end. Burst pacing passes one without
 spending budget, and one never joins a batch, because a teaching
 combined into a backlog isn't first any more. Their receipts carry no
-deadline, since writers can't set `not_after` on one, and writers put the
-field on an ordinary `inbox/` item, never `inbox.v2/`. That doesn't make
+deadline in flight any more than pending, since writers can't set
+`not_after` on one, and writers put `delivery_order` on an ordinary
+`inbox/` item, never `inbox.v2/`. That doesn't make
 the queue Python's to drain, though: once a carried queue holds
 `inbox.v2/` work, Python won't drain it at all, teaching included, and
 everything stays pending for a Rust drainer.
@@ -6239,14 +6412,38 @@ types it, so resending it under a new id would deliver it twice. `resend` says
 the decision in words, and the `receipt` command follows the prompt.
 
 That document isn't a send's alone, but it isn't every command's either,
-and the narrower rule is worth knowing before a script depends on it. A
-command names the recipient only when a typed undelivered error carries a
-message id and the command has one statically known target: a start whose
-brief stayed pending, say, prints `agent`, `pane`, `recipient` and
-`receipt` beside the brief's id in both editions. Relationship sends keep
-the sparse form, and so do `revive --all`, `restart --team`, handover,
-restore, services, the compatibility commands and id-less lock waits,
-because none of them has the one prompt and one target the document needs.
+and the narrower rule is worth knowing before a script depends on it. The
+shared printer names the recipient only when a typed undelivered error
+carries a message id and the command has one statically known target: a
+start whose brief stayed pending, say, prints `agent`, `pane`,
+`recipient` and `receipt` beside the brief's id in both editions.
+
+Relationship sends don't go through that printer, because only the send
+itself knows whom it resolved, and it names them. `send --to-manager`
+(Rust edition only) prints the resolved `agent`, and `pane` where one
+is known, with a
+`receipt` command whenever the prompt didn't end delivered; a typed
+undelivered error carries the `recipient` object, while a document the
+send returned — delivered, or pending under `--queue-only` — replaces it
+with the recipient's name alone, beside `to_manager` and
+`via_coordinator`. `send --to-children` names each child it queued or
+typed for in that child's `deliveries` entry, receipt included where one
+is owed, but a child whose delivery errored gets only `agent` and
+`error` there, with no message id or receipt to follow. Where every
+child errored there's no summary at all: the first error stands, and a
+typed undelivered one prints the sparse document, since the shared
+printer never learned which child it was for.
+
+The batch commands don't print the document in either edition.
+`revive --all` and `restart --team` capture each agent's failure into
+that agent's report row as a reason, so a typed outcome inside one
+revival never bubbles up to be named or left sparse. What stays sparse
+is a typed undelivered error that does bubble up with no one target to
+name — a handover, which revives one agent and stops another, restore,
+the services, the compatibility commands, and an id-less lock wait,
+which has no prompt to follow in the first place. Python has no
+relationship sends, handover, restore or services to describe here, so
+its half of this is the shared printer and the two batch reports.
 A single revive or replace usually folds its drains into its own
 report rather than printing this document at all; only a typed outcome
 that bubbles up gets one. Where the pane isn't known the top-level
@@ -6264,7 +6461,8 @@ is a fact about that edition rather than a promise about every old reader.
 A barrier then loses to the carried work beside it, and a slash teaching,
 which queues first on purpose, can type before its `/compact`. The
 exemptions live in the new code too, so an older drainer can also expire a
-teaching at the pending bound or file it after blocked passes, which is
+teaching at the pending bound, expire the work `delivery_order_held_at`
+was stamped to keep, or file a teaching after blocked passes, which is
 worse than typing it late. Cancelling the ordering items first isn't
 equally safe, either: it lets the older drainer type the backlog untaught,
 an older cancel can't release a failed barrier at all, and an older revive
@@ -7732,8 +7930,9 @@ expired, tombstoned, already-retired, or invalid-deadline input moves to
 `cancelled/` under the delivery lock, so it is no head, backlog, or barrier
 and takes no size capacity; consumed approval messages settle first. A
 tombstone a contended cancel left on a failed barrier settles differently,
-since the scan moves that release onto the filing and removes the tombstone
-instead of moving the barrier. This
+since the scan moves that release onto every failed copy, stamps the work
+queued by the tombstone's time, and removes the tombstone unless a live
+copy still needs it, instead of moving the barrier. This
 is filing before scheduling, not a reaper: a held or paused wrapper, or an
 input in flight, defers the filing to the next scheduling scan.
 

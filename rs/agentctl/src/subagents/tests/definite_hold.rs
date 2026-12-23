@@ -170,6 +170,31 @@ fn a_journal_held_barrier_and_an_archived_hold_keep_honest_wording() {
         "{ordinary}"
     );
 
+    // Work a barrier has held keeps the exemption on the item after
+    // the barrier settles, so the journal sentence mustn't bring the
+    // pending bound back for it either.
+    fs::remove_file(queue.join("inbox/teach-1.json")).unwrap();
+    let old = queue.join("inbox/old-1.json");
+    let mut document = agent_queue::queue::load_message(&old).unwrap();
+    document.insert(
+        agent_queue::queue::DELIVERY_ORDER_HELD_AT.to_owned(),
+        json!(1_700_000_100.0),
+    );
+    agent::atomic_json(&old, &Value::Object(document)).unwrap();
+    let (stamped, _) = fixture.manager().receipt("worker", "old-1").unwrap();
+    assert_eq!(stamped["deadline"], Value::Null, "{stamped}");
+    assert_eq!(
+        stamped["resend"],
+        "no: it is held untyped until that completes, and the pending bound won't \
+         set it aside; a drain then delivers it",
+        "{stamped}"
+    );
+    item(
+        "teach-1",
+        "the teaching",
+        json!({"kind": "barrier", "sequence": 0}),
+    );
+
     // Finish the rename, then archive the generation as a stop
     // would leave it: the archived reader judges the queue alone.
     fixture.manager().rename("worker", "reviewer").unwrap();
@@ -196,5 +221,114 @@ fn a_journal_held_barrier_and_an_archived_hold_keep_honest_wording() {
         "yes, if still wanted: the recipient was archived while a delivery order \
          held this copy, so no live drain will settle that order or type it",
         "{archived}"
+    );
+}
+
+#[test]
+fn an_archived_receipt_offers_no_cancel_recheck_or_deadline() {
+    // The Python edition pins these same words. Only pending and held
+    // advice used to be rewritten, so a filed barrier in an archived
+    // queue still offered the cancel verb and a same-id recheck
+    // against an agent that no longer exists, and an in-flight copy
+    // claimed a drain was typing it now.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let registry = fixture.root.join("registry");
+    fs::create_dir_all(registry.join("archive")).unwrap();
+    fs::rename(
+        registry.join("agents/worker"),
+        registry.join("archive/worker-1"),
+    )
+    .unwrap();
+    let queue = registry.join("archive/worker-1/queue");
+    let put = |lane: &str, id: &str, extra: Value| {
+        fs::create_dir_all(queue.join(lane)).unwrap();
+        let mut document = json!({
+            "id": id, "text": "work", "queued_at": 1_700_000_000.0,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        agent::atomic_json(&queue.join(lane).join(format!("{id}.json")), &document).unwrap();
+    };
+    put(
+        "inbox",
+        "plain-1",
+        json!({"not_after": 1_800_000_000_000u64}),
+    );
+    let (pending, _) = fixture.manager().receipt("worker", "plain-1").unwrap();
+    assert_eq!(pending["state"], "pending", "{pending}");
+    assert_eq!(pending["deadline"], Value::Null, "{pending}");
+    put(
+        "inflight",
+        "barrier-1",
+        json!({"delivery_order": {"kind": "barrier", "sequence": 0}}),
+    );
+    put("inflight", "typing-1", json!({}));
+    put(
+        "failed",
+        "teach-1",
+        json!({"delivery_order": {"kind": "barrier", "sequence": 0},
+               "delivery_error": "possibly submitted", "reached_target": "unproven"}),
+    );
+    put(
+        "failed",
+        "never-1",
+        json!({"delivery_error": "blocked", "reached_target": "proven_not"}),
+    );
+    put(
+        "failed",
+        "there-1",
+        json!({"delivery_error": "misroute", "reached_target": "proven"}),
+    );
+    put("failed", "bare-1", json!({"delivery_error": "old filing"}));
+    put(
+        "cancelled",
+        "aside-1",
+        json!({"cancel_reason": "expired", "cancel_detail": "too old"}),
+    );
+    for id in ["barrier-1", "typing-1"] {
+        let (receipt, code) = fixture.manager().receipt("worker", id).unwrap();
+        assert_eq!(code, agent::RECEIPT_IN_TRANSIT, "{receipt}");
+        assert_eq!(receipt["deadline"], Value::Null, "{receipt}");
+        assert_eq!(
+            receipt["resend"],
+            "not yet: the recipient was archived while this copy was in \
+             flight, so no live drain will settle it and whether it typed \
+             is unknown; inspect the archived record before sending it again",
+            "{receipt}"
+        );
+    }
+    let (failed, code) = fixture.manager().receipt("worker", "teach-1").unwrap();
+    assert_eq!(code, agent::RECEIPT_FAILED, "{failed}");
+    assert_eq!(
+        failed["resend"],
+        "not yet: whether it reached the target pane is unproven, and the \
+         recipient was archived, so no cancel or same-id recheck can run \
+         against it; inspect the archived record before sending it again",
+        "{failed}"
+    );
+    let resend = |id: &str| fixture.manager().receipt("worker", id).unwrap().0["resend"].clone();
+    assert_eq!(
+        resend("never-1"),
+        "yes, if still wanted, to a live agent: it never reached the target \
+         pane, and the recipient was archived, so there's no queue left to \
+         cancel or recheck against"
+    );
+    assert_eq!(
+        resend("there-1"),
+        "no: it reached the target pane before the recipient was archived, \
+         so sending it again would duplicate it"
+    );
+    assert_eq!(
+        resend("bare-1"),
+        "not yet: this filing records no reach verdict, and the recipient \
+         was archived, so no cancel or same-id recheck can run against it; \
+         inspect the archived record before sending it again"
+    );
+    assert_eq!(
+        resend("aside-1"),
+        "yes, if still wanted, to a live agent: the recipient was archived \
+         and this copy was set aside untyped"
     );
 }

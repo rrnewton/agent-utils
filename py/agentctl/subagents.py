@@ -9619,10 +9619,13 @@ class ManagedAgents:
                 # document the receipt names, and a deadline that
                 # survives here is a valid not_after.
                 ordered = order_held
+                held = False
                 record_path = document.get("record")
                 if isinstance(record_path, str):
                     try:
-                        ordered = ordered or agent.DELIVERY_ORDER in agent._load(record_path)
+                        item = agent._load(record_path)
+                        ordered = ordered or agent.DELIVERY_ORDER in item
+                        held = agent._delivery_order_held(item)
                     except Exception:
                         pass
                 document["resend"] = (
@@ -9634,6 +9637,13 @@ class ManagedAgents:
                     "pending bound won't set it aside; a drain then delivers it "
                     "under its delivery order"
                     if ordered
+                    else "no: it is held untyped until that completes; the pending "
+                    "bound won't set it aside, though its own not_after may, and a "
+                    "drain then delivers it"
+                    if held and isinstance(document.get("deadline"), (int, float))
+                    else "no: it is held untyped until that completes, and the "
+                    "pending bound won't set it aside; a drain then delivers it"
+                    if held
                     else "no: it is held untyped until that completes, then "
                     "delivered, or set aside at the pending bound and told")
             if record is not None:
@@ -9689,17 +9699,53 @@ class ManagedAgents:
             document["pane_source"] = "archived agent record"
         # A held copy keeps its reason, which names the order it
         # waited on, but not the live promise that a drain types it
-        # once that settles: nothing settles an archived queue.
-        if document.get("state") == "pending":
+        # once that settles: nothing settles an archived queue. The
+        # same goes for every other live promise the queue reader
+        # made -- a drain typing an in-flight copy now, a cancel or
+        # a same-id recheck against an agent that no longer exists,
+        # and a deadline no drain will enforce -- so each state that
+        # carried one gets archived words, in the Rust edition's
+        # spelling whole.
+        if "deadline" in document:
+            document["deadline"] = None
+        state = document.get("state")
+        if state == "pending":
             document["resend"] = (
                 "yes, if still wanted: the recipient was archived and this copy "
                 "was never typed by a live drain"
             )
-        elif document.get("state") == "held":
+        elif state == "held":
             document["resend"] = (
                 "yes, if still wanted: the recipient was archived while a "
                 "delivery order held this copy, so no live drain will settle "
                 "that order or type it"
+            )
+        elif state == "inflight":
+            document["resend"] = (
+                "not yet: the recipient was archived while this copy was in "
+                "flight, so no live drain will settle it and whether it typed "
+                "is unknown; inspect the archived record before sending it again"
+            )
+        elif state == "failed":
+            document["resend"] = {
+                "yes": ("no: it reached the target pane before the recipient was "
+                        "archived, so sending it again would duplicate it"),
+                "no": ("yes, if still wanted, to a live agent: it never reached "
+                       "the target pane, and the recipient was archived, so "
+                       "there's no queue left to cancel or recheck against"),
+                "unproven": ("not yet: whether it reached the target pane is "
+                             "unproven, and the recipient was archived, so no "
+                             "cancel or same-id recheck can run against it; "
+                             "inspect the archived record before sending it again"),
+            }.get(str(document.get("reached_pane")), (
+                "not yet: this filing records no reach verdict, and the "
+                "recipient was archived, so no cancel or same-id recheck can "
+                "run against it; inspect the archived record before sending "
+                "it again"))
+        elif state == "cancelled":
+            document["resend"] = (
+                "yes, if still wanted, to a live agent: the recipient was "
+                "archived and this copy was set aside untyped"
             )
         return document, code
 
@@ -11521,7 +11567,7 @@ class ManagedAgents:
             if message_id is not None:
                 existing = agent.existing_id(self._queue(name), message_id)
                 if existing is not None and existing[0] == "failed" and existing[1] is not None:
-                    document = existing[1]
+                    document, filing = existing[1], existing[2]
                     client = cast(HerdrClient, _WorkspaceClient(
                         self.client, record, queue=self._queue(record.name),
                         expected_workspace=self._project_workspace(),
@@ -11532,7 +11578,7 @@ class ManagedAgents:
                         info = self._checked(record)
                     except AgentDeliveryError:
                         raise agent._failed_existing_error(
-                            self._queue(name), message_id, document,
+                            filing, message_id, document,
                             (agent.REACHED_UNPROVEN,
                              "the target could not be resolved to recheck arrival, so "
                              "the filing stands unrequeued"),
@@ -11540,15 +11586,15 @@ class ManagedAgents:
                     proof, verdict, evidence = agent.arrival_recheck(client, info, document)
                     if proof:
                         agent.reclassify_failed_delivered(
-                            self._queue(name), message_id, proof, info.pane_id)
+                            self._queue(name), message_id, filing, proof, info.pane_id)
                         return agent.QueueResult(
                             message_id, (message_id,), (), (), None, "delivered")
                     if verdict == agent.REACHED_PROVEN_NOT:
-                        agent.requeue_failed_id(self._queue(name), message_id)
+                        agent.requeue_failed_id(self._queue(name), message_id, filing)
                         return agent.QueueResult(
                             message_id, (), (), (message_id,), None, "pending")
                     raise agent._failed_existing_error(
-                        self._queue(name), message_id, document,
+                        filing, message_id, document,
                         (verdict, evidence), None)
             return agent.queue_only(
                 self._queue(name), self._target(record), text, message_id=message_id,
