@@ -1063,9 +1063,11 @@ pub struct DrainOptions {
     /// ending instead of probe wording. Without it the loop classified
     /// the draft as busyness and waited out its whole budget, locks free
     /// but the serial watcher pass held (#3412
-    /// agentctl-muse-settings-notice). A genuine zero budget, a slash
-    /// with ordinary work behind it, and the recheck after a yield keep
-    /// probe wording, because none of those is a wait.
+    /// agentctl-muse-settings-notice). Every readiness look the probe
+    /// makes carries that ending — a slash with ordinary work behind it
+    /// and the recheck after a yield included, because the loop treats
+    /// probe wording as a wait and only a working pane holds a slash. A
+    /// genuine zero budget, and a direct call, keep probe wording.
     pub(crate) probe_occupied_ending: bool,
 }
 
@@ -3702,10 +3704,14 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     &mut locked_pane_id,
                     &mut initial_info,
                     ready_remaining,
-                    // Only this primary look may name a foreign draft
-                    // occupied on a probe's behalf, and only where the
-                    // slash rule didn't already cut the wait to a probe.
-                    options.probe_occupied_ending && !ordinary_behind,
+                    // A probe serving a real budget names a foreign
+                    // draft occupied wherever it looks (#3412). The
+                    // slash rule cutting this wait to a probe is no
+                    // exception: the ending fires only on a staged
+                    // pane, only a working pane holds a slash, and the
+                    // loop outside would treat probe wording as a wait
+                    // for its whole budget.
+                    options.probe_occupied_ending,
                 );
                 ready_remaining = ready_remaining.saturating_sub(spent);
                 let (lock, released) =
@@ -3720,12 +3726,15 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 // now proceeds whatever the first look said; one that
                 // is not keeps a terminal or spent first look, and
                 // otherwise returns to the wait with its budget left.
+                // The same ending as the primary look: a draft that
+                // arrived during the yield is a draft, not busyness for
+                // the loop to wait on (#3412).
                 let (rechecked, spent) = readiness_wait(
                     &mut target_lock,
                     &mut locked_pane_id,
                     &mut initial_info,
                     Duration::ZERO,
-                    false,
+                    options.probe_occupied_ending,
                 );
                 ready_remaining = ready_remaining.saturating_sub(spent);
                 match rechecked {
@@ -7379,11 +7388,14 @@ pub(crate) fn composer_unreadable_detail(detail: &str) -> bool {
 /// re-reads its screen under the target lock before claiming anything
 /// (#2683). A working pane's signature carries its composer class rather
 /// than its screen text, because a running turn redraws constantly while
-/// its typeability rarely changes. Staged and unknown panes carry a screen
-/// hash instead, since a draft edit is exactly the change that matters and
-/// those screens are otherwise still. Errors are signatures too, so a
-/// pane that comes back is noticed without probing it under the locks at
-/// poll frequency while it's gone.
+/// its typeability rarely changes, and a blocked pane carries a screen
+/// hash, because each distinct dialog earns an attempt. Staged and
+/// unknown panes carry only their status. They aren't ready, and the loop
+/// clears its signature memory on every not-ready look, so a hash there
+/// would cost a screen read at poll frequency and then be thrown away;
+/// housekeeping bounds what only a locked attempt can see on such a pane.
+/// Errors are signatures too, so a pane that comes back is noticed
+/// without probing it under the locks at poll frequency while it's gone.
 pub(crate) fn readiness_signature<A: AgentApi + ?Sized>(
     client: &A,
     target: &Target,
@@ -7434,13 +7446,7 @@ pub(crate) fn readiness_signature<A: AgentApi + ?Sized>(
             if ready {
                 return ("unknown:codex-idle".to_owned(), true);
             }
-            match screen() {
-                Ok(screen) => (
-                    format!("unknown:{:x}", Sha256::digest(screen.as_bytes())),
-                    false,
-                ),
-                Err(error) => (format!("unknown:read-error:{error}"), false),
-            }
+            ("unknown".to_owned(), false)
         }
         "blocked" => match screen() {
             Ok(screen) => (
@@ -7448,13 +7454,6 @@ pub(crate) fn readiness_signature<A: AgentApi + ?Sized>(
                 true,
             ),
             Err(error) => (format!("blocked:read-error:{error}"), true),
-        },
-        "staged" | "unknown" => match screen() {
-            Ok(screen) => (
-                format!("{}:{:x}", info.status, Sha256::digest(screen.as_bytes())),
-                false,
-            ),
-            Err(error) => (format!("{}:read-error:{error}", info.status), false),
         },
         _ => (info.status.clone(), false),
     }

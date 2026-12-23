@@ -3834,10 +3834,14 @@ def readiness_signature(
     edition's classifier doesn't call a working Muse pane typeable
     without ``deliver_while_working``, and the gate keeps that judgment
     exactly: working signatures carry the composer class, never the
-    screen text a running turn redraws constantly, while staged and
-    unknown panes carry a screen hash because a draft edit is the change
-    that matters there. The gate types nothing and proves nothing; the
-    locked attempt rechecks the recipient and screen before claiming.
+    screen text a running turn redraws constantly, and a blocked pane
+    carries a screen hash, because each distinct dialog earns an attempt.
+    Staged and unknown panes carry only their status. They aren't ready,
+    and the loop clears its signature memory on every not-ready look, so a
+    hash there would cost a screen read at poll frequency and then be
+    thrown away; housekeeping bounds what only a locked attempt can see
+    on such a pane. The gate types nothing and proves nothing; the locked
+    attempt rechecks the recipient and screen before claiming.
     """
     try:
         info = resolve_target(client, target)
@@ -3878,11 +3882,9 @@ def readiness_signature(
                 return "unknown:codex-idle", True
         except Exception:
             pass
-        return hashed("unknown", False)
+        return "unknown", False
     if info.status == "blocked":
         return hashed("blocked", True)
-    if info.status in ("staged", "unknown"):
-        return hashed(info.status, False)
     return info.status, False
 
 
@@ -4435,9 +4437,12 @@ def drain(
 
     ``_probe_occupied_ending`` is internal: this zero-timeout probe serves a managed
     loop's real readiness budget, so a staged foreign draft earns #1775's
-    composer-occupied ending instead of probe wording (#3412). A genuine zero
-    budget, a slash with ordinary work behind it, and the recheck after a yield
-    keep probe wording.
+    composer-occupied ending instead of probe wording (#3412). Every
+    readiness look the probe makes carries that ending — a slash with
+    ordinary work behind it and the recheck after a yield included,
+    because the loop treats probe wording as a wait and only a working
+    pane holds a slash. A genuine zero budget, and a direct call, keep
+    probe wording.
 
     With ``deliver_while_working``, a Claude Code pane that is working is also typed into and
     Claude Code queues the prompt; one it never accepts is taken back out and stays pending.
@@ -4736,12 +4741,15 @@ def _drain(
 
                 while True:
                     try:
-                        # Only this primary look may name a foreign draft
-                        # occupied on a probe's behalf, and only where the
-                        # slash rule didn't already cut the wait to a probe.
+                        # A probe serving a real budget names a foreign
+                        # draft occupied wherever it looks (#3412). The
+                        # slash rule cutting this wait to a probe is no
+                        # exception: the ending fires only on a staged
+                        # pane, only a working pane holds a slash, and the
+                        # loop outside would treat probe wording as a wait
+                        # for its whole budget.
                         info = _readiness(
-                            ready_remaining,
-                            occupied=probe_occupied_ending and not ordinary_behind)
+                            ready_remaining, occupied=probe_occupied_ending)
                         readiness_error = None
                     except (AgentDeliveryError, HerdrUnavailable) as exc:
                         info = None
@@ -4755,7 +4763,10 @@ def _drain(
                     # that is not keeps a terminal or spent first look, and
                     # otherwise returns to the wait with its budget left.
                     try:
-                        info = _readiness(0.0)
+                        # The same ending as the primary look: a draft that
+                        # arrived during the yield is a draft, not busyness
+                        # for the loop to wait on (#3412).
+                        info = _readiness(0.0, occupied=probe_occupied_ending)
                     except (AgentDeliveryError, HerdrUnavailable) as exc:
                         if (readiness_error is not None or ready_remaining <= 0
                                 or (deadline_end is not None

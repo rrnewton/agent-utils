@@ -9602,8 +9602,9 @@ class ManagedAgents:
             pass
 
     # How often a probe loop looks at a not-ready pane lock-free, which is
-    # also the least lock-free gap between locked attempts, and how long it
-    # may go without a locked attempt while nothing changes. Recovery,
+    # also the lock-free gap the gate sleeps before its first look (the one
+    # final attempt, when less than that much budget is left, runs at
+    # once), and how long it may go without a locked attempt while nothing changes. Recovery,
     # pending expiry, tombstones, and reclassification live in the locked
     # attempt; 30 s is far inside every bound those duties answer to while
     # keeping locked attempts far below poll frequency. The gate can't see
@@ -9620,6 +9621,11 @@ class ManagedAgents:
             peer_panes=self._peer_panes(record.name),
             claims=self._peer_claims(record.name),
         ))
+
+    @staticmethod
+    def _record_identity(record: AgentRecord) -> str:
+        """What a probe loop remembers of the record an attempt answered for."""
+        return f"{record.token}:{record.pane_id or ''}:{record.adapter}"
 
     def _await_next_probe(
         self, name: str, state: dict[str, object], *, options: dict[str, object],
@@ -9654,10 +9660,14 @@ class ManagedAgents:
                 state["final"] = True
                 return True
             if first_look:
-                # The probe interval is also the least lock-free gap between
-                # locked attempts. Sampling first would let a ready-looking
-                # signature that changes on every read run attempts back to
-                # back with no gap at all (#3412).
+                # The gate sleeps the probe interval before it samples, so
+                # locked attempts keep that much lock-free gap between them.
+                # Sampling first would let a ready-looking signature that
+                # changes on every read run attempts back to back with no
+                # gap at all (#3412). The final-attempt branch above is
+                # the one exception: when less than an interval of budget
+                # is left, sleeping would spend the budget that attempt
+                # exists to use, so it runs at once.
                 first_look = False
                 sleep(self._PROBE_INTERVAL)
                 continue
@@ -9665,7 +9675,7 @@ class ManagedAgents:
                 return True
             try:
                 record = self._load(name)
-                identity = f"{record.token}:{record.pane_id or ''}:{record.adapter}"
+                identity = self._record_identity(record)
                 signature, ready = agent.readiness_signature(
                     self._delivery_client(record), self._target(record),
                     deliver_while_working=bool(options.get("deliver_while_working")))
@@ -9675,9 +9685,11 @@ class ManagedAgents:
             # A replaced or moved record earns an attempt whatever the new
             # pane looks like: only the locked attempt may judge it, and an
             # expected-token send refuses the replacement instead of polling
-            # the old target until housekeeping. The new identity is
-            # remembered either way, so one replacement earns exactly one
-            # such attempt.
+            # the old target until housekeeping. Every attempt seeds the
+            # identity it answered for, so a replacement during the first
+            # attempt or the sleep after it can't become this sample's
+            # baseline. The new identity is remembered either way, so one
+            # replacement earns exactly one such attempt.
             seen = state.get("identity")
             if seen is not None and seen != identity:
                 state["identity"] = identity
@@ -9737,9 +9749,11 @@ class ManagedAgents:
         monotonic = cast("Callable[[], float]", options.get("monotonic", time.monotonic))
         started = monotonic()
         supersede = {"supersede_key": options.pop("supersede_key")} if "supersede_key" in options else {}
+        state: dict[str, object] = {}
         try:
             with self._lock(name):
                 record = self._load_expected(name, expected_token)
+                state["identity"] = self._record_identity(record)
                 self._assert_relay_sender_current()
                 self._require_automation(record)
                 return agent.send(
@@ -9755,7 +9769,6 @@ class ManagedAgents:
         # retry drains plainly, so its result alone would drop the first
         # attempt's superseded list and earlier deliveries (#3412).
         total = pending.result
-        state: dict[str, object] = {}
         while True:
             if not agent.pending_retryable(str(pending)) or budget <= 0:
                 raise pending
@@ -9771,6 +9784,7 @@ class ManagedAgents:
             try:
                 with self._lock(name):
                     record = self._load_expected(name, expected_token)
+                    state["identity"] = self._record_identity(record)
                     self._assert_relay_sender_current()
                     self._require_automation(record)
                     result = agent.drain(
@@ -9844,6 +9858,7 @@ class ManagedAgents:
         while True:
             with self._lock(name):
                 record = self._load(name)
+                state["identity"] = self._record_identity(record)
                 self._require_automation(record)
                 result = agent.drain(
                     self._delivery_client(record), self._target(record), self._queue(name),

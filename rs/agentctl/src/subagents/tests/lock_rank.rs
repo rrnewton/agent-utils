@@ -1038,7 +1038,9 @@ fn the_probe_loop_spaces_attempts_notices_replacements_and_resets_per_prompt() {
     let options = DrainOptions::default();
     let busy = Some("pane did not become idle/done within 0s; last status=working");
     // The pane looks ready on the first look, and the first look still
-    // waits out the probe interval: attempts never run back to back.
+    // waits out the probe interval. The one exception is the final
+    // attempt, when less than an interval of budget is left; Python's
+    // fake clock pins that case without a wall-clock assertion.
     *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
     let mut probe = ProbeLoop::default();
     let started = Instant::now();
@@ -1055,11 +1057,18 @@ fn the_probe_loop_spaces_attempts_notices_replacements_and_resets_per_prompt() {
         started.elapsed() >= READINESS_PROBE_INTERVAL,
         "the attempt followed the last one with no lock-free gap"
     );
-    // A record replaced while its new pane stays unready earns an attempt
-    // instead of waiting for housekeeping.
+    // A record replaced before the first gate sample earns an attempt
+    // instead of waiting for housekeeping, however unready its new pane
+    // looks. The attempt seeds the identity it answered for, which is
+    // what the sample compares against; with empty memory the sample
+    // just made the replacement its baseline.
     *fixture.client.status.lock().unwrap() = Some("working".to_owned());
     *fixture.client.screen.lock().unwrap() = Some("damaged frame, no composer".to_owned());
-    probe.record_identity = Some("the-record-before".to_owned());
+    let mut probe = ProbeLoop::default();
+    let mut record = manager.load("worker").unwrap();
+    probe.note_attempt(&record);
+    record.token = "replacement".to_owned();
+    manager.save(&record).unwrap();
     let started = Instant::now();
     assert!(manager.await_next_probe(
         &mut probe,

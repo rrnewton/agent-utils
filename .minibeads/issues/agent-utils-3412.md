@@ -61,8 +61,12 @@ this number is fully claimed, and this number appeared in none of them.
   housekeeping and types what it can, and while the pane isn't ready the
   caller waits lock-free, retaking the locks only when the pane looks
   possibly ready, when the record is replaced, when a bounded
-  housekeeping interval elapses, or near the budget's end, and locked
-  attempts keep at least the probe interval between them. The lock-free
+  housekeeping interval elapses, or near the budget's end. Locked
+  attempts keep the probe interval between them, except for that one
+  final attempt when less than an interval is left, because sleeping
+  would spend the budget it exists to use; and every attempt seeds the
+  record identity it answered for, so a replacement during the first
+  attempt can't become the gate's baseline. The lock-free
   look is only a gate, because the locked attempt rechecks the recipient
   and the screen before it claims anything. The gate can't see every
   change a locked attempt would act on — a staged pane recovering our own
@@ -70,8 +74,14 @@ this number is fully claimed, and this number appeared in none of them.
   — so housekeeping bounds those at 30 seconds rather than the probe
   interval. A probe serving a real budget also keeps the composer-occupied
   ending of #1775 agentctl-drain-composer-wait-labelled-lock-wait where the
-  old in-call wait had it, so a foreign
-  draft doesn't hold a serial watcher pass as supposed busyness.
+  old in-call wait had it, so a foreign draft doesn't hold a serial
+  watcher pass as supposed busyness. Every readiness look the probe
+  makes carries that ending, a slash with ordinary work behind it and
+  the recheck after a yield included: the loop treats probe wording as
+  a wait, and only a working pane holds a slash, so the delta review
+  could otherwise put `/compact` in front of a prompt and restore the
+  whole-budget wait on a draft. A genuine zero budget and a direct call
+  keep probe wording.
 - Queue semantics don't change. Recovery and expiry still run under the
   delivery lock, an item still crosses the inflight barrier under its claim
   before typing, an untyped refusal still returns exactly once, and the
