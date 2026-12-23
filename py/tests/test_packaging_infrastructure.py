@@ -950,7 +950,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_frozen_validate_recovery_refuses_changed_identity_binding",
         "test_frozen_validate_recovery_refuses_changed_terminal_record_digest",
         "test_frozen_validate_rebinds_external_proof_after_exclusion_census",
-        "test_frozen_validate_refuses_disappearance_after_final_check",
         "test_frozen_validate_refuses_cross_device_exclusion_root",
         "test_frozen_validate_refuses_fenced_replacement_after_final_check",
         "test_frozen_validate_refuses_replacement_after_final_check",
@@ -1033,6 +1032,17 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The disappearance refusal moves a real root-owned, mode-0 guard and
+    # resumes in a forked child, so mapped namespace root carries it
+    # without real sudo (#2685).
+    disappearance_test = (
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_frozen_validate_refuses_disappearance_after_final_check"
+    )
+    assert disappearance_test in mapped
+    assert disappearance_test not in ordinary
+    assert disappearance_test not in mapped_root
 
     makefile = re.sub(
         r"\s+",
