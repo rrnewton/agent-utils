@@ -48,12 +48,30 @@ this number is fully claimed, and this number appeared in none of them.
   never qualifies, and a progress row above the same frame still says a
   turn is running. Styling can't judge default-intensity notice text, so
   the styled empty-editor proof hands a repaired frame back to the text.
+  Status may read that repair, but nothing types on it: Muse repaints
+  only changed cells, as a disposable pane proved in review, so a paste
+  into the damaged frame leaves notice remnants beside the paste and
+  quarantines the prompt. Every Muse typing baseline, the live model
+  command included, forces a redraw of the pinned process, re-verifies it
+  around the re-read, and pastes only into a frame that no longer needs
+  repair. A real draft that happens to be the notice text survives the
+  redraw, so the re-read separates it from damage; a redraw or re-read
+  that fails leaves the prompt pending.
 - Managed drains poll readiness without locks. One locked attempt does the
   housekeeping and types what it can, and while the pane isn't ready the
   caller waits lock-free, retaking the locks only when the pane looks
-  possibly ready, when a bounded housekeeping interval elapses, or near
-  the budget's end. The lock-free look is only a gate, because the locked
-  attempt rechecks the recipient and the screen before it claims anything.
+  possibly ready, when the record is replaced, when a bounded
+  housekeeping interval elapses, or near the budget's end, and locked
+  attempts keep at least the probe interval between them. The lock-free
+  look is only a gate, because the locked attempt rechecks the recipient
+  and the screen before it claims anything. The gate can't see every
+  change a locked attempt would act on — a staged pane recovering our own
+  draft, a Codex draft appearing later, or a prompt arriving in the queue
+  — so housekeeping bounds those at 30 seconds rather than the probe
+  interval. A probe serving a real budget also keeps the composer-occupied
+  ending of #1775 agentctl-drain-composer-wait-labelled-lock-wait where the
+  old in-call wait had it, so a foreign
+  draft doesn't hold a serial watcher pass as supposed busyness.
 - Queue semantics don't change. Recovery and expiry still run under the
   delivery lock, an item still crosses the inflight barrier under its claim
   before typing, an untyped refusal still returns exactly once, and the
@@ -72,19 +90,26 @@ this number is fully claimed, and this number appeared in none of them.
   another file, text after the notice, no footer authority, and the notice
   quoted above a real draft, which stays staged.
 - While a pane stays unready, another operation can take the lifecycle and
-  delivery locks, locked attempts don't repeat at poll frequency, and the
-  queued prompt types exactly once after the pane recovers. The tests
-  prove this with conditions and call counts rather than wall-clock duty
-  percentages, which a hot host would make flaky.
+  delivery locks in the uncontended case, locked attempts don't repeat at
+  poll frequency, and the queued prompt types exactly once after the pane
+  recovers. One locked attempt can still wait a long time for a contended
+  target or queue lock, since this change doesn't shorten pre-typing lock
+  bounds. The tests prove the lock-free wait with conditions and call
+  counts rather than wall-clock duty percentages, which a hot host would
+  make flaky.
+- A baseline that sees a repaired frame doesn't paste until a clean
+  re-read, in both editions, and the Python probe merge keeps every result
+  fact the Rust merge keeps, a waiting send's superseded list included.
 - Paths this change doesn't reroute are named as follow-up with their
   bounds, rather than left for the next stall to find.
 
 # Notes
 
-A redraw of the pane would probably clear the damaged cells at once, since
-the notice persists only because an idle editor draws no new frame. That's
-an operator recovery for a lane already stuck, not a substitute for reading
-the frame correctly, and nothing in this issue deploys a patched build.
+A redraw does clear the damaged cells, with no resize at all, and the
+typing baselines now ask for one themselves; the parser is still what lets
+status and the readiness gate see the pane at all. Panes under about 95
+columns lose the footer too and can't be repaired, which this issue doesn't
+ask for. Nothing here deploys a patched build.
 The paths this change doesn't reroute still wait inside one lock hold, and
 each protects something extra with that lock, so none was a trivially safe
 reroute. Goal holds the lifecycle lock for up to the 600-second send

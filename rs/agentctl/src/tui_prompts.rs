@@ -277,6 +277,7 @@ fn answer_inner(
                     message_id: "tui-answer".to_owned(),
                     artifact: PathBuf::from("visible pane; inspect with agentctl prompts NAME"),
                     still_queued: false,
+                    blocked_id: None,
                 })
             } else {
                 error
@@ -310,6 +311,7 @@ pub fn inspect_question(
                     "visible pane; inspect interactively; no answer submission attempted",
                 ),
                 still_queued: false,
+                blocked_id: None,
             })
         } else {
             error
@@ -357,6 +359,7 @@ pub fn deny(
                 message_id: "tui-deny".to_owned(),
                 artifact: PathBuf::from("visible pane; inspect with agentctl prompts NAME"),
                 still_queued: false,
+                blocked_id: None,
             })
         } else {
             error

@@ -43,6 +43,7 @@ from agentctl.client import (
     boxed_arguments,
     herdr_error_code,
     muse_effort_word,
+    muse_frame_needs_repair,
     muse_hooks_trust_prompt,
     muse_idle_composer,
     muse_screen_has_composer,
@@ -4399,6 +4400,52 @@ class _WorkspaceClient:
         )
         return None
 
+    def _muse_screen_ready_to_type(self, pane_id: str, screen: str) -> str:
+        """``screen`` as a frame something may type into: itself, unless the frame
+        repair set a settings notice aside to read it.
+
+        Muse repaints only changed cells, so a paste into that damaged frame leaves
+        notice remnants beside the paste, the composer unreadable, and the prompt
+        quarantined as possibly submitted (#3412 agentctl-muse-settings-notice,
+        proved on a disposable pane). The baseline forces a redraw of the pinned
+        process instead, re-verifies it around every re-read, and types only into a
+        frame that no longer needs repair. A real draft that happens to be the notice
+        text survives the redraw, so the re-read separates it from damage and the
+        refusal leaves the prompt pending, exactly as a redraw or a re-read that
+        fails does. Status keeps reading the repair; nothing types on the repair alone.
+        """
+        if not muse_frame_needs_repair(screen):
+            return screen
+        # The process the verification just proved, by the same pin the
+        # verification read: a custom pane's identity, else the anchor.
+        self._verify_muse_harness(pane_id)
+        identity = (self.record.custom_process_identity
+                    if self.record.adapter == "herdr-pane"
+                    else self.record.harness_anchor)
+        redraw = getattr(self.client, "redraw_harness_process", None)
+        if identity is None or not callable(redraw):
+            raise HerdrUnavailable(
+                f"pane {pane_id} holds Muse's settings notice over its editor rule and "
+                "pins no harness process to redraw"
+            )
+        redraw(identity)
+        # The redraw usually lands within the settle the signal already waited
+        # out; a hot host can starve the repaint past it, so the re-read polls
+        # briefly rather than judging one early look.
+        deadline = time.monotonic() + 2.0
+        while True:
+            self._verify_muse_harness(pane_id)
+            clean = self._muse_status_screen(pane_id)
+            self._verify_muse_harness(pane_id)
+            if not muse_frame_needs_repair(clean):
+                return clean
+            if time.monotonic() >= deadline:
+                raise HerdrUnavailable(
+                    f"pane {pane_id} still holds Muse's settings notice over its editor "
+                    "rule after a redraw, so it may be a draft rather than damage"
+                )
+            time.sleep(0.1)
+
     def _muse_paste_baseline(self, pane_id: str, command: str) -> str:
         """Prove that the pinned Muse pane may take one literal paste now, and return the
         screen that the paste must change.
@@ -4432,6 +4479,9 @@ class _WorkspaceClient:
             self._verify_muse_harness(pane_id)
             before = self._muse_status_screen(pane_id)
             self._verify_muse_harness(pane_id)
+            # A repaired frame redraws first, and only the clean re-read may
+            # prove the empty editor this paste needs (#3412).
+            before = self._muse_screen_ready_to_type(pane_id, before)
             if not muse_verified_process_idle_composer(before):
                 raise HerdrUnavailable(
                     f"pane {pane_id} does not show an empty Muse editor with one status footer"
@@ -9551,11 +9601,15 @@ class ManagedAgents:
         except Exception:
             pass
 
-    # How often a probe loop looks at a not-ready pane lock-free, and how
-    # long it may go without a locked attempt while nothing changes.
-    # Recovery, pending expiry, tombstones, and reclassification live in
-    # the locked attempt; 30 s is far inside every bound those duties
-    # answer to while keeping locked attempts far below poll frequency.
+    # How often a probe loop looks at a not-ready pane lock-free, which is
+    # also the least lock-free gap between locked attempts, and how long it
+    # may go without a locked attempt while nothing changes. Recovery,
+    # pending expiry, tombstones, and reclassification live in the locked
+    # attempt; 30 s is far inside every bound those duties answer to while
+    # keeping locked attempts far below poll frequency. The gate can't see
+    # every change a locked attempt would act on — a staged pane recovering
+    # our own draft, a Codex draft appearing later, or a prompt arriving in
+    # the queue — and housekeeping bounds those at 30 s (#3412).
     _PROBE_INTERVAL = 0.5
     _PROBE_HOUSEKEEPING = 30.0
 
@@ -9577,9 +9631,10 @@ class ManagedAgents:
         nothing, so repeating one at poll frequency held the lifecycle
         lock for nearly a whole drain on a hot host. The loop polls a
         coarse readiness signature instead and retakes the locks only
-        when a new ready-looking signature appears, at housekeeping
-        cadence, or for one final attempt near the budget's end. The
-        locked attempt rechecks everything before claiming. Lock
+        when a new ready-looking signature or a replaced record appears,
+        at housekeeping cadence, or for one final attempt near the
+        budget's end. The locked attempt rechecks everything before
+        claiming. Lock
         contention isn't a pane state, so it retries at poll cadence.
         """
         if state.get("final"):
@@ -9593,20 +9648,42 @@ class ManagedAgents:
             sleep(self._PROBE_INTERVAL)
             return True
         attempt_ended = monotonic()
+        first_look = True
         while True:
             if monotonic() - started + self._PROBE_INTERVAL >= budget:
                 state["final"] = True
                 return True
+            if first_look:
+                # The probe interval is also the least lock-free gap between
+                # locked attempts. Sampling first would let a ready-looking
+                # signature that changes on every read run attempts back to
+                # back with no gap at all (#3412).
+                first_look = False
+                sleep(self._PROBE_INTERVAL)
+                continue
             if monotonic() - attempt_ended >= self._PROBE_HOUSEKEEPING:
                 return True
             try:
                 record = self._load(name)
+                identity = f"{record.token}:{record.pane_id or ''}:{record.adapter}"
                 signature, ready = agent.readiness_signature(
                     self._delivery_client(record), self._target(record),
                     deliver_while_working=bool(options.get("deliver_while_working")))
                 signature = f"record:{record.token}:{record.pane_id or ''}:{signature}"
             except Exception:
-                signature, ready = "record:unreadable", True
+                identity, signature, ready = "unreadable", "record:unreadable", True
+            # A replaced or moved record earns an attempt whatever the new
+            # pane looks like: only the locked attempt may judge it, and an
+            # expected-token send refuses the replacement instead of polling
+            # the old target until housekeeping. The new identity is
+            # remembered either way, so one replacement earns exactly one
+            # such attempt.
+            seen = state.get("identity")
+            if seen is not None and seen != identity:
+                state["identity"] = identity
+                state["signature"] = signature if ready else None
+                return True
+            state["identity"] = identity
             # Only a ready-looking signature earns an attempt, and each
             # one earns exactly one: a slash behind a typeable composer
             # looks ready to the gate and isn't, while an unknown screen
@@ -9638,10 +9715,15 @@ class ManagedAgents:
 
     def _attempt_options(
         self, options: dict[str, object], started: float, deadline: float | None,
+        budget: float,
     ) -> dict[str, object]:
         monotonic = cast("Callable[[], float]", options.get("monotonic", time.monotonic))
         attempt = dict(options)
         attempt["ready_timeout"] = 0.0
+        # The probe serves the loop's real budget, so a foreign draft keeps
+        # #1775's composer-occupied ending; a genuine zero budget keeps
+        # probe wording (#3412).
+        attempt["_probe_occupied_ending"] = budget > 0
         if deadline is not None:
             attempt["deadline"] = max(0.001, deadline - (monotonic() - started))
         return attempt
@@ -9664,10 +9746,15 @@ class ManagedAgents:
                     self._delivery_client(record), self._target(record), self._queue(name), text,
                     message_id=message_id, allow_legacy_workspace_binding=True,
                     recipient_agent=record.name, recipient_token=record.token,
-                    **supersede, **self._attempt_options(options, started, deadline),
+                    **supersede,
+                    **self._attempt_options(options, started, deadline, budget),
                 )
         except AgentPending as first:
             pending, identifier = first, first.message_id
+        # What the first attempt settled rides through every retry: the
+        # retry drains plainly, so its result alone would drop the first
+        # attempt's superseded list and earlier deliveries (#3412).
+        total = pending.result
         state: dict[str, object] = {}
         while True:
             if not agent.pending_retryable(str(pending)) or budget <= 0:
@@ -9679,7 +9766,8 @@ class ManagedAgents:
                     f"{pending}; gave up after {budget:.1f}s ({bound}), holding no "
                     "lock while waiting for the pane",
                     message_id=identifier, artifact=pending.artifact,
-                    still_queued=pending.still_queued) from pending
+                    still_queued=pending.still_queued,
+                    result=pending.result) from pending
             try:
                 with self._lock(name):
                     record = self._load_expected(name, expected_token)
@@ -9688,13 +9776,17 @@ class ManagedAgents:
                     result = agent.drain(
                         self._delivery_client(record), self._target(record), self._queue(name),
                         allow_legacy_workspace_binding=True,
-                        **self._attempt_options(options, started, deadline),  # type: ignore[arg-type]
+                        **self._attempt_options(options, started, deadline, budget),  # type: ignore[arg-type]
                     )
+                    if total is not None:
+                        result = total.absorb(result)
                     return agent._send_outcome(
                         self._queue(name), identifier, result,
                         max_artifact_bytes=cast("int | None", options.get("max_artifact_bytes")))
             except AgentPending as later:
                 pending = later
+                if later.result is not None:
+                    total = later.result
 
     def queue_only(self, name: str, text: str, *, message_id: str | None = None, supersede_key: str | None = None, expected_token: str | None = None) -> agent.QueueResult:
         """Queue a prompt and return at once, without waiting for the pane (#746)."""
@@ -9756,21 +9848,10 @@ class ManagedAgents:
                 result = agent.drain(
                     self._delivery_client(record), self._target(record), self._queue(name),
                     allow_legacy_workspace_binding=True,
-                    **self._attempt_options(options, started, deadline),  # type: ignore[arg-type]
+                    **self._attempt_options(options, started, deadline, budget),  # type: ignore[arg-type]
                 )
             if total is not None:
-                result = agent.QueueResult(
-                    result.message_id,
-                    total.delivered + tuple(i for i in result.delivered if i not in total.delivered),
-                    total.quarantined + tuple(
-                        i for i in result.quarantined if i not in total.quarantined),
-                    result.pending, result.blocked, result.outcome,
-                    superseded=total.superseded + result.superseded,
-                    cancelled=total.cancelled + tuple(
-                        i for i in result.cancelled if i not in total.cancelled),
-                    unknown=result.unknown)
-                if result.blocked is not None or result.pending:
-                    result = replace(result, outcome="pending")
+                result = total.absorb(result)
             if (not result.pending or budget <= 0 or result.blocked is None
                     or not agent.pending_retryable(result.blocked)):
                 return result

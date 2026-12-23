@@ -486,7 +486,10 @@ edition still has no turn object.
   editor's cursor and wrapped over the bottom rule, is set aside only
   where the live frame proves it, so a finished pane holding that notice
   reads idle instead of working (#3412 agentctl-muse-settings-notice);
-  any other editor text stays a draft. Restart uses the same verified status, not the
+  any other editor text stays a draft, and nothing types on the repair
+  alone, because Muse repaints only changed cells — a typing baseline
+  forces a redraw and pastes only into a clean re-read, in both editions.
+  Restart uses the same verified status, not the
   raw host report, on the captured record's
   exact pane, with the pane, generation token, and harness bound on
   every poll and an empty agentctl queue required, so a move or a reused

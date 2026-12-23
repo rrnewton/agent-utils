@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
+
+if TYPE_CHECKING:
+    from agentctl.agent import QueueResult
 
 EXIT_UNAVAILABLE = 69
 EXIT_BUSY = 75
@@ -90,12 +93,19 @@ class AgentPending(AgentDeliveryError):
     exit_code = EXIT_BUSY
 
     def __init__(self, message: str, *, message_id: str, artifact: str,
-                 still_queued: bool = True) -> None:
+                 still_queued: bool = True, result: QueueResult | None = None) -> None:
         super().__init__(message)
         self.message_id = message_id
         self.artifact = artifact
         self.outcome = "pending"
         self.still_queued = still_queued
+        #: What the drain that left this prompt pending settled, when one
+        #: ran. A managed send probes again with a plain drain, and without
+        #: this its first attempt's superseded list and earlier deliveries
+        #: would vanish from the answer (#3412
+        #: agentctl-muse-settings-notice). Internal: the command's JSON
+        #: carries the pending outcome, not this.
+        self.result = result
 
 
 def safe_to_retry(exc: AgentDeliveryError) -> bool:

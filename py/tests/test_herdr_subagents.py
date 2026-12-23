@@ -2463,6 +2463,238 @@ def test_a_muse_refusal_before_any_input_keeps_the_prompt_pending(
     assert pastes == [] and fake.keys_sent == []
 
 
+_SETTINGS_NOTICE = (
+    "tbh: cannot read /home/user/.config/muse/settings.json: Permission "
+    "denied (os error 13); continuing with optional network features and "
+    "plugins disabled; settings changes will not be saved"
+)
+
+
+def _damaged_muse_screen(width: int = 152) -> str:
+    top = "── ctrl+o to expand " + "─" * (width - 20)
+    joined = f"❯ {_SETTINGS_NOTICE}"
+    joined += "─" * (2 * width - len(joined))
+    return (f"◆ prior answer\n\n{top}\n{joined}\n"
+            "  model · xhigh · /work/project · Launch overrides\n")
+
+
+def test_a_repaired_muse_frame_redraws_before_anything_pastes_into_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3412: Muse repaints only changed cells, so a paste into the damaged
+    # frame left notice remnants beside it and quarantined the prompt. The
+    # baseline forces a redraw and pastes only into the clean re-read; a
+    # notice that survives the redraw may be a real draft, so nothing types
+    # and the prompt stays pending rather than possibly submitted.
+    for survives in (False, True):
+        manager, fake = setup(tmp_path / str(survives), monkeypatch)
+        manager.start("worker", cwd=str(tmp_path), harness="muse")
+        fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="done")
+        pastes = _owned_muse_editor(fake, monkeypatch, mode="Launch overrides")
+        clean = fake.read
+        damaged = [True]
+        monkeypatch.setattr(
+            fake, "read",
+            lambda *a, **k: _damaged_muse_screen() if damaged[0] else clean(*a, **k))
+        redraws: list[int] = []
+
+        def redraw(identity: CustomProcessIdentity) -> None:
+            redraws.append(identity.pid)
+            if not survives:
+                damaged[0] = False
+
+        monkeypatch.setattr(fake, "redraw_harness_process", redraw, raising=False)
+        assert manager.status("worker")["agent_status"] == "idle"
+        if survives:
+            with pytest.raises(AgentPending, match="may be a draft") as raised:
+                manager.send("worker", "hello", ready_timeout=0)
+            assert raised.value.exit_code == 75
+            assert pastes == [] and fake.keys_sent == []
+            queue = Path(manager._queue("worker"))
+            assert list((queue / "inbox").glob("*.json"))
+            assert not list((queue / "failed").glob("*.json"))
+        else:
+            result = manager.send("worker", "hello", ready_timeout=0)
+            assert len(result.delivered) == 1, result
+            assert pastes == ["\x1b[200~hello\x1b[201~"]
+        assert redraws == [fake.custom_identity.pid]
+
+
+def test_a_visible_wrap_after_a_space_falls_back_to_the_unwrapped_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # At 116 columns the visible wrap lands exactly after a space, which the
+    # row join loses, so that read holds no composer at all. The status
+    # screen's unwrapped fallback is what reads the pane idle (#3412).
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="muse")
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+    unwrapped = _damaged_muse_screen(116)
+    joined = unwrapped.splitlines()[3]
+    assert joined[115] == " "
+    visible = unwrapped.replace(joined, f"{joined[:116]}\n{joined[116:]}")
+    monkeypatch.setattr(
+        fake, "read",
+        lambda _p, *, source, lines: visible if source == "visible" else unwrapped)
+    assert manager.status("worker")["agent_status"] == "idle"
+
+
+class _FakeClock:
+    """A clock that advances only when the code under test sleeps (#3412)."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def test_a_foreign_draft_keeps_its_composer_occupied_ending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3412 review: zero-timeout probes kept probe wording, so a staged lane
+    # classified as busy and a send or drain waited out its whole budget on
+    # a draft nobody may submit. A probe serving a real budget names the
+    # composer at once; a genuine zero budget keeps probe wording.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    manager.queue_only("worker", "queued", message_id="queued-1")
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="staged")
+    screen = "prior\n────────────────\n❯ a person's draft\n────────────────\nfooter\n"
+    monkeypatch.setattr(fake, "read", lambda *_a, **_k: screen)
+    clock = _FakeClock()
+    result = manager.drain(
+        "worker", ready_timeout=60.0, monotonic=clock.monotonic, sleep=clock.sleep)
+    assert result.pending == ("queued-1",), result
+    assert result.blocked is not None and "composer occupied" in result.blocked
+    assert clock.now == 0.0, "the drain waited on a draft nobody may submit"
+    with pytest.raises(AgentPending, match="composer occupied"):
+        manager.send("worker", "another", ready_timeout=600.0,
+                     monotonic=clock.monotonic, sleep=clock.sleep)
+    assert clock.now == 0.0
+    probe = manager.drain(
+        "worker", ready_timeout=0.0, monotonic=clock.monotonic, sleep=clock.sleep)
+    assert probe.blocked is not None and "within 0s" in probe.blocked, probe
+
+
+def test_the_probe_merge_keeps_every_result_fact() -> None:
+    # #3412 review: the merge kept the last attempt's outcome, so a
+    # quarantined or reclassified item could still report delivered.
+    result = delivery.QueueResult
+    busy = "pane p did not become idle/done within 0s; last status=working"
+    first = result("", (), ("q1",), ("a",), busy, "pending", superseded=("old",),
+                   unknown=("gone",))
+    clean = first.absorb(result("", ("a",), (), (), None, "delivered"))
+    assert clean.outcome == "unknown" and clean.unknown == ("gone",)
+    assert clean.quarantined == ("q1",) and clean.superseded == ("old",)
+    first = result("", (), ("q1",), ("a",), busy, "pending")
+    quarantined = first.absorb(result("", ("a",), (), (), None, "delivered"))
+    assert quarantined.outcome == "possibly_submitted"
+    reclassified = first.absorb(result(
+        "", ("q1", "a"), (), (), None, "delivered", reclassified=("q1",)))
+    assert reclassified.quarantined == () and reclassified.outcome == "delivered"
+    pending = first.absorb(result("", ("a",), (), ("b",), busy, "pending"))
+    assert pending.outcome == "pending" and pending.pending == ("b",)
+
+
+def test_locked_attempts_keep_a_lock_free_gap_and_a_replacement_earns_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3412 review: the gate sampled before it slept, so a ready signature
+    # that changed on every read ran attempts back to back, and a replaced
+    # record whose new pane wasn't ready earned no attempt at all.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    clock = _FakeClock()
+    looks: list[float] = []
+    signatures = iter([("working:A", True), ("working:B", True), ("working:A", True)])
+
+    def signature(*_a: object, **_k: object) -> tuple[str, bool]:
+        looks.append(clock.now)
+        return next(signatures)
+
+    monkeypatch.setattr(delivery, "readiness_signature", signature)
+    state: dict[str, object] = {}
+    options: dict[str, object] = {"monotonic": clock.monotonic, "sleep": clock.sleep}
+    for _ in range(3):
+        assert manager._await_next_probe(
+            "worker", state, options=options, started=0.0, budget=60.0,
+            blocked="did not become idle/done within 0s")
+    assert looks == [0.5, 1.0, 1.5], looks
+    # The record is replaced while its new pane stays unready.
+    monkeypatch.setattr(
+        delivery, "readiness_signature", lambda *_a, **_k: ("working:unknown", False))
+    record = manager.get("worker")
+    monkeypatch.setattr(
+        manager, "_load",
+        lambda _name: replace(record, token="replacement", pane_id="w1:p9"))
+    assert manager._await_next_probe(
+        "worker", state, options=options, started=0.0, budget=60.0,
+        blocked="did not become idle/done within 0s")
+    assert clock.now == 2.0, "the replacement waited for housekeeping"
+
+
+def test_a_waiting_send_keeps_its_first_attempts_superseded_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3412 review: the retry drains plainly, so a superseded list from the
+    # send's first, pending attempt vanished from the answer.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    manager.queue_only("worker", "old notice", message_id="old-1",
+                       supersede_key="notice")
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+    monkeypatch.setattr(fake, "read", lambda *_a, **_k: "damaged frame, no composer")
+    clock = _FakeClock()
+    slept = clock.sleep
+
+    def sleep(seconds: float) -> None:
+        slept(seconds)
+        fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="idle")
+
+    result = manager.send(
+        "worker", "new notice", message_id="new-1", supersede_key="notice",
+        ready_timeout=60.0, monotonic=clock.monotonic, sleep=sleep)
+    assert result.delivered == ("new-1",), result
+    assert result.superseded == ("old-1",), result
+    assert fake.submitted == ["new notice"]
+
+
+def test_a_malformed_filing_skips_on_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3412 review: the failed-lane prelude raised on a malformed filing
+    # that listdir happened to return first, and the outer handler then
+    # skipped reclassification for the good filing beside it.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    queue = Path(manager._queue("worker"))
+    (queue / "failed").mkdir(parents=True, exist_ok=True)
+    (queue / "failed" / "a-bad.json").write_text("{nope")
+    (queue / "failed" / "z-good.json").write_text(
+        json.dumps({"id": "z-good", "text": "maybe typed",
+                    "possibly_submitted": True}))
+    real_listdir = os.listdir
+    monkeypatch.setattr(
+        os, "listdir",
+        lambda path=".": sorted(real_listdir(path))
+        if str(path).endswith("failed") else real_listdir(path))
+    asked: list[str] = []
+
+    def reclassify(_c: object, _i: object, root: str, **_k: object) -> list[str]:
+        asked.append(root)
+        return []
+
+    monkeypatch.setattr(delivery, "reclassify_unproven", reclassify)
+    manager.drain("worker", ready_timeout=0.0)
+    assert asked == [str(queue)]
+
+
 def test_session_replacement_and_extra_panes_refuse_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     manager, fake = setup(tmp_path, monkeypatch)
     manager.start("worker", cwd=str(tmp_path))

@@ -751,6 +751,27 @@ fn muse_frame(screen: &str) -> (String, bool) {
     (screen.to_owned(), false)
 }
 
+/// Whether reading `screen` set the settings notice aside, so nothing may
+/// type into the frame as drawn (#3412 agentctl-muse-settings-notice).
+/// Muse repaints only changed cells, so a paste into the damaged frame
+/// leaves notice remnants beside the paste and the composer unreadable;
+/// status may read the repair, but a typing baseline must force a redraw
+/// and paste only into a frame that no longer needs one. A real draft that
+/// happens to be the notice text also needs the repair here, and a redraw
+/// is what separates the two: damage clears, a draft survives. Styling is
+/// rendered away first, as [`muse_ansi_composer_is_empty`] does.
+pub(crate) fn muse_frame_needs_repair(screen: &str) -> bool {
+    if !screen.contains('\u{1b}') {
+        return muse_frame(screen).1;
+    }
+    let plain: String = crate::submission::render_screen(screen)
+        .iter()
+        .map(|(row, _)| crate::submission::text_of(row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    muse_frame(&plain).1
+}
+
 /// Split transcript/composer using Muse's ruled editor and status footer.
 fn muse_composer_regions(screen: &str, require_header: bool) -> Option<(String, String)> {
     let (screen, _) = muse_frame(screen);

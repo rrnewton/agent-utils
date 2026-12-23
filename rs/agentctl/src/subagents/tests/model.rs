@@ -164,6 +164,27 @@ fn a_live_muse_model_switch_is_proved_and_recorded_at_once() {
     }
 }
 
+/// #3412: the model command pastes into the editor too, so a settings
+/// notice the repair set aside redraws first and only the clean re-read
+/// takes the command.
+#[test]
+fn a_live_model_switch_redraws_a_settings_notice_frame_first() {
+    let fixture = Fixture::new();
+    let manager = live_muse(&fixture, "live-model-notice");
+    {
+        let mut editor = fixture.client.muse_editor.lock().unwrap();
+        let editor = editor.as_mut().unwrap();
+        editor.settings_notice = true;
+        editor.model_answer = Some("model-second-resolved".to_owned());
+    }
+    let result = manager
+        .set_model_live_with_runtime("worker", "model-second", &Clock::default())
+        .unwrap();
+    assert_eq!(result["live"], true);
+    assert_eq!(fixture.client.redraws.lock().unwrap().len(), 1);
+    assert_eq!(live_input(&fixture), (1, vec!["Enter".to_owned()]));
+}
+
 #[test]
 fn a_live_model_already_in_the_footer_types_nothing() {
     let fixture = Fixture::new();

@@ -100,6 +100,53 @@ class QueueResult:
     #: edition runs no wrapper, so its own paths leave it empty; the
     #: shared document still carries it when a result names one.
     unknown: tuple[str, ...] = ()
+    #: Prompts in ``delivered`` that this drain didn't type: a filing the
+    #: transcript check proved delivered, so an earlier drain typed it
+    #: (#2875). Internal, as in the Rust edition: ``delivered`` already
+    #: names them in the document, and the probe loop's merge needs the
+    #: split to take a reclassified id back out of an earlier attempt's
+    #: quarantine list (#3412 agentctl-muse-settings-notice).
+    reclassified: tuple[str, ...] = ()
+
+    def absorb(self, later: QueueResult) -> QueueResult:
+        """This result with a later probe of the same drain folded in, exactly
+        as the Rust edition's ``absorb`` does it: what either probe settled
+        stays settled, while the later probe decides what still waits and why
+        it stopped. Proof can arrive between probes, so an item an earlier
+        probe quarantined and this one reclassified isn't retained in
+        ``failed/`` any more and that earlier copy leaves the list; what the
+        later probe itself quarantined stays, duplicate identifier or not.
+        The outcome is recomputed rather than kept from either probe, because
+        a clean later attempt must not report delivered beside a quarantine
+        it didn't clear (#3412)."""
+        quarantined = list(self.quarantined)
+        for identifier in later.reclassified:
+            if identifier in quarantined:
+                quarantined.remove(identifier)
+        quarantined.extend(later.quarantined)
+        unknown = self.unknown + later.unknown
+        if unknown:
+            outcome = "unknown"
+        elif later.blocked is not None or later.pending:
+            # Work still queued is never delivered (#3131): a retry that
+            # typed one prompt judged nothing about the rest.
+            outcome = "pending"
+        elif not quarantined:
+            outcome = "delivered"
+        else:
+            outcome = "possibly_submitted"
+        return QueueResult(
+            later.message_id,
+            self.delivered + later.delivered,
+            tuple(quarantined),
+            later.pending,
+            later.blocked,
+            outcome,
+            superseded=self.superseded + later.superseded,
+            cancelled=self.cancelled + later.cancelled,
+            unknown=unknown,
+            reclassified=self.reclassified + later.reclassified,
+        )
 
     def document(self) -> dict[str, object]:
         """This result as its shared JSON document (#2874)."""
@@ -4082,7 +4129,12 @@ def _wait_ready(
     initial_info: AgentPaneInfo | None = None,
     accept_working: bool = False,
     allow_followups: bool = True,
+    occupied_ending: bool = False,
 ) -> AgentPaneInfo:
+    # occupied_ending: this look serves a real readiness budget even when
+    # its own timeout is zero, so a foreign draft keeps #1775's clear
+    # outcome rather than probe wording (#3412).
+    occupied_ending = occupied_ending or timeout > 0
     deadline = monotonic() + timeout
     while True:
         info = initial_info if initial_info is not None else resolve_target(client, target)
@@ -4129,12 +4181,12 @@ def _wait_ready(
                 except Exception as exc:
                     detail += f" Screen read failed: {exc}"
             raise AgentDeliveryError(f"pane {info.pane_id} is blocked; {detail}")
-        if info.status == "staged" and timeout > 0:
+        if info.status == "staged" and occupied_ending:
             # A staged pane holds a draft this edition may not submit: the
             # composer is occupied, and waiting out a real readiness timeout
             # behind the caller's lifecycle lock cannot clear it (#1775 (a)).
             # Name it and stop; the prompt stays pending for a later drain.
-            # A zero timeout is a probe, not a wait: it keeps its wording.
+            # A probe with no real budget behind it keeps its wording.
             # A person's draft is described, never quoted, as everywhere
             # else in agentctl.
             try:
@@ -4371,7 +4423,7 @@ def drain(
     deadline: float | None = None,
     pending_expiry: float | None = None, pace_messages: bool = False,
     pacing_budget: int = 12, pacing_state_dir: str | None = None,
-    pacing_recipient: str | None = None,
+    pacing_recipient: str | None = None, _probe_occupied_ending: bool = False,
 ) -> QueueResult:
     """Drain a queue, optionally sharing a bounded atomic staging domain.
 
@@ -4380,6 +4432,12 @@ def drain(
     #2640), the first pane lock included.  A prompt already being
     typed is typed to its end first, never cut mid-typing (#2874),
     and its commit is not abandoned at the deadline.
+
+    ``_probe_occupied_ending`` is internal: this zero-timeout probe serves a managed
+    loop's real readiness budget, so a staged foreign draft earns #1775's
+    composer-occupied ending instead of probe wording (#3412). A genuine zero
+    budget, a slash with ordinary work behind it, and the recheck after a yield
+    keep probe wording.
 
     With ``deliver_while_working``, a Claude Code pane that is working is also typed into and
     Claude Code queues the prompt; one it never accepts is taken back out and stays pending.
@@ -4395,7 +4453,8 @@ def drain(
                       deliver_while_working=deliver_while_working,
                       deadline=deadline, pending_expiry=pending_expiry, pace_messages=pace_messages,
                       pacing_budget=pacing_budget, pacing_state_dir=pacing_state_dir,
-                      pacing_recipient=pacing_recipient)
+                      pacing_recipient=pacing_recipient,
+                      probe_occupied_ending=_probe_occupied_ending)
 
 
 def _drain(
@@ -4406,6 +4465,7 @@ def _drain(
     deadline: float | None = None, pending_expiry: float | None = None,
     pace_messages: bool = False, pacing_budget: int = 12,
     pacing_state_dir: str | None = None, pacing_recipient: str | None = None,
+    probe_occupied_ending: bool = False,
 ) -> QueueResult:
     """Serialize and drain a FIFO; poison prompts are retained in ``failed``.
 
@@ -4427,6 +4487,7 @@ def _drain(
     delivered: list[str] = []
     quarantined: list[str] = []
     cancelled: list[str] = []
+    reclassified: list[str] = []
     blocked: str | None = None
     # The first slash a working pane held while ordinary prompts passed
     # it (#3180): the result names it when nothing later blocked it.
@@ -4522,16 +4583,32 @@ def _drain(
             # A queue with no possibly-submitted filing has nothing to
             # reclassify, and resolving the pane costs several Herdr calls
             # under the locks. The failed lane, read under delivery,
-            # decides that exactly.
+            # decides that exactly. A malformed filing skips on its own,
+            # as it does in reclassify_unproven itself: one bad file that
+            # listdir happens to return first must not skip the proof work
+            # for a good filing beside it (#3412).
             failed_dir = os.path.join(root, "failed")
-            possibly = os.path.isdir(failed_dir) and any(
-                _load(os.path.join(failed_dir, name),
-                      max_artifact_bytes=max_artifact_bytes).get("possibly_submitted") is True
-                for name in os.listdir(failed_dir) if name.endswith(".json"))
+            possibly = False
+            if os.path.isdir(failed_dir):
+                for name in os.listdir(failed_dir):
+                    if not name.endswith(".json"):
+                        continue
+                    try:
+                        filing = _load(os.path.join(failed_dir, name),
+                                       max_artifact_bytes=max_artifact_bytes)
+                    except (AgentDeliveryError, OSError):
+                        continue
+                    if filing.get("possibly_submitted") is True:
+                        possibly = True
+                        break
             if possibly:
-                delivered.extend(reclassify_unproven(
+                reclassified.extend(reclassify_unproven(
                     client, resolve_target(client, target), root,
                     max_artifact_bytes=max_artifact_bytes))
+                # An item recovery had just quarantined leaves that list
+                # too, because it isn't retained in failed/ any more.
+                quarantined[:] = [i for i in quarantined if i not in reclassified]
+                delivered.extend(reclassified)
         except Exception:
             # Reclassification is best-effort proof work (#2874/#2875): a
             # target or screen that cannot be read leaves filings as they
@@ -4627,7 +4704,7 @@ def _drain(
                 info: AgentPaneInfo | None = None
                 readiness_error: AgentDeliveryError | HerdrUnavailable | None = None
 
-                def _readiness(remaining: float) -> AgentPaneInfo:
+                def _readiness(remaining: float, occupied: bool = False) -> AgentPaneInfo:
                     nonlocal target_lock, locked_pane_id, initial_info, ready_remaining
                     if target_lock is None:
                         # Resolve before choosing the lock so exact-pane and stable-session
@@ -4650,6 +4727,7 @@ def _drain(
                             initial_info=initial_info,
                             accept_working=accept_working,
                             allow_followups=allow_followups,
+                            occupied_ending=occupied,
                         )
                     finally:
                         initial_info = None
@@ -4658,7 +4736,12 @@ def _drain(
 
                 while True:
                     try:
-                        info = _readiness(ready_remaining)
+                        # Only this primary look may name a foreign draft
+                        # occupied on a probe's behalf, and only where the
+                        # slash rule didn't already cut the wait to a probe.
+                        info = _readiness(
+                            ready_remaining,
+                            occupied=probe_occupied_ending and not ordinary_behind)
                         readiness_error = None
                     except (AgentDeliveryError, HerdrUnavailable) as exc:
                         info = None
@@ -5094,7 +5177,7 @@ def _drain(
         blocked = held_slash
     outcome = "pending" if blocked is not None else ("possibly_submitted" if quarantined else "delivered")
     return QueueResult("", tuple(delivered), tuple(quarantined), pending, blocked, outcome,
-                       cancelled=tuple(cancelled))
+                       cancelled=tuple(cancelled), reclassified=tuple(reclassified))
 
 
 def send(
@@ -5233,6 +5316,7 @@ def _send(
             quarantined=result.quarantined, pending=result.pending,
             blocked=result.blocked, outcome=result.outcome,
             superseded=tuple(superseded), cancelled=result.cancelled,
+            unknown=result.unknown, reclassified=result.reclassified,
         )
     return _send_outcome(root, identifier, result, max_artifact_bytes=max_artifact_bytes)
 
@@ -5394,6 +5478,7 @@ def _send_outcome(
             ),
             message_id=identifier,
             artifact=inbox_path,
+            result=result,
         )
     processed_path = os.path.join(root, "processed", filename)
     if identifier in result.delivered or os.path.lexists(processed_path):
@@ -5409,6 +5494,8 @@ def _send_outcome(
             "delivered",
             superseded=result.superseded,
             cancelled=result.cancelled,
+            unknown=result.unknown,
+            reclassified=result.reclassified,
         )
     raise AgentDeliveryError(
         _bounded_error(f"message {identifier} disappeared without a durable terminal artifact", max_artifact_bytes)

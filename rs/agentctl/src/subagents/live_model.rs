@@ -15,6 +15,7 @@ fn uncertain(message: String) -> AgentError {
         message_id: "live-model".to_owned(),
         artifact: PathBuf::from("visible pane; inspect with agentctl read NAME"),
         still_queued: false,
+        blocked_id: None,
     })
 }
 
@@ -190,6 +191,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         let before = workspace.verified_muse_screen(&pane, runtime)?;
+        // The model command pastes into this frame, so a settings notice
+        // the repair set aside redraws first and only a clean re-read may
+        // take it, as in the delivery baselines (#3412
+        // agentctl-muse-settings-notice). A refusal here typed nothing.
+        let before = workspace.muse_screen_ready_to_type(&pane, before, runtime)?;
         if !muse_verified_process_idle_composer(&before) {
             return Err(fail(format!(
                 "agent {:?} pane does not show an empty Muse editor; a draft, form, or \

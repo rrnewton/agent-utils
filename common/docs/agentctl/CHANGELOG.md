@@ -7,6 +7,28 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.7] - 2026-12-23
+
+### Fixed
+
+- Nothing types into a Muse frame the settings-notice repair set
+  aside, which is the defect cold review proved on a disposable pane
+  (#3412 agentctl-muse-settings-notice). Muse repaints only changed
+  cells, so the paste left notice remnants beside it, the composer
+  stayed unreadable, and the queued prompt would have been quarantined
+  instead of delivered. Every Muse typing baseline in both editions,
+  the live model command included, now forces a redraw of the pinned
+  process, re-verifies it around the re-read, and pastes only into a
+  frame that no longer needs repair; a notice that survives the redraw
+  may be a real draft, so the prompt stays pending. Behind that, a
+  foreign draft keeps its composer-occupied ending where the old
+  in-call wait had it, Python's probe merge keeps every result fact
+  the Rust merge keeps, locked attempts keep a lock-free gap, a
+  replaced record earns an attempt, and composer-unreadable retries
+  belong to the blocked prompt. The readiness gate can't see a staged
+  recovery, a later Codex draft, or a queue arrival, so housekeeping
+  bounds those at 30 seconds rather than the probe interval.
+
 ## [0.49.6] - 2026-12-23
 
 ### Fixed
