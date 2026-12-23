@@ -1,0 +1,36 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-bd24db1bbeb5a9807b700a823943f6a6d263c39ff88ea77b9202ca2810447a79",
+  "op_id": "op-journal2-check",
+  "op_fingerprint": "9db2aa97b10bf38b78ae65fad0418c26facfbbadff865254f4039cd19fb0da9b",
+  "assignment_id": "suite10-journal2",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 14,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-journal2-worker",
+    "agent_generation_digest": "sha256:journal2-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:05:29.149182456Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "ext/minibeads/Cargo.toml",
+        "ext/minibeads/src/assignments/README.md",
+        "ext/minibeads/src/assignments/fold.rs",
+        "ext/minibeads/src/assignments/mod.rs",
+        "ext/minibeads/src/assignments/store.rs",
+        "ext/minibeads/src/assignments/tests.rs",
+        "ext/minibeads/src/main.rs",
+        "ext/minibeads/tests/assignment_cli.rs"
+      ],
+      "violations": [],
+      "byte_total": 647419,
+      "passed": true
+    }
+  },
+  "hash": "50394770e8251f5875b52b885d21a5d7794f346e25248881c59168ba49dfedd7"
+}

@@ -49,8 +49,8 @@ takes the upgrade path for real instead of declaring everything up front.
 
 ``command_history.log`` changes on every command, reads included, so the
 byte-identical assertions cover the issue and config files and never the
-whole store. The agentctl core eval stays owed: this slice doesn't touch
-agentctl, and this script doesn't claim that eval passed.
+whole store. The agentctl core eval lives in scripts/agentctl_core_eval.py,
+and this script doesn't claim anything about agentctl.
 
 Usage:
     python3 scripts/suite10_layer_eval.py --mb /path/to/mb [--root DIR]
@@ -468,7 +468,8 @@ class LayerEval:
                            layer, "show", "facts")
         require(field(shown, "state", layer, "show") == "closed",
                 layer, "show", f"eval-plain isn't closed: {shown.get('state')!r}")
-        require("writable_set" not in facts and facts.get("allocations") == [],
+        require("writable_set" not in facts and "build_output" not in facts
+                and facts.get("allocations") == [],
                 layer, "no-disk-fields",
                 f"a disk-free assignment grew disk fields: {facts!r}")
         require(guard_status(shown, "writable_set", layer, "show")
@@ -535,12 +536,15 @@ class LayerEval:
                         "--summary", "disk assignment",
                         "--deliverable", "disk-out",
                         "--writable", "out/", "--byte-bound", "1048576",
+                        "--build-dir", "target", "--build-byte-bound", "1048576",
                         "--allocation", "eval-scratch-1")
         allocation = self.scratch_root / "eval-scratch-1"
         require((allocation / ".mb-assignment-allocation.json").is_file(),
                 layer, "allocation",
                 f"the prototype didn't create its allocation at {allocation}")
         (allocation / "scratch.txt").write_text("scratch\n", encoding="utf-8")
+        (self.work / "target").mkdir(exist_ok=True)
+        (self.work / "target/build.bin").write_bytes(b"x" * 4096)
         self.assignment(layer, "claim", "assignment", "claim", "eval-disk",
                         "--op", "op-disk-claim", lane="eval-worker-2")
         refused = self.assignment(
@@ -567,6 +571,8 @@ class LayerEval:
         shown = self.show_assignment(layer, "show", "eval-disk")
         require(guard_status(shown, "writable_set", layer, "show") == "passed",
                 layer, "show", "the writable-set finish guard didn't pass")
+        require(guard_status(shown, "build_output", layer, "show") == "passed",
+                layer, "show", "the build-output finish guard didn't pass")
         plan_proc = self.assignment(layer, "recycle-plan", "--json",
                                     "assignment", "recycle-plan", "eval-disk")
         plan = as_mapping(parse_json(plan_proc.stdout, layer, "recycle-plan"),
@@ -586,6 +592,8 @@ class LayerEval:
                         "--plan-hash", plan_hash if isinstance(plan_hash, str) else "")
         require(not allocation.exists(), layer, "recycle",
                 f"the allocation survived recycling: {allocation}")
+        require(not (self.work / "target").exists(), layer, "recycle",
+                "the prepared build tree survived recycling")
         recycled = self.show_assignment(layer, "show-recycled", "eval-disk")
         require(field(recycled, "recycled_allocations", layer, "show-recycled")
                 == ["eval-scratch-1"], layer, "show-recycled",
@@ -638,8 +646,8 @@ class LayerEval:
         plain_fold = self.layer1_assignments(state, issues)
         self.layer2_disk(state, issues, plain_fold)
         self.rollback(state, issues)
-        print("not covered: the agentctl core eval stays owed, because "
-              "this slice doesn't touch agentctl.")
+        print("not covered here: agentctl, which scripts/agentctl_core_eval.py "
+              "maps on its own.")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

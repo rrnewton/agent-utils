@@ -410,6 +410,7 @@
         "py/wrkviz/gh_resolve.py",
         "rs/bin/cargo-runner",
         "scripts/agent-log-archive/",
+        "scripts/agentctl_core_eval.py",
         "scripts/case_timings.py",
         "scripts/check_client_names.py",
         "scripts/check_confidential_names.py",
@@ -464,6 +465,7 @@
       "reverse_dependencies": [],
       "test_files": [
         "py/tests/test_agent_log_archive_fetcher.py",
+        "py/tests/test_agentctl_core_eval.py",
         "py/tests/test_case_timings.py",
         "py/tests/test_ci_plan.py",
         "py/tests/test_dag_partition.py",

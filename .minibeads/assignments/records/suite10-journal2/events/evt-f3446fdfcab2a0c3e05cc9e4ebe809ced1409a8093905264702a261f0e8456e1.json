@@ -1,0 +1,34 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-f3446fdfcab2a0c3e05cc9e4ebe809ced1409a8093905264702a261f0e8456e1",
+  "op_id": "op-journal2-deliverable",
+  "op_fingerprint": "efebfd1394ad8f225568cef05c38bc7d156ee73f1cbfd15fbb02e69310349e89",
+  "assignment_id": "suite10-journal2",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 18,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-journal2-worker",
+    "agent_generation_digest": "sha256:journal2-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:05:35.058185349Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "journal2",
+        "kind": "code",
+        "description": "Relative beads-relative scratch root, merge claim conflicts with resolve-merge, nested unknown fields covered by the hash; commits 5aa8c71, 8cde1db, bd40c6b on mu-suite10/suite10-typed-assignments",
+        "heads": [
+          {
+            "head": "bd40c6b",
+            "note": ""
+          }
+        ]
+      }
+    }
+  },
+  "hash": "c3ae22a4701b24f837bd68e38a8b8e2100e2becc032448396599f93df336e345"
+}

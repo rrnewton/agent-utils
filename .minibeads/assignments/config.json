@@ -1,0 +1,20 @@
+{
+  "schema": "mb-assignment-config/1",
+  "partition": "team-prototype",
+  "created_at": "2026-12-23T17:50:42.953857996Z",
+  "created_op": "init-repo-3402",
+  "retention": {
+    "closed": "explicit-prune",
+    "prune": "report-only"
+  },
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "lane_exemptions": [
+    {
+      "registry": "dev-agent-utils",
+      "lane": "mu-suite10",
+      "kind": "coordinator"
+    }
+  ],
+  "scratch_root": "assignments/scratch",
+  "store_id": "148620156c4e4d9246feb3ec65a63217"
+}

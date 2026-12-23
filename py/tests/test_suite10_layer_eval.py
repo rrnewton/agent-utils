@@ -246,7 +246,7 @@ def test_live_layer_eval_against_a_real_mb(tmp_path: Path) -> None:
                    "exit 65",
                    "prototype rollback for its authors, "
                    "not a supported downgrade promise",
-                   "agentctl core eval stays owed"):
+                   "scripts/agentctl_core_eval.py"):
         assert needle in proc.stdout, needle
     assert not (tmp_path / "eval-root" / "allocations"
                 / "eval-scratch-1").exists()

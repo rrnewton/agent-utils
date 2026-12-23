@@ -182,3 +182,48 @@ since every task reference here pointed at an absent issue.
 Four assignments are closed, 54 events are recorded, and no current lane,
 registry, or service was touched. That's a working prototype with an honest
 defect list, which is what the first slice owed.
+
+## Round 2: the repository store, core, disk, and merges
+
+The coordinator approved the repository's own `.minibeads` for new prototype
+assignments on this branch, with existing lanes untouched and a
+byte-identical proof each cycle. The snapshot covers 2,985 human issue and
+comment files, and every cycle below left their combined hash exactly where
+it started. Task references resolve now, which quietly removes the round-1
+placement caveat.
+
+The move found its own prerequisite. A committed config can't carry an
+absolute local scratch path, so relative roots now stay relative and resolve
+against the beads directory, with allocations gitignored beside the tracked
+journal. Two workers shared the store through in-place rebuilds of the binary
+managing them, and the journal stayed contiguous with no lock refusal.
+
+The agentctl core eval walks the headless small product for real — two agents,
+a prompt queued behind a held turn and delivered exactly once, verdict prose
+that retires nothing, revive resuming the recorded session, and a clean tree
+afterward. It isn't green in the design's sense, and the eval pins five
+findings rather than averaging them away: ordinary commands warn about
+missing tools, the default headless start needs systemd, a failed interactive
+start poisons list and doctor, `--pinned` vanishes for headless, and plain
+revive doesn't mention `--archived`. Interactive coverage needs a product
+seam, because harness resolution ignores `PATH` and would launch the host's
+real harness. Old-record fixtures don't exist to test.
+
+Merges stopped flipping coins. Independent work from one base folds on its
+own, while competing claims freeze the assignment at its pre-merge state
+until a coordinator resolves them, with the loser fenced at a fresh
+generation. Unknown fields survive at every stored depth and editing a
+nested one breaks the hash; the one level serde can't carry refuses by name.
+
+Build output finally sits inside a bound. The check walks declared trees in
+allocated bytes, a real cargo target measured exactly what `du` reported and
+refused over its bound with exit 65, and recycling removes only trees this
+store prepared. A tree that already held bytes gets bound and never claimed,
+so naming a shared cache can't make it deletable. An older binary reads the
+new records and preserves them, but it doesn't enforce them, which the README
+states plainly.
+
+Three round-2 assignments closed over 32 events, doctor is clean, and the
+exit review still shouldn't run. Interactive core, old-record fixtures, and
+reporting in place are the named gaps now, alongside capacity observations
+the counters still can't make.
