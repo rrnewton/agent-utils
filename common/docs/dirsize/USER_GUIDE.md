@@ -22,10 +22,17 @@ common/bin/dirsize quickstart
 python3 scripts/build_stamped.py dirsize
 ```
 
-There are no run-time dependencies and no configuration. `dirsize --help` and
-`dirsize --version` work as usual; `quickstart` and `userguide` print the embedded
-guides, so a directory literally named `quickstart` or `userguide` needs a path such as
-`./quickstart`.
+There are no run-time dependencies, no configuration and no project to find, so nothing
+is discovered by walking up from the current directory. The paths on the command line
+are the whole request, relative to where you're standing, and the walk only reads
+directory entries and metadata: it creates, changes and deletes nothing, which is why
+there's no dry run to ask for. `dirsize --help` and `dirsize --version` work as usual,
+and the version names the commit the binary was built from where one is recorded.
+
+`quickstart`, `userguide` and `help` are commands only as the very first word. After a
+flag or another path they're paths already, so `dirsize --json help` scans a directory
+called `help`, while that same directory standing first needs `./help`. A path that
+begins with `-` goes after `--`, and a path that isn't UTF-8 scans like any other.
 
 ## Usage
 
@@ -41,7 +48,12 @@ dirsize one-file.txt a-symlink
   overlapping subtrees are each scanned on their own, so a file under two requested
   paths counts in both. A requested file or symlink reports itself; a requested path
   that does not exist is an incomplete row naming it, not a clean zero.
-- `--json` — one JSON array, one object per path (fields below) instead of text rows.
+- `--json` — one JSON array, one object per path (fields below) instead of text rows,
+  and nothing else on stdout. The flag stands before or after the paths. An incomplete
+  scan stays rows at exit status 1, because the rows are the report; a usage error
+  prints one `dirsize-error/v1` document instead, as below. The guide text itself isn't
+  a report and a guide can't take the flag, so `dirsize quickstart --json` is that error
+  document, while `--help` and `--version` stay text beside it.
 - `--threads N` — worker threads per subtree, 1 to 256; the available parallelism by
   default. Subtrees are scanned one at a time, each in parallel. The thread count never
   changes the result: the merge is sums, minima and maxima, hard links deduplicated by
@@ -115,6 +127,23 @@ mode and no allocated-block mode. They apply to every row, child rows included.
 `{"path", "error"}` objects sorted by path then message. Paths are printed as walked,
 with any non-UTF-8 bytes replaced in the rendering.
 
+The array is the stable surface, so it gains no wrapper and no schema field: `--children`
+nests rows of the same shape inside it, and a consumer that doesn't ask for children sees
+no change at all. The new document is the one that carries a version. A command line the
+parser won't accept — an unknown flag, a value that isn't a number, a flag left without
+its value — or one the scan refuses, such as no path or a thread count outside its range,
+prints this document on stdout and keeps the words on stderr:
+
+```json
+{"schema": "dirsize-error/v1", "command": null,
+ "error": "--threads 0: give 1 to 256", "exit_code": 2}
+```
+
+`command` is null for the scan, which isn't a named command, and names `quickstart`,
+`userguide` or `help` only when the broken line began with one of them. Only the exact
+`--json` earns that document, and only before `--`, after which the same word is a path.
+Without the flag nothing changes: prose on stderr, stdout empty, exit status 2.
+
 ## Per-child rows
 
 `--children 1` adds one row per immediate entry of each requested directory --
@@ -138,9 +167,9 @@ no cross-child hard links and a tree that does not change during the walk, the
 immediate children do sum to the parent's bytes. There is no snapshot, as ever: a
 tree changing mid-walk can make parent and child rows disagree.
 
-In JSON the rows nest. This is an additive, optional key, not a new schema version:
-consumers that do not ask for children see no change, and consumers that read the
-parent fields can ignore it.
+In JSON the rows nest, in the same array and the same row shape. This is an additive,
+optional key: consumers that do not ask for children see no change, and consumers that
+read the parent fields can ignore it.
 
 ```json
 [
@@ -205,4 +234,4 @@ would free when hard links cross children, as above.
 | --- | --- |
 | 0 | Every row is complete. |
 | 1 | At least one row is incomplete; its errors are named in the output. |
-| 2 | Usage error: no path, an unknown flag, `--threads` outside 1 to 256, or `--children` outside 0 to 16. |
+| 2 | Usage error: no path, an unknown flag, a missing or malformed value, `--threads` outside 1 to 256, or `--children` outside 0 to 16. Under `--json` stdout carries one `dirsize-error/v1` document; otherwise stdout is empty. |

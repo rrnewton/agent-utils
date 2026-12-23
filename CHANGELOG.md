@@ -48,6 +48,9 @@ Older changes are in the git history. If your team went down, start with the
 - farmd 0.58.0: the HTCondor launcher publishes a manifest fact on a slow thread of its own and every successful capacity-cron run advertises the claims, empty set included, while the parser believes only the foreground partitionable ad whose static identity still matches; nothing matches on a claim yet, and the disposable proof beside both startds is still owed (#3146 validate-spool-typed-request-design).
 - farmd 0.38.0: Windows gets the client, and only the client — the job verbs, health, dashboard, tray, and installer speak the reference wire over numeric loopback TCP, usually through an SSH forward, while a worker, a server, HTCondor, worker configs, and Unix sockets refuse by name; the installer's v1 transaction writes a tray launcher and a Startup stub where Linux has a unit and its enabled link, tokens are judged by their DACL instead of a mode, status still can't see Task Manager's StartupApproved switch, and no interactive shell click is proven yet (#3105 farmd-tray-dashboard).
 
+**dirsize**
+- dirsize 0.2.0: a usage error answers `--json` with one `dirsize-error/v1` document on stdout and the words still on stderr, whether clap refused the line or the scan did, because a recount found the rest of the plan already shipped — the rows nest, the help comes from the parser, and the embedded guides are links to the documented files — while a caller whose command line was wrong still had to parse prose. The bare array keeps its exact shape, since the audit example and the smoke already read it, an incomplete scan stays rows at exit 1, help and version stay text, and the help finally says what each exit status means, that there's no project to find, and that `quickstart`, `userguide` and `help` are commands only as the first word, after which they're paths (#3368 dirsize-cli).
+
 ## Week of 2026-12-13 (Dec 13-19)
 
 **agentctl**

@@ -1,6 +1,6 @@
 [package]
 name = "dirsize"
-version = "0.1.2"
+version = "0.2.0"
 description = "Total bytes and newest and oldest modification times per subtree, with a parallel std-thread walker"
 publish = false
 edition.workspace = true

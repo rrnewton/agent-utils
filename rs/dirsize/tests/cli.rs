@@ -1,9 +1,10 @@
 //! `dirsize` end to end: hand-computed fixtures, so the expected bytes and times are
 //! written here, not derived from the walk.
 
-use std::ffi::CString;
+use std::collections::BTreeSet;
+use std::ffi::{CString, OsString};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -481,4 +482,282 @@ fn help_guides_and_usage_errors() {
         .status
         .success());
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn run_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dirsize"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn keys(value: &Value) -> BTreeSet<&str> {
+    value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// The one document a `--json` usage error owes, beside its words on stderr.
+///
+/// The needle is a word only the real refusal names — the offending flag or
+/// value, or clap's suggestion for one — and it has to appear in both places.
+/// Without it a constant such as `"usage error"` would satisfy every check
+/// here, since the printed message still fills stderr and `command` never
+/// depends on the text. A needle rather than a sentence, because clap owns
+/// its wording and moves it between versions.
+fn error_document(out: &Output, needle: &str) -> Value {
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(
+        keys(&value),
+        BTreeSet::from(["schema", "command", "error", "exit_code"])
+    );
+    assert_eq!(value["schema"], "dirsize-error/v1");
+    assert_eq!(value["exit_code"], 2);
+    assert!(
+        value["error"].as_str().unwrap().contains(needle),
+        "the document should name {needle:?}: {value}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(needle),
+        "stderr should name {needle:?} too: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    value
+}
+
+/// Every `--flag` a text names, so help and the guides can be held to the parser.
+fn flags(text: &str) -> BTreeSet<String> {
+    let bytes = text.as_bytes();
+    let mut found = BTreeSet::new();
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if bytes[index] == b'-' && bytes[index + 1] == b'-' && bytes[index + 2].is_ascii_lowercase()
+        {
+            let mut end = index + 2;
+            while end < bytes.len() && (bytes[end].is_ascii_lowercase() || bytes[end] == b'-') {
+                end += 1;
+            }
+            while bytes[end - 1] == b'-' {
+                end -= 1;
+            }
+            found.insert(text[index..end].to_owned());
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    found
+}
+
+#[test]
+fn json_usage_errors_are_one_document_and_plain_errors_stay_plain() {
+    let root = temp("json-usage");
+    let r = root.to_str().unwrap();
+
+    // The errors the scan itself raises, once clap has accepted the line.
+    for (args, needle) in [
+        (vec!["--json"], "give one or more PATHs"),
+        (vec!["--json", "--threads", "0", r], "--threads 0"),
+        (vec!["--json", "--threads", "257", r], "--threads 257"),
+        (vec!["--json", "--children", "17", r], "--children 17"),
+    ] {
+        let v = error_document(&run(&args), needle);
+        assert!(v["command"].is_null(), "{args:?}: {v}");
+    }
+
+    // And clap's own, in clap's own words: an unknown flag wherever it
+    // stands, a value that isn't a number, a flag left without its value, and
+    // a misspelling. `--bogus` before `--json` is the ordering that matters,
+    // because clap stops at the unknown flag and only a prescan of the whole
+    // line still sees the request behind it; anything derived from the parsed
+    // result loses exactly that case. The misspelling never contains
+    // `--threads`, so that needle can only come from clap's suggestion.
+    for (args, needle) in [
+        (vec!["--json", "--bogus", r], "--bogus"),
+        (vec![r, "--json", "--bogus"], "--bogus"),
+        (vec!["--bogus", "--json", r], "--bogus"),
+        (vec!["--json", "--threads", "abc", r], "abc"),
+        (vec!["--json", "--threads"], "--threads"),
+        (vec!["--json", "--threds", "4", r], "--threads"),
+    ] {
+        let v = error_document(&run(&args), needle);
+        assert!(v["command"].is_null(), "{args:?}: {v}");
+    }
+
+    // A guide is a command only as the first word, so only that line blames
+    // it. Clap names the flag either way round: an argument the guide doesn't
+    // have, and a subcommand `help` can't find.
+    let v = error_document(&run(&["quickstart", "--json"]), "--json");
+    assert_eq!(v["command"], "quickstart");
+    let v = error_document(&run(&["help", "--json"]), "--json");
+    assert_eq!(v["command"], "help");
+
+    // Without the exact flag nothing changes: prose on stderr, stdout empty.
+    // `--json=true` doesn't earn a document for the line it breaks.
+    for args in [
+        vec![],
+        vec!["--bogus"],
+        vec!["--threads", "0", r],
+        vec!["--json=true", r],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(!out.stderr.is_empty(), "{args:?}");
+    }
+
+    // After `--` the same word is a path, and a missing one is a row at 1.
+    let out = run_in(&root, &["--", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stdout).unwrap().contains("--json:"));
+    assert!(out.stderr.is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn json_rows_keep_their_shape_and_own_stdout() {
+    let root = temp("json-rows");
+    write(&root.join("a.txt"), 5, 1_700_000_000);
+    let r = root.to_str().unwrap();
+    let row_keys = BTreeSet::from([
+        "path",
+        "bytes",
+        "newest_mtime",
+        "oldest_mtime",
+        "files",
+        "symlinks",
+        "dirs",
+        "others",
+        "duplicate_hardlinks",
+        "incomplete",
+        "errors",
+    ]);
+
+    // The flag stands after a path as well as before one, and the bare array
+    // keeps its exact keys: no wrapper and no schema field for callers to relearn.
+    let (out, v) = json(&[r, "--json"]);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(keys(&v[0]), row_keys);
+    assert_eq!(v[0]["bytes"], 5);
+    let (_, v) = json(&["--json", "--children", "1", r]);
+    let mut expanded = row_keys.clone();
+    expanded.insert("children");
+    assert_eq!(keys(&v[0]), expanded);
+    assert_eq!(keys(&v[0]["children"][0]), row_keys);
+
+    // An incomplete scan stays rows, because the rows are the report.
+    let missing = root.join("nope");
+    let (out, v) = json(&["--json", missing.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.is_empty());
+    assert_eq!(v[0]["incomplete"], true);
+
+    // Guide names after a flag are paths already, and `./help` says so first.
+    std::fs::create_dir(root.join("help")).unwrap();
+    write(&root.join("quickstart"), 3, 1_700_000_000);
+    for (args, bytes) in [
+        (vec!["--json", "help"], 0),
+        (vec!["./help", "--json"], 0),
+        (vec!["--json", "quickstart"], 3),
+    ] {
+        let out = run_in(&root, &args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v[0]["bytes"], bytes, "{args:?}");
+    }
+
+    // A path that begins with a dash, and one that isn't UTF-8 at all. The
+    // second is why the error prescan reads `OsString`s rather than `args()`.
+    write(&root.join("-cache"), 2, 1_700_000_000);
+    let out = run_in(&root, &["--json", "--", "-cache"]);
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["bytes"], 2);
+    let odd = root.join(OsString::from_vec(b"bad-\xff".to_vec()));
+    std::fs::write(&odd, b"xyz").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_dirsize"))
+        .arg("--json")
+        .arg(&odd)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["bytes"], 3);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn help_the_parser_and_the_guides_agree() {
+    let help = String::from_utf8(run(&["--help"]).stdout).unwrap();
+    let quickstart = String::from_utf8(run(&["quickstart"]).stdout).unwrap();
+    let guide = String::from_utf8(run(&["userguide"]).stdout).unwrap();
+
+    // Clap builds the help from the parser, and the embedded guides are links to
+    // the documented files, so the remaining drift is a guide naming a flag the
+    // parser doesn't have, or missing one it does. The guide's one extra flag
+    // belongs to the jq example.
+    let parser: BTreeSet<String> = ["--children", "--help", "--json", "--threads", "--version"]
+        .iter()
+        .map(|flag| flag.to_string())
+        .collect();
+    assert_eq!(flags(&help), parser, "{help}");
+    assert!(flags(&quickstart).is_subset(&parser), "{quickstart}");
+    let mut guided = parser;
+    guided.insert("--argjson".to_owned());
+    assert_eq!(flags(&guide), guided);
+
+    // A command at the head of its own line, since a plain search would settle
+    // for `--help` or for the prose that already names the guides.
+    for command in ["quickstart", "userguide", "help"] {
+        assert!(
+            help.lines().any(|line| {
+                let line = line.trim_start();
+                line == command
+                    || line
+                        .strip_prefix(command)
+                        .is_some_and(|rest| rest.starts_with(' '))
+            }),
+            "{command}: {help}"
+        );
+    }
+    assert!(help.contains("no project to find"), "{help}");
+    assert!(help.contains("Exit status 0"), "{help}");
+    assert!(help.contains("dirsize-error/v1"), "{help}");
+    assert!(guide.contains("dirsize-error/v1"), "{guide}");
+    assert!(run(&["help", "quickstart"]).status.success());
+
+    // Help and version aren't reports, so they stay text beside --json.
+    for args in [vec!["--json", "--help"], vec!["--json", "--version"]] {
+        let out = run(&args);
+        assert!(out.status.success(), "{args:?}");
+        assert!(
+            serde_json::from_slice::<Value>(&out.stdout).is_err(),
+            "{args:?}"
+        );
+        assert!(out.stderr.is_empty(), "{args:?}");
+    }
+    // A shape check only: an unstamped build says `commit unknown`, so this
+    // can't show the recorded commit, which the provenance tests own.
+    let version = String::from_utf8(run(&["--version"]).stdout).unwrap();
+    assert!(version.contains("commit "), "{version}");
 }
