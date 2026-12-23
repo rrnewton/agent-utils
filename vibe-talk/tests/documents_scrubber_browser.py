@@ -557,8 +557,9 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
     check(centre_off_by(page) <= 2,
           f"a read opening deep didn't centre its section: off by {centre_off_by(page)}px")
     # The context fits, measured rather than trusted to centring: both
-    # neighbours' § numbers stand wholly inside the row, and the nearest
-    # ellipsis on each side stands on screen with them.
+    # neighbours' § numbers stand wholly clear of the row's 1.2rem
+    # clipped-edge fade, and the nearest ellipsis on each side stands
+    # on screen with them.
     geometry = page.evaluate("""() => {
       const row = document.querySelector('#doc-nav .doc-nav-sections');
       const r = row.getBoundingClientRect();
@@ -572,13 +573,15 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
         before: box(cells[at - 2]),
         after: box(cells[at + 2]),
         words: [cells[at - 2].textContent, cells[at + 2].textContent],
+        rem: parseFloat(getComputedStyle(document.documentElement).fontSize),
       };
     }""")
     check(geometry["words"] == ["…", "…"], f"the nearest ellipses aren't beside the neighbours: {geometry}")
     for side in ("predecessor", "successor"):
         left, right = geometry[side]
-        check(left >= geometry["row"][0] - 1 and right <= geometry["row"][1] + 1,
-              f"the {side}'s number doesn't stand wholly in the row: {geometry}")
+        fade = 1.2 * geometry["rem"]
+        check(left >= geometry["row"][0] + fade - 1 and right <= geometry["row"][1] - fade + 1,
+              f"the {side}'s number stands under the edge fade: {geometry}")
     for side in ("before", "after"):
         left, right = geometry[side]
         check(right > geometry["row"][0] and left < geometry["row"][1],
@@ -678,9 +681,11 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
     wait_first_lit(page, lit_at, f"Part 14 of {label}", "pressing section 14")
     check(row_words(page) == ROOTS_15, f"14 showed detail at its heading: {row_words(page)!r}")
     shot("2-collapsed-14")
-    # Identity over one expansion, rather than over the whole walk: an
-    # ordinary document redraw rebuilds the navigator legitimately, and
-    # a check spanning minutes would be betting against the poll.
+    # Identity over one expansion. Every Next here is a jump, and a
+    # jump used to report a stop in the middle of itself, which made
+    # the reader rebuild the whole navigator — chunk groups included —
+    # on each press; the cells standing through §14.1.1 are the guard
+    # on that report, seen from the page.
     page.evaluate("() => { window.__frontierChunks = [...document.querySelectorAll('#doc-nav .doc-nav-chunk')]; }")
     for words, want in (
             (f"Part 14 opening words of {label}", ROOTS_15),

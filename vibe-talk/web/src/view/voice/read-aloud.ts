@@ -1459,7 +1459,15 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const stoppedDocument = nowPlaying.kind === "document" ? nowPlaying.document : undefined;
     nowPlaying = null;
     // `#1330 doc-read-highlight`: a stopped document read's surface takes its light off.
-    if (stoppedDocument && stoppedDocument.onReadingBlock) stoppedDocument.onReadingBlock(null);
+    // A jump hasn't stopped, though (`#3397 frontier-top-row`): its
+    // optimistic paint already said where the read is going, and a null
+    // here made the reader forget its whole navigator on every Next —
+    // the built rows, a deliberate place in them, and a render a
+    // standing pointer was holding back. A genuine stop, an end and a
+    // failure all arrive with the flag down.
+    if (!readJumping && stoppedDocument && stoppedDocument.onReadingBlock) {
+      stoppedDocument.onReadingBlock(null);
+    }
     // `#376 read-aloud-blocks`. The media keys and the steering strip belong to a read in progress,
     // and a jump to another block of it is still that read.
     if (!readJumping) releaseMediaSession();
