@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-11-26T19:41:00-05:00
-updated_at: 2026-11-26T19:41:00-05:00
+updated_at: 2026-12-23T07:34:14+00:00
 ---
 
 # Description
@@ -39,3 +39,5 @@ Close the gap at create time, in the same single-writer spirit as #1435:
 # Notes
 
 Checked before filing at the coordinator's request (2026-11-26): #1096 (the writer's origin), #1206 (shared submodule objects and its correct preparation), #1435 (wrkslots' own writers made safe plus after-the-fact doctor detection; its Notes name the consumer-side hook as a second writer left unchanged), #1436 (create-journal hook drift, unrelated). None covers create delivering the broken state when the flip comes from the create's own hooks on a submodule repository, which is the still-real report above. Related: `#2307 test-fakes-unread-post-body-keepalive-poison` (same reporting pass, different mechanism).
+
+[galaxy-preview mu-condor] #3384 shared-submodule-worktree-pin narrows this issue without closing it. Both editions now pin a linked worktree's own location before hooks run wherever a shared value could hurt it, so a hook's flip can't redirect the slot create delivered, and each edition carries that case. Create still doesn't perform the verified move into the main worktree or refuse the repository, though. Doctor therefore still names a main worktree that holds no pin of its own, which means the last acceptance criterion above isn't met as written. Somebody still has to decide whether create should repair that main pin, refuse, or accept the doctor finding as the right outcome; unsetting the common value isn't one of the choices, since Git writes it back on the next submodule update.

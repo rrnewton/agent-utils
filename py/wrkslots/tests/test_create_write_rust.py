@@ -1678,3 +1678,63 @@ def test_abort_refuses_a_moved_unrecorded_branch_before_destroying_anything(
     assert (root / "worktrees" / _JOURNAL_NAME).exists()
     assert (root / "worktrees" / "slot-b").exists()
     assert _git(upstream, "rev-parse", "refs/heads/suite/new") == later
+
+
+def test_hook_flip_cannot_redirect_submodule_repo_slot_both_editions(
+    tmp_path: Path,
+) -> None:
+    """Both writers pin the checkout before a hook can flip the switch.
+
+    Submodule sharing stays with the Python edition, but the linked
+    worktree each edition adds carries its own location, so a hook
+    enabling extensions.worktreeConfig in the shared module git dir
+    delivers a clean slot either way.
+    """
+
+    roots = []
+    for name in ("rust", "oracle"):
+        root = _submodule_repo_identity_fixture(tmp_path / name)
+        config = root / ".wrkslots.yml"
+        config.write_text(
+            config.read_text()
+            + "post_provision_hooks:\n"
+            + "  - 'git config extensions.worktreeConfig true'\n"
+        )
+        roots.append(root)
+    rust_root, oracle_root = roots
+    assert _python_create(oracle_root) == 0
+    result = _rust_create(rust_root)
+    assert result.returncode == 0, result.stderr
+    for root in roots:
+        checkout = root / "worktrees" / "slot-b" / "repo"
+        assert _git(checkout, "rev-parse", "--show-toplevel") == str(
+            checkout.resolve()
+        )
+        assert _git(checkout, "status", "--porcelain=v1", "-uall") == ""
+
+
+def test_create_reads_git_booleans_and_pins_in_both_editions(
+    tmp_path: Path,
+) -> None:
+    """`yes` enables the extension in Rust too, not just `true`.
+
+    Comparing the config text with ``true`` read a hand-enabled
+    repository as off in both editions, so identity refused a
+    repository the owner had already prepared and the new checkout
+    got no location pin.
+    """
+
+    rust_root = _identity_fixture(tmp_path / "rust")
+    oracle_root = _identity_fixture(tmp_path / "oracle")
+    for root in (rust_root, oracle_root):
+        _git(root.parent / "upstream-repo", "config",
+             "extensions.worktreeConfig", "yes")
+    assert _python_create(oracle_root) == 0
+    result = _rust_create(rust_root)
+    assert result.returncode == 0, result.stderr
+    assert _active_doc(rust_root) == _active_doc(oracle_root)
+    for root in (rust_root, oracle_root):
+        checkout = root / "worktrees" / "slot-b" / "repo"
+        pinned = _git(checkout, "config", "--worktree", "--get", "core.worktree")
+        assert Path(pinned).resolve() == checkout.resolve()
+        assert _git(checkout, "status", "--porcelain=v1") == ""
