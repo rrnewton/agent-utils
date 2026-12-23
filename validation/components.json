@@ -240,6 +240,7 @@
         "py/tests/test_estimates.py",
         "py/tests/test_io.py",
         "py/tests/test_irq_aware_cores.py",
+        "py/tests/test_irq_survey_cli.py",
         "py/tests/test_jobs_env.py",
         "py/tests/test_jobs_flag.py",
         "py/tests/test_load_journal.py",
