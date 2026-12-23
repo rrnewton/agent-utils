@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import datetime as dt
 import fcntl
 import json
 import os
@@ -39,6 +40,7 @@ from wrkslots.tests.test_lifecycle import (
     create_journal_path,
     make_project,
     slots_directory,
+    source_environment,
 )
 
 _Parameters = ParamSpec("_Parameters")
@@ -457,6 +459,32 @@ def test_registry_identity_covers_registry_files_and_ignores_everything_else(
     assert "file(s) in EVENTS.testhost" in described
 
 
+def _advance_heartbeat(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make an actual row change even if create and heartbeat finish in one second.
+
+    Heartbeats carry whole seconds, so a heartbeat in the second the slot
+    was created appends an event whose record equals the one before it.
+    The post-write checks compare rows, not revisions, so that heartbeat
+    leaves them nothing to see and the unrelated-row refusal never fires.
+    Pinning the clock one second past the recorded heartbeat keeps the
+    real command and guarantees the row moves.
+    """
+
+    config = cli._load_config(str(project), "testhost")
+    record = next(row for row in cli._load_active(config).slots if row.slot == "slot01")
+    later = (dt.datetime.fromisoformat(record.heartbeat_at) + dt.timedelta(seconds=1)).isoformat(
+        timespec="seconds"
+    )
+    with monkeypatch.context() as clock:
+        clock.setattr(cli, "_utc_now", lambda: later)
+        assert cli.main([
+            "--project-root", str(project), "heartbeat", "slot01", "--agent", "codex-1",
+            "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+        ]) == 0
+    changed = next(row for row in cli._load_active(config).slots if row.slot == "slot01")
+    assert changed.heartbeat_at == later and changed != record
+
+
 def test_post_write_check_rederives_local_rows_and_falls_back_for_anything_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -477,12 +505,8 @@ def test_post_write_check_rederives_local_rows_and_falls_back_for_anything_else(
         validations.append("validate")
         return validate(config, require_repository=require_repository)
 
+    _advance_heartbeat(project, monkeypatch)
     monkeypatch.setattr(cli, "_validate_global_state", counted)
-    beat = command(
-        project, "heartbeat", "slot01", "--agent", "codex-1", "--owner-pid", str(os.getpid()),
-        "--expected-generation", "1",
-    )
-    assert beat.returncode == 0, beat.stderr
 
     # Only this machine's shard and log changed: its rows are re-derived, nothing else read.
     cli._assert_registry_change_limited_to_slot(config, reference, before, "slot01")
@@ -533,11 +557,7 @@ def test_post_write_check_reads_only_the_events_appended_after_the_verified_tip(
     empty = cli._RegistryIdentity(reference.config_sha256, ())
     assert cli._verified_local_log(config, empty, states, archives) is None
 
-    beat = command(
-        project, "heartbeat", "slot01", "--agent", "codex-1", "--owner-pid", str(os.getpid()),
-        "--expected-generation", "1",
-    )
-    assert beat.returncode == 0, beat.stderr
+    _advance_heartbeat(project, monkeypatch)
     appended = _event_count(project) - local.sequence
     assert appended >= 1
     loads: list[str] = []
@@ -822,6 +842,14 @@ def test_a_tolerated_heartbeat_plus_another_change_revalidates(
 _CRASHING_HEARTBEAT = r"""
 import os, sys
 from wrkslots import cli
+from wrkslots.tests.idle_validation_host import (
+    no_eden_mounts, no_retained_cgroup_members, no_validation_runs,
+    whole_host_process_view,
+)
+cli._validation_run_host_evidence = no_validation_runs
+cli._retained_unit_cgroup_members = no_retained_cgroup_members
+cli._assert_host_process_view = whole_host_process_view
+cli._eden_host_mount_table = no_eden_mounts
 real = cli._atomic_write_json
 def failing(path, *a, **k):
     if os.path.basename(str(path)).startswith("ACTIVE."):
@@ -847,7 +875,7 @@ def test_a_lagging_shard_after_a_failed_heartbeat_is_never_tolerated(
     project = _three_slot_project(tmp_path)
     _treat_every_event_as_settled(monkeypatch)
     ledger = _LockLedger(monkeypatch, project)
-    done: list[int] = []
+    done: list[subprocess.CompletedProcess[str]] = []
 
     def crashing_heartbeat() -> None:
         if done:
@@ -861,9 +889,9 @@ def test_a_lagging_shard_after_a_failed_heartbeat_is_never_tolerated(
             [sys.executable, "-c", _CRASHING_HEARTBEAT, *argv],
             capture_output=True,
             text=True,
-            env=dict(os.environ),
+            env=source_environment(),
         )
-        done.append(completed.returncode)
+        done.append(completed)
 
     ledger.during_validation = crashing_heartbeat
     argv = _create_argv(project) if operation == "create" else _adopt_argv(project)
@@ -871,7 +899,11 @@ def test_a_lagging_shard_after_a_failed_heartbeat_is_never_tolerated(
     rc = cli.main(argv)
 
     captured = capsys.readouterr()
-    assert done and done[0] != 0
+    # The heartbeat must have died at the shard write, after appending its
+    # event: a child that never got there leaves the registry unchanged,
+    # and one validation round then reads as toleration.
+    assert done and done[0].returncode != 0, done
+    assert "No space left on device (simulated)" in done[0].stderr, done[0].stderr
     assert rc == 0, captured.err
     assert ledger.count("validate", held=False) == 2
     # The log still replays and the registry answers afterwards.
