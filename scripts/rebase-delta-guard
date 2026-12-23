@@ -29,16 +29,34 @@
 # you could have captured.
 #
 # USAGE
-#   rebase-delta-guard record [--repo DIR] [--base REV] [--onto REV]
-#   rebase-delta-guard verify [--repo DIR] [--new-base REV] [--keep]
-#   rebase-delta-guard check  OLD_BASE OLD_HEAD NEW_BASE NEW_HEAD [--repo DIR]
-#   rebase-delta-guard conflict-files [-z|--null] [--repo DIR]
-#   rebase-delta-guard status|clear [--repo DIR]
+#   rebase-delta-guard record [--json] [--repo DIR] [--base REV] [--onto REV]
+#   rebase-delta-guard verify [--json] [--repo DIR] [--new-base REV] [--keep]
+#   rebase-delta-guard check  OLD_BASE OLD_HEAD NEW_BASE NEW_HEAD [--json] [--repo DIR]
+#   rebase-delta-guard conflict-files [-z|--null] [--json] [--repo DIR]
+#   rebase-delta-guard status|clear [--json] [--repo DIR]
+#
+#   --repo and --json may also stand before the command, and a
+#   value flag accepts --flag=VALUE. `check -- ...` takes the rest as
+#   revisions. A value is never read as a flag, so --base --help tries to
+#   resolve that revision instead of printing this help.
 #
 #   $ onto=$(git rev-parse origin/main)
 #   $ rebase-delta-guard record --onto "$onto"  # before the rebase
 #   $ git rebase --apply "$onto"                 # use the same immutable SHA
 #   $ rebase-delta-guard verify                   # after
+#
+# OUTPUT. Human text is the default. `--json` makes stdout one versioned
+# document and nothing else, refusals included (rebase-delta-guard-error/v1);
+# the same words still go to stderr, and the exits don't move: 0 success
+# (a comparison unchanged), 1 the delta CHANGED, 2 usage or internal
+# error, 3 INDETERMINATE or no recording, which is
+# not a pass. A comparison document carries the four commits, the sizes and
+# the differing-line counts, never the delta lines themselves. Path bytes
+# that aren't UTF-8 are shown byte-escaped (\udcff), and two paths can show
+# the same spelling that way, so `conflict-files --null` stays the exact
+# form for a caller that will open the files. Output that can't be written
+# to stdout exits 2, whatever the verdict was: a document nobody received
+# isn't a success, and a changed or indeterminate exit would claim one.
 #
 # SAFE CONFLICT ITERATION. A conflicted gitlink is a directory on disk, so raw
 # `git diff --name-only --diff-filter=U` output is unsafe input to grep, sed, or
@@ -75,14 +93,240 @@ set -uo pipefail
 
 readonly PROGRAM=${0##*/}
 
+JSON_MODE=0
+HELP_REQUESTED=0
+COMMAND=""
+JSON_STRING=""
+JSON_DOCUMENT=""
+
+# Every temporary path the guard owns, removed however the guard ends. The
+# trap's source is this fixed word and the paths travel in quoted variables,
+# so a caller-influenced TMPDIR can't turn a quote in a name into code, and
+# a signal gets the cleanup a return always had: bash runs the EXIT trap on
+# a fatal signal too, and it keeps the signal as the exit. Owners clear
+# their variable when they remove a path themselves, so the trap never
+# deletes a name somebody else has since recreated.
+COMPARE_TMP=""
+LOAD_TMP=""
+RECORD_STATE_TMP=""
+RECORD_SUBJECTS_TMP=""
+CONFLICT_TMP=""
+
+cleanup_temporaries() {
+    [[ -z $COMPARE_TMP ]] || rm -rf -- "$COMPARE_TMP"
+    [[ -z $LOAD_TMP ]] || rm -f -- "$LOAD_TMP"
+    [[ -z $RECORD_STATE_TMP ]] || rm -f -- "$RECORD_STATE_TMP"
+    [[ -z $RECORD_SUBJECTS_TMP ]] || rm -f -- "$RECORD_SUBJECTS_TMP"
+    [[ -z $CONFLICT_TMP ]] || rm -f -- "$CONFLICT_TMP"
+    :
+}
+trap cleanup_temporaries EXIT
+# A broken pipe is a write that failed, so it gets the same refusal as a
+# full disk or a closed descriptor rather than killing the shell inside a
+# builtin, where no check could see it.
+trap '' PIPE
+
+# The product goes to stdout or the guard refuses at exit 2. A failed write
+# used to leave the code chosen before it standing, which meant verify could
+# clear the record and exit 0 over a document nobody received, and a changed
+# comparison without its document still claimed exit 1. The shell or the
+# writer says why on stderr; this line says what was lost.
+cannot_write() {
+    printf '%s: cannot write %s to stdout\n' "$PROGRAM" "$1" >&2
+    exit 2
+}
+
+print_stdout() {
+    local what=$1
+    shift
+    # shellcheck disable=SC2059 # every caller passes a literal format
+    printf "$@" || cannot_write "$what"
+}
+
+print_document() {
+    printf '%s\n' "$JSON_DOCUMENT" || cannot_write "the document"
+}
+
+# One JSON string, judged byte by byte. This tool is bash with no JSON
+# library, and the strings it shows -- a bad word, a state path, a
+# conflicted path -- can carry any bytes a filesystem or a caller can make.
+# Valid UTF-8 passes through with the usual escapes; a byte that isn't part
+# of a valid sequence is shown byte-escaped (the literal spelling \udcff),
+# which is what the rest of the suite shows for a name that isn't UTF-8. The
+# ranges below are the UTF-8 table itself, overlong forms, surrogates and
+# the end of the codespace included, so a strict caller can always read the
+# document back. The result travels in JSON_STRING rather than on stdout,
+# because a function in a command substitution can only kill its own
+# subshell: without `od` the old encoder answered valid JSON whose commits
+# were all empty strings, which is worse than no document for a guard whose
+# whole point is identity.
+json_string() {
+    local LC_ALL=C
+    local -a bytes=()
+    local raw i=0 b length low high ok j out='"' piece hex
+    raw=$(printf '%s' "$1" | od -An -v -tu1) || return 1
+    raw=${raw//$'\n'/ }
+    read -ra bytes <<< "$raw"
+    # One decimal byte per input byte, in C's counting. A source that
+    # prints garbage, a value past 255 or fewer bytes than it was given has
+    # failed just as surely as one that exits nonzero.
+    ((${#bytes[@]} == ${#1})) || return 1
+    for b in ${bytes[@]+"${bytes[@]}"}; do
+        [[ $b =~ ^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$ ]] ||
+            return 1
+    done
+    while ((i < ${#bytes[@]})); do
+        b=${bytes[i]}
+        if ((b < 128)); then
+            case $b in
+                34) out+='\"' ;;
+                92) out+="\\\\" ;;
+                8) out+='\b' ;;
+                9) out+='\t' ;;
+                10) out+='\n' ;;
+                12) out+='\f' ;;
+                13) out+='\r' ;;
+                *)
+                    if ((b < 32)); then
+                        printf -v piece '\\u%04x' "$b"; out+=$piece
+                    else
+                        printf -v hex '%02x' "$b"; printf -v piece '%b' "\\x$hex"; out+=$piece
+                    fi ;;
+            esac
+            i=$((i + 1)); continue
+        fi
+        length=0; low=128; high=191
+        if ((b >= 194 && b <= 223)); then length=2
+        elif ((b == 224)); then length=3; low=160
+        elif ((b >= 225 && b <= 236)); then length=3
+        elif ((b == 237)); then length=3; high=159
+        elif ((b >= 238 && b <= 239)); then length=3
+        elif ((b == 240)); then length=4; low=144
+        elif ((b >= 241 && b <= 243)); then length=4
+        elif ((b == 244)); then length=4; high=143
+        fi
+        ok=0
+        if ((length && i + length <= ${#bytes[@]} &&
+             bytes[i+1] >= low && bytes[i+1] <= high)); then
+            ok=1
+            for ((j = 2; j < length; j++)); do
+                ((bytes[i+j] >= 128 && bytes[i+j] <= 191)) || ok=0
+            done
+        fi
+        if ((ok)); then
+            for ((j = 0; j < length; j++)); do
+                printf -v hex '%02x' "${bytes[i+j]}"
+                printf -v piece '%b' "\\x$hex"; out+=$piece
+            done
+            i=$((i + length))
+        else
+            printf -v piece '\\\\udc%02x' "$b"; out+=$piece
+            i=$((i + 1))
+        fi
+    done
+    JSON_STRING="$out\""
+}
+
+# A dead encoder still owes stdout one document, and this one needs no
+# encoding: COMMAND only ever holds one of the six known names, and the
+# words are plain ASCII. Refusing through die instead would ask the encoder
+# that just failed to describe its own failure.
+encoder_failed() {
+    local message="cannot encode the JSON document; od failed or returned malformed output"
+    local command=null
+    printf '%s: %s\n' "$PROGRAM" "$message" >&2
+    if ((JSON_MODE)); then
+        [[ -z $COMMAND ]] || command="\"$COMMAND\""
+        printf -v JSON_DOCUMENT \
+            '{"schema":"rebase-delta-guard-error/v1","command":%s,"outcome":"error","exit_code":2,"error":"%s"}' \
+            "$command" "$message"
+        print_document
+    fi
+    exit 2
+}
+
+encode() {
+    json_string "$1" || encoder_failed
+}
+
+json_error() {
+    local command=null error
+    if [[ -n $COMMAND ]]; then
+        encode "$COMMAND"
+        command=$JSON_STRING
+    fi
+    encode "$3"
+    error=$JSON_STRING
+    printf -v JSON_DOCUMENT \
+        '{"schema":"rebase-delta-guard-error/v1","command":%s,"outcome":"%s","exit_code":%s,"error":%s}' \
+        "$command" "$1" "$2" "$error"
+    print_document
+}
+
 die() {
     printf '%s: %s\n' "$PROGRAM" "$*" >&2
+    if ((JSON_MODE)); then json_error error 2 "$*"; fi
     exit 2
 }
 
 indeterminate() {
     printf '%s: INDETERMINATE — %s\n' "$PROGRAM" "$*" >&2
+    if ((JSON_MODE)); then json_error indeterminate 3 "$*"; fi
     return 3
+}
+
+# Decide --json and --help before parsing, so a refusal behind a bad word
+# still earns its document. Only the exact flag before `--` counts, and a
+# word is skipped only where the named command's parser would take it as a
+# value, so --base --json is a revision and `check --base --json ...` isn't.
+# Whether a command word has been seen is its own fact, apart from the word
+# itself: an empty first word is the command word, and the parser rejects it
+# where it stands, so `'' record --base --json` hasn't named record and
+# nothing in it is a revision. A known command the scan has read goes in
+# COMMAND here too, since null in an error document should mean the command
+# was missing or unknown, not that it stood behind a bad global.
+scan_modes() {
+    local seen=0 value_flags=" "
+    while (($#)); do
+        if ((!seen)); then
+            case $1 in
+                --) return ;;
+                --json) JSON_MODE=1 ;;
+                -h | --help) HELP_REQUESTED=1 ;;
+                --repo) shift; (($#)) || return ;;
+                --repo=*) ;;
+                *)
+                    seen=1
+                    case $1 in
+                        record)
+                            COMMAND=$1; value_flags=" --repo --base --onto " ;;
+                        verify)
+                            COMMAND=$1; value_flags=" --repo --new-base " ;;
+                        check | conflict-files | status | clear)
+                            COMMAND=$1; value_flags=" --repo " ;;
+                    esac
+                    ;;
+            esac
+        else
+            case $1 in
+                --) return ;;
+                --json) JSON_MODE=1 ;;
+                -h | --help) HELP_REQUESTED=1 ;;
+                *)
+                    if [[ $value_flags == *" $1 "* ]]; then
+                        shift; (($#)) || return
+                    fi
+                    ;;
+            esac
+        fi
+        shift
+    done
+}
+
+require_repo() {
+    [[ -n $repo_dir ]] || repo_dir=$PWD
+    git -C "$repo_dir" rev-parse --show-toplevel >/dev/null 2>&1 ||
+        die "$repo_dir is not inside a git work tree"
 }
 
 usage() {
@@ -90,7 +334,7 @@ usage() {
         /^# WHAT IS COMPARED/q
         s/^# \{0,1\}//
         p
-    }' "$0"
+    }' "$0" || cannot_write "the help"
 }
 
 repo_dir=""
@@ -100,13 +344,21 @@ repo_dir=""
 # let two agents rebasing two worktrees of one repository overwrite each other's
 # recording. Getting that wrong would reintroduce the shared-mutable-state class
 # this tool was written in response to.
+#
+# The absolute git dir, with a sentinel behind it. Joining a relative git
+# dir onto the toplevel used to lose a checkout name that ends in a
+# newline, because command substitution strips trailing newlines, and the
+# guard then wrote the sibling checkout's record at the root while working
+# perfectly from a subdirectory. Asking for the absolute dir removes the
+# join, and the sentinel keeps the stripping to the one newline git printed
+# as its terminator, whatever the path itself ends in.
 state_path() {
     local gd
-    gd=$(git -C "$repo_dir" rev-parse --git-dir 2>/dev/null) || return 1
-    case "$gd" in
-        /*) ;;
-        *) gd="$(git -C "$repo_dir" rev-parse --show-toplevel)/$gd" ;;
-    esac
+    gd=$(git -C "$repo_dir" rev-parse --path-format=absolute --git-dir \
+        2>/dev/null && printf x) || return 1
+    gd=${gd%x}
+    gd=${gd%$'\n'}
+    [[ $gd == /* ]] || return 1
     printf '%s/rebase-delta-guard.state' "$gd"
 }
 
@@ -207,16 +459,17 @@ load_record() {
         return 3
     fi
     expected_subjects=$(mktemp) || die "cannot create a temporary subjects file"
+    LOAD_TMP=$expected_subjects
     if ! GIT_NO_REPLACE_OBJECTS=1 git -C "$repo_dir" log \
         --no-show-signature --format=%s \
         "$old_base..$old_head" > "$expected_subjects"; then
-        rm -f "$expected_subjects"
+        rm -f "$expected_subjects"; LOAD_TMP=""
         indeterminate "the recorded commit subjects cannot be reconstructed"
         return 3
     fi
     cmp -s "$subjects" "$expected_subjects"
     cmp_rc=$?
-    rm -f "$expected_subjects"
+    rm -f "$expected_subjects"; LOAD_TMP=""
     if ((cmp_rc == 1)); then
         indeterminate "the subjects sidecar does not match the recorded commits"
         return 3
@@ -317,66 +570,113 @@ reject_merge_series() {
 }
 
 # ---------------------------------------------------------------- compare -----
-compare() (
+# The comparison's facts, for a caller that prints the document after it has
+# finished its own work: verify clears the record first, so the document can
+# say whether the record is still there.
+CMP_BEFORE_BYTES=0 CMP_AFTER_BYTES=0 CMP_BEFORE_FILES=0 CMP_AFTER_FILES=0
+CMP_ONLY_NEW=0 CMP_ONLY_OLD=0
+
+build_comparison() {
+    # $1 outcome, $2..$5 the four commits, $6 an extra JSON field or empty.
+    # Built before the caller changes anything, so a dead encoder doesn't
+    # leave a cleared record behind its error.
+    local command old_base old_head new_base new_head
+    encode "$COMMAND"; command=$JSON_STRING
+    encode "$2"; old_base=$JSON_STRING
+    encode "$3"; old_head=$JSON_STRING
+    encode "$4"; new_base=$JSON_STRING
+    encode "$5"; new_head=$JSON_STRING
+    printf -v JSON_DOCUMENT \
+        '{"schema":"rebase-delta-guard-comparison/v1","command":%s,"outcome":"%s","old_base":%s,"old_head":%s,"new_base":%s,"new_head":%s,"before":{"bytes":%s,"files":%s},"after":{"bytes":%s,"files":%s},"lines_only_in_new":%s,"lines_only_in_old":%s%s}' \
+        "$command" "$1" "$old_base" "$old_head" "$new_base" "$new_head" \
+        "$CMP_BEFORE_BYTES" "$CMP_BEFORE_FILES" \
+        "$CMP_AFTER_BYTES" "$CMP_AFTER_FILES" \
+        "$CMP_ONLY_NEW" "$CMP_ONLY_OLD" "$6"
+}
+
+remove_compare_tmp() {
+    rm -rf -- "$COMPARE_TMP"
+    COMPARE_TMP=""
+}
+
+compare() {
     local old_base=$1 old_head=$2 new_base=$3 new_head=$4
     local tmp before_bytes after_bytes before_files after_files cmp_rc
+    CMP_ONLY_NEW=0 CMP_ONLY_OLD=0
     require_ancestor "$old_base" "$old_head" "old"
     require_ancestor "$new_base" "$new_head" "new"
     tmp=$(mktemp -d) || die "cannot create a temporary directory"
-    # The subshell gives this temporary directory one unambiguous lifetime. Expanding the path
-    # while constructing trap source would turn a caller-influenced TMPDIR quote into code.
-    trap 'rm -rf -- "$tmp"' EXIT
+    COMPARE_TMP=$tmp
+    # Every return below removes the directory itself, and the EXIT trap
+    # removes it on the paths that aren't returns. A signal, a broken pipe
+    # and a write failure in a document below all used to leave somebody's
+    # delta lying in TMPDIR, which the subshell this replaced never did.
 
     if ! normalized_diff "$old_base" "$old_head" > "$tmp/before"; then
         indeterminate "could not generate the recorded pre-rebase diff"
+        remove_compare_tmp
         return 3
     fi
     if ! normalized_diff "$new_base" "$new_head" > "$tmp/after"; then
         indeterminate "could not generate the current post-rebase diff"
+        remove_compare_tmp
         return 3
     fi
     if ! before_bytes=$(raw_diff_bytes "$old_base" "$old_head"); then
         indeterminate "could not measure the recorded pre-rebase diff"
+        remove_compare_tmp
         return 3
     fi
     if ! after_bytes=$(raw_diff_bytes "$new_base" "$new_head"); then
         indeterminate "could not measure the current post-rebase diff"
+        remove_compare_tmp
         return 3
     fi
     if ! before_files=$(changed_files "$old_base" "$old_head"); then
         indeterminate "could not enumerate files in the recorded pre-rebase diff"
+        remove_compare_tmp
         return 3
     fi
     if ! after_files=$(changed_files "$new_base" "$new_head"); then
         indeterminate "could not enumerate files in the current post-rebase diff"
+        remove_compare_tmp
         return 3
     fi
     if [[ ! $before_bytes =~ ^[0-9]+$ || ! $after_bytes =~ ^[0-9]+$ ||
           ! $before_files =~ ^[0-9]+$ || ! $after_files =~ ^[0-9]+$ ]]; then
         indeterminate "a diff measurement command returned malformed output"
+        remove_compare_tmp
         return 3
     fi
 
-    printf 'before: %s..%s  %s bytes, %s file(s)\n' \
-        "$(short "$old_base")" "$(short "$old_head")" "$before_bytes" "$before_files"
-    printf 'after:  %s..%s  %s bytes, %s file(s)\n' \
-        "$(short "$new_base")" "$(short "$new_head")" "$after_bytes" "$after_files"
+    CMP_BEFORE_BYTES=$before_bytes CMP_AFTER_BYTES=$after_bytes
+    CMP_BEFORE_FILES=$before_files CMP_AFTER_FILES=$after_files
+    if ((!JSON_MODE)); then
+        print_stdout "the comparison" \
+            'before: %s..%s  %s bytes, %s file(s)\nafter:  %s..%s  %s bytes, %s file(s)\n' \
+            "$(short "$old_base")" "$(short "$old_head")" "$before_bytes" "$before_files" \
+            "$(short "$new_base")" "$(short "$new_head")" "$after_bytes" "$after_files"
+    fi
 
     cmp -s "$tmp/before" "$tmp/after"
     cmp_rc=$?
     case $cmp_rc in
         0)
-            printf '%s: OK — every content line matches; only blob hashes and hunk offsets moved\n' "$PROGRAM"
+            if ((!JSON_MODE)); then
+                print_stdout "the comparison" '%s: OK — every content line matches; only blob hashes and hunk offsets moved\n' "$PROGRAM"
+            fi
+            remove_compare_tmp
             return 0
             ;;
         1) ;;
         *)
             indeterminate "could not compare the generated diffs"
+            remove_compare_tmp
             return 3
             ;;
     esac
 
-    local only_after only_before
+    local only_after_count only_before_count
     # LC_ALL=C ON THE `comm` CALLS TOO, NOT JUST THE SORTS. `comm` re-validates its input
     # ordering in the AMBIENT locale, so C-collated files read as unsorted under any UTF-8
     # locale; it warns, the chain below fires, and this degrades to INDETERMINATE on a rewrite
@@ -387,18 +687,42 @@ compare() (
        ! LC_ALL=C comm -13 "$tmp/before.sorted" "$tmp/after.sorted" > "$tmp/only-after" ||
        ! LC_ALL=C comm -23 "$tmp/before.sorted" "$tmp/after.sorted" > "$tmp/only-before"; then
         indeterminate "the deltas differ, but diagnostic generation failed"
+        remove_compare_tmp
         return 3
     fi
-    only_after=$(<"$tmp/only-after")
-    only_before=$(<"$tmp/only-before")
+    # Counted from the files, not from a captured string: command
+    # substitution strips trailing newlines and drops NUL bytes, and
+    # `grep -c .` misses a line the ambient locale can't decode.
+    if ! only_after_count=$(wc -l < "$tmp/only-after" | tr -d '[:space:]') ||
+       ! only_before_count=$(wc -l < "$tmp/only-before" | tr -d '[:space:]') ||
+       [[ ! $only_after_count =~ ^[0-9]+$ || ! $only_before_count =~ ^[0-9]+$ ]]; then
+        indeterminate "the deltas differ, but diagnostic generation failed"
+        remove_compare_tmp
+        return 3
+    fi
+    CMP_ONLY_NEW=$only_after_count CMP_ONLY_OLD=$only_before_count
+    if ((JSON_MODE)); then
+        remove_compare_tmp
+        return 1
+    fi
 
-    printf '\n%s: FAIL — the rebase changed your delta\n\n' "$PROGRAM"
-    printf '  lines only in the new delta: %s\n' "$(printf '%s\n' "$only_after" | grep -c . || true)"
-    printf '  lines only in the old delta: %s\n' "$(printf '%s\n' "$only_before" | grep -c . || true)"
-    printf '\n'
-    printf '%s\n' "$only_after" | head -n 12 | sed 's/^/  + /'
-    printf '%s\n' "$only_before" | head -n 12 | sed 's/^/  - /'
-    cat <<'EOF'
+    # The samples are cut before the verdict is printed, so a failure
+    # making them is still indeterminate rather than half a report at
+    # exit 1. What reaches stdout after this can then only fail as a write.
+    if ! head -n 12 "$tmp/only-after" > "$tmp/sample-after" ||
+       ! head -n 12 "$tmp/only-before" > "$tmp/sample-before"; then
+        indeterminate "the deltas differ, but diagnostic generation failed"
+        remove_compare_tmp
+        return 3
+    fi
+    print_stdout "the comparison" \
+        '\n%s: FAIL — the rebase changed your delta\n\n  lines only in the new delta: %s\n  lines only in the old delta: %s\n\n' \
+        "$PROGRAM" "$only_after_count" "$only_before_count"
+    LC_ALL=C sed 's/^/  + /' "$tmp/sample-after" ||
+        cannot_write "the comparison"
+    LC_ALL=C sed 's/^/  - /' "$tmp/sample-before" ||
+        cannot_write "the comparison"
+    cat <<'EOF' || cannot_write "the comparison"
 
 A silent whole-file re-serialization looks exactly like this: the rebase reports
 success, `git status` is clean, and the delta is many times larger. Check with
@@ -406,20 +730,47 @@ success, `git status` is clean, and the delta is many times larger. Check with
 replay with `git rebase --apply`, which uses `git apply` instead of a per-file
 3-way merge and therefore preserves bytes on a conflict-free rebase.
 EOF
+    remove_compare_tmp
     return 1
-)
+}
 
 # ----------------------------------------------------------------- record -----
 cmd_record() {
     local base_rev="" onto_rev="" upstream="" old_base old_head onto series state state_tmp subjects_tmp subject_count
     while (($#)); do
         case $1 in
-            --base) base_rev=${2:-}; shift 2 || die "--base needs a value" ;;
-            --onto) onto_rev=${2:-}; shift 2 || die "--onto needs a value" ;;
-            --repo) shift 2 ;;
+            --base)
+                (($# >= 2)) || die "--base needs a value"
+                base_rev=$2
+                [[ -n $base_rev ]] || die "--base must not be empty"
+                shift 2 ;;
+            --base=*)
+                base_rev=${1#--base=}
+                [[ -n $base_rev ]] || die "--base must not be empty"
+                shift ;;
+            --onto)
+                (($# >= 2)) || die "--onto needs a value"
+                onto_rev=$2
+                [[ -n $onto_rev ]] || die "--onto must not be empty"
+                shift 2 ;;
+            --onto=*)
+                onto_rev=${1#--onto=}
+                [[ -n $onto_rev ]] || die "--onto must not be empty"
+                shift ;;
+            --repo)
+                (($# >= 2)) || die "--repo needs a value"
+                repo_dir=$2
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift 2 ;;
+            --repo=*)
+                repo_dir=${1#--repo=}
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift ;;
+            --json) JSON_MODE=1; shift ;;
             *) die "unexpected argument to record: $1" ;;
         esac
     done
+    require_repo
 
     old_head=$(resolve HEAD) || die "cannot resolve HEAD"
 
@@ -453,19 +804,34 @@ cmd_record() {
     [[ $series =~ ^[1-9][0-9]*$ ]] || die "git returned a malformed series count"
 
     state=$(state_path) || die "not inside a git work tree"
+    if ((JSON_MODE)); then
+        # Encoded before anything is published: a dead encoder shouldn't
+        # leave a recording behind the error that refused it.
+        local old_base_json old_head_json onto_json state_json
+        encode "$old_base"; old_base_json=$JSON_STRING
+        encode "$old_head"; old_head_json=$JSON_STRING
+        encode "$onto"; onto_json=$JSON_STRING
+        encode "$state"; state_json=$JSON_STRING
+        printf -v JSON_DOCUMENT \
+            '{"schema":"rebase-delta-guard-record/v1","old_base":%s,"old_head":%s,"series":%s,"onto":%s,"state":%s}' \
+            "$old_base_json" "$old_head_json" "$series" "$onto_json" \
+            "$state_json"
+    fi
     umask 077
+    # The EXIT trap owns both temporaries from here. Every failure below
+    # exits, so it covers the refusals the explicit removals used to, and
+    # the signals they couldn't.
     state_tmp=$(mktemp "${state}.tmp.XXXXXX") || die "cannot create a temporary state file"
-    subjects_tmp=$(mktemp "${state}.subjects.tmp.XXXXXX") || {
-        rm -f "$state_tmp"
+    RECORD_STATE_TMP=$state_tmp
+    subjects_tmp=$(mktemp "${state}.subjects.tmp.XXXXXX") ||
         die "cannot create a temporary subjects file"
-    }
+    RECORD_SUBJECTS_TMP=$subjects_tmp
     if ! {
         printf 'old_base=%s\n' "$old_base"
         printf 'old_head=%s\n' "$old_head"
         printf 'series=%s\n' "$series"
         printf 'onto=%s\n' "$onto"
     } > "$state_tmp"; then
-        rm -f "$state_tmp" "$subjects_tmp"
         die "cannot write the recorded state"
     fi
     # Commit subjects, newest first. They are not identities and never authorize
@@ -474,26 +840,26 @@ cmd_record() {
     if ! GIT_NO_REPLACE_OBJECTS=1 git -C "$repo_dir" log \
         --no-show-signature --format=%s \
         "$old_base..$old_head" > "$subjects_tmp"; then
-        rm -f "$state_tmp" "$subjects_tmp"
         die "cannot record the commit subjects"
     fi
     if ! subject_count=$(wc -l < "$subjects_tmp" | tr -d '[:space:]') ||
        [[ ! $subject_count =~ ^[0-9]+$ || $subject_count != "$series" ]]; then
-        rm -f "$state_tmp" "$subjects_tmp"
         die "the recorded subjects are incomplete (expected $series line(s), found ${subject_count:-unknown})"
     fi
     if ! chmod 600 "$state_tmp" "$subjects_tmp" ||
        ! mv -fT "$subjects_tmp" "${state}.subjects" ||
        ! mv -fT "$state_tmp" "$state"; then
-        rm -f "$state_tmp" "$subjects_tmp"
         die "cannot publish the complete recorded state"
     fi
+    RECORD_STATE_TMP="" RECORD_SUBJECTS_TMP=""
 
-    printf 'recorded: base %s  head %s  series %s commit(s)  onto %s\n' \
-        "$old_base" "$old_head" "$series" "$onto"
-    printf 'state: %s\n' "$state"
-    printf 'rebase with the captured identity: git rebase --apply %s\n' "$onto"
-    printf 'after the rebase, run: %s verify\n' "$PROGRAM"
+    if ((JSON_MODE)); then
+        print_document
+        return 0
+    fi
+    print_stdout "the recording" \
+        'recorded: base %s  head %s  series %s commit(s)  onto %s\nstate: %s\nrebase with the captured identity: git rebase --apply %s\nafter the rebase, run: %s verify\n' \
+        "$old_base" "$old_head" "$series" "$onto" "$state" "$onto" "$PROGRAM"
 }
 
 # ----------------------------------------------------------------- verify -----
@@ -502,16 +868,34 @@ cmd_verify() {
     local old_base old_head onto explicit_base ancestor_rc
     while (($#)); do
         case $1 in
-            --new-base) new_base_rev=${2:-}; shift 2 || die "--new-base needs a value" ;;
+            --new-base)
+                (($# >= 2)) || die "--new-base needs a value"
+                new_base_rev=$2
+                [[ -n $new_base_rev ]] || die "--new-base must not be empty"
+                shift 2 ;;
+            --new-base=*)
+                new_base_rev=${1#--new-base=}
+                [[ -n $new_base_rev ]] || die "--new-base must not be empty"
+                shift ;;
             --keep) keep=1; shift ;;
-            --repo) shift 2 ;;
+            --repo)
+                (($# >= 2)) || die "--repo needs a value"
+                repo_dir=$2
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift 2 ;;
+            --repo=*)
+                repo_dir=${1#--repo=}
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift ;;
+            --json) JSON_MODE=1; shift ;;
             *) die "unexpected argument to verify: $1" ;;
         esac
     done
+    require_repo
 
     state=$(state_path) || die "not inside a git work tree"
     if [[ ! -e $state && ! -L $state ]]; then
-        printf '%s: INDETERMINATE — nothing was recorded for this worktree.\n' "$PROGRAM" >&2
+        indeterminate "nothing was recorded for this worktree."
         # shellcheck disable=SC2016
         printf '   Run `%s record` BEFORE the rebase. Reconstructing the\n' "$PROGRAM" >&2
         printf '   pre-rebase head afterwards is the mistake this tool exists to remove.\n' >&2
@@ -548,16 +932,29 @@ cmd_verify() {
     fi
     reject_merge_series "$new_base" "$new_head" "current"
 
-    local rc=0
+    local rc=0 outcome
     compare "$old_base" "$old_head" "$new_base" "$new_head" || rc=$?
     if ((rc == 0 || rc == 1)); then
-        ((keep)) || rm -f "$state" "${state}.subjects"
+        # Encoded first, cleared second, printed last. A dead encoder
+        # leaves the record where it was, a clear that can't happen still
+        # refuses instead of printing, and a write that fails after the
+        # clear exits 2 rather than calling a lost verdict a pass.
+        if ((JSON_MODE)); then
+            outcome=unchanged; ((rc == 1)) && outcome=changed
+            local kept=false; ((keep)) && kept=true
+            build_comparison "$outcome" "$old_base" "$old_head" \
+                "$new_base" "$new_head" ",\"record_kept\":$kept"
+        fi
+        if ((!keep)) && ! rm -f "$state" "${state}.subjects"; then
+            die "the comparison finished, but the recorded state could not be cleared: $state"
+        fi
+        if ((JSON_MODE)); then print_document; fi
     fi
     return "$rc"
 }
 
 # ------------------------------------------------------------------ other -----
-cmd_conflict_files() (
+cmd_conflict_files() {
     local null_output=0 tmp record metadata path mode object stage extra
     local kind quoted
     local -a order=()
@@ -565,13 +962,26 @@ cmd_conflict_files() (
     while (($#)); do
         case $1 in
             -z | --null) null_output=1; shift ;;
-            --repo) shift 2 ;;
+            --repo)
+                (($# >= 2)) || die "--repo needs a value"
+                repo_dir=$2
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift 2 ;;
+            --repo=*)
+                repo_dir=${1#--repo=}
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift ;;
+            --json) JSON_MODE=1; shift ;;
             *) die "unexpected argument to conflict-files: $1" ;;
         esac
     done
+    if ((JSON_MODE && null_output)); then
+        die "--json and --null can't combine: --null is the exact byte form, --json is the document"
+    fi
+    require_repo
 
     tmp=$(mktemp) || die "cannot create a temporary unmerged-index file"
-    trap 'rm -f -- "$tmp"' EXIT
+    CONFLICT_TMP=$tmp
     if ! GIT_NO_REPLACE_OBJECTS=1 git -C "$repo_dir" ls-files \
         --unmerged -z -- > "$tmp"; then
         die "cannot enumerate the unmerged index"
@@ -595,93 +1005,213 @@ cmd_conflict_files() (
             kinds["$path"]=gitlink
         fi
     done < "$tmp"
+    rm -f -- "$tmp"; CONFLICT_TMP=""
 
-    for path in "${order[@]}"; do
+    # Judged whole before anything is printed: text mode used to emit the
+    # conflicts ahead of a newline path and then refuse, so a caller that
+    # read stdout before the exit code acted on half a list.
+    if ((!JSON_MODE && !null_output)); then
+        for path in ${order[@]+"${order[@]}"}; do
+            if [[ ${kinds["$path"]} != gitlink && $path == *$'\n'* ]]; then
+                die "a conflicted file path contains a newline; rerun conflict-files --null"
+            fi
+        done
+    fi
+    local files_json="" gitlinks_json="" separator
+    for path in ${order[@]+"${order[@]}"}; do
         kind=${kinds["$path"]}
         if [[ $kind == gitlink ]]; then
             printf -v quoted '%q' "$path"
             printf '%s: skipped conflicted gitlink %s (index mode 160000); handle it as a submodule, never as a file\n' \
                 "$PROGRAM" "$quoted" >&2
+            if ((JSON_MODE)); then
+                encode "$path"
+                separator=,; [[ -z $gitlinks_json ]] && separator=""
+                gitlinks_json+="$separator$JSON_STRING"
+            fi
             continue
         fi
-        if ((null_output)); then
-            printf '%s\0' "$path"
+        if ((JSON_MODE)); then
+            encode "$path"
+            separator=,; [[ -z $files_json ]] && separator=""
+            files_json+="$separator$JSON_STRING"
+        elif ((null_output)); then
+            print_stdout "the conflict list" '%s\0' "$path"
         else
-            [[ $path != *$'\n'* ]] || die "a conflicted file path contains a newline; rerun conflict-files --null"
-            printf '%s\n' "$path"
+            print_stdout "the conflict list" '%s\n' "$path"
         fi
     done
-)
+    if ((JSON_MODE)); then
+        printf -v JSON_DOCUMENT \
+            '{"schema":"rebase-delta-guard-conflict-files/v1","files":[%s],"gitlinks":[%s]}' \
+            "$files_json" "$gitlinks_json"
+        print_document
+    fi
+}
+
+# status and clear take the globals and nothing else. They used to receive
+# no arguments at all, so `clear bogus` deleted the record at exit 0.
+parse_only_globals() {
+    local name=$1; shift
+    while (($#)); do
+        case $1 in
+            --repo)
+                (($# >= 2)) || die "--repo needs a value"
+                repo_dir=$2
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift 2 ;;
+            --repo=*)
+                repo_dir=${1#--repo=}
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift ;;
+            --json) JSON_MODE=1; shift ;;
+            *) die "unexpected argument to $name: $1" ;;
+        esac
+    done
+    require_repo
+}
 
 cmd_check() {
-    (($# == 4)) || die "check needs exactly four revisions: OLD_BASE OLD_HEAD NEW_BASE NEW_HEAD"
-    local r=() rev
-    for rev in "$@"; do
-        local sha
+    local -a revisions=()
+    while (($#)); do
+        case $1 in
+            --) shift; revisions+=("$@"); break ;;
+            --repo)
+                (($# >= 2)) || die "--repo needs a value"
+                repo_dir=$2
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift 2 ;;
+            --repo=*)
+                repo_dir=${1#--repo=}
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift ;;
+            --json) JSON_MODE=1; shift ;;
+            *) revisions+=("$1"); shift ;;
+        esac
+    done
+    require_repo
+    ((${#revisions[@]} == 4)) || die "check needs exactly four revisions: OLD_BASE OLD_HEAD NEW_BASE NEW_HEAD"
+    local r=() rev sha rc=0 outcome
+    for rev in "${revisions[@]}"; do
+        [[ -n $rev ]] || die "check revisions must not be empty"
         sha=$(resolve "$rev") || die "not a commit: $rev"
         r+=("$sha")
     done
-    compare "${r[0]}" "${r[1]}" "${r[2]}" "${r[3]}"
+    compare "${r[0]}" "${r[1]}" "${r[2]}" "${r[3]}" || rc=$?
+    if ((JSON_MODE && (rc == 0 || rc == 1))); then
+        outcome=unchanged; ((rc == 1)) && outcome=changed
+        build_comparison "$outcome" "${r[0]}" "${r[1]}" "${r[2]}" "${r[3]}" ""
+        print_document
+    fi
+    return "$rc"
 }
 
 cmd_status() {
+    parse_only_globals status "$@"
     local state
     state=$(state_path) || die "not inside a git work tree"
     if [[ ! -e $state && ! -L $state ]]; then
-        printf '%s: no recording for this worktree (%s)\n' "$PROGRAM" "$state"
+        # No recording is status's answer, at the indeterminate exit; a
+        # malformed record below is the error document instead.
+        if ((JSON_MODE)); then
+            encode "$state"
+            printf -v JSON_DOCUMENT \
+                '{"schema":"rebase-delta-guard-status/v1","recorded":false,"state":%s}' \
+                "$JSON_STRING"
+            print_document
+        else
+            print_stdout "the status" \
+                '%s: no recording for this worktree (%s)\n' "$PROGRAM" "$state"
+        fi
         return 3
     fi
     load_record "$state" || return 3
-    printf 'state: %s\n' "$state"
-    printf 'old_base=%s\nold_head=%s\nseries=%s\nonto=%s\n' \
-        "$STATE_OLD_BASE" "$STATE_OLD_HEAD" "$STATE_SERIES" "$STATE_ONTO"
+    if ((JSON_MODE)); then
+        local state_json old_base_json old_head_json onto_json
+        encode "$state"; state_json=$JSON_STRING
+        encode "$STATE_OLD_BASE"; old_base_json=$JSON_STRING
+        encode "$STATE_OLD_HEAD"; old_head_json=$JSON_STRING
+        encode "$STATE_ONTO"; onto_json=$JSON_STRING
+        printf -v JSON_DOCUMENT \
+            '{"schema":"rebase-delta-guard-status/v1","recorded":true,"state":%s,"old_base":%s,"old_head":%s,"series":%s,"onto":%s}' \
+            "$state_json" "$old_base_json" "$old_head_json" "$STATE_SERIES" \
+            "$onto_json"
+        print_document
+        return 0
+    fi
+    print_stdout "the status" \
+        'state: %s\nold_base=%s\nold_head=%s\nseries=%s\nonto=%s\n' \
+        "$state" "$STATE_OLD_BASE" "$STATE_OLD_HEAD" "$STATE_SERIES" \
+        "$STATE_ONTO"
 }
 
 cmd_clear() {
-    local state
+    parse_only_globals clear "$@"
+    local state existed=false
     state=$(state_path) || die "not inside a git work tree"
-    rm -f "$state" "$state.subjects"
-    printf '%s: cleared %s\n' "$PROGRAM" "$state"
+    if [[ -e $state || -L $state || -e $state.subjects || -L $state.subjects ]]; then
+        existed=true
+    fi
+    # Judged whole before anything is deleted, and encoded the same way: a
+    # directory wearing either name used to refuse only after `rm` had
+    # already taken its partner, and a dead encoder shouldn't clear a
+    # record behind its error.
+    if [[ (-d $state && ! -L $state) ||
+          (-d $state.subjects && ! -L $state.subjects) ]]; then
+        die "the recorded state could not be cleared: $state"
+    fi
+    if ((JSON_MODE)); then
+        encode "$state"
+        printf -v JSON_DOCUMENT \
+            '{"schema":"rebase-delta-guard-clear/v1","state":%s,"existed":%s}' \
+            "$JSON_STRING" "$existed"
+    fi
+    rm -f "$state" "$state.subjects" ||
+        die "the recorded state could not be cleared: $state"
+    if ((JSON_MODE)); then
+        print_document
+        return 0
+    fi
+    print_stdout "the clear" '%s: cleared %s\n' "$PROGRAM" "$state"
 }
 
 # ------------------------------------------------------------------- main -----
 main() {
-    local args=()
-    # --repo may appear anywhere; pull it out first so every subcommand honours it.
+    scan_modes "$@"
+    if ((HELP_REQUESTED)); then
+        usage
+        return 0
+    fi
+    # The globals may stand before the command; each command accepts them
+    # with its own options too, and nothing is pulled out of a value's place.
     while (($#)); do
         case $1 in
             --repo)
-                repo_dir=${2:-}
-                [[ -n $repo_dir ]] || die "--repo needs a value"
-                shift 2
-                ;;
-            -h | --help)
-                usage
-                return 0
-                ;;
-            *)
-                args+=("$1")
-                shift
-                ;;
+                (($# >= 2)) || die "--repo needs a value"
+                repo_dir=$2
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift 2 ;;
+            --repo=*)
+                repo_dir=${1#--repo=}
+                [[ -n $repo_dir ]] || die "--repo must not be empty"
+                shift ;;
+            --json) JSON_MODE=1; shift ;;
+            *) break ;;
         esac
     done
-    [[ -n $repo_dir ]] || repo_dir=$PWD
-    git -C "$repo_dir" rev-parse --show-toplevel >/dev/null 2>&1 ||
-        die "$repo_dir is not inside a git work tree"
-
-    ((${#args[@]})) || { usage; return 2; }
-    local sub=${args[0]}
-    unset 'args[0]'
-    set -- ${args[@]+"${args[@]}"}
-
+    (($#)) || die "a subcommand is needed (record|verify|check|conflict-files|status|clear); run $PROGRAM --help"
+    local sub=$1; shift
+    case $sub in
+        record | verify | check | conflict-files | status | clear) COMMAND=$sub ;;
+        *) die "unknown subcommand: $sub (record|verify|check|conflict-files|status|clear)" ;;
+    esac
     case $sub in
         record) cmd_record "$@" ;;
         verify) cmd_verify "$@" ;;
         check) cmd_check "$@" ;;
         conflict-files) cmd_conflict_files "$@" ;;
-        status) cmd_status ;;
-        clear) cmd_clear ;;
-        *) die "unknown subcommand: $sub (record|verify|check|conflict-files|status|clear)" ;;
+        status) cmd_status "$@" ;;
+        clear) cmd_clear "$@" ;;
     esac
 }
 

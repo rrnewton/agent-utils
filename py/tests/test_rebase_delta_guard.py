@@ -22,7 +22,9 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -885,3 +887,808 @@ def test_guard_is_executable_and_reports_usage() -> None:
     assert os.access(GUARD, os.X_OK), "the tool must be committed executable"
     result = subprocess.run([str(GUARD)], capture_output=True, text=True, check=False)
     assert result.returncode == 2
+
+
+# ------------------------------------------------------------------- --json ---
+#
+# The shared CLI contract: --json makes stdout one versioned document and
+# nothing else, refusals included, while the same words still go to stderr
+# and every exit code keeps its meaning. Parsing tightened beside it, because
+# probing showed `clear bogus` deleting a record and `--base --help` printing
+# help at exit 0.
+
+
+def guard_bytes(
+    repo: Path | None, *args: bytes, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    run_env = dict(os.environ)
+    if env is not None:
+        run_env.update(env)
+    argv = [os.fsencode(GUARD)]
+    if repo is not None:
+        argv += [b"--repo", os.fsencode(repo)]
+    return subprocess.run(
+        [*argv, *args], capture_output=True, check=False, env=run_env
+    )
+
+
+def document(
+    result: subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes],
+) -> dict[str, object]:
+    """Read stdout the way a strict caller would: one document, valid UTF-8."""
+    raw = result.stdout
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")  # a strict caller refuses anything else
+    assert raw.endswith("\n") and raw.count("\n") == 1, repr(raw)
+    parsed = json.loads(raw)
+    assert isinstance(parsed, dict)
+    # json.loads accepts a lone surrogate escape; a strict caller doesn't.
+    def strings(value: object) -> list[str]:
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, dict):
+            return [s for v in value.values() for s in strings(v)]
+        if isinstance(value, list):
+            return [s for v in value for s in strings(v)]
+        return []
+
+    assert not any(
+        0xD800 <= ord(c) <= 0xDFFF for s in strings(parsed) for c in s
+    ), repr(raw)
+    return parsed
+
+
+def plant_unmerged(repo: Path, entries: list[tuple[bytes, bytes]]) -> None:
+    """Plant unmerged index stages directly, so hostile path bytes are real."""
+    blob = subprocess.run(
+        ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+        input=b"planted\n",
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+    info = b"".join(
+        b"%s %s %d\t%s\0" % (mode, blob, stage, path)
+        for mode, path in entries
+        for stage in (1, 2)
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "update-index", "-z", "--index-info"],
+        input=info,
+        capture_output=True,
+        check=True,
+    )
+
+
+def test_json_check_unchanged_is_one_document(fixture_repo: Fixture) -> None:
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+    assert rebase(repo, fixture_repo.new_base).returncode == 0
+    new_head = git(repo, "rev-parse", "HEAD")
+
+    result = guard(
+        repo, "check", fixture_repo.old_base, fixture_repo.old_head,
+        fixture_repo.new_base, new_head, "--json",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == ""
+    doc = document(result)
+    assert doc.keys() == {
+        "schema", "command", "outcome", "old_base", "old_head", "new_base",
+        "new_head", "before", "after", "lines_only_in_new", "lines_only_in_old",
+    }
+    assert doc["schema"] == "rebase-delta-guard-comparison/v1"
+    assert doc["command"] == "check"
+    assert doc["outcome"] == "unchanged"
+    assert doc["old_base"] == fixture_repo.old_base
+    assert doc["new_head"] == new_head
+    assert doc["lines_only_in_new"] == 0 and doc["lines_only_in_old"] == 0
+    before, after = doc["before"], doc["after"]
+    assert isinstance(before, dict) and isinstance(after, dict)
+    assert before.keys() == after.keys() == {"bytes", "files"}
+    assert before["files"] == after["files"] == 1
+    assert isinstance(before["bytes"], int) and before["bytes"] > 0
+
+
+def test_json_check_changed_carries_counts_not_delta_lines(
+    fixture_repo: Fixture,
+) -> None:
+    repo = fixture_repo.repo
+    result = guard(
+        repo, "--json", "check", fixture_repo.old_base, fixture_repo.old_head,
+        fixture_repo.old_base, fixture_repo.old_base,
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    doc = document(result)
+    assert doc["outcome"] == "changed"
+    assert doc["lines_only_in_new"] == 0
+    lines_old = doc["lines_only_in_old"]
+    assert isinstance(lines_old, int) and lines_old > 0
+    # The delta itself is hostile, unbounded text; the record names the
+    # commits and the counts, and text mode keeps the sample.
+    assert "PLANTED" not in result.stdout
+    text = guard(
+        repo, "check", fixture_repo.old_base, fixture_repo.old_head,
+        fixture_repo.old_base, fixture_repo.old_base,
+    )
+    assert text.returncode == 1 and "FAIL" in text.stdout
+    assert f"lines only in the old delta: {lines_old}" in text.stdout
+    assert "lines only in the new delta: 0" in text.stdout
+
+
+def test_json_record_status_verify_and_clear(fixture_repo: Fixture) -> None:
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+
+    missing = guard(repo, "status", "--json")
+    assert missing.returncode == 3
+    doc = document(missing)
+    assert doc.keys() == {"schema", "recorded", "state"}
+    assert doc["schema"] == "rebase-delta-guard-status/v1"
+    assert doc["recorded"] is False
+
+    recorded = guard(repo, "record", f"--base={fixture_repo.old_base}", "--json")
+    assert recorded.returncode == 0, recorded.stdout + recorded.stderr
+    doc = document(recorded)
+    assert doc.keys() == {"schema", "old_base", "old_head", "series", "onto", "state"}
+    assert doc["schema"] == "rebase-delta-guard-record/v1"
+    assert doc["old_base"] == fixture_repo.old_base
+    assert doc["old_head"] == fixture_repo.old_head
+    assert doc["series"] == 1
+    assert doc["onto"] == fixture_repo.new_base
+
+    status = guard(repo, "status", "--json")
+    assert status.returncode == 0
+    doc = document(status)
+    assert doc["schema"] == "rebase-delta-guard-status/v1"
+    assert doc["recorded"] is True and doc["series"] == 1
+
+    assert rebase(repo, fixture_repo.new_base).returncode == 0
+    kept = guard(repo, "verify", "--keep", "--json")
+    assert kept.returncode == 0, kept.stdout + kept.stderr
+    doc = document(kept)
+    assert doc["command"] == "verify" and doc["record_kept"] is True
+    state, subjects = state_files(repo)
+    assert state.exists() and subjects.exists()
+
+    verified = guard(repo, "verify", "--json")
+    assert verified.returncode == 0
+    assert document(verified)["record_kept"] is False
+    assert not state.exists() and not subjects.exists()
+
+    cleared = guard(repo, "clear", "--json")
+    assert cleared.returncode == 0
+    doc = document(cleared)
+    assert doc.keys() == {"schema", "state", "existed"}
+    assert doc["schema"] == "rebase-delta-guard-clear/v1"
+    assert doc["existed"] is False
+
+
+def test_json_refusals_keep_stderr_and_exit_codes(fixture_repo: Fixture) -> None:
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+
+    missing = guard(repo, "verify", "--json")
+    assert missing.returncode == 3
+    assert "INDETERMINATE" in missing.stderr and "BEFORE the rebase" in missing.stderr
+    doc = document(missing)
+    assert doc.keys() == {"schema", "command", "outcome", "exit_code", "error"}
+    assert doc["schema"] == "rebase-delta-guard-error/v1"
+    assert doc["command"] == "verify"
+    assert doc["outcome"] == "indeterminate" and doc["exit_code"] == 3
+    assert isinstance(doc["error"], str) and "nothing was recorded" in doc["error"]
+
+    bad = guard(repo, "check", "nope", "nope", "nope", "nope", "--json")
+    assert bad.returncode == 2 and "not a commit: nope" in bad.stderr
+    doc = document(bad)
+    assert doc["outcome"] == "error" and doc["exit_code"] == 2
+
+    # A malformed record is indeterminate in status too, not a status answer.
+    assert guard(repo, "record", "--base", fixture_repo.old_base).returncode == 0
+    state, _ = state_files(repo)
+    state.write_text("forged\n")
+    malformed = guard(repo, "status", "--json")
+    assert malformed.returncode == 3
+    assert document(malformed)["outcome"] == "indeterminate"
+    assert state.exists()
+
+    # No repository is needed to refuse a line that names no command.
+    for args, word in ((("--json",), "subcommand is needed"),
+                       (("frobnicate", "--json"), "unknown subcommand")):
+        result = subprocess.run(
+            [str(GUARD), *args], capture_output=True, text=True, check=False,
+            cwd=repo,
+        )
+        assert result.returncode == 2, args
+        doc = document(result)
+        assert doc["command"] is None and word in str(doc["error"])
+
+
+def test_status_and_clear_refuse_extra_arguments(fixture_repo: Fixture) -> None:
+    """`clear bogus` used to delete the record; a typo isn't a command."""
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+    assert guard(repo, "record", "--base", fixture_repo.old_base).returncode == 0
+    state, subjects = state_files(repo)
+
+    for args in (("status", "bogus"), ("clear", "bogus"),
+                 ("clear", "--json", "bogus"), ("status", "--keep")):
+        result = guard(repo, *args)
+        assert result.returncode == 2, args
+        assert "unexpected argument" in result.stderr
+        assert state.exists() and subjects.exists(), args
+        if "--json" in args:
+            assert document(result)["command"] == "clear"
+        else:
+            assert result.stdout == ""
+
+
+def test_flag_values_are_values_not_flags(fixture_repo: Fixture) -> None:
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+
+    # --help as a value used to print help at exit 0, discarding the line.
+    helped = guard(repo, "record", "--base", "--help")
+    assert helped.returncode == 2
+    assert "cannot resolve --base --help" in helped.stderr
+    assert "USAGE" not in helped.stdout
+
+    # --json as a value doesn't earn a document, in either spelling.
+    for args in (("record", "--base", "--json"),
+                 ("record", "--base=--json"),
+                 ("check", "--", "--json", "a", "b", "c"),
+                 ("record", "--json=1")):
+        result = guard(repo, *args)
+        assert result.returncode == 2, args
+        assert result.stdout == "", args
+
+    # The exact flag behind a bad word still counts.
+    bad = guard(repo, "record", "--bad", "--json")
+    assert bad.returncode == 2
+    assert "--bad" in str(document(bad)["error"])
+
+    # Help stays text, even beside --json.
+    for help_args in (("--help",), ("--json", "--help"), ("verify", "--help")):
+        result = guard(repo, *help_args)
+        assert result.returncode == 0 and "USAGE" in result.stdout, help_args
+        assert "--json" in result.stdout and "INDETERMINATE" in result.stdout
+
+
+def test_empty_values_refuse_by_name(fixture_repo: Fixture) -> None:
+    """An empty --base used to fall through to the upstream, the guess this
+    tool exists to prevent. The fixture has an upstream on purpose."""
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+    state, _ = state_files(repo)
+
+    cases = (
+        (("record", "--base", ""), "--base must not be empty"),
+        (("record", "--base="), "--base must not be empty"),
+        (("record", "--onto", ""), "--onto must not be empty"),
+        (("verify", "--new-base", ""), "--new-base must not be empty"),
+        (("check", "", "a", "b", "c"), "revisions must not be empty"),
+    )
+    for args, word in cases:
+        result = guard(repo, *args, "--json")
+        assert result.returncode == 2, args
+        assert word in result.stderr and word in str(document(result)["error"])
+        assert not state.exists(), args
+
+    empty_repo = subprocess.run(
+        [str(GUARD), "--repo=", "status", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    assert empty_repo.returncode == 2
+    assert "--repo must not be empty" in str(document(empty_repo)["error"])
+
+
+def test_json_conflict_files_and_hostile_paths(fixture_repo: Fixture) -> None:
+    repo = fixture_repo.repo
+    hostile = [
+        b"a.txt",
+        b"b\nc.txt",
+        b'quote".txt',
+        b"back\\slash.txt",
+        b"tab\tname.txt",
+        "caf\u00e9-\U0001f600.txt".encode(),
+        b"bad-\xff.txt",
+        b"overlong-\xc0\xaf.txt",
+        b"surrogate-\xed\xa0\x80.txt",
+        b"control-\x01\x1f.txt",
+        b"del-\x7f.txt",
+    ]
+    plant_unmerged(
+        repo,
+        [(b"100644", p) for p in hostile] + [(b"160000", b"sub-\xff")],
+    )
+
+    # Text refuses the newline before printing anything at all.
+    text = guard_bytes(repo, b"conflict-files")
+    assert text.returncode == 2
+    assert text.stdout == b""
+    assert b"contains a newline" in text.stderr
+
+    # --null keeps the exact bytes, gitlink excluded.
+    nul = guard_bytes(repo, b"conflict-files", b"--null")
+    assert nul.returncode == 0, nul.stderr
+    assert sorted(nul.stdout.rstrip(b"\0").split(b"\0")) == sorted(hostile)
+    assert b"skipped conflicted gitlink" in nul.stderr
+
+    result = guard_bytes(repo, b"conflict-files", b"--json")
+    assert result.returncode == 0, result.stderr
+    assert b"skipped conflicted gitlink" in result.stderr
+    doc = document(result)
+    assert doc.keys() == {"schema", "files", "gitlinks"}
+    assert doc["schema"] == "rebase-delta-guard-conflict-files/v1"
+    files = doc["files"]
+    assert isinstance(files, list)
+    shown = sorted(str(f) for f in files)
+    # Valid text round-trips; bytes that aren't UTF-8 are shown
+    # byte-escaped, the suite's spelling, so --null stays the exact form.
+    assert shown == sorted([
+        "a.txt", "b\nc.txt", 'quote".txt', "back\\slash.txt",
+        "tab\tname.txt", "caf\u00e9-\U0001f600.txt", "bad-\\udcff.txt",
+        "overlong-\\udcc0\\udcaf.txt",
+        "surrogate-\\udced\\udca0\\udc80.txt",
+        "control-\x01\x1f.txt", "del-\x7f.txt",
+    ])
+    assert doc["gitlinks"] == ["sub-\\udcff"]
+
+    both = guard(repo, "conflict-files", "--json", "--null")
+    assert both.returncode == 2
+    assert "--null" in str(document(both)["error"])
+
+
+def test_json_error_escapes_a_hostile_word(fixture_repo: Fixture) -> None:
+    result = guard_bytes(
+        fixture_repo.repo, b"check", b"bad-\xff\x01\"", b"a", b"b", b"c", b"--json"
+    )
+    assert result.returncode == 2
+    doc = document(result)
+    assert "bad-\\udcff\x01\"" in str(doc["error"])
+
+
+def test_json_failed_diff_is_indeterminate_and_retains_record(
+    fixture_repo: Fixture, tmp_path: Path
+) -> None:
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+    assert guard(repo, "record", "--base", fixture_repo.old_base).returncode == 0
+    assert rebase(repo, fixture_repo.new_base).returncode == 0
+    state, subjects = state_files(repo)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    _fake, env = tool_path(
+        tmp_path, "git",
+        'for a in "$@"; do [[ $a == diff ]] && exit 86; done\nexec %s "$@"\n'
+        % shlex.quote(real_git),
+    )
+
+    result = guard(repo, "verify", "--json", env=env)
+
+    assert result.returncode == 3
+    doc = document(result)
+    assert doc["outcome"] == "indeterminate"
+    assert state.exists() and subjects.exists()
+    assert guard(repo, "verify", "--json").returncode == 0
+
+
+def guard_full(
+    repo: Path, *args: str, env: dict[str, str] | None = None
+) -> tuple[int, str]:
+    """Run the guard with stdout on /dev/full, where every write fails."""
+    if not Path("/dev/full").exists():
+        pytest.skip("this platform has no /dev/full")
+    run_env = dict(os.environ)
+    if env is not None:
+        run_env.update(env)
+    with open("/dev/full", "wb") as full:
+        result = subprocess.run(
+            [str(GUARD), "--repo", str(repo), *args],
+            stdout=full, stderr=subprocess.PIPE, text=True, check=False,
+            env=run_env,
+        )
+    return result.returncode, result.stderr
+
+
+def test_a_document_that_cannot_be_written_is_not_a_success(
+    fixture_repo: Fixture,
+) -> None:
+    """Exit 2 when the product can't be written, whatever the verdict was.
+
+    The load-bearing case is verify, which clears the record before it
+    prints so the document can say whether the record is still there. A
+    full disk at that moment loses the only copy of the answer, so exit 0
+    would launder a lost verdict into a pass. The changed and
+    indeterminate exits move to 2 as well, because 1 and 3 claim a
+    document the caller never received.
+    """
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+    state, _ = state_files(repo)
+    unchanged = (fixture_repo.old_base, fixture_repo.old_head,
+                 fixture_repo.old_base, fixture_repo.old_head)
+    changed = (fixture_repo.old_base, fixture_repo.old_head,
+               fixture_repo.old_base, fixture_repo.old_base)
+    cases = (
+        ("status, no recording", ("status", "--json")),
+        ("indeterminate", ("verify", "--json")),
+        ("conflict-files", ("conflict-files", "--json")),
+        ("check unchanged", ("check", "--json", *unchanged)),
+        ("check changed", ("check", "--json", *changed)),
+        ("error", ("check", "nope", "nope", "nope", "nope", "--json")),
+        ("help", ("--help",)),
+    )
+    for label, args in cases:
+        rc, stderr = guard_full(repo, *args)
+        assert rc == 2, label
+        assert "cannot write" in stderr, label
+
+    rc, stderr = guard_full(repo, "record", "--base", fixture_repo.old_base,
+                             "--json")
+    assert rc == 2 and "cannot write" in stderr
+    assert state.exists(), "the record was published before its document"
+    assert guard_full(repo, "status", "--json")[0] == 2
+
+    assert rebase(repo, fixture_repo.new_base).returncode == 0
+    assert guard_full(repo, "verify", "--keep", "--json")[0] == 2
+    assert state.exists()
+    rc, stderr = guard_full(repo, "verify", "--json")
+    assert rc == 2 and "cannot write" in stderr
+    assert not state.exists(), "the verdict is gone, and 2 says exactly that"
+
+    assert guard(repo, "record", "--base", fixture_repo.new_base,
+                 "--onto", fixture_repo.new_base).returncode == 0
+    assert guard_full(repo, "clear", "--json")[0] == 2
+    assert not state.exists()
+    assert guard_full(repo, "clear", "--json")[0] == 2
+
+
+def test_text_that_cannot_be_written_is_not_a_success(
+    fixture_repo: Fixture,
+) -> None:
+    """The same rule in text mode, with the answers that print nothing kept."""
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+    state, _ = state_files(repo)
+    # Nothing on stdout is still an honest answer at its own exit.
+    assert guard_full(repo, "verify")[0] == 3
+    assert guard_full(repo, "conflict-files")[0] == 0
+    assert guard_full(repo, "conflict-files", "--null")[0] == 0
+
+    cases = (
+        ("status, no recording", ("status",)),
+        ("check unchanged", ("check", fixture_repo.old_base,
+                             fixture_repo.old_head, fixture_repo.old_base,
+                             fixture_repo.old_head)),
+        ("check changed", ("check", fixture_repo.old_base,
+                           fixture_repo.old_head, fixture_repo.old_base,
+                           fixture_repo.old_base)),
+    )
+    for label, args in cases:
+        rc, stderr = guard_full(repo, *args)
+        assert rc == 2, label
+        assert "cannot write" in stderr, label
+
+    assert guard_full(repo, "record", "--base", fixture_repo.old_base)[0] == 2
+    assert state.exists()
+    assert guard_full(repo, "status")[0] == 2
+    plant_unmerged(repo, [(b"100644", b"a.txt")])
+    assert guard_full(repo, "conflict-files")[0] == 2
+    assert guard_full(repo, "conflict-files", "--null")[0] == 2
+    assert guard_full(repo, "clear")[0] == 2
+    assert not state.exists()
+
+
+def test_a_broken_pipe_gets_the_same_refusal_as_a_full_disk(
+    fixture_repo: Fixture,
+) -> None:
+    """SIGPIPE used to kill the shell inside a builtin, past every check."""
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+    plant_unmerged(repo, [(b"100644", b"a.txt")])
+
+    def broken(*args: str) -> tuple[int, str]:
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            result = subprocess.run(
+                [str(GUARD), "--repo", str(repo), *args],
+                stdout=write_end, stderr=subprocess.PIPE, text=True,
+                check=False,
+            )
+        finally:
+            os.close(write_end)
+        return result.returncode, result.stderr
+
+    cases = (
+        ("check document", ("check", "--json", fixture_repo.old_base,
+                            fixture_repo.old_head, fixture_repo.old_base,
+                            fixture_repo.old_head)),
+        ("check text", ("check", fixture_repo.old_base,
+                        fixture_repo.old_head, fixture_repo.old_base,
+                        fixture_repo.old_base)),
+        ("conflict list", ("conflict-files", "--null")),
+        ("help", ("--help",)),
+    )
+    for label, args in cases:
+        rc, stderr = broken(*args)
+        assert rc == 2, label
+        assert "cannot write" in stderr, label
+
+
+def test_the_encoder_dies_when_its_byte_source_fails(
+    fixture_repo: Fixture, tmp_path: Path
+) -> None:
+    """Valid JSON carrying empty identities is worse than no document.
+
+    Without `od` the old encoder answered an unchanged comparison whose
+    four commits were all empty strings at exit 0, for a guard whose whole
+    point is identity. A failing, malformed or short byte source, and an
+    absent one, all refuse with one plain error document that needs no
+    encoding of its own. Text mode doesn't need the encoder and still works.
+    """
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+    state, _ = state_files(repo)
+    _fake, base_env = tool_path(
+        tmp_path,
+        "od",
+        "case ${OD_MODE:-fail} in\n"
+        "  fail) printf '65 '; exit 86 ;;\n"
+        "  malformed) printf '999 nope\\n' ;;\n"
+        "  short) printf '65\\n' ;;\n"
+        "esac\n",
+    )
+
+    def env(mode: str) -> dict[str, str]:
+        return {**base_env, "OD_MODE": mode}
+
+    cases = (
+        ("fail", ("check", "--json", fixture_repo.old_base,
+                  fixture_repo.old_head, fixture_repo.old_base,
+                  fixture_repo.old_head), "check"),
+        ("malformed", ("status", "--json"), "status"),
+        ("short", ("status", "bogus", "--json"), "status"),
+    )
+    for mode, args, command in cases:
+        result = guard(repo, *args, env=env(mode))
+        assert result.returncode == 2, mode
+        assert "od" in result.stderr, mode
+        doc = document(result)
+        assert doc.keys() == {"schema", "command", "outcome", "exit_code",
+                              "error"}, mode
+        assert doc["schema"] == "rebase-delta-guard-error/v1", mode
+        assert doc["command"] == command, mode
+        assert doc["outcome"] == "error" and doc["exit_code"] == 2, mode
+        assert "od" in str(doc["error"]), mode
+
+    # The record's document is encoded before anything is published, so a
+    # dead encoder doesn't leave a recording behind an error.
+    recorded = guard(repo, "record", "--base", fixture_repo.old_base,
+                     "--json", env=env("fail"))
+    assert recorded.returncode == 2
+    assert document(recorded)["command"] == "record"
+    assert not state.exists()
+
+    # An absent od, not only a failing one: everything else the guard
+    # needs is linked in, so the encoder is the only thing missing.
+    bin_dir = tmp_path / "no-od-bin"
+    bin_dir.mkdir()
+    for name in ("bash", "cat", "chmod", "cmp", "comm", "git", "head",
+                 "mktemp", "mv", "rm", "sed", "sort", "tr", "wc"):
+        found = shutil.which(name)
+        assert found is not None, name
+        (bin_dir / name).symlink_to(found)
+    absent = guard(repo, "check", "--json", fixture_repo.old_base,
+                   fixture_repo.old_head, fixture_repo.old_base,
+                   fixture_repo.old_head, env={"PATH": str(bin_dir)})
+    assert absent.returncode == 2, absent.stdout + absent.stderr
+    assert document(absent)["command"] == "check"
+    assert "od" in str(document(absent)["error"])
+
+    assert guard(repo, "status", env=env("fail")).returncode == 3
+    text = guard(repo, "check", fixture_repo.old_base, fixture_repo.old_head,
+                 fixture_repo.old_base, fixture_repo.old_head,
+                 env=env("fail"))
+    assert text.returncode == 0 and "OK" in text.stdout
+
+
+def test_an_empty_token_is_a_command_word_and_the_scan_stops_looking(
+    fixture_repo: Fixture,
+) -> None:
+    """`'' record --base --json` hasn't named record, so nothing is a value.
+
+    The scan used to test whether the command string was empty, which an
+    empty first word leaves true, so the first later word that wasn't a
+    global became the command it used for value placement and `--json` was
+    eaten as a revision behind a bad word. The same scan now names a known
+    command it has already read: null is for a command that's genuinely
+    missing or unknown, not for one standing behind a bad global.
+    """
+    repo = fixture_repo.repo
+
+    def direct(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(GUARD), *args], capture_output=True, text=True,
+            check=False, cwd=repo,
+        )
+
+    cases: tuple[tuple[tuple[str, ...], str | None, str], ...] = (
+        (("", "--json"), None, "unknown subcommand"),
+        (("", "--repo", "--json"), None, "unknown subcommand"),
+        (("", "record", "--base", "--json"), None, "unknown subcommand"),
+        (("", "status", "--json"), None, "unknown subcommand"),
+        (("bogus", "--repo", "--json"), None, "unknown subcommand"),
+        (("--json", "--repo=", "status"), "status", "--repo must not be empty"),
+        (("status", "--repo=", "--json"), "status", "--repo must not be empty"),
+        (("--json", "--repo=", "conflict-files"), "conflict-files",
+         "--repo must not be empty"),
+        (("--json", "--repo=", "bogus"), None, "--repo must not be empty"),
+        (("--repo", "status", "--json"), None, "subcommand is needed"),
+    )
+    for args, command, word in cases:
+        result = direct(*args)
+        assert result.returncode == 2, args
+        doc = document(result)
+        assert doc["command"] == command, args
+        assert word in str(doc["error"]), args
+
+    # Help behind the empty word is help, the way it already was behind a
+    # bad one, while a flag in a real value's place still isn't a flag.
+    for args in (("", "record", "--base", "--help"),
+                 ("bogus", "record", "--base", "--help")):
+        result = direct(*args)
+        assert result.returncode == 0 and "USAGE" in result.stdout, args
+    eaten = direct("--repo", "--json", "status")
+    assert eaten.returncode == 2 and eaten.stdout == ""
+
+
+def test_a_checkout_ending_in_a_newline_owns_its_own_record(
+    tmp_path: Path,
+) -> None:
+    """The guard mustn't quietly write a sibling checkout's record.
+
+    Command substitution strips trailing newlines, so a checkout whose
+    name ends in one lost it at the root and pointed at its sibling: with
+    the sibling present, record wrote there and reported success, while
+    the same checkout judged from a subdirectory worked. The state path
+    comes from the absolute git dir now, with a sentinel against the
+    stripping, so the root and a subdirectory agree.
+    """
+    real = Path(f"{tmp_path}/repo\n")
+    sibling = tmp_path / "repo"
+    init_repo(real)
+    init_repo(sibling)
+    (real / "f").write_text("a\n")
+    git(real, "add", "f")
+    git(real, "commit", "-q", "-m", "base")
+    base = git(real, "rev-parse", "HEAD")
+    (real / "f").write_text("b\n")
+    git(real, "commit", "-q", "-am", "head")
+
+    def direct(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(GUARD), *args], capture_output=True, text=True,
+            check=False, cwd=cwd,
+        )
+
+    recorded = direct(real, "record", "--base", base, "--onto", base,
+                      "--json")
+    assert recorded.returncode == 0, recorded.stdout + recorded.stderr
+    expected = str(real / ".git" / "rebase-delta-guard.state")
+    assert document(recorded)["state"] == expected
+    assert (real / ".git" / "rebase-delta-guard.state").exists()
+    assert not (sibling / ".git" / "rebase-delta-guard.state").exists()
+
+    status = direct(real, "status", "--json")
+    assert status.returncode == 0
+    assert document(status)["state"] == expected
+    (real / "sub").mkdir()
+    below = direct(real / "sub", "status", "--json")
+    assert below.returncode == 0
+    assert document(below)["state"] == expected
+    # The sibling is a different checkout and sees no recording at all.
+    assert direct(sibling, "status", "--json").returncode == 3
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_an_interrupted_comparison_leaves_no_delta_behind(
+    fixture_repo: Fixture, tmp_path: Path, sig: signal.Signals
+) -> None:
+    """A signal isn't a return, so cleanup can't live on the returns alone.
+
+    The check waits on the shim's own ready file rather than on a clock, so
+    a hot machine can't make it flaky: the comparison is known to be inside
+    its diff, with its temporary directory present, before the whole
+    process group gets the signal.
+    """
+    repo = fixture_repo.repo
+    ready = tmp_path / "diff-started"
+    real_git = shutil.which("git")
+    assert real_git is not None
+    _fake, env = tool_path(
+        tmp_path,
+        "git",
+        'for a in "$@"; do\n'
+        '    if [[ $a == diff ]]; then : > "$DELTA_GUARD_READY"; '
+        "exec sleep 60; fi\n"
+        'done\nexec %s "$@"\n' % shlex.quote(real_git),
+    )
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    run_env = {**os.environ, **env, "TMPDIR": str(tmpdir),
+               "DELTA_GUARD_READY": str(ready)}
+    proc = subprocess.Popen(
+        [str(GUARD), "--repo", str(repo), "check", "--json",
+         fixture_repo.old_base, fixture_repo.old_head,
+         fixture_repo.old_base, fixture_repo.old_head],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=run_env, start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while (not ready.exists() and proc.poll() is None
+               and time.monotonic() < deadline):
+            time.sleep(0.01)
+        assert ready.exists(), "the comparison never reached its diff"
+        # The guard's own directory, not whatever a git wrapper drops in
+        # TMPDIR beside it.
+        assert [p for p in tmpdir.iterdir() if p.name.startswith("tmp.")], \
+            "no temporary directory to leak"
+        os.killpg(proc.pid, sig)
+        _out, _err = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate(timeout=30)
+    assert proc.returncode == -sig
+    assert [p for p in tmpdir.iterdir() if p.name.startswith("tmp.")] == []
+
+
+def test_clear_judges_a_directory_before_it_deletes_anything(
+    fixture_repo: Fixture,
+) -> None:
+    """A directory wearing either name refuses with its partner intact."""
+    repo = fixture_repo.repo
+    git(repo, "checkout", "-q", "feature")
+    assert guard(repo, "record", "--base", fixture_repo.old_base).returncode == 0
+    state, subjects = state_files(repo)
+
+    state.unlink()
+    state.mkdir()
+    result = guard(repo, "clear", "--json")
+    assert result.returncode == 2
+    assert document(result)["command"] == "clear"
+    assert state.is_dir() and subjects.exists()
+
+    state.rmdir()
+    state.write_text("forged\n")
+    subjects.unlink()
+    subjects.mkdir()
+    assert guard(repo, "clear", "--json").returncode == 2
+    assert state.exists() and subjects.is_dir()
+
+
+def test_two_paths_can_show_the_same_spelling_and_null_stays_exact(
+    fixture_repo: Fixture,
+) -> None:
+    """Byte-escaping isn't reversible, and the document doesn't claim it is.
+
+    A file named with the byte 0xFF and one literally named with the escape
+    show the same spelling once parsed, because a backslash is an ordinary
+    path byte. `--null` keeps both byte-exact, which is why the help calls
+    it the exact form for a caller that will open the files.
+    """
+    repo = fixture_repo.repo
+    paths = [b"bad-\xff.txt", b"bad-\\udcff.txt"]
+    plant_unmerged(repo, [(b"100644", p) for p in paths])
+
+    doc = document(guard_bytes(repo, b"conflict-files", b"--json"))
+    files = doc["files"]
+    assert isinstance(files, list)
+    assert sorted(str(f) for f in files) == ["bad-\\udcff.txt"] * 2
+    nul = guard_bytes(repo, b"conflict-files", b"--null")
+    assert nul.returncode == 0, nul.stderr
+    assert sorted(nul.stdout.rstrip(b"\0").split(b"\0")) == sorted(paths)
