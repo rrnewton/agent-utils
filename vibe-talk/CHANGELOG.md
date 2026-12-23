@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.16.2 — 2026-12-23
+
+A jump target no longer drifts a fraction at a time as messages load around it. Each load restored the row to the top it found, and the browser lands that write on a whole pixel, so the fractions added up while the stay-put hold, which knew where the jump had put the row, ignored anything under a whole pixel. It now holds the row within half a pixel of its landing.
+
 ## 0.16.1 — 2026-12-22
 
 The edge-space search keeps its meaning at the surfaces around it. Picking dates, or `--since` in the search command, no longer swallows the date into an unclosed phrase or makes it an alternative after a stray OR, and the Documents reader reads a block across its inline markup, so bold inside "refused" can't invent the boundary the search rejected. Both search commands explain the rule in their help. (#3364 search-spaces)
