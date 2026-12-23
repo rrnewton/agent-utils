@@ -19,6 +19,10 @@
 // `use crate::slack_fake;`.
 mod slack_fake;
 
+// A loopback port nothing serves, held for as long as the test needs it
+// (`#3410 voice-relay-held-port`). `egress_proxy`, a binary of its own, includes the same file.
+mod held_port;
+
 #[path = "agent_summaries.rs"]
 mod agent_summaries;
 

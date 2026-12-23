@@ -17,8 +17,15 @@ use tower::ServiceExt as _;
 use vibe_talk::providers::ChatRouter;
 use vibe_talk::testing::WRITE_TOKEN;
 
-/// Both tests in this binary set proxy environment variables, which every
-/// client built in the process reads: they take this lock in turn.
+#[path = "held_port/mod.rs"]
+mod held_port;
+
+use held_port::HeldClosedPort;
+
+/// Both proxy tests in this binary set proxy environment variables, which
+/// every client built in the process reads: they take this lock in turn. The
+/// held-port fixture test beside them needs no lock, since a raw TCP connect
+/// ignores proxy variables.
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
@@ -211,12 +218,8 @@ async fn documents_fetches_follow_the_environment_proxy_and_the_file_setting_win
 
     // The file setting names a different (working) proxy while the
     // environment names a dead one: the file wins.
-    let dead = format!("http://127.0.0.1:{}", {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        drop(listener);
-        port
-    });
+    let held = HeldClosedPort::new();
+    let dead = format!("http://{}", held.address());
     set_proxy_env(Some(&dead), None);
     let text = format!("{text}https_proxy = \"{proxy}\"\n");
     let content = fetch_via_config(&text).await;

@@ -21,6 +21,8 @@ use vibe_talk::http::router;
 use vibe_talk::testing::{FakeVoiceBridge, WRITE_TOKEN};
 use vibe_talk::voice_bridge::{Hello, ReplaySupport};
 
+use crate::held_port::HeldClosedPort;
+
 /// A server on the websocket backend at `conversation_url`, with replay on or off, and `extra`
 /// appended.
 fn deployment(conversation_url: &str, replay: bool, extra: &str) -> vibe_talk::state::AppState {
@@ -186,14 +188,10 @@ async fn a_bridge_that_does_not_list_replay_keeps_resuming_off_and_says_it_decli
 
 #[tokio::test]
 async fn a_bridge_that_does_not_answer_is_unconfirmed_and_never_declined() {
-    // A port nothing listens on.
-    let closed = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("binds");
-        listener.local_addr().expect("address").port()
-    };
-    let state = deployment(&format!("ws://127.0.0.1:{closed}/voice"), true, "");
+    // A port nothing listens on, held for the ask: dropped, it could go to a neighbouring
+    // test's fake bridge, which would answer the hello this case says goes unanswered.
+    let closed = HeldClosedPort::new();
+    let state = deployment(&format!("ws://{}/voice", closed.address()), true, "");
     let Hello::Failed(why) = state.voice_bridge.ask().await else {
         panic!("a bridge that is not there answered");
     };
