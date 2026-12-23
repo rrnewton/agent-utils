@@ -48248,24 +48248,47 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
     }
 
     /// chat-fallback-dedup: indexing a many-paragraph stored body stays well
-    /// under the old quadratic shape, in which every paragraph window rebuilt its
-    /// joined text and every view. The bound is derived from the paragraph count
-    /// and generous; the old shape took an order of magnitude longer at this size.
+    /// under the old shape, in which every paragraph window rebuilt its joined
+    /// text and every view.
+    ///
+    /// The bound reads this thread's CPU time, not the wall clock. Indexing is
+    /// one thread hashing, so its CPU time is exactly its work, while wall time
+    /// also counts how long a loaded host kept the thread waiting: in the
+    /// parallel debug MSRV lane the case took 8.71s of wall against an 8s bound
+    /// in hosted run 50932902175, beside five thousand other tests. The budget
+    /// allows 200us of CPU a window — about ten times the 2.4s an unoptimised
+    /// local build measured for these 125,250 windows, and still under what the
+    /// old shape spent at half this size (60.8s of CPU for 250 paragraphs), so
+    /// a slower runner passes and a return to rebuilding windows doesn't.
     #[test]
     fn a_many_paragraph_stored_body_indexes_within_its_bound() {
+        fn thread_cpu() -> Duration {
+            let mut now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `now` is a valid, writable timespec for the duration of the call.
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+            assert_eq!(rc, 0, "CLOCK_THREAD_CPUTIME_ID is readable");
+            Duration::new(
+                u64::try_from(now.tv_sec).expect("CPU seconds"),
+                u32::try_from(now.tv_nsec).expect("CPU nanoseconds"),
+            )
+        }
         let paragraphs: Vec<String> = (0..500)
             .map(|index| {
                 format!("Paragraph {index} reports the shared host check result number {index} in full.")
             })
             .collect();
         let body = paragraphs.join("\n\n");
-        let started = std::time::Instant::now();
+        let started = thread_cpu();
         let index = StoredBodyIndex::new(std::slice::from_ref(&body));
-        let elapsed = started.elapsed();
-        let bound = Duration::from_millis(2_000 + paragraphs.len() as u64 * 12);
+        let elapsed = thread_cpu() - started;
+        let count = paragraphs.len() as u64;
+        let bound = Duration::from_micros(count * (count + 1) / 2 * 200);
         assert!(
             elapsed < bound,
-            "indexing {} paragraphs took {elapsed:?}, bound {bound:?}",
+            "indexing {} paragraphs took {elapsed:?} of CPU, bound {bound:?}",
             paragraphs.len()
         );
         assert!(index.matches(&paragraphs[250..260].join("\n\n")));
