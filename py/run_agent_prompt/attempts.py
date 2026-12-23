@@ -184,7 +184,10 @@ def _verdict(
     model: str | None,
 ) -> AttemptResult:
     if spawn_error is not None:
-        return AttemptResult(harness, "spawn-error", None, duration_s)
+        # The pinned model rides along, as it does when the caller
+        # finds no executable at all: a file that exists but won't
+        # exec shouldn't record less than a missing one.
+        return AttemptResult(harness, "spawn-error", None, duration_s, model=model)
     assert completed is not None
     returncode = completed.returncode
     if returncode == 0 and answer is not None and answer.strip():
@@ -411,6 +414,8 @@ def attempt_codex(
     if completed.returncode == 0:  # type: ignore[union-attr]
         try:
             answer = last_message.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeError):
+            # Bytes that aren't UTF-8 can't be carried verbatim, but
+            # they're a failed attempt, not a crashed chain.
             answer = None
     return _verdict("codex", completed, None, duration_s, answer, found_model)

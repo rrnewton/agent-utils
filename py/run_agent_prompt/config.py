@@ -50,23 +50,43 @@ class Config:
 def load_config(path: Path | None) -> Config:
     """Load the config at *path* (or the default path when None).
 
-    A missing default file is an empty config; a missing explicitly
-    named file, malformed TOML, or a non-string value is an error.
+    A genuinely missing default file is an empty config, but nothing
+    else is. A dangling symlink there isn't missing, and neither is
+    a file behind a parent directory the process can't search:
+    ``exists()`` and ``is_symlink()`` both answer False for that
+    one, so asking them first read a pinned model as no config at
+    all. The file opens first instead, and only the open's own
+    ``FileNotFoundError`` counts as missing -- an inaccessible
+    config is the silently ignored pin the closed keys argue from,
+    so it refuses like a directory does. A
+    missing explicitly named file, malformed TOML, a non-string value, or a key this
+    schema doesn't have is an error. The keys are a closed set, the
+    way a profile file's always were, because a typo used to read as
+    an omitted pin and the chain then spent tokens on the default
+    model somebody thought they'd replaced.
     """
 
     explicit = path is not None
     path = path or default_config_path()
-    if not path.exists():
+    # The TOML reader loads only once a file is actually in hand, so
+    # Python 3.10 without tomli still runs where no config exists.
+    try:
+        handle = path.open("rb")
+    except FileNotFoundError as error:
+        if path.is_symlink():
+            raise ValueError(f"could not read config {path}: {error}") from error
         if explicit:
-            raise ValueError(f"config file does not exist: {path}")
+            raise ValueError(f"config file does not exist: {path}") from error
         return Config()
+    except OSError as error:
+        raise ValueError(f"could not read config {path}: {error}") from error
     if sys.version_info >= (3, 11):
         import tomllib
     else:  # Python 3.10: the tomli package provides the same API.
         import tomli as tomllib
 
     try:
-        with path.open("rb") as handle:
+        with handle:
             document = tomllib.load(handle)
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise ValueError(f"could not read config {path}: {error}") from error
@@ -77,10 +97,13 @@ def load_config(path: Path | None) -> Config:
         value = table.get(key)
         if value is None:
             return None
-        if not isinstance(value, str) or not value:
+        if not isinstance(value, str) or not value.strip():
             raise ValueError(f"config {where}.{key} must be a non-empty string")
         return value
 
+    unknown = set(document) - {"effort", *HARNESSES}
+    if unknown:
+        raise ValueError(f"config {path}: unknown top-level keys {sorted(unknown)}")
     models: dict[str, str] = {}
     efforts: dict[str, str] = {}
     for harness in HARNESSES:
@@ -89,6 +112,9 @@ def load_config(path: Path | None) -> Config:
             continue
         if not isinstance(table, dict):
             raise ValueError(f"config [{harness}] must be a table")
+        unknown = set(table) - {"model", "effort"}
+        if unknown:
+            raise ValueError(f"config {path}: unknown [{harness}] keys {sorted(unknown)}")
         if (model := text(table, "model", harness)) is not None:
             models[harness] = model
         if (effort := text(table, "effort", harness)) is not None:
@@ -149,7 +175,10 @@ def load_profiles(path: Path) -> list[Profile]:
         value = table.get(key)
         if value is None:
             return None
-        if not isinstance(value, str) or not value:
+        if not isinstance(value, str) or not value.strip():
+            # Whitespace is not a value here either: a model spelled " "
+            # rode into the harness argv, and a name spelled that way
+            # made its attempt line unreadable.
             raise ValueError(f"profiles {path}: {where}.{key} must be a non-empty string")
         return value
 

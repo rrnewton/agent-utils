@@ -21,10 +21,12 @@ run-agent-prompt --prompt-file prompt.txt
 cat prompt.txt | run-agent-prompt --only claude
 ```
 
-Stdout contains only the winning answer. Exit 0 means a harness
-answered, 69 means every harness failed, and 2 means a usage or
-config error. Attempt results are logged to stderr without prompt or
-answer text.
+Stdout contains only the winning answer, unless `--json` asks for
+one `run-agent-prompt-answer/v1` document carrying that answer beside
+every attempt. Exit 0 means a harness answered, 69 means every
+harness failed, and 2 means the line, config, profiles or prompt
+refused before any harness ran. Attempt results are logged to stderr
+without prompt or answer text.
 
 Run `run-agent-prompt quickstart`, `run-agent-prompt --userguide`, or
 `run-agent-prompt --help` for the operator contract.
