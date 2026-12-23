@@ -58871,9 +58871,70 @@ def test_process_path_census_reports_a_live_user_while_unrelated_processes_exit_
 
     monkeypatch.setattr(wrkslots, "_absent_validate_process_snapshot", snapshot)
     monkeypatch.setattr(wrkslots, "_absent_validate_maps_matches", maps_then_unrelated_exit)
+
+    # The census's population is pinned to this case's own children, so
+    # this user can read every entry the trusted readers ask about: the
+    # unrelated child gains new user and mount namespaces, but it maps
+    # no ids, so outside them it keeps this user's uid and its dumpable
+    # flag, and it's still alive while find and grep run.  Stand in for
+    # sudo, which a test run refuses (#2685), as the census-threads and
+    # socket cases do.  The stand-in still runs the real trusted find
+    # and grep through _run_same_uid_command, so the root-owned-
+    # executable check, the argv bound and the census's own budget all
+    # stay in play, and the mountinfo read that this case is about
+    # doesn't go through it at all.
+    trusted_reads: list[tuple[str, frozenset[int]]] = []
+
+    def privileged_as_same_uid(
+        program: Path,
+        arguments: Sequence[str],
+        *,
+        input_data: bytes | None = None,
+        input_limit: int = 1024 * 1024,
+        budget: wrkslots._ReadOnlyCommandBudget | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        del input_limit  # this user's command takes the batch budget's bound
+        assert budget is not None
+        trusted_reads.append(
+            (
+                program.name,
+                frozenset(
+                    int(match.group(1))
+                    for argument in arguments
+                    if (
+                        match := re.fullmatch(
+                            r"/proc/(\d+)/(?:cwd|root|exe|fd|maps)", argument
+                        )
+                    )
+                ),
+            )
+        )
+        return wrkslots._run_same_uid_command(
+            program, arguments, budget=budget, input_data=input_data
+        )
+
+    monkeypatch.setattr(wrkslots, "_run_root_owned_command", privileged_as_same_uid)
     try:
         census = wrkslots._capture_process_path_census((slot,))
         assert any(pid == user.pid for pid, *_rest in census.matches), census.matches
+        # The result alone can't show that the readers ran.  A census
+        # that quietly dropped an unrelated process it couldn't read,
+        # or one that never sent its population to find or grep, would
+        # still report the live user, so each reader has to have covered
+        # the user and every unrelated child.  This doesn't pin a call
+        # count, because the census deliberately absorbs a descriptor
+        # that vanishes mid-walk by re-probing just that process
+        # (#1102); every call must still stay inside the pinned
+        # population, though.
+        expected = {user.pid, *(pid for pid, _release_write in children)}
+        assert children, "the census never listed an unrelated process"
+        assert {
+            name: set().union(
+                *(pids for read_name, pids in trusted_reads if read_name == name)
+            )
+            for name in ("find", "grep")
+        } == {"find": expected, "grep": expected}, trusted_reads
+        assert all(pids and pids <= expected for _name, pids in trusted_reads)
     finally:
         for pid, release_write in children:
             with contextlib.suppress(OSError):
