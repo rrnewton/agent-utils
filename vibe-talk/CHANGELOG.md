@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.1 — 2026-12-23
+
+A daily failure can't read as a healthy job now: health says how many channels the config named and whether the state file could be read, so an unregistered channel or a malformed receipt doesn't look like a quiet success. (#3233 vibe-talk-glossary-calibration)
+
 ## 0.20.0 — 2026-12-23
 
 Discuss, the voice agent, and the terse message and thread summaries now separate product changes from ops and infrastructure churn, so a disk, build, or gate story can't pose as progress. Naming channels in `[summaries] daily_channels` also turns on one unattended daily Discuss summary per channel, with a bounded glossary cycle for unknown terms and a separate switch before it asks the coding agent anything. The job is off until a channel is named, and the upgrade enables nothing by itself. (#3233 vibe-talk-glossary-calibration)
