@@ -260,17 +260,19 @@ export function blockAddress(model: SectionModel, at: number): string {
 
 // The scrubber navigator over the section tree (`#1541
 // documents-nav-outline-tree`, revised by `#2266
-// vibe-talk-doc-reader-navigator-campaign`): two rows that live in the
-// read scrubber, built from the section tree rather than from raw
-// block indices. Row one is EVERY section flat in document order
-// (the row scrolls; nothing is folded or hidden behind a gap cell);
-// row two is the current section's own chunks, one chunk exactly one
-// block, every chunk present as an unnumbered tick. Reading order is
-// the block model's document order throughout, so a table's chunk
-// sits between the chunks before and after it by construction.
+// vibe-talk-doc-reader-navigator-campaign` and again by `#3397
+// frontier-top-row`): two rows that live in the read scrubber, built
+// from the section tree rather than from raw block indices. Row one is
+// a varying-depth slice through the tree at the reading position (see
+// `frontierRow`); row two is the current section's own chunks, one
+// chunk exactly one block, every chunk present as an unnumbered tick.
+// Reading order is the block model's document order throughout, so a
+// table's chunk sits between the chunks before and after it by
+// construction.
 
-/** One cell of the section row: one real section, in document order. */
+/** One real section of the top row, in document order. */
 export interface ScrubSectionCell {
+  kind: "section";
   /** Index into `SectionModel.sections`. */
   sectionIndex: number;
   number: string;
@@ -283,6 +285,27 @@ export interface ScrubSectionCell {
   /** Wholly before the reading position. */
   heard: boolean;
 }
+
+/**
+ * One hidden run of siblings (`#3397`): the ellipsis beyond the shown
+ * neighbours, a real press target rather than decoration.
+ */
+export interface ScrubEllipsisCell {
+  kind: "ellipsis";
+  /** The hidden sections, indices into `SectionModel.sections`, in order. */
+  hidden: number[];
+  /** The hidden section nearest the window: where a press reads from. */
+  target: number;
+  /** First block of `target`: the tap target. */
+  start: number;
+  depth: number;
+  current: false;
+  /** Wholly before the reading position. */
+  heard: boolean;
+}
+
+/** One cell of the top row. */
+export type ScrubSectionRowCell = ScrubSectionCell | ScrubEllipsisCell;
 
 /** One cell of the chunk row: exactly one block, drawn as a tick. */
 export interface ScrubChunkCell {
@@ -305,8 +328,8 @@ export interface ScrubChunkGroup {
 
 /** The scrubber's two rows at one reading position. */
 export interface ScrubberNavModel {
-  /** Row one: every section, flat in document order. */
-  sections: ScrubSectionCell[];
+  /** Row one: the frontier slice (`#3397`), in document order. */
+  sections: ScrubSectionRowCell[];
   /** Row two: the current section's own chunks, every one present. */
   chunks: ScrubChunkCell[];
   /**
@@ -342,6 +365,113 @@ export function sectionChunkRange(
   };
 }
 
+/**
+ * The frontier's window policy (`#3397`), in one place: how many
+ * siblings stand beside the section on the path at each expanded level
+ * below the top. The top level itself never windows — many top-level
+ * sections simply scroll off either edge of the row.
+ */
+const FRONTIER_NEIGHBOURS = 1;
+
+/** One entry of a windowed sibling list: a shown section, or a hidden run. */
+type FrontierEntry =
+  | { shown: number }
+  | { hidden: number[]; target: number };
+
+/**
+ * Window one sibling list around the section on the path (`pathAt` is
+ * its place in `siblings`): that section with `FRONTIER_NEIGHBOURS`
+ * neighbours on each side, and one hidden run for whatever lies beyond
+ * on a side, however much that is. A run's target is the hidden section
+ * nearest the window, so pressing outward steps the window along
+ * instead of jumping to the far end. The two sides are the same rule
+ * read in opposite directions, which is what makes the backwards side
+ * mirror the forwards one.
+ */
+function frontierWindow(siblings: readonly number[], pathAt: number): FrontierEntry[] {
+  const first = Math.max(0, pathAt - FRONTIER_NEIGHBOURS);
+  const last = Math.min(siblings.length - 1, pathAt + FRONTIER_NEIGHBOURS);
+  const entries: FrontierEntry[] = [];
+  if (first > 0) {
+    const hidden = siblings.slice(0, first);
+    entries.push({ hidden, target: hidden[hidden.length - 1] as number });
+  }
+  for (let at = first; at <= last; at += 1) entries.push({ shown: siblings[at] as number });
+  if (last < siblings.length - 1) {
+    const hidden = siblings.slice(last + 1);
+    entries.push({ hidden, target: hidden[0] as number });
+  }
+  return entries;
+}
+
+/**
+ * The top row at one reading position (`#3397 frontier-top-row`): a
+ * varying-depth slice through the section tree, not the flat list.
+ * Every top-level section stands in the row, unexpanded except for the
+ * one holding the read, and each ancestor of the current section
+ * expands in turn — so reading 13.1.2 shows its neighbours 13.1.1 and
+ * 13.1.3, an ellipsis beyond them, the successor aunt 13.2, and then
+ * 14 whole, without 14.1 or 14.1.1. Only ancestors expand, which is
+ * why pressing 14 starts at its heading with the row still top-level
+ * and 14.1, then 14.1.1, enter it as the read reaches them. The row
+ * holds no memory: the position alone decides it, in document order.
+ */
+function frontierRow(
+  model: SectionModel,
+  currentSection: number,
+  currentBlock: number,
+): ScrubSectionRowCell[] {
+  if (currentSection < 0) return [];
+  // The path from the top level down to the current section.
+  const path: number[] = [];
+  for (let at = currentSection; at !== -1; at = (model.sections[at] as DocumentSection).parent) {
+    path.unshift(at);
+  }
+  const row: ScrubSectionRowCell[] = [];
+  const walk = (siblings: readonly number[], level: number): void => {
+    const onPath = path[level] as number;
+    // `#3397`: the top level stands whole and scrolls; below it, each
+    // level windows around its section on the path.
+    const entries: FrontierEntry[] = level === 0
+      ? siblings.map((shown) => ({ shown }))
+      : frontierWindow(siblings, siblings.indexOf(onPath));
+    for (const entry of entries) {
+      if ("hidden" in entry) {
+        const target = model.sections[entry.target] as DocumentSection;
+        row.push({
+          kind: "ellipsis",
+          hidden: entry.hidden,
+          target: entry.target,
+          start: target.start,
+          depth: target.depth,
+          current: false,
+          // A run stands wholly on one side of the read, so its last
+          // section decides whether the read has passed it.
+          heard: (model.sections[entry.hidden[entry.hidden.length - 1] as number] as DocumentSection).end
+            <= currentBlock,
+        });
+        continue;
+      }
+      const section = model.sections[entry.shown] as DocumentSection;
+      row.push({
+        kind: "section",
+        sectionIndex: entry.shown,
+        number: section.number,
+        title: section.title,
+        start: section.start,
+        depth: section.depth,
+        current: entry.shown === currentSection,
+        heard: section.end <= currentBlock,
+      });
+      // An ancestor expands where it stands; the current section and
+      // every section off the path stay whole.
+      if (entry.shown === onPath && level + 1 < path.length) walk(section.children, level + 1);
+    }
+  };
+  walk(model.sections.flatMap((section, index) => (section.parent === -1 ? [index] : [])), 0);
+  return row;
+}
+
 /** Build the scrubber's two rows for reading position `currentBlock`. */
 export function buildScrubberNav(
   blocks: readonly DocumentReadBlock[],
@@ -354,15 +484,7 @@ export function buildScrubberNav(
   // section, as the reader opens there.
   if (currentSection < 0 && model.sections.length > 0) currentSection = 0;
 
-  const sections: ScrubSectionCell[] = model.sections.map((section, index) => ({
-    sectionIndex: index,
-    number: section.number,
-    title: section.title,
-    start: section.start,
-    depth: section.depth,
-    current: index === currentSection,
-    heard: section.end <= currentBlock,
-  }));
+  const sections = frontierRow(model, currentSection, currentBlock);
 
   const chunkRange = currentSection >= 0
     ? sectionChunkRange(model, currentSection)

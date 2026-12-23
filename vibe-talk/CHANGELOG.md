@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.16.4 — 2026-12-23
+
+The document player's top row slices the section tree at the read instead of listing every section flat, so the neighbours of the section being read get the room and later parts stay whole until the read reaches them. (#3397 frontier-top-row)
+
 ## 0.16.3 — 2026-12-23
 
 The highlighted paragraph stays with the voice in a huge document. Documents past the chat renderer's size bound weren't reaching its Markdown parser at all, so the server read blank-line runs while the reader drew every heading and list item, and the light fell hundreds of blocks behind; the server now cuts a document with the reader's own block model, so a spoken block names the drawn block it came from. A pause no longer lights segments scheduled minutes ahead either, since only the audio clock says when a segment is playing, and the lit paragraph holds its screen place through a refreshed copy, a banner or a reflow until you scroll away. (#3398 highlighted-paragraph-hold)
