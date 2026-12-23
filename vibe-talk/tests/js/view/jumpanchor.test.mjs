@@ -186,3 +186,25 @@ test("`#1208` jump-lost: outside the window a lost target is the reader's place,
   assert.deepStrictEqual(state.lost, [], "a target lost after the window was reported");
   assert.equal(anchor.checkLost(), false, "a late check still reports");
 });
+
+test("`#2617 vibe-talk-jump-target-stays-put`: accumulated sub-pixel drift is corrected, not left standing", () => {
+  const { anchor, area, row } = makeAnchor();
+  const landed = row("260", 400);
+  anchor.note(landed, "260");
+  // Each load's keeper restores the row to the top it found, and the browser lands
+  // that write on a whole pixel, so loads above and below walk the target off its
+  // landing in fractions no single load would be blamed for. The hold knows the
+  // landing itself, so it gives the whole drift back once it passes half a pixel
+  // (R12), in either direction.
+  landed.top -= 0.875;
+  assert.equal(anchor.place(), true);
+  assert.equal(area.scrollTop, 500 - 0.875, "a drift under a pixel was left standing");
+  landed.top = 400 + 0.71875;
+  assert.equal(anchor.place(), true);
+  assert.equal(area.scrollTop, 500 - 0.875 + 0.71875, "a drift the other way was left standing");
+  // Half a pixel or less is where the jump put it, as far as any scroll write can
+  // say: the hold costs one measurement and no write.
+  landed.top = 400.5;
+  assert.equal(anchor.place(), true);
+  assert.equal(area.scrollTop, 500 - 0.875 + 0.71875, "the hold wrote for a row already at its place");
+});
