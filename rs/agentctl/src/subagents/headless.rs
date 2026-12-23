@@ -17,6 +17,51 @@ pub use takeover::TakeoverOptions;
 use takeover::{takeover_marker, takeover_needs_handback};
 pub use turnover::TurnoverOptions;
 
+/// How a headless start launches its wrapper (#1879 D, #3402): whether
+/// the launch is the detached setsid form, or why it refuses.
+///
+/// An absent `systemctl` and a manager that isn't answering look alike
+/// to a probe and mean opposite things. No `systemctl` means this host
+/// has no systemd product to lose, so the ordinary start somebody
+/// would type gets the small product instead of a refusal naming a
+/// flag only an insider knows. A manager that should be there and
+/// isn't answering is usually transient -- a boot, a reload, a wedged
+/// user manager -- and quietly downgrading that lane's supervision
+/// would leave it unsupervised long after the manager came back, with
+/// nothing saying so. That case keeps refusing, exactly as before.
+///
+/// This doesn't settle the larger question, and it shouldn't pretend
+/// to: where a manager does answer, an ordinary start still installs
+/// and enables a user unit, which is a service section 8.3 says core
+/// doesn't create. Flipping that default would take supervision away
+/// from every lane that has it today, so it's the owner's call and a
+/// migration, not a fallback.
+fn resolve_detached(
+    detached: bool,
+    needs_systemd: bool,
+    systemctl_missing: bool,
+    manager_answers: bool,
+) -> std::result::Result<bool, &'static str> {
+    if detached {
+        return Ok(true);
+    }
+    if systemctl_missing {
+        return if needs_systemd {
+            Err("Antigravity headless requires systemd supervision, and systemctl is not installed")
+        } else {
+            Ok(true)
+        };
+    }
+    if manager_answers {
+        Ok(false)
+    } else {
+        Err(
+            "start --mode headless runs the wrapper under its own systemd user unit, \
+             but no systemd user manager answers; pass --detached for the setsid launch",
+        )
+    }
+}
+
 /// Whether a systemd user manager answers (#1879 D).
 fn systemd_user_available() -> bool {
     std::process::Command::new(crate::restore::systemctl_program())
@@ -835,6 +880,11 @@ pub struct HeadlessStart {
     /// a pane lane records, so every relaunch of `run-headless` re-enters
     /// it. A coordinator box isn't a headless form and refuses at start.
     pub slot: Option<SlotLaunch>,
+    /// Record the agent as pinned, a persistent lane (#917). The
+    /// interactive start always carried this; the headless one dropped
+    /// `--pinned` and a profile's `pinned` alike, so a headless lane
+    /// couldn't be the persistent lane the flag promises (#3402).
+    pub pinned: Option<bool>,
 }
 
 /// Why `harness` cannot run headless, naming the support-matrix row (#1879 E).
@@ -1660,7 +1710,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
         cwd: &Path,
-        options: HeadlessStart,
+        mut options: HeadlessStart,
     ) -> Result<Value> {
         name(agent_name)?;
         // #2590: a brief's sender is refused before any record or queue
@@ -1686,15 +1736,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if options.harness == "agy" && options.detached {
             return Err(fail("Antigravity headless requires systemd supervision"));
         }
-        // #1879 D: the default launch needs the systemd user manager; refuse
-        // before any record, unit or tab change when it cannot parent the
-        // wrapper. --detached (setsid) is the explicit alternative.
-        if options.launch && !options.detached && !systemd_user_available() {
-            return Err(fail(
-                "start --mode headless runs the wrapper under its own systemd user unit, \
-                 but no systemd user manager answers; pass --detached for the setsid launch"
-                    .to_owned(),
-            ));
+        // #1879 D, #3402: settle the launch form before any record,
+        // unit or tab change, so a refusal writes nothing and the slot
+        // preflight below judges the form that will really run. No
+        // systemctl at all means the detached form; a manager that
+        // isn't answering still refuses (see `resolve_detached`).
+        if options.launch {
+            let missing = crate::restore::program_missing(&crate::restore::systemctl_program());
+            options.detached = resolve_detached(
+                options.detached,
+                options.harness == "agy",
+                missing,
+                !options.detached && !missing && systemd_user_available(),
+            )
+            .map_err(|refusal| fail(refusal.to_owned()))?;
         }
         if let Some(effort) = options.reasoning_effort.as_deref() {
             crate::profiles::validate_effort(&options.harness, effort)?;
@@ -2042,6 +2097,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             goal_message_id: None,
         };
         self.apply_prepared_edges(&mut record, &prepared);
+        if let Some(pinned) = options.pinned {
+            record.set_pinned(Some(pinned));
+        }
         if let Some(purpose) = super::control::resolve_purpose(
             options.purpose.as_deref(),
             None,
@@ -2093,7 +2151,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // the start, and the wrapper keeps ensuring its own tab while it runs.
         if options.launch {
             match self.ensure_headless_console_tab(agent_name) {
-                Ok(tab) => eprintln!("agentctl: viewer tab {tab} opened for {agent_name}"),
+                Ok(Some(tab)) => {
+                    eprintln!("agentctl: viewer tab {tab} opened for {agent_name}")
+                }
+                // #3402: no workspace is known, so there is no tab to
+                // open and nothing to warn about. The result's `next`
+                // still names the console for whoever wants one.
+                Ok(None) => {}
                 Err(error) => {
                     eprintln!("agentctl: warning: no viewer tab for {agent_name}: {error}")
                 }
@@ -2102,6 +2166,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut result = self.status(agent_name)?;
         result["brief_message_id"] = json!(brief_id);
         result["wrapper_launched_pid"] = json!(launched);
+        // Which form really ran (#3402). A host with no systemctl
+        // launches detached without being asked, and the caller
+        // shouldn't have to infer that from an absent unit.
+        result["wrapper_launch"] = if !options.launch {
+            Value::Null
+        } else if options.detached {
+            json!("detached")
+        } else {
+            json!("systemd-unit")
+        };
         result["next"] = json!(if options.launch {
             format!("agentctl console {agent_name}")
         } else {
@@ -2965,7 +3039,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     });
                     if ours {
                         let outcome = match self.ensure_headless_console_tab_automatic(agent_name) {
-                            Ok(tab) => {
+                            Ok(None) => {
+                                // Nothing configured a workspace (#3402).
+                                // Keep the ordinary interval rather than
+                                // backing off, so a coordinator designated
+                                // later gets its tab promptly.
+                                delay = VIEWER_ENSURE_INTERVAL;
+                                "no console workspace is known".to_owned()
+                            }
+                            Ok(Some(tab)) => {
                                 // A different tab than last tick means churn (the
                                 // console keeps dying): back off like a failure.
                                 if stable_tab.as_deref() == Some(tab.as_str()) {
@@ -4336,8 +4418,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "session": stopped.recorded_headless_session(),
             "pane_closed": false,
             "tab_closed": false,
-            "note": format!("if a systemd unit ran the wrapper, disable it so it does not start a wrapper for a missing record: systemctl --user disable {unit}"),
         });
+        // Only a unit that's really installed earns the note (#3402).
+        // A detached lane, which is every lane on a host with no
+        // systemd, used to be told to disable a unit nobody wrote.
+        if systemd_user_dir().is_ok_and(|dir| dir.join(&unit).exists()) {
+            result["note"] = json!(format!(
+                "a systemd unit ran the wrapper; disable it so it does not start a wrapper for a missing record: systemctl --user disable {unit}"
+            ));
+        }
         if let Some(warning) = native_session_warning {
             result["native_session_warning"] = json!(warning);
         }
@@ -4919,6 +5008,23 @@ mod tests {
         }
         let bare = control_error("lead", "status", &json!({"ok": false, "error": "nope"}));
         assert_eq!(bare, "lead: the wrapper refused status: nope");
+    }
+
+    #[test]
+    fn no_systemctl_launches_detached_and_a_silent_manager_still_refuses() {
+        // #3402. The absent tool and the transient manager are the
+        // whole distinction, so both directions are pinned here
+        // rather than only the one a clean environment can show.
+        assert_eq!(resolve_detached(false, false, true, false), Ok(true));
+        assert_eq!(resolve_detached(false, false, false, true), Ok(false));
+        assert_eq!(resolve_detached(true, false, false, true), Ok(true));
+        let silent = resolve_detached(false, false, false, false).unwrap_err();
+        assert!(
+            silent.contains("no systemd user manager answers"),
+            "{silent}"
+        );
+        let agy = resolve_detached(false, true, true, false).unwrap_err();
+        assert!(agy.contains("requires systemd supervision"), "{agy}");
     }
 
     #[test]

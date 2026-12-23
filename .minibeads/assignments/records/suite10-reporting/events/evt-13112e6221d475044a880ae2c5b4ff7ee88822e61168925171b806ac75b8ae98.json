@@ -1,0 +1,55 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-13112e6221d475044a880ae2c5b4ff7ee88822e61168925171b806ac75b8ae98",
+  "op_id": "op-reporting-create",
+  "op_fingerprint": "4a5739cf55596ebf0a2600c5d3f544f6d12735788a6215a2620f7f703d5283b6",
+  "assignment_id": "suite10-reporting",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 88,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T19:29:30.651861938Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Reporting in place: core work arrives unknown, plus ref hygiene",
+        "parent": "suite10-round3",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "reporting"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "scripts/agentctl_core_eval.py",
+            "scripts/suite10_reporting.py",
+            "py/tests/test_suite10_reporting.py",
+            "ext/minibeads/src",
+            "ext/minibeads/tests",
+            "validation/components.json"
+          ]
+        },
+        "allocations": [
+          "reporting-scratch"
+        ],
+        "dependencies": [
+          "suite10-fixtures2"
+        ]
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "2077fe74627057091fff271c1697d86b83295f15f98823571ccae7573fde984a"
+}

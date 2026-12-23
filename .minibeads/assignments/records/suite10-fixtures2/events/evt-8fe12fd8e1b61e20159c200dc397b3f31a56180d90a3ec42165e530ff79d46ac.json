@@ -1,0 +1,81 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-8fe12fd8e1b61e20159c200dc397b3f31a56180d90a3ec42165e530ff79d46ac",
+  "op_id": "op-fixtures2-finish",
+  "op_fingerprint": "f4bd90c4d88ba10389fd1a1dad75939a22cdae8aa8cce594a8bffde49579832e",
+  "assignment_id": "suite10-fixtures2",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 79,
+  "causal_predecessors": [
+    "evt-b056372f80ec97a3b924f22389d0f2e92ff4558e3b8169d7ea1e30b2c11569c9"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-fixtures2-worker",
+    "agent_generation_digest": "sha256:fixtures2-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T19:26:32.680267741Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "old-fixtures"
+        ],
+        "handoff_ref": ".minibeads/assignments/scratch/fixtures2-scratch/handoff-fixtures2.md",
+        "validation_refs": [
+          "python3 scripts/agentctl_core_eval.py --agentctl .minibeads/assignments/scratch/seam-scratch/cargo-target/debug/agentctl (exit 0)",
+          "AGENTCTL_CORE_EVAL_BIN=<seam binary> pytest py/tests/test_agentctl_core_eval.py -q (33 passed)",
+          "mypy --config-file py/pyproject.toml --strict scripts/agentctl_core_eval.py py/tests/test_agentctl_core_eval.py (clean)"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "Real 0.1.0/0.5.2/0.49.5 registries captured and redacted, read in place by today's binary with no assignment field, no migration and no rewrite"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "133 paths inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: python3 scripts/agentctl_core_eval.py --agentctl .minibeads/assignments/scratch/seam-scratch/cargo-target/debug/agentctl (exit 0), AGENTCTL_CORE_EVAL_BIN=<seam binary> pytest py/tests/test_agentctl_core_eval.py -q (33 passed), mypy --config-file py/pyproject.toml --strict scripts/agentctl_core_eval.py py/tests/test_agentctl_core_eval.py (clean)"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: python3 scripts/agentctl_core_eval.py --agentctl .minibeads/assignments/scratch/seam-scratch/cargo-target/debug/agentctl (exit 0), AGENTCTL_CORE_EVAL_BIN=<seam binary> pytest py/tests/test_agentctl_core_eval.py -q (33 passed), mypy --config-file py/pyproject.toml --strict scripts/agentctl_core_eval.py py/tests/test_agentctl_core_eval.py (clean)"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: python3 scripts/agentctl_core_eval.py --agentctl .minibeads/assignments/scratch/seam-scratch/cargo-target/debug/agentctl (exit 0), AGENTCTL_CORE_EVAL_BIN=<seam binary> pytest py/tests/test_agentctl_core_eval.py -q (33 passed), mypy --config-file py/pyproject.toml --strict scripts/agentctl_core_eval.py py/tests/test_agentctl_core_eval.py (clean)"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "1c87b3b4b27594184db54a591e393a681c8598ea702a7607c1a0ddb6950a3083"
+}

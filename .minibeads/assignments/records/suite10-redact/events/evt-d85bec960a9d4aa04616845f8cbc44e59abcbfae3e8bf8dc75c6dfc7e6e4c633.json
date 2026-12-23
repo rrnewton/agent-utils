@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-d85bec960a9d4aa04616845f8cbc44e59abcbfae3e8bf8dc75c6dfc7e6e4c633",
+  "op_id": "op-redact-harvest",
+  "op_fingerprint": "e5aaaf4f01d890f109cdd1a6e041be4c2baa40d4730abe1ce477582858a99ad7",
+  "assignment_id": "suite10-redact",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 103,
+  "causal_predecessors": [
+    "evt-6fee61ee1ddd372cd9e1181ef68e5253d035c9770fe54434ce3221a3b03e8f7f"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T19:58:10.705520165Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-0da0ad7048c9",
+        "kind": "harvest",
+        "reference": "redact-scratch/handoff-redact.md",
+        "text": "Eight unpublished events redacted in place by coordinator"
+      }
+    }
+  },
+  "hash": "5ba83b9a3a80d25dd4e39c4461246f012064a024f2f1f51870ed3b1682462be9"
+}

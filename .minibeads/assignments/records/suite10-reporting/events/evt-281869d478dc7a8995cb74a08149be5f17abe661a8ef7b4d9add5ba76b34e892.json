@@ -1,0 +1,27 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-281869d478dc7a8995cb74a08149be5f17abe661a8ef7b4d9add5ba76b34e892",
+  "op_id": "op-reporting-close",
+  "op_fingerprint": "9ac14454a0f333b079052981d24dd51ce374db15dcf1c69c4f23151cd793433f",
+  "assignment_id": "suite10-reporting",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 96,
+  "causal_predecessors": [
+    "evt-e8995f57ecc2276f85212f9774750e011659c03a7908a83e1db9ac5f19cbaef6"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T19:46:06.774393494Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "closed",
+    "payload": {
+      "reason": ""
+    }
+  },
+  "hash": "0e9d93da68079f4b448851a523fbb9960089b4d93520fd11e4fe2ef96becfd76"
+}

@@ -219,7 +219,10 @@ fn the_workspace_resolving_entry_point_creates_the_console() {
         json!({"name": "lead"}).to_string(),
     )
     .unwrap();
-    let tab = manager.ensure_headless_console_tab("lead").unwrap();
+    let tab = manager
+        .ensure_headless_console_tab("lead")
+        .unwrap()
+        .unwrap();
     let record = manager.load("lead").unwrap();
     assert_eq!(record.viewer_tab().as_deref(), Some(tab.as_str()));
     assert_eq!(record.viewer_kind().as_deref(), Some("console"));
@@ -1341,7 +1344,7 @@ fn automatic_paths_keep_a_protected_stale_tail_and_repair_turns_it_over() {
         manager
             .ensure_headless_console_tab_automatic("lead")
             .unwrap(),
-        "w1:t5"
+        Some("w1:t5".to_owned())
     );
     let row = manager
         .restore_headless_viewer_with_close("lead", false, false, true)
@@ -1442,7 +1445,7 @@ fn an_unreadable_restore_config_errors_instead_of_dropping_protection() {
         manager
             .ensure_headless_console_tab_automatic("lead")
             .unwrap(),
-        "w1:t5"
+        Some("w1:t5".to_owned())
     );
     assert_eq!(creates(&fixture), 0);
 }
@@ -1518,7 +1521,7 @@ fn automatic_paths_never_heal_a_protected_tail_the_listing_missed() {
             manager
                 .ensure_headless_console_tab_automatic("lead")
                 .unwrap(),
-            "w1:t5",
+            Some("w1:t5".to_owned()),
             "{case}"
         );
         let row = manager

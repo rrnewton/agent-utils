@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-5eb35df70d02cd859abe11affcfe378876c129b7f03ea91f35d4edf8b28152ee",
+  "op_id": "op-deltafix-harvest",
+  "op_fingerprint": "c12f3873e9a06a101ff2b323051b813dfec1924f54ca8340bd5351d0a520c750",
+  "assignment_id": "suite10-deltafix",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 54,
+  "causal_predecessors": [
+    "evt-e2f8157629ec26493ddf6245181e4a7d173ca1a19024f1a791127ba5b557d11f"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T18:53:45.015741836Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-e1c7d2b81cad",
+        "kind": "harvest",
+        "reference": "handoff-deltafix.md",
+        "text": "163 lib tests reran; eval wiring packeted"
+      }
+    }
+  },
+  "hash": "23aa20da2887090a87e40d35f8464e4b50430f0b29f96a09839f872b271e9a83"
+}

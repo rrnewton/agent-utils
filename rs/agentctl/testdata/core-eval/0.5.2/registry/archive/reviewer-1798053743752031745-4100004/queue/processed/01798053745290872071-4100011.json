@@ -1,0 +1,18 @@
+{
+  "confirmed_at": 1798053745.355169,
+  "deliver": "turn-boundary",
+  "delivery_attempts": 1,
+  "delivery_state": "processed",
+  "from": "agentctl",
+  "harness_input_id": "00000000-0000-4000-8000-000000000004",
+  "harness_queued_at": 1798053745.3519287,
+  "id": "01798053745290872071-4100011",
+  "inflight_at": 1798053745.3472354,
+  "mid_turn": false,
+  "not_after": null,
+  "possibly_submitted": true,
+  "priority": "normal",
+  "queued_at": 1798053745.2909062,
+  "started_at": 1798053745.3551686,
+  "text": "[from fixture@fixture-host via agentctl]\nSAY-DONE"
+}

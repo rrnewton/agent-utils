@@ -4659,7 +4659,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// the recorded viewer's workspace when it names one, else
     /// [`Self::viewer_workspace`]. This is the entry `start --mode headless` and
     /// the headless wrapper itself call, so no start path can forget the tab.
-    pub fn ensure_headless_console_tab(&self, agent_name: &str) -> Result<String> {
+    ///
+    /// `None` means no workspace is known at all (#3402): nobody
+    /// configured one, no coordinator is designated, and this process
+    /// doesn't run in a pane. That's the ordinary shape of agentctl on
+    /// its own, not a failure, so a start owes it no warning. A
+    /// workspace that is known and can't be used still errors, which
+    /// is the case somebody can act on.
+    pub fn ensure_headless_console_tab(&self, agent_name: &str) -> Result<Option<String>> {
         self.ensure_headless_console_tab_with_close(agent_name, true, false)
     }
 
@@ -4674,7 +4681,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// protected set unproven, so this errors and the wrapper backs
     /// off instead of healing by the ordinary rules. A deliberate
     /// start or `repair` keeps the ordinary path.
-    pub(crate) fn ensure_headless_console_tab_automatic(&self, agent_name: &str) -> Result<String> {
+    pub(crate) fn ensure_headless_console_tab_automatic(
+        &self,
+        agent_name: &str,
+    ) -> Result<Option<String>> {
         let protected =
             crate::restore::protected_coordinators_in_registry(self.client, self, &self.registry)?
                 .contains(agent_name);
@@ -4688,7 +4698,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent_name: &str,
         allow_close: bool,
         protected: bool,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let _viewer = self.viewer_lock(agent_name)?;
         self.ensure_headless_console_tab_locked(agent_name, allow_close, protected)
             .map_err(ViewerEnsureError::error)
@@ -4698,28 +4708,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// holds the viewer lock. The record read that resolves the
     /// workspace is pre-action inspection (#2791), as is the ensure
     /// path's own, in the fallback workspace too unless the first
-    /// attempt already closed the recorded tab; knowing no
-    /// workspace, and every action error, stays a failure.
+    /// attempt already closed the recorded tab; every action error
+    /// stays a failure, and knowing no workspace is `None` (#3402).
     fn ensure_headless_console_tab_locked(
         &self,
         agent_name: &str,
         allow_close: bool,
         protected: bool,
-    ) -> std::result::Result<String, ViewerEnsureError> {
+    ) -> std::result::Result<Option<String>, ViewerEnsureError> {
         let record = self
             .load(agent_name)
             .map_err(ViewerEnsureError::InspectionUnproven)?;
-        let workspace = record
+        let Some(workspace) = record
             .viewer_tab()
             .and_then(|tab| tab.split(':').next().map(str::to_owned))
             .filter(|workspace| !workspace.is_empty())
             .or_else(|| self.viewer_workspace())
-            .ok_or_else(|| {
-                ViewerEnsureError::Failed(fail(format!(
-                    "no Herdr workspace is known for the console tab of {agent_name:?}; \
-                     start it from a Herdr pane or designate a coordinator first"
-                )))
-            })?;
+        else {
+            // A configured label that resolves to nothing is a
+            // configuration somebody can fix, so it keeps its warning;
+            // only nothing configured at all is silence (#3402).
+            if let Ok(Some(label)) = crate::profiles::workspace_for_registry(&self.registry) {
+                return Err(ViewerEnsureError::Failed(fail(format!(
+                    "the configured workspace {label:?} matches no workspace for the \
+                     console tab of {agent_name:?}"
+                ))));
+            }
+            return Ok(None);
+        };
         // A recorded workspace that no longer exists (reboot, workspace closed)
         // falls back to the currently resolved viewer workspace — but only when
         // creating the tab there failed at all; a later failure has already
@@ -4749,6 +4765,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             outcome => outcome,
         }
+        .map(Some)
     }
 
     /// Prove the recorded viewer tab of a headless agent is live (#2214
@@ -4965,9 +4982,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     Some(own) => {
                         self.ensure_headless_viewer_inner(agent_name, own, allow_close, protected)
                     }
-                    None => {
-                        self.ensure_headless_console_tab_locked(agent_name, allow_close, protected)
-                    }
+                    None => self
+                        .ensure_headless_console_tab_locked(agent_name, allow_close, protected)
+                        .and_then(|ensured| {
+                            ensured.ok_or_else(|| {
+                                ViewerEnsureError::InspectionUnproven(fail(format!(
+                                    "no workspace is known for the console tab of {agent_name:?}"
+                                )))
+                            })
+                        }),
                 } {
                     Ok(tab) => tab,
                     Err(ViewerEnsureError::InspectionUnproven(error)) => {

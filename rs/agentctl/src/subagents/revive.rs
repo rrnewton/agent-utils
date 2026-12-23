@@ -8495,7 +8495,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // may revive through it; a bare revive may not (#3137).
         own_journal: bool,
     ) -> Result<Value> {
-        let mut result = self.revive_once(
+        let mut result = match self.revive_once(
             agent_name,
             dry_run,
             expected_token,
@@ -8504,7 +8504,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             recorded_only,
             planned,
             own_journal,
-        )?;
+        ) {
+            Ok(result) => result,
+            // #3402: a stopped lane's record is right there in the
+            // archive, so "unknown agent" alone sends somebody looking
+            // for a command agentctl already knows. The flag stays
+            // explicit, because stop was deliberate and a bare revive
+            // in a loop shouldn't resurrect what an operator retired;
+            // naming it costs nothing.
+            Err(crate::agent::AgentError::UnknownAgent(_))
+                if newest_archive(&self.registry.join("archive"), agent_name).is_some() =>
+            {
+                return Err(fail(format!(
+                    "agent {agent_name:?} has no live record, but stop archived one: \
+                     run `agentctl revive {agent_name} --archived` to restore the newest \
+                     archived generation"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(archive) = result["archive"].as_str().filter(|_| !dry_run) {
             match self.carry_over_queue(agent_name, Path::new(archive)) {
                 Ok(carry) => {

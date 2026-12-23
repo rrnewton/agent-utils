@@ -1,0 +1,29 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-9aaa13b2681c2dbb42a85d26190f12c6e33c546aaa8bace3f62292f256c95075",
+  "op_id": "op-coreeval-validation",
+  "op_fingerprint": "58aa46da28023546836125d14ab97ad6070f88e6ea5c21c1e2c67fe5d31e582d",
+  "assignment_id": "suite10-coreeval",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 9,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-coreeval-worker",
+    "agent_generation_digest": "sha256:coreeval-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:03:02.314383829Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-e167cf4ef188",
+        "kind": "harvest",
+        "reference": "~/agent_scratch/mu-suite10/round2-coreeval/handoff.md",
+        "text": "Eval exit 0 in about 6.5s against services snapshot 6e8c7e864db2 (agentctl 0.49.5), five findings and seven NOT-COVERED parts; --strict-core exit 1. Pytest 25 passed with the live binary named; strict mypy clean; manifest loads with both paths sorted. Logs in ~/agent_scratch/mu-suite10/round2-coreeval/."
+      }
+    }
+  },
+  "hash": "10acc4d05c4709b6fb7d55608a00327ccafb46d5c5c66f8195e28f5f387549ed"
+}

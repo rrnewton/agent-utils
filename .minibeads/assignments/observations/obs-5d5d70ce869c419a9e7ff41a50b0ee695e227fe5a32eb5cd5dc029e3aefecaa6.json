@@ -1,0 +1,26 @@
+{
+  "schema": "mb-assignment-observation/1",
+  "observation_id": "obs-5d5d70ce869c419a9e7ff41a50b0ee695e227fe5a32eb5cd5dc029e3aefecaa6",
+  "op_id": "op-capacity2-sample-1",
+  "op_fingerprint": "5efafbd992c4a26e1ba6a3c16e971678011d8db3e7870bb0ea645c5fe58603c3",
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-capacity2-worker",
+    "agent_generation_digest": "sha256:capacity2-worker-20261223"
+  },
+  "observer": "other-lane",
+  "recorded_at": "2026-12-23T19:26:00.536203242Z",
+  "observation": {
+    "kind": "capacity",
+    "payload": {
+      "store_partition": "team-prototype",
+      "idle_partition": "team-prototype",
+      "idle_lanes": 0,
+      "total_lanes": 2,
+      "source": "self-report:suite10-capacity2-worker from mb assignment list/ready",
+      "ready": [],
+      "note": "bounded to dispatched lanes: 2 live worker assignments (capacity2, fixtures2), both claimed working, 0 ready; idle lanes outside dispatched assignments aren't visible to this observer, so the total counts dispatched worker lanes only"
+    }
+  },
+  "hash": "eddec8d2a20a4c24ff6f24f684772d1ab5f6d3679a38d3d4e981a0caafe56b5f"
+}

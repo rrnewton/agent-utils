@@ -1,0 +1,7 @@
+{
+  "schema": "mb-assignment-claim/1",
+  "assignment_id": "suite10-diskbound",
+  "generation": 1,
+  "claimed_at": "2026-12-23T18:06:25.568914685Z",
+  "op_id": "op-diskbound-claim"
+}

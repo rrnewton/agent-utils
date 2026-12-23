@@ -1300,6 +1300,15 @@ pub trait Host {
     }
     /// Run a program with a deadline, never through a shell.
     fn run(&self, argv: &[String], cwd: Option<&Path>, timeout: Duration) -> CommandOutcome;
+    /// Whether `program` isn't installed where this host would run it
+    /// from (#3402). A missing tool and a tool that ran and failed
+    /// aren't the same fact: an ordinary command owes the first no
+    /// line at all, while the second may be exactly what somebody
+    /// needs to see. Test hosts answer present, so their recorded
+    /// failures keep meaning what they meant.
+    fn program_missing(&self, _program: &str) -> bool {
+        false
+    }
     /// Like [`Host::run`], but a timeout keeps the stdout drained so
     /// far (with `status: None`): for callers that stream complete
     /// records and can salvage the finished ones from a killed
@@ -1369,6 +1378,22 @@ pub fn resolve_program(seam: Option<&str>, test_harness: bool, default: &str) ->
         _ if test_harness => "/nonexistent/agentctl-test-harness-refusal".to_owned(),
         _ => default.to_owned(),
     }
+}
+
+/// Whether `program` resolves to no executable: a path is judged
+/// where it stands, and a bare name on PATH, exactly as spawning it
+/// would judge both.
+pub(crate) fn program_missing(program: &str) -> bool {
+    let executable = |path: &Path| {
+        fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    if program.contains('/') {
+        return !executable(Path::new(program));
+    }
+    !std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| executable(&directory.join(program)))
+    })
 }
 
 /// The real host.
@@ -1473,6 +1498,10 @@ impl Host for SystemHost {
 
     fn run(&self, argv: &[String], cwd: Option<&Path>, timeout: Duration) -> CommandOutcome {
         run_captured(argv, cwd, timeout, None, false)
+    }
+
+    fn program_missing(&self, program: &str) -> bool {
+        program_missing(program)
     }
 
     fn run_partial(

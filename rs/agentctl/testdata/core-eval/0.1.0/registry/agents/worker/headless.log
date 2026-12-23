@@ -1,0 +1,1 @@
+agentctl run-headless: worker: no console tab yet: no Herdr workspace is known for the console tab of "worker"; start it from a Herdr pane or designate a coordinator first

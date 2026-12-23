@@ -1,0 +1,79 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-e87901d4403a3c4ff916007f75274986dac113bc61d0d3f8c2a3f3477fa16ae6",
+  "op_id": "op-diskbound-finish",
+  "op_fingerprint": "d8316447cddd8cc5cf759cdd07ce174a59cb0d34406534b83a148ecf0d3f2ec7",
+  "assignment_id": "suite10-diskbound",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 29,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-diskbound-worker",
+    "agent_generation_digest": "sha256:diskbound-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:15:36.738988582Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "disk-bound"
+        ],
+        "handoff_ref": ".minibeads/assignments/scratch/diskbound-scratch/dogfood.log",
+        "validation_refs": [
+          "cargo test --locked --offline --lib",
+          "cargo test --locked --offline --test assignment_cli --test regressions",
+          "cargo fmt --all -- --check; cargo clippy --locked --offline --all-targets",
+          "python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "build trees are bounded in allocated bytes, kept at a recorded cost, and recycled only where this store prepared them"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "8 paths inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: cargo test --locked --offline --lib, cargo test --locked --offline --test assignment_cli --test regressions, cargo fmt --all -- --check; cargo clippy --locked --offline --all-targets, python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: cargo test --locked --offline --lib, cargo test --locked --offline --test assignment_cli --test regressions, cargo fmt --all -- --check; cargo clippy --locked --offline --all-targets, python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: cargo test --locked --offline --lib, cargo test --locked --offline --test assignment_cli --test regressions, cargo fmt --all -- --check; cargo clippy --locked --offline --all-targets, python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "e92f0ae1fa397fc00107902537e10d0062e57c4782bc67a702671ce60e551677"
+}

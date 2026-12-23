@@ -1,0 +1,30 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-bc9dbd70aa3e67c15d414539ce041f89f406266cd98551234981c6f3c0c2a39b",
+  "op_id": "op-deltafix-recycle",
+  "op_fingerprint": "1232aef8d1009a877e2fcbca9b4baf20f2f2fea66ceaecfca31dd60e45ebe867",
+  "assignment_id": "suite10-deltafix",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 56,
+  "causal_predecessors": [
+    "evt-ed78c177dd18ea1b83207e3eb0e956540087f4b6645526b0dbdc4767d4629e4d"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T18:53:49.349049013Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "recycled",
+    "payload": {
+      "removed": [
+        "deltafix-scratch"
+      ],
+      "kept": []
+    }
+  },
+  "hash": "02cef2e4048bc927cba07f61f25084986391f2ca36d0e66f3844070525de00e9"
+}
