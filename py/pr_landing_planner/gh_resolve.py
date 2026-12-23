@@ -10,10 +10,15 @@ The order, first match wins:
    on ``PATH``. It wraps the real ``gh``: ``GH_PACED_REAL_GH`` when set, else
    the first ``gh`` on ``PATH`` that is not itself a gh-paced wrapper (a
    script naming gh-paced, which would pace every call twice), else
-   gh-paced's own default. Its budgets need the GitHub login it paces:
-   ``GH_PACED_ACCOUNT``, else the real gh's active login (``gh config get
-   user -h github.com``, which reads local configuration only). Without one
-   the resolver refuses rather than run GitHub unpaced.
+   gh-paced's own default. The identity has to be configured outright:
+   ``GH_PACED_ACCOUNT`` names the login, and ``GH_HOST`` the host it's stored
+   for (github.com when unset). There's deliberately no active-login
+   fallback, because whichever login happens to be active on a shared
+   machine isn't a configuration — it may be a suspended bot, or a person
+   who never agreed to lend the account to a fleet of agents. Without an
+   account the resolver refuses rather than guess, and it doesn't ask gh or
+   GitHub who the caller might be. gh-paced then proves that login from the
+   local credential store before any call.
 3. ``gh`` on ``PATH``.
 
 No home-directory path is assumed and nothing is built on demand.
@@ -31,11 +36,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
-import subprocess
 
 OVERRIDE_VARIABLE = "AGENT_UTILS_GH"
 ACCOUNT_VARIABLE = "GH_PACED_ACCOUNT"
 REAL_GH_VARIABLE = "GH_PACED_REAL_GH"
+HOST_VARIABLE = "GH_HOST"
+DEFAULT_HOSTNAME = "github.com"
 
 
 class GhResolveError(RuntimeError):
@@ -94,23 +100,6 @@ def _real_gh(env: Mapping[str, str], paced: Path) -> str | None:
     return None
 
 
-def _active_login(real: str) -> str | None:
-    """The login the real gh is signed in as, from its local configuration."""
-
-    try:
-        completed = subprocess.run(
-            [real, "config", "get", "user", "-h", "github.com"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    login = completed.stdout.strip()
-    return login if completed.returncode == 0 and login else None
-
-
 def resolve_gh(
     env: Mapping[str, str] | None = None,
     *,
@@ -139,19 +128,22 @@ def resolve_gh(
         paced = Path(installed) if installed else None
     if paced is not None:
         real = _real_gh(environment, paced)
-        account = environment.get(ACCOUNT_VARIABLE, "").strip() or (
-            _active_login(real) if real else None
-        )
+        account = environment.get(ACCOUNT_VARIABLE, "").strip()
         if not account:
             raise GhResolveError(
-                f"gh-paced is available ({paced}) but no GitHub login to pace was found; set "
-                f"{ACCOUNT_VARIABLE}, sign the real gh in, or set {OVERRIDE_VARIABLE}=gh to run "
-                "GitHub unpaced"
+                f"gh-paced is available ({paced}) but no GitHub account is configured; set "
+                f"{ACCOUNT_VARIABLE} to the login this tool should run as (and {HOST_VARIABLE} "
+                f"when it isn't stored for {DEFAULT_HOSTNAME}), or set {OVERRIDE_VARIABLE} to "
+                "an explicit wrapper. The active gh login isn't used, because it isn't a "
+                "configuration"
             )
+        hostname = environment.get(HOST_VARIABLE, "").strip() or DEFAULT_HOSTNAME
         return [
             str(paced),
             "--account",
             account,
+            "--hostname",
+            hostname,
             *(["--real-gh", real] if real else []),
             "--",
         ]
@@ -161,7 +153,9 @@ def resolve_gh(
 
 __all__ = [
     "ACCOUNT_VARIABLE",
+    "DEFAULT_HOSTNAME",
     "GhResolveError",
+    "HOST_VARIABLE",
     "OVERRIDE_VARIABLE",
     "REAL_GH_VARIABLE",
     "resolve_gh",

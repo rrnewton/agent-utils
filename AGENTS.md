@@ -29,6 +29,19 @@ herdr pane run <pane-id> "with-proxy git pull --rebase origin main"
 herdr pane run <pane-id> "with-proxy gh pr list"
 ```
 
+**Agents act on GitHub as `rrnewton`, the owner's own account, and as nobody
+else.** The shared bot account this work used to run under is suspended, and
+its issues, pull requests and comments are hidden; the owner's account is what
+remains, which is exactly why every call is paced. Configure that identity
+outright (`GH_PACED_ACCOUNT=rrnewton`, with `GH_HOST` unset or `github.com`)
+and let `gh-paced` prove the stored login locally before it admits a call,
+the rate-limit refresh included. Don't discover an identity instead: no
+`gh api user`, no `gh auth status` probe, no active-login fallback, and no
+switching the machine-wide active account to make a call work. A missing or
+refused login is a stop, not a reason to try another account or another
+route. The bot stays unnamed here, as it is in the gh-paced design note, while
+the owner account is already the public name of this repository.
+
 **Keep `main` linear.** Rebase; do not merge. `git pull --rebase` (not a bare
 `git pull`) is the habit that makes this automatic — a merge commit on `main`
 is rejected by the server, so a bare pull will simply waste your time.

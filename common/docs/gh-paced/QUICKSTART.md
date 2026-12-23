@@ -57,9 +57,10 @@ directory on your `PATH`.
 
 ## How agent-utils tools choose their gh
 
-Every agent-utils tool that calls GitHub (for example wrkviz's pull metadata,
-dagrun's github-artifacts backend and pr-landing-planner) picks its command in
-this order, first match wins:
+The tools that resolve their GitHub command through the shared resolver —
+wrkviz's pull metadata in both editions, and the Python dagrun
+github-artifacts backend and pr-landing-planner — pick it in this order, first
+match wins:
 
 1. `$AGENT_UTILS_GH`, an explicit command (for example `gh` to run unpaced, or
    your own wrapper);
@@ -67,16 +68,30 @@ this order, first match wins:
    (`rs/target/release/gh-paced` or `rs/target/<host>/release/gh-paced`), then
    a `gh-paced` on `PATH`. It wraps the real gh: `$GH_PACED_REAL_GH`, else the
    first `gh` on `PATH` that is not itself a gh-paced wrapper script. The
-   account is `$GH_PACED_ACCOUNT`, else the real gh's signed-in login
-   (`gh config get user -h github.com`); with neither, the tool refuses rather
-   than run GitHub unpaced;
+   account is configured outright in `$GH_PACED_ACCOUNT`, with the host in
+   `$GH_HOST` (github.com when unset). With no account configured the tool
+   refuses: the active gh login isn't a configuration, and nothing asks gh or
+   GitHub who the caller might be;
 3. `gh` on `PATH`.
 
-No home-directory location is assumed, and nothing is built on demand.
+No home-directory location is assumed, and nothing is built on demand. Other
+callers that simply run `gh` from `PATH` rely on that `gh` being a wrapper
+like `gh-team`, so put one first on the agents' `PATH`.
+
+For this repository the configured account is `rrnewton`, the owner's own
+account. The shared bot the work used to run under is suspended, which is why
+the identity is proved rather than assumed.
 
 ## Use
 
-Call it directly, naming the account whose budgets apply:
+Call it directly, naming the identity the call runs as. Before admission —
+before the rate-limit refresh, then, since that refresh is an API call too —
+gh-paced reads that account's stored token for the configured host from gh's
+local credential store with `--no-refresh`, refuses at exit 78 when there
+isn't one, and gives gh that credential and no other real one. Ambient token
+variables don't survive, the active account never answers for a configured
+one, and a hostname, repository, api URL or git credential request naming
+another host refuses at exit 64. Local calls need no login:
 
 ```bash
 gh-paced --account octocat -- pr view 12 --json state

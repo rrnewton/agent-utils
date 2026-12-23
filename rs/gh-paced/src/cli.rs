@@ -43,6 +43,22 @@ Body files are copied privately so gh sends exactly what was checked; bodies
 gh would compose without an editor (`pr create` prompts, --fill, templates)
 are refused.
 
+The account isn't just a budget label. Before any non-local call — the
+rate-limit refresh included, since admission may make that call itself —
+gh-paced reads the configured account's stored token for the configured host
+from gh's local credential store, with --no-refresh so the read can't contact
+GitHub, and refuses (exit 78) when there's no such login. gh then gets that
+credential and no other real one: ambient token variables are removed, the
+other host family's variable holds a plainly fake placeholder so a target gh
+infers can't fall back to a stored login, and a hostname, repository, api URL
+or git credential request naming another host refuses first (exit 64).
+Identity is never discovered from GitHub, and the active account never
+answers for a configured one. `auth login`, `logout`, `refresh` and `switch`
+refuse, because they move shared stored state; `auth status` and `auth token`
+are pinned to the configured host and account, and a token read without
+--no-refresh is paced as a WRITE, since gh may refresh it over the network.
+Local calls keep the caller's environment.
+
 gh's output passes through unchanged, including anything gh prints that
 contains a credential (`gh auth token`, `gh auth status --show-token`, the git
 credential helper). stderr, and stdout for `gh api --include`, are scanned for
@@ -54,7 +70,7 @@ delivered by a separate `gh-paced --drain` process, so gh-paced exits when gh
 does. `--edit-guard` and `--drain` are run by gh and gh-paced themselves.
 
 USAGE
-  gh-paced [--account NAME] [--real-gh PATH] [--admin-allow-file PATH] -- <gh arguments...>
+  gh-paced [--account NAME] [--hostname HOST] [--real-gh PATH] [--admin-allow-file PATH] -- <gh arguments...>
   gh-paced [--json] status [--account NAME | --all] [--json]
   gh-paced [--json] classify [--json] [--admin-allow-file PATH] -- <gh arguments...>
   gh-paced quickstart | userguide | help [status | classify] | --help | -h | --version
@@ -75,8 +91,14 @@ reports beside the guides don't hide the paced call, and --drain and
 --edit-guard keep the exact argv the programs that start them spell.
 
 PASS-THROUGH OPTIONS (before the required `--`)
-  --account NAME   GitHub login whose budgets apply (letters, digits, hyphens;
-                   at most 39). Default: $GH_PACED_ACCOUNT. Required.
+  --account NAME   GitHub login this call runs as, and whose budgets apply
+                   (letters, digits, hyphens; at most 39). Default:
+                   $GH_PACED_ACCOUNT. Required: there's no active-login
+                   fallback, because whichever login happens to be active
+                   isn't a configuration.
+  --hostname HOST  GitHub host that login is stored for. Default: $GH_HOST,
+                   else github.com. A hostname only — no scheme, path or
+                   userinfo — with an optional port.
   --real-gh PATH   Absolute path of the real gh. Default: $GH_PACED_REAL_GH,
                    else /usr/bin/gh, else /usr/local/bin/gh. PATH is never
                    searched, and a path that resolves to gh-paced is refused.
@@ -136,6 +158,10 @@ GITHUB PUSHBACK
 
 ENVIRONMENT
   GH_PACED_ACCOUNT           default for --account
+  GH_HOST                    default for --hostname (else github.com); a paced
+                             child always sees the configured host here
+  GH_REPO                    read only to refuse a value naming another host;
+                             otherwise it passes through as gh's own variable
   GH_PACED_REAL_GH           default for --real-gh
   GH_PACED_MAX_WAIT          longest total sleep before refusing, seconds
                              (default 900); a longer wait exits 75
@@ -192,11 +218,14 @@ EXIT STATUS
       GH_PACED_ALLOW_WATCH=1, a watch interval under 30 s, or one that is not
       a plain positive whole number of seconds, or an admin-only `gh api`
       endpoint with neither GH_PACED_ALLOW_ADMIN_API=1 nor an exact
-      admin-allowlist match)
+      admin-allowlist match, a shared-state `auth` command, or a target
+      naming another host or account than the configured one)
   70  internal error: pacing state cannot be read or written, or its lock was
       not obtained within GH_PACED_LOCK_WAIT (within what is left of
       GH_PACED_GIT_MAX_WAIT for GIT_CREDENTIAL)
-  78  configuration error
+  78  configuration error, including no usable stored login for the
+      configured account on the configured host (a GIT_CREDENTIAL call then
+      also prints `quit=1`, as it does for every failure before gh starts)
   127 the real gh cannot be found or run
 
 EXAMPLES
@@ -333,7 +362,7 @@ fn json_requested(argv: &[OsString], command: Option<&str>) -> bool {
         Some("status") => &["--account"],
         Some("classify") => &["--admin-allow-file"],
         Some(_) => &[],
-        None => &["--account", "--real-gh", "--admin-allow-file"],
+        None => &["--account", "--hostname", "--real-gh", "--admin-allow-file"],
     };
     let mut i = 0;
     while i < argv.len() {
@@ -416,6 +445,34 @@ fn account_from(opt: Option<String>) -> Result<String, (i32, String)> {
         ));
     }
     Ok(account)
+}
+
+/// The configured GitHub host: the flag outright, else `$GH_HOST`, else
+/// github.com. An empty flag refuses rather than meaning the default, while
+/// an empty variable counts as unset, as it does for the admin allowlist.
+fn hostname_from(opt: Option<String>) -> Result<String, (i32, String)> {
+    let host = match opt {
+        Some(h) if h.trim().is_empty() => {
+            return Err((
+                EXIT_USAGE,
+                "--hostname needs a host; an empty one doesn't name the default".to_string(),
+            ));
+        }
+        Some(h) => h,
+        None => env_var("GH_HOST")
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| crate::identity::DEFAULT_HOSTNAME.to_string()),
+    };
+    let host = host.trim();
+    if !crate::identity::valid_hostname(host) {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "hostname {host:?} isn't a hostname (a host name with an optional port, and no scheme, path or userinfo)"
+            ),
+        ));
+    }
+    Ok(crate::identity::normalize_hostname(host))
 }
 
 /// Resolve the real gh from an explicit option, the environment, then the fixed locations.
@@ -503,6 +560,7 @@ fn read_stdin_capped(limit: usize) -> std::io::Result<Vec<u8>> {
 
 fn run_paced(
     account: Option<String>,
+    hostname: Option<String>,
     real_gh: Option<String>,
     admin_allow_file: Option<String>,
     gh_args: Vec<String>,
@@ -514,6 +572,7 @@ fn run_paced(
     let mut gh_started = false;
     let outcome = paced_outcome(
         account,
+        hostname,
         real_gh,
         admin_allow_file,
         &gh_args,
@@ -536,6 +595,7 @@ fn run_paced(
 /// GIT_CREDENTIAL (after gh alias expansion), and `gh_started` once gh was started.
 fn paced_outcome(
     account: Option<String>,
+    hostname: Option<String>,
     real_gh: Option<String>,
     admin_allow_file: Option<String>,
     gh_args: &[String],
@@ -544,6 +604,13 @@ fn paced_outcome(
 ) -> Outcome {
     let account = match account_from(account) {
         Ok(a) => a,
+        Err((code, e)) => {
+            loud_error(&e);
+            return Outcome::Exit(code);
+        }
+    };
+    let github_host = match hostname_from(hostname) {
+        Ok(h) => h,
         Err((code, e)) => {
             loud_error(&e);
             return Outcome::Exit(code);
@@ -603,6 +670,9 @@ fn paced_outcome(
         paths,
         host: short_host(),
         real_gh,
+        github_host,
+        ambient_repo: env_var("GH_REPO").filter(|v| !v.trim().is_empty()),
+        identity_token: None,
         echo: true,
         messages: Vec::new(),
         printed: 0,
@@ -1098,6 +1168,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
     // the error document can't mix with gh's output; a valid paced line therefore never asks
     // for JSON, and its runtime failures keep their established streams and statuses.
     let mut account = None;
+    let mut hostname = None;
     let mut real_gh = None;
     let mut admin_allow_file: Option<String> = None;
     let mut i = 0;
@@ -1113,7 +1184,13 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
                         "--admin-allow-file needs a path; an empty one doesn't name a file",
                     );
                 }
-                return run_paced(account, real_gh, admin_allow_file, args[i + 1..].to_vec());
+                return run_paced(
+                    account,
+                    hostname,
+                    real_gh,
+                    admin_allow_file,
+                    args[i + 1..].to_vec(),
+                );
             }
             "--json" => {
                 return fail(
@@ -1124,13 +1201,15 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
                      so put gh's own --json after `--`",
                 );
             }
-            "--account" | "--real-gh" | "--admin-allow-file" => {
+            "--account" | "--hostname" | "--real-gh" | "--admin-allow-file" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     return fail(json, None, EXIT_USAGE, &format!("{a} needs a value"));
                 };
                 if a == "--account" {
                     account = Some(v.clone());
+                } else if a == "--hostname" {
+                    hostname = Some(v.clone());
                 } else if a == "--real-gh" {
                     real_gh = Some(v.clone());
                 } else {
@@ -1140,6 +1219,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
             _ => {
                 if let Some(v) = a.strip_prefix("--account=") {
                     account = Some(v.to_string());
+                } else if let Some(v) = a.strip_prefix("--hostname=") {
+                    hostname = Some(v.to_string());
                 } else if let Some(v) = a.strip_prefix("--real-gh=") {
                     real_gh = Some(v.to_string());
                 } else if let Some(v) = a.strip_prefix("--admin-allow-file=") {
@@ -1204,6 +1285,7 @@ mod tests {
         // A paced line's own value flags still spend their word.
         assert!(!json(&["--real-gh", "--json", "--", "pr", "view"]));
         assert!(!json(&["--account", "--json", "--", "pr", "view"]));
+        assert!(!json(&["--hostname", "--json", "--", "pr", "view"]));
         // A flag that doesn't belong to the command spends nothing, so the exact flag behind it
         // still earns the document the guide promises. The guides and help take no values.
         assert!(json(&["status", "--real-gh", "--json"]));

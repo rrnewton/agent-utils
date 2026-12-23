@@ -7,11 +7,12 @@
 use crate::alias::Resolution;
 use crate::audit::{self, Record};
 use crate::budget::{halved, Bucket};
-use crate::classify::{classify, Class, Classification};
+use crate::classify::{classify, flag_values, parse_api, Class, Classification};
 use crate::cli::EXIT_CONFIG;
 use crate::clock::{Clock, RealClock};
 use crate::config::{ClassLimits, Config};
 use crate::guard::{self, Verdict};
+use crate::identity;
 use crate::pushback::{has_no_end, Forbidden, Pushback, Scanner};
 use crate::ratelimit;
 use crate::runner::{
@@ -90,6 +91,20 @@ pub struct Wrapper<'a> {
     pub host: String,
     /// Absolute path of the real gh.
     pub real_gh: PathBuf,
+    /// The GitHub host this call is configured for (`identity::DEFAULT_HOSTNAME`
+    /// unless `--hostname` or `$GH_HOST` named another), normalised. The
+    /// account in [`Wrapper::paths`] is a login on this host, and no other
+    /// host's login may answer for it.
+    pub github_host: String,
+    /// `$GH_REPO` as the caller set it, when they set it. A value naming
+    /// another host refuses a paced call, because gh would target that host
+    /// however the command line reads.
+    pub ambient_repo: Option<String>,
+    /// Construct with `None`. The configured account's stored token, read
+    /// from gh's local credential store before admission (see
+    /// [`crate::identity`]). It rides only in the child's environment: no
+    /// message, audit record or state file ever holds it.
+    pub identity_token: Option<String>,
     /// Print messages to stderr as well as collecting them.
     pub echo: bool,
     /// Every message printed (for tests and for the caller).
@@ -449,10 +464,275 @@ impl Wrapper<'_> {
     fn child_env(&self) -> Vec<(String, String)> {
         let mut chain = self.chain.clone();
         chain.push(self.nonce.clone());
-        vec![
+        let mut env = vec![
             ("GH_PACED_INFLIGHT_CHAIN".to_string(), chain.join(",")),
             ("GH_PACED_DEPTH".to_string(), (self.depth + 1).to_string()),
-        ]
+        ];
+        if let Some(token) = &self.identity_token {
+            env.extend(identity::identity_env(&self.github_host, token));
+        }
+        env
+    }
+
+    /// Token variables a paced child must not inherit. Empty until the
+    /// identity is proved, which covers exactly the local calls: those keep
+    /// the caller's environment, as they always have.
+    fn child_env_remove(&self) -> Vec<String> {
+        if self.identity_token.is_some() {
+            identity::TOKEN_VARIABLES
+                .iter()
+                .map(|v| v.to_string())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Print and audit a refusal decided before gh starts, then answer its
+    /// exit status.
+    fn refuse_before_gh(
+        &mut self,
+        c: &Classification,
+        summary: &str,
+        reason: &str,
+        code: i32,
+    ) -> i32 {
+        self.banner(
+            "REFUSED",
+            &[
+                reason.to_string(),
+                format!("not running `{}` (exit {code})", c.command),
+            ],
+        );
+        let mut r = self.record("refuse", c, summary);
+        r.rc = Some(code);
+        r.detail = reason.to_string();
+        if let Err(e) = self.audit_locked(&r) {
+            return match self.internal_error("cannot record refusal", &e) {
+                Outcome::Exit(code) => code,
+                Outcome::Signal(sig) => sig,
+            };
+        }
+        code
+    }
+
+    /// Pin `auth status` and `auth token` to the configured host and account.
+    ///
+    /// Without `--hostname`, `auth status` tests every host gh knows, which
+    /// is an identity probe of logins this call was never configured for, and
+    /// `auth token` prints whichever login happens to be active. The wrapper
+    /// adds the missing names outright and refuses different ones, so both
+    /// commands answer for the configured identity or for nobody. The names
+    /// go before a `--`, where flags still stand.
+    fn pin_auth(&self, args: &mut Vec<String>, c: &Classification) -> Result<(), String> {
+        if c.family != "auth" || !matches!(c.sub.as_deref(), Some("status" | "token")) {
+            return Ok(());
+        }
+        let account = &self.paths.account;
+        let mut additions: Vec<String> = Vec::new();
+        let hosts = flag_values(args, Some('h'), "--hostname");
+        for host in &hosts {
+            if let Some(why) =
+                identity::other_host_refusal("`--hostname`", host, &self.github_host, account)
+            {
+                return Err(why);
+            }
+        }
+        if hosts.is_empty() {
+            additions.push("--hostname".to_string());
+            additions.push(self.github_host.clone());
+        }
+        if c.sub.as_deref() == Some("token") {
+            let users = flag_values(args, Some('u'), "--user");
+            for user in &users {
+                if !user.eq_ignore_ascii_case(account) {
+                    return Err(format!(
+                        "`--user` names {user}, while this call is configured for {account} \
+                         on {}; gh-paced won't print or refresh another account's token",
+                        self.github_host
+                    ));
+                }
+            }
+            if users.is_empty() {
+                additions.push("--user".to_string());
+                additions.push(account.clone());
+            }
+        }
+        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        for (n, word) in additions.into_iter().enumerate() {
+            args.insert(at + n, word);
+        }
+        Ok(())
+    }
+
+    /// Why a paced call can't run under the configured identity, when a
+    /// target the wrapper can read names another host.
+    ///
+    /// The readable targets are `$GH_REPO`, every `--repo` value (the flag
+    /// may stand before the command words, so the whole line is scanned, and
+    /// a body value that merely looks like the flag can only add a candidate,
+    /// as with the cost flags), a `gh api` hostname or full URL, an
+    /// attestation hostname, and the host a git credential request names.
+    /// An unrecognised `gh api` flag refuses too, because it may take the
+    /// endpoint as its value and the target then can't be proved. An opaque
+    /// command's arguments belong to another program, so they aren't read as
+    /// gh flags; what gh infers from a repository remote or a positional URL
+    /// meets the fake placeholder in the other host family's token variable
+    /// instead, and fails authentication rather than running as a stored
+    /// login nobody configured.
+    fn target_refusal(
+        &self,
+        args: &[String],
+        c: &Classification,
+        credential: Option<&[u8]>,
+    ) -> Option<String> {
+        let account = &self.paths.account;
+        let judge = |what: &str, host: Option<String>| {
+            host.and_then(|h| identity::other_host_refusal(what, &h, &self.github_host, account))
+        };
+        if let Some(why) = judge(
+            "`$GH_REPO`",
+            self.ambient_repo
+                .as_deref()
+                .and_then(identity::repository_host),
+        ) {
+            return Some(why);
+        }
+        if let Some(request) = credential {
+            match identity::credential_host(request) {
+                Ok(host) => {
+                    if let Some(why) = judge("the git credential request", host) {
+                        return Some(why);
+                    }
+                }
+                Err(why) => return Some(why),
+            }
+        }
+        if c.opaque {
+            return None;
+        }
+        for repo in flag_values(args, Some('R'), "--repo") {
+            if let Some(why) = judge("`--repo`", identity::repository_host(repo)) {
+                return Some(why);
+            }
+        }
+        let rest = &args[c.rest_start.min(args.len())..];
+        if c.family == "api" {
+            let a = parse_api(rest);
+            if let Some(flag) = &a.unknown {
+                return Some(format!(
+                    "gh api flag {} isn't one gh-paced knows, so it may take the endpoint or \
+                     the hostname as its value and the target can't be proved; spell the call \
+                     with gh's documented api flags",
+                    flag.split('=').next().unwrap_or(flag)
+                ));
+            }
+            for host in &a.hostnames {
+                if let Some(why) = judge("`--hostname`", Some(host.clone())) {
+                    return Some(why);
+                }
+            }
+            if let Some(why) = judge(
+                "the api URL",
+                a.positionals
+                    .first()
+                    .and_then(|e| identity::api_url_host(e)),
+            ) {
+                return Some(why);
+            }
+        }
+        if c.family == "attestation" {
+            for host in flag_values(rest, None, "--hostname") {
+                if let Some(why) = judge("`--hostname`", Some(host.to_string())) {
+                    return Some(why);
+                }
+            }
+        }
+        None
+    }
+
+    /// Prove the configured account locally and keep its stored token for
+    /// the child. The error is the refusal text beside its exit status.
+    ///
+    /// This runs before admission on purpose. Admission may refresh
+    /// `GET /rate_limit`, so an identity read placed after it would already
+    /// have made an API call as whoever the ambient environment named. The
+    /// read itself can't contact GitHub: `--no-refresh` stops gh refreshing
+    /// an expired token, the update notifiers are off, and every ambient
+    /// token variable is removed, so `--user` can only answer from the
+    /// credential store. Nothing here asks GitHub who the caller is.
+    fn prove_identity(&mut self) -> Result<(), (i32, String)> {
+        let account = self.paths.account.clone();
+        let host = self.github_host.clone();
+        let args = vec![
+            "auth".to_string(),
+            "token".to_string(),
+            "--no-refresh".to_string(),
+            "--hostname".to_string(),
+            host.clone(),
+            "--user".to_string(),
+            account.clone(),
+        ];
+        let timeout = self
+            .credential_left()
+            .map_or(identity::IDENTITY_TIMEOUT_SECS, |left| {
+                left.clamp(0.1, identity::IDENTITY_TIMEOUT_SECS)
+            });
+        let real_gh = self.real_gh.clone();
+        let captured = self
+            .runner
+            .capture(
+                Invocation {
+                    program: &real_gh,
+                    args: &args,
+                    stdin: None,
+                    env: vec![
+                        ("GH_HOST".to_string(), host.clone()),
+                        ("GH_NO_UPDATE_NOTIFIER".to_string(), "1".to_string()),
+                        (
+                            "GH_NO_EXTENSION_UPDATE_NOTIFIER".to_string(),
+                            "1".to_string(),
+                        ),
+                        ("DO_NOT_TRACK".to_string(), "1".to_string()),
+                    ],
+                    env_remove: identity::TOKEN_VARIABLES
+                        .iter()
+                        .map(|v| v.to_string())
+                        .collect(),
+                    deadline_secs: None,
+                    keep_fds: Vec::new(),
+                    scan_stdout: false,
+                    on_pushback: None,
+                    hook_wait_secs: 0.0,
+                    drain: None,
+                },
+                timeout,
+            )
+            .map_err(|e| (EXIT_NO_GH, e))?;
+        let missing = |why: String| {
+            (
+                EXIT_CONFIG,
+                format!(
+                    "no usable stored login for {account} on {host} ({why}); repair that \
+                     login with the real gh directly. gh-paced won't fall back to the active \
+                     account or an ambient token, and it didn't ask GitHub who either one is"
+                ),
+            )
+        };
+        if captured.timed_out {
+            return Err(missing(
+                "gh's credential store didn't answer in time".to_string(),
+            ));
+        }
+        if captured.exit != Exit::Code(0) {
+            // gh's own words stay out of the message: they can name other
+            // logins, and the wrapper doesn't need them to refuse.
+            return Err(missing("gh has no stored token for it".to_string()));
+        }
+        self.identity_token = Some(
+            identity::parse_stored_token(&captured.stdout, captured.stdout_cut).map_err(missing)?,
+        );
+        Ok(())
     }
 
     fn internal_error(&mut self, what: &str, e: &str) -> Outcome {
@@ -483,7 +763,7 @@ impl Wrapper<'_> {
         // classified, snapshotted and guarded below is the one gh runs, provided gh's
         // configuration is not rewritten before gh reads it again (outside the threat model).
         // A configuration gh-paced cannot read refuses every command here (exit 78).
-        let (args, via) = match self.gh_aliases.resolve(args) {
+        let (mut args, via) = match self.gh_aliases.resolve(args) {
             Resolution::NotAlias => (args.to_vec(), None),
             Resolution::Expanded { argv, chain } => {
                 let note = format!(
@@ -523,14 +803,21 @@ impl Wrapper<'_> {
             }
         };
         self.alias_note = via.clone();
-        let args = args.as_slice();
         let annotate = |mut c: Classification| {
             if let Some(v) = &via {
                 c.reason = format!("{} ({v})", c.reason);
             }
             c
         };
-        let c0 = annotate(classify(args, &self.cfg));
+        let c0 = annotate(classify(&args, &self.cfg));
+        // `auth status` and `auth token` name the configured host and
+        // account before anything else reads the line, local or not, so
+        // neither can probe or print a login nobody configured.
+        if let Err(why) = self.pin_auth(&mut args, &c0) {
+            let summary = audit::summarize(&args);
+            return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &why, EXIT_USAGE));
+        }
+        let args = args.as_slice();
         if c0.class == Class::Local {
             return self.spawn(args, None, &c0, Vec::new()).0;
         }
@@ -538,6 +825,49 @@ impl Wrapper<'_> {
         let mut shown: Vec<String> = args[..split].to_vec();
         shown.extend(guard::redact(&c0, &args[split..]));
         let summary = audit::summarize(&shown);
+        // A line the classifier already refuses needs no identity, no file
+        // copies and no stdin: judging it here keeps a usage error a usage
+        // error, whatever the credential store or a body file would say.
+        if let Some(refusal) = c0.refusal.clone() {
+            for w in c0.warnings.clone() {
+                self.loud("WARNING", &w);
+            }
+            return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &refusal, EXIT_USAGE));
+        }
+        self.credential_started = if c0.class == Class::GitCredential {
+            self.credential_started
+                .or_else(|| Some(self.clock.monotonic()))
+        } else {
+            None
+        };
+        // Git names the host it wants a credential for on stdin, so the
+        // request is read, judged and replayed byte for byte. A terminal
+        // isn't git, and reading one would wait for a person.
+        let credential_stdin = if c0.class == Class::GitCredential && !self.stdin_is_tty {
+            match (self.stdin_reader)(64 * 1024 + 1) {
+                Ok(buf) if buf.len() <= 64 * 1024 => Some(buf),
+                Ok(_) => {
+                    let why = "the git credential request is implausibly long";
+                    return Outcome::Exit(self.refuse_before_gh(&c0, &summary, why, EXIT_USAGE));
+                }
+                Err(e) => {
+                    let why = format!("cannot read the git credential request: {e}");
+                    return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &why, EXIT_USAGE));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(why) = self.target_refusal(args, &c0, credential_stdin.as_deref()) {
+            return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &why, EXIT_USAGE));
+        }
+        // The identity, locally, before admission: admission itself may call
+        // `GET /rate_limit`, and that call has to run as the configured
+        // account too. No budget has been charged yet, so a refusal here
+        // costs the account nothing.
+        if let Err((code, why)) = self.prove_identity() {
+            return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &why, code));
+        }
         // Remove snapshot directories whose invocation has ended (see `snapshot::sweep`).
         snapshot::sweep(&self.paths.dir);
         // Copy every file the command sends, and inspect and send only the copies.
@@ -600,7 +930,7 @@ impl Wrapper<'_> {
             self.flush();
         }
         let stdin = match self.content_guard(&c, rest, &summary) {
-            Ok(s) => s,
+            Ok(s) => s.or(credential_stdin),
             Err(code) => return Outcome::Exit(code),
         };
         let admitted = match self.admit(&c, &summary) {
@@ -731,6 +1061,11 @@ impl Wrapper<'_> {
             args,
             stdin,
             env,
+            env_remove: if local {
+                Vec::new()
+            } else {
+                self.child_env_remove()
+            },
             deadline_secs: if local { None } else { c.deadline_secs },
             keep_fds,
             scan_stdout: !local && c.api.as_ref().is_some_and(|a| a.include),
@@ -922,6 +1257,7 @@ impl Wrapper<'_> {
                 args: &args,
                 stdin: None,
                 env: self.child_env(),
+                env_remove: self.child_env_remove(),
                 deadline_secs: None,
                 keep_fds: Vec::new(),
                 scan_stdout: false,

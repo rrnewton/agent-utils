@@ -285,16 +285,20 @@ def test_default_fetch_goes_through_gh_paced_when_it_is_installed(
     (real_dir / "gh").chmod(0o755)
     monkeypatch.setenv("PATH", f"{paced_dir}{os.pathsep}{real_dir}")
     monkeypatch.delenv("AGENT_UTILS_GH", raising=False)
-    monkeypatch.delenv("GH_PACED_ACCOUNT", raising=False)
+    monkeypatch.setenv("GH_PACED_ACCOUNT", "example-user")
     monkeypatch.delenv("GH_PACED_REAL_GH", raising=False)
+    monkeypatch.delenv("GH_HOST", raising=False)
     monkeypatch.setattr("wrkviz.gh_resolve.source_root", lambda: None)
 
     result = fetch_pull_request(_key(), fetched_at="2026-08-05T12:00:00Z")
 
     assert result.metadata.etag == '"fresh"'
     argv = json.loads(calls.read_text())
-    assert argv[:5] == ["--account", "example-user", "--real-gh", str((real_dir / "gh").resolve()), "--"]
-    assert argv[5:9] == ["api", "--include", "--method", "GET"]
+    assert argv[:7] == [
+        "--account", "example-user", "--hostname", "github.com",
+        "--real-gh", str((real_dir / "gh").resolve()), "--",
+    ]
+    assert argv[7:11] == ["api", "--include", "--method", "GET"]
 
 
 def test_gh_transport_returns_a_not_modified_response(tmp_path: Path) -> None:

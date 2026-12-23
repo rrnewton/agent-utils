@@ -18,6 +18,18 @@ const BIN: &str = env!("CARGO_BIN_EXE_gh-paced");
 const FAKE_GH: &str = r#"#!/bin/bash
 # Fake gh for gh-paced tests. Logs each call with a nanosecond timestamp.
 log="${FAKE_GH_LOG:?}"
+# The local identity read, and a pinned local `auth token --no-refresh`, which
+# reach the fake in exactly the same shape. No token variable may be present:
+# the stored login is the only thing that may answer.
+if [ "$1 $2 $3" = "auth token --no-refresh" ]; then
+  echo "$(date +%s.%N) identity $* GH_TOKEN=${GH_TOKEN-<unset>} GITHUB_TOKEN=${GITHUB_TOKEN-<unset>} GH_ENTERPRISE_TOKEN=${GH_ENTERPRISE_TOKEN-<unset>} GITHUB_ENTERPRISE_TOKEN=${GITHUB_ENTERPRISE_TOKEN-<unset>}" >> "$log"
+  [ -n "${FAKE_GH_NO_LOGIN:-}" ] && exit 1
+  printf '%s\n' "${FAKE_GH_TOKEN:-stored-token-test}"
+  exit 0
+fi
+if [ -n "${FAKE_GH_LOG_ENV:-}" ]; then
+  echo "$(date +%s.%N) env $* GH_HOST=${GH_HOST-<unset>} GH_TOKEN=${GH_TOKEN-<unset>} GITHUB_TOKEN=${GITHUB_TOKEN-<unset>} GH_ENTERPRISE_TOKEN=${GH_ENTERPRISE_TOKEN-<unset>} GITHUB_ENTERPRISE_TOKEN=${GITHUB_ENTERPRISE_TOKEN-<unset>}" >> "$log"
+fi
 if [ "$1 $2" = "api rate_limit" ] && [ $# -eq 2 ]; then
   echo "$(date +%s.%N) rate_limit" >> "$log"
   if [ -n "${FAKE_GH_RATE_STDERR_FILE:-}" ]; then cat "$FAKE_GH_RATE_STDERR_FILE" >&2; fi
@@ -126,6 +138,11 @@ impl Sandbox {
 
     /// `gh-paced --account test -- <args>` with a clean environment.
     fn cmd(&self, args: &[&str]) -> Command {
+        self.paced(&["--account", "test"], args)
+    }
+
+    /// `gh-paced <own> -- <args>` with a clean environment.
+    fn paced(&self, own: &[&str], args: &[&str]) -> Command {
         let mut c = Command::new(BIN);
         c.env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -134,7 +151,8 @@ impl Sandbox {
             .env("GH_PACED_STATE_DIR", self.path("state"))
             .env("GH_PACED_CONFIG", self.path("config.json"))
             .env("FAKE_GH_LOG", self.path("gh.log"))
-            .args(["--account", "test", "--"])
+            .args(own)
+            .arg("--")
             .args(args)
             .stdin(Stdio::null());
         c
@@ -2762,8 +2780,11 @@ fn a_lock_held_too_long_fails_instead_of_hanging() {
         err.contains("test.lock is still held by another gh-paced process after 1 s"),
         "{err}"
     );
+    // The local identity read comes before the lock, since admission itself
+    // may call GitHub; what mustn't happen without the lock is the call or
+    // its rate-limit refresh.
     assert!(
-        sb.log().is_empty(),
+        sb.starts().is_empty() && !sb.log().iter().any(|(_, ev, _)| ev == "rate_limit"),
         "gh ran without the lock: {:?}",
         sb.log()
     );
@@ -4017,4 +4038,244 @@ fn admin_allowlist_input_json_fields_are_checked() {
     );
     assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
     assert!(stderr(&o).contains("description"), "{}", stderr(&o));
+}
+
+/// The identity proof, end to end over the fake gh. The fake's log is the
+/// evidence for ordering, because a proof placed after admission would show
+/// the rate-limit refresh first — and that refresh is an API call, so it
+/// would already have run as whoever the ambient environment named.
+#[test]
+fn identity_is_proved_locally_before_any_api_call() {
+    let sb = Sandbox::new("identity-order", FAST);
+    let o = sb.run(
+        &["pr", "view", "5"],
+        &[
+            ("FAKE_GH_LOG_ENV", "1"),
+            ("GH_TOKEN", "ambient-github"),
+            ("GITHUB_TOKEN", "ambient-github-2"),
+            ("GH_ENTERPRISE_TOKEN", "ambient-enterprise"),
+            ("GITHUB_ENTERPRISE_TOKEN", "ambient-enterprise-2"),
+            ("GH_HOST", "ghe.example.invalid"),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let events: Vec<String> = sb.log().into_iter().map(|(_, ev, _)| ev).collect();
+    assert_eq!(
+        events,
+        ["identity", "env", "rate_limit", "env", "start", "end"],
+        "{:?}",
+        sb.log()
+    );
+    let text = std::fs::read_to_string(sb.path("gh.log")).unwrap();
+    assert!(
+        text.contains(
+            "identity auth token --no-refresh --hostname ghe.example.invalid --user test \
+             GH_TOKEN=<unset> GITHUB_TOKEN=<unset> GH_ENTERPRISE_TOKEN=<unset> \
+             GITHUB_ENTERPRISE_TOKEN=<unset>"
+        ),
+        "{text}"
+    );
+    // Both the refresh and the call get the stored token in the variable
+    // this host uses, a fake for the other family, and nothing ambient.
+    assert_eq!(
+        text.matches(
+            "GH_HOST=ghe.example.invalid GH_TOKEN=gh-paced-no-credential-for-another-host \
+             GITHUB_TOKEN=<unset> GH_ENTERPRISE_TOKEN=stored-token-test \
+             GITHUB_ENTERPRISE_TOKEN=<unset>"
+        )
+        .count(),
+        2,
+        "{text}"
+    );
+    assert!(!text.contains("ambient-"), "{text}");
+    // The token rides only in the child's environment.
+    for name in ["state/test.json", "state/test.audit.jsonl"] {
+        let kept = std::fs::read_to_string(sb.path(name)).unwrap_or_default();
+        assert!(!kept.contains("stored-token-test"), "{name}: {kept}");
+    }
+    assert!(!stderr(&o).contains("stored-token-test"));
+}
+
+#[test]
+fn a_missing_login_refuses_without_charging_or_calling_github() {
+    let sb = Sandbox::new("identity-missing", FAST);
+    let o = sb.run(
+        &["pr", "view", "5"],
+        &[("FAKE_GH_NO_LOGIN", "1"), ("GH_TOKEN", "ambient-github")],
+    );
+    assert_eq!(o.status.code(), Some(78), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.contains("no usable stored login for test on github.com"),
+        "{err}"
+    );
+    assert!(err.contains("didn't ask GitHub who either one is"), "{err}");
+    assert!(!err.contains("ambient-github"), "{err}");
+    let events: Vec<String> = sb.log().into_iter().map(|(_, ev, _)| ev).collect();
+    assert_eq!(events, ["identity"], "{:?}", sb.log());
+    // A usage refusal needs no identity at all, so a watch stays 64 here.
+    let o = sb.run(&["run", "watch", "1"], &[("FAKE_GH_NO_LOGIN", "1")]);
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    // And a local call doesn't need a login.
+    let o = sb.run(
+        &["--version"],
+        &[
+            ("FAKE_GH_NO_LOGIN", "1"),
+            ("FAKE_GH_STDOUT", "gh version 9.9.9"),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "gh version 9.9.9\n");
+}
+
+#[test]
+fn another_host_or_account_refuses_before_the_identity_read() {
+    let sb = Sandbox::new("identity-target", FAST);
+    let lines: &[&[&str]] = &[
+        &["pr", "view", "5", "--repo", "ghe.example.invalid/o/r"],
+        &["-R", "ghe.example.invalid/o/r", "pr", "view", "5"],
+        &["api", "--hostname", "ghe.example.invalid", "repos/o/r"],
+        &["api", "https://ghe.example.invalid/api/v3/repos/o/r"],
+        &["api", "--token", "x", "repos/o/r"],
+        &[
+            "attestation",
+            "download",
+            "--hostname",
+            "ghe.example.invalid",
+        ],
+        &["auth", "status", "--hostname", "ghe.example.invalid"],
+        &["auth", "token", "--no-refresh", "--user", "someone-else"],
+        &["auth", "switch", "--user", "someone-else"],
+        &["auth", "login"],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    let o = sb.run(
+        &["pr", "view", "5"],
+        &[("GH_REPO", "ghe.example.invalid/o/r")],
+    );
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+    // The configured host in any of its spellings still runs, the api host
+    // included.
+    for line in [
+        &["pr", "view", "5", "--repo", "GitHub.com./o/r"][..],
+        &["api", "https://api.github.com/repos/o/r"][..],
+        &["api", "--hostname", "github.com", "repos/o/r"][..],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+}
+
+#[test]
+fn auth_status_and_token_answer_for_the_configured_identity() {
+    let sb = Sandbox::new("identity-auth", FAST);
+    // Without a hostname gh would test every host it knows. The wrapper
+    // names the configured one instead.
+    let o = sb.run(&["auth", "status"], &[("FAKE_GH_LOG_ENV", "1")]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        sb.starts()[0].1,
+        "auth status --hostname github.com",
+        "{:?}",
+        sb.log()
+    );
+    // A token read that may refresh is a paced WRITE under the proved
+    // identity; the local spelling stays local and still names its login.
+    let o = sb.run(&["auth", "token"], &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        sb.starts()[1].1,
+        "auth token --hostname github.com --user test",
+        "{:?}",
+        sb.log()
+    );
+    let before = sb.log().len();
+    let o = sb.run(&["auth", "token", "--no-refresh"], &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "stored-token-test\n");
+    assert_eq!(sb.log().len(), before + 1, "one local read: {:?}", sb.log());
+}
+
+#[test]
+fn a_credential_request_for_another_host_quits_without_a_call() {
+    let sb = Sandbox::new("identity-credential", FAST);
+    let run_with = |request: &str, env: &[(&str, &str)]| -> Output {
+        let mut cmd = sb.cmd(&["auth", "git-credential", "get"]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let o = run_with("protocol=https\nhost=ghe.example.invalid\n\n", &[]);
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "quit=1\n");
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+    // The configured host replays the request byte for byte, and a missing
+    // login quits the same way rather than letting git prompt.
+    let seen = sb.path("credential-stdin");
+    let seen_s = seen.display().to_string();
+    let o = run_with(
+        "protocol=https\nhost=github.com\npath=o/r\n\n",
+        &[("FAKE_GH_STDIN_FILE", &seen_s)],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "protocol=https\nhost=github.com\npath=o/r\n\n"
+    );
+    let o = run_with(
+        "protocol=https\nhost=github.com\n\n",
+        &[("FAKE_GH_NO_LOGIN", "1")],
+    );
+    assert_eq!(o.status.code(), Some(78), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "quit=1\n");
+}
+
+#[test]
+fn hostname_is_a_paced_option_and_an_empty_one_refuses() {
+    let sb = Sandbox::new("identity-hostname", FAST);
+    let mut cmd = sb.paced(
+        &["--account", "test", "--hostname", "ghe.example.invalid"],
+        &["pr", "view", "5"],
+    );
+    cmd.env("FAKE_GH_LOG_ENV", "1").env("GH_HOST", "github.com");
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let text = std::fs::read_to_string(sb.path("gh.log")).unwrap();
+    assert!(
+        text.contains("--hostname ghe.example.invalid --user test"),
+        "the flag beats $GH_HOST: {text}"
+    );
+    for own in [
+        &["--account", "test", "--hostname="][..],
+        &["--account", "test", "--hostname", "https://github.com"][..],
+        &["--account", "test", "--hostname"][..],
+    ] {
+        let o = if own.len() == 3 && own[2] == "--hostname" {
+            // A missing value is the parser's own refusal, before `--`.
+            let mut c = Command::new(BIN);
+            c.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .args(own)
+                .stdin(Stdio::null());
+            c.output().unwrap()
+        } else {
+            sb.paced(own, &["pr", "view", "5"]).output().unwrap()
+        };
+        assert_eq!(o.status.code(), Some(64), "{own:?}: {}", stderr(&o));
+    }
 }

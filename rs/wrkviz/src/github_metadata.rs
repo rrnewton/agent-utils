@@ -460,16 +460,31 @@ fn real_gh(path_env: &str, paced: &Path) -> Option<String> {
     None
 }
 
-fn active_login(real: &str) -> Option<String> {
-    let done = std::process::Command::new(real)
-        .args(["config", "get", "user", "-h", "github.com"])
-        .output()
-        .ok()?;
-    let login = String::from_utf8_lossy(&done.stdout).trim().to_string();
-    if done.status.success() && !login.is_empty() {
-        return Some(login);
-    }
-    None
+/// The configured GitHub identity, or why there isn't one.
+///
+/// The account comes from `$GH_PACED_ACCOUNT` outright and the host from
+/// `$GH_HOST`, else github.com. There's no active-login fallback: whichever
+/// login happens to be active on a shared machine isn't a configuration, and
+/// asking gh or GitHub who it is would only make the guess look measured.
+fn configured_identity(
+    account: Option<String>,
+    host: Option<String>,
+) -> Result<(String, String), String> {
+    let account = account
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "no GitHub account is configured; set GH_PACED_ACCOUNT to the login this tool \
+             should run as (and GH_HOST when it isn't stored for github.com), or set \
+             AGENT_UTILS_GH to an explicit wrapper. The active gh login isn't used, because \
+             it isn't a configuration"
+                .to_string()
+        })?;
+    let host = host
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "github.com".to_string());
+    Ok((account, host))
 }
 
 fn split_command(text: &str) -> Vec<String> {
@@ -524,18 +539,18 @@ pub fn resolve_gh() -> Result<Vec<String>, String> {
         .or_else(|| which("gh-paced", &path_env));
     if let Some(paced) = paced {
         let real = real_gh(&path_env, &paced);
-        let account = std::env::var("GH_PACED_ACCOUNT")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .or_else(|| real.as_deref().and_then(active_login));
-        let Some(account) = account else {
-            return Err(format!(
-                "gh-paced is available ({}) but no GitHub login to pace was found; set GH_PACED_ACCOUNT, sign the real gh in, or set AGENT_UTILS_GH=gh to run GitHub unpaced",
-                paced.display()
-            ));
-        };
-        let mut command = vec![paced.display().to_string(), "--account".into(), account];
+        let (account, hostname) = configured_identity(
+            std::env::var("GH_PACED_ACCOUNT").ok(),
+            std::env::var("GH_HOST").ok(),
+        )
+        .map_err(|why| format!("gh-paced is available ({}) but {why}", paced.display()))?;
+        let mut command = vec![
+            paced.display().to_string(),
+            "--account".into(),
+            account,
+            "--hostname".into(),
+            hostname,
+        ];
         if let Some(real) = real {
             command.push("--real-gh".into());
             command.push(real);
@@ -812,4 +827,30 @@ fn metadata_from_response(
     };
     record.validate()?;
     Ok(record)
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::configured_identity;
+
+    #[test]
+    fn an_account_has_to_be_configured_outright() {
+        assert_eq!(
+            configured_identity(Some(" example-user ".into()), None).unwrap(),
+            ("example-user".to_string(), "github.com".to_string())
+        );
+        assert_eq!(
+            configured_identity(
+                Some("example-user".into()),
+                Some("ghe.example.invalid".into())
+            )
+            .unwrap()
+            .1,
+            "ghe.example.invalid"
+        );
+        for account in [None, Some(String::new()), Some("  ".into())] {
+            let why = configured_identity(account, Some("github.com".into())).unwrap_err();
+            assert!(why.contains("active gh login isn't used"), "{why}");
+        }
+    }
 }

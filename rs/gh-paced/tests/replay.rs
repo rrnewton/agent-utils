@@ -94,8 +94,49 @@ impl<'a> FakeGh<'a> {
     }
 }
 
+/// The local identity read, answered the same way by every fake here. It
+/// isn't a GitHub request and it takes no fake time, so the replay's call
+/// offsets still measure pacing alone.
+fn identity_answer(inv: &Invocation<'_>) -> Option<Captured> {
+    if inv.args.first().map(String::as_str) != Some("auth") {
+        return None;
+    }
+    assert_eq!(
+        inv.args,
+        [
+            "auth",
+            "token",
+            "--no-refresh",
+            "--hostname",
+            "github.com",
+            "--user",
+            "replay"
+        ]
+    );
+    assert_eq!(inv.env_remove.len(), 4, "every ambient token removed");
+    Some(Captured {
+        exit: Exit::Code(0),
+        stdout: b"stored-token-replay\n".to_vec(),
+        stderr: Vec::new(),
+        timed_out: false,
+        stdout_cut: false,
+        stderr_cut: false,
+    })
+}
+
 impl Runner for FakeGh<'_> {
     fn run(&self, inv: Invocation<'_>, scanner: &mut Scanner) -> Result<Ran, RunError> {
+        if inv.env.iter().any(|(k, _)| k == "GH_PACED_DEPTH") {
+            assert!(
+                inv.env
+                    .iter()
+                    .any(|(k, v)| k == "GH_TOKEN" && v == "stored-token-replay"),
+                "a paced call carries the stored token: {:?} {:?}",
+                inv.args,
+                inv.env
+            );
+            assert_eq!(inv.env_remove.len(), 4);
+        }
         self.runs.lock().unwrap().push(Call {
             at: self.clock.now(),
             args: inv.args.to_vec(),
@@ -112,7 +153,17 @@ impl Runner for FakeGh<'_> {
     }
 
     fn capture(&self, inv: Invocation<'_>, _timeout: f64) -> Result<Captured, String> {
+        if let Some(answer) = identity_answer(&inv) {
+            return Ok(answer);
+        }
         assert_eq!(inv.args, ["api", "rate_limit"]);
+        assert!(
+            inv.env
+                .iter()
+                .any(|(k, v)| k == "GH_TOKEN" && v == "stored-token-replay"),
+            "the refresh runs as the configured account: {:?}",
+            inv.env
+        );
         self.captures.lock().unwrap().push(self.clock.now());
         if let Some(dir) = self.state_dir.lock().unwrap().as_deref() {
             self.read_at_capture
@@ -190,6 +241,9 @@ fn gh_on(
         paths: Paths::new(dir.to_path_buf(), "replay"),
         host: "testhost".into(),
         real_gh: PathBuf::from("/fake/gh"),
+        github_host: "github.com".into(),
+        ambient_repo: None,
+        identity_token: None,
         echo: false,
         messages: Vec::new(),
         printed: 0,
@@ -1008,6 +1062,9 @@ fn in_flight_wait_warns_on_every_poll() {
         paths: paths.clone(),
         host: "testhost".into(),
         real_gh: PathBuf::from("/fake/gh"),
+        github_host: "github.com".into(),
+        ambient_repo: None,
+        identity_token: None,
         echo: false,
         messages: Vec::new(),
         printed: 0,
@@ -1312,8 +1369,9 @@ impl Runner for InstantGh {
         })
     }
 
-    fn capture(&self, _inv: Invocation<'_>, _timeout: f64) -> Result<Captured, String> {
-        unreachable!("a GIT_CREDENTIAL call never refreshes the rate-limit snapshot")
+    fn capture(&self, inv: Invocation<'_>, _timeout: f64) -> Result<Captured, String> {
+        Ok(identity_answer(&inv)
+            .expect("a GIT_CREDENTIAL call never refreshes the rate-limit snapshot"))
     }
 }
 
@@ -1838,6 +1896,9 @@ impl Runner for RateGh<'_> {
     }
 
     fn capture(&self, inv: Invocation<'_>, _timeout: f64) -> Result<Captured, String> {
+        if let Some(answer) = identity_answer(&inv) {
+            return Ok(answer);
+        }
         assert_eq!(inv.args, ["api", "rate_limit"]);
         let now = self.clock.now();
         Ok(rate_limit_answer(4500, now + HOUR, now))
@@ -2316,8 +2377,9 @@ impl Runner for PushbackGh<'_> {
         })
     }
 
-    fn capture(&self, _inv: Invocation<'_>, _timeout: f64) -> Result<Captured, String> {
-        unreachable!("a GIT_CREDENTIAL call never refreshes the rate-limit snapshot")
+    fn capture(&self, inv: Invocation<'_>, _timeout: f64) -> Result<Captured, String> {
+        Ok(identity_answer(&inv)
+            .expect("a GIT_CREDENTIAL call never refreshes the rate-limit snapshot"))
     }
 }
 
@@ -2334,8 +2396,9 @@ impl Runner for FailingGh {
         })
     }
 
-    fn capture(&self, _inv: Invocation<'_>, _timeout: f64) -> Result<Captured, String> {
-        unreachable!("a GIT_CREDENTIAL call never refreshes the rate-limit snapshot")
+    fn capture(&self, inv: Invocation<'_>, _timeout: f64) -> Result<Captured, String> {
+        Ok(identity_answer(&inv)
+            .expect("a GIT_CREDENTIAL call never refreshes the rate-limit snapshot"))
     }
 }
 

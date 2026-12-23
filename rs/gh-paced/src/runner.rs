@@ -144,6 +144,12 @@ pub struct Invocation<'a> {
     pub stdin: Option<Vec<u8>>,
     /// Extra environment variables for the child.
     pub env: Vec<(String, String)>,
+    /// Variables removed from the child's environment before [`Invocation::env`]
+    /// is applied. A paced call removes every token variable this way, so an
+    /// ambient credential can't survive beside the selected one; setting a
+    /// variable empty wouldn't do, because gh counts that as unset and falls
+    /// back to a stored login.
+    pub env_remove: Vec<String>,
     /// Stop the child once it has run this many seconds (SIGTERM, then SIGKILL after
     /// [`KILL_GRACE_SECS`]). `None`: no limit.
     pub deadline_secs: Option<f64>,
@@ -935,6 +941,9 @@ fn base_command(inv: &Invocation<'_>) -> Command {
         if std::env::var_os(var).is_none() {
             cmd.env(var, "1");
         }
+    }
+    for k in &inv.env_remove {
+        cmd.env_remove(k);
     }
     for (k, v) in &inv.env {
         cmd.env(k, v);

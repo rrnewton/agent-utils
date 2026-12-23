@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- `--hostname HOST` names the GitHub host the configured login is stored for, defaulting to `$GH_HOST` and then github.com. An empty flag refuses rather than meaning the default, and a scheme, path or userinfo isn't a hostname.
+
+### Changed
+
+- Breaking, as a minor below 1.0: the account isn't a budget label any more. Before a non-local call is admitted — before the rate-limit refresh, then, since that refresh is an API call too — gh-paced reads the configured account's stored token for the configured host from gh's local credential store with `--no-refresh`, and a missing login refuses at exit 78 instead of falling back to the active account or an ambient token. The child gets that credential and no other real one: every ambient token variable is removed, the stored token goes in the variable the host uses, and the other host family's variable holds a plainly fake placeholder, so a target gh infers can't reach a stored login nobody configured. Identity is never discovered from GitHub, no budget is charged for a refusal, and local calls still need no login.
+- Breaking, same terms: a target gh-paced can read has to name the configured host. `$GH_REPO`, a `--repo` value, a `gh api` hostname or full URL, an attestation hostname and a git credential request naming another host all refuse at exit 64, as does an unrecognised `gh api` flag, since it may take the endpoint as its value. `auth status` and `auth token` are pinned to the configured host and account, because the bare status tests every host gh knows and the bare token prints whichever login is active. `auth login`, `logout`, `refresh` and `switch` now refuse on every route, aliases included, rather than only through `gh-team`, and `auth token` without `--no-refresh` is a paced WRITE, since gh may refresh it over the network.
+- `gh-team` reads no credential now. It drops every ambient token variable and names the account and host outright, so the pacer's proof is the only one and a direct call means what a wrapped one does. That also fixes the Enterprise case, where the wrapper used to put the stored token in `GH_TOKEN`, the variable gh ignores for that host.
+
+The shared resolver moves with it, in dagrun, the planner and wrkviz: an account has to be configured outright, with no active-login guess. This is #3381 gh-identity. The sanctioned account for this repository is the owner's own, `rrnewton`, because the shared bot is suspended; the proof can't say GitHub still accepts a login, and an extension that reads the credential store itself stays outside it.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

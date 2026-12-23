@@ -1,6 +1,11 @@
 //! Client-side rate limiting for the GitHub CLI.
 //!
-//! `gh-paced` runs between an account shim and the real `gh`. It classifies each invocation
+//! `gh-paced` runs between an account shim and the real `gh`, and the account
+//! isn't just a budget label: before any non-local call, the rate-limit refresh
+//! included, it reads that account's stored token for the configured host from
+//! gh's local credential store (`--no-refresh`, so the read itself can't contact
+//! GitHub), refuses when there's no such login, and gives gh that credential and
+//! no other real one ([`identity`]). It classifies each invocation
 //! (READ, SEARCH, WRITE, GIT_CREDENTIAL, LOCAL), charges it against per-host, per-account token
 //! buckets and hourly windows kept in a locked state file, sleeps with a loud warning when a
 //! budget is exhausted, refuses waits longer than a bound, watches the account-wide numbers from
@@ -23,6 +28,7 @@ pub mod clock;
 pub mod config;
 pub mod editor;
 pub mod guard;
+pub mod identity;
 pub mod pushback;
 pub mod ratelimit;
 pub mod runner;

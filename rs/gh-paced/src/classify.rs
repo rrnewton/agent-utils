@@ -751,7 +751,7 @@ fn is_help_request(args: &[String]) -> bool {
 /// only when no flag before it takes it as a value: in `pr list --label -- --limit 1000`, `--`
 /// is the label and gh fetches 1000 items. Values after a real `--` are positional arguments,
 /// so reading them can only add a candidate.
-fn flag_values<'a>(rest: &'a [String], short: Option<char>, long: &str) -> Vec<&'a str> {
+pub(crate) fn flag_values<'a>(rest: &'a [String], short: Option<char>, long: &str) -> Vec<&'a str> {
     let long_eq = format!("{long}=");
     let mut out = Vec::new();
     let mut i = 0;
@@ -814,6 +814,63 @@ fn short_group_value(group: &str, target: char) -> GroupValue<'_> {
         }
     }
     GroupValue::Absent
+}
+
+/// Whether `auth token` certainly stays in the credential store.
+///
+/// gh refreshes an expired or near-expiry token over the network unless
+/// `--no-refresh` is on, so the bare command isn't local however local it
+/// looks. This scan knows the command's two value flags, because
+/// `--user --no-refresh` makes the second word a login name rather than the
+/// flag, and it follows pflag's last-wins rule for the boolean itself. An
+/// unrecognised argument leaves the answer no: gh will reject it, and
+/// charging a WRITE for a line that never reaches GitHub costs nothing real.
+fn auth_token_is_local(rest: &[String]) -> bool {
+    let mut no_refresh = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let t = rest[i].as_str();
+        i += 1;
+        if t == "--" {
+            break;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            match name {
+                "hostname" | "user" => {
+                    if inline.is_none() {
+                        i += 1;
+                    }
+                }
+                "no-refresh" => {
+                    no_refresh =
+                        inline.is_none_or(|v| crate::guard::parse_go_bool(v) != Some(false));
+                }
+                "help" => {}
+                _ => return false,
+            }
+            continue;
+        }
+        if is_flag(t) {
+            // -h and -u take a value, attached or as the next word. Anything
+            // else here is a flag this scan doesn't know.
+            let mut chars = t[1..].chars();
+            match chars.next() {
+                Some('h' | 'u') => {
+                    if chars.as_str().is_empty() {
+                        i += 1;
+                    }
+                }
+                _ => return false,
+            }
+            continue;
+        }
+        return false;
+    }
+    no_refresh
 }
 
 /// Whether a boolean long flag (`--watch`, `--watch=false`) may be on, as gh would read it: the
@@ -1083,9 +1140,36 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
                 command,
                 "validates the token against the API",
             ),
-            "token" | "setup-git" | "switch" => {
+            "login" | "logout" | "refresh" | "switch" => {
+                // These change the stored credentials or the active account
+                // every shell and agent on the machine shares. The paced
+                // call names its account outright instead, so there's no
+                // version of this a wrapper should run on a caller's behalf.
+                let mut c = fail_safe(
+                    family,
+                    sub_owned,
+                    command.clone(),
+                    "auth operation that changes shared stored credentials",
+                );
+                c.refusal = Some(format!(
+                    "`gh {command}` changes the stored credentials every shell and agent on \
+                     this machine shares; run the real gh directly, and only when you mean to \
+                     maintain that login. A paced call selects its configured account outright \
+                     and never needs the active account moved"
+                ));
+                c
+            }
+            "token" if auth_token_is_local(rest) => {
                 local(family, sub_owned, command, "local credential store only")
             }
+            "token" => fail_safe(
+                family,
+                sub_owned,
+                command,
+                "gh refreshes an expired or near-expiry token over the network unless \
+                 --no-refresh is on",
+            ),
+            "setup-git" => local(family, sub_owned, command, "local credential store only"),
             "git-credential" => match words.get(2).map(String::as_str) {
                 Some("get") => paced(
                     Class::GitCredential,
@@ -1335,6 +1419,10 @@ pub struct ApiArgs {
     pub typed_fields: Vec<String>,
     /// `--input FILE` (`-` = stdin).
     pub input: Option<String>,
+    /// Every `--hostname` value, in order. gh honours the last one, while the
+    /// wrapper judges them all, so a line naming two hosts can't depend on
+    /// which occurrence a reader thinks won.
+    pub hostnames: Vec<String>,
     /// `--paginate`, as gh resolves it (`--paginate=false` and a later false value turn it off).
     pub paginate: bool,
     /// `--slurp`, resolved the same way.
@@ -1369,6 +1457,7 @@ fn api_store(a: &mut ApiArgs, name: &str, value: String) {
         "f" | "raw-field" => a.raw_fields.push(value),
         "F" | "field" => a.typed_fields.push(value),
         "input" => a.input = Some(value),
+        "hostname" => a.hostnames.push(value),
         _ => {}
     }
 }
@@ -1785,9 +1874,9 @@ mod tests {
             "config set editor vim",
             "alias list",
             "alias set co 'pr checkout'",
-            "auth token",
+            "auth token --no-refresh",
+            "auth token --no-refresh=true --user someone",
             "auth setup-git",
-            "auth switch --user someone",
             "auth git-credential store",
             "auth git-credential erase",
             "environment",
@@ -2045,6 +2134,10 @@ mod tests {
             "auth login",
             "auth logout",
             "auth refresh",
+            "auth switch --user someone",
+            "auth token",
+            "auth token --no-refresh=false",
+            "auth token --user --no-refresh",
             "auth git-credential",
             "extension install o/gh-x",
             "codespace create",
@@ -2065,6 +2158,31 @@ mod tests {
             cls("auth git-credential get").command,
             "auth git-credential get"
         );
+    }
+
+    #[test]
+    fn shared_state_auth_refuses_and_a_token_refresh_is_not_local() {
+        for line in ["auth login", "auth logout", "auth refresh", "auth switch"] {
+            let c = cls(line);
+            assert_eq!(c.class, Class::Write, "{line}");
+            assert!(
+                c.refusal.as_deref().is_some_and(|r| r.contains("shares")),
+                "{line}: {:?}",
+                c.refusal
+            );
+        }
+        assert_eq!(class_of("auth token --no-refresh"), Class::Local);
+        assert_eq!(class_of("auth token"), Class::Write);
+        assert_eq!(
+            class_of("auth token --hostname ghe.example.invalid -u octocat"),
+            Class::Write
+        );
+        let args = |line: &str| -> Vec<String> { line.split(' ').map(String::from).collect() };
+        let a = parse_api(&args(
+            "--hostname ghe.example.invalid --hostname=github.com -f body=--hostname repos/o/r",
+        ));
+        assert_eq!(a.hostnames, ["ghe.example.invalid", "github.com"]);
+        assert_eq!(a.positionals, ["repos/o/r"]);
     }
 
     #[test]

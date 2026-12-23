@@ -50,9 +50,22 @@ Corrections to earlier informal accounts of the incident: it was 44 calls, not
 ## Design summary
 
 **Placement.** gh-paced is a release-optimised Rust binary in the `rs/`
-workspace. An account shim (a script that selects the account's credentials and
-then runs gh) replaces its final `exec <real gh> "$@"` with
-`exec gh-paced --account <name> --real-gh <real gh> -- "$@"`. gh-paced runs the
+workspace. An account shim replaces its final `exec <real gh> "$@"` with
+`exec gh-paced --account <name> --hostname <host> --real-gh <real gh> -- "$@"`.
+The shim used to select the account's credentials itself, and that was the
+weak point #3381 gh-identity closed: a direct gh-paced call trusted whatever
+token or active login the environment held, the shared resolver guessed the
+active login when nobody configured an account, and the guide's own wrapper
+example selected nothing at all. Gh-paced now makes the one proof, locally and
+before admission, because admission may refresh `GET /rate_limit` and that
+refresh has to run as the configured account too. It reads the stored token
+with `auth token --no-refresh --hostname HOST --user NAME`, refuses a missing
+login instead of falling back, removes every ambient token variable, and
+gives gh that credential beside a fake placeholder for the other host family.
+Targets it can read — hostnames, repositories, api URLs, git credential
+requests — refuse when they name another host. Identity is never discovered
+from GitHub. The sanctioned account for this repository is the owner's own,
+`rrnewton`; the suspended bot stays unnamed, here as everywhere else. gh-paced runs the
 real gh as a child and returns its exit status (or dies by its signal). stdin,
 stdout and stderr pass through; if stderr is a terminal the child gets a
 pseudo-terminal for stderr, so gh still sees a TTY while gh-paced scans it.

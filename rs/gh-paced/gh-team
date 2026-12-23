@@ -12,10 +12,13 @@
 #   GH_PACED           the gh-paced executable; default this checkout's release build (rs/target/release/gh-paced)
 #   GH_TEAM_HOST       GitHub host; default github.com
 #
-# Safety rules: it never looks up gh on PATH, so it cannot recurse into itself; it refuses
+# Safety rules: it never looks up gh on PATH, so it cannot recurse into itself, and it refuses
 # `gh auth login|logout|refresh|switch`, which change stored credentials every shell and agent on
-# the machine shares; and it never falls back to another account when the configured one has no
-# stored token.
+# the machine shares. The wrapper itself reads no credential. It drops every ambient token
+# variable and names the account and host outright, and gh-paced then proves that login from gh's
+# local credential store before any non-local call, refusing when there isn't one. One proof in
+# one place is the point: an earlier wrapper selected a token here while a direct gh-paced call
+# trusted whatever the environment held, so the two routes didn't mean the same thing.
 set -euo pipefail
 
 say() { printf 'gh-team: %s\n' "$*" >&2; }
@@ -62,15 +65,9 @@ if [[ ! -x "$paced" ]]; then
     exit 127
 fi
 
-token=""
-if ! token="$(
-    env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
-        "$real_gh" auth token --hostname "$host" --user "$account" 2>/dev/null
-)" || [[ -z "$token" ]]; then
-    say "no stored token for $account on $host; repair that login with $real_gh, refusing to fall back to another account"
-    exit 1
-fi
-
-export GH_HOST="$host" GH_TOKEN="$token"
-unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-exec "$paced" --account "$account" --real-gh "$real_gh" -- "$@"
+# No ambient credential rides along, local calls included. gh-paced removes
+# these again for a paced child and sets the configured account's stored
+# token, so this line is what keeps a local `auth token` honest too.
+unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+export GH_HOST="$host"
+exec "$paced" --account "$account" --hostname "$host" --real-gh "$real_gh" -- "$@"

@@ -24,6 +24,14 @@ limits. gh-paced keeps each host's share small enough that four hosts together
 stay well below the documented numbers. It also reacts to GitHub's own signals
 when the total gets close anyway.
 
+The account in question matters as much as the rate. This tool exists because
+a publishing burst got a shared bot account suspended, and the work now runs
+under the repository owner's own account — `rrnewton`, the public name of this
+repository — which nobody can afford to lose. That's why the identity isn't a
+budget label here. A paced call proves its configured login from gh's local
+credential store before it makes any API call, and it refuses rather than
+falling back to whichever login happens to be active.
+
 ## Installing and wiring it in
 
 Build it in the agent-utils checkout, and copy `rs/target/release/gh-paced`
@@ -33,28 +41,115 @@ into a directory on your `PATH` if you want to call it by name elsewhere:
 python3 scripts/build_stamped.py gh-paced
 ```
 
-agent-utils' own tools that call GitHub find this build without an install
-step. Their order is: `$AGENT_UTILS_GH` if set; else gh-paced built in their
-checkout, then a `gh-paced` on `PATH`, wrapping `$GH_PACED_REAL_GH` or the
-first `gh` on `PATH` that is not a gh-paced wrapper, with the account from
-`$GH_PACED_ACCOUNT` or the real gh's signed-in login; else `gh` on `PATH`. The
-quickstart (`gh-paced quickstart`) lists it step by step.
+The agent-utils tools that resolve their GitHub command through the shared
+resolver — dagrun's and the planner's Python editions, and wrkviz in both
+editions — find this build without an install step. Their order is:
+`$AGENT_UTILS_GH` if set; else gh-paced built in their checkout, then a
+`gh-paced` on `PATH`, wrapping `$GH_PACED_REAL_GH` or the first `gh` on `PATH`
+that is not a gh-paced wrapper, with the account configured outright in
+`$GH_PACED_ACCOUNT` and the host in `$GH_HOST` (github.com when unset); else
+`gh` on `PATH`. With gh-paced available and no account configured, the tool
+refuses. There's no active-login fallback, because the active login on a
+shared machine isn't a configuration, and the resolver doesn't ask gh or
+GitHub who it might be. Other callers that simply run `gh` from `PATH` — the
+Rust dagrun sync backend and the merge queue's default among them — rely on
+that `gh` being a wrapper like `gh-team`, so put one first on the agents'
+`PATH` rather than assuming every tool resolves. The quickstart
+(`gh-paced quickstart`) lists the resolver's order step by step.
 
-gh-paced needs to know two things: which account's budget applies, and where the
-real `gh` is.
+gh-paced needs to know three things: which identity the call runs as, and
+where the real `gh` is.
 
-- **Account.** `--account NAME`, or `$GH_PACED_ACCOUNT`. This is required.
-  Budgets are kept separately for each account.
+- **Account.** `--account NAME`, or `$GH_PACED_ACCOUNT`. This is required,
+  with no active-login fallback. Budgets are kept separately for each account.
+- **Host.** `--hostname HOST`, or `$GH_HOST`, else `github.com`. It's the
+  GitHub host that login is stored for, written as a hostname with an optional
+  port and nothing else — a scheme, a path or userinfo refuses, and so does an
+  empty flag. The flag beats the variable, and an empty variable counts as
+  unset. Budgets stay keyed by account name alone, so two hosts where somebody
+  holds the same login share one budget, which errs toward calling less.
 - **Real gh.** `--real-gh PATH`, or `$GH_PACED_REAL_GH`. Otherwise gh-paced uses
   `/usr/bin/gh`, then `/usr/local/bin/gh`. It never searches PATH. It refuses a
   path that resolves to gh-paced itself (exit 78), so a wrapper cannot loop.
 
+### The identity is proved locally, before any API call
+
+Before a non-local call is admitted, gh-paced asks the real gh for the stored
+token of exactly that account on exactly that host:
+
+```bash
+gh auth token --no-refresh --hostname HOST --user NAME
+```
+
+Admission is the deadline that matters, because admission itself may refresh
+`GET /rate_limit`. A proof placed after it would already have made an API call
+as whoever the ambient environment named, and the refresh would have written
+that account's numbers into the configured account's state. No budget has been
+charged when the proof runs, so a refusal costs the account nothing, and a
+line the classifier already refuses needs no identity at all.
+
+The read can't contact GitHub. `--no-refresh` stops gh refreshing an expired
+or near-expiry token over the network, the update notifiers are off, and every
+ambient token variable is removed first, so `--user` can only answer from the
+credential store. A locked keyring gets 10 s — only what's left of its own
+bound, for a git-credential call — and then the call refuses rather than
+waiting behind a prompt nobody can see.
+
+What gh then receives is that credential and no other real one:
+
+- `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
+  `GITHUB_ENTERPRISE_TOKEN` are removed from the child's environment, the
+  rate-limit refresh included. Removal matters, because an empty variable
+  counts as unset to gh and sends it back to a stored login.
+- `GH_HOST` names the configured host, and the stored token goes in the
+  variable that host uses: `GH_TOKEN` for github.com, a `ghe.com` subdomain or
+  `github.localhost`, and `GH_ENTERPRISE_TOKEN` for everything else, following
+  `gh help environment`.
+- The other family's variable holds a plainly fake placeholder,
+  `gh-paced-no-credential-for-another-host`. A target gh infers itself — a
+  repository remote on another host, say — therefore fails authentication
+  instead of running as a stored login nobody configured.
+- The token rides only in that environment. No message, audit record or state
+  file holds it, and a refusal doesn't quote gh's own words, since they can
+  name other logins.
+
+A missing, empty or misshapen stored token refuses at exit 78, naming the
+account and host to repair with the real gh directly. There's no fallback to
+the active account and no identity probe: gh-paced doesn't run `api user` or
+`auth status` to learn who the caller is, because a measured guess is still a
+guess, and it would spend the account's budget to make it. This proves which
+stored credential gh receives. It doesn't prove GitHub still accepts it, since
+only the paced call can learn that, and a suspended or revoked login fails
+there rather than quietly becoming somebody else.
+
+Targets the wrapper can read are judged before the identity read, and another
+host refuses at exit 64. That covers `$GH_REPO`, every `--repo` value wherever
+it stands, a `gh api` `--hostname` or full URL (the api and uploads names of
+github.com and of a `ghe.com` tenant map back to the host a login is stored
+for), an attestation `--hostname`, and the host in a git credential request,
+which gh-paced reads, judges and replays byte for byte. An unrecognised
+`gh api` flag refuses too, because it may take the endpoint as its value and
+the target then can't be proved. `auth status` and `auth token` are pinned to
+the configured host and account instead: gh-paced adds the missing names and
+refuses different ones, since a bare `auth status` would test every host gh
+knows and a bare `auth token` would print whichever login is active.
+`auth login`, `logout`, `refresh` and `switch` refuse outright. They move
+stored state every shell and agent on the machine shares, and a call that
+names its account outright never needs the active account moved.
+
+Local calls keep the caller's environment and need no login, so `--version`
+still answers on a machine where nothing is signed in. `auth token
+--no-refresh` is the local spelling of that command; without the flag gh may
+refresh the token over the network, so gh-paced paces it as a WRITE under the
+proved identity.
+
 Usually an existing account wrapper script hands every call to gh-paced as its
-last step:
+last step. It doesn't select a credential any more — gh-paced does that, in one
+place, for wrapper and direct calls alike:
 
 ```bash
 #!/bin/bash
-# A gh wrapper: select the account, then pace every call.
+# A gh wrapper: name the identity, then let gh-paced prove and pace it.
 GH_PACED=/opt/tools/bin/gh-paced   # wherever you installed it
 [ -x "$GH_PACED" ] || { echo "gh: $GH_PACED is missing; refusing to call GitHub unpaced" >&2; exit 127; }
 exec "$GH_PACED" --account octocat --real-gh /usr/bin/gh -- "$@"
@@ -67,22 +162,31 @@ environment (for example the file every agent's `BASH_ENV` points at):
 
 ```bash
 ln -s "$CHECKOUT/rs/gh-paced/gh-team" "$TEAM/bin/gh"
-export GH_PACED_ACCOUNT=team-bot        # in the team env file
+export GH_PACED_ACCOUNT=octocat         # in the team env file
 ```
 
-Each call then runs the real gh as that account, with the account's stored
-token in `GH_TOKEN` and gh's machine-wide active account untouched, through
-gh-paced. The wrapper finds the real gh in `$GH_PACED_REAL_GH`, `/usr/bin/gh`
-or `/usr/local/bin/gh`, never on `PATH`, and refuses one that resolves to
-itself (exit 78). It refuses `gh auth login`, `logout`, `refresh` and `switch`
-(exit 64), which change credentials every shell on the machine shares, and it
-never falls back to another account when the named one has no stored token
-(exit 1). gh-paced is `$GH_PACED`, else this checkout's release build; when
-neither exists the wrapper refuses rather than call GitHub unpaced (exit 127).
+Each call then runs the real gh as that account, with gh's machine-wide active
+account untouched, through gh-paced. The wrapper reads no credential itself:
+it drops every ambient token variable, local calls included, and names the
+account and host outright, so gh-paced's proof is the only one and a direct
+gh-paced call means exactly what a wrapped one does. An earlier wrapper
+selected the token here while gh-paced trusted whatever the environment held,
+and it put an Enterprise token in `GH_TOKEN`, the variable gh ignores for that
+host. The wrapper finds the real gh in `$GH_PACED_REAL_GH`, `/usr/bin/gh` or
+`/usr/local/bin/gh`, never on `PATH`, and refuses one that resolves to itself
+(exit 78). It refuses `gh auth login`, `logout`, `refresh` and `switch` (exit
+64), as gh-paced now does for every route, aliases included. A named account
+with no stored login refuses in gh-paced at exit 78 rather than falling back.
+gh-paced is `$GH_PACED`, else this checkout's release build; when neither
+exists the wrapper refuses rather than call GitHub unpaced (exit 127).
 `GH_TEAM_HOST` selects another GitHub host. Set any proxy variables in the team
 environment, not in the wrapper.
 
-Everything after `--` is passed to gh exactly as given. git's credential helper
+Everything after `--` is passed to gh exactly as given, with three named
+exceptions: an ordinary alias arrives as its expansion, a body file arrives as
+its private copy, and `auth status` or `auth token` gains the configured
+`--hostname` (and `--user`, for the token) when the line didn't name them.
+git's credential helper
 setting (`!gh auth git-credential`) goes through the same wrapper. That means
 `git fetch` and `git push` are paced too, as GIT_CREDENTIAL calls. Such a call
 never waits long, because git runs the helper while it may hold its caller's
@@ -176,11 +280,13 @@ bucket and hourly window. `gh-paced classify -- <args>` prints the class, the
 cost, and the reason for any command line, without running it. It shows the
 refusals decided from the command line, the configuration and gh's aliases
 (every command, when gh's `config.yml` cannot be read); a real run can still
-refuse for the body, the budget or the wait.
+refuse for the body, the budget or the wait, and it can also refuse a target
+naming another host or a login the credential store doesn't hold, since
+`classify` knows neither the configured identity nor the store.
 
 | Class | Covers | Cost |
 | --- | --- | --- |
-| LOCAL | `help`, `--version`, `--help` after one of gh's own commands, `completion`, gh's own `config` and `alias` subcommands (`config get/set/list/clear-cache`, `alias list/set/delete/import`), the help topics (`environment`, `formatting`, `reference`, ...), `auth token`, `auth switch`, `auth setup-git`, `auth git-credential store/erase` | free, not audited |
+| LOCAL | `help`, `--version`, `--help` after one of gh's own commands, `completion`, gh's own `config` and `alias` subcommands (`config get/set/list/clear-cache`, `alias list/set/delete/import`), the help topics (`environment`, `formatting`, `reference`, ...), `auth token --no-refresh`, `auth setup-git`, `auth git-credential store/erase` | free, not audited |
 | READ | `gh api` with GET, HEAD or OPTIONS; `gh api graphql` whose query has no `mutation`; `pr view/list/status/checks/diff/checkout`; `issue view/list/status`; `run view/list/download/watch` (a watch needs `GH_PACED_ALLOW_WATCH=1`, see below); `workflow view/list`; `repo view/list/clone/set-default/gitignore/license`; `release view/list/download/verify`; the `list` and `view` forms of `label`, `gist`, `secret`, `variable`, `cache`, `ssh-key`, `gpg-key`, `org`, `project`, `ruleset`, `codespace`, `extension`; `auth status`; `browse`; `credits` | 1 |
 | READ | `gh status` (it makes several GraphQL and REST read requests, more as notifications grow) | 10, the default READ burst |
 | SEARCH | `gh search ...`, `gh extension search`, `gh api search/...` | 1 |
@@ -1128,7 +1234,9 @@ Environment variables:
 
 | Variable | Meaning |
 | --- | --- |
-| `GH_PACED_ACCOUNT` | default for `--account` |
+| `GH_PACED_ACCOUNT` | default for `--account`; required when the flag is absent, with no active-login fallback |
+| `GH_HOST` | default for `--hostname`, else github.com. A paced child always sees the configured host here |
+| `GH_REPO` | gh's own variable, read only so a value naming another host refuses before the call |
 | `GH_PACED_REAL_GH` | default for `--real-gh` |
 | `GH_PACED_MAX_WAIT` | longest total sleep before refusing, seconds (default 900, at most 604,800); a larger value is an error (exit 78) |
 | `GH_PACED_GIT_MAX_WAIT` | longest total wait for a GIT_CREDENTIAL call before refusing, seconds (default 30, at most 604,800; the smaller of it and `GH_PACED_MAX_WAIT` applies), including its waits for the state lock (exit 70 when the lock was not free in time). During a cooldown that call is refused without waiting |
@@ -1285,9 +1393,9 @@ of its own.
 | gh's own | the call ran; gh-paced returns gh's status, or dies by gh's signal |
 | 75 | refused: the wait would exceed `GH_PACED_MAX_WAIT` (`GH_PACED_GIT_MAX_WAIT` for GIT_CREDENTIAL, which then also prints `quit=1` on stdout, as it does when the call became admissible only after that bound), a GIT_CREDENTIAL call arrived during a cooldown, the cost is above the class's burst (not for a watch) or can never fit under the hourly cap, a watch ran past the deadline its cost paid for, or gh-paced is nested too deep |
 | 65 | refused by the write content guard: body too large, base64-looking content (in an argument, a file, stdin, or one of gh's alias expansions), a body gh would compose itself, or a body file that cannot be copied for inspection. Text refused by the editor guard makes the editor fail instead, so gh exits with its own status (usually 1) and sends nothing |
-| 64 | usage error, or a refused command shape (a watch without `GH_PACED_ALLOW_WATCH=1`, a watch interval under 30 s, or one that is not a positive whole number, one of gh's aliases gh-paced cannot resolve for certain (see [gh's own aliases](#ghs-own-aliases)), or a `gh api` call to an [endpoint that needs admin rights](#endpoints-that-need-admin-rights) with neither `GH_PACED_ALLOW_ADMIN_API=1` nor an exact admin-allowlist match) |
+| 64 | usage error, or a refused command shape (a watch without `GH_PACED_ALLOW_WATCH=1`, a watch interval under 30 s, or one that is not a positive whole number, one of gh's aliases gh-paced cannot resolve for certain (see [gh's own aliases](#ghs-own-aliases)), a `gh api` call to an [endpoint that needs admin rights](#endpoints-that-need-admin-rights) with neither `GH_PACED_ALLOW_ADMIN_API=1` nor an exact admin-allowlist match, a shared-state `auth` command, an unrecognised `gh api` flag, or a target naming another host or account than the configured one) |
 | 70 | internal error: the pacing state cannot be read or written, or its lock was not obtained within `GH_PACED_LOCK_WAIT` (within what is left of `GH_PACED_GIT_MAX_WAIT` for a GIT_CREDENTIAL call, which then also prints `quit=1` on stdout), or a GIT_CREDENTIAL call could not set the timer for its sleep |
-| 78 | configuration error, `--real-gh` resolves to gh-paced, or gh's `config.yml` cannot be read and the command line names a command |
+| 78 | configuration error, no usable stored login for the configured account on the configured host (a GIT_CREDENTIAL call then also prints `quit=1`), `--real-gh` resolves to gh-paced, or gh's `config.yml` cannot be read and the command line names a command |
 | 127 | the real gh cannot be found or run (a GIT_CREDENTIAL call whose gh never started then also prints `quit=1` on stdout) |
 
 A caller that sees 75 should not retry immediately. The message says when the
@@ -1300,6 +1408,19 @@ stdin that command line names, the text gh's editor saves, and gh's output. It
 does not see the HTTP requests gh makes. Everything below follows from that,
 and none of it is fixed by configuration.
 
+- **The identity proof covers the credential, not every target gh can
+  invent.** Explicit hostnames, repositories, api URLs and credential requests
+  are judged, and gh receives one real credential beside a fake placeholder
+  for the other host family. A target gh infers from a repository remote or a
+  positional URL therefore can't run as another stored login, but gh-paced
+  doesn't refuse it by name before the call, because it would have to guess
+  which arguments are URLs and which are body text. An extension that reads
+  gh's credential store itself, rather than using the environment it's given,
+  is outside the proof for the same reason an extension's own HTTP client is
+  outside the pacing. The proof also can't say GitHub still accepts the login,
+  and it reads the store once: credentials rewritten while a call waits for a
+  slot are outside what gh-paced defends against, as a rewritten `config.yml`
+  already was.
 - **Budgets are per host.** Hosts do not share state. The defaults divide
   GitHub's limits by four. If more hosts share an account, tighten the budgets
   with a config file.

@@ -1,7 +1,7 @@
-//! The team gh wrapper (`gh-team`, linked into a team's tool directory as `gh`): it acts as the
-//! account the team names in `GH_PACED_ACCOUNT`, paces every call through gh-paced, never
-//! recurses through itself, refuses shared-state `gh auth` commands, and never falls back to
-//! another account.
+//! The team gh wrapper (`gh-team`, linked into a team's tool directory as `gh`): it names the
+//! account and host the team configured, drops every ambient token, and paces every call through
+//! gh-paced, which proves that login locally before anything reaches GitHub. The wrapper never
+//! recurses through itself and refuses shared-state `gh auth` commands.
 
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -9,11 +9,14 @@ use std::process::{Command, Output, Stdio};
 
 const PACED: &str = env!("CARGO_BIN_EXE_gh-paced");
 
-/// A fake real gh: `auth token --hostname H --user team-account` prints a token; any other call
-/// logs its arguments, host, and token.
+/// A fake real gh: the pacer's local identity read for team-account prints a stored token, and
+/// only when no ambient token variable is present; any other call logs its arguments, host, and
+/// token.
 const FAKE_GH: &str = r#"#!/bin/bash
-if [ "$1 $2" = "auth token" ]; then
-  [ "$3 $4 $5 $6" = "--hostname github.com --user team-account" ] && [ -z "${GH_TOKEN:-}" ] \
+if [ "$1 $2 $3" = "auth token --no-refresh" ]; then
+  echo "identity $*" >> "${FAKE_GH_LOG:?}"
+  [ "$4 $5 $6 $7" = "--hostname github.com --user team-account" ] \
+    && [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}" ] \
     && echo stored-token && exit 0
   exit 1
 fi
@@ -94,7 +97,8 @@ fn runs_the_real_gh_as_the_team_account_through_gh_paced() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "real gh ran\n");
     assert_eq!(
         team.log(),
-        "call pr view 5 host=github.com token=stored-token\n"
+        "identity auth token --no-refresh --hostname github.com --user team-account\n\
+         call pr view 5 host=github.com token=stored-token\n"
     );
     // gh-paced kept this call on the team account's budget.
     assert!(team.dir.join("state").read_dir().unwrap().next().is_some());
@@ -107,9 +111,14 @@ fn refuses_without_an_account_and_never_falls_back_to_another() {
     assert_eq!(missing.status.code(), Some(78));
     assert!(stderr(&missing).contains("GH_PACED_ACCOUNT is not set"));
     let other = team.run(&["pr", "list"], &[("GH_PACED_ACCOUNT", "someone-else")]);
-    assert_eq!(other.status.code(), Some(1));
-    assert!(stderr(&other).contains("refusing to fall back"));
-    assert_eq!(team.log(), "");
+    assert_eq!(other.status.code(), Some(78), "{}", stderr(&other));
+    assert!(stderr(&other).contains("no usable stored login for someone-else"));
+    assert!(stderr(&other).contains("won't fall back"));
+    // The local identity read is the only thing that ran.
+    assert_eq!(
+        team.log(),
+        "identity auth token --no-refresh --hostname github.com --user someone-else\n"
+    );
 }
 
 #[test]
@@ -140,4 +149,14 @@ fn refuses_shared_state_auth_commands_and_recursion() {
     assert_eq!(unpaced.status.code(), Some(127));
     assert!(stderr(&unpaced).contains("Refusing to call GitHub unpaced"));
     assert_eq!(team.log(), "");
+}
+
+#[test]
+fn a_local_call_needs_no_login_and_carries_no_ambient_token() {
+    let team = Team::new("local");
+    let output = team.run(&["--version"], &[("GH_PACED_ACCOUNT", "someone-else")]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    // The fake logs the token it saw, which is empty: the wrapper dropped
+    // the ambient one and the pacer had no identity to select.
+    assert_eq!(team.log(), "call --version host=github.com token=\n");
 }
