@@ -81,15 +81,56 @@ created from.
 Start, message, read, and stop agents only through `agentctl`, never with raw terminal-multiplexer
 commands. `agentctl send` opens every prompt with a sender header
 (`[from NAME via agentctl · reply: agentctl send NAME]`); a line typed into a pane with
-`herdr pane send-text` carries none, so its reader cannot tell who wrote it. Say so in every
-brief: agents message each other with `agentctl send`, never by raw pane typing. Where
-`watch-agents` runs, a lane sends no completion message at all (#3014 agentctl-notice-digest):
-its verdict, reply, and handoff are the report, with the idle episode as backstop. It still
-sends for a question, or when no watcher runs; that send uses `agentctl send --queue-only`
-unless it needs delivery proof in that turn, so its turn never blocks on a busy coordinator
-and its harness cannot move a send to the background and leave it counted as running (#2045 agentctl-muse-phantom-background-send).
-If a suite tool fails or lacks a capability, report it (and fix it in agent-utils if
-that is your job) rather than routing around it.
+`herdr pane send-text` carries none, so its reader cannot tell who wrote it. The orientation
+below teaches that once, so a brief doesn't repeat it. A lane's send uses `--queue-only` unless
+it needs delivery proof in that turn, so its turn never blocks on a busy coordinator and its
+harness cannot move a send to the background and leave it counted as running
+(#2045 agentctl-muse-phantom-background-send). If a suite tool fails or lacks a capability,
+report it (and fix it in agent-utils if that is your job) rather than routing around it.
+
+### One orientation, then one word for the state
+
+Teach an agent the shared rules once, at the top of its first brief, and don't teach them again
+in later messages. Repeated instructions cost tokens on every turn that follows, and a one-word
+prefix carries the state just as well once the agent knows the words. A fresh conversation gets
+the orientation — a new start, a fresh revive or restore, and a turnover successor, whose
+handoff is all it has. A resumed conversation doesn't, because it already holds it, and neither
+do ordinary sends, queued batches, or chat requests. agentctl renders the text itself, with
+the names filled in, and one renderer serves both the injected text and `agentctl orientation`,
+so the two can't drift. This skill doesn't copy the wording for the same reason. Run the command
+if you want to read exactly what a lane was taught.
+
+What it teaches is short. When an agent stops working on an assignment, its reply opens with one
+word for the state, and progress notes while it's still working need no such line. Other agents
+get `agentctl send` rather than typed terminal input, messages to a manager use `--queue-only`
+unless delivery proof is needed that turn, and where `watch-agents` runs there's no completion
+message, since the verdict, reply and handoff are the report (#3014 agentctl-notice-digest).
+A successful send still means only that the message arrived; `agentctl adv delivery receipt
+NAME ID` says where it ended.
+
+`DONE:` and `BLOCKED:` are the only words an agent may claim about its own work, because they're
+the only two the watcher reads. Everything else stays the system's to report — whether a record
+is running, whether a pane looks idle, whether a message arrived, whether a tool looks stuck —
+since an agent claiming those words would add a second, less reliable source for the same fact.
+Waiting counts as `BLOCKED:`, and the same line names what's being waited on, because the
+watcher quotes that line and nobody should have to open a pane to learn it. A registry that
+overrides `--done-marker` replaces those two words rather than adding to them, and its
+orientation renders its own words, because teaching `DONE:` to a lane whose watcher listens
+for something else would be worse than teaching nothing. Cloud agents aren't watched this way
+at all, so their orientation teaches the reply a person reads, not a notice nobody sends.
+
+Later messages carry no teaching at all. A send keeps its one-line header naming the sender, and
+the header shouldn't grow a help field to serve the rare turn that needs it. A reminder comes
+only on demand: a lane that has forgotten runs `agentctl orientation` and reads the same
+rendered text again, and when a reply shows a lane has forgotten, point it at that command
+rather than pasting a summary of your own. The brief then keeps only what
+varies — the goal, the slot and branch, how to validate, where findings go, and when to stop.
+
+Two things this rule doesn't change. Notices about real failures still arrive on their own,
+because a failed delivery is news rather than a reminder, and an agent can't learn it by
+asking. The chat bridge's reply reminder and mid-turn check also stay, by
+decision rather than by oversight, because both exist for a real failure, silence in chat.
+On-demand reminders cover the orientation, not an owner waiting on an answer nobody sent.
 
 ## Agent lifetime
 
@@ -287,6 +328,13 @@ that adds or removes support for one harness.
   pending routine lines. Act on the digest rather than waiting for a sweep, and run one
   watcher, not `watch-agents` and `inbox watch` together. Give each manager its own tick
   config, state directory, and recipient.
+- Read a `child-done` line for exactly what it proves, which isn't much. It means an agent
+  stopped and said why, in one of the two words the watcher reads. The code gives both words
+  the same notice, it can't tell a finished lane from one that was waiting before the
+  orientation taught the difference, and it never treats `DONE:` as permission to retire
+  anyone. So a `child-done` line doesn't mean the work is right, landed, or safe to retire,
+  and `BLOCKED:` now includes ordinary waits on a test run, a review, or a decision. Check
+  the branch, the handoff, and the validation yourself before you land or retire anything.
 
 ## Slot lifecycle
 
