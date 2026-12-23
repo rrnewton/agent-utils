@@ -648,6 +648,17 @@ impl RestoreConfig {
     /// as a broken `restore.json` does, rather than closing tabs
     /// under defaults an operator turned off.
     pub fn load_for_watch(registry: &Path) -> Result<Self> {
+        Self::load_for_watch_warnings(registry, true)
+    }
+
+    /// [`Self::load_for_watch`] without the migration warning, for a
+    /// caller that already had its loud load, or must not warn at
+    /// all on a start or a watcher pass.
+    pub(crate) fn load_for_watch_quiet(registry: &Path) -> Result<Self> {
+        Self::load_for_watch_warnings(registry, false)
+    }
+
+    fn load_for_watch_warnings(registry: &Path, warn: bool) -> Result<Self> {
         let restore_path = registry.join(CONFIG_FILE);
         let watch_path = registry.join(WATCH_CONFIG_FILE);
         let keys_in = |path: &Path| -> Vec<&'static str> {
@@ -664,14 +675,18 @@ impl RestoreConfig {
                 .collect()
         };
         let restore_keys = keys_in(&restore_path);
-        let mut config = Self::load(registry)?;
+        let mut config = if warn {
+            Self::load(registry)?
+        } else {
+            Self::load_quiet(registry)?
+        };
         let watch_text = match fs::read_to_string(&watch_path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(fail(format!("cannot read {}: {e}", watch_path.display()))),
         };
         let Some(watch_text) = watch_text else {
-            if !restore_keys.is_empty() {
+            if warn && !restore_keys.is_empty() {
                 eprintln!("agentctl: warning: watch settings ({}) are in {}; their home is now {} (schema {WATCH_CONFIG_SCHEMA}); agentctl restore --migrate-watch-settings previews the move for this registry, and --apply makes it", restore_keys.join(", "), restore_path.display(), watch_path.display());
             }
             return Ok(config);
@@ -682,7 +697,7 @@ impl RestoreConfig {
                 return Err(fail(format!("{key} is set in both {} and {}; keep it in one file ({WATCH_CONFIG_FILE} is its home; agentctl restore --migrate-watch-settings drops an identical copy and refuses differing values)", watch_path.display(), restore_path.display())));
             }
         }
-        if !restore_keys.is_empty() {
+        if warn && !restore_keys.is_empty() {
             eprintln!("agentctl: warning: watch settings ({}) are in {}; their home is now {} (schema {WATCH_CONFIG_SCHEMA}); agentctl restore --migrate-watch-settings previews the move for this registry, and --apply makes it", restore_keys.join(", "), restore_path.display(), watch_path.display());
         }
         let watch = Self::parse_watch(&watch_text, &watch_path)?;

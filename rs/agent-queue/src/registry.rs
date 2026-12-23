@@ -115,12 +115,14 @@ pub const RESERVED_NAMES: [&str; 10] = [
 /// named `coordinator`; it stays, as the designation lock. `chat_binding` and `direct_reports` hold an underscore
 /// no agent name may, so it can never be a layout-1 agent's lock; `.chat-binding.lock` is that
 /// agent's, and is listed and migrated as one.
-pub const FIXED_LOCK_STEMS: [&str; 5] = [
+pub const FIXED_LOCK_STEMS: [&str; 7] = [
     "identity",
     "coordinator",
     "restore",
     "chat_binding",
     "direct_reports",
+    "tab-hygiene",
+    "tab-hygiene-default",
 ];
 /// The last day on which readers accept layout 1 (#593 registry-agents-subdir).
 pub const LEGACY_SUPPORT_ENDS: &str = "2026-11-26";

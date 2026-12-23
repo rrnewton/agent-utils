@@ -15812,7 +15812,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// doctor finds it. Read-only; an unreadable sibling registry is
     /// skipped, never a doctor failure.
     fn shared_terminal_findings(&self, records: &[AgentRecord]) -> Vec<Value> {
-        let Ok(config) = crate::restore::RestoreConfig::load(&self.registry) else {
+        let Ok(config) = crate::restore::RestoreConfig::load_quiet(&self.registry) else {
             return Vec::new();
         };
         let mut found = Vec::new();
