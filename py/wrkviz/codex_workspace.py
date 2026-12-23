@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Final
+
+from wrkviz.gh_resolve import GhResolveError, program_on_path
 
 
 _DIAGNOSTIC_HINTS: Final = (
@@ -103,12 +104,30 @@ def initialize_codex_workspace(work_dir: Path) -> None:
     caller checkout is modified, and ``TemporaryDirectory`` still removes the
     repository with the schema and output files.  Hosts without ``hg`` or
     ``sl`` retain the ordinary Git-only behavior.
+
+    Every initializer resolves through ``program_on_path`` in this process,
+    the same nonempty-entry reading the GitHub transport beside it uses.
+    The child runs in the fresh temporary directory, so an empty ``PATH``
+    entry named that empty directory rather than anything planted, but
+    ``shutil.which`` searches from here and answers the working
+    directory's own ``./hg`` behind one, and a relative entry or an unset
+    ``PATH``'s system default would have named different programs for the
+    git and the compatibility repository.  A git no nonempty entry holds
+    refuses by name where a missing git used to fail the spawn; an
+    unresolvable ``hg`` or ``sl`` stays the ordinary Git-only case.
     """
 
-    _run_initializer(("git", "init", "--quiet"), work_dir, "git")
+    try:
+        git = program_on_path("git")
+    except GhResolveError as error:
+        raise CodexWorkspaceError(
+            f"could not start git while preparing {work_dir}: {error}"
+        ) from error
+    _run_initializer((git, "init", "--quiet"), work_dir, "git")
     for compatibility_command in ("hg", "sl"):
-        executable = shutil.which(compatibility_command)
-        if executable is None:
+        try:
+            executable = program_on_path(compatibility_command)
+        except GhResolveError:
             continue
         _run_initializer((executable, "init"), work_dir, compatibility_command)
         break

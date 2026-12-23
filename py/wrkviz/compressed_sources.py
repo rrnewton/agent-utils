@@ -32,11 +32,13 @@ from __future__ import annotations
 import importlib
 import io
 import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from types import ModuleType
+
+from wrkviz.gh_resolve import GhResolveError, program_on_path
+
 
 #: The suffix an in-place compression appends. One codec, because one is what has been observed;
 #: a second would be a second entry here and a second branch in :func:`_decompress`.
@@ -104,6 +106,22 @@ def _zstandard() -> ModuleType | None:
         return None
 
 
+def _zstd_command() -> str | None:
+    """The ``zstd`` command from a nonempty ``PATH`` entry, if one holds it.
+
+    ``shutil.which`` reads an empty entry as the working directory and
+    answers the bare word ``zstd`` for a file planted there, which the
+    spawn then runs; this is the same reading every other spawn beside
+    the shared resolver gets.  A ``zstd`` no nonempty entry holds is
+    simply no decoder, exactly as a missing one was.
+    """
+
+    try:
+        return program_on_path("zstd")
+    except GhResolveError:
+        return None
+
+
 def _decompress(data: bytes, where: Path) -> bytes:
     stdlib = _stdlib_zstd()
     if stdlib is not None:
@@ -121,7 +139,7 @@ def _decompress(data: bytes, where: Path) -> bytes:
         except Exception as exc:  # zstandard.ZstdError
             raise CompressedSourceError(f"cannot decompress {where}: {exc}") from exc
         return result
-    command = shutil.which("zstd")
+    command = _zstd_command()
     if command is None:
         raise CompressedSourceError(
             f"cannot read {where}: it is zstd-compressed and this interpreter has no zstd "
@@ -192,7 +210,7 @@ def read_first_line(path: Path) -> bytes:
         except Exception as exc:  # zstandard.ZstdError
             raise CompressedSourceError(f"cannot decompress {physical}: {exc}") from exc
         return line
-    command = shutil.which("zstd")
+    command = _zstd_command()
     if command is None:
         return decode_bytes(physical, physical.read_bytes())  # raises the no-decoder error
     # Stream, and stop at the first newline: discovery reads only a rollout's metadata line, and

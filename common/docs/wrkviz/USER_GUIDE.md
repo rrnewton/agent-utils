@@ -1051,7 +1051,7 @@ gh-paced's pre-exec spawn retries the file through `/bin/sh`, and the script run
 under whatever account it names. It belongs with the hostile-configuration limits
 beside a pacer copy and a symlink alias, not with the accidental wrappers the scan
 stops, and both resolver mirrors pin it in a test. The ELF reading didn't get
-stronger when this limit was named, and no wrkviz behaviour changed with it. Gh-paced makes that judgment again at its own
+stronger when this limit was named. Gh-paced makes that judgment again at its own
 door, which is what covers a direct call and `gh-team` beside the resolvers. One rule covers `$GH_HOST` and
 `$GH_TEAM_HOST` — each validated and normalized, a trailing colon going only
 when it's an empty port so `x.example:8443:` is invalid,
@@ -1077,9 +1077,22 @@ empty PATH entry. Every Python *GitHub* transport that shares this resolver judg
 its `GhCommand` again at the spawn seat, this metadata transport included, so the
 spawn here judges the command again before `api` joins the line, as the other
 edition's spawn seat does. An empty command refuses there, and a bare rewrite
-resolves from a nonempty entry or refuses. Other Python spawns in this area carry
-no `GhCommand` at all and resolve their programs through the same nonempty-entry
-reading, which is why the claim names GitHub transports rather than every spawn. That route
+resolves from a nonempty entry or refuses, which is why the claim names GitHub
+transports rather than every spawn. Every Python spawn wrkviz makes itself now
+resolves its first word through the same nonempty-entry reading — the version
+stamp, the workspace initializers, the zstd decoder and the model backends,
+whose defaults are bare `codex`, `claude` and `muse` — and only the browser
+opener isn't wrkviz's to resolve, since the standard library's `webbrowser`
+picks that program from `$BROWSER` or its own search. The other edition didn't
+move with it: its stamp is compiled in, but it still spawns bare `zstd`,
+`xdg-open` and `kill`, runs its backends and `git init` as spelled, and finds hg
+or sl with a `which` that reads an empty entry as the working directory. The Python
+stamp didn't resolve that way until this reading reached it, because a planted
+`./git` behind an empty PATH entry ran for both of its calls. A stamp no
+nonempty entry can name prints `commit unknown`, a missing workspace git refuses
+by name while an unresolvable hg or sl stays the ordinary Git-only case, no zstd
+in a nonempty entry is simply no decoder, and a backend's slash name stands as
+spelled wherever a caller can supply one. That route
 reads no host, although the ambient host variables still travel, so a wrapper
 named there can refuse an invalid one before the pin matters. A resolver
 refusal on the default route records a fetch failure for that pull and keeps the

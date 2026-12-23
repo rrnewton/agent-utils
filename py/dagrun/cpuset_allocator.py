@@ -26,9 +26,14 @@ def _build_commit(env: str) -> str:
     value = _os.environ.get(env, "")
     if _re.fullmatch(r"[0-9a-f]{40}", value): return value
     try:
+        # Resolved like every other program beside the shared resolver: a
+        # bare "git" behind an empty PATH entry ran ./git just to print a
+        # version. A git no nonempty entry holds refuses, and the stamp
+        # answers "unknown" the way an absent git already did.
+        git = __import__("dagrun.gh_resolve", fromlist=["program_on_path"]).program_on_path("git")
         d = str(__import__("pathlib").Path(__file__).parent)
-        if _sp.run(["git","-C",d,"ls-files","--error-unmatch",__import__("pathlib").Path(__file__).name],capture_output=True,timeout=2).returncode: return "unknown"
-        out=_sp.run(["git","-C",d,"rev-parse","HEAD"],capture_output=True,text=True,timeout=2)
+        if _sp.run([git,"-C",d,"ls-files","--error-unmatch",__import__("pathlib").Path(__file__).name],capture_output=True,timeout=2).returncode: return "unknown"
+        out=_sp.run([git,"-C",d,"rev-parse","HEAD"],capture_output=True,text=True,timeout=2)
         return out.stdout.strip() if _re.fullmatch(r"[0-9a-f]{40}", out.stdout.strip()) else "unknown"
     except Exception: return "unknown"
 

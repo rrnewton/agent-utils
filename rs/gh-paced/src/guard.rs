@@ -45,9 +45,16 @@ pub struct BodySource {
     pub json: bool,
     /// For a file source, where its path is in the argument list (used to substitute a snapshot).
     pub location: Option<ArgLocation>,
-    /// Sources with the same key override each other (gh keeps the last); `None` for repeatable
+    /// Sources with the same key override each other; `None` for repeatable
     /// sources such as positional files.
     key: Option<String>,
+    /// Every copy under this key is an alternate the guard inspects,
+    /// rather than one of several bodies that all travel. The size
+    /// limit counts the largest copy under a key, since which copy
+    /// gh sends is its habit and the worst one it could send is the
+    /// honest measure. An alias's arguments aren't alternates,
+    /// because an alias may hand every one of them to a body.
+    alternates: bool,
 }
 
 impl BodySource {
@@ -425,11 +432,14 @@ fn push_source(
         json,
         location: loc,
         key,
+        alternates: false,
     });
 }
 
 /// Keep only the sources gh will actually send: for a scalar flag (`--body`, `-b`,
-/// `--body-file`) and for each `gh api` field key, the last occurrence wins, as in gh.
+/// `--body-file`) the last occurrence wins, as in pflag. A `gh api`
+/// call doesn't go through here, for the reason [`body_sources`]
+/// gives.
 fn effective(all: Vec<BodySource>) -> Vec<BodySource> {
     // The last index of each key, found in one pass. Retaining the
     // list so far for every source cost the square of the field
@@ -444,7 +454,7 @@ fn effective(all: Vec<BodySource>) -> Vec<BodySource> {
     let kept: Vec<bool> = all
         .iter()
         .enumerate()
-        .map(|(at, s)| s.key.as_deref().is_none_or(|k| last[k] == at))
+        .map(|(at, s)| s.alternates || s.key.as_deref().is_none_or(|k| last[k] == at))
         .collect();
     all.into_iter()
         .zip(kept)
@@ -453,19 +463,43 @@ fn effective(all: Vec<BodySource>) -> Vec<BodySource> {
         .collect()
 }
 
-/// Every body source gh will send on a WRITE command line. `rest` is the argument list after
+/// Every body source gh will send on a WRITE command line, plus the
+/// alternates a `gh api` call may send instead. `rest` is the argument list after
 /// the command words. `stdin_is_tty` matters only for `secret set`/`variable set`, which read the
 /// value from stdin when no flag supplies it and stdin is not a terminal.
 ///
 /// For an alias, an extension or an unknown command, every source is kept: gh's last-wins rule
 /// does not apply to an alias's own arguments (`my-alias --body=A --body=B` may hand `A` to a
 /// body field through `$1`), so none of them is dropped.
+///
+/// A `gh api` call keeps every copy too, marked as alternates. The
+/// credential check has always read every `--input` and typed field
+/// because which copy gh sends is its habit, while this guard kept
+/// only the last source per key, so an escaped payload in the first
+/// of two inputs (or of two fields under one key) ran beside the
+/// token in the same place that refused. The copies are alternates
+/// rather than extra bodies, so the size limit measures the largest
+/// copy under each key instead of adding up bodies gh can't all
+/// send at once. Other commands keep pflag's rule outright: a scalar
+/// flag's last occurrence is the one gh reads, and an overridden
+/// issue body file stays overridden.
 pub fn body_sources(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Vec<BodySource> {
     let all = scan(c, rest, stdin_is_tty).sources;
     if crate::classify::is_unknown_command(c) {
         all
     } else {
-        effective(all)
+        // Fields answer the same way wherever they stand, so a
+        // workflow run's repeated field key keeps its copies too.
+        let api = c.family == "api";
+        effective(
+            all.into_iter()
+                .map(|mut s| {
+                    s.alternates = (api && s.key.is_some())
+                        || s.key.as_deref().is_some_and(|k| k.starts_with("field:"));
+                    s
+                })
+                .collect(),
+        )
     }
 }
 
@@ -727,6 +761,7 @@ fn generic_text(t: &str) -> BodySource {
         json: false,
         location: None,
         key: None,
+        alternates: false,
     }
 }
 
@@ -802,6 +837,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                         json: false,
                         location: None,
                         key: None,
+                        alternates: false,
                     });
                 } else {
                     out.push(BodySource {
@@ -810,6 +846,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                         json: false,
                         location: location(rest, idx, t),
                         key: None,
+                        alternates: false,
                     });
                 }
             } else if table.positional_text {
@@ -819,6 +856,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                     json: false,
                     location: None,
                     key: None,
+                    alternates: false,
                 });
             }
             positionals += 1;
@@ -1064,6 +1102,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
             json: false,
             location: None,
             key: None,
+            alternates: false,
         });
     }
     if table.stdin_when_no_body && out.is_empty() && !stdin_is_tty {
@@ -1073,6 +1112,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
             json: false,
             location: None,
             key: None,
+            alternates: false,
         });
     }
     Scan {
@@ -2882,6 +2922,7 @@ pub fn check_composed_files(paths: &[String], cfg: &Config, prior: u64) -> Verdi
             json: false,
             location: None,
             key: None,
+            alternates: false,
         })
         .collect();
     evaluate_after(&sources, cfg, None, prior)
@@ -2893,127 +2934,18 @@ pub fn check_composed_files(paths: &[String], cfg: &Config, prior: u64) -> Verdi
 /// Double-encoded JSON is ordinary and a third level turns up in
 /// logs pasted into a body, while each level escapes the quotes of
 /// the one inside it, so the text grows fast enough that a body
-/// inside the size limit can't nest much past this honestly. The
-/// bound fails closed rather than stopping clean: a guard that
-/// simply didn't look deeper would hand back the same clean answer
-/// for the level that hid the encoded run.
+/// inside the size limit can't reach this bound at all: the
+/// smallest chain there is (`[]` in arrays) runs at eleven levels
+/// and 4,118 bytes and is too big at twelve, and a clean
+/// `{"body":"plain words"}` nest runs at nine and refuses for its
+/// size at ten. The bound stays as defence in depth for a size
+/// limit that might one day move, and it fails closed rather than
+/// stopping clean, because a guard that simply didn't look deeper
+/// would hand back the same clean answer for the level that hid
+/// the encoded run. Nobody should document sixteen levels running
+/// and the seventeenth refusing, though, since the size limit
+/// answers long before either.
 const MAX_JSON_STRING_DEPTH: usize = 16;
-
-/// Skip whitespace, a byte-order mark and `/* … */` or `// …`
-/// comments at the front of `bytes`, saying whether a comment was
-/// among them. An unterminated block comment ends the skip where it
-/// stands, since nothing behind it is a token anyone can name.
-fn skip_json5_furniture(bytes: &[u8]) -> (&[u8], bool) {
-    let mut rest = bytes;
-    let mut comment = false;
-    loop {
-        rest = rest.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(rest);
-        rest = rest.trim_ascii_start();
-        if let Some(after) = rest.strip_prefix(b"/*") {
-            let Some(end) = after.windows(2).position(|pair| pair == b"*/") else {
-                return (rest, comment);
-            };
-            rest = &after[end + 2..];
-            comment = true;
-        } else if let Some(after) = rest.strip_prefix(b"//") {
-            rest = after
-                .iter()
-                .position(|b| matches!(b, b'\n' | b'\r'))
-                .map_or(&[][..], |at| &after[at..]);
-            comment = true;
-        } else {
-            return (rest, comment);
-        }
-    }
-}
-
-/// Whether bytes open as JSON5 in a way the shared JSON shape may
-/// not claim: comments around the opening furniture, or an
-/// unquoted key with a JSON value behind its colon.
-///
-/// The content guard owns these routes because they carried an
-/// escaped run straight past it — `{/*c*/"body":"<1100 escaped
-/// A's>"}` ran through an input, a field file and an issue body
-/// while the same string without the comment refused. The shared
-/// reader may well claim some of this too, and asking it first is
-/// still the rule; what's here is only the shape a comment or an
-/// unquoted key makes, kept narrow enough that prose doesn't pay
-/// for it. A comment has to stand in the opening before quoted
-/// furniture counts, so `{} is what the API returned` stays the
-/// shared reader's question alone. An unquoted key needs a colon
-/// and a value that starts like JSON, which is what keeps
-/// `{owner}/{repo}`, `{ viewer { login } }` and a GraphQL alias
-/// such as `{a: viewer { login } }` out, while `{body:"x"}`,
-/// `{$a:1}`, `{a: /*c*/ .5}` and `{a:undefined}` are the data they
-/// spell. Trailing commas, single quotes and unquoted values
-/// behind a quoted key already look like JSON to the shared
-/// reader, so they don't need a second opinion here.
-fn looks_like_json5(bytes: &[u8]) -> bool {
-    let (rest, mut comment) = skip_json5_furniture(bytes);
-    let Some((&first, after)) = rest.split_first() else {
-        return false;
-    };
-    if !matches!(first, b'{' | b'[') {
-        return false;
-    }
-    let (after, inner) = skip_json5_furniture(after);
-    comment |= inner;
-    if first == b'[' {
-        return comment
-            && after.first().is_some_and(|b| {
-                matches!(
-                    b,
-                    b']' | b'{' | b'[' | b'"' | b'\'' | b'-' | b'+' | b'.' | b'0'..=b'9'
-                ) || [b"true".as_slice(), b"false", b"null", b"Infinity", b"NaN"]
-                    .iter()
-                    .any(|word| after.starts_with(word))
-            });
-    }
-    if comment
-        && after
-            .first()
-            .is_some_and(|b| matches!(b, b'"' | b'\'' | b'}'))
-    {
-        return true;
-    }
-    // One unquoted key: an identifier, a colon, and a value.
-    let key_end = after
-        .iter()
-        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || *b >= 0x80))
-        .unwrap_or(after.len());
-    if key_end == 0
-        || !after
-            .first()
-            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') || *b >= 0x80)
-    {
-        return false;
-    }
-    let (rest, _) = skip_json5_furniture(&after[key_end..]);
-    let Some(rest) = rest.strip_prefix(b":") else {
-        return false;
-    };
-    let (value, _) = skip_json5_furniture(rest);
-    value.first().is_some_and(|b| {
-        matches!(
-            b,
-            b'{' | b'[' | b'"' | b'\'' | b'-' | b'+' | b'.' | b'0'..=b'9'
-        )
-    }) || [
-        b"true".as_slice(),
-        b"false",
-        b"null",
-        b"Infinity",
-        b"NaN",
-        b"undefined",
-    ]
-    .iter()
-    .any(|word| {
-        value.strip_prefix(*word).is_some_and(|tail| {
-            tail.first()
-                .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')))
-        })
-    })
-}
 
 /// The ASCII half of UTF-16 or UTF-32 bytes in either endianness,
 /// with or without a mark, when the zeroes say that's what they
@@ -3022,12 +2954,14 @@ fn looks_like_json5(bytes: &[u8]) -> bool {
 /// prose handed back a clean answer for an escaped run it never
 /// saw.
 ///
-/// The first unit has to carry the pattern on its own — a nonzero
-/// byte where the character belongs and zeroes elsewhere — and at
-/// least half the units have to keep it, so ordinary binary with a
-/// stray zero near the front doesn't become text. A unit that
-/// doesn't fit becomes `?`, which keeps a non-ASCII character
-/// inside the body from hiding the shape around it.
+/// At least half the units have to carry the pattern — a nonzero
+/// byte where the character belongs and zeroes elsewhere — so
+/// ordinary binary with a stray zero near the front doesn't become
+/// text. The first unit may miss it when every other unit keeps it,
+/// because a zero-width space or a letter in front of a wide
+/// payload shouldn't hide the units behind it; that unit becomes
+/// `?`, as any unit that doesn't fit does, which keeps a non-ASCII
+/// character inside the body from hiding the shape around it.
 fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
     // A mark names the encoding outright; the units behind it
     // still have to spell the shape.
@@ -3050,17 +2984,18 @@ fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
                 continue;
             }
             let unit = |chunk: &[u8]| -> Option<u8> {
+                // `then` rather than `then_some`: the last chunk
+                // may be short, and this now runs on every source
+                // rather than only on one whose first unit fitted.
                 (chunk.len() == width
                     && chunk[at] != 0
                     && chunk.iter().enumerate().all(|(i, b)| i == at || *b == 0))
-                .then_some(chunk[at])
+                .then(|| chunk[at])
             };
             let chunks: Vec<&[u8]> = bytes.chunks(width).collect();
-            if unit(chunks[0]).is_none() {
-                continue;
-            }
             let fitted = chunks.iter().filter(|chunk| unit(chunk).is_some()).count();
-            if fitted * 2 < chunks.len() {
+            if fitted * 2 < chunks.len() || (unit(chunks[0]).is_none() && fitted + 1 < chunks.len())
+            {
                 continue;
             }
             return Some(
@@ -3075,26 +3010,268 @@ fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Whether a body source is JSON-shaped data nobody here can
-/// inspect: the shared reader's answer first, then the JSON5 and
-/// wide-encoding shapes this guard owns. The decoded wide text
-/// goes back through both shape questions rather than getting a
-/// third one of its own, so a UTF-16 footnote stays whatever the
-/// shared reader calls the same prose in UTF-8, while UTF-16 JSON
-/// with or without a mark refuses in either endianness.
+/// inspect, or an opening container holding a number the finite
+/// range can't hold. The shared reader answers both questions,
+/// because its loose grammar covers the comments, unquoted and
+/// hyphenated keys and single quotes this guard used to keep a
+/// second, narrower JSON5 shape for — and that second shape would
+/// now re-claim the prose the shared reader just freed, since an
+/// unquoted key was all it ever asked for. The decoded wide text
+/// goes back through the same questions rather than getting its
+/// own, so a UTF-16 footnote stays whatever the shared reader
+/// calls the same prose in UTF-8, while UTF-16 JSON with or
+/// without a mark refuses in either endianness.
 fn uninspectable_content(bytes: &[u8]) -> bool {
-    if crate::identity::uninspectable_json(bytes) {
-        return true;
+    crate::identity::uninspectable_json(bytes)
+        || container_number_out_of_range(bytes)
+        || wide_text(bytes).is_some_and(|text| crate::identity::looks_like_json(&text))
+}
+
+/// An out-of-range number in an opening container, in either
+/// spelling of the bytes.
+fn container_number_out_of_range(bytes: &[u8]) -> bool {
+    crate::identity::opening_container_number_out_of_range(bytes)
+        || wide_text(bytes)
+            .is_some_and(|text| crate::identity::opening_container_number_out_of_range(&text))
+}
+
+/// A whole source that's one out-of-range number, likewise.
+fn lone_number_out_of_range(bytes: &[u8]) -> bool {
+    crate::identity::lone_number_out_of_range(bytes)
+        || wide_text(bytes).is_some_and(|text| crate::identity::lone_number_out_of_range(&text))
+}
+
+/// One pass of escape decoding, or `None` when nothing in the
+/// bytes was an escape this reader knows.
+///
+/// The escapes are the ones strings are actually written with:
+/// `\uXXXX` with its surrogate pairs, `\u{…}`, `\UXXXXXXXX`,
+/// `\xXX`, octal, the named control escapes, an escaped quote,
+/// slash or backslash, and a line continuation, beside a percent
+/// escape and a numeric HTML entity. An unknown escape stays
+/// exactly as written, backslash included, so `\d` in a regex and
+/// a Windows path don't join the runs around them. Every escape
+/// that decodes gets shorter, which is what bounds the passes in
+/// [`escaped_base64_run`].
+fn escape_decoded(bytes: &[u8]) -> Option<Vec<u8>> {
+    fn hex(bytes: &[u8], at: usize, count: usize) -> Option<(u32, usize)> {
+        let text = bytes.get(at..at + count)?;
+        if !text.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u32::from_str_radix(std::str::from_utf8(text).ok()?, 16)
+            .ok()
+            .map(|v| (v, at + count))
     }
-    if looks_like_json5(bytes) {
-        // JSON5 doesn't parse as the JSON it resembles, but a plain
-        // JSON document with a comment-free opening already
-        // answered above; anything this shape claims is either
-        // unparseable or, at most, a document the parser below
-        // couldn't have read through its comments.
-        return crate::identity::Json::parse(bytes).is_none();
+    fn push_scalar(out: &mut Vec<u8>, scalar: u32) {
+        match char::from_u32(scalar) {
+            Some(c) => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+            // A lone surrogate or an out-of-range scalar isn't a
+            // character; it breaks a run rather than vanishing
+            // from the middle of one somebody meant to split.
+            None => out.push(b'?'),
+        }
     }
-    wide_text(bytes)
-        .is_some_and(|text| crate::identity::looks_like_json(&text) || looks_like_json5(&text))
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while let Some(&b) = bytes.get(i) {
+        // A percent escape copies its byte raw, so `%C3%A9` stays
+        // the UTF-8 it spells.
+        if b == b'%' {
+            if let Some((value, end)) = hex(bytes, i + 1, 2) {
+                out.push(value as u8);
+                i = end;
+                changed = true;
+                continue;
+            }
+        }
+        if b == b'&' && bytes[i..].starts_with(b"&#") {
+            let mut at = i + 2;
+            let radix = if matches!(bytes.get(at), Some(b'x' | b'X')) {
+                at += 1;
+                16
+            } else {
+                10
+            };
+            let start = at;
+            while bytes.get(at).is_some_and(|b| (*b as char).is_digit(radix)) {
+                at += 1;
+            }
+            if at > start && bytes.get(at) == Some(&b';') {
+                if let Some(value) = std::str::from_utf8(&bytes[start..at])
+                    .ok()
+                    .and_then(|t| u32::from_str_radix(t, radix).ok())
+                {
+                    push_scalar(&mut out, value);
+                    i = at + 1;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        if b != b'\\' {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let Some(&next) = bytes.get(i + 1) else {
+            out.push(b);
+            break;
+        };
+        let mut scalar = None;
+        let mut end = i + 2;
+        match next {
+            b'u' if bytes.get(i + 2) == Some(&b'{') => {
+                let start = i + 3;
+                let mut at = start;
+                while bytes.get(at).is_some_and(u8::is_ascii_hexdigit) {
+                    at += 1;
+                }
+                if at > start && bytes.get(at) == Some(&b'}') {
+                    scalar = std::str::from_utf8(&bytes[start..at])
+                        .ok()
+                        .and_then(|t| u32::from_str_radix(t, 16).ok());
+                    end = at + 1;
+                }
+            }
+            b'u' => {
+                if let Some((value, after)) = hex(bytes, i + 2, 4) {
+                    end = after;
+                    if (0xd800..0xdc00).contains(&value) && bytes[after..].starts_with(b"\\u") {
+                        if let Some((low, after_low)) = hex(bytes, after + 2, 4) {
+                            if (0xdc00..0xe000).contains(&low) {
+                                scalar = Some(0x10000 + ((value - 0xd800) << 10) + (low - 0xdc00));
+                                end = after_low;
+                            }
+                        }
+                    }
+                    if scalar.is_none() {
+                        scalar = Some(value);
+                    }
+                }
+            }
+            b'U' => {
+                if let Some((value, after)) = hex(bytes, i + 2, 8) {
+                    scalar = Some(value);
+                    end = after;
+                }
+            }
+            b'x' => {
+                if let Some((value, after)) = hex(bytes, i + 2, 2) {
+                    scalar = Some(value);
+                    end = after;
+                }
+            }
+            b'0'..=b'7' => {
+                // Octal, at most three digits and only two when
+                // the first would carry it past a byte.
+                let limit = if next <= b'3' { 3 } else { 2 };
+                let mut at = i + 1;
+                let mut value = 0u32;
+                while at < i + 1 + limit && bytes.get(at).is_some_and(|b| matches!(b, b'0'..=b'7'))
+                {
+                    value = value * 8 + u32::from(bytes[at] - b'0');
+                    at += 1;
+                }
+                scalar = Some(value);
+                end = at;
+            }
+            b'n' => scalar = Some(10),
+            b'r' => scalar = Some(13),
+            b't' => scalar = Some(9),
+            b'b' => scalar = Some(8),
+            b'f' => scalar = Some(12),
+            b'v' => scalar = Some(11),
+            b'a' => scalar = Some(7),
+            b'e' => scalar = Some(27),
+            b'\\' | b'/' | b'"' | b'\'' | b'`' | b'?' => scalar = Some(u32::from(next)),
+            b'\n' => {
+                // A line continuation joins the lines it stands
+                // between, which is how a string would read it.
+                i += 2;
+                changed = true;
+                continue;
+            }
+            b'\r' => {
+                i += if bytes.get(i + 2) == Some(&b'\n') {
+                    3
+                } else {
+                    2
+                };
+                changed = true;
+                continue;
+            }
+            _ => {}
+        }
+        match scalar {
+            Some(value) => {
+                push_scalar(&mut out, value);
+                i = end;
+                changed = true;
+            }
+            None => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
+/// The longest base64-looking run the escapes in `bytes` spell,
+/// however many times they were escaped.
+///
+/// This is what lets the shape reader say prose without sheltering
+/// anything. The guard used to decode strings only inside a source
+/// the shape reader claimed, so one trailing word was the whole
+/// bypass — `["<escaped>"] and then prose`, `[x, "<escaped>"]`,
+/// `{"a": x, "body":"<escaped>"}` and `{data-x: "<escaped>"}` all
+/// ran beside the same run in a plain document that refused, and
+/// the hole recursed through stringified levels. A quoted string
+/// the guard can plainly see shouldn't need a document around it
+/// to get inspected, so the escapes decode wherever they stand:
+/// in a prose container, a config mapping in either order, a
+/// table, a fence, behind a comment or a heading, or standing
+/// alone. Clean prose doesn't pay for that, because nothing here
+/// refuses a shape — only a decoded run past the limit counts, and
+/// ordinary text doesn't spell one however it's quoted.
+///
+/// Each pass decodes one level, which is also what follows a
+/// stringified level without needing the level to parse. Twenty
+/// four passes is far past anything a body can hold, since every
+/// level at least doubles the backslashes in front of a character
+/// and a thousand-character run escaped that many times wouldn't
+/// fit in an argument list, let alone a body.
+fn escaped_base64_run(bytes: &[u8]) -> usize {
+    let mut best = 0;
+    let mut current = match escape_decoded(bytes) {
+        Some(decoded) => decoded,
+        None => return 0,
+    };
+    for _ in 0..24 {
+        best = best.max(longest_base64_run(&current));
+        match escape_decoded(&current) {
+            Some(decoded) if decoded.len() < current.len() => current = decoded,
+            _ => break,
+        }
+    }
+    best
+}
+
+/// Every base64-looking run a source holds, raw, escaped, or in
+/// the wide spelling of either.
+fn source_base64_run(bytes: &[u8]) -> usize {
+    let mut run = longest_base64_run(bytes).max(escaped_base64_run(bytes));
+    if let Some(text) = wide_text(bytes) {
+        run = run
+            .max(longest_base64_run(&text))
+            .max(escaped_base64_run(&text));
+    }
+    run
 }
 
 /// The longest base64-looking run in a JSON value's strings, a
@@ -3152,9 +3329,17 @@ fn evaluate_after(
     prior: u64,
 ) -> Verdict {
     let limit = cfg.max_body_bytes;
-    let mut total: u64 = prior;
-    // (flag, inspected bytes, parse as JSON, the source was longer than what was read)
-    let mut texts: Vec<(String, Vec<u8>, bool, bool)> = Vec::new();
+    struct Text {
+        flag: String,
+        bytes: Vec<u8>,
+        json: bool,
+        /// The source was longer than what was read.
+        truncated: bool,
+        /// The key this copy's alternates share, when it has any.
+        shared: Option<String>,
+        size: u64,
+    }
+    let mut texts: Vec<Text> = Vec::new();
     for s in sources {
         let (bytes, size) = match &s.kind {
             SourceKind::Inline(v) => (v.as_bytes().to_vec(), v.len() as u64),
@@ -3172,9 +3357,33 @@ fn evaluate_after(
                 }
             },
         };
-        total = total.saturating_add(size);
         let truncated = size > bytes.len() as u64;
-        texts.push((s.flag.clone(), bytes, s.json, truncated));
+        let shared = s.alternates.then(|| s.key.clone()).flatten();
+        texts.push(Text {
+            flag: s.flag.clone(),
+            bytes,
+            json: s.json,
+            truncated,
+            shared,
+            size,
+        });
+    }
+    // Alternates under one key measure by their largest copy, for
+    // the reason `BodySource::alternates` gives; everything else
+    // the call sends adds up.
+    let mut total: u64 = prior;
+    let mut largest: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for Text { shared, size, .. } in &texts {
+        match shared {
+            Some(key) => {
+                let held = largest.entry(key).or_insert(0);
+                *held = (*held).max(*size);
+            }
+            None => total = total.saturating_add(*size),
+        }
+    }
+    for size in largest.values() {
+        total = total.saturating_add(*size);
     }
     // Report every reason, not just the first, so the author sees all that must change.
     let mut reasons = Vec::new();
@@ -3189,8 +3398,18 @@ fn evaluate_after(
             sources.len()
         ));
     }
-    for (flag, bytes, json, truncated) in &texts {
-        let mut run = longest_base64_run(bytes);
+    for Text {
+        flag,
+        bytes,
+        json,
+        truncated,
+        ..
+    } in &texts
+    {
+        // The escapes answer first and wherever they stand, so a
+        // prose shape never stops this guard inspecting a string
+        // it can plainly see.
+        let mut run = source_base64_run(bytes);
         // The bytes go to the shape questions exactly as the source
         // held them. Nothing here drops a byte-order mark or reads
         // the text lossily first, because a guard that cleaned the
@@ -3198,13 +3417,29 @@ fn evaluate_after(
         // a brace or an unquoted key means by accident. A truncated source already refuses
         // for its size, and the cut is this guard's own, so it
         // doesn't also claim the whole file wouldn't parse.
-        if !*truncated && uninspectable_content(bytes) {
+        if !*truncated && lone_number_out_of_range(bytes) {
+            reasons.push(format!(
+                "{flag} is a number outside the finite range a JSON parser can hold; \
+                 send the value as text if the digits themselves are the point"
+            ));
+        } else if !*truncated && container_number_out_of_range(bytes) {
+            reasons.push(format!(
+                "{flag} holds a number outside the finite range a JSON parser can hold, \
+                 in the container it opens with; send the value as a string if the \
+                 digits themselves are the point"
+            ));
+        } else if !*truncated && uninspectable_content(bytes) {
             reasons.push(format!(
                 "{flag} starts like JSON but doesn't parse as it, so gh-paced can't \
                  inspect the text inside it; send valid JSON, or plain text that \
                  doesn't open as a JSON object or array"
             ));
-        } else if *json || crate::identity::looks_like_json(bytes) {
+        } else if *json
+            || crate::identity::looks_like_json(bytes)
+            || bytes.iter().find(|b| !matches!(b, b' ' | 0x09..=0x0d)) == Some(&b'"')
+        {
+            // A top-level string takes this walk too, so the JSON
+            // inside it answers the way it would one level up.
             // The duplicate-aware reader, since an escaped first
             // `body` beside a small second one is still data gh
             // sends, and its strings answer at any depth of
@@ -3265,6 +3500,7 @@ mod tests {
             json,
             location: None,
             key: None,
+            alternates: false,
         }
     }
 
@@ -3324,6 +3560,7 @@ mod tests {
                 json: false,
                 location: None,
                 key: Some("body".into()),
+                alternates: false,
             }]
         );
         assert_eq!(
@@ -3551,8 +3788,9 @@ mod tests {
         file_sources(&c, &args[c.rest_start..])
     }
 
-    /// gh keeps the last value of a repeated scalar flag and of a repeated `gh api` field key,
-    /// so only that value is sent and inspected; array fields (`key[]=`) all go.
+    /// gh keeps the last value of a repeated scalar flag, so only that value is inspected
+    /// there. A repeated `gh api` field key keeps every copy as alternates, for the reason
+    /// `body_sources` gives; array fields (`key[]=`) all go either way.
     #[test]
     fn repeated_flags_last_value_wins() {
         let big = "word ".repeat(2000);
@@ -3575,11 +3813,11 @@ mod tests {
         );
         assert_eq!(
             kinds(&["api", "x", "-f", "body=A", "-f", "body=B"]),
-            vec![inline("B")]
+            vec![inline("A"), inline("B")]
         );
         assert_eq!(
             kinds(&["api", "x", "-f", "body=A", "-F", "body=@f.md"]),
-            vec![SourceKind::File("f.md".into())]
+            vec![inline("A"), SourceKind::File("f.md".into())]
         );
         assert_eq!(
             kinds(&["api", "x", "-f", "a[]=1", "-f", "a[]=2"]),
@@ -4861,11 +5099,15 @@ mod tests {
     /// the top and ran one string in.
     #[test]
     fn json_inside_a_string_answers_at_any_depth() {
-        let cfg = Config {
-            max_body_bytes: 1 << 20,
-            ..Config::default()
-        };
-        let escaped = format!(r#"{{"body":"{}"}}"#, r"\u0041".repeat(1100));
+        // The production limits, on purpose: a raised body limit
+        // here is what let the depth bound look reachable when no
+        // route anyone runs can get near it.
+        let cfg = Config::default();
+        assert_eq!(cfg.max_body_bytes, 8192);
+        let escaped = format!(
+            r#"{{"body":"{}"}}"#,
+            format!("{}{}", "A".repeat(9), r"\u0041").repeat(120)
+        );
         let nest = |mut text: String, levels: usize| {
             for _ in 0..levels {
                 text = serde_json::json!({ "data": text }).to_string();
@@ -4873,7 +5115,7 @@ mod tests {
             text
         };
         for json in [true, false] {
-            for levels in [0, 1, 2, 3, 8] {
+            for levels in [0, 1, 2, 3, 5] {
                 let sources = vec![src("--input", inline(&nest(escaped.clone(), levels)), json)];
                 assert!(
                     matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(m) if m.contains("base64")),
@@ -4917,32 +5159,61 @@ mod tests {
                 assert!(m.contains("can't inspect"), "{m}");
             }
         }
-        // The bound fails closed, and it stands exactly where the
-        // constant says: sixteen stringified levels of clean text
-        // run, and the seventeenth refuses rather than stopping
-        // clean at the level that could have hidden the run.
+        // The size limit answers long before the depth bound can.
+        // A clean nest runs at nine levels and refuses for its size
+        // at ten, and the smallest chain there is runs at eleven
+        // and is too big at twelve, so sixteen clean levels running
+        // is not a thing the binary anyone runs does. The bound
+        // itself still fails closed where the constant says, which
+        // the walk answers directly rather than through a body
+        // limit nobody can configure.
         let clean = r#"{"body":"plain words"}"#.to_string();
-        for levels in [0, 1, 2, 16] {
+        assert_eq!(nest(clean.clone(), 9).len(), 4173);
+        assert_eq!(nest(clean.clone(), 10).len(), 8276);
+        for levels in [0, 1, 2, 9] {
             let sources = vec![src("-b", inline(&nest(clean.clone(), levels)), false)];
             assert!(
                 matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
                 "levels={levels}"
             );
         }
-        {
-            let levels = 17;
-            let sources = vec![src("-b", inline(&nest(clean.clone(), levels)), false)];
-            let Verdict::Refuse(m) = evaluate(&sources, &cfg, None) else {
-                panic!("levels={levels} stopped clean");
-            };
-            assert!(m.contains("16 levels"), "{m}");
+        let sources = vec![src("-b", inline(&nest(clean.clone(), 10)), false)];
+        let Verdict::Refuse(m) = evaluate(&sources, &cfg, None) else {
+            panic!("ten clean levels ran");
+        };
+        assert!(m.contains("over the 8192-byte limit"), "{m}");
+        let mut minimal = "[]".to_string();
+        for levels in 1..=12 {
+            minimal = serde_json::json!([minimal]).to_string();
+            let sources = vec![src("-b", inline(&minimal), false)];
+            if levels <= 11 {
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                    "minimal levels={levels} bytes={}",
+                    minimal.len()
+                );
+            } else {
+                assert_eq!(minimal.len(), 8216);
+                let Verdict::Refuse(m) = evaluate(&sources, &cfg, None) else {
+                    panic!("twelve minimal levels ran");
+                };
+                assert!(m.contains("over the 8192-byte limit"), "{m}");
+            }
         }
+        let at_bound = crate::identity::Json::parse(nest(clean.clone(), 16).as_bytes()).unwrap();
+        assert!(json_string_run(&at_bound, 0).is_some());
+        let past = crate::identity::Json::parse(nest(clean, 17).as_bytes()).unwrap();
+        assert!(json_string_run(&past, 0).is_none());
         // Prose in a string stays prose, brackets and all.
         for text in [
             r#"{"body":"{owner}/{repo} is a placeholder"}"#,
             r#"{"body":"[text](https://example.invalid)"}"#,
             r#"{"body":"{ viewer { login } }"}"#,
             r#"{"body":"{a: viewer { login } }"}"#,
+            r#"{"body":"[2024-01-01] ERROR cache"}"#,
+            r#"{"body":"[1] First, cache."}"#,
+            r#"{"body":"1e999"}"#,
+            r#"{"body":"{'a': 1} is the dict"}"#,
         ] {
             let sources = vec![src("-b", inline(text), false)];
             assert!(
@@ -4957,11 +5228,8 @@ mod tests {
     /// carried the same escaped run the plain spelling refused.
     #[test]
     fn json5_and_wide_encodings_are_uninspectable_content() {
-        let cfg = Config {
-            max_body_bytes: 1 << 20,
-            ..Config::default()
-        };
-        let run = r"\u0041".repeat(1100);
+        let cfg = Config::default();
+        let run = format!("{}{}", "A".repeat(9), r"\u0041").repeat(120);
         let stdin = vec![src("--input", SourceKind::Stdin, true)];
         let body = vec![src("-b", SourceKind::Stdin, false)];
         for text in [
@@ -4979,6 +5247,11 @@ mod tests {
             "{a:undefined}".into(),
             "{é:1}".into(),
             "[/*c*/1]".into(),
+            format!("# a comment\n{{\"body\":\"{run}\"}}"),
+            format!("; a comment\n{{\"body\":\"{run}\"}}"),
+            format!("-- a comment\n{{\"body\":\"{run}\"}}"),
+            "{data-x: 1}".into(),
+            "# a comment\n{\"a\":1}".into(),
         ] {
             for sources in [&stdin, &body] {
                 assert!(
@@ -5026,11 +5299,24 @@ mod tests {
                 );
             }
             // The same encoding carrying prose stays prose, exactly
-            // as the UTF-8 spelling does.
-            let bytes = wide("{owner}/{repo} and plain words", width, at, mark);
+            // as the UTF-8 spelling does, while a payload in a prose
+            // container still refuses for what it decodes to.
+            for text in [
+                "{owner}/{repo} and plain words",
+                "[2024-01-01] ERROR cache",
+                "[1] First, cache.",
+            ] {
+                let bytes = wide(text, width, at, mark);
+                assert!(
+                    matches!(evaluate(&body, &cfg, Some(&bytes)), Verdict::Allow { .. }),
+                    "width={width} at={at} {text:?}"
+                );
+            }
+            let bytes = wide(&format!("[x, \"{run}\"] tail"), width, at, mark);
+            assert!(bytes.len() <= cfg.max_body_bytes, "{}", bytes.len());
             assert!(matches!(
                 evaluate(&body, &cfg, Some(&bytes)),
-                Verdict::Allow { .. }
+                Verdict::Refuse(_)
             ));
         }
         // Prose the narrow shape must not eat, and valid JSON.
@@ -5053,6 +5339,319 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    /// A prose shape doesn't stop the guard inspecting a string it
+    /// can plainly see. Deciding that a plain array closing into
+    /// prose isn't JSON used to decide not to decode the strings
+    /// inside it either, so one trailing word sheltered exactly
+    /// the escaped run this guard exists to catch, and the first
+    /// value in a mapping decided whether the rest of it counted.
+    /// The payload stands beside every prose shape here, in both
+    /// orders, because that's the list the last round didn't have.
+    #[test]
+    fn a_trailing_word_doesnt_shelter_an_escaped_run() {
+        let cfg = Config::default();
+        // Decodes to 1,200 A's while no raw run comes near the limit.
+        let e = format!("{}{}", "A".repeat(9), r"\u0041").repeat(120);
+        let q = format!("\"{e}\"");
+        let esc = format!("{{\"body\":{q}}}");
+        let payloads = [
+            format!("[{q}] and then prose"),
+            format!("[1,{q}] were the values"),
+            format!("[{q} story]"),
+            format!("[x, {q}]"),
+            format!("[true story, {q}]"),
+            format!("[2024-01-01, {q}] the log"),
+            format!("[10:30, {q}]"),
+            format!("[?, {q}]"),
+            format!("[[[x,{q}]]] tail"),
+            format!("['{e}'] tail"),
+            format!("[`{e}`] tail"),
+            format!("[\"{e}\nmore\"]"),
+            format!("[\"{e}"),
+            format!("{{\"a\": x, \"body\":{q}}}"),
+            format!("{{\"body\":{q}, \"a\": x}}"),
+            format!("{{name: x, body: {q}}}"),
+            format!("{{body: {q}, name: x}}"),
+            format!("{{data-x: {q}}}"),
+            format!("{{my.field: {q}}}"),
+            format!("{{a/b: {q}}}"),
+            format!("{{@type: {q}}}"),
+            format!("{{2024-01-01: {q}}}"),
+            format!("{{3: {q}}}"),
+            format!("{{\"key\": ..., \"body\":{q}}}"),
+            format!("# a comment\n{esc}"),
+            format!("; a comment\n{esc}"),
+            format!("-- a comment\n{esc}"),
+            format!("<!-- a comment -->{esc}"),
+            format!("# Title\n\n{esc}"),
+            format!("```json\n{esc}\n```\n"),
+            format!("| a | {esc} |\n|---|---|\n"),
+            format!("Log: {esc}"),
+            format!("it returned {q} twice"),
+            q.clone(),
+            format!("{q} tail"),
+            e.clone(),
+            format!("{{\"body\":{q},\"body\":\"small\"}}"),
+            format!("{{\"body\":\"small\",\"body\":{q}}}"),
+            format!("[1]\n[{q}]\n"),
+            format!("[\"\\ud83d{e}\"] tail"),
+            // The other escapes strings are written with.
+            format!(
+                "[\"{}\"] tail",
+                format!("{}{}", "A".repeat(9), r"\x41").repeat(120)
+            ),
+            format!(
+                "[\"{}\"] tail",
+                format!("{}{}", "A".repeat(9), r"\u{41}").repeat(120)
+            ),
+            format!(
+                "[\"{}\"] tail",
+                format!("{}{}", "A".repeat(9), r"\101").repeat(120)
+            ),
+            format!("[\"{}\"] tail", format!("{}%41", "A".repeat(9)).repeat(120)),
+            format!(
+                "[\"{}\"] tail",
+                format!("{}&#65;", "A".repeat(9)).repeat(120)
+            ),
+            format!(
+                "[\"{}\"] tail",
+                format!("{}\\\n", "A".repeat(100)).repeat(12)
+            ),
+        ];
+        for json in [true, false] {
+            for text in &payloads {
+                assert!(text.len() <= cfg.max_body_bytes, "{}", text.len());
+                let sources = vec![src("-b", inline(text), json)];
+                let Verdict::Refuse(m) = evaluate(&sources, &cfg, None) else {
+                    panic!("{text:.70} ran, json={json}");
+                };
+                assert!(m.contains("base64"), "{text:.70}: {m}");
+            }
+        }
+        // Invalid UTF-8 beside it, asked on bytes.
+        let stdin = vec![src("-b", SourceKind::Stdin, false)];
+        let mut bytes = b"[\"\xff".to_vec();
+        bytes.extend_from_slice(e.as_bytes());
+        bytes.extend_from_slice(b"\"] tail");
+        assert!(matches!(
+            evaluate(&stdin, &cfg, Some(&bytes)),
+            Verdict::Refuse(_)
+        ));
+        // The hole recursed through stringified levels, so the
+        // payload answers at every level a legal body can hold,
+        // in arrays and objects alike.
+        for inner in [
+            format!("[{q}] tail"),
+            format!("{{\"a\":x,\"body\":{q}}}"),
+            format!("# c\n{esc}"),
+            format!("[2024-01-01,{q}]"),
+        ] {
+            let mut text = inner;
+            for _ in 0..3 {
+                text = serde_json::json!({ "data": text }).to_string();
+                assert!(text.len() <= cfg.max_body_bytes);
+                let sources = vec![src("--input", inline(&text), true)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(_)),
+                    "{text:.70}"
+                );
+            }
+            let array = serde_json::json!([text]).to_string();
+            if array.len() <= cfg.max_body_bytes {
+                let sources = vec![src("-b", inline(&array), false)];
+                assert!(matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(_)));
+            }
+        }
+        // Clean prose with escapes in it doesn't pay for any of
+        // this, and an unknown escape keeps its backslash.
+        for text in [
+            "[2024-01-01] ERROR cache missed",
+            r"the pattern is \d+\.\d+ and the path is C:\work\cache",
+            r#"["café", "naïve"] the labels"#,
+            "a URL with %20 in it and an &amp; beside it",
+            "```json\n{\"a\":1,}\n```\nTrailing comma, as sent.\n",
+            "| k | v |\n|---|---|\n| a | {\"a\":1} |\n",
+            "- [ ] unchecked\n- [x] done\n",
+            "[1] First, we tried the cache.",
+        ] {
+            let sources = vec![src("-b", inline(text), false)];
+            assert!(
+                matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// A number outside the finite range refuses where a document
+    /// would hold it — standing alone, or in an opening container
+    /// whatever else the container holds and whatever follows it —
+    /// while a number mentioned in a sentence stays prose.
+    #[test]
+    fn a_lone_out_of_range_number_isnt_prose() {
+        let cfg = Config::default();
+        let long = "9".repeat(400);
+        for text in [
+            "1e999".to_string(),
+            "-1e999".to_string(),
+            "+1e999".to_string(),
+            "1E999".to_string(),
+            long.clone(),
+            format!("-{long}.0"),
+            "# a comment\n1e999".to_string(),
+            "1e999 // a note".to_string(),
+            "\u{b}1e999\n".to_string(),
+            "[1e999] is what it returned".to_string(),
+            "[x, 1e999]".to_string(),
+            "{\"a\": x, \"b\": 1e999}".to_string(),
+            "{data-x: 1e999}".to_string(),
+            "[-1e999] prose".to_string(),
+            "[.1e999] prose".to_string(),
+            format!("[{long}] is the id"),
+            format!("[0x{}] prose", "f".repeat(300)),
+            "[[x,[1e999]]] tail".to_string(),
+            "# a comment\n[1e999] tail".to_string(),
+            "{\"a\":1,\"a\":1e999}".to_string(),
+            "{1e999: 1}".to_string(),
+            "[2024-01-01, 1e999] the log".to_string(),
+            serde_json::json!({ "data": "[1e999] tail" }).to_string(),
+            serde_json::json!({ "data": "# c\n[1e999]" }).to_string(),
+        ] {
+            for json in [true, false] {
+                let sources = vec![src("-b", inline(&text), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(_)),
+                    "{text:.70} json={json}"
+                );
+            }
+        }
+        for text in [
+            "the value 1e999 overflowed",
+            "```json\n[1e999]\n```\nthe example\n",
+            "[\"1e999\"] tail",
+            "{\"a\":\"1e999\"}",
+            "[1e999ms] duration",
+            "[1e308] is big",
+            "[1e-999] is small",
+            "[0e999] is zero",
+            "[1.2.3] release notes",
+            "123",
+            "1e308",
+        ] {
+            let sources = vec![src("-b", inline(text), false)];
+            assert!(
+                matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// Every copy of an api input or field answers, not only the
+    /// last one per key. The credential check always read every
+    /// copy because which one gh sends is its habit, while this
+    /// guard kept the last, so a payload in the first of two inputs
+    /// ran beside the token in the same place that refused. The
+    /// copies are alternates, so their sizes don't add up, and a
+    /// scalar flag on another command keeps pflag's rule outright.
+    #[test]
+    fn the_first_of_two_inputs_still_answers() {
+        let cfg = Config::default();
+        let payload = format!(
+            "{{\"body\":\"{}\"}}",
+            format!("{}{}", "A".repeat(9), r"\u0041").repeat(120)
+        );
+        let dir = std::env::temp_dir().join(format!("gh-paced-alternates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let bad = write("bad.json", &payload);
+        let clean = write("clean.json", "{\"a\":1}");
+        let big = write("big.md", &"word ".repeat(1000));
+        let huge = write("huge.md", &"word ".repeat(2000));
+        let judged = |line: Vec<String>| {
+            let c = classify(&line, &Config::default());
+            let s = body_sources(&c, &line[c.rest_start..], true);
+            evaluate(&s, &cfg, None)
+        };
+        let api = |extra: &[&str]| {
+            let mut line = argv(&["api", "-X", "POST", "repos/o/r/issues"]);
+            line.extend(extra.iter().map(|s| s.to_string()));
+            line
+        };
+        for line in [
+            api(&["--input", &bad, "--input", &clean]),
+            api(&["--input", &clean, "--input", &bad]),
+            api(&["--input", &clean, "--input", &bad, "--input", &clean]),
+            api(&[
+                "-F",
+                &format!("data=@{bad}"),
+                "-F",
+                &format!("data=@{clean}"),
+            ]),
+            api(&["-f", &format!("data={payload}"), "-f", "data=clean"]),
+            api(&[
+                "-f",
+                &format!("data={payload}"),
+                "-F",
+                &format!("data=@{clean}"),
+            ]),
+            vec![
+                "workflow".into(),
+                "run".into(),
+                "x.yml".into(),
+                "-f".into(),
+                format!("data={payload}"),
+                "-f".into(),
+                "data=clean".into(),
+            ],
+            api(&["--input", &huge, "--input", &clean]),
+            api(&["-F", &format!("a=@{big}"), "-F", &format!("b=@{big}")]),
+            api(&["-F", &format!("a[]=@{big}"), "-F", &format!("a[]=@{big}")]),
+        ] {
+            assert!(
+                matches!(judged(line.clone()), Verdict::Refuse(_)),
+                "{line:?}"
+            );
+        }
+        for line in [
+            // Alternates measure by their largest copy, since gh
+            // can't send both bodies at once.
+            api(&["--input", &big, "--input", &big]),
+            api(&["-F", &format!("a=@{big}"), "-F", &format!("a=@{big}")]),
+            // A scalar flag's last occurrence is the one gh reads.
+            vec![
+                "issue".into(),
+                "create".into(),
+                "-t".into(),
+                "t".into(),
+                "--body-file".into(),
+                bad.clone(),
+                "--body-file".into(),
+                clean.clone(),
+            ],
+            vec![
+                "issue".into(),
+                "create".into(),
+                "-t".into(),
+                "t".into(),
+                "--body-file".into(),
+                huge,
+                "--body-file".into(),
+                clean,
+            ],
+        ] {
+            assert!(
+                matches!(judged(line.clone()), Verdict::Allow { .. }),
+                "{line:?}: {:?}",
+                judged(line.clone())
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An email is a certificate identity, and a pattern for one

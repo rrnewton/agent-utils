@@ -92,10 +92,20 @@ fresh checkout, so that reading is what stops an empty entry from running a
 checkout. A relative entry counts from the parent's directory rather than from
 that checkout, which is a break worth knowing about: an entry that used to find
 git beside the checkout now finds whatever stands beside the process, or nothing.
-A slash name stands as spelled, and the URL, branch and subdirectory stay the
-caller's explicit configuration. The old bare-git limit is retired. Dagrun
-outside sync still spawns bare names, so the empty-`PATH` claim still isn't
-tree-wide.
+A slash name stands as spelled wherever a caller can supply one, which the git
+backend isn't: both editions hardcode `"git"` there, so no caller can name
+`./git` or `/opt/tools/git` for a publish, and the only way to choose that file
+is to put its directory first in a nonempty `PATH` entry. The URL, branch and
+subdirectory stay the caller's explicit configuration. The old bare-git limit is
+retired. Dagrun's git stamps resolve the same way its git backend does — both
+version stamps and `_git_sha`, which labels a perf row from the caller's own
+directory and answers `unknown` when no nonempty entry holds git — and dagrun
+outside sync and those stamps still spawns bare names. `systemctl`,
+`systemd-run` and `ps` serve its scopes, `bash` runs an unboxed step, and
+`sudo`, `b3sum`, `perf` and `wprof` arrive through `shutil.which` or a bare
+prefix, while its pid-namespace wrapper is stricter than the resolver and
+searches absolute entries only. Other tools keep bare-`git` version stamps
+altogether, so the empty-`PATH` claim still isn't tree-wide.
 
 ## A first DAG
 

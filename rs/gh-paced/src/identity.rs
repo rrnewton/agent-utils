@@ -359,9 +359,34 @@ pub fn per_call_child_variable(name: &str) -> bool {
     // exports one for an extension doesn't get it through.
     let code_path = upper.contains("PRELOAD")
         || upper.contains("STARTUP")
-        || upper.ends_with("_HOOKS")
-        || upper.ends_with("_LIBS")
-        || upper.strip_suffix("PATH").is_some_and(|owner| {
+        // The shape in either number, since `FOO_HOOK` and
+        // `FOO_LIB` load the same code their plurals do, and a
+        // directory of plugins or modules is a code path with
+        // another name.
+        || [
+            "_HOOK",
+            "_HOOKS",
+            "_LIB",
+            "_LIBS",
+            "_MODULE",
+            "_MODULES",
+            "_PLUGIN",
+            "_PLUGINS",
+            "_EXTENSION",
+            "_EXTENSIONS",
+        ]
+        .iter()
+        .any(|suffix| upper.ends_with(suffix))
+        || ["_DIRS", "_DIR", "_HOME"].iter().any(|suffix| {
+            upper.strip_suffix(suffix).is_some_and(|owner| {
+                matches!(
+                    owner.rsplit('_').next().unwrap_or(owner),
+                    "PLUGIN" | "MODULE" | "HOOK" | "LIB" | "EXTENSION" | "TOOLCHAIN" | "SDK"
+                )
+            })
+        })
+        || ["PATHS", "PATH"].iter().any(|suffix| {
+            upper.strip_suffix(suffix).is_some_and(|owner| {
             let owner = owner.strip_suffix('_').unwrap_or(owner);
             // The last component says what the path holds, so
             // `MY_OUTPUT_PATH` and `TEST_DATA_PATH` answer like
@@ -400,7 +425,8 @@ pub fn per_call_child_variable(name: &str) -> bool {
                     | "ARCHIVE"
                     | "RESULT"
                     | "RESULTS"
-            )
+                )
+            })
         });
     // Go whole, the way the other families already answered. Two
     // letters can't be a bare prefix though, or `GOLD` and
@@ -468,6 +494,31 @@ pub fn per_call_child_variable(name: &str) -> bool {
                     "VET",
                     "WORKSPACE",
                     "SUMDB",
+                    "AUTH",
+                    "TELEMETRY",
+                    "AMD",
+                    "MIPS",
+                    "PPC",
+                    "RISCV",
+                    "WASM",
+                    "S390",
+                    "LOONG",
+                    "CRYPTO",
+                    "TRACE",
+                    "SCHED",
+                    "MEM",
+                    "MAX",
+                    "CPU",
+                    "PROF",
+                    "NET",
+                    "HTTP",
+                    "EXEC",
+                    "SYS",
+                    "RACE",
+                    "DWARF",
+                    "PACKAGE",
+                    "LANG",
+                    "RELEASE",
                 ]
                 .iter()
                 .any(|word| rest.starts_with(word))
@@ -491,6 +542,7 @@ pub fn per_call_child_variable(name: &str) -> bool {
                     | "CERT"
                     | "CERTS"
                     | "CERTIFICATE"
+                    | "PEM"
             )
         }) && parts.iter().any(|p| {
             matches!(
@@ -507,8 +559,26 @@ pub fn per_call_child_variable(name: &str) -> bool {
                     | "KEYSTORE"
                     | "PASSWORD"
                     | "INFO"
+                    | "PEM"
+                    | "ANCHOR"
+                    | "CHAIN"
             )
-        })
+        }) || ["CA", "CERT", "CERTIFICATE", "TRUST", "ROOTCA", "KEYSTORE"]
+            .iter()
+            .any(|root| {
+                // The same compounds glued, by their halves rather
+                // than a spelling each: `CABUNDLE`, `CACERTS`,
+                // `CERTBUNDLE`, `TRUSTANCHOR` and `MYCAPEM` choose
+                // who the child trusts however they're joined.
+                upper.match_indices(root).any(|(at, _)| {
+                    [
+                        "BUNDLE", "CERTS", "CERT", "FILE", "FILES", "DIR", "PATH", "STORE", "PEM",
+                        "ANCHOR", "INFO", "CHAIN",
+                    ]
+                    .iter()
+                    .any(|tail| upper[at + root.len()..].starts_with(tail))
+                })
+            })
     };
     retargeting_git_variable(name)
         || (github && credential_key(name))
@@ -1096,63 +1166,141 @@ fn nonmaterial_word(word: &str) -> bool {
 /// answer as material, because the literal beside the reference is
 /// exactly what would travel.
 fn variable_reference_len(s: &str) -> Option<usize> {
-    let ident = |t: &str| {
+    variable_reference_len_work(s, None, &mut 0)
+}
+
+/// [`variable_reference_len`], counting the bytes its searches
+/// examine. `next_close` is the caller's answer for where the next
+/// `}` stands — the outer `Some` says the caller looked, the inner
+/// one where — because [`variable_spans`] sweeps a whole text and
+/// can say that in the sweep, while a lone call has to look for
+/// itself.
+fn variable_reference_len_work(
+    s: &str,
+    next_close: Option<Option<usize>>,
+    work: &mut usize,
+) -> Option<usize> {
+    let ident = |t: &str, work: &mut usize| {
         let n = t
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(t.len());
+        *work += n + 1;
         (n > 0
             && t.bytes()
                 .next()
                 .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'))
         .then_some(n)
     };
-    // Dotted and bracketed template names, with no quoted literal.
+    // A dotted or bracketed template name by its structure: each
+    // segment is an identifier a template could actually look up,
+    // with no quoted literal and no digit-heavy segment. Allowing
+    // the characters names happen to use is what let
+    // `{{ FAKE-SYNTH-123456 }}` travel as a reference, hyphens and
+    // all, while `secrets.GITHUB_TOKEN` and `oauth2.token` are the
+    // names templates really carry.
     let template = |inner: &str| {
         let inner = inner.trim();
+        let identifier = |name: &str| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && !name.ends_with('-')
+                && name.bytes().filter(|b| b.is_ascii_digit()).count() < 4
+                && name.len() < 40
+        };
         !inner.is_empty()
-            && inner
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && inner.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'[' | b']' | b' ')
+            && inner.split('.').all(|segment| {
+                let segment = segment.trim();
+                // One index may stand behind a name (`items[0]`).
+                let (name, index) = match segment.split_once('[') {
+                    Some((name, index)) => (name.trim(), Some(index)),
+                    None => (segment, None),
+                };
+                identifier(name)
+                    && index.is_none_or(|index| {
+                        index
+                            .strip_suffix(']')
+                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    })
             })
-            && !inner.contains("  ")
+    };
+    // A template name holds no brace and no other furniture, so the
+    // search for its `}}` ends at the first byte a name can't hold
+    // rather than at the end of the text. Searching the whole tail
+    // made a body of braces cost its square: every `{` in it looked
+    // for a close that was never there. This way each search stops
+    // where the next one can start, and the sweep stays linear.
+    let template_len = |rest: &str, opening: usize, work: &mut usize| -> Option<usize> {
+        let bytes = rest.as_bytes();
+        let mut at = 0;
+        loop {
+            *work += 1;
+            if rest[at..].starts_with("}}") {
+                *work += at;
+                return template(&rest[..at]).then_some(opening + at + 2);
+            }
+            let b = *bytes.get(at)?;
+            if !(b.is_ascii_alphanumeric()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'_' | b'.' | b'-' | b'[' | b']'))
+            {
+                return None;
+            }
+            at += 1;
+        }
     };
     if let Some(rest) = s.strip_prefix("${{") {
-        let end = rest.find("}}")?;
-        return template(&rest[..end]).then_some(3 + end + 2);
+        return template_len(rest, 3, work);
     }
     if let Some(rest) = s.strip_prefix("{{") {
-        let end = rest.find("}}")?;
-        return template(&rest[..end]).then_some(2 + end + 2);
+        return template_len(rest, 2, work);
     }
     if let Some(rest) = s.strip_prefix("${") {
         let rest = rest.strip_prefix('#').unwrap_or(rest);
-        let n = ident(rest)?;
+        let n = ident(rest, work)?;
         let after = &rest[n..];
-        // An empty default or an error message carries no value; a
-        // default with something in it does.
+        // An empty default carries no value, and neither does an
+        // error message in plain words; a default with something
+        // in it does, and so does a message holding a word shaped
+        // like the credential itself (`${TOKEN:?FAKE-…}`).
         for suffix in ["}", ":-}", "-}", ":+}", "^^}", ",,}"] {
             if after.starts_with(suffix) {
                 return Some(s.len() - after.len() + suffix.len());
             }
         }
         if let Some(msg) = after.strip_prefix(":?").or_else(|| after.strip_prefix('?')) {
-            let end = msg.find('}')?;
-            return Some(s.len() - msg.len() + end + 1);
+            let offset = s.len() - msg.len();
+            // An error message can hold almost anything, so this
+            // search can't stop early the way the template one
+            // does; the sweep answers it instead.
+            let end = match next_close {
+                Some(known) => known?.checked_sub(offset)?,
+                None => {
+                    let found = msg.find('}');
+                    *work += found.map_or(msg.len(), |at| at + 1);
+                    found?
+                }
+            };
+            // The shaped check reads a bounded segment, so the
+            // sweep stays linear however many openings share a close.
+            return (!strong_shaped_trailing(&msg[..end])).then_some(offset + end + 1);
         }
         return None;
     }
     if let Some(rest) = s.strip_prefix("$(") {
-        let n = ident(rest)?;
+        let n = ident(rest, work)?;
         return rest[n..].starts_with(')').then_some(2 + n + 1);
     }
     if let Some(rest) = s.strip_prefix('$') {
-        return ident(rest).map(|n| 1 + n);
+        return ident(rest, work).map(|n| 1 + n);
     }
     if let Some(rest) = s.strip_prefix('%') {
-        let n = ident(rest)?;
+        let n = ident(rest, work)?;
         return rest[n..].starts_with('%').then_some(1 + n + 1);
     }
     None
@@ -1163,10 +1311,27 @@ fn variable_reference_len(s: &str) -> Option<usize> {
 /// the reference, and reading it as `TOKEN:` refused the empty
 /// default the value reader had just run.
 fn variable_spans(text: &str) -> Vec<(usize, usize)> {
+    variable_spans_work(text, &mut 0)
+}
+
+/// [`variable_spans`], counting examined bytes so a test can say
+/// the sweep is linear without reaching for a clock. The close
+/// positions come from one pass and a pointer walks them beside
+/// the openings, which is what keeps a text full of `${x:?`
+/// openings from searching the tail behind every one of them.
+fn variable_spans_work(text: &str, work: &mut usize) -> Vec<(usize, usize)> {
+    *work += text.len();
+    let closes: Vec<usize> = text.match_indices('}').map(|(at, _)| at).collect();
+    let mut close_at = 0;
     let mut spans = Vec::new();
     for (at, c) in text.char_indices() {
+        *work += 1;
         if matches!(c, '$' | '{' | '%') {
-            if let Some(len) = variable_reference_len(&text[at..]) {
+            while closes.get(close_at).is_some_and(|close| *close < at) {
+                close_at += 1;
+            }
+            let next_close = Some(closes.get(close_at).map(|close| close - at));
+            if let Some(len) = variable_reference_len_work(&text[at..], next_close, work) {
                 spans.push((at, at + len));
             }
         }
@@ -1185,7 +1350,11 @@ fn in_variable(spans: &[(usize, usize)], at: usize) -> bool {
 
 /// Whether a whole value names nothing material: a boolean or
 /// status word, a variable reference, an angle placeholder
-/// (`<your-token>`), or any of those in quotes.
+/// (`<your-token>`), a scheme standing in front of one of those
+/// (`Bearer $TOKEN`, `Bearer [REDACTED]`, a Digest challenge), or
+/// any of those in quotes. The brackets don't excuse a shaped
+/// value, since `<hunter>` is the named price and `<FAKE-…>` isn't
+/// a placeholder anyone meant to fill in later.
 fn nonmaterial_value(s: &str) -> bool {
     let s = trim_spacing(s).trim_end_matches(['.', ',', ';']);
     if s.is_empty() {
@@ -1196,7 +1365,11 @@ fn nonmaterial_value(s: &str) -> bool {
     }
     nonmaterial_word(s)
         || variable_reference_len(s).is_some_and(|n| n >= s.len())
-        || (s.starts_with('<') && s.ends_with('>') && !s[1..s.len() - 1].contains('<'))
+        || (s.starts_with('<')
+            && s.ends_with('>')
+            && !s[1..s.len() - 1].contains('<')
+            && !strong_shaped_word(&s[1..s.len() - 1]))
+        || scheme_opening(s).is_some_and(|after| !scheme_value_credential(after))
 }
 
 /// One quoted run at the start of `s`, as its contents, the byte
@@ -1301,6 +1474,16 @@ fn empty_value_len(s: &str) -> Option<usize> {
 /// value rather than being it, and cutting a line at the `&` is
 /// what let an anchored token run beside the plain one.
 fn strip_yaml_prefixes(mut s: &str) -> &str {
+    // An anchor or tag name is short, and searching a whole
+    // remainder for its spacing at every assignment made a line
+    // of `a:&b:&c:…` cost its square.
+    let spacing_within = |r: &str| {
+        let mut end = r.len().min(1024);
+        while !r.is_char_boundary(end) {
+            end -= 1;
+        }
+        r[..end].find(|c: char| spacing_char(c))
+    };
     loop {
         s = trim_spacing_start(s);
         let stripped = s
@@ -1311,7 +1494,7 @@ fn strip_yaml_prefixes(mut s: &str) -> &str {
                     .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             })
             .map(|r| {
-                let n = r.find(|c: char| spacing_char(c)).unwrap_or(r.len());
+                let n = spacing_within(r).unwrap_or(usize::MAX);
                 // Only an anchor followed by something, or standing
                 // alone; `&x=1` is another parameter.
                 if n < r.len() {
@@ -1322,7 +1505,7 @@ fn strip_yaml_prefixes(mut s: &str) -> &str {
             })
             .or_else(|| {
                 s.strip_prefix('!').and_then(|r| {
-                    let n = r.find(|c: char| spacing_char(c))?;
+                    let n = spacing_within(r)?;
                     (n > 0
                         && r[..n].bytes().all(|b| {
                             b.is_ascii_alphanumeric()
@@ -1794,6 +1977,13 @@ pub(crate) fn credential_key(key: &str) -> bool {
         "dsn",
         "db",
         "magic",
+        "capability",
+        "share",
+        "sharing",
+        "shared",
+        "guest",
+        "temporary",
+        "expiring",
         "reset",
         "invite",
         "invitation",
@@ -1987,6 +2177,11 @@ pub(crate) fn credential_key(key: &str) -> bool {
         "version",
         "point",
         "points",
+        "frame",
+        "frames",
+        "framecount",
+        "framerate",
+        "frameindex",
         "feature",
         "features",
         "takeaway",
@@ -2125,6 +2320,8 @@ pub(crate) fn credential_key(key: &str) -> bool {
         "ownerfile",
         "ownersfile",
         "signing",
+        "reviewdata",
+        "reviewstatus",
         "reviewcomment",
         "reviewcomments",
         "scanningalert",
@@ -2221,15 +2418,17 @@ pub(crate) fn credential_key(key: &str) -> bool {
                     "ned", "ning", "ner", "ners", "nacle", "nacles", "terest", "head", "heads",
                     "point", "points", "pointed", "board", "boards", "hole", "holes", "stripe",
                     "stripes", "k", "ks", "e", "es", "eapple", "eapples", "g", "gs", "ged", "ging",
-                    "t", "ts", "feather", "prick", "up", "dle", "dles", "dling",
+                    "t", "ts", "feather", "prick", "up", "dle", "dles", "dling", "ch", "ches",
+                    "ched", "ching", "ball", "balls", "ot", "yin", "s", "wheel", "wheels",
                 ],
             ),
             "pat" => (
                 &["com", "ex"],
                 &[
-                    "ch", "ches", "ched", "ching", "tern", "terns", "tient", "tients", "h", "hs",
-                    "hway", "hways", "io", "rol", "rols", "ent", "ents", "ron", "rons", "ty",
-                    "tie", "riarch", "c", "hname",
+                    "ch", "ches", "ched", "ching", "tern", "terns", "ient", "ients", "ience", "h",
+                    "hs", "hway", "hways", "io", "rol", "rols", "ent", "ents", "ron", "rons", "ty",
+                    "tie", "riarch", "c", "hname", "chwork", "riotic", "riot", "riots", "agonia",
+                    "hnames", "terned", "hology",
                 ],
             ),
             "cred" => (
@@ -2263,6 +2462,20 @@ pub(crate) fn credential_key(key: &str) -> bool {
                     "net",
                     "nment",
                     "nments",
+                    "ner",
+                    "ners",
+                    "nage",
+                    "nages",
+                    "nate",
+                    "nated",
+                    "nates",
+                    "nating",
+                    "nation",
+                    "nations",
+                    "nificance",
+                    "nifier",
+                    "nifiers",
+                    "netring",
                     "nee",
                     "nor",
                     "nors",
@@ -2294,7 +2507,7 @@ pub(crate) fn credential_key(key: &str) -> bool {
                 &[
                     "enger", "engers", "port", "ports", "age", "ages", "ing", "ed", "ive", "ively",
                     "ivity", "way", "ways", "through", "book", "books", "able", "ion", "ions",
-                    "ionate", "erby", "el",
+                    "ionfruit", "es", "er", "ers", "ionate", "erby", "el",
                 ],
             ),
             "sid" => (
@@ -2303,7 +2516,8 @@ pub(crate) fn credential_key(key: &str) -> bool {
                     "e", "es", "ebar", "ebars", "ewalk", "ewalks", "eline", "elines", "eshow",
                     "ing", "er", "ered", "ering", "ers", "ent", "ents", "ence", "ency", "iary",
                     "ian", "ecar", "eeffect", "eeffects", "eload", "eloaded", "estep", "estepped",
-                    "etrack", "etracked",
+                    "etrack", "etracked", "y", "ies", "ize", "ized", "izes", "izing", "ue", "ues",
+                    "ual", "ually",
                 ],
             ),
             "salt" => (
@@ -2314,9 +2528,397 @@ pub(crate) fn credential_key(key: &str) -> bool {
             _ => (&[], &[]),
         };
         // An exact English tail is English whatever stands in front
-        // (`keypath`, `userpinned`), and an accidental prefix covers
-        // the rest of its own words.
+        // (`keypath`, `userpinned`), an index included, and an
+        // accidental prefix covers the rest of its own words.
+        let after = after.trim_end_matches(|c: char| c.is_ascii_digit());
         tails.contains(&after) || (after.is_empty() && prefixes.contains(&before))
+    };
+    // Owners whose material is a credential whatever the material
+    // is called, joined or separated, with only the benign side
+    // spelled out the way the four compounds already answer. A
+    // material list beside `signing` and `vault` was only ever the
+    // spellings somebody thought of, so `signing_hex`,
+    // `signing_zqx`, `vaultzqx`, `recovery_words` and `access_hex`
+    // ran while `signing_material` refused. The tail has to read
+    // whole as ordinary words — `identity_provider_url`,
+    // `access_control_list`, `private_repo`, `root_cause_analysis`
+    // — because a benign first word can't shelter the data behind
+    // it, and the owner alone isn't a credential (`code_signing`,
+    // a public `cert`, `ssh` in a URL).
+    const OWNERS: &[&str] = &[
+        "sharedaccess",
+        "confidential",
+        "certificate",
+        "encryption",
+        "decryption",
+        "capability",
+        "sensitive",
+        "identity",
+        "recovery",
+        "encrypted",
+        "symmetric",
+        "signing",
+        "private",
+        "refresh",
+        "entropy",
+        "cipher",
+        "access",
+        "master",
+        "client",
+        "wallet",
+        "crypto",
+        "vault",
+        "sealed",
+        "login",
+        "cert",
+        "root",
+        "api",
+        "ssh",
+    ];
+    let benign_owner_tail = |owner: &str, tail: &str| {
+        const COMMON: &[&str] = &[
+            "name",
+            "id",
+            "type",
+            "status",
+            "state",
+            "enabled",
+            "disabled",
+            "required",
+            "count",
+            "total",
+            "format",
+            "algorithm",
+            "version",
+            "owner",
+            "expiry",
+            "expires",
+            "expiration",
+            "method",
+            "policy",
+            "fingerprint",
+            "scope",
+            "audience",
+            "provider",
+            "level",
+            "mode",
+            "rate",
+            "limit",
+            "quota",
+            "date",
+            "time",
+            "path",
+            "dir",
+            "directory",
+            "url",
+            "uri",
+            "host",
+            "port",
+            "user",
+            "account",
+            "service",
+            "system",
+            "check",
+            "test",
+            "error",
+            "message",
+            "label",
+            "title",
+            "description",
+            "note",
+            "field",
+            "column",
+            "index",
+            "order",
+            "length",
+            "size",
+            "number",
+            "valid",
+            "invalid",
+            "present",
+            "missing",
+            "configured",
+            "active",
+            "inactive",
+            "revoked",
+            "expired",
+            "public",
+            "publickey",
+            "publickeys",
+            "visible",
+            "visibility",
+            "address",
+            "endpoint",
+            "server",
+            "cluster",
+            "namespace",
+            "role",
+            "group",
+            "list",
+            "set",
+            "flag",
+            "category",
+            "class",
+            "interface",
+            "protocol",
+            "suite",
+            "standard",
+            "process",
+            "plan",
+            "window",
+            "interval",
+            "cycle",
+            "timeout",
+            "attempt",
+            "page",
+            "form",
+            "redirect",
+            "callback",
+            "balance",
+            "currency",
+            "source",
+            "pool",
+            "matrix",
+            "model",
+            "docs",
+            "doc",
+            "hold",
+            "canary",
+            "parent",
+            "child",
+            "github",
+            "com",
+            "org",
+            "net",
+            "io",
+            "dev",
+            "documentation",
+            "base",
+            "gateway",
+            "response",
+            "request",
+            "spec",
+            "schema",
+            "contract",
+            "health",
+            "retries",
+            "application",
+            "app",
+            "config",
+            "configuration",
+            "library",
+            "region",
+            "zone",
+            "platform",
+            "agent",
+            "analysis",
+            "report",
+            "summary",
+            "seconds",
+            "second",
+            "minutes",
+            "minute",
+            "hours",
+            "hour",
+            "days",
+            "day",
+            "weeks",
+            "week",
+            "months",
+            "month",
+            "years",
+            "year",
+            "at",
+            "on",
+            "in",
+            "of",
+            "for",
+            "the",
+            "a",
+            "an",
+            "and",
+            "or",
+            "to",
+            "from",
+            "with",
+            "by",
+            "per",
+            "s",
+            "es",
+            "ed",
+            "ing",
+            "er",
+            "ers",
+            "ly",
+            "ness",
+            "ity",
+            "ies",
+            "y",
+            "ible",
+            "ibly",
+            "ibility",
+            "ment",
+            "ments",
+            "tion",
+            "tions",
+        ];
+        let specific: &[&str] = match owner {
+            "signing" => &[
+                "bonus",
+                "ceremony",
+                "ceremonies",
+                "party",
+                "parties",
+                "identity",
+            ],
+            "encryption" | "decryption" | "encrypted" => &["rest", "transit"],
+            "crypto" => &[
+                "currency",
+                "currencies",
+                "price",
+                "prices",
+                "market",
+                "markets",
+            ],
+            "identity" => &["claims", "claim"],
+            "vault" => &["engine", "engines", "mount", "mounts", "sealed", "unsealed"],
+            "certificate" | "cert" => &[
+                "issuer",
+                "issuers",
+                "subject",
+                "subjects",
+                "serial",
+                "chain",
+                "authority",
+                "authorities",
+                "ain",
+                "ainty",
+                "ainly",
+                "ified",
+                "ify",
+                "ifies",
+                "ifying",
+                "ification",
+                "ifications",
+                "itude",
+                "ificate",
+                "ificates",
+            ],
+            "recovery" => &[
+                "email",
+                "emails",
+                "phone",
+                "phones",
+                "point",
+                "points",
+                "objective",
+            ],
+            "private" => &[
+                "repo",
+                "repos",
+                "repository",
+                "repositories",
+                "project",
+                "projects",
+                "package",
+                "packages",
+                "registry",
+                "network",
+                "networks",
+                "subnet",
+                "subnets",
+                "ip",
+                "cloud",
+                "function",
+                "functions",
+                "variable",
+                "variables",
+                "property",
+                "properties",
+            ],
+            "sealed" => &["envelope", "envelopes", "classes"],
+            "access" => &[
+                "control", "controls", "log", "logs", "pattern", "patterns", "point", "points",
+                "layer", "layers", "denied", "granted", "ory", "ories",
+            ],
+            "master" => &[
+                "branch", "branches", "node", "nodes", "degree", "degrees", "thesis", "copy",
+                "copies", "record", "records", "piece", "pieces", "work", "works",
+            ],
+            "root" => &[
+                "cause",
+                "causes",
+                "node",
+                "nodes",
+                "element",
+                "elements",
+                "object",
+                "objects",
+                "project",
+                "projects",
+                "repo",
+                "repository",
+                "authority",
+                "package",
+                "packages",
+                "module",
+                "modules",
+                "folder",
+                "folders",
+                "device",
+                "disk",
+                "volume",
+            ],
+            "ssh" => &[
+                "command",
+                "commands",
+                "option",
+                "options",
+                "connection",
+                "connections",
+            ],
+            "login" => &["attempts"],
+            "symmetric" => &["difference", "differences", "relation", "relations"],
+            _ => &[],
+        };
+        if tail.is_empty() {
+            return true;
+        }
+        if tail.len() > 64
+            || !tail
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return false;
+        }
+        // The whole tail as ordinary words, plurals and an index
+        // included, rather than a list of compounds.
+        let mut reachable = vec![false; tail.len() + 1];
+        reachable[0] = true;
+        for at in 0..tail.len() {
+            if !reachable[at] {
+                continue;
+            }
+            if tail.as_bytes()[at].is_ascii_digit() {
+                let mut end = at;
+                while end < tail.len() && tail.as_bytes()[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end - at <= 2 {
+                    reachable[end] = true;
+                }
+                continue;
+            }
+            for word in COMMON.iter().chain(specific) {
+                if tail[at..].starts_with(word) {
+                    reachable[at + word.len()] = true;
+                    if tail[at + word.len()..].starts_with('s') {
+                        reachable[at + word.len() + 1] = true;
+                    }
+                }
+            }
+        }
+        reachable[tail.len()]
     };
     let part_credential = |part: &str| {
         // Plain English that ends in a short word. The list stays
@@ -2414,7 +3016,10 @@ pub(crate) fn credential_key(key: &str) -> bool {
                             | "enticity"
                             | "enticated"
                             | "enticating"
+                            | "enticate"
+                            | "enticates"
                     ),
+                    "pem" => tail == "das",
                     "credential" => tail == "ed",
                     _ => false,
                 }
@@ -2449,8 +3054,20 @@ pub(crate) fn credential_key(key: &str) -> bool {
                         after
                     };
                     !benign_tail(after, tails)
+                } else if !benign(before, benign_words) {
+                    true
                 } else {
-                    !benign(before, benign_words)
+                    // A benign modifier names the word, not whatever
+                    // material stands behind it: `hashkeymaterial`
+                    // and `sortkeydata` refuse, while the stated
+                    // bargains `publickeydata` and a plain value
+                    // (`statuscodevalue`) keep running.
+                    !after.is_empty()
+                        && !benign_tail(after, tails)
+                        && !matches!(after, "value" | "values")
+                        && !(*word == "key"
+                            && before.ends_with("public")
+                            && matches!(after, "data" | "material" | "text" | "string" | "bytes"))
                 }
             })
         }) {
@@ -2461,7 +3078,25 @@ pub(crate) fn credential_key(key: &str) -> bool {
         // end or beside a word that says what holds it, the way
         // `idrsa`, `rsadata` and a bare `ed25519` do.
         if [
-            "rsa", "ecdsa", "ed25519", "ed448", "x25519", "ecdh", "dsa", "pgp", "gpg", "p12",
+            "rsa",
+            "ecdsa",
+            "ed25519",
+            "ed448",
+            "x25519",
+            "x448",
+            "ecdh",
+            "dsa",
+            "pgp",
+            "gpg",
+            "p12",
+            "aes",
+            "chacha",
+            "secp256k1",
+            "curve25519",
+            "nistp256",
+            "nistp384",
+            "nistp521",
+            "sr25519",
         ]
         .iter()
         .any(|algo| {
@@ -2475,46 +3110,52 @@ pub(crate) fn credential_key(key: &str) -> bool {
         }) {
             return true;
         }
-        // Material under a word that says what it's for, however
-        // it's joined: `signingmaterial`, `identityfile`,
-        // `encryptedvalue`, `certder`, `vaultvalue`. The owner alone
-        // isn't a credential (`code_signing`, a public `cert`), so
-        // the material half has to be there.
-        let material_after = |owner: &str| {
+        // An owner with anything after it that isn't known-benign,
+        // however it's joined. A short owner needs to open the
+        // part or follow a known prefix, because `rapid` and
+        // `uprooted` merely cross one.
+        if OWNERS.iter().any(|owner| {
             part.match_indices(owner).any(|(at, _)| {
-                let after = &part[at + owner.len()..];
-                [
-                    "material", "value", "data", "blob", "bytes", "string", "text", "file", "der",
-                    "pem", "content", "payload", "raw", "encoded",
-                ]
-                .iter()
-                .any(|m| after.starts_with(m))
+                let (before, after) = (&part[..at], &part[at + owner.len()..]);
+                !after.is_empty()
+                    && (owner.len() >= 5
+                        || before.is_empty()
+                        || matches!(
+                            before,
+                            "my" | "our"
+                                | "your"
+                                | "the"
+                                | "x"
+                                | "app"
+                                | "gh"
+                                | "github"
+                                | "user"
+                                | "service"
+                                | "client"
+                                | "server"
+                                | "main"
+                                | "default"
+                                | "current"
+                                | "new"
+                                | "old"
+                                | "un"
+                                | "non"
+                                | "a"
+                        ))
+                    && !benign_owner_tail(owner, after)
             })
-        };
-        if [
-            "signing",
-            "encryption",
-            "decryption",
-            "crypto",
-            "encrypted",
-            "identity",
-            "vault",
-            "certificate",
-            "cert",
-            "cipher",
-            "sharedaccess",
-        ]
-        .iter()
-        .any(|owner| material_after(owner))
-        {
+        }) {
             return true;
         }
-        let bare = part.strip_suffix('s').unwrap_or(part);
+        // A link that's itself the credential, with an invented
+        // tail behind it as readily as at the end: `magiclinkfoo`
+        // is the unknown glued tail one level out from `rsakeyfoo`.
         ["url", "uri", "link"].iter().any(|ending| {
-            bare.strip_suffix(ending).is_some_and(|owner| {
-                !owner.is_empty()
+            part.match_indices(ending).any(|(at, _)| {
+                let before = &part[..at];
+                !before.is_empty()
                     && URL_OWNERS.iter().any(|o| {
-                        owner == *o || owner.ends_with(o) || (o.len() >= 4 && owner.contains(o))
+                        before == *o || before.ends_with(o) || (o.len() >= 4 && before.contains(o))
                     })
             })
         })
@@ -2571,6 +3212,9 @@ pub(crate) fn credential_key(key: &str) -> bool {
         "authorization",
         "authentication",
         "passkey",
+        "oauth",
+        "jwt",
+        "signature",
     ]
     .iter()
     .any(|stem| {
@@ -2605,6 +3249,14 @@ pub(crate) fn credential_key(key: &str) -> bool {
             "algorithm",
             "scope",
             "audience",
+            "provider",
+            "providers",
+            "rate",
+            "rates",
+            "limit",
+            "limits",
+            "quota",
+            "mode",
         ]
         .iter()
         .any(|meta| {
@@ -2628,19 +3280,62 @@ pub(crate) fn credential_key(key: &str) -> bool {
             | "keyfingerprint"
             | "authenticationtype"
             | "authorizationtype"
-    );
+            // Plain idioms a stem merely crosses.
+            | "cookierecipe"
+            | "cookierecipes"
+            | "cookieconsent"
+            | "cookiebanner"
+            | "secretsanta"
+            | "tokeneconomy"
+            | "authceremony"
+            | "signaturedish"
+            | "sessioncookiename"
+    ) || ["token", "session", "cookie", "auth", "secret"]
+        .iter()
+        .any(|stem| {
+            // A rate counts a credential the way a count does, so
+            // `sessions_per_day` and `tokens_per_minute` are the
+            // metadata shape with a unit, and only that shape.
+            joined.strip_prefix(stem).is_some_and(|rest| {
+                let rest = rest.strip_prefix('s').unwrap_or(rest);
+                rest.strip_prefix("per").is_some_and(|unit| {
+                    matches!(
+                        unit,
+                        "second"
+                            | "seconds"
+                            | "minute"
+                            | "minutes"
+                            | "hour"
+                            | "hours"
+                            | "day"
+                            | "days"
+                            | "week"
+                            | "weeks"
+                            | "month"
+                            | "months"
+                            | "year"
+                            | "years"
+                            | "user"
+                            | "users"
+                            | "request"
+                            | "requests"
+                    )
+                })
+            })
+        });
     if metadata {
         return false;
     }
-    // The same compounds, separated. A known-benign modifier keeps
-    // its word benign even with material behind it, so
-    // `public_key_data` and `status_code_value` run while `key_data`,
-    // `key_string` and `code_value` don't. The tail is the whole
-    // remainder, so a benign first word can't shelter what follows.
+    // The same compounds, separated. A known-benign modifier names
+    // its word, not whatever material stands behind it, so
+    // `hash_key_material` and `sort_key_data` refuse while the
+    // stated bargains `public_key_data` and `status_code_value`
+    // run. The tail is the whole remainder, so a benign first word
+    // can't shelter what follows.
     for (i, part) in parts.iter().enumerate() {
         let before = i.checked_sub(1).map(|j| parts[j].as_str());
         let after = parts.get(i + 1).map(String::as_str);
-        if let Some((_, benign_words, tails)) = compounds
+        if let Some((word, benign_words, tails)) = compounds
             .iter()
             .find(|(word, _, _)| part == word || part.strip_suffix('s') == Some(word))
         {
@@ -2674,13 +3369,53 @@ pub(crate) fn credential_key(key: &str) -> bool {
                         | "encryption"
                         | "master"
                         | "root"
-                )
+                        // Every owner whose material is a credential
+                        // denies the benign modifier behind it,
+                        // `encrypted_public_key` and
+                        // `confidential_sort_key` included; `ssh`,
+                        // `client` and `api` keep their public keys.
+                        | "encrypted"
+                        | "sensitive"
+                        | "confidential"
+                        | "sealed"
+                        | "decryption"
+                        | "crypto"
+                        | "cipher"
+                        | "identity"
+                        | "cert"
+                        | "certificate"
+                        | "recovery"
+                        | "capability"
+                        | "entropy"
+                        | "symmetric"
+                        | "sharedaccess"
+                        | "aes"
+                        | "ec"
+                        | "dh"
+                        | "ed25519"
+                        | "ecdsa"
+                        | "gpg"
+                        | "pgp"
+                ) || part_credential(p)
             });
+            let tail: String = parts[i + 1..].concat();
             match before {
                 Some(b) if !benign(b, benign_words) || denied => return true,
-                Some(_) => {}
+                Some(b) => {
+                    if !tail.is_empty()
+                        && !benign_tail(&tail, tails)
+                        && !matches!(tail.as_str(), "value" | "values")
+                        && !(*word == "key"
+                            && b.ends_with("public")
+                            && matches!(
+                                tail.as_str(),
+                                "data" | "material" | "text" | "string" | "bytes"
+                            ))
+                    {
+                        return true;
+                    }
+                }
                 None => {
-                    let tail: String = parts[i + 1..].concat();
                     // `keys_value` carries its plural in the word
                     // itself, so the tail answers on its own.
                     if !tail.is_empty() && !benign_tail(&tail, tails) {
@@ -2722,40 +3457,19 @@ pub(crate) fn credential_key(key: &str) -> bool {
         {
             return true;
         }
-        if matches!(
-            part.as_str(),
-            "signing"
-                | "encryption"
-                | "decryption"
-                | "crypto"
-                | "encrypted"
-                | "identity"
-                | "vault"
-                | "certificate"
-                | "cert"
-                | "cipher"
-        ) && after.is_some_and(|a| {
-            matches!(
-                a,
-                "material"
-                    | "value"
-                    | "data"
-                    | "blob"
-                    | "bytes"
-                    | "string"
-                    | "text"
-                    | "file"
-                    | "der"
-                    | "pem"
-                    | "content"
-                    | "payload"
-                    | "raw"
-                    | "encoded"
-                    | "key"
-                    | "secret"
-            )
-        }) {
-            return true;
+        // An owner with anything after it that isn't known-benign,
+        // separated the same way the glued reading answers, with
+        // the short algorithms beside them.
+        if let Some(owner) = OWNERS
+            .iter()
+            .find(|owner| part == *owner || part.strip_suffix('s') == Some(owner))
+            .copied()
+            .or_else(|| matches!(part.as_str(), "ec" | "dh").then_some("crypto"))
+        {
+            let tail: String = parts[i + 1..].concat();
+            if !tail.is_empty() && !benign_owner_tail(owner, &tail) {
+                return true;
+            }
         }
     }
     // Components and the runs they came from both answer, since
@@ -2766,6 +3480,45 @@ pub(crate) fn credential_key(key: &str) -> bool {
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|r| !r.is_empty())
             .any(|r| part_credential(&r.to_ascii_lowercase()))
+}
+
+/// Whether an assignment is the Actions `id-token` permission
+/// rather than a supplied token: the hyphenated name GitHub
+/// spells, in any nesting or quoting, with `read`, `write` or
+/// `none` behind it and nothing material beside that word. The
+/// value decides, because `id_token` is an OIDC token's own name
+/// and `id-token: FAKE-…` or `id-token: write # FAKE-…` can't be
+/// told from one; a trailing comment in plain words, a comma and
+/// the next permission, or quotes around the word keep the
+/// workflow ordinary on every route that reads one.
+fn workflow_permission(key: &str, rest: &str) -> bool {
+    let key = key.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | ' '));
+    let key = key
+        .rsplit(['[', '.'])
+        .next()
+        .unwrap_or(key)
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ']' | ' '));
+    if !key.eq_ignore_ascii_case("id-token") {
+        return false;
+    }
+    let rest = rest.split(['\n', '\r']).next().unwrap_or("");
+    let mut s = trim_spacing_start(rest);
+    if let Some(r) = s.strip_prefix('=') {
+        s = trim_spacing_start(r);
+    }
+    s = strip_yaml_prefixes(s);
+    let (word, trailing) = if let Some((inner, len, _)) = quoted_run(s) {
+        (inner, &s[len..])
+    } else {
+        let end = s
+            .find(|c: char| spacing_char(c) || matches!(c, ',' | ';' | '|' | '}' | ']' | ')' | '#'))
+            .unwrap_or(s.len());
+        (&s[..end], &s[end..])
+    };
+    matches!(
+        word.trim().to_ascii_lowercase().as_str(),
+        "read" | "write" | "none"
+    ) && !strict_trailing_material(trailing)
 }
 
 /// Most percent-decoding rounds judging or redaction will do. Each
@@ -2936,7 +3689,7 @@ fn value_material_on_line(mut s: &str) -> bool {
     // opens with punctuation.
     s = trim_spacing_start(s);
     if block_scalar_indicator(s) {
-        return false;
+        return strong_shaped_trailing(s);
     }
     if let Some(rest) = s.strip_prefix('=').or_else(|| {
         s.strip_prefix('>')
@@ -2952,32 +3705,42 @@ fn value_material_on_line(mut s: &str) -> bool {
     loop {
         s = strip_yaml_prefixes(s);
         if block_scalar_indicator(s) {
-            return false;
+            return strong_shaped_trailing(s);
         }
         match empty_value_len(s) {
             Some(n) if n > 0 => s = trim_spacing_start(&s[n..]),
             _ => break,
         }
     }
-    if s.is_empty() || s.starts_with(['&', ';', ',', '|', '?', '}', ']', ')']) {
+    if s.is_empty() {
         return false;
     }
-    if s.starts_with("# ") || s == "#" || s.starts_with("// ") || s.starts_with("<!--") {
-        return false;
+    // Furniture and a comment marker are places a shaped word can
+    // stand, not the end of the question; a separator that
+    // introduces the next named field still holds nothing.
+    if s.starts_with(['&', ';', ',', '|', '?', '}', ']', ')', '#'])
+        || ["//", "/*", "<!--", "-- ", "% ", "(*"]
+            .iter()
+            .any(|m| s.starts_with(m))
+    {
+        return trailing_credential_material(s);
+    }
+    if let Some(after) = scheme_opening(s) {
+        return scheme_value_material(after, true);
     }
     if let Some(n) = variable_reference_len(s) {
-        return !trailing_furniture(&s[n..]);
+        return strict_trailing_material(&s[n..]);
     }
     if let Some((inner, len, _)) = quoted_run(s) {
         if nonmaterial_value(inner) {
-            return !trailing_furniture(&s[len..]);
+            return strict_trailing_material(&s[len..]);
         }
         return true;
     }
     if s.starts_with('<') {
         if let Some(end) = s.find('>') {
             if !s[1..end].contains('<') && !s[1..end].contains('=') {
-                return !trailing_furniture(&s[end + 1..]);
+                return strong_shaped_word(&s[1..end]) || strict_trailing_material(&s[end + 1..]);
             }
         }
     }
@@ -2987,7 +3750,7 @@ fn value_material_on_line(mut s: &str) -> bool {
         })
         .unwrap_or(s.len());
     if word_end > 0 && nonmaterial_word(&s[..word_end]) {
-        return !trailing_furniture(&s[word_end..]);
+        return strict_trailing_material(&s[word_end..]);
     }
     true
 }
@@ -3011,7 +3774,14 @@ fn named_assignment(text: &str, wanted: impl Fn(&str) -> bool) -> bool {
             && text.is_char_boundary(i)
             && !in_variable(&spans, i)
             && assignment_value_material(&text[value_at..])
-            && key_before_separator(text, i).is_some_and(|(_, key)| wanted(key))
+            && key_before_separator(text, i).is_some_and(|(_, key)| {
+                // A scheme's colon isn't an assignment, here as in
+                // the line reader: `https://api.github.com:443/…`
+                // is an address with a port.
+                !KNOWN_SCHEMES.contains(&key.to_ascii_lowercase().as_str())
+                    && wanted(key)
+                    && !workflow_permission(key, &text[value_at..])
+            })
     })
 }
 
@@ -3100,17 +3870,30 @@ pub(crate) enum Json {
 
 impl Json {
     pub(crate) fn parse(bytes: &[u8]) -> Option<Json> {
-        // The bytes answer for numbers outside the finite range
-        // before serde sees them, because which visitor a number
-        // reaches depends on features another crate in the workspace
-        // may have turned on: alone, serde reads `1e999` as infinity
-        // through `visit_f64`, while `arbitrary_precision` never
-        // sends it there at all. A body shouldn't parse in one build
-        // and refuse in another.
-        if json_number_out_of_range(bytes) {
+        Json::parse_work(bytes, &mut 0)
+    }
+
+    /// [`Json::parse`], counting the bytes the number scan
+    /// examines. Serde goes first and the scan runs only on a
+    /// document serde read whole, because the other order walked
+    /// the remainder behind every assignment on a long line
+    /// before serde rejected `{x` in a few bytes, and that square
+    /// was the whole cost of a pasted minified config. Bytes serde
+    /// won't read answer `None` either way, so nothing is lost by
+    /// asking it first.
+    fn parse_work(bytes: &[u8], work: &mut usize) -> Option<Json> {
+        let value = serde_json::from_slice(bytes).ok()?;
+        // The bytes still answer for numbers outside the finite
+        // range, because which visitor a number reaches depends on
+        // features another crate in the workspace may have turned
+        // on: alone, serde reads `1e999` as infinity through
+        // `visit_f64`, while `arbitrary_precision` never sends it
+        // there at all. A body shouldn't parse in one build and
+        // refuse in another.
+        if json_number_out_of_range_work(bytes, work) {
             return None;
         }
-        serde_json::from_slice(bytes).ok()
+        Some(value)
     }
 
     /// Every string under this value, duplicates included.
@@ -3150,7 +3933,8 @@ impl Json {
 /// included, and `1e-999` and `0e999` are finite values that happen
 /// to be zero. A token that isn't a number at all is serde's to
 /// refuse, so this scan only answers for well-formed ones.
-fn json_number_out_of_range(bytes: &[u8]) -> bool {
+fn json_number_out_of_range_work(bytes: &[u8], work: &mut usize) -> bool {
+    *work += bytes.len();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -3209,8 +3993,9 @@ impl<'de> serde::Deserialize<'de> for Json {
                 Ok(Json::Number)
             }
             fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
-                // The byte scan in `parse` already refused every
-                // number outside the finite range.
+                // The byte scan in `parse` answers for numbers
+                // outside the finite range, once serde has read
+                // the document whole.
                 Ok(Json::Number)
             }
             fn visit_str<E>(self, v: &str) -> Result<Json, E> {
@@ -3252,10 +4037,20 @@ impl<'de> serde::Deserialize<'de> for Json {
 /// only the furniture matters here and a string's contents don't.
 /// An unmarked spelling is recognised by where its zero bytes stand,
 /// which is the only thing that distinguishes it from prose that
-/// happens to hold a NUL, and the first unit has to be ASCII either
-/// way because a document opens with spacing, a comment or a bracket.
+/// happens to hold a NUL, and the first unit has to be ASCII (or a
+/// non-breaking space, which keeps the same zeroes) either way
+/// because a document opens with spacing, a comment or a bracket. A
+/// first unit outside that — a letter, a zero-width space — isn't
+/// recognised unmarked, which is the stated limit; the content
+/// guard still decodes the escapes in such bytes where it can see
+/// the wide pattern in the units behind the first.
 fn json_structure_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let ascii = |b: u8| matches!(b, b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | 0x20..=0x7e);
+    let ascii = |b: u8| {
+        matches!(
+            b,
+            b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | 0x20..=0x7e | 0xa0
+        )
+    };
     let decode = |units: &[u8], width: usize, little: bool| -> Vec<u8> {
         units
             .chunks(width)
@@ -3267,7 +4062,10 @@ fn json_structure_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
                 }
                 match scalar {
                     0..=0x7f => scalar as u8,
-                    0xfeff => b' ',
+                    // Spacing stays spacing, so a mark or a
+                    // non-breaking space in front of a document
+                    // doesn't settle the question by accident.
+                    0xfeff | 0x00a0 | 0x1680 | 0x2000..=0x200b | 0x202f | 0x205f | 0x3000 => b' ',
                     _ => b'?',
                 }
             })
@@ -3301,6 +4099,561 @@ fn json_structure_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     bytes.into()
 }
 
+/// How a loose reading can stop. There is no "malformed" answer
+/// any more, on purpose: the old reader had one for punctuation
+/// where a separator belongs, and it refused `[2024-01-01] ERROR
+/// …`, `[10:30] …`, `[1.2.3] …` and `[::1] …` as broken JSON,
+/// which are as canonical an issue opener as the footnote was.
+/// Punctuation inside a bracket isn't document furniture. Either
+/// every token in the container fits the loose grammar below, or
+/// some token in it is prose, and prose anywhere in the container
+/// makes the whole thing prose however the tokens are ordered.
+#[derive(Clone, Copy, PartialEq)]
+enum LooseFail {
+    /// The text ran out inside a container, a string or a comment.
+    Incomplete,
+    /// A bare word, an ellipsis, or punctuation prose makes.
+    Prose,
+}
+
+/// One loose reading, moving only forwards through the bytes, so
+/// the work it does is the distance it travelled.
+struct Loose<'a> {
+    b: &'a [u8],
+    i: usize,
+    /// A double-quoted key with its separator, somewhere inside.
+    double_quoted_key: bool,
+    /// A `//` or `/* … */` comment inside the container.
+    comment_inside: bool,
+    /// A comma with the close behind it.
+    trailing_comma: bool,
+    /// Two items with nothing but spacing (or a quote) between them.
+    missing_comma: bool,
+    /// A quoted key with its separator or its value missing.
+    missing_piece: bool,
+}
+
+impl<'a> Loose<'a> {
+    fn new(b: &'a [u8]) -> Loose<'a> {
+        Loose {
+            b,
+            i: 0,
+            double_quoted_key: false,
+            comment_inside: false,
+            trailing_comma: false,
+            missing_comma: false,
+            missing_piece: false,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    /// Whether real document furniture stood inside the container.
+    /// This is the whole list, and a key counts here only when it's
+    /// double-quoted: `{'a': 1} is the dict it printed`, `{a: 1} is
+    /// the object in the console`, `{count: 2} was in the config`
+    /// and `{3:2} aspect ratio` are things people write in a
+    /// sentence, while `{"a":1} is what came back` keeps paying the
+    /// stated price. Numbers, single quotes, hex and `NaN` aren't
+    /// furniture on their own either.
+    fn furniture(&self) -> bool {
+        self.double_quoted_key
+            || self.comment_inside
+            || self.trailing_comma
+            || self.missing_comma
+            || self.missing_piece
+    }
+
+    /// Spacing in every spelling the readers know, saying whether
+    /// any stood here. The vertical tab counts, which it didn't
+    /// before even though `trim_ascii_start` had already taken it
+    /// off in the same function, and so do a byte-order mark and
+    /// the Unicode spaces, in UTF-8 and as the single byte a wide
+    /// reading leaves behind.
+    fn spacing(&mut self) -> bool {
+        let start = self.i;
+        loop {
+            let rest = &self.b[self.i..];
+            if rest
+                .first()
+                .is_some_and(|b| matches!(b, b' ' | 0x09..=0x0d | 0xa0))
+            {
+                self.i += 1;
+            } else if rest.starts_with(&[0xef, 0xbb, 0xbf])
+                || rest.starts_with(&[0xe3, 0x80, 0x80])
+                || (rest.len() >= 3
+                    && rest[0] == 0xe2
+                    && rest[1] == 0x80
+                    && matches!(rest[2], 0x80..=0x8b | 0xaf))
+                || (rest.len() >= 3 && rest[0] == 0xe2 && rest[1] == 0x81 && rest[2] == 0x9f)
+                || (rest.len() >= 3 && rest[0] == 0xe1 && rest[1] == 0x9a && rest[2] == 0x80)
+            {
+                self.i += 3;
+            } else if rest.starts_with(&[0xc2, 0xa0]) {
+                self.i += 2;
+            } else {
+                return self.i > start;
+            }
+        }
+    }
+
+    fn line_comment(&mut self) {
+        while self.peek().is_some_and(|b| b != b'\n') {
+            self.i += 1;
+        }
+    }
+
+    /// A `/* … */` or `<!-- … -->` comment at the cursor.
+    fn block_comment(&mut self, opening: &[u8], closing: &[u8]) -> Result<(), LooseFail> {
+        self.i += opening.len();
+        loop {
+            if self.i >= self.b.len() {
+                return Err(LooseFail::Incomplete);
+            }
+            if self.b[self.i..].starts_with(closing) {
+                self.i += closing.len();
+                return Ok(());
+            }
+            self.i += 1;
+        }
+    }
+
+    /// Spacing and the comments a document can hold inside itself,
+    /// saying whether anything stood here. A `#` isn't one of
+    /// them, because `[#123] fixed it` opens far too many issues.
+    fn skip_inside(&mut self) -> Result<bool, LooseFail> {
+        let start = self.i;
+        loop {
+            self.spacing();
+            if self.b[self.i..].starts_with(b"//") {
+                self.comment_inside = true;
+                self.line_comment();
+            } else if self.b[self.i..].starts_with(b"/*") {
+                self.comment_inside = true;
+                self.block_comment(b"/*", b"*/")?;
+            } else {
+                return Ok(self.i > start);
+            }
+        }
+    }
+
+    /// Spacing and comments in front of (or between) documents.
+    /// The config comments count beside the JSON5 ones now: a `#`
+    /// line in front of a payload used to run where the same body
+    /// behind `//` refused, although the help names `#`-style
+    /// comments elsewhere. `--` needs spacing behind it, so a YAML
+    /// document mark keeps its own meaning. A `#` line or an HTML
+    /// comment with a blank line behind it stops the skip, though,
+    /// because that's a Markdown heading or an issue template's
+    /// instructions with a snippet under it rather than a comment
+    /// on the document, and clean JSON under a heading is an
+    /// ordinary issue. The escapes in such a snippet still answer
+    /// to the content guard wherever they stand.
+    fn skip_prefix(&mut self) -> Result<(), LooseFail> {
+        let blank_line_ahead = |bytes: &[u8]| {
+            let mut newlines = 0;
+            for &b in bytes {
+                match b {
+                    b'\n' => {
+                        newlines += 1;
+                        if newlines >= 2 {
+                            return true;
+                        }
+                    }
+                    b' ' | 0x09 | 0x0b..=0x0d => {}
+                    _ => return false,
+                }
+            }
+            false
+        };
+        loop {
+            self.spacing();
+            let rest = &self.b[self.i..];
+            if rest.starts_with(b"//") || rest.starts_with(b";") {
+                self.line_comment();
+            } else if rest.starts_with(b"#") {
+                self.line_comment();
+                if blank_line_ahead(&self.b[self.i..]) {
+                    return Ok(());
+                }
+            } else if rest.starts_with(b"/*") {
+                self.block_comment(b"/*", b"*/")?;
+            } else if rest.starts_with(b"<!--") {
+                self.block_comment(b"<!--", b"-->")?;
+                if blank_line_ahead(&self.b[self.i..]) {
+                    return Ok(());
+                }
+            } else if rest.starts_with(b"--")
+                && rest.get(2).is_none_or(|b| matches!(b, b' ' | 0x09..=0x0d))
+            {
+                self.line_comment();
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn string(&mut self) -> Result<u8, LooseFail> {
+        let quote = self.peek().unwrap_or(b'"');
+        self.i += 1;
+        while let Some(b) = self.peek() {
+            match b {
+                b'\\' => self.i += 2,
+                b'\n' | b'\r' if quote != b'`' => return Err(LooseFail::Prose),
+                b if b == quote => {
+                    self.i += 1;
+                    return Ok(quote);
+                }
+                _ => self.i += 1,
+            }
+        }
+        // An unterminated single quote or backtick is an apostrophe
+        // or a code span (`{'tis the season}`), wherever it stands;
+        // only a double-quoted string running out of text is a
+        // document nobody finished.
+        if quote == b'"' {
+            Err(LooseFail::Incomplete)
+        } else {
+            Err(LooseFail::Prose)
+        }
+    }
+
+    fn ident(&mut self) -> Option<&[u8]> {
+        let start = self.i;
+        if !self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
+        {
+            return None;
+        }
+        while self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        {
+            self.i += 1;
+        }
+        Some(&self.b[start..self.i])
+    }
+
+    fn number(&mut self) -> Result<(), LooseFail> {
+        if matches!(self.peek(), Some(b'+' | b'-')) {
+            self.i += 1;
+        }
+        if self.b[self.i..].starts_with(b"Infinity") {
+            self.i += 8;
+            return Ok(());
+        }
+        if self.b[self.i..].starts_with(b"NaN") {
+            self.i += 3;
+            return Ok(());
+        }
+        if self.b[self.i..].starts_with(b"0x") || self.b[self.i..].starts_with(b"0X") {
+            self.i += 2;
+            let digits = self.i;
+            while self.peek().is_some_and(|b| b.is_ascii_hexdigit()) {
+                self.i += 1;
+            }
+            return if self.i > digits {
+                Ok(())
+            } else {
+                Err(LooseFail::Prose)
+            };
+        }
+        let mut digits = false;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            digits = true;
+            self.i += 1;
+        }
+        // Only one dot belongs to the number, which is what leaves
+        // `[1.2.3]` and `[192.168.1.1]` with punctuation behind
+        // theirs rather than a second value.
+        if self.peek() == Some(b'.') {
+            let dot = self.i;
+            self.i += 1;
+            let mut fraction = false;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                fraction = true;
+                self.i += 1;
+            }
+            if !digits && !fraction {
+                self.i = dot;
+            } else {
+                digits = true;
+            }
+        }
+        if !digits {
+            return Err(LooseFail::Prose);
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            let save = self.i;
+            self.i += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.i += 1;
+                }
+            } else {
+                self.i = save;
+            }
+        }
+        Ok(())
+    }
+
+    /// One value that isn't a container.
+    fn scalar(&mut self) -> Result<(), LooseFail> {
+        match self.peek() {
+            None => Err(LooseFail::Incomplete),
+            Some(b'"' | b'\'' | b'`') => self.string().map(|_| ()),
+            Some(b'-' | b'+' | b'.' | b'0'..=b'9') => self.number(),
+            Some(b) if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') => {
+                match self.ident() {
+                    Some(b"true" | b"false" | b"null" | b"NaN" | b"Infinity" | b"undefined") => {
+                        Ok(())
+                    }
+                    // A bare word is prose, or a YAML flow value.
+                    _ => Err(LooseFail::Prose),
+                }
+            }
+            Some(_) => Err(LooseFail::Prose),
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<(), LooseFail> {
+        self.skip_inside()?;
+        if depth > 100 {
+            return Err(LooseFail::Incomplete);
+        }
+        match self.peek() {
+            None => Err(LooseFail::Incomplete),
+            Some(b'{') => self.object(depth + 1),
+            Some(b'[') => self.array(depth + 1),
+            _ => self.scalar(),
+        }
+    }
+
+    /// What follows one entry or element: a comma, the close, a
+    /// missing comma, or the end. A missing comma needs spacing in
+    /// front of the next plain value, or a quote or a bracket
+    /// opening it, because `[3-1]`, `[1+2]`, `[1.2.3]` and
+    /// `[2024-01-01]` all hold a second number-shaped run tight
+    /// against the first and none of them is a document somebody
+    /// got wrong. Everything else standing there — a bare word, a
+    /// semicolon, a percent, a slash, a colon — is prose.
+    fn after_item(&mut self, close: u8, object: bool) -> Result<Option<bool>, LooseFail> {
+        let separated = self.skip_inside()?;
+        match self.peek() {
+            None => Err(LooseFail::Incomplete),
+            Some(b',') => {
+                self.i += 1;
+                Ok(Some(true))
+            }
+            Some(b) if b == close => {
+                self.i += 1;
+                Ok(None)
+            }
+            Some(b) => {
+                let quoted = matches!(b, b'"' | b'\'' | b'`');
+                let starts = if object {
+                    quoted || key_byte(b)
+                } else {
+                    quoted
+                        || matches!(b, b'{' | b'[' | b'-' | b'+' | b'.' | b'0'..=b'9')
+                        || b.is_ascii_alphabetic()
+                        || matches!(b, b'_' | b'$')
+                };
+                let adjacent = quoted || (!object && matches!(b, b'{' | b'['));
+                if starts && (separated || adjacent) {
+                    self.missing_comma = true;
+                    Ok(Some(false))
+                } else {
+                    Err(LooseFail::Prose)
+                }
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<(), LooseFail> {
+        self.i += 1;
+        let mut pending_comma = false;
+        loop {
+            self.skip_inside()?;
+            match self.peek() {
+                None => return Err(LooseFail::Incomplete),
+                Some(b'}') => {
+                    self.trailing_comma |= pending_comma;
+                    self.i += 1;
+                    return Ok(());
+                }
+                // `{,}` and a doubled comma are punctuation, and
+                // punctuation isn't furniture.
+                Some(b',') => return Err(LooseFail::Prose),
+                _ => {}
+            }
+            let quoted = if matches!(self.peek(), Some(b'"' | b'\'' | b'`')) {
+                Some(self.string()?)
+            } else {
+                // One key run, however it's joined: `count`,
+                // `data-x`, `my.key`, `a/b`, `@type`, `a@b.com`,
+                // `2024-01-01`, `3`, and any non-ASCII spelling.
+                // Splitting it at the hyphen used to stop the
+                // reading before the colon, so `{data-x: "…"}`
+                // wasn't a mapping to this reader at all.
+                let start = self.i;
+                while self.peek().is_some_and(key_byte) {
+                    self.i += 1;
+                }
+                if self.i == start
+                    || !self.b[start..self.i]
+                        .iter()
+                        .any(|b| b.is_ascii_alphanumeric() || *b >= 0x80)
+                {
+                    return Err(LooseFail::Prose);
+                }
+                None
+            };
+            self.skip_inside()?;
+            let separator = match self.peek() {
+                Some(b':') => {
+                    self.i += 1;
+                    true
+                }
+                Some(b'=') => {
+                    self.i += 1;
+                    if self.peek() == Some(b'>') {
+                        self.i += 1;
+                    }
+                    true
+                }
+                None => return Err(LooseFail::Incomplete),
+                Some(_) => false,
+            };
+            if !separator {
+                // `{"a" 1}` lost its colon; `{viewer {login}}`,
+                // `{owner}/{repo}` and a set such as `{"a", "b"}`
+                // never had one.
+                if quoted.is_some()
+                    && self.peek().is_some_and(|b| {
+                        matches!(
+                            b,
+                            b'{' | b'[' | b'"' | b'\'' | b'`' | b'-' | b'+' | b'.' | b'0'..=b'9'
+                        ) || b.is_ascii_alphabetic()
+                    })
+                {
+                    self.missing_piece = true;
+                    self.value(depth)?;
+                } else {
+                    return Err(LooseFail::Prose);
+                }
+            } else {
+                self.double_quoted_key |= quoted == Some(b'"');
+                self.skip_inside()?;
+                match self.peek() {
+                    None => return Err(LooseFail::Incomplete),
+                    // A double-quoted key with nothing behind it
+                    // is a document somebody got wrong, while
+                    // `{a:}` is a YAML null and reads as config.
+                    Some(b'}' | b',') if quoted == Some(b'"') => {
+                        self.missing_piece = true;
+                    }
+                    Some(b'}' | b',') => return Err(LooseFail::Prose),
+                    // A bare word or an ellipsis behind the
+                    // separator makes the mapping prose or config,
+                    // wherever in the mapping it stands. The old
+                    // reader returned at the first bare word only
+                    // when no JSON value had come before it, so
+                    // order decided whether a mapping counted at
+                    // all; the content guard inspects the strings
+                    // in either order now, and this reader doesn't
+                    // have to claim the mapping to get that done.
+                    _ => self.value(depth)?,
+                }
+            }
+            match self.after_item(b'}', true)? {
+                None => return Ok(()),
+                Some(comma) => pending_comma = comma,
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<(), LooseFail> {
+        self.i += 1;
+        let mut pending_comma = false;
+        loop {
+            self.skip_inside()?;
+            match self.peek() {
+                None => return Err(LooseFail::Incomplete),
+                Some(b']') => {
+                    self.trailing_comma |= pending_comma;
+                    self.i += 1;
+                    return Ok(());
+                }
+                Some(b',') => return Err(LooseFail::Prose),
+                _ => {}
+            }
+            self.value(depth)?;
+            match self.after_item(b']', false)? {
+                None => return Ok(()),
+                Some(comma) => pending_comma = comma,
+            }
+        }
+    }
+
+    /// Whether everything from here to the end is documents and
+    /// comments: the whole input, NDJSON, or a second document of
+    /// any shape, a scalar included. Prose anywhere in it answers
+    /// no, which is what keeps `[1] [2] both papers agree` and
+    /// `[1] 2 things went wrong` sentences while `[1]\n[2]\n` and
+    /// `[1]\n2\n` stay the NDJSON they are.
+    fn rest_is_documents(&mut self) -> bool {
+        loop {
+            if self.skip_prefix().is_err() {
+                // A comment nobody closed, behind a document that
+                // already closed: nothing readable follows it.
+                return true;
+            }
+            match self.peek() {
+                None => return true,
+                Some(b'{' | b'[') => match self.value(0) {
+                    Ok(()) => {}
+                    Err(LooseFail::Incomplete) => return true,
+                    Err(LooseFail::Prose) => return false,
+                },
+                Some(_) => {
+                    if self.scalar().is_err() {
+                        return false;
+                    }
+                    // A scalar has to end where a document can end,
+                    // or `2024-01-01` behind a container would read
+                    // as three numbers.
+                    match self.peek() {
+                        None => return true,
+                        Some(b)
+                            if matches!(b, b' ' | 0x09..=0x0d | 0xa0 | b'{' | b'[')
+                                || self.b[self.i..].starts_with(b"//")
+                                || self.b[self.i..].starts_with(b"/*")
+                                || self.b[self.i..].starts_with(b"<!--")
+                                || matches!(b, b'#' | b';')
+                                || self.b[self.i..].starts_with(&[0xef, 0xbb, 0xbf])
+                                || self.b[self.i..].starts_with(&[0xc2, 0xa0]) => {}
+                        Some(_) => return false,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One byte a mapping key can hold unquoted.
+fn key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(b, b'_' | b'$' | b'-' | b'.' | b'/' | b'@' | b'+')
+        || b >= 0x80
+}
+
 /// Whether bytes hold a JSON object or array, or something that was
 /// plainly meant to be one, whatever follows it.
 ///
@@ -3316,357 +4669,267 @@ fn json_structure_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// signed numbers, `=` or `=>` where a colon belongs — and asks what
 /// the reading found.
 ///
-/// The answer turns on furniture and on where the container ends. A
-/// whole input that reads as one container, or runs out in the
-/// middle of one, is a document however plain its contents are, so
-/// `[NaN]`, `[1,2,]` and `[1` count. Document furniture counts
-/// wherever the text goes after it, so `{"a":1} is what came back`
-/// and a second document both refuse; that's the stated price for
-/// catching trailing junk, and it's paid only where a key and its
-/// separator, a comment inside the container, a trailing comma or a
-/// missing comma say somebody meant JSON. A complete container with
-/// none of that, closing into prose, is prose: a footnote, a year, a
-/// checkbox, `["quoted"] and then…`, `[NaN] is what it returned`. A
-/// bare word where a value belongs is prose or a YAML flow mapping
-/// rather than JSON, which is what keeps `{name: x, count: 2}`,
-/// `{ viewer { login } }` and `{'tis the season}` running for the
-/// readers that do understand them.
+/// The reading now answers prose for any token the loose grammar
+/// can't hold, wherever that token stands, because the previous
+/// version of it called punctuation malformed and let furniture
+/// seen earlier outvote a bare word seen later. A log date, a time, a
+/// version, an address, a percent, a fraction, `[#123]`, `[?]`,
+/// `{"key": ...} is the shape we send` and a bare-word flow mapping
+/// in either order all stay the prose or config they are.
+///
+/// What counts as a document turns on furniture and on where the
+/// container ends. A whole input that reads as containers, scalars
+/// and comments, or runs out in the middle of one, is a document
+/// however plain its contents are, so `[NaN]`, `[1,2,]`, `{count: 2}`,
+/// `{data-x: 1}`, NDJSON and `[1` count. Real furniture — a
+/// double-quoted key with its separator, a comment inside, a
+/// trailing or missing comma, a quoted key with a piece missing —
+/// counts wherever the text goes afterward, so `{"a":1} is what came
+/// back` and `[{"a":1}] is what came back` refuse; that's the stated
+/// price for catching trailing junk, and it's the only price prose
+/// pays here. A complete container with none of that, closing into
+/// prose, is prose: a footnote, a year, a checkbox, `["quoted"] and
+/// then…`, `{'a': 1} is the dict it printed`, `{3:2} aspect ratio`.
+///
+/// A prose answer here doesn't mean nobody inspected the body. The
+/// content guard decodes the escapes in a source wherever they
+/// stand and judges the numbers in an opening container, so an
+/// escaped run behind a trailing word refuses for what it is rather
+/// than needing this reader to claim the container around it.
 ///
 /// The question is asked on bytes, because a mark, a UTF-16 or
 /// UTF-32 spelling with or without one, and invalid UTF-8 beside
 /// the token are exactly the cases a text reading turns into clean
 /// prose. Depth and out-of-range numbers still look like JSON here,
 /// which is the point: [`uninspectable_json`] decides what an
-/// unparseable one means.
+/// unparseable one means. The reading moves only forwards and never
+/// copies ordinary bytes, and it no longer asks serde first, since
+/// a valid document fits the loose grammar by construction and the
+/// parse attempt walked the remainder behind every assignment on a
+/// long line.
 pub(crate) fn looks_like_json(bytes: &[u8]) -> bool {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Fail {
-        /// The text ran out inside a container.
-        Incomplete,
-        /// A bare word, or a shape prose makes.
-        Prose,
-        /// Punctuation or a second value where a separator belongs:
-        /// a document somebody got wrong, not a sentence.
-        Malformed,
-    }
-    struct Loose<'a> {
-        b: &'a [u8],
-        i: usize,
-        strong: bool,
-        attempted: bool,
-    }
-    impl Loose<'_> {
-        fn peek(&self) -> Option<u8> {
-            self.b.get(self.i).copied()
-        }
-        fn skip(&mut self, inside: bool) -> Result<(), Fail> {
-            loop {
-                while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
-                    self.i += 1;
-                }
-                if self.b[self.i..].starts_with(&[0xef, 0xbb, 0xbf]) {
-                    self.i += 3;
-                    continue;
-                }
-                if self.b[self.i..].starts_with(b"//") {
-                    self.attempted |= inside;
-                    while self.peek().is_some_and(|b| b != b'\n') {
-                        self.i += 1;
-                    }
-                    continue;
-                }
-                if self.b[self.i..].starts_with(b"/*") {
-                    self.attempted |= inside;
-                    match self.b[self.i + 2..].windows(2).position(|w| w == b"*/") {
-                        Some(at) => self.i += 2 + at + 2,
-                        None => return Err(Fail::Incomplete),
-                    }
-                    continue;
-                }
-                return Ok(());
-            }
-        }
-        fn string(&mut self) -> Result<(), Fail> {
-            let quote = self.peek().unwrap_or(b'"');
-            self.i += 1;
-            while let Some(b) = self.peek() {
-                match b {
-                    b'\\' => self.i += 2,
-                    b'\n' | b'\r' if quote != b'`' => return Err(Fail::Prose),
-                    b if b == quote => {
-                        self.i += 1;
-                        return Ok(());
-                    }
-                    _ => self.i += 1,
-                }
-            }
-            // An unterminated single quote with no furniture behind
-            // it is an apostrophe (`{'tis the season}`).
-            if quote == b'\'' && !self.strong {
-                Err(Fail::Prose)
-            } else {
-                Err(Fail::Incomplete)
-            }
-        }
-        fn ident(&mut self) -> Option<&[u8]> {
-            let start = self.i;
-            if !self
-                .peek()
-                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
-            {
-                return None;
-            }
-            while self
-                .peek()
-                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
-            {
-                self.i += 1;
-            }
-            Some(&self.b[start..self.i])
-        }
-        fn number(&mut self) -> Result<(), Fail> {
-            let start = self.i;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.i += 1;
-            }
-            if self.b[self.i..].starts_with(b"Infinity") {
-                self.i += 8;
-                return Ok(());
-            }
-            if self.b[self.i..].starts_with(b"NaN") {
-                self.i += 3;
-                return Ok(());
-            }
-            if self.b[self.i..].starts_with(b"0x") || self.b[self.i..].starts_with(b"0X") {
-                self.i += 2;
-                while self.peek().is_some_and(|b| b.is_ascii_hexdigit()) {
-                    self.i += 1;
-                }
-                return if self.i > start + 2 {
-                    Ok(())
-                } else {
-                    Err(Fail::Malformed)
-                };
-            }
-            let mut digits = false;
-            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                digits = true;
-                self.i += 1;
-            }
-            if self.peek() == Some(b'.') {
-                self.i += 1;
-                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    digits = true;
-                    self.i += 1;
-                }
-            }
-            if !digits {
-                return Err(Fail::Prose);
-            }
-            if matches!(self.peek(), Some(b'e' | b'E')) {
-                let save = self.i;
-                self.i += 1;
-                if matches!(self.peek(), Some(b'+' | b'-')) {
-                    self.i += 1;
-                }
-                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                        self.i += 1;
-                    }
-                } else {
-                    self.i = save;
-                }
-            }
-            Ok(())
-        }
-        fn value_start(&self) -> bool {
-            matches!(
-                self.peek(),
-                Some(b'{' | b'[' | b'"' | b'\'' | b'`' | b'-' | b'+' | b'.' | b'0'..=b'9')
-            )
-        }
-        fn value(&mut self, depth: usize) -> Result<(), Fail> {
-            self.skip(true)?;
-            if depth > 100 {
-                self.attempted = true;
-                return Err(Fail::Incomplete);
-            }
-            match self.peek() {
-                None => Err(Fail::Incomplete),
-                Some(b'{') => self.object(depth + 1),
-                Some(b'[') => self.array(depth + 1),
-                Some(b'"' | b'\'' | b'`') => self.string(),
-                Some(b'-' | b'+' | b'.' | b'0'..=b'9') => self.number(),
-                Some(b) if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') => {
-                    match self.ident() {
-                        Some(
-                            b"true" | b"false" | b"null" | b"NaN" | b"Infinity" | b"undefined",
-                        ) => Ok(()),
-                        // A bare word is prose, or a YAML flow value.
-                        _ => Err(Fail::Prose),
-                    }
-                }
-                Some(_) => Err(Fail::Malformed),
-            }
-        }
-        /// What follows one entry or element: a comma, the close, or
-        /// the end. A bare word there makes the container prose
-        /// (`[true story]`), while another value or a semicolon makes
-        /// it a document with its comma missing.
-        fn after_item(&mut self, close: u8) -> Result<bool, Fail> {
-            self.skip(true)?;
-            match self.peek() {
-                None => Err(Fail::Incomplete),
-                Some(b',') => {
-                    self.i += 1;
-                    Ok(true)
-                }
-                Some(b) if b == close => {
-                    self.i += 1;
-                    Ok(false)
-                }
-                Some(b) if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') => Err(Fail::Prose),
-                Some(_) => Err(Fail::Malformed),
-            }
-        }
-        fn object(&mut self, depth: usize) -> Result<(), Fail> {
-            self.i += 1;
-            let mut after_comma = false;
-            loop {
-                self.skip(true)?;
-                match self.peek() {
-                    None => return Err(Fail::Incomplete),
-                    Some(b'}') => {
-                        self.attempted |= after_comma;
-                        self.i += 1;
-                        return Ok(());
-                    }
-                    // `{,}` has the furniture `[,]` does.
-                    Some(b',') => return Err(Fail::Malformed),
-                    _ => {}
-                }
-                let quoted = matches!(self.peek(), Some(b'"' | b'\'' | b'`'));
-                if quoted {
-                    self.string()?;
-                } else if self
-                    .peek()
-                    .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+'))
-                {
-                    self.number()?;
-                } else if self.ident().is_none() {
-                    return Err(if self.strong {
-                        Fail::Malformed
-                    } else {
-                        Fail::Prose
-                    });
-                }
-                self.skip(true)?;
-                match self.peek() {
-                    None => return Err(Fail::Incomplete),
-                    Some(b':') => self.i += 1,
-                    Some(b'=') => {
-                        self.i += 1;
-                        if self.peek() == Some(b'>') {
-                            self.i += 1;
-                        }
-                    }
-                    // `{"a" 1}` lost its colon; `{viewer {login}}`
-                    // and `{owner}` never had one.
-                    Some(_) if quoted && self.value_start() => return Err(Fail::Malformed),
-                    Some(_) => return Err(Fail::Prose),
-                }
-                self.skip(true)?;
-                match self.peek() {
-                    None => {
-                        self.strong = true;
-                        return Err(Fail::Incomplete);
-                    }
-                    Some(b'}' | b',') => {
-                        self.strong = true;
-                        return Err(Fail::Malformed);
-                    }
-                    _ => {}
-                }
-                // Furniture only counts once a JSON value stands
-                // behind the separator, or a YAML flow mapping with
-                // a quoted key would refuse as uninspectable JSON.
-                let save = self.i;
-                if self
-                    .peek()
-                    .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
-                {
-                    let bare = !matches!(
-                        self.ident(),
-                        Some(b"true" | b"false" | b"null" | b"NaN" | b"Infinity" | b"undefined")
-                    );
-                    self.i = save;
-                    if bare {
-                        return Err(Fail::Prose);
-                    }
-                }
-                self.strong = true;
-                self.value(depth)?;
-                after_comma = self.after_item(b'}')?;
-                if !after_comma {
-                    return Ok(());
-                }
-            }
-        }
-        fn array(&mut self, depth: usize) -> Result<(), Fail> {
-            self.i += 1;
-            let mut after_comma = false;
-            loop {
-                self.skip(true)?;
-                match self.peek() {
-                    None => return Err(Fail::Incomplete),
-                    Some(b']') => {
-                        self.attempted |= after_comma;
-                        self.i += 1;
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-                self.value(depth)?;
-                after_comma = self.after_item(b']')?;
-                if !after_comma {
-                    return Ok(());
-                }
-            }
-        }
-    }
-    // Valid JSON is a document whatever its furniture, since the
-    // caller reads its strings; shape only has to answer for the
-    // text that doesn't parse.
-    let trimmed = bytes.trim_ascii_start();
-    if matches!(trimmed.first(), Some(b'{' | b'[')) && Json::parse(bytes).is_some() {
-        return true;
-    }
+    looks_like_json_work(bytes, &mut 0)
+}
+
+/// [`looks_like_json`], counting examined bytes. The loose reading
+/// only moves forwards, so its distance is its work, plus the copy
+/// a wide spelling needs; a test can hold a long line of assignments
+/// to a multiple of its own length without a clock.
+fn looks_like_json_work(bytes: &[u8], work: &mut usize) -> bool {
     let structure = json_structure_bytes(bytes);
-    let mut loose = Loose {
-        b: &structure,
-        i: 0,
-        strong: false,
-        attempted: false,
+    if matches!(structure, std::borrow::Cow::Owned(_)) {
+        *work += structure.len();
+    }
+    let mut loose = Loose::new(&structure);
+    let answer = if loose.skip_prefix().is_err() || !matches!(loose.peek(), Some(b'{' | b'[')) {
+        false
+    } else {
+        match loose.value(0) {
+            Ok(()) => {
+                // The first container's furniture alone decides a
+                // prose tail, so a citation in front of a quoted
+                // object doesn't inherit the object's price.
+                let furniture = loose.furniture();
+                loose.rest_is_documents() || furniture
+            }
+            Err(LooseFail::Incomplete) => true,
+            Err(LooseFail::Prose) => false,
+        }
     };
-    if loose.skip(false).is_err() || !matches!(loose.peek(), Some(b'{' | b'[')) {
+    *work += loose.i.min(structure.len());
+    answer
+}
+
+/// One number token at `at`, as the byte after it and whether the
+/// finite range can't hold it. Hex answers beside decimal, and a
+/// token that isn't a number answers `None`.
+fn number_token(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
+    let mut i = at;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    if bytes[i..].starts_with(b"0x") || bytes[i..].starts_with(b"0X") {
+        i += 2;
+        let start = i;
+        let mut value = 0f64;
+        while let Some(b) = bytes.get(i).copied().filter(u8::is_ascii_hexdigit) {
+            value = value * 16.0 + f64::from((b as char).to_digit(16)?);
+            i += 1;
+        }
+        return (i > start).then_some((i, !value.is_finite()));
+    }
+    let mut digits = false;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        digits = true;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        let dot = i;
+        i += 1;
+        let mut fraction = false;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            fraction = true;
+            i += 1;
+        }
+        if !digits && !fraction {
+            i = dot;
+        } else {
+            digits = true;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let save = i;
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        } else {
+            i = save;
+        }
+    }
+    let out = std::str::from_utf8(&bytes[at..i])
+        .ok()
+        .and_then(|t| t.parse::<f64>().ok())
+        .is_some_and(|v| !v.is_finite());
+    Some((i, out))
+}
+
+/// The byte after a quoted run at `at`, when the quote closes on
+/// the same line (or at all, for a backtick). An apostrophe in
+/// `don't` and a string nobody closed answer `None`, so the caller
+/// can read the rest of the container instead of stopping there.
+fn closed_string_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let quote = *bytes.get(at)?;
+    let mut i = at + 1;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\\' => i += 2,
+            b'\n' | b'\r' if quote != b'`' => return None,
+            b if b == quote => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Whether an opening container holds a number outside the finite
+/// range, wherever the number stands in it and whatever follows
+/// the container.
+///
+/// Shape alone can't answer this, because `[1e999] is what it
+/// returned`, `[x, 1e999]` and `{"a": x, "b": 1e999}` are prose or
+/// config to the shape reader and the number still travelled. So
+/// this walks the first container by its brackets alone — strings
+/// and comments respected, so a string's contents stay a string —
+/// and judges every number token it can plainly see. A number in a
+/// sentence doesn't count, because the source has to open as a
+/// container, comments and spacing in front of it aside; a fenced
+/// example and `the value 1e999 overflowed` stay prose.
+pub(crate) fn opening_container_number_out_of_range(bytes: &[u8]) -> bool {
+    let structure = json_structure_bytes(bytes);
+    let mut loose = Loose::new(&structure);
+    if loose.skip_prefix().is_err() || !matches!(loose.peek(), Some(b'{' | b'[')) {
         return false;
     }
-    match loose.value(0) {
-        Ok(()) => {
-            if loose.skip(false).is_err() {
-                return true;
+    let bytes: &[u8] = &structure;
+    let mut i = loose.i;
+    let mut stack: Vec<u8> = Vec::new();
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' | b'\'' | b'`' => {
+                i = closed_string_end(bytes, i).unwrap_or(i + 1);
             }
-            // The whole input, a second document, or furniture with
-            // anything after it. A plain container closing into
-            // prose is the footnote case.
-            loose.peek().is_none()
-                || loose.strong
-                || loose.attempted
-                || matches!(loose.peek(), Some(b'{' | b'['))
+            b'/' if bytes[i..].starts_with(b"//") => {
+                while bytes.get(i).is_some_and(|b| *b != b'\n') {
+                    i += 1;
+                }
+            }
+            b'/' if bytes[i..].starts_with(b"/*") => {
+                let mut probe = Loose::new(bytes);
+                probe.i = i;
+                if probe.block_comment(b"/*", b"*/").is_err() {
+                    return false;
+                }
+                i = probe.i;
+            }
+            b'{' | b'[' => {
+                stack.push(b);
+                i += 1;
+            }
+            b'}' | b']' => {
+                let opening = if b == b'}' { b'{' } else { b'[' };
+                if stack.last() != Some(&opening) {
+                    // A mismatched close ends the container anyone
+                    // can name here (`[0, 1) is half open` never
+                    // reaches this, and `[{]} 1e999` stops at the
+                    // mismatch rather than claiming the tail).
+                    break;
+                }
+                stack.pop();
+                i += 1;
+                if stack.is_empty() {
+                    break;
+                }
+            }
+            b'-' | b'+' | b'.' | b'0'..=b'9'
+                if i == 0
+                    || !bytes[i - 1].is_ascii_alphanumeric()
+                        && !matches!(bytes[i - 1], b'_' | b'$' | b'.') =>
+            {
+                match number_token(bytes, i) {
+                    Some((end, true)) => {
+                        // `1e999ms` and `1e999abc` are words with
+                        // digits in them, not numbers standing as
+                        // values.
+                        if !bytes
+                            .get(end)
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        {
+                            return true;
+                        }
+                        i = end;
+                    }
+                    Some((end, false)) => i = end,
+                    None => i += 1,
+                }
+            }
+            _ => i += 1,
         }
-        Err(Fail::Incomplete | Fail::Malformed) => true,
-        Err(Fail::Prose) => loose.strong || loose.attempted,
     }
+    false
+}
+
+/// Whether the whole source is one number outside the finite
+/// range, comments and spacing aside. A lone `1e999` or four
+/// hundred nines ran on every route, `--input` included, despite
+/// the finite-range claim, because shape only ever asked about
+/// containers. This answers for the top of a source alone: a
+/// string's contents aren't numbers, so `{"a":"1e999"}` keeps
+/// running and the guard doesn't ask this of a string it decoded.
+pub(crate) fn lone_number_out_of_range(bytes: &[u8]) -> bool {
+    let structure = json_structure_bytes(bytes);
+    let mut loose = Loose::new(&structure);
+    if loose.skip_prefix().is_err() {
+        return false;
+    }
+    let Some((end, true)) = number_token(&structure, loose.i) else {
+        return false;
+    };
+    if structure
+        .get(end)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+    {
+        return false;
+    }
+    loose.i = end;
+    loose.skip_prefix().is_ok() && loose.peek().is_none()
 }
 
 /// Whether bytes start like JSON and don't parse as it, so nobody
@@ -3726,7 +4989,10 @@ fn json_credential(value: &Json) -> bool {
     match value {
         Json::Object(pairs) => pairs.iter().any(|(key, held)| {
             let decoded = percent_decoded(key);
-            if (decoded.as_deref().is_none_or(credential_key) || method_override_key(key))
+            if matches!(held, Json::String(s) if workflow_permission(key, s)) {
+                // A permissions mapping in JSON is the workflow
+                // the line reader already runs.
+            } else if (decoded.as_deref().is_none_or(credential_key) || method_override_key(key))
                 && held.material()
             {
                 return true;
@@ -3762,6 +5028,184 @@ fn credential_shaped_word(word: &str) -> bool {
             .bytes()
             .any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'+' | b'/' | b'=' | b'@' | b'\\'))
         || word.bytes().filter(|b| b.is_ascii_uppercase()).count() >= 2
+}
+
+/// Whether a word is shaped like the credential itself, narrowly
+/// enough that a report keeps its dates, versions, URLs and
+/// variable names. This is the test a word beside an empty, status
+/// or reference value meets wherever it stands — a trailing
+/// comment, what follows a comma, an indented line — so
+/// `Authorization: failed with 401` and a comment naming a runbook
+/// URL stay reports while a shaped value in either place counts.
+/// Path and URL segments answer on their own, because a long
+/// address isn't a long word and a shaped last segment still is.
+fn strong_shaped_word(word: &str) -> bool {
+    word.split([',', ';', '|', '&', '?', '/', '@', '\\', '#'])
+        .any(|candidate| {
+            let w = candidate.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\''
+                        | '`'
+                        | ','
+                        | ';'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '.'
+                        | '('
+                        | '['
+                        | '{'
+                        | '<'
+                        | '>'
+                        | '#'
+                        | '!'
+                        | '-'
+                        | '*'
+                        | '='
+                        | ':'
+                )
+            });
+            // A port or a file's line number isn't the value.
+            let w = w
+                .rsplit_once(':')
+                .filter(|(head, port)| {
+                    head.contains('.')
+                        && !port.is_empty()
+                        && port.bytes().all(|b| b.is_ascii_digit())
+                })
+                .map_or(w, |(head, _)| head);
+            if w.is_empty() || !w.bytes().any(|b| b.is_ascii_alphabetic()) {
+                return false;
+            }
+            let lower = w.to_ascii_lowercase();
+            // A version, a date or a GitHub comment anchor, and a
+            // shouting variable name, which is how the comments in
+            // reports actually refer to the credential they name.
+            let version = {
+                let v = lower.strip_prefix('v').unwrap_or(&lower);
+                let (head, tail) = v.split_once('-').unwrap_or((v, ""));
+                head.contains('.')
+                    && head.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                    && head.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && tail.len() <= 8
+            };
+            let dated = w.bytes().filter(|b| b.is_ascii_digit()).count() >= 8
+                && w.bytes().all(|b| {
+                    b.is_ascii_digit() || matches!(b, b'-' | b':' | b'.' | b'+' | b'T' | b'Z')
+                });
+            if version
+                || dated
+                || lower
+                    .strip_prefix("issuecomment-")
+                    .is_some_and(|r| r.bytes().all(|b| b.is_ascii_digit()))
+                || (w
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && w.bytes().filter(|b| b.is_ascii_digit()).count() < 4)
+            {
+                return false;
+            }
+            w.bytes().any(|b| b.is_ascii_digit()) && w.len() >= 6
+                || w.bytes().filter(|b| b.is_ascii_uppercase()).count() >= 2
+                    && w.contains(['-', '_'])
+                || w.len() >= 24
+        })
+}
+
+/// The part of `trailing` that still belongs to the value in front
+/// of it: up to the next assignment a separator introduces, since
+/// `{token: expired, sha: abc123456}` puts the shaped word under
+/// its own name while `# old: FAKE-…` in a comment beside the key
+/// introduces nothing. Bounded, so a long line stays cheap.
+fn trailing_segment(trailing: &str) -> &str {
+    let mut end = trailing.len().min(2048);
+    while !trailing.is_char_boundary(end) {
+        end -= 1;
+    }
+    let trailing = &trailing[..end];
+    if !trailing.contains([':', '=']) {
+        return trailing;
+    }
+    for assignment in line_assignments(trailing) {
+        let before = trailing[..assignment.key_start]
+            .trim_end_matches(|c: char| spacing_char(c) || matches!(c, '"' | '\'' | '`'));
+        if before.ends_with([',', ';', '&', '|', '?', '{', '[', '(', '}', ']', ')']) {
+            return &trailing[..assignment.key_start];
+        }
+    }
+    trailing
+}
+
+fn strong_shaped_trailing(trailing: &str) -> bool {
+    trailing_segment(trailing)
+        .split(spacing_char)
+        .any(|w| !w.is_empty() && strong_shaped_word(w))
+}
+
+/// Whether anything counts beside an empty, boolean, status,
+/// reference or redaction value. Furniture used to end the
+/// question, which is what let `token: "" # FAKE-…`,
+/// `user?token=expired,FAKE-…` and `Bearer [REDACTED] extra
+/// FAKE-…` run and land in the audit; now a shaped word counts
+/// wherever it stands in the value's segment, and material
+/// concatenated tight against the value — or tight behind a
+/// separator that introduces no assignment, as a comma in a
+/// query — counts however plain it is. A closing quote, a
+/// bracket, a comment in plain words and the next named field
+/// still hold nothing.
+fn trailing_credential_material(trailing: &str) -> bool {
+    if strong_shaped_trailing(trailing) {
+        return true;
+    }
+    let Some(first) = trailing.chars().next() else {
+        return false;
+    };
+    if first.is_ascii_alphanumeric() || first == '_' {
+        return true;
+    }
+    if matches!(first, '"' | '\'' | '`' | '$' | '\\') {
+        // `""hunter"`-shaped concatenation counts; the closing
+        // quote of a curl header, with spacing or furniture
+        // behind it, is a boundary rather than a value.
+        return trailing[first.len_utf8()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '{');
+    }
+    if matches!(first, ',' | ';' | '|' | '&') {
+        let rest = trailing.trim_start_matches([',', ';', '|', '&']);
+        // Tight behind the separator, in this value's segment:
+        // `expired,hunter` is one query value, while
+        // `expired, name: x` and `expired, and a sentence` have
+        // the spacing a list or prose writes.
+        return rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '"' | '\'' | '<'))
+            && trailing_segment(trailing)
+                .bytes()
+                .any(|b| b.is_ascii_alphanumeric());
+    }
+    false
+}
+
+/// [`trailing_credential_material`] for the strict scans, where a
+/// plain word spaced beside a status is material too because an
+/// endpoint or a request body isn't a place for prose. A comment
+/// in plain words, a closing quote and the next named field hold
+/// nothing there either.
+fn strict_trailing_material(trailing: &str) -> bool {
+    if trailing_credential_material(trailing) {
+        return true;
+    }
+    let t = trim_spacing_start(trailing);
+    !t.is_empty()
+        && !trailing_furniture(t)
+        && !t.starts_with(['"', '\'', '`', '#'])
+        && !["//", "/*", "<!--", "--", "%", "(*"]
+            .iter()
+            .any(|m| t.starts_with(m))
 }
 
 /// The authentication schemes a header or a config line can carry.
@@ -3826,7 +5270,14 @@ fn scheme_rest(rest: &str) -> &str {
     let mut rest = trim_spacing_start(rest);
     loop {
         let word_end = rest.find(spacing_char).unwrap_or(rest.len());
-        if word_end == 0 || word_end >= rest.len() || !scheme_prose_word(&rest[..word_end]) {
+        // Only a bare noun comes off: `$TOKEN` trims to the word
+        // `token`, and skipping the reference itself is what left
+        // a curl snippet's URL standing as the value.
+        if word_end == 0
+            || word_end >= rest.len()
+            || !rest[..word_end].bytes().all(|b| b.is_ascii_alphabetic())
+            || !scheme_prose_word(&rest[..word_end])
+        {
             return rest;
         }
         rest = trim_spacing_start(&rest[word_end..]);
@@ -3839,6 +5290,21 @@ fn scheme_rest(rest: &str) -> &str {
 /// a status word hold nothing, so `Bearer $TOKEN` in a curl snippet
 /// runs the way it should.
 fn scheme_value_credential(rest: &str) -> bool {
+    scheme_value_material(rest, false)
+}
+
+/// [`scheme_value_credential`], with the strict scans' trailing
+/// question when `strict` stands: a plain word spaced beside a
+/// redaction marker is material in a header or a request body,
+/// while a sentence about the marker keeps running in a field.
+fn scheme_value_material(rest: &str, strict: bool) -> bool {
+    let trailing = |t: &str| {
+        if strict {
+            strict_trailing_material(t)
+        } else {
+            trailing_credential_material(t)
+        }
+    };
     let rest = scheme_rest(rest);
     if rest.is_empty() {
         return false;
@@ -3862,8 +5328,17 @@ fn scheme_value_credential(rest: &str) -> bool {
             return true;
         }
         if !assignments.is_empty() && assignments.iter().all(|a| descriptive(a.key)) {
-            // A challenge describing itself holds no credential.
-            return false;
+            // A challenge describing itself holds no credential,
+            // though a shaped word standing bare beside its pairs
+            // or in a comment after them still counts. The realm's
+            // own value doesn't answer here, however it's spelled.
+            return rest.split([',', ';']).any(|segment| {
+                let bare = [" #", " //", " /*", "<!--"]
+                    .iter()
+                    .find_map(|m| segment.find(m).map(|at| &segment[at..]))
+                    .unwrap_or(segment);
+                (!bare.contains('=') || bare.len() < segment.len()) && strong_shaped_trailing(bare)
+            });
         }
         if !rest.contains(spacing_char) {
             // One opaque run that happens to hold `=` padding.
@@ -3871,19 +5346,44 @@ fn scheme_value_credential(rest: &str) -> bool {
         }
         return false;
     }
-    let rest = rest.trim_start_matches(['"', '\'', '`']);
-    if let Some(n) = variable_reference_len(rest) {
-        let trailing = &rest[n..];
-        return !trailing.is_empty()
-            && !trailing.starts_with(spacing_char)
-            && !trailing_furniture(trailing.trim_start_matches(['"', '\'', '`']));
+    let rest = trim_spacing_start(rest.trim_start_matches(['"', '\'', '`']));
+    // A reference in any spelling code writes one, an f-string's
+    // `{token}` included, with the same trailing question every
+    // other nonmaterial value answers: the closing quote of a
+    // curl header is a boundary, and a shaped word beside the
+    // reference counts wherever it stands.
+    let interpolation = rest.strip_prefix('{').and_then(|inner| {
+        let end = inner.find('}')?;
+        let name = inner[..end].trim();
+        (!name.is_empty()
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            && name.bytes().filter(|b| b.is_ascii_digit()).count() < 4)
+            .then_some(1 + end + 1)
+    });
+    if let Some(n) = variable_reference_len(rest).or(interpolation) {
+        return trailing(&rest[n..]);
     }
-    let word = rest.split(spacing_char).next().unwrap_or("");
-    let word = word.trim_matches(['"', '\'', '`', ',', ';', ')', ']', '}']);
-    !word.is_empty()
-        && word.bytes().any(|b| b.is_ascii_alphanumeric())
-        && !nonmaterial_word(word)
-        && !scheme_prose_word(word)
+    let word_end = rest
+        .find(|c: char| spacing_char(c) || matches!(c, ',' | ';' | '|' | '}' | ']' | ')'))
+        .unwrap_or(rest.len());
+    let word = rest[..word_end].trim_matches(['"', '\'', '`']);
+    if word.is_empty() || scheme_prose_word(word) {
+        return false;
+    }
+    // A redaction marker, a status or a placeholder ends the value
+    // rather than the reader's interest in the line, so
+    // `Bearer [REDACTED] extra FAKE-…` answers like the shaped
+    // word it carries while the noun in a sentence keeps running.
+    if nonmaterial_word(word) || nonmaterial_value(word) {
+        return trailing(&rest[word_end..]);
+    }
+    word.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
 /// An authentication scheme with material after it, in any
@@ -3891,14 +5391,23 @@ fn scheme_value_credential(rest: &str) -> bool {
 /// whitespace here, which is the whole reason `Accept: Bearer\t…`
 /// used to run, and extra words after the value don't excuse it.
 fn scheme_credential(value: &str) -> bool {
-    let value = trim_spacing(value).trim_start_matches(['"', '\'', '`']);
-    let Some(at) = value.find(spacing_char) else {
-        return false;
-    };
+    scheme_opening(value).is_some_and(|after| scheme_value_material(after, true))
+}
+
+/// What follows the scheme a value opens with, when it opens with
+/// one. The scheme's own reader then finishes the value question
+/// in either direction, which a plain-word path treating `Bearer`
+/// as the value couldn't: that disagreement is what refused the
+/// curl reference the guide promises.
+fn scheme_opening(value: &str) -> Option<&str> {
+    let value = trim_spacing(value).trim_start_matches(['"', '\'', '`', '(', '[']);
+    let at = value.find(spacing_char)?;
     let name = value[..at]
         .trim_end_matches([':', ',', ';'])
         .to_ascii_lowercase();
-    AUTH_SCHEMES.contains(&name.as_str()) && scheme_value_credential(&value[at..])
+    AUTH_SCHEMES
+        .contains(&name.as_str())
+        .then_some(&value[at..])
 }
 
 /// One assignment on a line: where its key starts, the key, where
@@ -4116,7 +5625,7 @@ fn credential_value_credential(
 ) -> bool {
     let mut s = trim_spacing_start(rest);
     if block_scalar_indicator(s) {
-        return false;
+        return strong_shaped_trailing(s);
     }
     if let Some(r) = s.strip_prefix('=').or_else(|| {
         s.strip_prefix('>')
@@ -4126,7 +5635,7 @@ fn credential_value_credential(
     }
     s = strip_yaml_prefixes(s);
     if block_scalar_indicator(s) {
-        return false;
+        return strong_shaped_trailing(s);
     }
     // Markdown emphasis closing a bold key (`**token:** hunter`)
     // isn't the value, and neither is its opening half. A single
@@ -4145,7 +5654,10 @@ fn credential_value_credential(
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
             .collect();
         if !name.is_empty() {
-            return !anchors.iter().any(|(n, material)| *n == name && !material);
+            // A clean alias still answers for a shaped word beside
+            // it, in a comment or anywhere else it stands.
+            return !anchors.iter().any(|(n, material)| *n == name && !material)
+                || trailing_credential_material(&alias[name.len()..]);
         }
     }
     loop {
@@ -4155,11 +5667,15 @@ fn credential_value_credential(
             _ => break,
         }
     }
-    if s.is_empty() || s.starts_with(['&', ';', ',', '|', '?', '}', ']', ')']) {
+    if s.is_empty() {
         return false;
     }
-    if s.starts_with("# ") || s == "#" || s.starts_with("// ") || s.starts_with("<!--") {
-        return false;
+    if s.starts_with(['&', ';', ',', '|', '?', '}', ']', ')', '#'])
+        || ["//", "/*", "<!--", "-- ", "% ", "(*"]
+            .iter()
+            .any(|m| s.starts_with(m))
+    {
+        return trailing_credential_material(s);
     }
     // Bounded, so a long line behind a value stays cheap however
     // many assignments stand on it.
@@ -4175,44 +5691,36 @@ fn credential_value_credential(
             .split(spacing_char)
             .any(|w| !w.is_empty() && credential_shaped_word(w.trim_matches(['"', '\'', '`'])))
     };
-    // Beside a status or a reference, only a word shaped like the
-    // credential itself counts: `Authorization: failed with 401`
-    // and `Token: expired 2026-01-01` are reports, and a date or a
-    // status number mustn't turn them into refusals.
-    let trailing_strong = |trailing: &str| {
-        nearby(trailing).split(spacing_char).any(|w| {
-            let w = w.trim_matches(['"', '\'', '`', ',', ';', ')', ']', '}', '.']);
-            w.bytes().any(|b| b.is_ascii_alphabetic())
-                && (w.bytes().any(|b| b.is_ascii_digit()) && w.len() >= 6
-                    || w.bytes().filter(|b| b.is_ascii_uppercase()).count() >= 2
-                        && w.contains(['-', '_'])
-                    || w.len() >= 24)
-        })
-    };
     if s.starts_with("$(") && variable_reference_len(s).is_none() {
         // A command substitution runs a command for the value
         // (`$(gh auth token)`); only a bare `$(NAME)` is a reference.
         return true;
     }
     if let Some(n) = variable_reference_len(s) {
-        let trailing = &s[n..];
         // Concatenated material, or a shaped word beside the
-        // reference; a comment or a sentence about it runs.
-        return (!trailing.is_empty()
-            && !trailing.starts_with(spacing_char)
-            && !trailing_furniture(trailing))
-            || (!trailing_furniture(trailing) && trailing_strong(trailing));
+        // reference wherever it stands; a comment or a sentence
+        // about it runs.
+        return trailing_credential_material(&s[n..]);
+    }
+    // An f-string's letter isn't the value it quotes.
+    if s.len() > 1
+        && matches!(s.as_bytes()[0], b'f' | b'F')
+        && matches!(s.as_bytes()[1], b'"' | b'\'' | b'`')
+    {
+        s = &s[1..];
     }
     if let Some((inner, len, _)) = quoted_run(s) {
         if nonmaterial_value(inner) {
-            let trailing = &s[len..];
-            return !trailing_furniture(trailing)
-                && (!trailing.starts_with(spacing_char) || trailing_strong(trailing));
+            return trailing_credential_material(&s[len..]);
         }
         return true;
     }
-    if scheme_credential(s) {
-        return true;
+    // The scheme's reader finishes the question in either
+    // direction: `Bearer $TOKEN` in a curl snippet is a reference
+    // with a closing quote behind it, not a plain word with a
+    // shaped one trailing it.
+    if let Some(after) = scheme_opening(s) {
+        return scheme_value_credential(after);
     }
     // A container with anything in it, since the empties came off
     // above: `token: {value: hunter}` holds the credential one
@@ -4236,7 +5744,7 @@ fn credential_value_credential(
         return false;
     }
     if nonmaterial_word(word) || nonmaterial_value(word) {
-        return !trailing_furniture(trailing) && trailing_strong(trailing);
+        return trailing_credential_material(trailing);
     }
     if credential_shaped_word(word) || shaped_credential(word) {
         return true;
@@ -4258,7 +5766,7 @@ fn credential_value_credential(
 /// doesn't become prose for having a benign name, while `Link: see
 /// https://u:…@evil.example/ for the details` stays a sentence,
 /// because the value opens with a word of it.
-fn benign_value_credential(rest: &str) -> bool {
+fn benign_value_credential(rest: &str, at: usize, plain_until: &mut usize) -> bool {
     let mut s = trim_spacing_start(rest);
     if let Some(r) = s.strip_prefix('=') {
         s = trim_spacing_start(r);
@@ -4273,8 +5781,20 @@ fn benign_value_credential(rest: &str) -> bool {
     if s.starts_with('<') || looks_like_json(s.as_bytes()) {
         return field_value_credential(s);
     }
-    let first = s.split(spacing_char).next().unwrap_or("");
-    let first = first.trim_end_matches([',', ';', '}', ']', ')']);
+    // One plain word answers once, however many assignments stand
+    // in it. The suffixes nest, and neither URL nor password
+    // reading can turn clean into a credential by starting later
+    // in the same word, so re-reading the remainder behind every
+    // assignment in a line with no spacing in it — `${x:?` tens of
+    // thousands of times, say — was a square with nothing to show
+    // for it.
+    let offset = at + (rest.len() - s.len());
+    if offset < *plain_until {
+        return false;
+    }
+    let word = s.split(spacing_char).next().unwrap_or("");
+    *plain_until = offset + word.len();
+    let first = word.trim_end_matches([',', ';', '}', ']', ')']);
     !first.is_empty() && (embedded_url_credential(first) || password_shaped(first))
 }
 
@@ -4321,7 +5841,10 @@ fn scheme_line_credential(line: &str) -> bool {
                 .split(spacing_char)
                 .next()
                 .unwrap_or("");
-            if paired || credential_shaped_word(first.trim_matches(['"', '\'', '`', ',', ';'])) {
+            if paired
+                || credential_shaped_word(first.trim_matches(['"', '\'', '`', ',', ';']))
+                || strong_shaped_trailing(value)
+            {
                 return true;
             }
             // Only the nearby prefix can say anything, and only
@@ -4450,7 +5973,9 @@ fn spaced_line_credential(line: &str, anchors: &[(String, bool)]) -> bool {
     for (index, (_, word)) in words.iter().enumerate() {
         // A tag belongs to the XML reader, which knows a namespace
         // from a value; `<token xmlns=…>` isn't a spaced assignment.
-        if word.starts_with('<') {
+        if word.starts_with('<') || variable_reference_len(word).is_some() {
+            // A reference isn't a name either: the URL behind a
+            // curl snippet's `$TOKEN` is the address, not a value.
             continue;
         }
         let key = word.trim_matches(['*', '`', '"', '\'', ',', ';', '(', '[', '{', '<']);
@@ -4522,15 +6047,19 @@ fn spaced_line_credential(line: &str, anchors: &[(String, bool)]) -> bool {
 /// made and the price of reading a second assignment at all.
 fn line_credential_with(line: &str, anchors: &[(String, bool)]) -> bool {
     let assignments = line_assignments(line);
+    let mut plain_until = 0;
     for (index, assignment) in assignments.iter().enumerate() {
         let rest = &line[assignment.value_at..];
+        if workflow_permission(assignment.key, rest) {
+            continue;
+        }
         if credential_key(assignment.key) || method_override_key(assignment.key) {
             let (anchored, structured) =
                 prefix_class(line, assignment.key_start, &assignments, index);
             if credential_value_credential(rest, anchored, structured, anchors) {
                 return true;
             }
-        } else if benign_value_credential(rest) {
+        } else if benign_value_credential(rest, assignment.value_at, &mut plain_until) {
             return true;
         }
     }
@@ -4591,40 +6120,110 @@ fn yaml_anchors(text: &str) -> Vec<(String, bool)> {
 /// key stays pending until the indentation says the value is over.
 /// An empty `Authorization:` with `Accept:` under it at the same
 /// indentation holds nothing, which is why the indentation decides
-/// rather than the next line alone. Anything indented under a
-/// credential key counts, a nested mapping included, the same answer
-/// the JSON reader gives `{"token":{"name":"FOO"}}`. A plain
-/// value continuing on indented lines counts too, so the
-/// one-line passphrase bargain doesn't extend to a multiline
-/// YAML value, while a status or a reference leaves nothing
-/// pending.
+/// rather than the next line alone. Anything material indented
+/// under a credential key counts, a nested mapping included, the
+/// same answer the JSON reader gives `{"token":{"name":"FOO"}}`,
+/// while a reference standing there whole is still a reference. A
+/// plain value continuing on indented lines counts too, so the
+/// one-line passphrase bargain doesn't extend to a multiline YAML
+/// value. A status or a reference leaves the key pending for a
+/// shaped word only: YAML reads `token: expired` with a shaped
+/// value indented under it as one multiline value, and the
+/// indented sentence the guide names isn't shaped like one.
 fn text_credential(text: &str) -> bool {
     let text = text.replace('\r', "\n");
     let anchors = yaml_anchors(&text);
-    // A pending key: its indentation, whether a block scalar opened
-    // it, and an unclosed quote when one did.
-    let mut pending: Option<(usize, bool, Option<&'static str>)> = None;
+    // What a pending key is waiting for. A block scalar and an
+    // empty key take any material beneath them, a plain value
+    // takes any continuation, and a status, reference, boolean,
+    // redaction or permission takes only a shaped word.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Pending {
+        Block,
+        Empty,
+        Plain,
+        Shaped,
+    }
+    let mut pending: Option<(usize, Pending, Option<&'static str>)> = None;
     for line in text.lines() {
-        if let Some((indent, block, quote)) = pending {
+        if let Some((indent, kind, quote)) = pending {
             if let Some(quote) = quote {
-                let content = line.split(quote).next().unwrap_or("");
-                if !trim_spacing(content).is_empty() {
+                let Some(at) = line.find(quote) else {
+                    if !trim_spacing(line).is_empty() {
+                        return true;
+                    }
+                    continue;
+                };
+                if !trim_spacing(&line[..at]).is_empty() {
                     return true;
                 }
-                if line.contains(quote) {
+                // The closing line answers for itself rather than
+                // vanishing with the quote: shell concatenation
+                // puts the value tight behind it (`TOKEN="` then
+                // `"FAKE-…`), and a second assignment may stand
+                // there beside it.
+                if trailing_credential_material(&line[at + quote.len()..]) {
+                    return true;
+                }
+                pending = None;
+                // Fall through, so the rest of the line meets the
+                // ordinary readers and may leave a key of its own.
+            } else {
+                let trimmed = trim_spacing_start(line);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let line_indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+                let under =
+                    line_indent > indent || (line_indent >= indent && trimmed.starts_with("- "));
+                if kind != Pending::Block && trimmed.starts_with('#') {
+                    if under && strong_shaped_trailing(trimmed) {
+                        return true;
+                    }
+                    continue;
+                }
+                // YAML's explicit value for a key spelled with `?`
+                // on the line above, or any colon opening the line
+                // a pending key was waiting on.
+                if kind == Pending::Empty && trimmed.starts_with(':') {
+                    if credential_value_credential(&trimmed[1..], true, true, &anchors) {
+                        return true;
+                    }
+                    pending = None;
+                } else if under {
+                    match kind {
+                        Pending::Shaped => {
+                            if line_credential_with(line, &anchors) {
+                                return true;
+                            }
+                            // A shaped word under its own name is that
+                            // field's data; standing bare under the
+                            // credential key, it's the value's
+                            // continuation.
+                            if line_assignments(trimmed).is_empty()
+                                && strong_shaped_trailing(trimmed)
+                            {
+                                return true;
+                            }
+                            continue;
+                        }
+                        Pending::Plain => return true,
+                        Pending::Block | Pending::Empty => {
+                            let value = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+                            if nonmaterial_value(value) {
+                                pending = Some((indent, Pending::Shaped, None));
+                                continue;
+                            }
+                            return true;
+                        }
+                    }
+                } else {
                     pending = None;
                 }
-                continue;
             }
-            let trimmed = trim_spacing_start(line);
-            if trimmed.is_empty() || (!block && trimmed.starts_with('#')) {
-                continue;
-            }
-            let line_indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-            if line_indent > indent || (line_indent >= indent && trimmed.starts_with("- ")) {
-                return true;
-            }
-            pending = None;
+        }
+        if pending.is_some() {
+            continue;
         }
         if line_credential_with(line, &anchors) {
             return true;
@@ -4639,11 +6238,26 @@ fn text_credential(text: &str) -> bool {
             } else {
                 0
             };
+        // YAML's explicit key, whose colon stands on a later line.
+        let explicit = trim_spacing_start(line)
+            .strip_prefix("- ")
+            .unwrap_or(trim_spacing_start(line));
+        if let Some(key) = explicit.strip_prefix("? ") {
+            let key = trim_spacing(key).trim_matches(['"', '\'', '`']);
+            if credential_key(key) || method_override_key(key) {
+                pending = Some((indent, Pending::Empty, None));
+                continue;
+            }
+        }
         for assignment in line_assignments(line) {
             if !(credential_key(assignment.key) || method_override_key(assignment.key)) {
                 continue;
             }
             let mut rest = trim_spacing_start(&line[assignment.value_at..]);
+            if workflow_permission(assignment.key, rest) {
+                pending = Some((indent, Pending::Shaped, None));
+                continue;
+            }
             if let Some(r) = rest.strip_prefix('=') {
                 rest = trim_spacing_start(r);
             }
@@ -4661,7 +6275,7 @@ fn text_credential(text: &str) -> bool {
             if let Some(quote) = quote {
                 let inner = &stripped[quote.len()..];
                 if trim_spacing(inner).is_empty() {
-                    pending = Some((indent, true, Some(quote)));
+                    pending = Some((indent, Pending::Block, Some(quote)));
                 }
                 continue;
             }
@@ -4673,12 +6287,11 @@ fn text_credential(text: &str) -> bool {
                     && !trim_spacing(stripped).contains(spacing_char));
             // A plain value can also continue on indented lines,
             // which is a YAML multiline value rather than the
-            // unquoted passphrase one line holds. A status, a
-            // boolean or a reference leaves nothing pending, so
-            // the indented sentence under `Token: expired` stays
-            // a sentence.
+            // unquoted passphrase one line holds.
             let plain = !empty
+                && !block
                 && variable_reference_len(stripped).is_none()
+                && scheme_opening(stripped).is_none()
                 && !nonmaterial_word(
                     stripped
                         .split(|c: char| spacing_char(c) || matches!(c, ',' | ';' | '}'))
@@ -4688,9 +6301,19 @@ fn text_credential(text: &str) -> bool {
                 && quoted_run(stripped).is_none()
                 && empty_value_len(stripped).is_none()
                 && !stripped.starts_with(['&', ';', ',', '|', '?', '}', ']', ')', '*', '<']);
-            if block || empty || plain {
-                pending = Some((indent, block, None));
-            }
+            pending = Some((
+                indent,
+                if block {
+                    Pending::Block
+                } else if empty {
+                    Pending::Empty
+                } else if plain {
+                    Pending::Plain
+                } else {
+                    Pending::Shaped
+                },
+                None,
+            ));
         }
     }
     false
@@ -4703,6 +6326,264 @@ fn query_key(key: &str) -> bool {
         .any(|s| s.eq_ignore_ascii_case("query"))
 }
 
+/// Skip GraphQL's ignored text — spacing, a byte order mark and
+/// comments, with commas too when the place allows them — and say
+/// whether a comma stood there.
+fn gql_skip(text: &str, i: &mut usize, commas: bool) -> bool {
+    let mut comma = false;
+    loop {
+        let rest = &text[*i..];
+        if let Some(c) = rest.chars().next() {
+            if spacing_char(c) {
+                *i += c.len_utf8();
+                continue;
+            }
+            if commas && c == ',' {
+                comma = true;
+                *i += 1;
+                continue;
+            }
+            if c == '#' {
+                *i += rest.find('\n').unwrap_or(rest.len());
+                continue;
+            }
+        }
+        return comma;
+    }
+}
+
+fn gql_name<'a>(text: &'a str, i: &mut usize) -> Option<&'a str> {
+    let rest = &text[*i..];
+    let first = rest.bytes().next()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let len = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    *i += len;
+    Some(&rest[..len])
+}
+
+fn gql_string(text: &str, i: &mut usize) -> bool {
+    let rest = &text[*i..];
+    if let Some(inner) = rest.strip_prefix("\"\"\"") {
+        return match inner.find("\"\"\"") {
+            Some(end) => {
+                *i += 3 + end + 3;
+                true
+            }
+            None => false,
+        };
+    }
+    let Some(inner) = rest.strip_prefix('"') else {
+        return false;
+    };
+    let mut chars = inner.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' => {
+                *i += 1 + at + 1;
+                return true;
+            }
+            '\n' => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn gql_value(text: &str, i: &mut usize, depth: usize) -> bool {
+    if depth > 128 {
+        return false;
+    }
+    gql_skip(text, i, false);
+    let rest = &text[*i..];
+    match rest.bytes().next() {
+        Some(b'$') => {
+            *i += 1;
+            gql_name(text, i).is_some()
+        }
+        Some(b'"') => gql_string(text, i),
+        Some(b'[') => {
+            *i += 1;
+            loop {
+                gql_skip(text, i, true);
+                if text[*i..].starts_with(']') {
+                    *i += 1;
+                    return true;
+                }
+                if !gql_value(text, i, depth + 1) {
+                    return false;
+                }
+            }
+        }
+        Some(b'{') => {
+            *i += 1;
+            loop {
+                gql_skip(text, i, true);
+                if text[*i..].starts_with('}') {
+                    *i += 1;
+                    return true;
+                }
+                if gql_name(text, i).is_none() {
+                    return false;
+                }
+                gql_skip(text, i, false);
+                if !text[*i..].starts_with(':') {
+                    return false;
+                }
+                *i += 1;
+                if !gql_value(text, i, depth + 1) {
+                    return false;
+                }
+            }
+        }
+        Some(b'-' | b'0'..=b'9') => {
+            let len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-')))
+                .unwrap_or(rest.len());
+            let number = &rest[..len];
+            let valid = number.bytes().any(|b| b.is_ascii_digit())
+                && number
+                    .trim_start_matches('-')
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_digit())
+                && number
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E'));
+            if valid {
+                *i += len;
+            }
+            valid
+        }
+        _ => gql_name(text, i).is_some(),
+    }
+}
+
+fn gql_arguments(text: &str, i: &mut usize, depth: usize) -> bool {
+    if !text[*i..].starts_with('(') {
+        return false;
+    }
+    *i += 1;
+    let mut any = false;
+    loop {
+        gql_skip(text, i, true);
+        if text[*i..].starts_with(')') {
+            *i += 1;
+            return any;
+        }
+        if gql_name(text, i).is_none() {
+            return false;
+        }
+        gql_skip(text, i, false);
+        if !text[*i..].starts_with(':') {
+            return false;
+        }
+        *i += 1;
+        if !gql_value(text, i, depth + 1) {
+            return false;
+        }
+        any = true;
+    }
+}
+
+fn gql_directives(text: &str, i: &mut usize, depth: usize) -> Option<bool> {
+    let mut any = false;
+    loop {
+        gql_skip(text, i, false);
+        if !text[*i..].starts_with('@') {
+            return Some(any);
+        }
+        *i += 1;
+        gql_name(text, i)?;
+        gql_skip(text, i, false);
+        if text[*i..].starts_with('(') && !gql_arguments(text, i, depth) {
+            return None;
+        }
+        any = true;
+    }
+}
+
+/// One selection set by GraphQL's own grammar, as whether real
+/// selection furniture stood in it (arguments, directives, a
+/// fragment or a nested set), how many selections and aliases it
+/// holds, and whether commas separated them.
+fn gql_selection_set(
+    text: &str,
+    i: &mut usize,
+    depth: usize,
+) -> Option<(bool, usize, usize, bool)> {
+    if depth > 128 || !text[*i..].starts_with('{') {
+        return None;
+    }
+    *i += 1;
+    let (mut furniture, mut selections, mut aliases, mut comma) = (false, 0, 0, false);
+    loop {
+        comma |= gql_skip(text, i, true);
+        if text[*i..].starts_with('}') {
+            *i += 1;
+            return (selections > 0).then_some((furniture, selections, aliases, comma));
+        }
+        selections += 1;
+        if text[*i..].starts_with("...") {
+            furniture = true;
+            *i += 3;
+            gql_skip(text, i, false);
+            let name = gql_name(text, i);
+            match name {
+                Some("on") => {
+                    gql_skip(text, i, false);
+                    gql_name(text, i)?;
+                    gql_directives(text, i, depth)?;
+                    gql_skip(text, i, false);
+                    gql_selection_set(text, i, depth + 1)?;
+                }
+                Some(_) => {
+                    gql_directives(text, i, depth)?;
+                }
+                None => {
+                    gql_directives(text, i, depth)?;
+                    gql_skip(text, i, false);
+                    gql_selection_set(text, i, depth + 1)?;
+                }
+            }
+            continue;
+        }
+        gql_name(text, i)?;
+        gql_skip(text, i, false);
+        if text[*i..].starts_with(':') {
+            // An alias's field is a name. A nested mapping, a
+            // variable, an email address or a parenthesised word
+            // behind the colon is what a YAML flow mapping writes,
+            // and none of them can stand here.
+            aliases += 1;
+            *i += 1;
+            gql_skip(text, i, false);
+            gql_name(text, i)?;
+            gql_skip(text, i, false);
+        }
+        if text[*i..].starts_with('(') {
+            if !gql_arguments(text, i, depth) {
+                return None;
+            }
+            furniture = true;
+        }
+        if gql_directives(text, i, depth)? {
+            furniture = true;
+        }
+        gql_skip(text, i, false);
+        if text[*i..].starts_with('{') {
+            gql_selection_set(text, i, depth + 1)?;
+            furniture = true;
+        }
+    }
+}
+
 /// Whether text opens like a GraphQL document, comments and a byte
 /// order mark aside: an operation or fragment, or a selection set
 /// that isn't JSON.
@@ -4711,34 +6592,313 @@ fn looks_like_graphql(text: &str) -> bool {
     while rest.starts_with('#') {
         rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
     }
-    if let Some(inner) = rest.strip_prefix('{') {
-        // A bare selection set needs selection furniture. Any
-        // `{…}` used to count, which claimed a YAML flow mapping
-        // (`{name: x, token: …}`) for the code reading, where the
-        // alias rule then read the value as a field name. A nested
-        // set, arguments, a directive or a spread say GraphQL; a
-        // flat set of plain fields with no colon does too, while a
-        // flat mapping meets the config reading. The price is an
-        // anonymous alias-only document under a key that doesn't
-        // say `query`, which the code reading still gets wherever
-        // the key does say it.
-        return !looks_like_json(rest.as_bytes())
-            && rest.contains('}')
-            && (inner.contains('{')
-                || rest.contains(['(', '@', '$'])
-                || rest.contains("...")
-                || !rest.contains(':'));
+    if rest.starts_with('{') {
+        // A bare brace answers by GraphQL's grammar rather than by
+        // the characters in it. An inner brace, an `@`, a `$` or an
+        // ellipsis used to claim canonical YAML flow for the code
+        // reading, where the alias rule read the value as a field
+        // name: an email address, a nested `labels:`, a variable
+        // or a note ending in `...` all ran, and a shell brace
+        // group with no colon did too. None of those parses as a
+        // selection set, since an alias's field is a name, a set
+        // holding `=` assignments isn't one, and the whole text
+        // has to be the set. Key-colon pairs separated by commas
+        // are a mapping even when they could parse as aliases,
+        // however much furniture their values carry, and a flat
+        // alias with no furniture stays the mapping it could be.
+        // The price is an anonymous alias-only document written
+        // that way under a key that doesn't say `query`, which the
+        // code reading still gets wherever the key does say it.
+        if looks_like_json(rest.as_bytes()) {
+            return false;
+        }
+        let mut i = 0;
+        let Some((furniture, selections, aliases, comma)) = gql_selection_set(rest, &mut i, 0)
+        else {
+            return false;
+        };
+        gql_skip(rest, &mut i, true);
+        return i >= rest.len() && !(comma && aliases == selections) && (furniture || aliases == 0);
     }
     ["query", "mutation", "subscription", "fragment"]
         .iter()
         .any(|word| {
             rest.strip_prefix(word).is_some_and(|after| {
+                // `query: {token: …}` is a config key, not an
+                // operation; an operation's name, variables,
+                // directives or selection set follow the word.
                 after
                     .chars()
                     .next()
-                    .is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .is_some_and(|c| spacing_char(c) || matches!(c, '{' | '(' | '@' | '#'))
                     && rest.contains('{')
             })
+        })
+}
+
+// One string literal at `at`, as its contents and the byte after
+// it. Block strings stand raw; a regular string's escapes come
+// off, so `"token: …\nname: x"` gets read as the lines it is.
+fn graphql_string_at(text: &str, at: usize) -> Option<(String, usize)> {
+    let tail = &text[at..];
+    if let Some(inner) = tail.strip_prefix("\"\"\"") {
+        return Some(match inner.find("\"\"\"") {
+            Some(e) => (inner[..e].to_string(), at + 3 + e + 3),
+            None => (inner.to_string(), text.len()),
+        });
+    }
+    let inner = tail.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, at + 1 + i + 1)),
+            '\\' => match chars.next() {
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, 'b')) => out.push('\u{8}'),
+                Some((_, 'f')) => out.push('\u{c}'),
+                // `\u0074oken` is the word it spells, in either
+                // the fixed or the braced spelling.
+                Some((_, 'u')) => {
+                    let mut digits = String::new();
+                    let mut lookahead = chars.clone();
+                    if matches!(lookahead.next(), Some((_, '{'))) {
+                        chars = lookahead;
+                        for (_, d) in chars.by_ref() {
+                            if d == '}' {
+                                break;
+                            }
+                            digits.push(d);
+                        }
+                    } else {
+                        for _ in 0..4 {
+                            match chars.next() {
+                                Some((_, d)) => digits.push(d),
+                                None => break,
+                            }
+                        }
+                    }
+                    out.push(
+                        u32::from_str_radix(&digits, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .unwrap_or('?'),
+                    );
+                }
+                Some((_, other)) => out.push(other),
+                None => break,
+            },
+            _ => out.push(c),
+        }
+    }
+    Some((out, text.len()))
+}
+
+/// Where a variable default that feeds a credential argument
+/// stands, when one does. Indirection through a short name is how
+/// GraphQL is normally written, so `query Q($x: String = "…") {
+/// y(token: $x) }` can't answer from `$x`'s own name, and refusing
+/// every string default would break ordinary documents instead.
+/// The scan tracks definitions and the variables a credential
+/// argument's whole value uses — directly, in a list, or nested in
+/// an input object, in a directive as readily as a field — within
+/// each operation, with a fragment's uses matching the operation
+/// that spreads it. A default under a benign argument, a variable
+/// supplied rather than defaulted, and a nonmaterial default all
+/// keep running.
+fn graphql_feeding_default(text: &str) -> Option<usize> {
+    // One GraphQL value at `at`, as the byte after it. Values are
+    // self-delimiting, so a field after this one in an input
+    // object can't lend it a variable.
+    fn value_end(text: &str, at: usize) -> usize {
+        let mut i = at;
+        gql_skip(text, &mut i, false);
+        let start = i;
+        if gql_value(text, &mut i, 0) {
+            i
+        } else {
+            start
+        }
+    }
+    fn value_material(text: &str, at: usize, end: usize) -> bool {
+        let value = text[at..end].trim();
+        if value.starts_with('"') {
+            return graphql_string_at(value, 0).is_some_and(|(s, _)| !nonmaterial_value(&s));
+        }
+        if value.starts_with(['[', '{']) {
+            // Any material leaf, field names aside.
+            let mut i = 0;
+            while i < value.len() {
+                let rest = &value[i..];
+                match rest.bytes().next() {
+                    Some(b'"') => {
+                        let Some((s, next)) = graphql_string_at(value, i) else {
+                            return false;
+                        };
+                        if !nonmaterial_value(&s) {
+                            return true;
+                        }
+                        i = next;
+                    }
+                    Some(b'#') => {
+                        i += rest.find('\n').unwrap_or(rest.len());
+                    }
+                    Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
+                        let Some(name) = gql_name(value, &mut i) else {
+                            return false;
+                        };
+                        let mut after = i;
+                        gql_skip(value, &mut after, false);
+                        if !value[after..].starts_with(':')
+                            && !matches!(name, "null" | "true" | "false")
+                            && !nonmaterial_word(name)
+                        {
+                            return true;
+                        }
+                    }
+                    Some(b'-' | b'0'..=b'9') => return true,
+                    _ => i += rest.chars().next().map_or(1, char::len_utf8),
+                }
+            }
+            return false;
+        }
+        !value.is_empty()
+            && !value.starts_with('$')
+            && !matches!(value, "null" | "true" | "false" | "[]" | "{}")
+            && !nonmaterial_word(value)
+    }
+    // (operation, fragment, name, where its default stands, material)
+    let mut definitions: Vec<(usize, bool, String, usize, bool)> = Vec::new();
+    let mut uses: Vec<(usize, bool, String)> = Vec::new();
+    let (mut i, mut parens, mut braces) = (0, 0i32, 0i32);
+    let (mut scope, mut fragment) = (0usize, false);
+    while i < text.len() {
+        let rest = &text[i..];
+        match rest.bytes().next() {
+            Some(b'#') => i += rest.find('\n').unwrap_or(rest.len()),
+            Some(b'"') => {
+                let mut j = i;
+                if gql_string(text, &mut j) {
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(b'(') => {
+                parens += 1;
+                i += 1;
+            }
+            Some(b')') => {
+                parens -= 1;
+                i += 1;
+            }
+            Some(b'{') => {
+                braces += 1;
+                i += 1;
+            }
+            Some(b'}') => {
+                braces -= 1;
+                i += 1;
+            }
+            Some(b'$') => {
+                let start = i;
+                i += 1;
+                let Some(name) = gql_name(text, &mut i).map(str::to_string) else {
+                    continue;
+                };
+                let mut j = i;
+                gql_skip(text, &mut j, false);
+                if !text[j..].starts_with(':') {
+                    continue;
+                }
+                // A definition: the type, then a default or the
+                // directives that follow it.
+                j += 1;
+                loop {
+                    gql_skip(text, &mut j, false);
+                    if text[j..].starts_with(['[', ']', '!']) {
+                        j += 1;
+                    } else if gql_name(text, &mut j).is_none() {
+                        break;
+                    }
+                }
+                gql_skip(text, &mut j, false);
+                if text[j..].starts_with('=') {
+                    j += 1;
+                    gql_skip(text, &mut j, false);
+                    let end = value_end(text, j);
+                    definitions.push((scope, fragment, name, start, value_material(text, j, end)));
+                } else {
+                    definitions.push((scope, fragment, name, start, false));
+                }
+            }
+            Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
+                let Some(name) = gql_name(text, &mut i).map(str::to_string) else {
+                    i += 1;
+                    continue;
+                };
+                if parens == 0
+                    && braces == 0
+                    && matches!(
+                        name.as_str(),
+                        "query" | "mutation" | "subscription" | "fragment"
+                    )
+                {
+                    scope += 1;
+                    fragment = name == "fragment";
+                    continue;
+                }
+                let mut j = i;
+                gql_skip(text, &mut j, false);
+                if parens <= 0
+                    || !text[j..].starts_with(':')
+                    || !(credential_key(&name) || method_override_key(&name))
+                {
+                    continue;
+                }
+                j += 1;
+                let end = value_end(text, j);
+                // Every variable the argument's value uses, strings
+                // and comments aside.
+                let mut at = j;
+                while at < end {
+                    match text[at..].bytes().next() {
+                        Some(b'"') => {
+                            let mut k = at;
+                            if gql_string(text, &mut k) {
+                                at = k;
+                            } else {
+                                at += 1;
+                            }
+                        }
+                        Some(b'#') => {
+                            at += text[at..end].find('\n').unwrap_or(end - at);
+                        }
+                        Some(b'$') => {
+                            at += 1;
+                            if let Some(variable) = gql_name(text, &mut at) {
+                                uses.push((scope, fragment, variable.to_string()));
+                            }
+                        }
+                        _ => at += text[at..].chars().next().map_or(1, char::len_utf8),
+                    }
+                }
+            }
+            _ => i += rest.chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    definitions
+        .iter()
+        .find_map(|(at, in_fragment, name, cut, material)| {
+            (*material
+                && uses.iter().any(|(used_in, used_fragment, used)| {
+                    used == name
+                        && (used_in == at && used_fragment == in_fragment
+                            || (*used_fragment && !in_fragment))
+                }))
+            .then_some(*cut)
         })
 }
 
@@ -4754,65 +6914,6 @@ fn looks_like_graphql(text: &str) -> bool {
 /// and a sentence inside a `body:` string all stay what they are,
 /// which a flat named-parameter scan over the document couldn't say.
 fn graphql_credential(text: &str) -> bool {
-    // One string literal at `at`, as its contents and the byte after
-    // it. Block strings stand raw; a regular string's escapes come
-    // off, so `"token: …\nname: x"` gets read as the lines it is.
-    fn string_at(text: &str, at: usize) -> Option<(String, usize)> {
-        let tail = &text[at..];
-        if let Some(inner) = tail.strip_prefix("\"\"\"") {
-            return Some(match inner.find("\"\"\"") {
-                Some(e) => (inner[..e].to_string(), at + 3 + e + 3),
-                None => (inner.to_string(), text.len()),
-            });
-        }
-        let inner = tail.strip_prefix('"')?;
-        let mut out = String::new();
-        let mut chars = inner.char_indices();
-        while let Some((i, c)) = chars.next() {
-            match c {
-                '"' => return Some((out, at + 1 + i + 1)),
-                '\\' => match chars.next() {
-                    Some((_, 'n')) => out.push('\n'),
-                    Some((_, 't')) => out.push('\t'),
-                    Some((_, 'r')) => out.push('\r'),
-                    Some((_, 'b')) => out.push('\u{8}'),
-                    Some((_, 'f')) => out.push('\u{c}'),
-                    // `\u0074oken` is the word it spells, in either
-                    // the fixed or the braced spelling.
-                    Some((_, 'u')) => {
-                        let mut digits = String::new();
-                        let mut lookahead = chars.clone();
-                        if matches!(lookahead.next(), Some((_, '{'))) {
-                            chars = lookahead;
-                            for (_, d) in chars.by_ref() {
-                                if d == '}' {
-                                    break;
-                                }
-                                digits.push(d);
-                            }
-                        } else {
-                            for _ in 0..4 {
-                                match chars.next() {
-                                    Some((_, d)) => digits.push(d),
-                                    None => break,
-                                }
-                            }
-                        }
-                        out.push(
-                            u32::from_str_radix(&digits, 16)
-                                .ok()
-                                .and_then(char::from_u32)
-                                .unwrap_or('?'),
-                        );
-                    }
-                    Some((_, other)) => out.push(other),
-                    None => break,
-                },
-                _ => out.push(c),
-            }
-        }
-        Some((out, text.len()))
-    }
     let bytes = text.as_bytes();
     let mut i = 0;
     let mut parens = 0i32;
@@ -4822,7 +6923,7 @@ fn graphql_credential(text: &str) -> bool {
                 i = text[i..].find('\n').map_or(text.len(), |e| i + e);
             }
             b'"' => {
-                let (content, end) = string_at(text, i).unwrap_or_default();
+                let (content, end) = graphql_string_at(text, i).unwrap_or_default();
                 if field_value_credential(&content) {
                     return true;
                 }
@@ -4863,7 +6964,7 @@ fn graphql_credential(text: &str) -> bool {
                     value
                 };
                 let material = if value.starts_with('"') {
-                    string_at(value, 0).is_some_and(|(s, _)| !nonmaterial_value(&s))
+                    graphql_string_at(value, 0).is_some_and(|(s, _)| !nonmaterial_value(&s))
                 } else if value.starts_with('$') {
                     false
                 } else {
@@ -4891,7 +6992,7 @@ fn graphql_credential(text: &str) -> bool {
             _ => i += 1,
         }
     }
-    false
+    graphql_feeding_default(text).is_some()
 }
 
 /// A GraphQL document under a `query` key, judged as code whatever
@@ -5375,6 +7476,12 @@ pub(crate) fn api_field_credential(pair: &str, typed: bool) -> Option<&'static s
     // whose key merely looks like a flag, and the dashes carry no meaning.
     let key = key.trim_start_matches('-');
     let decoded = percent_decoded(key);
+    if decoded
+        .as_deref()
+        .is_some_and(|k| workflow_permission(k, value))
+    {
+        return None;
+    }
     if decoded.as_deref().is_none_or(credential_key) {
         return Some("a credential under a credential-named field");
     }
@@ -5689,7 +7796,13 @@ pub fn strip_credentials(text: &str) -> String {
         ))));
         return format!("{head} <redacted>");
     }
-    scrub_named_credential(&scrub_bearer_values(&scrub_segments(&scrub_tokens(text))))
+    // A named credential cuts first as well as last, because the
+    // token pass reads `user?token={{ … }}` as a target with a
+    // query and would eat the name while leaving the spaced value
+    // standing with nothing naming it. The other passes still
+    // clean whatever head the cut leaves.
+    let named = scrub_named_credential_with(text, false);
+    scrub_named_credential(&scrub_bearer_values(&scrub_segments(&scrub_tokens(&named))))
 }
 
 /// Each whitespace token with its userinfo and target tail gone, the
@@ -6069,6 +8182,16 @@ fn scrub_bearer_values(text: &str) -> String {
                 continue;
             }
             if !assignments.is_empty() && assignments.iter().all(|a| descriptive(a.key)) {
+                // A shaped word bare beside the pairs or in a
+                // comment after them loses the rest of the line,
+                // the same answer the call's reader gives.
+                if scheme_value_credential(line) {
+                    out.push_str(&text[cursor..start]);
+                    out.push_str("<redacted>");
+                    cursor = line_end;
+                    search = cursor;
+                    continue;
+                }
                 search = after_word;
                 continue;
             }
@@ -6135,6 +8258,20 @@ fn scrub_bearer_values(text: &str) -> String {
             || !value.bytes().any(|b| b.is_ascii_alphanumeric())
             || (!credential_shaped && !plain_counts)
         {
+            // The marker, status or reference in front doesn't
+            // shelter a shaped word behind it: the record loses
+            // the rest of the line rather than keeping the value
+            // the call refused.
+            let line_end = text[start..].find('\n').map_or(text.len(), |e| start + e);
+            if strong_shaped_trailing(&text[start..line_end])
+                && scheme_value_credential(&text[after_word..line_end])
+            {
+                out.push_str(&text[cursor..start]);
+                out.push_str("<redacted>");
+                cursor = line_end;
+                search = cursor;
+                continue;
+            }
             search = after_word;
             continue;
         }
@@ -6160,6 +8297,13 @@ fn scrub_bearer_values(text: &str) -> String {
 /// which takes `token <secret>` without taking "the stored token has
 /// a shape", "auth status" or "basic checks".
 fn scrub_named_credential(text: &str) -> String {
+    scrub_named_credential_with(text, true)
+}
+
+/// [`scrub_named_credential`], with the spaced-name scan left for
+/// the last pass when `full` doesn't stand: a scheme's value loses
+/// only itself, so `Bearer <redacted> and more` keeps its sentence.
+fn scrub_named_credential_with(text: &str, full: bool) -> String {
     let Some(decoded) = percent_decoded(text) else {
         return "<redacted>".to_string();
     };
@@ -6184,7 +8328,7 @@ fn scrub_named_credential(text: &str) -> String {
     // from the key either way, so it doesn't need the indentation
     // the call's reader judges.
     let pending_material = |rest: &str| {
-        let rest = trim_spacing_start(rest.trim_start_matches([' ', '\t']));
+        let rest = rest.trim_start_matches([' ', '\t']);
         let mut end = rest.len().min(8192);
         while !rest.is_char_boundary(end) {
             end -= 1;
@@ -6192,16 +8336,33 @@ fn scrub_named_credential(text: &str) -> String {
         let (line, after) = rest[..end].split_once('\n').unwrap_or((&rest[..end], ""));
         let line = trim_spacing(line);
         let stripped = strip_yaml_prefixes(line);
-        (block_scalar_indicator(line)
-            || block_scalar_indicator(stripped)
-            || (stripped.starts_with(['&', '!']) && !stripped.contains(spacing_char))
-            || ["\"\"\"", "'''", "\"", "'"].iter().any(|q| {
-                stripped
-                    .strip_prefix(q)
-                    .is_some_and(|inner| !inner.contains(q))
+        // A shaped word indented under a status or a reference is
+        // the multiline value the call refuses, so the record
+        // cuts from the key; the indented sentence stays.
+        let shaped_under = after
+            .lines()
+            .take_while(|next| {
+                trim_spacing(next).is_empty()
+                    || next.starts_with([' ', '\t'])
+                    || trim_spacing_start(next).starts_with("- ")
             })
-            || line.is_empty())
-            && after.bytes().any(|b| b.is_ascii_alphanumeric())
+            .any(|next| {
+                let next = trim_spacing_start(next);
+                !next.is_empty()
+                    && line_assignments(next).is_empty()
+                    && strong_shaped_trailing(next)
+            });
+        shaped_under
+            || (block_scalar_indicator(line)
+                || block_scalar_indicator(stripped)
+                || (stripped.starts_with(['&', '!']) && !stripped.contains(spacing_char))
+                || ["\"\"\"", "'''", "\"", "'"].iter().any(|q| {
+                    stripped
+                        .strip_prefix(q)
+                        .is_some_and(|inner| !inner.contains(q))
+                })
+                || line.is_empty())
+                && after.bytes().any(|b| b.is_ascii_alphanumeric())
     };
     let spans = variable_spans(&decoded);
     for (i, &b) in bytes.iter().enumerate() {
@@ -6227,7 +8388,7 @@ fn scrub_named_credential(text: &str) -> String {
         // The shared reader, so a backticked or spaced key redacts
         // exactly where it refuses.
         if let Some((start, key)) = key_before_separator(&decoded, i) {
-            if credential_key(key) {
+            if credential_key(key) && !workflow_permission(key, &decoded[value_at..]) {
                 note(start, i, if matches!(b, b':' | b'=') { b } else { b' ' });
             }
         }
@@ -6308,6 +8469,7 @@ fn scrub_named_credential(text: &str) -> String {
                     }
                     if index == 0
                         && words.len() == 2
+                        && !word.contains([':', '='])
                         && credential_key(word.trim_matches(['*', '`', '"', '\'']))
                         && !nonmaterial_word(words[1])
                         && !words[1].starts_with(['=', ':', '<'])
@@ -6414,7 +8576,7 @@ fn scrub_named_credential(text: &str) -> String {
                 || value.bytes().filter(|b| b.is_ascii_uppercase()).count() >= 2)
     };
     let mut i = 0;
-    while i < bytes.len() {
+    while full && i < bytes.len() {
         if !key_char(bytes[i]) {
             i += 1;
             continue;
@@ -6440,6 +8602,14 @@ fn scrub_named_credential(text: &str) -> String {
     }
     for (start, value_start) in xml_credential_elements(&decoded) {
         note(start, value_start - 1, b'>');
+    }
+    // A variable default that feeds a credential argument cuts
+    // from the definition, since no named assignment stands
+    // beside the value the document carries.
+    if decoded.contains('$') {
+        if let Some(at) = graphql_feeding_default(&decoded) {
+            note(at, at, b' ');
+        }
     }
     let Some((_, at, kind)) = best else {
         return text.to_string();
@@ -7172,8 +9342,13 @@ pub fn credential_header(header: &str) -> Option<&'static str> {
     if !name.is_empty() && percent_decoded(name).is_none_or(|n| credential_key(&n)) {
         return Some("credential");
     }
-    let scheme = value.split([';', ',']).any(|s| scheme_credential(s.trim()));
+    // The whole value meets the line's scheme question, commas
+    // included: a Digest is one scheme whose pairs are
+    // comma-separated, so cutting on commas first left only the
+    // first pair beside the scheme name and field order decided.
+    let scheme = scheme_credential(value) || scheme_line_credential(value);
     (scheme
+        || override_parameter(value)
         || password_or_parameter_credential(value).is_some()
         || embedded_url_credential(value)
         || percent_decoded(value).is_none_or(|d| embedded_url_credential(&d)))
@@ -9634,7 +11809,6 @@ mod tests {
             "{1:\"x\"}".to_string(),
             "{\"a\" 1}".to_string(),
             "{\"a\":1 \"b\":2}".to_string(),
-            "[1;2]".to_string(),
             "{\"a\":}".to_string(),
             "{\"a\":\"x".to_string(),
             "[1,2".to_string(),
@@ -9736,6 +11910,340 @@ mod tests {
         ] {
             assert!(uninspectable_json(body.as_bytes()), "{body}");
         }
+    }
+
+    /// Punctuation inside a bracket isn't document furniture. The
+    /// reader before this one called it malformed and let furniture
+    /// seen earlier outvote a bare word seen later, so a log date
+    /// opening an issue body refused as broken JSON while the same
+    /// mapping answered differently with its entries swapped. The
+    /// prose list is drawn from real issue openers, and every shape
+    /// in it also answers inside a JSON body string and in a wide
+    /// spelling, since that's where the last round's list stopped.
+    #[test]
+    fn a_log_date_isnt_broken_json_and_order_doesnt_decide() {
+        let prose = [
+            "[2024-01-01] ERROR cache missed for key abc",
+            "[2024-01-01 10:30:00] ERROR cache missed",
+            "[2024-01-01T10:30:00Z] ERROR cache missed",
+            "[2024-01-01T10:30:00+01:00] ERROR cache missed",
+            "[2024-01-01] [ERROR] cache missed",
+            "[INFO] [cache] warmed in 3s",
+            "[10:30] the deploy started and then hung",
+            "[10:30:45] ERROR timeout after 30s",
+            "[10:30-11:00] the window",
+            "[1.2.3] release notes: the cache is fixed",
+            "[0.9.0] broke the footnote case",
+            "[1.2.3-rc.1] release notes",
+            "[1.2.3+build.5] release notes",
+            "[192.168.1.1] refused the connection",
+            "[::1] refused the connection",
+            "[2001:db8::1] refused the connection",
+            "[fe80::1%eth0] refused the connection",
+            "[10.0.0.0/8] is private",
+            "[aa:bb:cc:dd:ee:ff] was the address",
+            "[100%] of requests missed the cache",
+            "[99.9%] uptime, more or less",
+            "[3/4] of the tests passed",
+            "[2024/01/01] the incident started",
+            "[2024-2025] was the window",
+            "[1-2] pages in, it crashes",
+            "[3-1] final score in the test",
+            "[3:1] final score",
+            "[1; 2] in the old notation",
+            "[1;2]",
+            "[1|2] either value works",
+            "[1+2] is what the formula says",
+            "[1=2] obviously false, but it printed that",
+            "[2*3] the matrix shape",
+            "[2^10] entries in the table",
+            "[1<2] as printed by the tool",
+            "[?] unclear what happened",
+            "[!] the deploy failed",
+            "[?!] really",
+            "[#123] fixed the cache",
+            "[#123, #124] both fixed",
+            "[***] redacted",
+            "[...] and so on",
+            "[1, 2, ...] and so on",
+            "[0, 1) is half open, so 1 is out",
+            "[,] neither is this",
+            "{,} is not valid, obviously",
+            "{\"key\": ...} is the shape we send",
+            "{\"key\": \"value\", ...} and more like that",
+            "{...} the rest of it",
+            "{'a': 1} is the dict it printed",
+            "{'a': {'b': 2}} is the dict it printed",
+            "{'a', 'b'} is the set",
+            "{\"a\", \"b\"} is the set",
+            "{a: 1} is the object in the console",
+            "{a: {b: 2}} in the console",
+            "{3:2} aspect ratio breaks the layout",
+            "{ 16 : 9 } aspect ratio",
+            "[16:9] aspect ratio",
+            "{10:30} the meeting",
+            "{note: 3} things to check",
+            "{count: 2} was in the config I pasted",
+            "{retries: 3, timeout: 30} in the config",
+            "{data-x: 1} in the config",
+            "{my.field: 1} in the config",
+            "{a: 2024-01-01} in the config",
+            "{\"a\": 2024-01-01} in the config",
+            // Order doesn't decide a mapping: a bare word makes it
+            // config wherever it stands, and the guard reads its
+            // strings either way.
+            "{\"a\": x, \"b\": 1} in the config",
+            "{\"b\": 1, \"a\": x} in the config",
+            "{name: x, count: 2}",
+            "{count: 2, name: x}",
+            "[1] [2] both papers agree",
+            "[1] 2 things went wrong",
+            "[\"quoted\", \"more\"] and then prose",
+            "[NaN, Infinity] is what it returned",
+            "[0xdeadbeef] the marker",
+            "[1.5e3] requests per second",
+            "[$100] the price",
+            "[@octocat] please look",
+            "[x = 1] after the step",
+            "[^a-z0-9]+ is the pattern",
+            "# Title\n\n[2024-01-01] ERROR cache\n",
+            "<!-- hidden -->\n[2024-01-01] ERROR cache",
+            "---\ntitle: Bug\n---\n[2024-01-01] ERROR cache\n",
+            "[2024-01-01] [ERROR] [cache] missed again",
+            "# Title\n\n{\"a\":1}\n",
+            "# Title\n\n[1,2,3]\n",
+            "<!-- instructions -->\n\n{\"a\":1}\n",
+        ];
+        for body in prose {
+            assert!(!looks_like_json(body.as_bytes()), "{body:?}");
+            assert_eq!(api_field_file_credential(body.as_bytes()), None, "{body:?}");
+            assert_eq!(api_input_credential(body.as_bytes()), None, "{body:?}");
+            let wrapped = format!("{{\"body\":{}}}", serde_json::to_string(body).unwrap());
+            assert_eq!(api_input_credential(wrapped.as_bytes()), None, "{wrapped}");
+            assert_eq!(
+                api_field_file_credential(wrapped.as_bytes()),
+                None,
+                "{wrapped}"
+            );
+        }
+        // Spacing in front of prose stays spacing, in the spellings
+        // the readers used to disagree about.
+        for prefix in ["\u{b}", "\u{c}", "\u{a0}", "\u{200b}", "\u{feff}"] {
+            let body = format!("{prefix}[2024-01-01] ERROR cache");
+            assert!(!looks_like_json(body.as_bytes()), "{body:?}");
+            let doc = format!("{prefix}{{\"a\":1}}");
+            assert!(looks_like_json(doc.as_bytes()), "{doc:?}");
+        }
+        // Real documents still refuse, clean contents included: a
+        // whole container however its keys are joined, JSON5, a
+        // second document of any shape, and the stated furniture
+        // price with prose behind it.
+        for body in [
+            "{count: 2}",
+            "{data-x: 1}",
+            "{my.field: 1}",
+            "{a/b: 1}",
+            "{@type: 1}",
+            "{a@b.com: 1}",
+            "{2024-01-01: 1}",
+            "{3:2}",
+            "{'a': 1}",
+            "{a=1}",
+            "{a=>1}",
+            "[1]\n[2]\n",
+            "[1]\n2\n",
+            "[1] true",
+            "[1] \"x\"",
+            "[1]\n# a comment\n[2]\n",
+            "{\"a\":1}{\"b\":2}",
+            "# a comment\n{\"a\":1}",
+            "; a comment\n{\"a\":1}",
+            "-- a comment\n{\"a\":1}",
+            "<!-- a comment -->{\"a\":1}",
+            "// a comment\n{\"a\":1}",
+            "/* a comment */ {\"a\":1}",
+            "{\"a\":1} is what came back",
+            "[{\"a\":1}] is what came back",
+            "{\"a\":{\"b\":2}} came back twice",
+            "[1,2,] trailing comma in the docs",
+            "{a: 1,} trailing comma",
+            "[1 2] is what the parser accepted",
+            "{\"a\":1 \"b\":2} is what it printed",
+            "[/*c*/1] is what it printed",
+            "{\"a\":} is what it printed",
+            "{\"a\" 1} is what it printed",
+            "[1,2",
+            "{\"a\":\"x",
+        ] {
+            assert!(looks_like_json(body.as_bytes()), "{body:?}");
+            assert!(uninspectable_json(body.as_bytes()), "{body:?}");
+        }
+        // A whole valid document is a document that parses, deep
+        // nesting included, and one level past the parser's limit
+        // is uninspectable rather than prose.
+        for body in [
+            "{\"a\":1}".to_string(),
+            "{\"a\":1,\"a\":2}".to_string(),
+            "[1,2,3]".to_string(),
+            format!("{}{}", "[".repeat(127), "]".repeat(127)),
+        ] {
+            assert!(looks_like_json(body.as_bytes()), "{body:.60}");
+            assert!(!uninspectable_json(body.as_bytes()), "{body:.60}");
+        }
+        let deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
+        assert!(uninspectable_json(deep.as_bytes()));
+        // Wide prose stays prose and wide JSON stays a document,
+        // with a non-breaking space in front of either.
+        let encode = |text: &str, width: usize, little: bool| {
+            let mut out = Vec::new();
+            for c in text.chars() {
+                let bytes = if little {
+                    (c as u32).to_le_bytes()
+                } else {
+                    (c as u32).to_be_bytes()
+                };
+                out.extend_from_slice(if little {
+                    &bytes[..width]
+                } else {
+                    &bytes[4 - width..]
+                });
+            }
+            out
+        };
+        for width in [2, 4] {
+            for little in [true, false] {
+                for body in [
+                    "[2024-01-01] ERROR cache",
+                    "[1] First, cache.",
+                    "{3:2} aspect",
+                ] {
+                    assert!(
+                        !looks_like_json(&encode(body, width, little)),
+                        "{width} {little} {body:?}"
+                    );
+                }
+                for body in ["{\"a\":1}", "[1,2,3]", "\u{a0}{\"a\":1}", "# c\n{\"a\":1}"] {
+                    assert!(
+                        uninspectable_json(&encode(body, width, little)),
+                        "{width} {little} {body:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The two scans a hot machine found quadratic, held to their
+    /// work rather than to a clock. A template search ends at the
+    /// first byte a name can't hold, the variable sweep carries its
+    /// close positions beside its openings, the loose reading only
+    /// moves forwards over the remainder behind an assignment, and
+    /// the number scan runs only on a document serde read whole.
+    #[test]
+    fn a_body_of_braces_and_a_long_line_cost_their_length() {
+        for text in [
+            format!("a: {}", "{".repeat(80_000)),
+            format!("a: {}", "${".repeat(40_000)),
+            "{{ a ".repeat(16_000),
+            "${x:?".repeat(16_000),
+            format!("{}}}", "${x:?".repeat(16_000)),
+            "%A".repeat(40_000),
+            "{{ env.TOKEN }} ".repeat(5_000),
+            "${TOKEN:?need it} ".repeat(5_000),
+        ] {
+            let mut work = 0;
+            let spans = variable_spans_work(&text, &mut work);
+            assert!(
+                work <= text.len() * 6,
+                "{} bytes cost {work} examined, {} spans",
+                text.len(),
+                spans.len()
+            );
+        }
+        // The references themselves still read whole, long names
+        // and error messages included.
+        for text in [
+            "{{ env.TOKEN }}".to_string(),
+            "${{ secrets.GITHUB_TOKEN }}".to_string(),
+            // Long by segments, since one segment past a name's
+            // length is the shaped literal a template mustn't excuse.
+            format!("{{{{ {} }}}}", vec!["segment"; 500].join(".")),
+            format!("${{x:?{}}}", "need it ".repeat(500)),
+            "${TOKEN:-}".to_string(),
+            "$TOKEN and %TOKEN% and $(TOKEN)".to_string(),
+        ] {
+            assert!(!variable_spans(&text).is_empty(), "{text:.60}");
+        }
+        assert!(variable_spans("{{ a {{ b }}").len() <= 1);
+        assert!(variable_spans(&format!("{{{{ {} }}}}", "a".repeat(4_000))).is_empty());
+        // Every assignment on a long line asks about the remainder
+        // behind it, and the remainders together cost a few times
+        // the line rather than its square. The plain version of
+        // the same line stands beside the braced one, since that's
+        // the comparison that isolated the shape question.
+        for line in [
+            (0..4_000)
+                .map(|i| format!("a{i}: {{x: y}}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            (0..4_000)
+                .map(|i| format!("a{i}: [1, 2]"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            (0..4_000)
+                .map(|i| format!("a{i}:y"))
+                .collect::<Vec<_>>()
+                .join(","),
+            (0..4_000)
+                .map(|i| format!("a{i}: [\"x\"]"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ] {
+            let mut work = 0;
+            for assignment in line_assignments(&line) {
+                let rest = trim_spacing_start(&line[assignment.value_at..]);
+                looks_like_json_work(rest.as_bytes(), &mut work);
+                let mut numbers = 0;
+                Json::parse_work(rest.as_bytes(), &mut numbers);
+                work += numbers;
+            }
+            assert!(
+                work <= line.len() * 4,
+                "{} bytes cost {work} examined",
+                line.len()
+            );
+            // The line itself still answers clean, the way its
+            // short spelling does.
+            assert_eq!(api_input_credential(line.as_bytes()), None);
+        }
+        // An unclosed comment or string behind an assignment is
+        // the other shape: the reading travels to the end of the
+        // line once, claims the container, and the line refuses
+        // there rather than asking the assignments behind it.
+        for line in [
+            (0..4_000)
+                .map(|i| format!("a{i}: [/*"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            format!("a: [\"{}", "x ".repeat(50_000)),
+        ] {
+            let first = &line[line_assignments(&line)[0].value_at..];
+            let mut work = 0;
+            assert!(looks_like_json_work(
+                trim_spacing_start(first).as_bytes(),
+                &mut work
+            ));
+            assert!(work <= line.len(), "{} bytes cost {work}", line.len());
+            assert!(api_input_credential(line.as_bytes()).is_some());
+        }
+        // A document serde won't read never reaches the number
+        // scan, however long the tail behind the first bad byte.
+        let mut work = 0;
+        let bad = format!("{{x {}", "1 ".repeat(100_000));
+        assert!(Json::parse_work(bad.as_bytes(), &mut work).is_none());
+        assert_eq!(work, 0);
+        let good = format!("[{}1]", "1,".repeat(50_000));
+        assert!(Json::parse_work(good.as_bytes(), &mut work).is_some());
+        assert_eq!(work, good.len());
     }
 
     /// An empty value can't hide the real one, and the canonical form
@@ -10325,6 +12833,638 @@ mod tests {
             "GH_SIGMASK",
             "REPORT_PATH",
             "RUST_LOG",
+        ] {
+            assert!(!per_call_child_variable(name), "{name}");
+        }
+    }
+
+    /// A workflow permission, a curl reference and ordinary names
+    /// run, while the same names carrying a value still refuse. The
+    /// neighbours matter more than the named cases here: every
+    /// permission word and quoting, every reference spelling code
+    /// writes, and rates and English words beside the stems.
+    #[test]
+    fn ordinary_workflows_and_references_run() {
+        let fake = "FAKE-SYNTH-123456";
+        let wrapped = |doc: &str| format!("{{\"body\":{}}}", serde_json::to_string(doc).unwrap());
+        let workflow = "name: deploy\npermissions:\n  contents: read\n  id-token: write\n  packages: write\n  security-events: write\njobs:\n  d:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          token: ${{ secrets.GITHUB_TOKEN }}\n";
+        for doc in [
+            workflow.to_string(),
+            "id-token: write\n".into(),
+            "id-token: read\n".into(),
+            "id-token: none\n".into(),
+            "id-token: \"write\"\n".into(),
+            "id-token: 'none'\n".into(),
+            "permissions: {contents: read, id-token: write}\n".into(),
+            "permissions:\n  id-token: write # for OIDC\n  contents: read\n".into(),
+            "id-token: write, contents: read\n".into(),
+            "attestations: write\nid-token: write\n".into(),
+            "curl -H \"Authorization: Bearer $TOKEN\" https://api.example.com\n".into(),
+            "curl -H 'Authorization: Bearer $TOKEN' https://api.example.com\n".into(),
+            "curl -H \"Authorization: Bearer ${TOKEN}\" https://api.example.com\n".into(),
+            "curl --header \"Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}\" https://api.example.com\n".into(),
+            "Authorization: Bearer $TOKEN\n".into(),
+            "Authorization: Bearer ${TOKEN:-}\n".into(),
+            "Authorization: Basic $CREDENTIALS\n".into(),
+            "Authorization: Token {{ env.TOKEN }}\n".into(),
+            "headers = {\"Authorization\": f\"Bearer {token}\"}\n".into(),
+            "Authorization: `Bearer ${token}`\n".into(),
+            "Authorization: \"Bearer $TOKEN\"\n".into(),
+            "Authorization: Bearer [REDACTED]\n".into(),
+            "Authorization: failed with 401\n".into(),
+            "Token: expired 2026-01-01 # rotated last week\n".into(),
+            "token: \"\" # see https://docs.example.com/auth/rotation\n".into(),
+            "token: $TOKEN # GITHUB_TOKEN in CI, v1.2.3\n".into(),
+            "token: expired // the runbook covers it\n".into(),
+            "token: expired <!-- rotated in 2024 -->\n".into(),
+            "token: expired\n  and the sentence continues here\n".into(),
+            "token: expired # fixed in https://github.com/o/r/issues/123#issuecomment-456\n".into(),
+            "{token: expired, sha: abc123456, name: x}\n".into(),
+            "Designer: @octocat\n".into(),
+            "designer: alice\nsignage: updated\ndesignated: alice\n".into(),
+            "sessions_per_day: 12\ntokens_per_minute: 30\nsession_rate: 2\n".into(),
+            "keyframe: 24\nkeyframes: 12\nkeyframe_rate: 24\n".into(),
+            "oauth_provider: github\ncookie_recipe: chocolate-chip\nsubsidy: 5000\n".into(),
+            "patchwork: enabled\npinball: high-score\nresidue: cleaned\npatient: waiting\n".into(),
+            "token:\n  $TOKEN\n".into(),
+            "token:\n  ${{ secrets.GITHUB_TOKEN }}\n".into(),
+            "token: |\n  ${{ secrets.GITHUB_TOKEN }}\n".into(),
+            "token: <your-token>\ntoken: <GITHUB_TOKEN>\npassword: <hunter>\n".into(),
+            "token: ${TOKEN:?token is required}\n".into(),
+            "token: {{ env.TOKEN }}\ntoken: ${{ steps.build-1.outputs.token }}\n".into(),
+            "curl -s -H \"Accept: application/vnd.github+json\" -H \"Authorization: Bearer $GH_TOKEN\" https://api.github.com/user\n".into(),
+            "identity_provider_name: okta\naccess_log_path: /var/log/x\nprivate_repo_count: 3\n".into(),
+            "api_docs_url: https://example.com/docs\nclient_version_number: 3\n".into(),
+            "public_key_material: ssh-ed25519 AAAA\n".into(),
+            "url: https://api.github.com:443/repos/o/r\n".into(),
+            "identity_hold: 1\nidentity_canary_parent: bash\n".into(),
+            "token:\n  - $TOKEN\n".into(),
+        ] {
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+            assert_eq!(
+                api_input_credential(wrapped(&doc).as_bytes()),
+                None,
+                "{doc:?}"
+            );
+        }
+        assert_eq!(api_input_credential(workflow.as_bytes()), None);
+        assert_eq!(
+            api_input_credential(
+                b"{\"permissions\":{\"id-token\":\"write\",\"contents\":\"read\"}}"
+            ),
+            None
+        );
+        assert_eq!(api_field_credential("id-token=write", false), None);
+        assert_eq!(api_field_credential("a[id-token]=none", false), None);
+        assert_eq!(strip_credentials("id-token: write"), "id-token: write");
+        // The permission's value decides, on every route.
+        for doc in [
+            format!("id-token: {fake}\n"),
+            format!("id-token: write # {fake}\n"),
+            format!("id-token: write,{fake}\n"),
+            format!("id_token: write\nid_token: {fake}\n"),
+            format!("Authorization: Bearer $TOKEN # {fake}\n"),
+            format!("curl -H \"Authorization: Bearer {fake}\" https://api.example.com\n"),
+            format!("Authorization: Bearer ${{TOKEN}}{fake}\n"),
+        ] {
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(
+                api_input_credential(wrapped(&doc).as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(!strip_credentials(&doc).contains(fake), "{doc:?}");
+        }
+        assert!(api_field_credential(&format!("id-token={fake}"), false).is_some());
+        assert!(api_field_credential("id_token=write", false).is_some());
+        assert!(api_input_credential(format!("{{\"id-token\":\"{fake}\"}}").as_bytes()).is_some());
+    }
+
+    /// Mapping furniture is structure rather than characters, and a
+    /// variable default answers for the credential argument it
+    /// feeds. Ordinary documents — aliases, directives, fragments,
+    /// input objects, benign defaults in either order — keep
+    /// running beside the refusals.
+    #[test]
+    fn graphql_grammar_and_variable_defaults_answer() {
+        let fake = "FAKE-SYNTH-123456";
+        let wrapped = |doc: &str| format!("{{\"body\":{}}}", serde_json::to_string(doc).unwrap());
+        for doc in [
+            format!("{{name: x, email: a@b.com, token: {fake}}}"),
+            format!("{{name: x, token: {fake}, labels: {{a: b}}}}"),
+            "{name: x, token: hunter, labels: {a: b}}".to_string(),
+            format!("{{name: $x, token: {fake}}}"),
+            format!("{{name: x, token: {fake}, note: hi...}}"),
+            format!("{{token: {fake}, x: (y)}}"),
+            format!("{{name: x, token: {fake}, tags: [a, b]}}"),
+            format!("{{token: {fake}, nested: {{deep: {{labels: {{a: b}}}}}}}}"),
+            format!("{{a: x @y, token: {fake}}}"),
+            format!("{{ TOKEN={fake}; }}"),
+            format!("{{TOKEN={fake}; curl x;}}"),
+            "{name: x, token: hunter}".into(),
+            "{token: hunter}".into(),
+            format!("query: {{token: {fake}}}"),
+            // Quoted keys are never GraphQL, wherever an ellipsis
+            // stands: it isn't a spread in a mapping.
+            format!("{{\"a\": ..., \"token\":\"{fake}\"}}"),
+            format!("{{\"token\":\"{fake}\", \"a\": ...}}"),
+            format!("{{\"a\": ... , \"b\": 1, \"token\": \"{fake}\"}}"),
+            format!("{{'a': ..., 'token': '{fake}'}}"),
+            format!("{{\"a\": {{...}}, \"token\":\"{fake}\"}}"),
+            format!("{{a: ..., token: {fake}}}"),
+            format!("{{... , token: {fake}}}"),
+            format!("{{\"viewer\": {{\"login\": \"x\"}}, \"token\":\"{fake}\"}}"),
+            format!("mutation: {{token: {fake}}}"),
+        ] {
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(api_input_credential(doc.as_bytes()).is_some(), "{doc:?}");
+            assert!(
+                api_input_credential(wrapped(&doc).as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(
+                api_field_credential(&format!("data={doc}"), false).is_some(),
+                "{doc:?}"
+            );
+            assert!(!strip_credentials(&doc).contains(fake), "{doc:?}");
+        }
+        // The grammar itself rejects quoted keys and a mapping's
+        // ellipsis, whatever the JSON shape makes of them.
+        for doc in [
+            "{\"a\": ..., \"token\":\"x\"}",
+            "{'a': 1}",
+            "{a: ..., token: x}",
+            "{... , token: x}",
+            "{\"viewer\": {\"login\": \"x\"}}",
+        ] {
+            let mut i = 0;
+            assert!(gql_selection_set(doc, &mut i, 0).is_none(), "{doc:?}");
+            assert!(!looks_like_graphql(doc), "{doc:?}");
+        }
+        for doc in [
+            "{ viewer { login } }",
+            "{ viewer login }",
+            "{ token: viewer { login } }",
+            "{ user(login: \"octocat\") { id } }",
+            "{ search(query: \"repo:o/r\", type: ISSUE, first: 10) { nodes { id } } }",
+            "{ viewer @include(if: true) { login } }",
+            "{ ...F }",
+            "{ ... on User { login } }",
+            "{ x(input: {name: \"a@b.com\", labels: [{a: 1}], flag: true}) { id } }",
+            "# a comment\n{ viewer { login } }",
+            "{name: x, labels: {a: b}, email: a@b.com}",
+            "{contents: read, id-token: write, packages: write}",
+            "{ a: viewer { id } b: viewer { id } }",
+            "query Q($first: Int = 25, $q: String = \"is:issue\", $o: Order = {field: CREATED_AT, direction: DESC}) { search(query: $q, first: $first) { nodes { id } } }",
+            "query Q($q: String!) { search(query: $q) { nodes { id } } }",
+            "query { token: viewer { login } }",
+            "query Q($x: String = \"hello\") { y(body: $x) { id } }",
+            "query Q($x: String = \"expired\") { y(token: $x) { id } }",
+            "query Q($x: String) { y(token: $x) { id } }",
+            "query Q($x: Int = 10, $s: String = \"notes\") { y(first: $x, body: $s) { id } }",
+            "query A($x: String = \"hello\") { y(body: $x) { id } } query B($x: String) { y(token: $x) { id } }",
+            "query Q($x: [String!] = []) { y(token: $x) { id } }",
+            "fragment F on T { viewer { login } }",
+        ] {
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+            assert_eq!(
+                api_input_credential(wrapped(doc).as_bytes()),
+                None,
+                "{doc:?}"
+            );
+        }
+        for query in [
+            format!("query Q($x: String = \"{fake}\") {{ y(token: $x) {{ id }} }}"),
+            "query Q($x: String = \"hunter\") { y(token: $x) { id } }".to_string(),
+            format!("query Q($a: String = \"{fake}\", $b: Int = 1) {{ y(token: $a) {{ id }} }}"),
+            format!("query Q($b: Int = 1, $a: String = \"{fake}\") {{ y(token: $a) {{ id }} }}"),
+            format!("mutation M($x: String = \"{fake}\") {{ y(input: {{token: $x}}) {{ id }} }}"),
+            format!("query Q($x: String = \"{fake}\") {{ y(token: [$x]) {{ id }} }}"),
+            format!("query Q($x: String = \"{fake}\") {{ y(token: {{value: $x}}) {{ id }} }}"),
+            format!("query Q($x: String = \"{fake}\") {{ y @dir(token: $x) {{ id }} }}"),
+            format!("query Q($x: [String] = [\"{fake}\"]) {{ y(token: $x) {{ id }} }}"),
+            format!("query Q($x: Input = {{value: \"{fake}\"}}) {{ y(token: $x) {{ id }} }}"),
+            "query Q($x: Int = 123456) { y(signing_hex: $x) { id } }".to_string(),
+            format!("query Q($x: String = \"{fake}\") {{ ...F }} fragment F on T {{ y(token: $x) {{ id }} }}"),
+            format!("query Q($x: String! = \"\"\"{fake}\"\"\") {{ y(secret: $x) {{ id }} }}"),
+        ] {
+            assert!(
+                api_field_credential(&format!("query={query}"), false).is_some(),
+                "{query}"
+            );
+            assert!(api_field_file_credential(query.as_bytes()).is_some(), "{query}");
+            let input = format!("{{\"query\":{}}}", serde_json::to_string(&query).unwrap());
+            assert!(api_input_credential(input.as_bytes()).is_some(), "{query}");
+            let clean = strip_credentials(&format!("search issues {query}"));
+            assert!(!clean.contains(fake), "{query} -> {clean:?}");
+            assert_eq!(strip_credentials(&clean), clean, "{query}");
+        }
+    }
+
+    /// A shaped word beside a credential key counts wherever it
+    /// stands: a trailing comment in any marker, what follows a
+    /// separator that introduces no assignment, an indented
+    /// continuation, and a scheme whose pairs or marker come in
+    /// any order. The audit answers with the call, because a
+    /// refusal that leaves the value at rest isn't one.
+    #[test]
+    fn a_shaped_word_beside_a_credential_counts_wherever_it_stands() {
+        let fake = "FAKE-SYNTH-123456";
+        let wrapped = |doc: &str| format!("{{\"body\":{}}}", serde_json::to_string(doc).unwrap());
+        let mut docs = Vec::new();
+        for opening in [
+            "\"\"",
+            "''",
+            "[]",
+            "{}",
+            "expired",
+            "false",
+            "null",
+            "~",
+            "$TOKEN",
+            "${TOKEN}",
+            "${{ secrets.GITHUB_TOKEN }}",
+            "<hunter>",
+            "\"expired\"",
+            "***",
+        ] {
+            for marker in ["#", "//", "/*", "<!--", "--", "%", ";"] {
+                docs.push(format!("token: {opening} {marker} {fake}\n"));
+            }
+            docs.push(format!("token: {opening}\n  {fake}\n"));
+            docs.push(format!("token: {opening}\n  and then\n  {fake}\n"));
+        }
+        docs.extend([
+            format!("token: \"\" /* {fake} */\n"),
+            format!("token: \"\" <!-- {fake} -->\n"),
+            format!("Authorization: failed # {fake}\n"),
+            format!("token: # {fake}\n"),
+            format!("token: | # {fake}\nname: x\n"),
+            format!("x: &a expired\ntoken: *a # {fake}\n"),
+            format!("x: &a expired\ntoken: *a\n  {fake}\n"),
+            format!("token: expired\n  # {fake}\n"),
+            format!("? token\n: {fake}\n"),
+            format!("Accept: Bearer [REDACTED] extra {fake}\n"),
+            format!("Accept: Bearer expired extra {fake}\n"),
+            format!("Bearer [REDACTED] extra {fake}\n"),
+            format!("Accept: Bearer $TOKEN # {fake}\n"),
+            format!("Accept: Digest realm=\"r\", {fake}\n"),
+            format!("Accept: Digest realm=\"r\" # {fake}\n"),
+            format!("token=<{fake}>\n"),
+            format!("token: <{fake}>\n"),
+            format!("token: ${{TOKEN:?{fake}}}\n"),
+            format!("token: ${{TOKEN?{fake}}}\n"),
+            format!("token: {{{{ {fake} }}}}\n"),
+            format!("token: ${{{{ {fake} }}}}\n"),
+            format!("token: ${{{{ secrets.{fake} }}}}\n"),
+            "token: {{ FAKE123456 }}\n".to_string(),
+            format!("TOKEN=\"\n\"{fake}\n"),
+            format!("TOKEN='\n'{fake}\n"),
+            format!("TOKEN=\"\"\"\n\"\"\"{fake}\n"),
+            format!("TOKEN=\"\n\n\"{fake}\n"),
+            format!("TOKEN=\"\n\" TOKEN2={fake}\n"),
+            "TOKEN=\"\n\"hunter\n".to_string(),
+            format!("TOKEN=\"\n\" # {fake}\n"),
+            format!("token: expired ({fake})\n"),
+            format!("token: \"\"//{fake}\n"),
+            format!("Accept: Digest charset=UTF-8, realm=\"r\", response=\"{fake}\"\n"),
+            format!("SigningHex: {fake}\n"),
+        ]);
+        for doc in &docs {
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(
+                api_input_credential(wrapped(doc).as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            let clean = strip_credentials(&format!("search issues {doc}"));
+            assert!(!clean.contains(fake), "{doc:?} -> {clean:?}");
+            assert_eq!(strip_credentials(&clean), clean, "{doc:?}");
+        }
+        // Raw bodies and endpoints ask the strict question, with
+        // commas and their kin introducing no assignment.
+        for doc in [
+            format!("token: \"\" # {fake}\n"),
+            format!("token: expired\n  {fake}\n"),
+            format!("token=<{fake}>\n"),
+        ] {
+            assert!(api_input_credential(doc.as_bytes()).is_some(), "{doc:?}");
+        }
+        for target in [
+            format!("user?token=expired,{fake}"),
+            format!("user?token=\"\",{fake}"),
+            format!("user?token=$TOKEN,{fake}"),
+            format!("user?token=expired;{fake}"),
+            format!("user?token=expired|{fake}"),
+            format!("user?token=\"\"&&{fake}"),
+            "user?token=expired,hunter".to_string(),
+            format!("user?token=<{fake}>"),
+            format!("user?token=${{TOKEN:?{fake}}}"),
+            format!("user?token={{{{ {fake} }}}}"),
+        ] {
+            assert!(target_credential(&target, "octocat").is_some(), "{target}");
+            assert!(!strip_credentials(&target).contains(fake), "{target}");
+        }
+        for target in [
+            "user?token=expired&sort=name",
+            "user?token=&x=1",
+            "user?token=expired,sort=name",
+        ] {
+            assert_eq!(target_credential(target, "octocat"), None, "{target}");
+        }
+        // Digest pairs in any order, through a header as readily as
+        // a field, with a challenge keeping its description.
+        for header in [
+            format!("Accept: Digest realm=\"r\", qop=auth, response=\"{fake}\""),
+            format!("Accept: Digest algorithm=MD5, response=\"{fake}\""),
+            format!("Accept: Digest realm=\"r\"; response=\"{fake}\""),
+            format!("Accept: Digest username=\"u\", realm=\"r\", response=\"{fake}\""),
+            format!("Accept: Hawk ts=\"1\", id=\"x\", mac=\"{fake}\""),
+            format!("Accept: Signature algorithm=\"hs2019\",signature=\"{fake}\""),
+            format!("Accept: x Bearer {fake}"),
+            format!("Accept: auth Bearer {fake}"),
+            format!("Accept: (Bearer {fake})"),
+            format!("Accept: Bearer [REDACTED] extra {fake}"),
+            format!("X-Custom: token=\"\" # {fake}"),
+            format!("X-Custom: token=<{fake}>"),
+            "X-Custom: _method=DELETE".into(),
+            "X-Custom: _method=\"\"DELETE".into(),
+        ] {
+            assert!(credential_header(&header).is_some(), "{header:?}");
+            assert!(
+                api_field_file_credential(format!("{header}\n").as_bytes()).is_some(),
+                "{header:?}"
+            );
+            assert!(!strip_credentials(&header).contains(fake), "{header:?}");
+        }
+        for header in [
+            "Accept: Digest realm=\"example\", qop=auth, algorithm=SHA-256",
+            "Accept: Bearer $TOKEN",
+            "Accept: application/json",
+        ] {
+            assert_eq!(credential_header(header), None, "{header:?}");
+        }
+        // JSON spellings of the placeholder and reference cases.
+        for body in [
+            format!("{{\"token\":\"<{fake}>\"}}"),
+            format!("{{\"token\":\"${{TOKEN:?{fake}}}\"}}"),
+            format!("{{\"token\":\"{{{{ {fake} }}}}\" }}"),
+        ] {
+            assert!(api_input_credential(body.as_bytes()).is_some(), "{body}");
+        }
+        assert_eq!(api_input_credential(b"{\"token\":\"<your-token>\"}"), None);
+        assert_eq!(
+            api_input_credential(b"{\"Authorization\":\"Bearer $TOKEN\"}"),
+            None
+        );
+        // A closing quote with ordinary work behind it runs.
+        assert_eq!(
+            api_field_file_credential(b"token = \"\"\"\n\"\"\"\nname = \"x\"\n"),
+            None
+        );
+        assert_eq!(
+            api_field_file_credential(b"TOKEN=\"\n\" # rotated last week\n"),
+            None
+        );
+    }
+
+    /// The owners fail closed the way the compounds already did, so
+    /// an invented tail needs no entry of its own, and the benign
+    /// side reads whole rather than sheltering material behind a
+    /// familiar first word.
+    #[test]
+    fn key_owners_take_invented_tails() {
+        let fake = "FAKE-SYNTH-123456";
+        let mut refuse: Vec<String> = Vec::new();
+        for owner in [
+            "signing",
+            "vault",
+            "identity",
+            "crypto",
+            "cert",
+            "certificate",
+            "cipher",
+            "encrypted",
+            "encryption",
+            "decryption",
+            "recovery",
+            "private",
+            "sensitive",
+            "confidential",
+            "sealed",
+            "access",
+            "refresh",
+            "master",
+            "root",
+            "ssh",
+            "login",
+            "wallet",
+            "entropy",
+            "symmetric",
+            "capability",
+            "api",
+            "client",
+        ] {
+            for tail in ["hex", "zqx", "data", "value", "words", "frobnicator"] {
+                refuse.push(format!("{owner}_{tail}"));
+                refuse.push(format!("{owner}{tail}"));
+                refuse.push(format!("{owner}_name_{tail}"));
+            }
+        }
+        refuse.extend(
+            [
+                "signing_hex",
+                "vault_hex",
+                "capability_url",
+                "capability_link",
+                "share_link",
+                "sharing_link",
+                "guest_link",
+                "temporary_url",
+                "expiring_link",
+                "recovery_words",
+                "magiclinkfoo",
+                "brokerurlfoo",
+                "resetlinkfoo",
+                "capabilityurlzqx",
+                "share_link_value",
+                "encrypted_public_key",
+                "sensitive_public_key",
+                "confidential_sort_key",
+                "sealed_public_key",
+                "vault_public_key",
+                "crypto_sort_key",
+                "sort_key_data",
+                "hash_key_material",
+                "file_key_data",
+                "config_key_data",
+                "cache_key_data",
+                "qr_code_data",
+                "status_code_hash",
+                "sortkeydata",
+                "hashkeymaterial",
+                "aes_hex",
+                "aes_data",
+                "chacha_data",
+                "secp256k1_data",
+                "curve25519_data",
+                "nistp256_data",
+                "ec_data",
+                "dh_hex",
+                "sharedaccess_zqx",
+                "x_signing_hex",
+                "github_signing_hex",
+                "signing123",
+                "shareurlfoo",
+                "sensitive_cache_key",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        for key in &refuse {
+            assert!(credential_key(key), "{key}");
+            let clean = strip_credentials(&format!("search issues {key}={fake} rest"));
+            assert!(!clean.contains(fake), "{key} -> {clean:?}");
+            assert_eq!(strip_credentials(&clean), clean, "{key}");
+        }
+        for key in [
+            "signing_hex",
+            "capability_url",
+            "recovery_words",
+            "magiclinkfoo",
+        ] {
+            assert!(
+                api_field_file_credential(format!("{key}: {fake}\n").as_bytes()).is_some(),
+                "{key}"
+            );
+            assert!(
+                api_field_credential(&format!("{key}={fake}"), false).is_some(),
+                "{key}"
+            );
+        }
+        assert!(credential_header(&format!("X-Signing-Hex: {fake}")).is_some());
+        assert!(credential_header(&format!("X-Capability-Url: {fake}")).is_some());
+        assert!(api_field_file_credential(
+            format!("query {{ x(signing_hex: \"{fake}\") {{ y }} }}\n").as_bytes()
+        )
+        .is_some());
+        for key in [
+            "code_signing",
+            "signing_bonus",
+            "identity_provider",
+            "identity_provider_url",
+            "vault_name",
+            "vault_url",
+            "vault_server_name",
+            "certificate_status",
+            "certificate_authority",
+            "cert_chain",
+            "certified",
+            "uncertain",
+            "concert_hall",
+            "cryptocurrency",
+            "encryption_enabled",
+            "encryption_at_rest",
+            "recovery_email",
+            "recovery_mode",
+            "private_repo",
+            "private_repository",
+            "private_visibility",
+            "sensitive_flag",
+            "sealed_envelope",
+            "access_control_list",
+            "accessibility",
+            "accessory",
+            "refresh_rate",
+            "refresh_interval_seconds",
+            "master_branch",
+            "root_cause_analysis",
+            "root_path",
+            "ssh_url",
+            "ssh_host_name",
+            "ssh_public_key",
+            "client_public_key",
+            "login_page",
+            "login_attempts",
+            "wallet_address",
+            "entropy_source",
+            "symmetric_difference",
+            "capability_matrix",
+            "api_base_url",
+            "api_version",
+            "client_id",
+            "client_app_name",
+            "public_key_data",
+            "status_code_value",
+            "sort_key_name",
+            "hash_key_type",
+            "config_key_name",
+            "homepage_url",
+            "download_url",
+            "callback_url",
+            "permalink",
+            "rapid",
+            "uprooted",
+            "designer",
+            "signage",
+            "keyframe",
+            "keyframe_rate",
+            "sessions_per_day",
+            "oauth_provider",
+        ] {
+            assert!(!credential_key(key), "{key}");
+        }
+        // The environment sweep's shapes, in either number and
+        // glued as readily as separated.
+        for name in [
+            "FOO_PATHS",
+            "MODULE_PATHS",
+            "PLUGIN_PATHS",
+            "FOO_HOOK",
+            "FOO_LIB",
+            "FOO_MODULES",
+            "PLUGIN_DIRS",
+            "TOOLCHAIN_HOME",
+            "MY_CA_PEM",
+            "CA_PEM",
+            "CERT_PEM",
+            "CABUNDLE",
+            "CACERTS",
+            "CERTBUNDLE",
+            "TRUSTANCHOR",
+            "MYCAPEM",
+            "CA_ANCHOR",
+            "TRUST_ANCHOR",
+            "GOAUTH",
+            "GOTELEMETRY",
+            "GOAMD64",
+            "GOTRACEBACK",
+            "GOMEMLIMIT",
+            "GITHUB_SIGNING_HEX",
+            "GH_CAPABILITY_URL",
+        ] {
+            assert!(per_call_child_variable(name), "{name}");
+        }
+        for name in [
+            "DATA_PATHS",
+            "MY_OUTPUT_PATHS",
+            "TEST_DATA_PATH",
+            "GOLD",
+            "GORILLA",
+            "GOAL",
+            "CA_STATE",
+            "EDUCATION",
+            "CERTAIN",
+            "GH_PATH",
+            "HOME",
+            "PROJECT_HOME",
         ] {
             assert!(!per_call_child_variable(name), "{name}");
         }

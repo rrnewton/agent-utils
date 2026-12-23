@@ -3003,6 +3003,39 @@ fn gh_status_runs_at_the_default_budgets() {
     assert_eq!(admit["cost"], 10, "{admit}");
 }
 
+/// A paginated GraphQL search whose variable ends in the word `query` runs at the default
+/// budgets. Reading the variable's string as an endpoint parameter list made that word an empty
+/// query, which priced the call as a write costing ten tokens and refused it at 75 before gh
+/// saw anything beyond the identity read and `rate_limit`.
+#[test]
+fn a_paginated_search_variable_runs_at_the_default_budgets() {
+    let sb = Sandbox::new("graphql-search-variable", "{}");
+    let o = sb.run(
+        &[
+            "api",
+            "graphql",
+            "--paginate",
+            "-f",
+            "query=query($q:String!){search(query:$q){nodes{id}}}",
+            "-f",
+            "q=repo:o/r slow query",
+        ],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let starts = sb.starts();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(starts[0].1.contains("q=repo:o/r slow query"), "{starts:?}");
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    let admit: serde_json::Value = audit
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event"] == "admit")
+        .unwrap_or_else(|| panic!("no admit record: {audit}"));
+    assert_eq!(admit["class"], "read", "{admit}");
+    assert_eq!(admit["cost"], 10, "{admit}");
+}
+
 /// A watch is refused (exit 64) before gh runs unless `GH_PACED_ALLOW_WATCH=1` is set, and the
 /// refusal is audited.
 #[test]

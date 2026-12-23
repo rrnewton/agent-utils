@@ -9,7 +9,7 @@ use, declare the dependency; the crate and its import name are the same word:
 
 ```toml
 [dependencies]
-dagrun = "0.31"
+dagrun = "0.32"
 ```
 
 ```rust
@@ -56,9 +56,19 @@ That last one is a break worth knowing about, since a relative entry that used
 to find `git` beside the checkout now finds whatever stands beside the
 process, or nothing. A backend that can't resolve its program degrades — a
 download plans from the local store and an upload warns — so the run exit stays
-whatever the steps earned. Dagrun outside sync still spawns bare names, and only
-the first word of a configured command is anyone's to resolve, so a step's own
-shell command searches `PATH` on its own terms. A declared wrapper such as
+whatever the steps earned. A slash name stands as spelled wherever a caller can
+supply one, which the git backend isn't: both editions hardcode `"git"` there,
+so no caller can name `./git` or `/opt/tools/git` for a publish, and the only
+way to choose that file is to put its directory first in a nonempty `PATH`
+entry. The URL, branch and subdirectory stay the caller's explicit
+configuration. This edition's version stamps are compiled in, but the git that
+labels a perf row still spawns bare, and dagrun outside sync still spawns bare
+names beside it — `systemctl` and `systemd-run` for its scopes, `bash` for an
+unboxed step, `getconf`, and `b3sum`, `perf` and `wprof` as spelled with `sudo`
+as a bare prefix — while its pid-namespace wrapper is stricter than the resolver
+and searches absolute entries only. Only the first word of a configured command
+is anyone's to resolve, so a step's own shell command searches `PATH` on its own
+terms. A declared wrapper such as
 `gh-team` first in a nonempty entry is therefore what covers the artifacts
 backend, and that wrapper needs `$GH_PACED_ACCOUNT` set to
 the login it should prove, with `$GH_HOST` and `$GH_TEAM_HOST` naming the host

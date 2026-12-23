@@ -1782,8 +1782,34 @@ fn refuse_unknown_flag(args: &[String], lead: &Lead, c: &mut Classification) {
     }
 }
 
+// How many times this thread classified a line, for tests that
+// assert work rather than a clock. Production keeps no counter.
+#[cfg(test)]
+thread_local! {
+    static CLASSIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a line is a git credential call, without classifying a
+/// line that can't be one.
+///
+/// The credential command is a leaf with no alias and cobra matches
+/// it exactly, so the word itself has to stand on the line. Asking
+/// that first matters because the wrapper needs this answer before
+/// it resolves aliases, purely to start the call's wait bound, and
+/// an unconditional classification there made every ordinary call
+/// pay for its endpoint three times: that check, the pre-snapshot
+/// reading, and the reading of the snapshot gh will actually run.
+/// The last two stay, since the snapshot is the one that has to
+/// decide; this one only runs where the word stands.
+pub(crate) fn is_git_credential(args: &[String], cfg: &Config) -> bool {
+    args.iter().any(|arg| arg == "git-credential")
+        && classify(args, cfg).class == Class::GitCredential
+}
+
 /// Classify a `gh` argument vector (without the `gh` program name).
 pub fn classify(args: &[String], cfg: &Config) -> Classification {
+    #[cfg(test)]
+    CLASSIFY_CALLS.with(|calls| calls.set(calls.get() + 1));
     let lead = lead(args);
     let mut c = classify_inner(args, &lead, cfg);
     refuse_unknown_flag(args, &lead, &mut c);
@@ -3324,17 +3350,25 @@ fn key_trailing_junk(b: u8) -> bool {
 /// - a key whose components all begin with a digit names no
 ///   parameter, which is what keeps a time, a date and a ratio out
 ///   (`12:30`, `2020-01-01T00:00:00Z`, `16:9`);
-/// - a colon with a slash behind it is a scheme's
-///   (`https://api.github.com/repos/o/r/hooks` has to stay the
-///   admitted call it is), and a known scheme keeps its colon even
-///   half-spelled (`https:api.github.com/...`);
-/// - digits behind the colon that end at a slash or at the end of
-///   the text are a port (`api.github.com:8443/repos/...`), while
-///   `private:1` and `private:1;name=x` still assign.
+/// - a colon with two slashes behind it is a scheme's
+///   (`https://api.github.com/repos/o/r/hooks` and `custom://x` have
+///   to stay the admitted calls they are), and a known scheme keeps
+///   its colon even half-spelled (`https:api.github.com/...`). One
+///   slash doesn't make a scheme here, though, since
+///   `custom:tenant/x` already names a field and `private:/true`
+///   shouldn't answer differently for want of a word;
+/// - digits behind the colon that end at a slash are a port
+///   (`api.github.com:8443/repos/...`, `localhost:8443/x`), because
+///   an authority with anything behind it has that slash. Digits
+///   that end the text or meet a separator aren't a path's port, so
+///   `private:1`, `private:1;name=x` and `a.private:8443&name=x`
+///   assign, however host-shaped the dotted name looks.
 ///
 /// What's left charges a little. A search qualifier, a label like
 /// `priority:high`, a GraphQL argument like `a(b:1)`, an IPv6
-/// literal's inner pieces and a URL inside a value
+/// literal's inner pieces, a host and port with no path in a value
+/// (`name=api.example.com:8443`), a one-slash scheme
+/// (`name=custom:/x`) and a URL inside a value
 /// (`callback=a,custom:tenant/x`) all name fields here, so a
 /// restricted admin entry refuses an endpoint carrying one unless
 /// it names that field too, exactly as a `=` inside a branch
@@ -3360,25 +3394,11 @@ fn colon_assignment(text: &str, key: &str, at: usize) -> bool {
         return false;
     }
     let rest = &text[at + 1..];
-    if rest.starts_with(['/', '\\']) {
+    if rest.starts_with("//") || rest.starts_with("\\\\") {
         return false;
     }
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0 {
-        let after = &rest[digits..];
-        if after.is_empty() || after.starts_with(['/', '\\']) {
-            return false;
-        }
-        if key.contains('.')
-            && after
-                .bytes()
-                .next()
-                .is_some_and(|b| parameter_separator(b) || b == b']')
-        {
-            return false;
-        }
-    }
-    true
+    !(digits > 0 && rest[digits..].starts_with(['/', '\\']))
 }
 
 /// Every parameter in the whole text, decoded to a fixed point first
@@ -3692,19 +3712,47 @@ fn query_key(key: &str) -> QueryKey {
     )
 }
 
+/// Whether a name's last named component ends in `query`, spelled
+/// across neighbouring pieces when it has to be (`qu ery`, `a.qu
+/// ery`, `qu ery]`). Earlier pieces in that component don't matter,
+/// but a piece behind the word does: `query x`, `query{a(b` and
+/// `slow query a` all carry the word without ending in it.
+fn name_ends_in_query(name: &str) -> bool {
+    let last = name
+        .split([
+            '.', '[', ']', '/', '\\', '@', ':', ';', ',', '|', '&', '?', '#', '=',
+        ])
+        .rev()
+        .find(|component| component_material(component))
+        .unwrap_or("");
+    let pieces = component_pieces(last);
+    (1..=5.min(pieces.len())).any(|take| {
+        pieces[pieces.len() - take..]
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<u8>>()
+            == b"query"
+    })
+}
+
 /// The wide key of one endpoint segment, read a little more
 /// carefully than a field name because the segment may be a
 /// document or a sentence rather than a name at all.
 ///
-/// A brace ends the name: in `query=query{x@include(if:true)}` the
-/// colon's segment is `query{x@include(if`, and reading past the
-/// brace called an ordinary directive a nested query. A valueless
-/// segment also has to end in the word before it counts as a
-/// document, since `x=the query is slow` is prose in a variable
-/// while `graphql;qu ery;` and `graphql;x query` end where a name
-/// would. A nested spelling keeps its answer either way, because
-/// brackets or another component behind the word aren't prose a
-/// sentence happens to carry.
+/// A brace ends the name this reader charges for: in
+/// `query=query{x@include(if:true)}` the colon's segment is
+/// `query{x@include(if`, and reading past the brace called an
+/// ordinary directive a nested query. Charging isn't vouching,
+/// though, and [`superset_graphql_documents`] keeps the two apart,
+/// because the same truncation would otherwise invent a document
+/// out of any argument colon standing in a value that mentions one.
+/// A valueless segment on an endpoint also has to end in the word
+/// before it counts as a document, since `x=the query is slow`
+/// doesn't end where a name would while `graphql;qu ery;` and
+/// `graphql;x query` do. A nested spelling keeps its answer either
+/// way, because brackets or another component behind the word
+/// aren't prose a sentence happens to carry.
 fn wide_query_key(wide: &str, valued: bool) -> QueryKey {
     let name = wide.split('{').next().unwrap_or("");
     let kind = match query_key(name) {
@@ -3716,23 +3764,7 @@ fn wide_query_key(wide: &str, valued: bool) -> QueryKey {
     if valued || kind != QueryKey::Document {
         return kind;
     }
-    let last = name
-        .split([
-            '.', '[', ']', '/', '\\', '@', ':', ';', ',', '|', '&', '?', '#', '=',
-        ])
-        .rev()
-        .find(|component| component_material(component))
-        .unwrap_or("");
-    let pieces = component_pieces(last);
-    let ends_in_query = (1..=5.min(pieces.len())).any(|take| {
-        pieces[pieces.len() - take..]
-            .iter()
-            .flatten()
-            .copied()
-            .collect::<Vec<u8>>()
-            == b"query"
-    });
-    if ends_in_query {
+    if name_ends_in_query(name) {
         QueryKey::Document
     } else {
         QueryKey::Other
@@ -4074,6 +4106,18 @@ fn standard_graphql_documents(endpoint: &str, docs: &mut GraphqlDocs) -> Option<
     Some(())
 }
 
+/// Where a superset reading came from, because a parameter list a
+/// front end may parse and a string the request merely carries
+/// don't owe the same answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SupersetRoute {
+    /// The endpoint as spelled.
+    Endpoint,
+    /// A field value, a typed file's text, or a JSON string at any
+    /// depth, read through [`nested_graphql_documents`].
+    BodyString,
+}
+
 /// Every document one decoded superset reading may carry, or `None`
 /// when one of them can't be inspected.
 ///
@@ -4090,9 +4134,44 @@ fn standard_graphql_documents(endpoint: &str, docs: &mut GraphqlDocs) -> Option<
 /// depends on the order the caller spelled — an odd line to have to
 /// state, and still the safe side of not knowing where a front end
 /// stops reading a document.
+///
+/// Two distinctions keep that reach off ordinary data. The first is
+/// the route: a valueless name inside a body string isn't an empty
+/// document, because the string isn't a parameter list anyone
+/// parses, so `q=repo:o/r slow query`, `fix query, then ship` and a
+/// variables array holding `slow query` carry no parameter at all,
+/// while `graphql?query=query{a,query,b}` keeps its endpoint answer.
+/// Only assignments speak for a body string, which leaves
+/// `x=query=mutation{y}` writing. An assignment there with nothing
+/// before its first separator (`title=My query:`, `x=query=;y`)
+/// doesn't vouch and doesn't sink a benign query beside it, since
+/// no real key stands empty; its whole tail still answers for a
+/// mutation, because that word may start behind the separator a
+/// front end wouldn't stop at. An empty real key — a field, an
+/// input key at any depth, or a query on the endpoint — stays
+/// uninspectable wherever it stands.
+///
+/// The second is that charging for a wide name isn't vouching for
+/// one. [`wide_query_key`] ends a name at its first brace so an
+/// ordinary directive isn't nested, and that truncation used to let
+/// any argument colon in a value mentioning a document supply the
+/// request's query: `graphql;z=query{a(b:1)}` and a lone
+/// `-f 'x=query{mutation a(b:1)}'` read, because the tail the reader
+/// scanned started behind the colon. A wide name now vouches for a
+/// read only when the whole segment ends in the word, as `qu ery=`
+/// and `a.qu ery=` do. One that doesn't — a brace, an argument, or
+/// plain extra pieces behind the word, in `z=query x=1` as much as
+/// in `z=query{a(b:1)}` — still contributes its tail, and on an
+/// endpoint still fails closed with nothing before its first
+/// separator, so `query{x}=mutation{y}` writes
+/// and a mutation behind the colon isn't lost; it just can't be the
+/// query a request was missing. That prices a benign exotic name as
+/// a write, since `graphql;query{x}=query{y}` and
+/// `graphql;query x=query{y}` don't vouch where their field
+/// spellings, whose names are real keys rather than segments, do.
 fn superset_graphql_documents(
     parameters: &DecodedParameters,
-    unreadable_fails: bool,
+    route: SupersetRoute,
     docs: &mut GraphqlDocs,
 ) -> Option<()> {
     let mut tail: Option<&str> = None;
@@ -4114,24 +4193,34 @@ fn superset_graphql_documents(
     }
     let last: std::collections::HashSet<usize> = last_in_segment.into_values().collect();
     for (at, parameter) in parameters.parameters.iter().enumerate() {
+        if route == SupersetRoute::BodyString && parameter.rest.is_none() {
+            // A name with no assignment behind it is a word in the
+            // string, whatever shape it has. Skipping the nested
+            // shapes beside the document one matters here, since a
+            // variable mentioning `query.x` or `nested[query]` is
+            // the same prose as one ending in `query`.
+            continue;
+        }
         let narrow = query_key(parameters.key(parameter));
-        let kind = if narrow == QueryKey::Other && last.contains(&at) {
-            wide_query_key(
-                &parameters.text[parameter.wide_key.clone()],
-                parameter.rest.is_some(),
-            )
+        let (kind, vouches) = if narrow == QueryKey::Other && last.contains(&at) {
+            let wide = &parameters.text[parameter.wide_key.clone()];
+            let kind = wide_query_key(wide, parameter.rest.is_some());
+            // Only a document can vouch, so a long ordinary segment
+            // doesn't pay for its pieces twice.
+            (kind, kind == QueryKey::Document && name_ends_in_query(wide))
         } else {
-            narrow
+            (narrow, true)
         };
         match kind {
             QueryKey::Document => {
-                // A valueless query, and a valued one with nothing
-                // before its first separator, both leave nothing to
-                // vouch for a read.
-                if parameter.value.is_empty() {
+                // An endpoint query with nothing before its first
+                // separator leaves nothing to inspect, valueless or
+                // not. The same shape in a body string is only a
+                // tail to scan, as the comment above explains.
+                if parameter.value.is_empty() && route == SupersetRoute::Endpoint {
                     return None;
                 }
-                docs.found = true;
+                docs.found |= vouches && !parameter.value.is_empty();
                 if let Some(rest) = &parameter.rest {
                     let rest = &parameters.text[rest.clone()];
                     if tail.is_none_or(|seen| rest.len() > seen.len()) {
@@ -4144,7 +4233,7 @@ fn superset_graphql_documents(
             // the document, while one inside a variable's string is
             // data below the top of the request, as an unreadable
             // JSON key there is.
-            QueryKey::Unreadable if unreadable_fails => return None,
+            QueryKey::Unreadable if route == SupersetRoute::Endpoint => return None,
             QueryKey::Unreadable | QueryKey::Other => {}
         }
     }
@@ -4164,7 +4253,10 @@ fn superset_graphql_documents(
 /// the reader disagreeing with itself again. A string that merely
 /// says the word `mutation` isn't one of those, though: ordinary
 /// variables keep reading, which is why this looks for a
-/// query-shaped name rather than for the word wherever it stands.
+/// query-shaped assignment rather than for a word wherever it
+/// stands. That last word is the route distinction
+/// [`superset_graphql_documents`] spells out, and it's what keeps
+/// a documented search variable reading in either word order.
 fn nested_graphql_documents(text: &str, docs: &mut GraphqlDocs) -> Option<()> {
     if let Some(value) = crate::identity::Json::parse(text.trim().as_bytes()) {
         if matches!(
@@ -4175,7 +4267,7 @@ fn nested_graphql_documents(text: &str, docs: &mut GraphqlDocs) -> Option<()> {
         }
     }
     let parameters = decoded_endpoint_parameters(text)?;
-    superset_graphql_documents(&parameters, false, docs)
+    superset_graphql_documents(&parameters, SupersetRoute::BodyString, docs)
 }
 
 /// Every query-shaped key in a JSON value, at any depth, beside
@@ -4329,7 +4421,11 @@ fn graphql_documents(a: &ApiArgs, endpoints: &[EndpointScan<'_>]) -> Option<Grap
     // call couldn't have sent. A test relies on that reading.
     for scan in endpoints {
         standard_graphql_documents(scan.endpoint, &mut docs)?;
-        superset_graphql_documents(scan.parameters.as_ref()?, true, &mut docs)?;
+        superset_graphql_documents(
+            scan.parameters.as_ref()?,
+            SupersetRoute::Endpoint,
+            &mut docs,
+        )?;
     }
     for input in a.all_inputs() {
         if input == "-" {
@@ -8289,6 +8385,469 @@ mod tests {
         ]);
     }
 
+    /// A documented search variable is ordinary data, whichever
+    /// word order the caller spells. The nested-string scan used to
+    /// hand a body string to the endpoint superset unchanged, so
+    /// `q=repo:o/r slow query` held a valueless `query` parameter
+    /// and wrote, and pagination then priced the call past the
+    /// default write burst. Only assignments speak for a string
+    /// now, at any depth and behind any separator its prose uses.
+    #[test]
+    fn ordinary_variables_read_in_either_word_order() {
+        let priced = |args: &[&str], class: Class, cost: u32| {
+            let c = cls_argv(args);
+            assert_eq!(
+                (c.class, c.cost, c.refusal.is_none()),
+                (class, cost, true),
+                "{args:?}: {c:?}"
+            );
+        };
+        let search = "query=query($q:String!){search(query:$q){nodes{id}}}";
+        for variable in [
+            "q=repo:o/r slow query",
+            "q=the query is slow",
+            "q=query performance",
+            "q=is:issue label:bug slow query",
+            "q=label:priority:high slow query",
+        ] {
+            // Both word orders inside the string, and both field
+            // orders on the line.
+            priced(
+                &["api", "graphql", "-f", search, "-f", variable],
+                Class::Read,
+                1,
+            );
+            priced(
+                &["api", "graphql", "-f", variable, "-f", search],
+                Class::Read,
+                1,
+            );
+            priced(
+                &["api", "graphql", "--paginate", "-f", search, "-f", variable],
+                Class::Read,
+                10,
+            );
+        }
+        priced(
+            &[
+                "api",
+                "graphql",
+                "--slurp",
+                "-f",
+                "q=repo:o/r slow query",
+                "-f",
+                search,
+            ],
+            Class::Read,
+            10,
+        );
+        // Every separator prose may put around the word, the shapes
+        // a nested name would take if an assignment followed it,
+        // and escaped spellings of the same text.
+        let mut variables: Vec<String> = [
+            "q=fix query, then ship",
+            "title=My query",
+            "title=My query:",
+            "q=a slow QUERY.",
+            "q=the \"query\"",
+            "q=(query)",
+            "q=[query]",
+            "q=see query.x",
+            "q=see nested[query]",
+            "q=see query[x]",
+            "q=see qu ery",
+            "q=a %71uery",
+            "q=a%20query",
+            "q=a%2Cquery",
+            "q=café query",
+            "q=x=1 query",
+            "q=query x=1",
+            "q=query=",
+            "q=query=;y",
+            r#"variables={"q":"slow \u0071uery"}"#,
+            r#"variables={"a":[[["slow query"]]],"b":{"c":"fix query, then ship"}}"#,
+            r#"variables=["slow query","the query is slow"]"#,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for separator in [" ", ",", ";", "|", "&", "?", "#"] {
+            variables.push(format!("q=a{separator}query{separator}b"));
+            variables.push(format!("q=fix query{separator}then ship"));
+        }
+        // Stringified levels keep the answer, since each level is
+        // a body string again rather than a parameter list.
+        let mut stringified = "slow query".to_string();
+        for _ in 0..3 {
+            stringified = serde_json::json!({ "s": stringified }).to_string();
+            variables.push(format!("x={stringified}"));
+        }
+        for variable in &variables {
+            priced(
+                &["api", "graphql", "-f", "query=query{x}", "-f", variable],
+                Class::Read,
+                1,
+            );
+        }
+        // Assignments still speak: a query-shaped one carries its
+        // tail, a nested one can't be inspected, and an empty one
+        // answers for a mutation behind its separator without
+        // sinking a benign query on its own. A real key standing
+        // empty at depth stays uninspectable beside them.
+        for variable in [
+            "x=query=mutation{y}",
+            "x=a qu ery=mutation{y}",
+            "x=a%20query%3Dmutation{y}",
+            "q=query: mutation mentioned",
+            "q=slow query a=mutation",
+            "q=query=;mutation{y}",
+            "q=query:;mutation{y}",
+            "q=see query.x=1",
+            "q=a nested[query]=1",
+            "q=query[x]=1",
+            r#"variables={"s":"query=\u006dutation{y}"}"#,
+            r#"variables={"a":[[[{"query":"mutation{y}"}]]]}"#,
+            r#"variables={"a":[[[{"query":""}]]]}"#,
+        ] {
+            priced(
+                &["api", "graphql", "-f", "query=query{x}", "-f", variable],
+                Class::Write,
+                1,
+            );
+        }
+        // The endpoint keeps its own answers, because it really is
+        // a parameter list: a valueless query in the middle of a
+        // document or standing where a parameter would writes,
+        // while the named exotics and the end of a selection set
+        // read. URL variables spelled as JSON read too, since the
+        // quoted word doesn't stand as a parameter there.
+        for endpoint in [
+            "graphql?query=query{a,query,b}",
+            "graphql?query=query{x(s:\"a;query;b\")}",
+            "graphql?query=query{x}&q=slow+query",
+            "graphql;x query;",
+            "graphql;qu ery;",
+        ] {
+            priced(
+                &["api", "-X", "GET", endpoint, "-f", "query=query{x}"],
+                Class::Write,
+                1,
+            );
+        }
+        for endpoint in [
+            "graphql?query=query{a,query}",
+            "graphql;query x;",
+            "graphql;query x",
+            "graphql;qu ery x;",
+            "graphql?query=query{x}&variables={\"q\":\"slow query\"}",
+            "graphql?variables={\"q\":\"slow query\"}&query=query{x}",
+        ] {
+            priced(
+                &["api", "-X", "GET", endpoint, "-f", "query=query{x}"],
+                Class::Read,
+                1,
+            );
+        }
+        // Typed files and inputs carry the same string, paginated
+        // included.
+        let dir = std::env::temp_dir().join(format!("gh-paced-variables-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let slow = dir.join("slow.txt");
+        std::fs::write(&slow, "slow query").unwrap();
+        let field = format!("x=@{}", slow.display());
+        priced(
+            &["api", "graphql", "-F", &field, "-f", "query=query{x}"],
+            Class::Read,
+            1,
+        );
+        let input = dir.join("in.json");
+        std::fs::write(
+            &input,
+            r#"{"query":"query($q:String!){search(query:$q){nodes{id}}}","variables":{"q":"is:issue slow query","a":[["fix query, then ship"]]}}"#,
+        )
+        .unwrap();
+        let input = input.display().to_string();
+        priced(&["api", "graphql", "--input", &input], Class::Read, 1);
+        priced(
+            &["api", "graphql", "--paginate", "--input", &input],
+            Class::Read,
+            10,
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A wide segment charges for its tail without supplying the
+    /// query a request was missing. Truncating a name at its first
+    /// brace protects an ordinary directive, but that same
+    /// truncation let an argument colon in `z=query{a(b:1)}` vouch
+    /// for a read at cost one, mutation in front of the colon and
+    /// all. A segment now vouches only when it ends in the word.
+    #[test]
+    fn a_wide_segment_charges_without_vouching() {
+        let read = |args: &[&str]| {
+            let c = cls_argv(args);
+            assert_eq!((c.class, c.cost), (Class::Read, 1), "{args:?}: {c:?}");
+        };
+        let write = |args: &[&str]| assert_eq!(cls_argv(args).class, Class::Write, "{args:?}");
+        // No query key stands in any of these, whether the pieces
+        // behind the word are a brace, an argument, a closed
+        // selection set or plain prose, and whether the assignment
+        // that follows is a colon or an `=`.
+        for endpoint in [
+            "graphql;z=query{a(b:1)}",
+            "graphql?z=query{a(b:1)}",
+            "graphql;z=query{mutation a(b:1)}",
+            "graphql;z=query{mutation{y} a(b:1)}",
+            "graphql;z=query{a:viewer}",
+            "graphql;z=query{a=b}",
+            "graphql;z=query a(b:1)",
+            "graphql;z=query x=1",
+            "graphql;z=slow query a=1",
+            "graphql;z=query{x} a(b:1)",
+            "graphql;z=query{x}a=1",
+            "graphql;z=query{x}.y=1",
+            "graphql;query{a(b:1)}",
+            "graphql;query{x}=query{y}",
+            "graphql;query x=query{y}",
+            "graphql;qu ery x=query{y}",
+        ] {
+            write(&["api", "-X", "GET", endpoint]);
+        }
+        for field in [
+            "x=query{a(b:1)}",
+            "x=query{mutation a(b:1)}",
+            "x=z query{a(b:1)}",
+            "x=query x=1",
+            r#"variables={"s":"query{a(b:1)}"}"#,
+        ] {
+            write(&["api", "graphql", "-f", field]);
+        }
+        let c = cls_argv(&["api", "-X", "GET", "graphql;z=query{a(b:1)}", "--paginate"]);
+        assert_eq!((c.class, c.cost), (Class::Write, 10), "{c:?}");
+        // The tail still answers, so a mutation behind the
+        // assignment writes beside a benign query and an empty
+        // endpoint tail fails closed. A snippet in a body string
+        // is data beside that query when its tail says nothing.
+        for endpoint in [
+            "graphql;query{x}=mutation{y}",
+            "graphql;query x=mutation{y}",
+            "graphql;query{x}=",
+            "graphql;query{x}=;mutation{y}",
+            "graphql;z=query{a(b:mutation)}",
+            "graphql;z=query{a:b} mutation{y}",
+            "graphql;z=query.x{a:b}",
+        ] {
+            write(&["api", "-X", "GET", endpoint, "-f", "query=query{x}"]);
+        }
+        for field in ["x=query{a(b:1)}", "x=query{mutation a(b:1)}"] {
+            read(&["api", "graphql", "-f", field, "-f", "query=query{x}"]);
+        }
+        write(&[
+            "api",
+            "graphql",
+            "-f",
+            "x=query{a(b:mutation)}",
+            "-f",
+            "query=query{x}",
+        ]);
+        // A segment that ends in the word is a name a caller
+        // scattered soft marks through, and it vouches exactly as
+        // the narrow spelling does. A query-shaped assignment
+        // standing in the text vouches too, since its narrow key
+        // is the word itself.
+        for endpoint in [
+            "graphql;qu ery=query{y}",
+            "graphql;a.qu ery=query{y}",
+            "graphql;qu ery]=query{y}",
+            "graphql;q u e r y=query{y}",
+            "graphql;x qu ery=query{y}",
+            "graphql;z=query{a qu ery=1}",
+            "graphql;z={query:1}",
+        ] {
+            read(&["api", "-X", "GET", endpoint]);
+        }
+        read(&["api", "graphql", "-f", "x=qu ery=query{y}"]);
+        // Real keys aren't segments, so the benign exotic names
+        // above keep reading in a field, and the documents the
+        // brace rule exists for keep reading in a URL.
+        read(&["api", "graphql", "-f", "query{x}=query{y}"]);
+        read(&["api", "graphql", "-f", "query x=query{y}"]);
+        for endpoint in [
+            "graphql?query=query{x@include(if:true)}",
+            "graphql?query=query{a(b:1)@include(if:true),c(d:2)}",
+            "graphql?query=query{a:viewer(b:1){login}}",
+            "graphql?query=query{search(query:\"a:b;c,d\",first:10){nodes{id}}}",
+        ] {
+            read(&["api", "-X", "GET", endpoint]);
+        }
+        // The two named exotic disagreements don't move, and
+        // neither do a mutation in the variables in either order
+        // or a colon assignment.
+        read(&[
+            "api",
+            "-X",
+            "GET",
+            "graphql;qu{ery}=mutation{y}",
+            "-f",
+            "query=query{x}",
+        ]);
+        write(&[
+            "api",
+            "graphql",
+            "-f",
+            "qu{ery}=mutation{y}",
+            "-f",
+            "query=query{x}",
+        ]);
+        read(&[
+            "api",
+            "-X",
+            "GET",
+            "graphql;query x;",
+            "-f",
+            "query=query{x}",
+        ]);
+        write(&["api", "graphql?query=query{x}&variables=mutation"]);
+        read(&["api", "graphql?variables=mutation&query=query{x}"]);
+        write(&["api", "graphql;query:mutation{x}", "-f", "query=query{x}"]);
+        read(&["api", "-X", "GET", "graphql;query:query{x}"]);
+    }
+
+    /// Digits are a port only where a path follows them. Ending the
+    /// text counted too, so `hooks;private:1` rode an entry that
+    /// named `name` alone while `private:1;z=2` refused, and a
+    /// dotted name kept the same exemption at a separator. The
+    /// comment beside the rule claimed the opposite.
+    #[test]
+    fn digits_without_a_path_assign_instead_of_naming_a_port() {
+        let cfg = cfg_allow("POST repos/o/r/hooks fields=name\n");
+        let hooks = |endpoint: &str, field: bool| {
+            let mut args: Vec<String> = ["api", "-X", "POST", endpoint]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            if field {
+                args.push("-f".into());
+                args.push("name=x".into());
+            }
+            classify(&args, &cfg)
+        };
+        for endpoint in [
+            "repos/o/r/hooks;private:1",
+            "repos/o/r/hooks?private:1",
+            "repos/o/r/hooks;private:0",
+            "repos/o/r/hooks;private:123",
+            "repos/o/r/hooks;private:1;z=2",
+            "repos/o/r/hooks;private:1,z=2",
+            "repos/o/r/hooks;private:1|z=2",
+            "repos/o/r/hooks;private:1]",
+            "repos/o/r/hooks;a.private:8443",
+            "repos/o/r/hooks?a.private:8443&name=x",
+            "repos/o/r/hooks;private:/true",
+            "repos/o/r/hooks;priority:high",
+            "repos/o/r/hooks?name=api.example.com:8443",
+            "repos/o/r/hooks?name=localhost:8443",
+            "repos/o/r/hooks?name=custom:/x",
+            "repos/o/r/hooks?name=T00:00",
+        ] {
+            let c = hooks(endpoint, !endpoint.contains("?name="));
+            assert!(c.refusal.is_some(), "{endpoint:?}: {c:?}");
+            assert!(c.admin_allow.is_none(), "{endpoint:?}: {c:?}");
+        }
+        // An override spelled with digits refuses for its own
+        // reason, and listing the field admits the assignment.
+        assert!(hooks("repos/o/r/hooks;_method:1", true).refusal.is_some());
+        let listed = cfg_allow("POST repos/o/r/hooks fields=name,priority,private\n");
+        for endpoint in ["repos/o/r/hooks;private:1", "repos/o/r/hooks;priority:high"] {
+            let c = classify(
+                &[
+                    "api".into(),
+                    "-X".into(),
+                    "POST".into(),
+                    endpoint.into(),
+                    "-f".into(),
+                    "name=x".into(),
+                ],
+                &listed,
+            );
+            assert!(c.refusal.is_none(), "{endpoint:?}: {c:?}");
+            assert!(c.admin_allow.is_some(), "{endpoint:?}: {c:?}");
+        }
+        // A path behind the digits is an authority in every shape
+        // gh spells one, and a colon's other ordinary jobs don't
+        // name a field either. `?private:1/x` and `?private://true`
+        // are the stated limits of reading those shapes: nobody
+        // here has a convention that assigns with a colon at all,
+        // and an authority can't be told from a name in front of
+        // one. An empty colon name stays unread beside them, since
+        // `::1` has to keep running.
+        for endpoint in [
+            "https://api.github.com:8443/repos/o/r/hooks",
+            "https://localhost:8443/repos/o/r/hooks",
+            "https://[::1]:8443/repos/o/r/hooks",
+            "https://[::1]/repos/o/r/hooks",
+            "repos/o/r/hooks?private:1/x",
+            "repos/o/r/hooks?private://true",
+            "repos/o/r/hooks;:x",
+            "repos/o/r/hooks?name=a:8443/x",
+            "repos/o/r/hooks?name=custom://x",
+            "repos/o/r/hooks?name=https:example.com/x",
+            "repos/o/r/hooks?name=12:30",
+            "repos/o/r/hooks?name=2020-01-01T00:00:00Z",
+            "repos/o/r/hooks?name=16:9",
+        ] {
+            let c = hooks(endpoint, !endpoint.contains("?name="));
+            assert!(c.refusal.is_none(), "{endpoint:?}: {c:?}");
+            assert!(c.admin_allow.is_some(), "{endpoint:?}: {c:?}");
+        }
+        // The same reader prices GraphQL and search, so a colon
+        // assignment doesn't disappear there for ending in digits
+        // or standing in front of one slash.
+        let c = cls_argv(&[
+            "api",
+            "-X",
+            "GET",
+            "graphql;query:/mutation{x}",
+            "-f",
+            "query=query{x}",
+        ]);
+        assert_eq!(c.class, Class::Write, "{c:?}");
+        let c = cls_argv(&[
+            "api",
+            "-X",
+            "GET",
+            "graphql;a.query:8443&mutation",
+            "-f",
+            "query=query{x}",
+        ]);
+        assert_eq!(c.class, Class::Write, "{c:?}");
+        for args in [
+            &["api", "-X", "GET", "graphql;query:1"][..],
+            &[
+                "api",
+                "-X",
+                "GET",
+                "https://api.github.com:8443/graphql?query=query{x}",
+            ][..],
+            &[
+                "api",
+                "-X",
+                "GET",
+                "https://localhost:8443/graphql?query=query{x}",
+            ][..],
+        ] {
+            let c = cls_argv(args);
+            assert_eq!((c.class, c.cost), (Class::Read, 1), "{args:?}: {c:?}");
+        }
+        // The port and scheme limits, priced as they stand.
+        for endpoint in ["graphql;query:1/mutation{x}", "graphql;query://mutation{x}"] {
+            let c = cls_argv(&["api", "-X", "GET", endpoint, "-f", "query=query{x}"]);
+            assert_eq!((c.class, c.cost), (Class::Read, 1), "{endpoint:?}: {c:?}");
+        }
+        let c = cls_argv(&["api", "search/issues?q=repo:o/r+label:priority:high"]);
+        assert_eq!((c.class, c.cost), (Class::Search, 1), "{c:?}");
+    }
+
     /// A preview name is a shape and nothing more. The exact limits
     /// stand here so a document can't promise that a token can't
     /// stand where a name belongs: a short hyphenated secret has
@@ -8366,6 +8925,28 @@ mod tests {
             .parameters
             .iter()
             .all(|p| p.rest.as_ref().is_some_and(|r| r.end == read.text.len())));
+        // The shapes with the largest constant are one enormous
+        // name rather than many parameters, so they stand as one
+        // set of ranges into one text however long the name is.
+        // The scrubber beside this scan is where their time goes,
+        // which is why ruling out a credential call no longer pays
+        // for a classification of one.
+        for endpoint in [
+            format!("graphql;{}query]=mutation{{x}}", "a[".repeat(59_000)),
+            format!("graphql;{}query=mutation{{x}}", "a.".repeat(59_000)),
+            format!("graphql;{}query=mutation{{x}}", "a-".repeat(59_000)),
+        ] {
+            let read = decoded_endpoint_parameters(&endpoint).unwrap();
+            assert_eq!(read.text.len(), endpoint.len());
+            assert_eq!(read.parameters.len(), 1, "{} bytes", endpoint.len());
+            let parameter = &read.parameters[0];
+            assert!(parameter.key.len() <= read.text.len());
+            assert!(parameter.wide_key.len() <= read.text.len());
+            assert_eq!(
+                parameter.rest.as_ref().map(|rest| rest.end),
+                Some(read.text.len())
+            );
+        }
         // Every shape that used to grow a copy per occurrence still
         // answers, at the class its short spelling gets.
         for (endpoint, class) in [
@@ -8414,6 +8995,54 @@ mod tests {
         args.push("-f".into());
         args.push("query=query{x}".into());
         assert_eq!(classify(&args, &Config::default()).class, Class::Read);
+    }
+
+    /// A long endpoint is linear with a large constant, and the
+    /// wrapper used to pay that constant three times on an ordinary
+    /// call: the credential check before alias resolution, the
+    /// pre-snapshot reading, and the snapshot reading that has to
+    /// decide. The count stands here rather than a clock, since a
+    /// hot machine can't gate a duration and the work is the point.
+    #[test]
+    fn an_ordinary_line_is_not_classified_to_rule_out_a_credential() {
+        let calls = || CLASSIFY_CALLS.with(|calls| calls.get());
+        let reset = || CLASSIFY_CALLS.with(|calls| calls.set(0));
+        let cfg = Config::default();
+        reset();
+        let endpoint = format!("graphql;{}query]=mutation{{x}}", "a[".repeat(59_000));
+        assert!(!is_git_credential(
+            &["api".into(), "-X".into(), "GET".into(), endpoint],
+            &cfg
+        ));
+        assert_eq!(calls(), 0, "an ordinary endpoint was classified");
+        // A name that merely holds the word isn't the command word.
+        assert!(!is_git_credential(
+            &["api".into(), "repos/o/git-credential".into()],
+            &cfg
+        ));
+        assert_eq!(calls(), 0);
+        // Where the word stands, the classifier still decides: a
+        // credential call is one, and a store or an endpoint that
+        // happens to carry the word as its own argument isn't.
+        assert!(is_git_credential(
+            &[
+                "auth".into(),
+                "git-credential".into(),
+                "--help=false".into(),
+                "get".into()
+            ],
+            &cfg
+        ));
+        assert_eq!(calls(), 1);
+        assert!(!is_git_credential(
+            &["auth".into(), "git-credential".into(), "store".into()],
+            &cfg
+        ));
+        assert!(!is_git_credential(
+            &["api".into(), "git-credential".into()],
+            &cfg
+        ));
+        assert_eq!(calls(), 3);
     }
 
     /// The stack that decodes a segment reaches the fixed point the

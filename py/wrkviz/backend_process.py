@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from wrkviz.gh_resolve import GhResolveError, program_on_path
+
 
 class BackendProcessStopped(RuntimeError):
     """A backend launch raced with cancellation of its owning operation."""
@@ -44,12 +46,31 @@ class BackendProcesses:
         input_text: str,
         cwd: Path,
     ) -> subprocess.CompletedProcess[str]:
-        """Run one backend in its own process group and retain captured text output."""
+        """Run one backend in its own process group and retain captured text output.
 
-        args = tuple(command)
+        Only the first word resolves, and it resolves in this process
+        through ``program_on_path``: the defaults are bare ``codex``,
+        ``claude`` and ``muse``, the child runs in a directory the
+        caller chose, and handing a bare name to the spawn let an empty
+        ``PATH`` entry name that directory while a relative entry
+        counted from it too, so one ``PATH`` could name a different
+        backend per call.  A name carrying a slash stands as spelled,
+        since a spawn doesn't search for it, and everything after the
+        first word belongs to that program.  A command no nonempty
+        entry holds raises the ``OSError`` every caller already wraps
+        as a backend that couldn't start.
+        """
+
         with self._lock:
             if self._stopped:
                 raise BackendProcessStopped("backend operation was interrupted")
+            if not command:
+                raise FileNotFoundError("an empty backend command names no program to run")
+            try:
+                program = program_on_path(command[0])
+            except GhResolveError as error:
+                raise FileNotFoundError(str(error)) from error
+            args = (program, *command[1:])
             process = subprocess.Popen(
                 args,
                 stdin=subprocess.PIPE,

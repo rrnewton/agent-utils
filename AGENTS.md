@@ -53,93 +53,128 @@ this repository.
 
 That guarantee covers the sanctioned routes, and it's worth knowing where it
 stops rather than assuming it doesn't. The shared resolver won't hand a
-configured account to a plain `gh`, because it accepts `gh` only when the
-first one in a nonempty `PATH` entry declares the `# gh-paced-wrapper/v1`
-contract, and it hands the configured account and host to that child in its
-environment under one rule for `GH_HOST` and `GH_TEAM_HOST`, which `gh-team`
-follows for direct callers too, as gh-paced itself now does. That rule covers
-the routes that read a host and no others: the Rust planner, Rust dagrun, an
-explicit `$AGENT_UTILS_GH`, the no-account route, Python's `--gh-cmd` and
-explicit wrkviz transport and the planners' git fetches don't interpret one,
-although the ambient variables still travel to whatever they run. Gh-paced also
-judges the real gh itself on every route, since the wrappers hand it the file
-with `--real-gh`. A configured file that's a hardlink to the pacer, or a readable
+configured account to a plain `gh`, because it accepts `gh` only when the first
+one in a nonempty `PATH` entry declares the `# gh-paced-wrapper/v1` contract,
+and it hands the configured account and host to that child in its environment
+under one rule for `GH_HOST` and `GH_TEAM_HOST`, which `gh-team` follows for
+direct callers too, as gh-paced itself now does. That rule covers the routes
+that read a host and no others: the Rust planner, Rust dagrun, an explicit
+`$AGENT_UTILS_GH`, the no-account route, Python's `--gh-cmd` and explicit wrkviz
+transport and the planners' git fetches don't interpret one, although the
+ambient variables still travel to whatever they run. Gh-paced also judges the
+real gh itself on every route, since the wrappers hand it the file with
+`--real-gh`. A configured file that's a hardlink to the pacer, or a readable
 file that isn't a plausible ELF binary and might wrap it — a comment naming
-gh-paced is enough, and a missing shebang doesn't help, since gh-paced's pre-exec
-spawn retries such a file through a shell — refuses by name at 78. A direct call
-doesn't answer that way for a fixed location, whatever this file first said: it
-skips a fixed location that fails for the next one, and it answers 127 when
-nothing executable stands there. Only a header whose class, encoding, type and
-program-header table all agree skips the scan, and that skip is a heuristic
-rather than a proof the kernel could load the file. A crafted header satisfying
-every checked field — for example a foreign machine, a newline in the
-identification bytes, and one zeroed in-file program header — in front of a shell
-script skips the scan too; the kernel answers `ENOEXEC`, gh-paced's pre-exec spawn
-retries the file through `/bin/sh`, and the script runs under whatever account it
-names. It belongs with the hostile-configuration limits beside a pacer copy and a
-symlink alias, not with the accidental wrappers the scan stops, and a name built
-from strings doesn't name it either. Anyone who can configure the real gh can
-configure anything. `gh-team` proves
-and paces every non-local call that reaches it, extensions calling back through
-`GH_PATH` included where gh honours a pre-set value, and the environment sweep
-keeps `GH_PATH` deliberately for that callback although an unlisted code path
-such as `FOO_PATH` goes; local calls need no login,
-so `--version` and help still answer on a machine where nothing is signed in,
-with the caller's token variables dropped all the same, although a credential
-request still gets judged whole, so storing a password through git can't run
-there, and neither can a credential standing where data stands — a field, a file,
-a config line, a GraphQL argument — although a sentence stays a sentence, so prose
-carries whatever somebody typed into it. A credential in a GraphQL comment travels
-too, in both spellings, since the bytes go to the server whatever the pricing says,
-and so does an unquoted passphrase of plain words on one line; don't put a secret
-in either place and expect the pacer to have stopped it. A tool an agent invokes
-can still get there another way, though. Rust dagrun's sync backends and the
-Rust planner's default resolve each bare program they spawn to the canonical
-first executable in a nonempty `PATH` entry or refuse by name, reading no
-account or host of their own, because neither uses the resolver: their `gh`,
-`git` and `unzip` get the nonempty-entry resolution without the identity
-judgment. Python dagrun's git backend resolves git in the parent process the same
-way now, so a `./git` the fetched checkout planted can't answer behind an empty
-entry and a relative entry counts from the parent's directory, while every Python
-*GitHub* transport — dagrun's artifacts backend, the planner's host and wrkviz's
-metadata transport — judges its `GhCommand` again at the spawn seat. The other
-Python spawns in this area carry no `GhCommand` at all. Python local-ci-hub's remote provider
-(which dispatches workflows, so it writes) and the minibeads submodule still
-run bare `gh` from `PATH`. The wrapper therefore covers Rust dagrun and the Rust planner where it
-stands first in a nonempty entry, and the rest only where a host actually put
-it first — and
-minibeads' `--token` loses its meaning there, since the wrapper drops it and a
+gh-paced is enough, and a missing shebang doesn't help, since gh-paced's
+pre-exec spawn retries such a file through a shell — refuses by name at 78. A
+direct call doesn't answer that way for a fixed location, whatever this file
+first said: it skips a fixed location that fails for the next one, and it
+answers 127 when nothing executable stands there. Only a header whose class,
+encoding, type and program-header table all agree skips the scan, and that skip
+is a heuristic rather than a proof the kernel could load the file. A crafted
+header satisfying every checked field — for example a foreign machine, a newline
+in the identification bytes, and one zeroed in-file program header — in front of
+a shell script skips the scan too; the kernel answers `ENOEXEC`, gh-paced's
+pre-exec spawn retries the file through `/bin/sh`, and the script runs under
+whatever account it names. It belongs with the hostile-configuration limits
+beside a pacer copy and a symlink alias, not with the accidental wrappers the
+scan stops, and a name built from strings doesn't name it either. Anyone who can
+configure the real gh can configure anything. `gh-team` proves and paces every
+non-local call that reaches it, extensions calling back through `GH_PATH`
+included where gh honours a pre-set value, and the environment sweep keeps
+`GH_PATH` deliberately for that callback although an unlisted code path such as
+`FOO_PATH` goes; local calls need no login, so `--version` and help still answer
+on a machine where nothing is signed in, with the caller's token variables
+dropped all the same, although a credential request still gets judged whole, so
+storing a password through git can't run there, and neither can a credential
+standing where data stands on an api route — a field, a field file or input, a
+config line, canonical YAML flow, a GraphQL argument or a default feeding one,
+or a shaped word in a trailing comment beside a credential key. Issue and
+pull-request body files meet only the content guard beside that check, and plain
+words in prose still carry what somebody typed into a sentence, since a shaped
+word beside a key and an escaped run are separate questions. A credential in a
+GraphQL comment travels too, in both spellings, since the bytes go to the server
+whatever the pricing says, and so does an unquoted passphrase of plain words on
+one line, a token alone in an array and a plain word in a comment or under a
+status; don't put a secret in any of those places and expect the pacer to have
+stopped it. Ordinary prose doesn't pay for the JSON check in the way it briefly
+did, either: punctuation inside a bracket isn't document furniture, so a log
+date opening an issue body runs, while `{"a":1} is what came back` still pays
+the stated price and an escaped run decodes wherever it stands. A search string
+belongs in a field or an input, since a body string isn't a parameter list and
+the paginated variable reads in either word order, where a valueless `query` on
+the endpoint still writes. A tool an agent invokes can still get there another
+way, though. Rust dagrun's sync backends and the Rust planner's default resolve
+the bare programs on those routes to the canonical first executable in a
+nonempty `PATH` entry or refuse by name, reading no account or host of their
+own, because neither uses the resolver: their `gh`, `git` and `unzip` get the
+nonempty-entry resolution without the identity judgment. Python dagrun's git
+backend resolves git in the parent process the same way now, so a `./git` the
+fetched checkout planted can't answer behind an empty entry and a relative entry
+counts from the parent's directory, while every Python *GitHub* transport —
+dagrun's artifacts backend, the planner's host and wrkviz's metadata transport —
+judges its `GhCommand` again at the spawn seat. The other Python spawns in this
+area carry no `GhCommand`, although carrying none no longer means spawning bare.
+Every Python spawn wrkviz makes itself resolves its first word through the same
+nonempty-entry reading — the version stamp, the workspace initializers, the zstd
+decoder and the model backends, whose defaults are bare `codex`, `claude` and
+`muse` — and only the browser opener isn't wrkviz's to resolve, since the
+standard library's `webbrowser` picks that program from `$BROWSER` or its own
+search. Rust wrkviz didn't move with it: its stamp is compiled in, but it still
+spawns bare `zstd`, `xdg-open` and `kill`, runs its backends and `git init` as
+spelled, and finds hg or sl with a `which` that reads an empty entry as the
+working directory. Python dagrun's git stamps resolve the same way its git
+backend does. Rust dagrun didn't move with that either, since its version stamps
+are compiled in while the git that labels a perf row still spawns bare. Python
+local-ci-hub's remote provider (which dispatches workflows, so it writes) and
+the minibeads submodule still run bare `gh` from `PATH`. The wrapper therefore
+covers Rust dagrun and the Rust planner where it stands first in a nonempty
+entry, and the rest only where a host actually put it first — and minibeads'
+`--token` loses its meaning there, since the wrapper drops it and a
 bot-attributed call goes out as the configured account, a reading that comes
 from the pinned submodule and can't be checked from an archive where
-`ext/minibeads` is an empty gitlink. The Python planner's `--gh-cmd` bypasses the
-resolver's choice and identity, although a bare program still has to resolve in
-a nonempty entry. Only the first word of an explicit command is anyone's to
+`ext/minibeads` is an empty gitlink. The Python planner's `--gh-cmd` bypasses
+the resolver's choice and identity, although a bare program still has to resolve
+in a nonempty entry. Only the first word of an explicit command is anyone's to
 resolve, so the `gh` inside `env FOO=1 gh`, a `bash -c` command or a caller's
-own wrapper searches `PATH` on its own terms, and other tools' bare spawns and
-dagrun outside sync still spawn bare names. Networked git is a class of its own: the merge queue
-lands by pushing beside its fetches and `ls-remote` reads, and anything that
-fetches, pushes, clones or runs `ls-remote` authenticates however git's
+own wrapper searches `PATH` on its own terms. A slash name stands as spelled
+wherever a caller can supply one, which the git backend isn't: both editions
+hardcode `"git"` there, so no caller can name `./git` or `/opt/tools/git` for a
+publish, and the only way to choose that file is to put its directory first in a
+nonempty `PATH` entry. Whitespace isn't trimmed or split beside that, so an
+executable literally named a space runs in both planner editions. Dagrun outside
+sync and Python's stamps still spawns bare names — Python's `systemctl`,
+`systemd-run` and `ps`, `bash` for an unboxed step, and `sudo`, `b3sum`, `perf`
+and `wprof` through `shutil.which` or a bare prefix, and Rust's `systemctl` and
+`systemd-run`, `bash`, `getconf`, and `b3sum`, `perf` and `wprof` as spelled
+with `sudo` as a bare prefix — while the pid-namespace wrapper searches absolute
+entries only in either edition. Other tools keep bare-`git` version stamps
+altogether: agent-scratch, tick-hub, herdr-run, local-ci-hub, run-agent-prompt,
+parallel-experiment-runner and wrkslots, so an empty entry can still let a
+planted `./git` answer there. Networked git is a class of its own: the merge
+queue lands by pushing beside its fetches and `ls-remote` reads, and anything
+that fetches, pushes, clones or runs `ls-remote` authenticates however git's
 configuration says, so a wrapper reaches it only when the credential helper
 happens to be the wrapper, and an SSH clone authenticates through a key rather
-than the proved token. Herdr-run's default allowlist is `git` and `gh`, so the pane's
-own `PATH` decides what that `gh` is; the planner's `--net-wrapper` in both
-editions, the merge queue's network wrapper and Python wrkviz's
-`GhApiTransport(gh=...)` are explicit seams beside it. Configurable commands
-are another class, and it's wide: dagrun's step commands, tick-hub's gates,
+than the proved token. Herdr-run's default allowlist is `git` and `gh`, so the
+pane's own `PATH` decides what that `gh` is; the planner's `--net-wrapper` in
+both editions, the merge queue's network wrapper and Python wrkviz's
+`GhApiTransport(gh=...)` are explicit seams beside it. Configurable commands are
+another class, and it's wide: dagrun's step commands, tick-hub's gates,
 wrkslots' hooks, local-ci-hub's validate and digest commands and probes,
 agentctl's profile argv, progress commands and plugins, most of the merge
 queue's shell seams beside `land.command`, the planner's priority command and
-wrkviz's explicit transport. GitHub Actions writes with its own workflow token, the nightly
-notifier's issues, artifact uploads and the Pages deploy included. The merge
-queue and wrkslots' credential helper prefer `FLEET_REAL_GH`, the real CLI by
-design, and vibe-talk makes its own bearer-authenticated HTTP requests for
-documents and pull-request names, with one token file, per-owner token files or
-a token command, so no arrangement of `PATH` covers those; the gh-paced user
-guide has the inventory. Closing them is host
-work, not something an agent improvises mid-task: configure the merge queue
-with an explicit wrapper command, decide what wrkslots should use instead of
-that variable, and leave vibe-talk's token source to its owners. Until a host
-says it's set up, an agent that needs one of those routes stops and asks.
+wrkviz's explicit transport. GitHub Actions writes with its own workflow token,
+the nightly notifier's issues, artifact uploads and the Pages deploy included.
+The merge queue and wrkslots' credential helper prefer `FLEET_REAL_GH`, the real
+CLI by design, and vibe-talk makes its own bearer-authenticated HTTP requests
+for documents and pull-request names, with one token file, per-owner token files
+or a token command, so no arrangement of `PATH` covers those; the gh-paced user
+guide has the inventory. Closing them is host work, not something an agent
+improvises mid-task: configure the merge queue with an explicit wrapper command,
+decide what wrkslots should use instead of that variable, and leave vibe-talk's
+token source to its owners. Until a host says it's set up, an agent that needs
+one of those routes stops and asks.
 
 **Keep `main` linear.** Rebase; do not merge. `git pull --rebase` (not a bare
 `git pull`) is the habit that makes this automatic — a merge commit on `main`

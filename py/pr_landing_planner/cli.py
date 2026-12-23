@@ -416,6 +416,26 @@ class _ColorHelp(argparse.RawDescriptionHelpFormatter):
     """Raw formatter so our colored description/epilog render verbatim."""
 
 
+def _add_help(parser: argparse.ArgumentParser, dest: str) -> None:
+    """Add ``-h``/``--help`` as a flag ``main`` honours after parsing finishes.
+
+    Argparse's own help action fires the moment it meets the word, so
+    ``plan --help --gh-cmd`` printed help at exit 0 where the Rust
+    edition's flat parser finishes the line first and refuses the
+    missing value at 2. Help shouldn't mask what follows it: a missing
+    value, an unknown flag and a value its type or choices refuse all
+    answer while parsing, in either order, and only a line that parses
+    prints help. An explicitly empty value still parses here, which is
+    the timing the empty ``--gh-cmd`` needs. ``--version`` stays
+    argparse's immediate action, as it is immediate in Rust too.
+    """
+
+    parser.add_argument(
+        "-h", "--help", action="store_true", dest=dest, default=False,
+        help="show this help message and exit",
+    )
+
+
 def _add_collect_flags(sp: argparse.ArgumentParser) -> None:
     sp.add_argument(
         "--repo",
@@ -488,11 +508,13 @@ def build_parser() -> argparse.ArgumentParser:
     c = Palette(_color_enabled(sys.stdout))
     parser = argparse.ArgumentParser(
         prog=PROG,
+        add_help=False,
         allow_abbrev=False,
         formatter_class=_ColorHelp,
         description=_banner(c),
         epilog=_epilog(c),
     )
+    _add_help(parser, "top_help")
     parser.add_argument("--version", action="version", version=f"{PROG} {__version__}\ncommit {_build_commit('PLANNER_SOURCE_COMMIT')}")
     parser.add_argument(
         "--userguide",
@@ -503,10 +525,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     plan_p = sub.add_parser(
         "plan",
+        add_help=False,
         allow_abbrev=False,
         help="build the graph + CI/freshness fusion and print the PLAN",
         description="build the graph + CI/freshness fusion and print the PLAN",
     )
+    _add_help(plan_p, "command_help")
     _add_collect_flags(plan_p)
     plan_p.add_argument(
         "--freshness-max-behind",
@@ -556,27 +580,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     graph_p = sub.add_parser(
-        "graph", allow_abbrev=False, help="just the conflict/ordering graph view",
+        "graph", add_help=False, allow_abbrev=False, help="just the conflict/ordering graph view",
         description="just the conflict/ordering graph view",
     )
+    _add_help(graph_p, "command_help")
     _add_collect_flags(graph_p)
     graph_p.add_argument("--format", choices=["human", "json"], default="human", help="output format")
 
     clusters_p = sub.add_parser(
         "clusters",
+        add_help=False,
         allow_abbrev=False,
         help="cluster PRs by shared conflict set into stack-land lanes (rebases-avoided)",
         description="cluster PRs by shared conflict set into stack-land lanes (rebases-avoided)",
     )
+    _add_help(clusters_p, "command_help")
     _add_collect_flags(clusters_p)
     clusters_p.add_argument(
         "--format", choices=["human", "json"], default="human", help="output format"
     )
 
     status_p = sub.add_parser(
-        "status", allow_abbrev=False, help="just per-PR CI/label health",
+        "status", add_help=False, allow_abbrev=False, help="just per-PR CI/label health",
         description="just per-PR CI/label health",
     )
+    _add_help(status_p, "command_help")
     _add_collect_flags(status_p)
     status_p.add_argument("--format", choices=["human", "json"], default="human", help="output format")
     status_p.add_argument(
@@ -587,14 +615,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     qs = sub.add_parser(
-        "quickstart", allow_abbrev=False, help="print a self-contained getting-started guide",
+        "quickstart", add_help=False, allow_abbrev=False, help="print a self-contained getting-started guide",
         description="print a self-contained getting-started guide",
     )
+    _add_help(qs, "command_help")
     qs.add_argument(
         "--emit-demo",
         action="store_true",
         help="print ONLY the demo fixture (pipe into --fixture) and exit",
     )
+    for command_parser in (plan_p, graph_p, clusters_p, status_p, qs):
+        command_parser.set_defaults(command_parser=command_parser)
     return parser
 
 
@@ -714,6 +745,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     ns = parser.parse_args(list(argv) if argv is not None else None)
     c = Palette(_color_enabled(sys.stdout))
+
+    # Help waits for the whole line (see _add_help). The top-level word
+    # keeps its old precedence, so `--help plan` still prints the top
+    # help rather than the subcommand's.
+    if bool(ns.top_help):
+        parser.print_help()
+        return 0
+    if bool(getattr(ns, "command_help", False)):
+        command_parser = getattr(ns, "command_parser", None)
+        if isinstance(command_parser, argparse.ArgumentParser):
+            command_parser.print_help()
+            return 0
 
     if bool(ns.userguide):
         sys.stdout.write(_load_userguide())

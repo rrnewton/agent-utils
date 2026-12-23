@@ -53,17 +53,26 @@ program still resolves that way and its value isn't split. An explicitly empty
 `--gh-cmd ""` or `--gh-cmd=` stays empty rather than becoming the resolver's
 command, and neither edition refuses it earlier than the first call now. That
 claim wasn't true of the other edition in the release that first made it, since its parser
-filtered the empty value out; this edition's timing didn't change. Construction
-succeeds here because the command resolves lazily. A live plan exits 2 at the
+filtered the empty value out; this edition already kept it until the first
+call. Construction succeeds here because the command resolves lazily. A live plan exits 2 at the
 first gh call, which is the open-PR list before any git fetch, while a fixture
 plan with an empty flag exits 0 because nothing calls gh. Whitespace isn't
-trimmed or split, so `" "` refuses a live plan as a bare name no nonempty entry
-holds. This parser is subcommand-shaped, though, and that shape is the remaining
-difference: `plan --help --gh-cmd ""` prints help, while `quickstart --gh-cmd ""`
-refuses the flag as unrecognized whatever its value, where the other edition's flat parser
-accepts the flag anywhere and prints help, quickstart or the guide at exit 0. A
-missing value refuses while parsing in both editions, and there every other
-valued flag's empty value does too.
+trimmed or split, so `" "` refuses a live plan as a bare name only while no
+nonempty entry holds it; an executable literally named a space runs in both
+editions, because that's the bare-name reading working as designed rather than a
+hole in it. Help waits for the whole line in both editions now, so `plan --help
+--gh-cmd` refuses the missing value at exit 2 instead of printing help, and an
+unknown flag, an extra word and a value its type or choices refuse answer the
+same way in either order. The shapes still differ where they always did. This
+edition accepts an explicitly empty value for every flag, so `plan --help
+--net-wrapper ""` prints help where the other edition refuses it while parsing,
+and the other edition's flat parser takes `--gh-cmd` at the top level or after
+`quickstart`, where this edition's subcommands don't recognise it at all in
+those positions: `plan --help --gh-cmd ""` prints help here, while `quickstart
+--gh-cmd ""` refuses the flag as unrecognized whatever its value. `--version` is
+immediate in both, which means it answers before anything behind it is even
+read. A slash name stands as spelled wherever a caller can supply one, which
+this tool's own git isn't: both editions hardcode `"git"` for it.
 Every Python *GitHub* transport that shares this resolver judges its
 `GhCommand` again at the spawn seat, this planner's host included, so every host spawn here judges the cached command again before gh's own
 arguments join the line, since a cleared `argv` list would otherwise make `pr`
@@ -158,7 +167,7 @@ Common collection flags include:
 | `--conflict-detector merge-tree` | Exact merge conflict detection; the default. |
 | `--conflict-detector file-overlap` | Faster conservative fallback. |
 | `--net-wrapper PREFIX` | Optional command prefix for gh, the git fetch and the priority command. Local git never meets it, and the wrapper's own arguments stay verbatim. |
-| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. The whole value is one program name and isn't split, a bare one still has to resolve in a nonempty `PATH` entry, and an explicitly empty value refuses at the first gh call rather than selecting another command, so help and a fixture plan still answer where the parser accepts the flag, while a missing value refuses while parsing. The edition section above gives the parser-shape difference. It bypasses the default GitHub command selection and identity, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment, although the ambient variables still travel. |
+| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. The whole value is one program name and isn't split, a bare one still has to resolve in a nonempty `PATH` entry, and an explicitly empty value refuses at the first gh call rather than selecting another command, so help and a fixture plan still answer where the parser accepts the flag, while help waits for the whole line, so a missing value refuses at exit 2 even beside `--help`, in either order, as an unknown flag, an extra word and a value its type or choices refuse do. Whitespace isn't trimmed or split, so an executable literally named a space runs while a nonempty entry holds it. `--version` is immediate in both editions. The edition section above gives the parser-shape differences that remain. It bypasses the default GitHub command selection and identity, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment, although the ambient variables still travel. |
 
 Content-identity checks fail closed if the fetched head differs from host
 metadata or caller evidence names a different fetched head. A recorded base

@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from pr_landing_planner import __version__
 from pr_landing_planner.cli import PROG, _load_userguide, main
 
@@ -454,3 +456,84 @@ def test_version_via_module() -> None:
     assert re.fullmatch(
         rf"{re.escape(PROG)} {re.escape(__version__)}\n"
         r"commit (?:[0-9a-f]{40}|unknown)\n", result.stdout)
+
+
+def test_help_waits_for_the_whole_line() -> None:
+    # Argparse's help action used to fire on sight, so a missing value
+    # behind --help printed help at exit 0 where Rust's flat parser
+    # refuses it at 2. Help is a flag main honours after parsing now,
+    # which leaves ordinary help exactly where it was.
+    for args, marker in (
+        (["--help"], "quickstart"),
+        (["-h"], "quickstart"),
+        (["--help", "plan"], "<command>"),
+        (["plan", "--help"], "--gh-cmd"),
+        (["plan", "-h"], "--gh-cmd"),
+        (["graph", "--help"], "--fixture"),
+        (["clusters", "--help"], "--fixture"),
+        (["status", "--help"], "--warn-threshold"),
+        (["quickstart", "--help"], "--emit-demo"),
+        # An explicitly empty --gh-cmd parses in either spelling or
+        # order, which is the timing its first-call refusal needs.
+        (["plan", "--help", "--gh-cmd", ""], "--gh-cmd"),
+        (["plan", "--gh-cmd=", "--help"], "--gh-cmd"),
+        (["plan", "--help", "--gh-cmd="], "--gh-cmd"),
+    ):
+        rc, out, err = _capture(args)
+        assert rc == 0 and marker in out and err == "", args
+
+    for args in (
+        ["plan", "--help", "--gh-cmd"],
+        ["plan", "--gh-cmd"],
+        ["plan", "-h", "--repo"],
+        ["--help", "--gh-cmd"],
+        ["--help", "--repo"],
+        ["plan", "--help", "--bogus"],
+        ["plan", "--help", "--gh", ""],
+        ["plan", "--help", "--format", "nope"],
+        ["plan", "--help", "--outage-min-prs", "x"],
+        ["plan", "--help", "extra"],
+        ["quickstart", "--help", "--gh-cmd", ""],
+        ["--help", "--gh-cmd", ""],
+        ["plan", "--help=foo"],
+    ):
+        with pytest.raises(SystemExit) as exit_:
+            _capture(args)
+        assert exit_.value.code == 2, args
+
+    # --version stays immediate in both editions, and the guide still
+    # loses to help here.
+    with pytest.raises(SystemExit) as version:
+        _capture(["--help", "--version"])
+    assert version.value.code == 0
+    rc, out, _ = _capture(["--userguide", "--help"])
+    assert rc == 0 and "usage:" in out
+
+
+def test_a_space_named_gh_cmd_is_a_bare_name_like_any_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Whitespace isn't trimmed or split, so " " refuses a live plan
+    # only while no nonempty entry holds that name. An executable
+    # literally named a space runs, in this edition and in Rust's,
+    # because that's the bare-name reading working as designed.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    record = tmp_path / "record"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f":{tools}")
+    plan = ["plan", "--repo", "o/r", "--git-dir", str(tmp_path), "--no-archive"]
+
+    rc, _, err = _capture([*plan, "--gh-cmd", " "])
+    assert rc == 2 and "nonempty PATH" in err
+
+    space = tools / " "
+    space.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        f"open({str(record)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "print('[]')\n"
+    )
+    space.chmod(0o755)
+    rc, out, _ = _capture([*plan, "--gh-cmd", " "])
+    assert rc == 0 and "0 open PR(s)" in out
+    assert json.loads(record.read_text().splitlines()[0])[:2] == ["pr", "list"]

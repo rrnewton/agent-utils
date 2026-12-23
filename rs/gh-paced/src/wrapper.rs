@@ -7,7 +7,7 @@
 use crate::alias::Resolution;
 use crate::audit::{self, Record};
 use crate::budget::{halved, Bucket};
-use crate::classify::{classify, flag_values, parse_api, Class, Classification};
+use crate::classify::{classify, flag_values, is_git_credential, parse_api, Class, Classification};
 use crate::cli::EXIT_CONFIG;
 use crate::clock::{Clock, RealClock};
 use crate::config::{ClassLimits, Config};
@@ -1672,16 +1672,18 @@ impl Wrapper<'_> {
 
     fn run_inner(&mut self, args: &[String]) -> Outcome {
         // A GIT_CREDENTIAL call's wait bound counts from here, before anything waits for the
-        // state lock: refusing an alias below is audited under that lock too.
-        if classify(args, &self.cfg).class == Class::GitCredential {
+        // state lock: refusing an alias below is audited under that lock too. Only a line
+        // naming the command is classified this early, so an ordinary endpoint isn't read
+        // once here purely to learn that it isn't a credential call.
+        if is_git_credential(args, &self.cfg) {
             self.credential_started = Some(self.clock.monotonic());
         }
         // Resolve gh's own aliases first, and hand gh the expanded command line, so the command
         // classified, snapshotted and guarded below is the one gh runs, provided gh's
         // configuration is not rewritten before gh reads it again (outside the threat model).
         // A configuration gh-paced cannot read refuses every command here (exit 78).
-        let (mut args, via) = match self.gh_aliases.resolve(args) {
-            Resolution::NotAlias => (args.to_vec(), None),
+        let (mut args, via, expanded) = match self.gh_aliases.resolve(args) {
+            Resolution::NotAlias => (args.to_vec(), None, None),
             Resolution::Expanded { argv, chain } => {
                 // The expansion is shown the way the audit record shows
                 // a line, since a caller's secret can stand in it: a
@@ -1693,14 +1695,17 @@ impl Wrapper<'_> {
                     identity::strip_credentials(&chain.join("` -> `")),
                     guard::redacted_line(&c, &argv).join(" ")
                 );
-                (argv, Some(note))
+                // The reading that showed the expansion is the
+                // pre-snapshot reading below, since nothing has
+                // touched the arguments between the two.
+                (argv, Some(note), Some(c))
             }
             Resolution::Shell { argv, chain } => {
                 let note = format!(
                     "gh shell alias `{}`, which gh runs with `sh -c`",
                     identity::strip_credentials(&chain.join("` -> `"))
                 );
-                (argv, Some(note))
+                (argv, Some(note), None)
             }
             Resolution::Refused { reason, config } => {
                 let code = if config { EXIT_CONFIG } else { EXIT_USAGE };
@@ -1729,7 +1734,7 @@ impl Wrapper<'_> {
             }
             c
         };
-        let c0 = annotate(classify(&args, &self.cfg));
+        let c0 = annotate(expanded.unwrap_or_else(|| classify(&args, &self.cfg)));
         // `auth status` and `auth token` name the configured host and
         // account before anything else reads the line, local or not, so
         // neither can probe or print a login nobody configured.

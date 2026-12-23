@@ -25,9 +25,14 @@ def _build_commit(env: str) -> str:
     value = _os.environ.get(env, "")
     if _re.fullmatch(r"[0-9a-f]{40}", value): return value
     try:
+        # Resolved like every other program beside the shared resolver: a
+        # bare "git" behind an empty PATH entry ran ./git just to print a
+        # version. A git no nonempty entry holds refuses, and the stamp
+        # answers "unknown" the way an absent git already did.
+        git = __import__("dagrun.gh_resolve", fromlist=["program_on_path"]).program_on_path("git")
         d = str(__import__("pathlib").Path(__file__).parent)
-        if _sp.run(["git","-C",d,"ls-files","--error-unmatch",__import__("pathlib").Path(__file__).name],capture_output=True,timeout=2).returncode: return "unknown"
-        out=_sp.run(["git","-C",d,"rev-parse","HEAD"],capture_output=True,text=True,timeout=2)
+        if _sp.run([git,"-C",d,"ls-files","--error-unmatch",__import__("pathlib").Path(__file__).name],capture_output=True,timeout=2).returncode: return "unknown"
+        out=_sp.run([git,"-C",d,"rev-parse","HEAD"],capture_output=True,text=True,timeout=2)
         return out.stdout.strip() if _re.fullmatch(r"[0-9a-f]{40}", out.stdout.strip()) else "unknown"
     except Exception: return "unknown"
 
@@ -49,6 +54,7 @@ from pathlib import Path
 from dagrun import __version__
 from dagrun import admission
 from dagrun.capabilities import enforcement_manifest
+from dagrun.gh_resolve import GhResolveError, program_on_path
 from dagrun import summary as summarylib
 from dagrun import sync as synclib
 from dagrun.estimates import (
@@ -1360,15 +1366,18 @@ def _git_sha() -> str:
     """Best-effort git SHA of the current working directory's repo, or ``"unknown"``.
 
     Used only to stamp perf-log rows (``--perf-dir``); it must never fail the run, so any
-    error (not a repo, git absent, timeout) degrades to ``"unknown"``."""
+    error (not a repo, git absent, timeout) degrades to ``"unknown"``. Git resolves
+    through ``program_on_path`` like the version stamp above it, since this call runs in
+    the caller's own directory, where an empty ``PATH`` entry would otherwise run a
+    planted ``./git`` just to label a perf row."""
     try:
         proc = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            [program_on_path("git"), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             timeout=5,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (GhResolveError, OSError, subprocess.SubprocessError):
         return "unknown"
     if proc.returncode != 0:
         return "unknown"

@@ -189,3 +189,56 @@ def test_git_backend_never_runs_the_checkouts_git_through_an_empty_path_entry(
     with pytest.raises(sync.SyncError, match="git isn't in a nonempty PATH"):
         sync._run_git(["status"], planted_dir, timeout=10, check=True)
     assert not stray.exists()
+
+
+def test_dagruns_stamps_never_run_a_planted_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The git backend above isn't dagrun's only git. Both version
+    # stamps and the perf-log stamp ran a bare "git" in the caller's
+    # directory, so a planted ./git behind an empty PATH entry ran
+    # just to print a version or label a row. Dagrun outside sync
+    # still spawns other bare names; its git stamps don't.
+    import json
+    import sys
+
+    from dagrun import cli, cpuset_allocator
+
+    record, stray = tmp_path / "record", tmp_path / "stray"
+    work = tmp_path / "work"
+    tools = work / "tools"
+    for path, sink, label, body in (
+        (tools / "git", record, "git",
+         "print('d' * 40) if 'rev-parse' in sys.argv else None\n"),
+        (work / "git", stray, "planted", ""),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"#!{sys.executable}\nimport json, os, sys\n"
+            f"open({str(sink)!r}, 'a').write(json.dumps("
+            f"[{label!r}, os.getcwd(), *sys.argv[1:]]) + '\\n')\n" + body
+        )
+        path.chmod(0o755)
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(sys, "argv", ["dagrun", "--version"])
+    monkeypatch.delenv("DAGRUN_TEST_COMMIT", raising=False)
+
+    for entry in (f":{tools}", "tools", ":tools"):
+        monkeypatch.setenv("PATH", entry)
+        assert cli._build_commit("DAGRUN_TEST_COMMIT") == "d" * 40, entry
+        assert cpuset_allocator._build_commit("DAGRUN_TEST_COMMIT") == "d" * 40, entry
+        assert cli._git_sha() == "d" * 40, entry
+    assert {json.loads(line)[0] for line in record.read_text().splitlines()} == {"git"}
+
+    empty_tools = tmp_path / "empty-tools"
+    empty_tools.mkdir()
+    for entry in ("", ":", "::", ":/no-such-dir", "no-such-relative", str(empty_tools)):
+        monkeypatch.setenv("PATH", entry)
+        assert cli._build_commit("DAGRUN_TEST_COMMIT") == "unknown", entry
+        assert cpuset_allocator._build_commit("DAGRUN_TEST_COMMIT") == "unknown", entry
+        assert cli._git_sha() == "unknown", entry
+    monkeypatch.delenv("PATH", raising=False)
+    assert cli._build_commit("DAGRUN_TEST_COMMIT") == "unknown"
+    assert cpuset_allocator._build_commit("DAGRUN_TEST_COMMIT") == "unknown"
+    assert cli._git_sha() == "unknown"
+    assert not stray.exists()
