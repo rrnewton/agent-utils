@@ -10511,16 +10511,35 @@ SCENES: tuple[Scene, ...] = (
             (
                 # THE geometry claim, which only a layout engine can make. Centred on the corner of
                 # the border box, within a pixel -- or, for the agent's tile on a phone, whose corner
-                # is the edge of the screen, just inside it, its left edge on the tile's.
+                # is the edge of the screen, just inside it, its left edge on the tile's. The size is
+                # measured against a disconnected arrowhead this scene draws rather than restated:
+                # bridges grew both from 0.7rem to 0.75rem (`#3363`), and a literal here was the one
+                # copy that stayed behind. The head is the one on this scene's own first reply, and
+                # its `::after` has to be drawn. DOM order makes the first disconnected mark a
+                # drawn head today -- a run's members share one style and its first row stands
+                # ahead of the `content: none` middle and last -- but the scene shouldn't rest
+                # its geometry on that argument when it knows which reply it seeded. The disc floors before
+                # the comparison, because the engine already floored the border to whole pixels
+                # while the disc keeps its fraction -- at 0.8rem the pair reads 12.7969px
+                # against 12px, and today's 0.75rem reads 10.5 against 10 at a 14px root, so a
+                # half-pixel tolerance would red geometry that's exactly right. Flooring keeps
+                # the mismatch that started this visible (a 0.7rem disc floors to 11 against
+                # 12), and the page suite pins both absolute sizes, which is the half a relative
+                # layout check can't hold.
                 "the disc is an arrowhead wide and centred on the row's lower-left corner",
                 f"(() => {{ const row = window.__replyRow({json.dumps(REPLY_MARKER_PARENT)}); "
                 "const d = window.__replyDisc(row), r = row.getBoundingClientRect(); "
-                "const rem = parseFloat(getComputedStyle(document.documentElement).fontSize); "
+                f"const reply = window.__replyRow({json.dumps(REPLY_MARKER_FIRST_REPLY)}); "
+                "const jump = reply && reply.querySelector(':scope > "
+                ".reply-jump[data-reply-style=\"disconnected\"]'); "
+                "const head = jump && jump.querySelector('.reply-jump-mark'); "
+                "const after = head && getComputedStyle(head, '::after'); "
                 "const edge = ['coder', 'human', 'unknown'].includes(row.getAttribute('data-who')) && innerWidth < 900 "
                 "&& row.getAttribute('data-is-reply') !== 'true' && !row.hasAttribute('data-stack-under'); "
                 "const x = edge ? r.left + d.r : r.left; "
-                "return Math.abs(d.r * 2 - 0.7 * rem) < 0.5 && Math.abs(d.x - x) <= 1 "
-                "&& Math.abs(d.y - r.bottom) <= 1; })()",
+                "return after !== null && after.content !== 'none' "
+                "&& Math.floor(d.r * 2) === parseFloat(after.borderTopWidth) "
+                "&& Math.abs(d.x - x) <= 1 && Math.abs(d.y - r.bottom) <= 1; })()",
             ),
             (
                 "the disc is drawn in the arrow's blue",
