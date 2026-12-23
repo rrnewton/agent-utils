@@ -566,6 +566,7 @@ export function createKeyboardComposition<
     takeRow: (pane, row, focus) => takeRow(pane, row, focus),
     landingGap: () => deps.replyLandingGapPx(),
     openOverscroll: (area) => deps.openOverscroll(area),
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
     openRowMenu: () => deps.openRowMenu(),
     setStatus: (text) => deps.setStatus(text),
   });
@@ -588,6 +589,7 @@ export function createKeyboardComposition<
     toggleDone: (ids, row) => deps.guardQuietly(() => deps.toggleArchived(ids, row))(),
     afterDone: () => deps.afterDone(),
     afterShrinkSettles: deps.afterShrinkSettles ? (act) => deps.afterShrinkSettles!(act) : undefined,
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
   });
   const { nextUnreadFromKeyboard, stepUnreadFromKeyboard, doneFromKeyboard } = doneKeys;
 

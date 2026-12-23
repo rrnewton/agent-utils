@@ -768,7 +768,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
   function watchInput(area: HTMLElement): void {
     if (inputPort === area || typeof area.addEventListener !== "function") return;
     inputPort = area;
-    const stamp = () => { userInputAt = Date.now(); readerInputAt = userInputAt; listInputAt.set(area, userInputAt); };
+    const stamp = () => { userInputAt = nextInputStamp(); readerInputAt = userInputAt; listInputAt.set(area, userInputAt); };
     // A hand already on the list keeps what it has scrolled (a drag's next move, a wheel's next notch).
     // A hand on this list itself is the reader's input at once; a scroll key from outside it is stamped
     // only by the scroll it causes here (`handUnstamped`).
@@ -824,17 +824,28 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
       if (readerHand && !echo) {
         handScrolled = true;
         quietFrames = 0;
-        if (handUnstamped) { handUnstamped = false; stamp(); } else { userInputAt = Date.now(); listInputAt.set(area, userInputAt); }
+        if (handUnstamped) { handUnstamped = false; stamp(); } else { userInputAt = nextInputStamp(); listInputAt.set(area, userInputAt); }
         clearFootRoom();
       }
     }, { passive: true });
   }
 
+  /**
+   * The next reader-input stamp: now, but past every stamp standing
+   * (`#2373`). `userMovedSince` asks for strictly later, and a tap can land
+   * in the very millisecond of the mark it has to beat. One act can also
+   * stamp twice in a millisecond — a seek and then its landing — which
+   * leaves the stamp a little ahead of the clock, so a hand writing
+   * `Date.now()` bare could write a smaller number over it and read as
+   * never having moved. Every stamp goes through here.
+   */
+  function nextInputStamp(): number {
+    return Math.max(Date.now(), Number.isFinite(userInputAt) ? userInputAt + 1 : 0);
+  }
+
   /** A deliberate jump in `area`, stamped as the reader's input on that list (`#2373`, above). */
   function noteReaderJump(area: Element): void {
-    // Past every stamp standing, a jump in the same millisecond as the mark it has to beat
-    // included: `userMovedSince` asks for strictly later, and a tap can land that fast.
-    const at = Math.max(Date.now(), Number.isFinite(userInputAt) ? userInputAt + 1 : 0);
+    const at = nextInputStamp();
     userInputAt = at;
     readerInputAt = at;
     if (area) listInputAt.set(area, at);

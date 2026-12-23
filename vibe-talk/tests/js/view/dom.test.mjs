@@ -953,6 +953,93 @@ test("`#624 voice-page-modularity`: a scroll key no binding took goes to the lis
     "the Newest chip or a list edge moved a list without stamping the reader's jump on that list");
 });
 
+test("`#2373 reload-place-hot-load-drift`: n, the Shift+arrows, j and k stamp the list they move, and e stamps at its landing rather than its keypress", () => {
+  // The hand watch hears neither these keys nor the scroll their selection
+  // writes, which is the page's own echo. Without a stamp where the move
+  // happens, a slow client-config answer puts a reload's saved place back
+  // over the row the reader just chose from the desk.
+  const { createDoneKeys, createSelectionKeys } = VIEW_SHELL;
+  const log = [];
+  const area = { scrollTop: 1000 };
+  const pane = { scroller: () => area, head: () => 100, foot: () => 500 };
+  const rowOf = (id, top = 120, bottom = 300) => ({ id, getBoundingClientRect: () => ({ top, bottom }),
+    getAttribute(name) { return name === "data-id" ? id : null; }, hasAttribute: () => false });
+  const rows = [rowOf("1"), rowOf("2"), rowOf("3", 320, 900), rowOf("4")];
+  const state = { row: rows[0], read: new Set(["1", "2"]), settle: null };
+  const jump = (jumped) => log.push(jumped === area ? "jump area" : "jump elsewhere");
+  const done = createDoneKeys({
+    keyContext: () => ({ pane, row: state.row }),
+    rowForAct: () => ({ pane, row: state.row, took: true }),
+    paneRows: () => rows,
+    rowInView: () => true,
+    rowIsRead: (row) => state.read.has(row.id),
+    selectRow: (_pane, row) => { state.row = row; log.push(`select ${row.id}`); },
+    setStatus: (text) => log.push(`say ${text}`),
+    paneRowFor: (_pane, id) => rows.find((row) => row.id === id) || null,
+    nearRow: (_pane, at) => rows[at] || null,
+    takeRow: (_pane, row) => { state.row = row; log.push(`take ${row.id}`); },
+    bringIntoView: (_pane, row) => log.push(`bring ${row.id}`),
+    idsOf: (row) => [row.id],
+    isDone: () => false,
+    toggleDone: (ids) => log.push(`toggle ${ids}`),
+    afterDone: () => "unread",
+    afterShrinkSettles: (act) => { state.settle = act; },
+    noteReaderJump: jump,
+  });
+  const run = (act) => { log.length = 0; return [act(), ...log]; };
+  assert.deepStrictEqual(run(() => done.nextUnreadFromKeyboard({})), [true, "jump area", "select 3"],
+    "n moved the list without stamping it first");
+  state.read.add("4");
+  assert.deepStrictEqual(run(() => done.nextUnreadFromKeyboard({})), [true, "say Nothing unread below."],
+    "n with nowhere to go stamped a jump that moved nothing");
+  state.read.delete("4");
+  assert.deepStrictEqual(run(() => done.stepUnreadFromKeyboard({}, 1)), [true, "jump area", "select 4"],
+    "Shift+Down moved the list without stamping it");
+  assert.deepStrictEqual(run(() => done.stepUnreadFromKeyboard({}, -1)), [true, "jump area", "select 3"],
+    "Shift+Up moved the list without stamping it");
+  // e: the toggle and its shrink come first, unstamped, since a stamp there
+  // could cancel the settle the advance waits on. The landing stamps.
+  assert.deepStrictEqual(run(() => done.doneFromKeyboard({})), [true, "toggle 3"],
+    "e stamped at its keypress, before the shrink it waits on had settled");
+  assert.deepStrictEqual(run(() => state.settle()), [undefined, "jump area", "take 4", "bring 4"],
+    "the Done advance landed without stamping the list it moved");
+
+  const selection = { current: rows[2], inView: new Set(["3"]), menu: null };
+  const keys = createSelectionKeys({
+    paneFor: () => pane,
+    paneRows: () => rows,
+    currentRow: () => selection.current,
+    rowInView: (_pane, row) => selection.inView.has(row.id),
+    firstRowInView: () => rows[0],
+    landingHolds: () => false,
+    landingFirst: () => null,
+    nudge: (scroller, delta) => { scroller.scrollTop += delta; log.push(`nudge ${delta}`); },
+    selectRow: (_pane, row, ...rest) => log.push(["select", row.id, ...rest].join(" ")),
+    takeRow: () => {},
+    landingGap: () => 8,
+    openOverscroll: () => log.push("room opened"),
+    noteReaderJump: jump,
+    openRowMenu: () => selection.menu,
+    setStatus: (text) => log.push(`say ${text}`),
+  });
+  const was = globalThis.document;
+  globalThis.document = { activeElement: rows[2] };
+  try {
+    assert.deepStrictEqual(run(() => keys.stepFromKeyboard({}, 1)), [true, "jump area", "nudge 200"],
+      "j reading half a room through a tall message did not stamp the list");
+    selection.current = rows[1];
+    selection.inView = new Set(["2"]);
+    globalThis.document.activeElement = rows[1];
+    assert.deepStrictEqual(run(() => keys.stepFromKeyboard({}, -1)), [true, "jump area", "select 1 true -1"],
+      "k moving on to a row past the head did not stamp the list");
+    selection.current = null;
+    assert.deepStrictEqual(run(() => keys.stepFromKeyboard({}, 1)), [true, "jump area", "select 2"],
+      "j with nothing selected took a row without stamping the list");
+  } finally {
+    globalThis.document = was;
+  }
+});
+
 test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape keys act by the screen that is up, and Escape takes the first that applies", () => {
   const { createScreenKeys } = VIEW_SHELL;
   const log = [];

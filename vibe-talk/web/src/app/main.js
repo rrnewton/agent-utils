@@ -10544,6 +10544,9 @@ inColumn(columns.side, () => {
     clearBacklog: inThisColumn(guardQuietly(clearBacklog)),
     // `#338 column-overscroll`. The reader's own way to the newest line lands on the foot, as End does.
     jumpNewest: inThisColumn(() => {
+      // `#2373`: this chip never reaches `jumpToNewest`, so it stamps the
+      // reader's jump itself — on this column's list, which `el` names here.
+      scrollKeeping.noteReaderJump(el("scroll-area"));
       closeOverscroll();
       scrollToNewest();
     }),

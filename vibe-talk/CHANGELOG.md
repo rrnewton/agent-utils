@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.4 — 2026-12-22
+
+Moving through the list from the keyboard while a reload's server answer is still coming now keeps the row you chose. The keys themselves — n and the Shift+arrows, j and k, and the move after marking Done with e — weren't counted as you moving the list, so the answer could put your saved place back over them, just as it could over a tap on Newest. Those keys count where they move the list now, as does the right column's own Newest chip (#2373).
+
 ## 0.13.3 — 2026-12-22
 
 Tapping Newest while a reload's server answer is still coming now keeps you on the newest line. The chips and jump buttons beside or inside the list weren't counted as you moving it, so the answer could put your saved place back over the jump; a failed answer also left that place owed, and a later poll could restore it over a deep link. Deliberate jumps now count where they happen, and a failed answer spends the debt (#2373).

@@ -6005,6 +6005,14 @@ test("`#2506 right-thread-loses-place-on-left-scroll`: the reader's input on one
     assert.equal(keep.userMovedSinceIn(side, jumped), false, "a jump in the left list read as the reader moving the right one");
     keep.noteReaderJump(side);
     assert.equal(keep.userMovedSinceIn(side, jumped), true, "a jump in the right list did not move the right list");
+    // Two jumps in one millisecond leave the stamp ahead of the clock. A
+    // wheel a millisecond later must still land past a mark taken in that
+    // window, not write the smaller `Date.now()` over it.
+    const ahead = { inputAt: keep.inputStamp() };
+    assert.ok(ahead.inputAt > now, "this proves nothing: the stamp was not ahead of the clock");
+    now += 1;
+    fire("wheel");
+    assert.equal(keep.userMovedSinceIn(area, ahead), true, "a wheel after a stamp ahead of the clock read as the reader never moving");
   } finally {
     Date.now = realNow;
   }
