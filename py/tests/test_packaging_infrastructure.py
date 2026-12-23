@@ -952,8 +952,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_frozen_validate_rebinds_external_proof_after_exclusion_census",
         "test_frozen_validate_refuses_disappearance_after_final_check",
         "test_frozen_validate_refuses_cross_device_exclusion_root",
-        "test_frozen_validate_refuses_fenced_replacement_after_final_check",
-        "test_frozen_validate_refuses_replacement_after_final_check",
         "test_frozen_validate_refuses_when_verified_root_context_is_unavailable",
         "test_frozen_validate_rejects_counterfeit_minimal_terminal_records",
         "test_historical_frozen_entry_classification_closes_operation_owned_fds",
@@ -1033,6 +1031,19 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The two replacement refusals need a root-owned exclusion guard and
+    # nothing else privileged, so they run as mapped namespace root rather
+    # than reaching real sudo on the host (#2685). This pin keeps both in
+    # the namespace partition, so re-marking either one fails here.
+    for replacement_name in (
+        "test_frozen_validate_refuses_replacement_after_final_check",
+        "test_frozen_validate_refuses_fenced_replacement_after_final_check",
+    ):
+        replacement_test = f"wrkslots/tests/test_lifecycle.py::{replacement_name}"
+        assert replacement_test in mapped
+        assert replacement_test not in ordinary
+        assert replacement_test not in mapped_root
 
     makefile = re.sub(
         r"\s+",
