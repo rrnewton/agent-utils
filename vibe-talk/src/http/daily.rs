@@ -992,7 +992,19 @@ async fn ask_coding_agent(
             .find(|m| m.content.to_lowercase().contains(&term.to_lowercase()))
             .map(|m| m.id.as_str().to_owned())
     });
-    let key = format!("daily-glossary:{}:{now_ms}", channel.id);
+    let key_channel: String = channel
+        .id
+        .as_str()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let key = format!("daily-glossary-{key_channel}-{now_ms}");
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         for term in &terms {
             let norm = crate::glossary_dynamic::normalize(term);

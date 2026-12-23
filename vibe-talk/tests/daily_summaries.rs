@@ -277,7 +277,9 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
 
     let calls = summarizer.prompt_calls();
     assert!(calls[0].0.contains("coding agents' own reports"));
-    assert!(calls[0].0.contains("never repeat a claim or present churn as product progress"));
+    assert!(calls[0]
+        .0
+        .contains("never repeat a claim or present churn as product progress"));
     assert!(calls[0].1.contains("[MESSAGE]"), "{}", calls[0].1);
     assert!(!calls[0].1.contains("[UNREAD]"));
     assert!(calls[0].1.contains("Discuss bookmarks landed"));
