@@ -37,8 +37,13 @@ change-classify classify --policy ci/test-footprints.json --base origin/main
 
 `skip` means every path is inert, `selective` lists the nodes the change selects, and `full`
 means run everything: a forcing path (`force_full`), an unknown path, or nothing to go on. Add
-`--json` for every path's class and the matched rules, or pass `--paths A B` (or `--paths -` to
-read a list or a `git diff --name-status` listing from standard input) instead of `--base`.
+`--json` for every path's class and the matched rules, or pass `--paths A B` (or `--paths -` on
+its own to read a list or a `git diff --name-status` listing from standard input) instead of
+`--base`. The flag is global, so it stands before or after the command, and `glob` and
+`check-vectors` answer it too. Exit status 0 carries any verdict. A wrong line or input is 2,
+where a `--json` caller gets one `change-classify-error/v1` document on standard output instead
+of prose to parse, and 3 means a matched rule named a node your `--known-nodes` list lacks.
+Nothing is discovered for you: `--policy` always names the file, and the tool only reads.
 
 ## What to know next
 
@@ -48,4 +53,6 @@ read a list or a `git diff --name-status` listing from standard input) instead o
 - `change-classify check-vectors` checks this build against the golden glob and rule-order
   vectors, the contract every consumer relies on.
 - A merge queue uses the same policy with `merge-queue init --classifier-policy PATH`.
-- `change-classify userguide` documents the policy format, the rules and the JSON output.
+- `change-classify userguide` documents the policy format, the rules, every exit status and
+  the JSON documents. `change-classify glob 'docs/**' docs/a/b.md` settles one pattern by its
+  exit status alone.
