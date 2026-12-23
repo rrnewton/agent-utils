@@ -1,6 +1,6 @@
 [package]
 name = "gh-paced"
-version = "0.1.2"
+version = "0.2.0"
 description = "Client-side rate limiting, content guard and pushback cooldown for the GitHub CLI"
 publish = false
 edition.workspace = true

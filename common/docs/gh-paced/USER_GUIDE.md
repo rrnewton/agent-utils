@@ -590,8 +590,10 @@ Where only a few exact admin calls should ever pass — for example flipping a
 repository's default branch or editing its rulesets — prefer the host-local
 allowlist over the blanket boolean. The file is consumer data and never lives
 in the checkout: by default `~/.local/etc/gh-paced/admin-allow`, overridden by
-`$GH_PACED_ADMIN_ALLOW_FILE` or `--admin-allow-file PATH` (the flag wins). It
-must be a regular file, not a symlink, owned by the current user, with mode
+`$GH_PACED_ADMIN_ALLOW_FILE` or `--admin-allow-file PATH` (the flag wins). The
+variable counts as unset when it's empty or whitespace, since only the flag names
+a file outright, and an empty flag refuses instead. The file must be a regular
+file, not a symlink, owned by the current user, with mode
 `0600` or `0644`; anything else, and any malformed line, makes the file
 unusable and every admin call is refused (non-admin calls are unaffected).
 
@@ -1219,12 +1221,62 @@ variables. LOCAL calls are not audited, and neither is the editor guard (a
 refusal there shows in the audit only as gh's non-zero exit) or pushback read
 by a `gh-paced --drain` process after gh-paced has exited.
 
-`gh-paced status [--account NAME | --all] [--json]` reads these files and prints
-each class's tokens and burst, rate, use in the last hour, and time to the next
-one-token slot. It also prints in-flight writes, any cooldown, the cached GitHub
-numbers and their age, and the last 5 audit records. It takes no lock, creates
-no files, never contacts GitHub and never changes state; it can run while every
-other process is stuck.
+`gh-paced [--json] status [--account NAME | --all] [--json]` reads these files and
+prints each class's tokens and burst, rate, use in the last hour, and time to the
+next one-token slot. It also prints in-flight writes, any cooldown, the cached
+GitHub numbers and their age, and the last 5 audit records. It takes no lock,
+creates no files, never contacts GitHub and never changes state; it can run while
+every other process is stuck.
+
+## gh-paced's own commands
+
+`status` and `classify` are the reports gh-paced owns, and `--json` belongs to
+them. The flag may stand before or after either command — before `--`, in
+`classify` — while a paced call refuses it before the separator, because that
+call's standard output is gh's alone, credentials gh prints included. Everything
+after `--` is gh's own argument list, so gh's `--json` hasn't moved and a
+classification of `pr view 1 --json state` stays text until classify itself is
+asked for JSON.
+
+The reports keep the shapes callers already read. One account's status is the
+same object, `--all` the same array, and a classification the same eight keys,
+with a refusal the report names staying in the report at status 0. A failure
+prints one document instead, with the words still on standard error:
+
+```json
+{"schema": "gh-paced-error/v1", "command": "status", "error": "...", "exit_code": 78}
+```
+
+`command` is null when the line never named one of gh-paced's own commands, which
+covers a paced line refused before gh starts; `--help` and `--version` name
+themselves alike. Status `--all` is the one partial case: it keeps every account
+it could read and puts that document where a failed account stands, in account
+order, at status 78. It used to drop the failed account and leave an array that
+looked complete, while one failed account answered `null`. A state directory that
+can't be listed isn't partial, because there are no account positions to be
+partial about, so it's the one error at 78 where it once answered `[]` at status
+0; a missing directory still has no accounts, and status doesn't create it. The
+listing counts a state or a cooldown file, which matters because the cooldown
+record is the one meant to survive a damaged state file, and a dangling symbolic
+link fails instead of reporting fresh full budgets. Only the exact `--json`
+before the first `--` earns a document, so a value flag's value doesn't turn a
+broken line into JSON — but only the flags that belong to the command spend a
+word, so `status --real-gh --json` still gets one.
+
+A line is judged before any file is read. `status --all --account NAME` is a
+usage error at 64 even when the configuration is bad too, an explicit empty
+`--admin-allow-file` refuses instead of leaving the environment's or the default
+allowlist in force, and the guides, help topics and `--version` no longer print
+over arguments they don't take. `help status` and `help classify` print those
+pages, the guides stay text, and help and the version stay text beside `--json`.
+
+There's no project to find, and that's deliberate. The account and the real `gh`
+are named outright or by environment variable, because a walk up from the current
+directory could let a checkout choose whose budgets and credentials a call uses.
+There's no `adv` tier either, since two reports beside the guides don't hide the
+paced call. `--drain` and `--edit-guard` keep the exact argument lists the
+programs that start them spell, and `gh-team` stays a drop-in `gh` with no options
+of its own.
 
 ## Exit status
 
