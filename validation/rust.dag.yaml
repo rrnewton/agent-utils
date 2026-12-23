@@ -9,6 +9,14 @@ description: Tool-owned Rust regression suites
 # --no-fail-fast: a package has several test binaries, and by default cargo stops at the first
 # failing one, so a failure there hid the rest of that package's tests.
 #
+# The shared target also means a suite's wall clock includes waiting for Cargo's file lock,
+# and cargo-target admits four suites at once. That wait says nothing about the suite behind
+# it: nightly 50794774776 spent build-stamp's whole 600 s there in both shards that ran it
+# (0.06 CPU-s, no test started) and cut change-classifier while its doctest phase queued
+# again, though each takes seconds alone from a cold target. Suites on the standard 1200
+# CPU-s budget therefore all keep the 9600 s (8x) wall backstop, pinned by a contract test;
+# a different ceiling wants a measurement, as merge-queue's comment carries.
+#
 # RUST_TEST_THREADS: one test at a time, except in the three packages whose serial runs were long
 # enough to matter and that are safe to share (2026-10-24, sums of case times: agentctl 357 s,
 # wrkslotsd 229 s, gh-paced 179 s), which run four. Each passed three consecutive four-thread
@@ -370,7 +378,7 @@ steps:
       --target "$host_target" --target-dir rs/target/validation-tests -p build-stamp ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-build-stamp]
-    timeout: 600
+    timeout: 9600
     cpu_timeout: 1200
     hint: *rust_test_hint
 
@@ -383,7 +391,7 @@ steps:
       --target "$host_target" --target-dir rs/target/validation-tests -p change-classifier ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-change-classifier]
-    timeout: 600
+    timeout: 9600
     cpu_timeout: 1200
     hint: *rust_test_hint
 
@@ -446,7 +454,7 @@ steps:
       --target "$host_target" --target-dir rs/target/validation-tests -p dirsize ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-dirsize]
-    timeout: 600
+    timeout: 9600
     cpu_timeout: 1200
     hint: *rust_test_hint
 
@@ -459,7 +467,7 @@ steps:
       --target "$host_target" --target-dir rs/target/validation-tests -p farmd ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-farmd]
-    timeout: 600
+    timeout: 9600
     cpu_timeout: 1200
     hint: *rust_test_hint
 
