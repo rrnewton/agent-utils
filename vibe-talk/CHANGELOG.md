@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.16.6 — 2026-12-23
+
+Stale focus and a lost drag can't freeze the frontier row, so a cancelled press leaves nothing standing to swallow the next tap. (#3397 frontier-top-row)
+
 ## 0.16.5 — 2026-12-23
 
 The frontier row centres its section when the read crosses into it, and it keeps a place you chose yourself rather than dragging the row back on every block. (#3397 frontier-top-row)
