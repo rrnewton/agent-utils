@@ -863,7 +863,7 @@ pub struct SummariesConfig {
     /// name pattern against the id and configured label (`#3233
     /// vibe-talk-glossary-calibration`). Empty, the default, means the daily
     /// job spends nothing at all. Naming a channel is the operator's explicit
-    /// decision to spend at most one summary call per channel per 24 hours,
+    /// decision to spend at most four summary chunks plus a merge per channel per 24 hours,
     /// plus the bounded glossary lookups below.
     pub daily_channels: Vec<String>,
     /// The most messages one daily summary reads from its channel's cache.

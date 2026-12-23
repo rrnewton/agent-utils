@@ -184,7 +184,10 @@ pub fn save_state(path: &Path, daily: &DailyState) -> Result<(), String> {
     std::fs::rename(&temporary, path).map_err(|error| {
         let _ = std::fs::remove_file(&temporary);
         format!("daily summary state can't be filed: {error}")
-    })
+    })?;
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| format!("daily summary state directory can't be synced: {error}"))
 }
 
 /// The channels `[summaries] daily_channels` names, in the server's own
@@ -481,6 +484,11 @@ async fn run_channel(
     if chunk_truncated {
         chunks = chunks.split_off(chunks.len() - 4);
     }
+    let shown_ids: std::collections::HashSet<&str> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.sent_ids.iter().map(|id| id.as_str()))
+        .collect();
+    let shown_count = shown_ids.len();
     let truncated = truncated || chunk_truncated;
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         held.truncated = truncated;
@@ -503,7 +511,8 @@ async fn run_channel(
     } else {
         let mut answers = Vec::with_capacity(chunks.len());
         for (index, chunk) in chunks.iter().enumerate() {
-            let prompt = if index == 0 && !warmup.is_empty() {
+            let _ = index;
+            let prompt = if !warmup.is_empty() {
                 format!("{warmup}\n\n{}{note}", chunk.prompt)
             } else {
                 format!("{}{note}", chunk.prompt)
@@ -520,7 +529,7 @@ async fn run_channel(
                 system,
                 &format!(
                     "{}{note}",
-                    crate::catchup::merge_prompt(&answers, messages.len())
+                    crate::catchup::merge_prompt(&answers, shown_count)
                 ),
             )
             .await
@@ -580,7 +589,12 @@ async fn run_channel(
     );
     // Covered keeps its ordinary Discuss meaning: unread messages only.
     // The window counts the whole day, and staleness filters by period end.
-    let covered_ids = built.unread_ids.clone();
+    let covered_ids: Vec<_> = built
+        .unread_ids
+        .iter()
+        .filter(|id| shown_ids.contains(id.as_str()))
+        .cloned()
+        .collect();
     let footer_links: Vec<crate::contract::CatchupFooterLink> = cited_ids
         .iter()
         .filter_map(|id| {
@@ -745,8 +759,15 @@ async fn resolve_pending(
     else {
         return 0;
     };
+    if pending.key.is_empty() || now_ms.saturating_sub(pending.asked_ms) >= PENDING_QUESTION_MS {
+        if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+            held.pending_question = None;
+        }
+        return 0;
+    }
     if !pending.posted {
-        // Intent survived a crash or partial post: same key, same question.
+        // Intent survived a crash or partial post: same key, same question,
+        // but only inside the same seven-day bound as a posted one.
         post_question(state, channel, path, daily).await;
         return 0;
     }
@@ -884,7 +905,7 @@ async fn learn_terms(
         }
         api::log_glossary_lookup(state, &mut record, jiff::Timestamp::now()).await;
         match result {
-            Ok(answer) if answer.state == "found" && (answer.saved || answer.cached) => {
+            Ok(answer) if answer.state == "found" && answer.saved => {
                 if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
                     if !held.learned_terms.contains(&answer.term) {
                         held.learned_terms.push(answer.term);
@@ -964,7 +985,8 @@ async fn ask_coding_agent(
                 held.asked_terms.push(norm);
             }
         }
-        held.asked_terms.truncate(500);
+        let excess = held.asked_terms.len().saturating_sub(500);
+        held.asked_terms.drain(..excess);
         held.pending_question = Some(PendingQuestion {
             question_id: None,
             asked_ms: now_ms,
@@ -978,7 +1000,14 @@ async fn ask_coding_agent(
     // leaves this exact question and key to reconcile, not a new one.
     if let Err(why) = save_state(path, daily) {
         if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-            held.pending_question = None;
+            if let Some(question) = held.pending_question.take() {
+                let norms: Vec<_> = question
+                    .terms
+                    .iter()
+                    .map(|term| crate::glossary_dynamic::normalize(term))
+                    .collect();
+                held.asked_terms.retain(|term| !norms.contains(term));
+            }
             note_glossary_failure(state, held, format!("glossary intent wasn't filed: {why}"));
         }
         return;
@@ -1036,7 +1065,18 @@ async fn post_question(
             if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
                 if let Some(question) = &mut held.pending_question {
                     question.question_id = Some(posted.id.as_str().to_owned());
-                    question.asked_ms = asked_ms;
+                    question.asked_ms = posted.created_ms().unwrap_or(asked_ms);
+                    question.posted = true;
+                }
+            }
+        }
+        Err(crate::ops::OpError::PartiallyPosted {
+            first: Some(first), ..
+        }) => {
+            if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+                if let Some(question) = &mut held.pending_question {
+                    question.question_id = Some(first.id.as_str().to_owned());
+                    question.asked_ms = first.created_ms().unwrap_or(asked_ms);
                     question.posted = true;
                 }
             }

@@ -236,6 +236,8 @@ pub struct BuiltContext {
     /// The subset of `unread_ids` whose ids are numeric and so can be marked read or unread
     /// through the dismiss/restore routes, in the same order.
     pub markable_ids: Vec<MessageId>,
+    /// Every non-noise message id this prompt actually shows.
+    pub sent_ids: Vec<MessageId>,
     /// The window the prompt covers.
     pub window: WindowInfo,
 }
@@ -431,6 +433,10 @@ fn build_context_styled(
         prompt,
         unread_ids,
         markable_ids,
+        sent_ids: entries
+            .iter()
+            .map(|entry| entry.message.id.clone())
+            .collect(),
         window,
     }
 }

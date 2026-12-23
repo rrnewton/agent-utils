@@ -4463,23 +4463,37 @@ pub async fn glossary_delete(
     let _ = ops::allowed_channel(&state, &channel_id).await?;
     let term = request.term.unwrap_or(request.selected);
     if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
-        let row = crate::glossary_dynamic::DynamicEntry {
-            v: 1,
-            norm: crate::glossary_dynamic::normalize(&term),
-            term: term.clone(),
-            definition: String::new(),
-            source: None,
-            model: String::new(),
-            created: jiff::Timestamp::now().to_string(),
-            deleted: true,
-            case_sensitive: false,
-            channel: Some(channel_id.clone()),
-        };
-        let _ = crate::glossary_dynamic::append_row(
-            &crate::glossary_dynamic::glossary_path(&dir),
-            &row,
-            crate::glossary_dynamic::DEFAULT_MAX_BYTES,
-        );
+        let norm = crate::glossary_dynamic::normalize(&term);
+        let scopes: Vec<_> = dynamic_glossary_entries(&state)
+            .into_iter()
+            .filter(|row| {
+                row.norm == norm && row.channel.as_deref().is_none_or(|held| held == channel_id)
+            })
+            .map(|row| row.channel)
+            .collect();
+        for scope in if scopes.is_empty() {
+            vec![Some(channel_id.clone())]
+        } else {
+            scopes
+        } {
+            let row = crate::glossary_dynamic::DynamicEntry {
+                v: 1,
+                norm: crate::glossary_dynamic::normalize(&term),
+                term: term.clone(),
+                definition: String::new(),
+                source: None,
+                model: String::new(),
+                created: jiff::Timestamp::now().to_string(),
+                deleted: true,
+                case_sensitive: false,
+                channel: scope,
+            };
+            let _ = crate::glossary_dynamic::append_row(
+                &crate::glossary_dynamic::glossary_path(&dir),
+                &row,
+                crate::glossary_dynamic::DEFAULT_MAX_BYTES,
+            );
+        }
     }
     Ok(Json(serde_json::json!({"deleted": true, "term": term})))
 }
@@ -4515,21 +4529,39 @@ pub(super) async fn extract_glossary_reply(
     let channel = ops::allowed_channel(state, channel_id)
         .await
         .map_err(|error| error.to_string())?;
-    let answer = crate::server_search::search(
-        state,
-        caller,
-        vec![channel],
-        &crate::server_search::Ask {
-            q: term.to_owned(),
-            tz: None,
-            below_ms: None,
-            limit: Some(50),
-        },
-    )
-    .await;
-    let hits = answer
-        .map(|a| a.hits)
+    if let Some(row) = dynamic_glossary_entries(state).into_iter().find(|row| {
+        row.channel.as_deref() == Some(channel_id)
+            && row.norm == crate::glossary_dynamic::normalize(term)
+    }) {
+        return Ok(Some(ExtractedDefinition {
+            definition: row.definition,
+            href: String::new(),
+        }));
+    }
+    let mut hits = Vec::new();
+    let mut below_ms = None;
+    for _ in 0..5 {
+        let answer = crate::server_search::search(
+            state,
+            caller,
+            vec![channel.clone()],
+            &crate::server_search::Ask {
+                q: term.to_owned(),
+                tz: None,
+                below_ms,
+                limit: Some(50),
+            },
+        )
+        .await
         .map_err(|error| format!("searching for the agent reply failed: {error}"))?;
+        let oldest = answer.hits.iter().filter_map(|m| m.created_ms()).min();
+        let done = answer.hits.len() < 50 || oldest.is_none_or(|at| at <= asked_ms);
+        hits.extend(answer.hits);
+        if done {
+            break;
+        }
+        below_ms = oldest;
+    }
     // Where the provider names its coding agents, only they can answer.
     // Replies to the question come first, then the earliest mentions: a
     // later usage mustn't hide the definition that answered it.
@@ -4600,14 +4632,6 @@ pub(super) async fn extract_glossary_reply(
     let Some((reply, definition)) = found else {
         return Ok(None);
     };
-    // A reader may have fixed this term while the question stood. Their
-    // entry wins over an unattended extraction of an older reply.
-    if dynamic_glossary_entries(state).iter().any(|row| {
-        row.channel.as_deref() == Some(channel_id)
-            && row.norm == crate::glossary_dynamic::normalize(term)
-    }) {
-        return Ok(None);
-    }
     let provider = state
         .channel(channel_id)
         .and_then(|c| c.provider)
@@ -4691,9 +4715,11 @@ pub async fn glossary_extract(
 pub async fn glossary_terms(
     State(state): State<AppState>,
     _scope: ReadScope,
+    Query(query): Query<GlossaryTermsQuery>,
 ) -> Result<Response, ApiError> {
+    let channel = query.channel.as_deref();
     let mut terms: Vec<crate::contract::GlossaryTermView> = Vec::new();
-    for entry in reviewed_glossary_entries(&state, None) {
+    for entry in reviewed_glossary_entries(&state, channel) {
         terms.push(crate::contract::GlossaryTermView {
             term: entry.term,
             definition: entry.definition,
@@ -4702,7 +4728,9 @@ pub async fn glossary_terms(
             case_sensitive: entry.case_sensitive,
         });
     }
-    for row in dynamic_glossary_entries(&state) {
+    for row in dynamic_glossary_entries(&state).into_iter().filter(|row| {
+        channel.is_none_or(|held| row.channel.as_deref().is_none_or(|scope| scope == held))
+    }) {
         if terms
             .iter()
             .any(|held| crate::glossary_dynamic::normalize(&held.term) == row.norm)
@@ -4718,6 +4746,13 @@ pub async fn glossary_terms(
         });
     }
     Ok(Json(crate::contract::GlossaryTermsResponse { terms }).into_response())
+}
+
+/// Query of `GET /glossary/terms`.
+#[derive(Debug, Default, Deserialize)]
+pub struct GlossaryTermsQuery {
+    /// The channel whose reviewed and learned terms the page should link.
+    pub channel: Option<String>,
 }
 
 /// Query of `POST …/glossary/lookup`: the operator probe (`#2232`).
@@ -6232,12 +6267,11 @@ pub async fn catchup_update(
             })
         })
         .collect();
-    // Citation addresses the server itself shaped into the standing summary.
-    for part in summary.text.split("](").skip(1) {
-        if let Some((href, _)) = part.split_once(')') {
-            if href.starts_with('?') {
-                trusted.insert(href.to_owned());
-            }
+    // Old citations resolve again from the ids the server recorded. Prose
+    // is never evidence: a model-written relative link stays refused.
+    for id in &summary.cited_ids {
+        if let Some((_, address, in_scope)) = cite(id) {
+            trusted.insert(crate::catchup::trusted_cite_address(&address, in_scope));
         }
     }
     let delta_html = crate::render::body_html_catchup(
@@ -6869,8 +6903,10 @@ pub async fn catchup_followup(
         .timeline
         .iter()
         .filter_map(|entry| match entry {
-            crate::contract::DiscussEntry::Turn { turn } => Some(turn),
-            crate::contract::DiscussEntry::Summary { .. } => None,
+            crate::contract::DiscussEntry::Turn { turn } if turn.at_ms >= summary.created_ms => {
+                Some(turn)
+            }
+            _ => None,
         })
         .collect();
     for turn in turns.iter().skip(turns.len().saturating_sub(12)) {
