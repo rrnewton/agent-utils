@@ -309,3 +309,94 @@ def test_content_arriving_after_the_census_is_preserved(
     assert "late.txt" in capsys.readouterr().err
     assert (world.slot / "late.txt").is_file()
     _assert_intact(world)
+
+
+def _resume(world: _World) -> int:
+    return wrkslots.main(
+        [
+            "--project-root", str(world.project), "recover",
+            "--slot", "slot01",
+            "--coordinator-pid", str(os.getpid()), "--coordinator-authorized",
+        ]
+    )
+
+
+@pytest.mark.parametrize("direct", (False, True))
+def test_resume_fills_proven_empty_storage_and_publishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    direct: bool,
+) -> None:
+    world = _world(tmp_path, monkeypatch, direct=direct)
+    capsys.readouterr()
+
+    assert _resume(world) == 0, capsys.readouterr().err
+
+    assert not world.journal.exists()
+    assert (world.slot / ".git").exists()
+    assert git(world.slot, "branch", "--show-current").stdout.strip() == "codex/task"
+    if not direct:
+        assert set(worktreesimage.load_bind_records(world.control)) == {"slot01"}
+
+
+def test_resume_records_an_unrecorded_bind_before_it_publishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = _world(tmp_path, monkeypatch, recorded=False)
+    capsys.readouterr()
+
+    assert _resume(world) == 0, capsys.readouterr().err
+
+    assert not world.journal.exists()
+    assert (world.slot / ".git").exists()
+    assert set(worktreesimage.load_bind_records(world.control)) == {"slot01"}
+
+
+def test_resume_refuses_an_empty_mount_it_cannot_prove_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = _world(tmp_path, monkeypatch)
+    world.entries[1] = dataclasses.replace(
+        world.entries[1], source="/dev/loop9", device="0:99", root="/other"
+    )
+    capsys.readouterr()
+
+    assert _resume(world) == 3
+
+    error = capsys.readouterr().err
+    assert "cannot resume" in error and "not proven" in error
+    assert "--abort-create" not in error
+    _assert_intact(world)
+
+
+def test_resume_content_arriving_after_the_census_is_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = _world(tmp_path, monkeypatch)
+
+    def late(slot_path: Path, *_args: object, **_kwargs: object) -> None:
+        (slot_path / "late.txt").write_text("late\n", encoding="utf-8")
+
+    monkeypatch.setattr(wrkslots, "_assert_slot_unused", late)
+    capsys.readouterr()
+
+    assert _resume(world) == 3
+
+    assert "late.txt" in capsys.readouterr().err
+    assert (world.slot / "late.txt").is_file()
+    assert world.journal.is_file()
+
+
+def test_resume_refuses_a_branch_without_its_registered_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The empty storage doesn't weaken the branch guard: a branch the
+    # journal didn't record attaching still refuses, journal intact.
+    world = _world(tmp_path, monkeypatch)
+    journal = json.loads(world.journal.read_text(encoding="utf-8"))
+    git(world.repository, "branch", "codex/task", journal["planned"][0]["start_point"])
+    capsys.readouterr()
+
+    assert _resume(world) == 3
+
+    assert "without its registered path" in capsys.readouterr().err
+    _assert_intact(world)
