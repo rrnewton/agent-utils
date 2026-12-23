@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::agent::{AgentError, DrainOptions};
+use crate::agent::{AgentError, DrainOptions, SendKind};
 use crate::chat_runtime::{PendingNotice, PendingReminder, ReminderCandidate, ReminderOutcome};
 use crate::headless::events::{self, Event};
 use crate::subagents::{ManagedAgents, ManagedApi};
@@ -252,6 +252,9 @@ pub(crate) fn deliver_notice<A: ManagedApi + ?Sized>(
 ) -> Result<(), String> {
     let options = DrainOptions {
         deliver_while_working: true,
+        // The controls come from the chat service, whose own
+        // traffic is the owner's prompts; a bridge notice isn't work.
+        send_kind: SendKind::BridgeNotice,
         ..options
     };
     match manager.send_identified_with_runtime(
@@ -314,6 +317,7 @@ pub(crate) fn deliver<A: ManagedApi + ?Sized>(
 ) -> ReminderOutcome {
     let options = DrainOptions {
         deliver_while_working: false,
+        send_kind: SendKind::BridgeNotice,
         ..options
     };
     reminder_outcome(manager.send_identified_with_runtime(

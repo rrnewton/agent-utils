@@ -852,6 +852,7 @@ fn enqueue_records_the_recipient_and_sender_and_the_receipt_names_the_deadline()
         None,
         &SystemRuntime::default(),
         &stamps,
+        SendKind::Ordinary,
     )
     .unwrap();
     assert_eq!(enqueued.id, "stamped-1");

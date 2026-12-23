@@ -5,6 +5,11 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.6.2] - 2026-12-22
+
+### Changed
+
+- A delivered team message stamps its queue document `ordinary`, from the send-kind set both agentctl editions now record on the queue documents they write. Team routing is ordinary traffic however it arrived, so queued team mail reads as real work when agentctl judges a finished stamp, rather than as something guessed from its message ID, and team mail delivered after the verdict cancels that later stamp too, since the transaction now reads the processed lane under the queue's delivery lock beside the waiting ones. The scope is queue documents, not every prompt: a turn-runner's turns live in its own runtime format and carry no kind, and stamping the document doesn't itself clear a lane's finished stamp, which the Rust send path or a watcher pass that proves the lane working again has to do. The wire, the message ID, and delivery don't move.
 ## [0.6.1] - 2026-12-16
 
 ### Changed

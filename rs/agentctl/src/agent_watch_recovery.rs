@@ -16,8 +16,13 @@ pub(super) fn recover_due(
     notifier: &mut dyn Notifier,
     now: f64,
     options: &WatchAgentsOptions,
+    routes: &DirectRoutes,
 ) -> Result<Value> {
-    if options.check_only {
+    if options.check_only || !report["probe_error"].is_null() {
+        // A pass that couldn't probe, or couldn't rebuild the tree
+        // after its stamps, routed and sent nothing; recovery
+        // doesn't type into a lane or queue its notice on the back
+        // of episodes that pass refused to act on.
         return Ok(json!([]));
     }
     let mut results = Vec::new();
@@ -93,19 +98,41 @@ pub(super) fn recover_due(
                 stable_hash(&receipt.episode),
                 receipt.attempts
             );
-            let target = options.coordinator.as_str();
             let supersede_key = format!(
                 "recovery-{agent}-{:x}",
                 super::stable_hash(&receipt.episode)
             );
-            if let Err(error) = notifier.notify_expiring(
-                target,
-                &notice,
-                &notice_id,
-                Some(super::NOTICE_TTL),
-                Some(&supersede_key),
-            ) {
-                super::log(format_args!("recovery notice failed: {error}"));
+            // The notice follows the pass's role walk, exactly as
+            // an episode notice does; mailing the configured sink
+            // about a managed lane would tell the coordinator what
+            // its manager is there to hear. Nothing here is jammed
+            // in the queue sense, so the jam set stays empty, and
+            // `None` (the lane is the sink itself, with no fallback
+            // standing) leaves only the owner alarm.
+            match routes.route(agent, &BTreeSet::new(), options) {
+                Some(target) => {
+                    if let Err(error) = notifier.notify_expiring_with_kind(
+                        SendKind::WatcherNotice,
+                        &target,
+                        &notice,
+                        &notice_id,
+                        Some(super::NOTICE_TTL),
+                        Some(&supersede_key),
+                    ) {
+                        super::log(format_args!("recovery notice failed: {error}"));
+                    }
+                }
+                None => {
+                    super::log(format_args!(
+                        "no agent can be told about {agent}'s recovery; owner alarm \
+                         {notice_id}: {notice}"
+                    ));
+                    if let Err(error) = notifier.owner_alarm(&notice, &notice_id) {
+                        super::log(format_args!(
+                            "recovery owner alarm {notice_id} not raised: {error}"
+                        ));
+                    }
+                }
             }
             super::log(format_args!(
                 "{agent} recovery attempt {}: {outcome}",
@@ -121,13 +148,21 @@ pub(super) fn recover_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[derive(Default)]
     struct Sink {
         attempts: usize,
         fail: bool,
+        notices: Vec<(String, String)>,
+        alarms: Vec<(String, String)>,
     }
     impl Notifier for Sink {
-        fn notify(&mut self, _: &str, _: &str, _: &str) -> Result<String> {
+        fn notify(&mut self, target: &str, text: &str, _: &str) -> Result<String> {
+            self.notices.push((target.to_owned(), text.to_owned()));
             Ok("queued".into())
+        }
+        fn owner_alarm(&mut self, text: &str, alarm_id: &str) -> Result<String> {
+            self.alarms.push((alarm_id.to_owned(), text.to_owned()));
+            Ok("posted".into())
         }
         fn recover_transient(&mut self, _: &str, _: StuckCause) -> Result<String> {
             self.attempts += 1;
@@ -147,10 +182,7 @@ mod tests {
         let mut options = super::super::tests::options();
         options.state_dir = Some(fixture.root.join("watch"));
         options.auto_recover = vec!["worker".into()];
-        let mut sink = Sink {
-            attempts: 0,
-            fail: false,
-        };
+        let mut sink = Sink::default();
         let r = report("model-capacity", 0.0);
         for (now, expected) in [
             (0.0, 0),
@@ -162,20 +194,21 @@ mod tests {
             (420.0, 3),
             (10000.0, 3),
         ] {
-            recover_due(&r, &mut sink, now, &options).unwrap();
+            recover_due(&r, &mut sink, now, &options, &DirectRoutes::default()).unwrap();
             assert_eq!(sink.attempts, expected, "at {now}");
         }
         // A new episode can retry, but one uncertain attempt permanently disarms it.
         let r = report("api-rate-limit", 20000.0);
         sink.fail = true;
-        recover_due(&r, &mut sink, 20000.0, &options).unwrap();
-        recover_due(&r, &mut sink, 20060.0, &options).unwrap();
+        recover_due(&r, &mut sink, 20000.0, &options, &DirectRoutes::default()).unwrap();
+        recover_due(&r, &mut sink, 20060.0, &options, &DirectRoutes::default()).unwrap();
         assert_eq!(sink.attempts, 4);
         recover_due(
             &report("model-capacity", 30000.0),
             &mut sink,
             40000.0,
             &options,
+            &DirectRoutes::default(),
         )
         .unwrap();
         assert_eq!(sink.attempts, 4);
@@ -185,10 +218,7 @@ mod tests {
         let fixture = crate::subagents::tests::Fixture::new();
         let mut options = super::super::tests::options();
         options.state_dir = Some(fixture.root.join("watch"));
-        let mut sink = Sink {
-            attempts: 0,
-            fail: false,
-        };
+        let mut sink = Sink::default();
         for kind in [
             "model-capacity",
             "api-rate-limit",
@@ -198,8 +228,22 @@ mod tests {
             "goal-stalled",
             "approval-prompt",
         ] {
-            recover_due(&report(kind, 0.0), &mut sink, 0.0, &options).unwrap();
-            recover_due(&report(kind, 0.0), &mut sink, 9999.0, &options).unwrap();
+            recover_due(
+                &report(kind, 0.0),
+                &mut sink,
+                0.0,
+                &options,
+                &DirectRoutes::default(),
+            )
+            .unwrap();
+            recover_due(
+                &report(kind, 0.0),
+                &mut sink,
+                9999.0,
+                &options,
+                &DirectRoutes::default(),
+            )
+            .unwrap();
         }
         assert_eq!(sink.attempts, 0);
         options.auto_recover = vec!["worker".into()];
@@ -210,13 +254,75 @@ mod tests {
             "goal-stalled",
             "approval-prompt",
         ] {
-            recover_due(&report(kind, 0.0), &mut sink, 0.0, &options).unwrap();
-            recover_due(&report(kind, 0.0), &mut sink, 9999.0, &options).unwrap();
+            recover_due(
+                &report(kind, 0.0),
+                &mut sink,
+                0.0,
+                &options,
+                &DirectRoutes::default(),
+            )
+            .unwrap();
+            recover_due(
+                &report(kind, 0.0),
+                &mut sink,
+                9999.0,
+                &options,
+                &DirectRoutes::default(),
+            )
+            .unwrap();
         }
         options.check_only = true;
-        recover_due(&report("model-capacity", 0.0), &mut sink, 0.0, &options).unwrap();
-        recover_due(&report("model-capacity", 0.0), &mut sink, 9999.0, &options).unwrap();
+        recover_due(
+            &report("model-capacity", 0.0),
+            &mut sink,
+            0.0,
+            &options,
+            &DirectRoutes::default(),
+        )
+        .unwrap();
+        recover_due(
+            &report("model-capacity", 0.0),
+            &mut sink,
+            9999.0,
+            &options,
+            &DirectRoutes::default(),
+        )
+        .unwrap();
         assert_eq!(sink.attempts, 0);
         assert!(!options.state_dir.unwrap().exists());
+    }
+
+    #[test]
+    fn a_recovery_notice_follows_the_role_and_alarms_only_without_a_route() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let mut options = super::super::tests::options();
+        options.state_dir = Some(fixture.root.join("watch"));
+        options.auto_recover = vec!["worker".into(), "coordinator".into()];
+        let mut sink = Sink::default();
+        // The pass's role walk put worker under its manager, so
+        // the recovery notice goes there rather than to the
+        // configured sink an episode notice would also skip.
+        let routes = DirectRoutes {
+            designated: Some("coordinator".to_owned()),
+            routes: BTreeMap::from([("worker".to_owned(), Some("lead".to_owned()))]),
+        };
+        let r = report("model-capacity", 0.0);
+        recover_due(&r, &mut sink, 0.0, &options, &routes).unwrap();
+        recover_due(&r, &mut sink, 60.0, &options, &routes).unwrap();
+        assert_eq!(sink.attempts, 1);
+        assert_eq!(sink.notices.len(), 1, "{:?}", sink.notices);
+        assert_eq!(sink.notices[0].0, "lead");
+        assert!(sink.notices[0].1.contains("worker: recovery attempt 1"));
+        assert!(sink.alarms.is_empty());
+        // The sink lane itself, with no fallback standing, has
+        // nobody to tell: the owner alarm carries it instead of
+        // a notice queued to the lane being recovered.
+        let own =
+            json!({"episodes": [{"agent":"coordinator", "kind":"model-capacity", "since":0.0}]});
+        recover_due(&own, &mut sink, 0.0, &options, &routes).unwrap();
+        recover_due(&own, &mut sink, 60.0, &options, &routes).unwrap();
+        assert_eq!(sink.notices.len(), 1, "{:?}", sink.notices);
+        assert_eq!(sink.alarms.len(), 1, "{:?}", sink.alarms);
+        assert!(sink.alarms[0].1.contains("coordinator: recovery attempt 1"));
     }
 }

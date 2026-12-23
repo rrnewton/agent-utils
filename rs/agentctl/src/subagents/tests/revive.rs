@@ -1487,6 +1487,96 @@ fn revive_keeps_the_control_edges_and_answers_to_its_former_token() {
 }
 
 #[test]
+fn a_crash_between_the_debt_and_the_unlink_finishes_through_the_journal() {
+    // The debt write is the last step before `finish_revive` unlinks
+    // its journal, and this drives that checkpoint through the real
+    // launch rather than a debt on its own. The rerun has to yield
+    // to the journal, write the same debt again under a new
+    // timestamp without refusing itself, unlink, and only then
+    // amend — here the designation, which still names the old
+    // generation and which nothing but the amendment rewrites.
+    let (fixture, old) = recoverable("claude", false);
+    let manager = fixture.manager();
+    manager.coordinator_set("worker").unwrap();
+    let registry = fixture.root.join("registry");
+    let designation = || {
+        agent::read_private_json(&registry.join("coordinator.json")).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(designation(), old.token);
+
+    super::super::revive::fail_once("revive-debt");
+    let error = manager
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("revive-debt"), "{error}");
+
+    // Published, journal standing, debt standing beside it, and the
+    // designation still on the generation the journal archived. The
+    // record reads raw rather than through `load`, which refuses a
+    // name a published journal still pins — that refusal is part of
+    // the state this checkpoint exists to leave standing, so it's
+    // asserted rather than walked around.
+    assert!(
+        manager
+            .load("worker")
+            .is_err_and(|error| error.to_string().contains("incomplete")),
+        "the standing journal still pins the name"
+    );
+    let published = manager.read_record("worker").unwrap();
+    assert_ne!(published.token, old.token);
+    assert!(journal_path(&fixture, &old).exists(), "the journal stands");
+    let journal = agent::read_private_json(&journal_path(&fixture, &old)).unwrap();
+    assert_eq!(journal["phase"], "published", "{journal}");
+    let debt_path = registry
+        .join(".revive-debts")
+        .join(format!("{}.json", published.token));
+    let debt = agent::read_private_json(&debt_path).unwrap();
+    assert_eq!(debt["published_token"], published.token, "{debt}");
+    assert_eq!(debt["archive_identity"], old.token, "{debt}");
+    assert!(
+        debt["old_tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|token| token == &json!(old.token)),
+        "{debt}"
+    );
+    assert_eq!(designation(), old.token);
+    let launches = fixture.client.environments.lock().unwrap().len();
+
+    // The rerun the journal's error asks for, old token and all.
+    let result = manager
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        result["revive_debt"]["outcome"], "amended",
+        "the amendment ran once the journal was gone: {result}"
+    );
+    assert_eq!(
+        result["revive_debt"]["amendment"]["designation"], "rewritten",
+        "{result}"
+    );
+    assert!(!journal_path(&fixture, &old).exists());
+    assert!(!debt_path.exists(), "the debt settled");
+    assert_eq!(designation(), published.token);
+    assert_eq!(manager.load("worker").unwrap().token, published.token);
+    assert_eq!(
+        fixture.client.environments.lock().unwrap().len(),
+        launches,
+        "the rerun launched nothing again"
+    );
+    assert!(registry
+        .join("archive")
+        .join(format!("worker-{}", old.token))
+        .exists());
+}
+
+#[test]
 fn revive_preserves_entire_old_queue_and_requested_task_without_replaying_either() {
     let (fixture, mut old) = recoverable("codex", true);
     old.paused = true;
@@ -2349,11 +2439,27 @@ fn revive_refuses_partial_or_different_provider_legacy_routing_identity() {
             .unwrap();
         assert_eq!(plan["action"], "blocked");
         assert!(plan["reason"].as_str().unwrap().contains("provider"));
+        // A dry run takes no locks, so it leaves the tree exact.
+        assert_eq!(files(&fixture.root.join("registry")), before);
         assert!(fixture
             .manager()
             .revive("worker", false, None, TIMEOUT)
             .is_err());
-        assert_eq!(files(&fixture.root.join("registry")), before);
+        // A real minting revive judges its evicted tokens under the
+        // narrow lock set before its preflight can refuse, because
+        // the pins it hands the mint have to come from that
+        // transaction. The two empty coordination locks that set
+        // adds to a registry this young are its whole trace, as the
+        // identity and lifecycle locks already standing were the
+        // start's; no record, journal or queue byte moved.
+        let mut after = files(&fixture.root.join("registry"));
+        for lock in [".chat_binding.lock", ".coordinator.lock"] {
+            let (_, _, _, bytes) = after
+                .remove(&PathBuf::from(lock))
+                .unwrap_or_else(|| panic!("the transaction took {lock}"));
+            assert_eq!(bytes, Some(Vec::new()), "{lock} holds no content");
+        }
+        assert_eq!(after, before);
         assert_eq!(fixture.client.environments.lock().unwrap().len(), 1);
     }
 }
@@ -3711,6 +3817,245 @@ fn revive_staged_pane_and_session_stay_reserved_across_archive_publication_gap()
             .unwrap()["revived"],
         true
     );
+}
+
+// Another lane's planned replace, targeting `target` as its new
+// name and recording every choice a replace of `target` itself
+// would make with the options below. The loose switch reader
+// matches it for `target`, which is the whole point: only the
+// journal's own name and phase say whose it is.
+fn stranger_planned_replace(fixture: &Fixture, target: &str, brief: &str) -> PathBuf {
+    let restarts = fixture.root.join("registry/.restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    let path = restarts.join("other-generation.json");
+    agent::atomic_json(
+        &path,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "other",
+            "token": "other-generation", "phase": "planned",
+            "session": "11111111-2222-4333-8444-555555555555",
+            "discarded_queued_input": [], "stopped_background_items": [],
+            "harness_switch": {"from": "muse", "from_session": "sess-1",
+                               "harness": "muse", "profile": null,
+                               "session": "11111111-2222-4333-8444-555555555555"},
+            "replace": {
+                "brief": format!("{brief}\n"), "message_id": "replace-1",
+                "digest": format!("{:x}", Sha256::digest(format!("{brief}\0").as_bytes())),
+                "handoff": false, "purpose": brief, "pending_cancelled": [],
+                "keep_bindings": false, "new_name": target,
+                "keep_checkout": false, "task": null, "bases": [], "branches": [],
+                "model": null, "effort": null, "purpose_option": null,
+                "pending": "Refuse", "bindings": "Refuse", "force": false,
+                "slot_plan": null, "recycled": null, "arrivals_cancelled": null,
+                "forced": null, "departure": null,
+            },
+            "old_record": {}, "started_at": 1.0,
+        }),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn an_archived_interactive_lane_with_its_own_journal_finishes_through_it() {
+    // A crash after `finish_revive` archived the stopped old
+    // generation and before it published the candidate, driven
+    // through the real launch. The old record carries a finished
+    // stamp, so the archived rename path would have changed its
+    // bytes for certain: it cleared the stamp, marked the record
+    // running and renamed it live, and the revive behind it then
+    // kept failing the journal's original-record check, because
+    // the running record matched neither digest the journal
+    // pinned. The journal has to judge the exact stopped artifact
+    // it archived instead.
+    let (fixture, mut old) = recoverable("codex", true);
+    let manager = fixture.manager();
+    old.set_finished(Some(&Finished::verdict(
+        false,
+        1.0,
+        None,
+        None,
+        "DONE: the lane finished",
+    )));
+    manager.save(&old).unwrap();
+    super::super::revive::fail_once("archived");
+    let error = manager
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("archived"), "{error}");
+    let archived = fixture
+        .root
+        .join("registry/archive")
+        .join(format!("worker-{}", old.token));
+    let stopped = fs::read(archived.join("agent.json")).unwrap();
+    let document: Value = serde_json::from_slice(&stopped).unwrap();
+    assert_eq!(document["lifecycle"], "stopped", "{document}");
+    assert!(
+        document.get("finished").is_some(),
+        "the stamp the rename would have cleared: {document}"
+    );
+    assert!(manager.record_absent("worker").unwrap());
+    assert!(journal_path(&fixture, &old).exists(), "the journal stands");
+    let launches = fixture.client.environments.lock().unwrap().len();
+
+    // A stranger reserving the name still wins, and this route's
+    // fence is an error rather than a blocked row, dry run
+    // included. Neither run touches the archive.
+    let stranger = stranger_planned_replace(&fixture, "worker", "New work");
+    for dry_run in [true, false] {
+        let error = manager
+            .revive_archived("worker", dry_run, Some(&old.token), TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("interrupted replace"), "{error}");
+        assert!(error.contains("nothing was changed"), "{error}");
+        assert_eq!(fs::read(archived.join("agent.json")).unwrap(), stopped);
+        assert!(manager.record_absent("worker").unwrap());
+    }
+    fs::remove_file(&stranger).unwrap();
+
+    // The dry run promises the pending journal's plan, not an
+    // ordinary archived restore, and it changes no file.
+    let before = files(&fixture.root.join("registry"));
+    let plan = manager
+        .revive_archived("worker", true, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "recover", "{plan}");
+    assert_eq!(plan["transaction_phase"], "ready", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("incomplete revive transaction"),
+        "{plan}"
+    );
+    assert!(plan.get("archived").is_none(), "{plan}");
+    assert_eq!(files(&fixture.root.join("registry")), before);
+
+    // The real rerun finishes the journal: it publishes the
+    // candidate the interrupted revive already launched, and the
+    // archive keeps the exact stopped bytes, stamp and all.
+    let result = manager
+        .revive_archived("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(result["previous_token"], old.token, "{result}");
+    assert!(
+        result.get("archived_carried_edge").is_none(),
+        "nothing renamed the archive back: {result}"
+    );
+    assert_eq!(fs::read(archived.join("agent.json")).unwrap(), stopped);
+    assert!(!journal_path(&fixture, &old).exists());
+    let live = manager.load("worker").unwrap();
+    assert_ne!(live.token, old.token);
+    assert!(live.finished().is_none(), "the candidate carries no stamp");
+    assert_eq!(
+        fixture.client.environments.lock().unwrap().len(),
+        launches,
+        "the rerun launched nothing again"
+    );
+}
+
+#[test]
+fn a_strangers_planned_replace_cant_settle_this_lanes_debt() {
+    // Debt settlement used to exempt a prior journal by path
+    // before the claim proved whose it was. The loose reader
+    // matches another lane's planned replace when this lane is
+    // its `new_name`, so a caller whose flags and brief matched
+    // every recorded choice — the journal below records exactly
+    // the options this call passes — amended and saved the pinned
+    // record as owner, and the claim only refused the operation
+    // afterwards. The finished stamp makes that save visible: an
+    // amendment clears it.
+    let (fixture, mut old) = live_muse_worker();
+    let manager = fixture.manager();
+    old.set_finished(Some(&Finished::verdict(
+        false,
+        1.0,
+        None,
+        None,
+        "DONE: the lane finished",
+    )));
+    manager.save(&old).unwrap();
+    let debts = fixture.root.join("registry/.revive-debts");
+    agent::create_private_directory(&debts, "test debts", false, false).unwrap();
+    let debt = debts.join(format!("{}.json", old.token));
+    agent::atomic_json(
+        &debt,
+        &json!({
+            "schema": "agentctl-revive-debt/v1", "name": "worker",
+            "journal": "worker-before.json", "published_token": old.token,
+            "archive_identity": "worker-before",
+            "old_tokens": ["worker-before"], "owed_at": 100.0,
+        }),
+    )
+    .unwrap();
+    let journal = stranger_planned_replace(&fixture, "worker", "New work");
+    let record_path = fixture.root.join("registry/agents/worker/agent.json");
+    let before = fs::read(&record_path).unwrap();
+    let debt_before = fs::read(&debt).unwrap();
+    let journal_before = fs::read(&journal).unwrap();
+    let runs = fixture.client.runs.lock().unwrap().clone();
+
+    let options = ReplaceOptions {
+        brief: "New work".to_owned(),
+        sender_header: "[from coordinator via agentctl]".to_owned(),
+        handoff: None,
+        profile: None,
+        model: None,
+        effort: None,
+        purpose: None,
+        pending: ReplacePending::Refuse,
+        when_idle: false,
+        force: false,
+        wait_idle: Duration::from_secs(30),
+        startup_timeout: TIMEOUT,
+        stop_background_tasks: true,
+        discard_queued_input: false,
+        keep_bindings: false,
+        new_name: Some("worker".to_owned()),
+        bindings: RenameBindings::Refuse,
+        brief_inspected: false,
+        keep_checkout: false,
+        task: None,
+        bases: Vec::new(),
+        branches: Vec::new(),
+        expected_token: None,
+        message_id: None,
+    };
+    let error = manager.replace("worker", &options).unwrap_err().to_string();
+    assert!(
+        error.contains("another lane's replace reserves \"worker\" as its new name"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        before,
+        "the debt amended beside a journal nobody proved"
+    );
+    assert_eq!(
+        fs::read(&debt).unwrap(),
+        debt_before,
+        "the debt still stands"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), journal_before);
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        runs,
+        "nothing was typed"
+    );
+
+    // The debt was real and amendable all along, which is what
+    // makes the refusal above discriminate: once the stranger's
+    // journal goes, an ordinary revive settles it and clears the
+    // stamp the amendment rejudges.
+    fs::remove_file(&journal).unwrap();
+    let settled = manager.revive("worker", false, None, TIMEOUT).unwrap();
+    assert_eq!(settled["action"], "revive-debt", "{settled}");
+    assert_eq!(settled["revive_debt_standing"], false, "{settled}");
+    assert!(!debt.exists());
+    assert!(manager.read_record("worker").unwrap().finished().is_none());
 }
 
 #[test]
@@ -8990,8 +9335,10 @@ fn an_archived_headless_lane_revives_and_a_blocked_one_refuses_before_the_rename
         .is_err());
     assert!(archived.exists(), "the record wasn't renamed back");
     assert!(
-        manager.load("lead").is_err(),
-        "no dead running record stands"
+        manager.record_absent("lead").unwrap()
+            && agent::read_private_json(&archived.join("agent.json")).unwrap()["lifecycle"]
+                == "stopped",
+        "no dead running record stands, and the archive is untouched"
     );
     assert!(launches.calls().is_empty());
 }
@@ -9290,11 +9637,195 @@ fn an_archived_headless_lane_with_a_pane_journal_refuses_before_the_rename() {
         .to_string();
     assert!(error.contains("pane revive"), "{error}");
     assert!(archived.exists(), "the record wasn't renamed back");
+    // Raw, not `load`: the journal this test staged refuses the
+    // name whatever stands there, so a refused load would pass
+    // beside exactly the dead running record being ruled out.
     assert!(
-        manager.load("lead").is_err(),
-        "no dead running record stands"
+        manager.record_absent("lead").unwrap()
+            && agent::read_private_json(&archived.join("agent.json")).unwrap()["lifecycle"]
+                == "stopped",
+        "no dead running record stands, and the archive is untouched"
     );
     assert!(launches.calls().is_empty());
+}
+
+#[test]
+fn a_crash_on_either_side_of_an_archived_rename_retries_to_a_finished_revive() {
+    // The judged running record lands in the archive before the
+    // rename, so neither crash leaves the live `stopped` record a
+    // save after the rename stranded. Both branches run both
+    // checkpoints through their real routes: the headless one
+    // launches its wrapper itself, and the interactive one hands a
+    // restored record to the journalled revive.
+    for point in ["archive-running", "archive-restored"] {
+        let fixture = Fixture::new();
+        dead_headless(&fixture);
+        let manager = fixture.manager();
+        let old = manager.load("lead").unwrap();
+        let archived = archive_headless(&fixture);
+        crate::headless::control::write_stop_marker(&archived, "stop-request").unwrap();
+        let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+
+        super::super::revive::fail_once(point);
+        let error = manager
+            .revive_archived("lead", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(point), "{error}");
+        assert!(launches.calls().is_empty(), "nothing launched at {point}");
+        if point == "archive-running" {
+            assert!(
+                manager.record_absent("lead").unwrap(),
+                "no live directory stands yet"
+            );
+            let standing = agent::read_private_json(&archived.join("agent.json")).unwrap();
+            assert_eq!(standing["lifecycle"], "running", "{standing}");
+            assert_eq!(standing["token"], old.token, "{standing}");
+        } else {
+            assert!(!archived.exists(), "the archive became the live record");
+            let standing = manager.read_record("lead").unwrap();
+            assert_eq!(standing.lifecycle, "running");
+            assert_eq!(standing.token, old.token);
+            assert!(
+                crate::headless::control::stop_marker_present(&manager.directory("lead").unwrap())
+                    .unwrap(),
+                "the crash fell before the recorded stop cleared"
+            );
+        }
+
+        let result = manager
+            .revive_archived("lead", false, None, TIMEOUT)
+            .unwrap();
+        assert_eq!(result["revived"], true, "the rerun finished it: {result}");
+        assert_eq!(launches.calls(), ["lead"], "one launch, on the rerun");
+        let new = manager.load("lead").unwrap();
+        assert_eq!(
+            (new.lifecycle.as_str(), &new.token),
+            ("running", &old.token)
+        );
+        assert!(
+            !crate::headless::control::stop_marker_present(&manager.directory("lead").unwrap())
+                .unwrap(),
+            "the live revive cleared the stop the crash left"
+        );
+    }
+
+    for point in ["archive-running", "archive-restored"] {
+        let fixture = Fixture::new();
+        fixture
+            .client
+            .fresh_presentations
+            .store(true, Ordering::Relaxed);
+        fixture.client.report_session.store(true, Ordering::Relaxed);
+        fixture
+            .manager()
+            .start(
+                "worker",
+                &fixture.root,
+                StartOptions {
+                    harness: "codex".to_owned(),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        let manager = fixture.manager();
+        let old = manager.load("worker").unwrap();
+        let stopped = manager.stop("worker").unwrap();
+        let archived = PathBuf::from(stopped["archive"].as_str().unwrap());
+        kill_owned(&fixture, &old);
+        let launches = fixture.client.environments.lock().unwrap().len();
+
+        super::super::revive::fail_once(point);
+        let error = manager
+            .revive_archived("worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(point), "{error}");
+        assert_eq!(
+            fixture.client.environments.lock().unwrap().len(),
+            launches,
+            "nothing launched at {point}"
+        );
+        if point == "archive-running" {
+            assert!(manager.record_absent("worker").unwrap());
+            let standing = agent::read_private_json(&archived.join("agent.json")).unwrap();
+            assert_eq!(standing["lifecycle"], "running", "{standing}");
+            assert_eq!(standing["token"], old.token, "{standing}");
+        } else {
+            assert!(!archived.exists(), "the archive became the live record");
+            let standing = manager.read_record("worker").unwrap();
+            assert_eq!(
+                (standing.lifecycle.as_str(), &standing.token),
+                ("running", &old.token)
+            );
+        }
+
+        let result = manager
+            .revive_archived("worker", false, None, TIMEOUT)
+            .unwrap();
+        assert_eq!(result["revived"], true, "the rerun finished it: {result}");
+        let new = manager.load("worker").unwrap();
+        assert_eq!(new.lifecycle, "running");
+        assert_ne!(new.token, old.token, "the revive minted its generation");
+        // `revived_from`, not `former_tokens`: `succeed` keeps a
+        // former token only while an edge or the designation names
+        // it, or earlier ones were already kept, and this lane
+        // stands alone in its registry. The lineage every revive
+        // records is the one to assert here.
+        assert_eq!(new.extra["revived_from"], old.token, "the old generation");
+        assert!(
+            new.former_tokens().is_empty(),
+            "no edge named the old token, so none was kept"
+        );
+    }
+}
+
+#[test]
+fn a_refused_archived_rename_puts_the_judged_bytes_back() {
+    // A queue a delivery recreated at the destination holds no
+    // record, so the archive still judges as the lane to restore —
+    // and then blocks the rename itself. That failure is one this
+    // process saw, unlike a crash, so the archive gets the exact
+    // bytes the judgement read back rather than keeping a running
+    // record nobody asked it to hold. The digest matters as much as
+    // the lifecycle: a stale retirement may have pinned those bytes.
+    let fixture = Fixture::new();
+    dead_headless(&fixture);
+    let manager = fixture.manager();
+    let archived = archive_headless(&fixture);
+    let judged = fs::read(archived.join("agent.json")).unwrap();
+    let destination = manager.directory("lead").unwrap();
+    agent::create_private_directory(&destination, "test orphan queue", false, false).unwrap();
+    let queue = destination.join("queue");
+    agent::create_private_directory(&queue, "test orphan queue", false, false).unwrap();
+    fs::write(queue.join("pending.json"), b"{}\n").unwrap();
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+
+    let error = manager
+        .revive_archived("lead", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exact bytes this revive judged"), "{error}");
+    assert_eq!(
+        fs::read(archived.join("agent.json")).unwrap(),
+        judged,
+        "the archive is byte for byte what it was"
+    );
+    assert!(
+        queue.join("pending.json").exists(),
+        "the queue wasn't touched"
+    );
+    assert!(launches.calls().is_empty());
+
+    // Clear the destination as an operator would, and the same
+    // revive finishes, because the rollback left nothing to repair.
+    fs::remove_dir_all(&destination).unwrap();
+    let result = manager
+        .revive_archived("lead", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(launches.calls(), ["lead"]);
 }
 
 #[test]
@@ -9341,4 +9872,231 @@ fn a_refused_wrapper_launch_errors_and_leaves_the_lane_reviving() {
         true
     );
     assert_eq!(launches.calls(), ["lead"]);
+}
+
+fn standing_restart(fixture: &Fixture, file_token: &str, document: Value) -> PathBuf {
+    let restarts = fixture.root.join("registry/.restarts");
+    agent::create_private_directory(&restarts, "test restart journals", false, false).unwrap();
+    let path = restarts.join(format!("{file_token}.json"));
+    agent::atomic_json(&path, &document).unwrap();
+    path
+}
+
+fn ordinary_journal(old: &AgentRecord, phase: &str) -> Value {
+    json!({"schema": "agentctl-restart/v1", "name": "worker", "old_token": old.token.clone(),
+           "session": "sess-1", "phase": phase, "started_at": 0.0})
+}
+
+#[test]
+fn a_plain_restart_refuses_a_departure_fresh_and_resumed() {
+    use crate::subagents::coordination::write_departure;
+    let (fixture, old) = live_muse_worker();
+    write_departure(&fixture.root.join("registry"), "worker", &old.token).unwrap();
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the restart refused") && error.contains("departing"),
+        "{error}"
+    );
+    assert!(!fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", old.token))
+        .exists());
+
+    let (fixture, old) = recoverable("muse", true);
+    let journal = standing_restart(&fixture, &old.token, ordinary_journal(&old, "exited"));
+    let journal_before = fs::read(&journal).unwrap();
+    write_departure(&fixture.root.join("registry"), "worker", &old.token).unwrap();
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("departing"), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), journal_before);
+    assert_eq!(fixture.manager().load("worker").unwrap().token, old.token);
+}
+
+#[test]
+fn the_stale_sweep_takes_ordinary_journals_and_leaves_a_switch() {
+    let (fixture, old) = recoverable("muse", true);
+    let stale = standing_restart(
+        &fixture,
+        "worker-stale",
+        json!({
+            "schema": "agentctl-restart/v1", "name": "worker", "old_token": "worker-stale",
+            "session": "sess-0", "phase": "exited", "started_at": 0.0}),
+    );
+    let switch = standing_restart(
+        &fixture,
+        "worker-earlier",
+        json!({
+            "schema": "agentctl-restart/v1", "name": "worker", "token": "worker-earlier",
+            "session": "fresh", "phase": "exited",
+            "harness_switch": {"from": "muse", "harness": "codex", "profile": null, "session": "fresh"}}),
+    );
+    let switch_before = fs::read(&switch).unwrap();
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    // The sweep ran, and the switch then fenced the claim, which it
+    // couldn't do if the sweep had taken it.
+    assert!(!stale.exists());
+    assert_eq!(fs::read(&switch).unwrap(), switch_before);
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert_eq!(fixture.manager().load("worker").unwrap().token, old.token);
+}
+
+#[test]
+fn a_departure_landing_during_the_idle_wait_refuses_before_exit() {
+    use crate::subagents::coordination::write_departure;
+    let (fixture, old) = live_muse_worker();
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", old.token));
+    let hook_journal = journal.clone();
+    let registry = fixture.root.join("registry");
+    let token = old.token.clone();
+    let landed = Arc::new(AtomicBool::new(false));
+    let hook_landed = Arc::clone(&landed);
+    *fixture.client.on_read.lock().unwrap() = Some(Box::new(move || {
+        // Gated on the planned journal: earlier reads belong to the
+        // preflight, and a marker there would only prove the claim.
+        if !hook_journal.exists() || hook_landed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        write_departure(&registry, "worker", &token).unwrap();
+    }));
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(landed.load(Ordering::SeqCst), "the screen read never ran");
+    assert!(
+        error.contains("the restart refused") && error.contains("departing"),
+        "{error}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&journal).unwrap()).unwrap()["phase"],
+        "planned"
+    );
+    assert!(!fixture
+        .client
+        .runs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|run| run.contains("/exit")));
+}
+
+#[test]
+fn bare_revive_refuses_what_the_loose_reader_let_through_and_supersedes_a_departure() {
+    use crate::subagents::coordination::{read_departures, write_departure};
+    for (kind, needle) in [
+        (
+            "exiting",
+            "agent 'worker' has an interrupted restart in its exiting phase",
+        ),
+        (
+            "handoff",
+            "agent 'worker' has an interrupted harness switch in its handoff phase",
+        ),
+        ("malformed", "invalid restart journal"),
+    ] {
+        let (fixture, old) = recoverable("muse", true);
+        match kind {
+            "exiting" => {
+                standing_restart(&fixture, &old.token, ordinary_journal(&old, "exiting"));
+            }
+            // Same harness on both sides: comparing harnesses waved
+            // this past the loose reader.
+            "handoff" => {
+                standing_restart(
+                    &fixture,
+                    &old.token,
+                    json!({
+                        "schema": "agentctl-restart/v1", "name": "worker", "token": old.token.clone(),
+                        "session": "fresh", "phase": "handoff",
+                        "harness_switch": {"from": "muse", "harness": "muse",
+                                           "profile": null, "session": "fresh"}}),
+                );
+            }
+            _ => {
+                let path = standing_restart(&fixture, &old.token, json!({}));
+                fs::write(&path, "{no").unwrap();
+            }
+        }
+        let manager = fixture.manager();
+        let error = manager
+            .revive("worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(needle), "{kind}: {error}");
+        assert!(
+            !journal_path(&fixture, &old).exists(),
+            "{kind}: a revive journal was minted"
+        );
+        assert_eq!(manager.load("worker").unwrap().token, old.token, "{kind}");
+        if kind == "malformed" {
+            let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
+            assert_eq!(plan["action"], "blocked", "{plan}");
+            assert!(plan["reason"].as_str().unwrap().contains(needle), "{plan}");
+        }
+    }
+    // A departure alone is superseded, deliberately, and the
+    // amendment clears it.
+    let (fixture, old) = recoverable("muse", true);
+    write_departure(&fixture.root.join("registry"), "worker", &old.token).unwrap();
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_ne!(fixture.manager().load("worker").unwrap().token, old.token);
+    assert!(read_departures(&fixture.root.join("registry"))
+        .markers
+        .is_empty());
+}
+
+#[test]
+fn bare_revive_leaves_a_pending_revive_beside_its_restart_to_the_rerun() {
+    let (fixture, old) = live_muse_worker();
+    fixture
+        .client
+        .fail_ready_once
+        .store(true, Ordering::Relaxed);
+    assert!(fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .is_err());
+    let restart = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", old.token));
+    assert!(restart.exists() && journal_path(&fixture, &old).exists());
+    let error = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("revive refused")
+            && error.contains("interrupted restart in its exited phase"),
+        "{error}"
+    );
+    assert!(
+        restart.exists() && journal_path(&fixture, &old).exists(),
+        "the bare revive finished or abandoned somebody else's journal"
+    );
+    let result = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert!(!restart.exists() && !journal_path(&fixture, &old).exists());
 }

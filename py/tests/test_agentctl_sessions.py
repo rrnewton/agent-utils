@@ -2980,8 +2980,8 @@ def _visible_commands(root: object) -> tuple[object, list[str]]:
 
 def test_the_grouped_top_level_is_the_parser_exactly() -> None:
     # The tables hold names and headings and the parser holds everything
-    # else, so they have to agree exactly: the top level lists 39 of the
-    # 57 registered commands plus adv, the 18 moved ones sit in the adv
+    # else, so they have to agree exactly: the top level lists 42 of the
+    # 60 registered commands plus adv, the 18 moved ones sit in the adv
     # table, and no command is in both places or neither. This is what
     # keeps the next command from landing in no tier.
     _commands, visible = _visible_commands(cli.parser())
@@ -2990,9 +2990,9 @@ def test_the_grouped_top_level_is_the_parser_exactly() -> None:
              for name in group.commands if name not in group.refused]
     assert grouped[-1] == "adv" and "adv" not in visible
     assert sorted(grouped[:-1] + moved) == sorted(visible)
-    assert len(grouped) == len(set(grouped)) == 40
+    assert len(grouped) == len(set(grouped)) == 43
     assert len(moved) == len(set(moved)) == 18
-    assert len(visible) == 57
+    assert len(visible) == 60
     assert not set(grouped) & set(moved)
 
 
@@ -3542,7 +3542,7 @@ def _chat_listed(text: str) -> list[str]:
 def test_the_tier_table_is_the_parsers_exactly() -> None:
     from agentctl import chat as chat_module
 
-    # The table itself, exact: a recount at this base found 57 top-level
+    # The table itself, exact: a recount at this base found 60 top-level
     # commands, 18 of which move, plus four names refused by name.
     assert [(group.name, group.heading, group.commands, group.refused)
             for group in cli._ADV_GROUPS] == [

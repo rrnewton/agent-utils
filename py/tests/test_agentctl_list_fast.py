@@ -195,6 +195,7 @@ def test_list_counts_children_in_one_pass(
         "registry": _os.path.realpath(registry), "proof": "assigned",
     }
     child_path.write_text(_json.dumps(child))
+    _ordering_grant(registry, "fleet-a", root="fleet-a")
 
     def boom(_name: str) -> int:
         raise AssertionError("list re-read the registry per agent")
@@ -256,6 +257,7 @@ def test_list_orders_by_the_owner_policy(
 
     set_manager("sub", "lead")
     set_manager("leaf", "sub")
+    _ordering_grant(registry, "sub")
     (registry / "coordinator.json").write_text(_json.dumps({
         "schema": "agentctl-coordinator/v1", "name": "lead",
         "token": document("lead")["token"], "set_at": 0,
@@ -335,6 +337,35 @@ def _ordering_manage(registry: Path, child: str, parent: str) -> None:
     path.write_text(_json.dumps(record))
 
 
+def _ordering_grant(registry: Path, name: str, root: str = "lead") -> None:
+    """A current manager grant: these fixtures mean real managers, and
+    an assigned edge alone creates no authority any more. A nested
+    row keeps the role in its extensions, where its fields live."""
+    import json as _json
+    import os as _os
+
+    path = registry / "agents" / name / "agent.json"
+    record = _ordering_record(registry, name)
+    root_token = str(_ordering_record(registry, root)["token"]) if root != name else str(record["token"])
+    role = {
+        "schema": "agentctl-manager-role/v1", "state": "granted",
+        "grant_id": "0123456789abcdef0123456789abcdef",
+        "root": {"name": root, "registry": _os.path.realpath(registry),
+                 "token": root_token},
+        "changed_at": 1.0,
+        "proof": {"kind": "designated-coordinator", "agent": root,
+                  "token": root_token},
+        "charter_attempt": 1,
+    }
+    if str(record.get("schema", "")).startswith("agentctl-session/"):
+        extensions = record.setdefault("extensions", {})
+        assert isinstance(extensions, dict)
+        extensions["manager_role"] = role
+    else:
+        record["manager_role"] = role
+    path.write_text(_json.dumps(record))
+
+
 def _ordering_bridge(state: Path, agent_name: str,
                      bindings: list[dict[str, object]]) -> None:
     """One private bridge state as the Rust inspection accepts it."""
@@ -394,9 +425,10 @@ def test_loose_permission_bridge_does_not_order(
         _ordering_binding(
             "t1", "pinned-one", str(_ordering_record(registry, "pinned-one")["token"])),
     ])
-    # The bridge seat outranks the designated lead at equal (zero)
-    # report counts.
-    assert _listed_names(sessions) == ["liaison", "lead", "pinned-one", "aardvark"]
+    # The role-effective tree hangs every parentless lane under the
+    # designated lead, so its transitive count outranks the bridge
+    # seat; the liaison still holds the lead class and the binding pins.
+    assert _listed_names(sessions) == ["lead", "liaison", "pinned-one", "aardvark"]
     _os.chmod(state, 0o750)
     assert _listed_names(sessions) == ["lead", "aardvark", "liaison", "pinned-one"]
     _os.chmod(state, 0o700)
@@ -416,13 +448,17 @@ def test_invalid_designation_does_not_lead(
     registry = tmp_path / "registry"
     _ordering_manage(registry, "sub", "lead")
     _ordering_manage(registry, "leaf", "sub")
+    _ordering_grant(registry, "sub")
     _ordering_bridge(registry / "bridges" / "slack", "liaison", [])
     _ordering_designate(registry, "lead")
     assert _listed_names(sessions) == ["lead", "liaison", "sub", "aardvark", "leaf"]
+    # With nobody designated the granted sub is the only coordinator:
+    # its edge to the lead authorizes nothing, since the lead holds
+    # no grant of its own.
     _ordering_designate(registry, "lead", schema="agentctl-coordinator/v2")
-    assert _listed_names(sessions) == ["liaison", "lead", "sub", "aardvark", "leaf"]
+    assert _listed_names(sessions) == ["liaison", "sub", "aardvark", "lead", "leaf"]
     _ordering_designate(registry, "lead", token="archived-generation-token")
-    assert _listed_names(sessions) == ["liaison", "lead", "sub", "aardvark", "leaf"]
+    assert _listed_names(sessions) == ["liaison", "sub", "aardvark", "lead", "leaf"]
 
 
 def test_cross_registry_bridge_does_not_mark_or_pin(
@@ -462,7 +498,10 @@ def test_cross_registry_bridge_does_not_mark_or_pin(
     register_index(tmp_path / "other-registry")
     assert _listed_names(sessions) == ["lead", "aa-worker", "aardvark", "leaf"]
     register_index(registry)
-    assert _listed_names(sessions) == ["aardvark", "lead", "leaf", "aa-worker"]
+    # The bridge now marks aardvark lead and pins leaf; the designated
+    # lead's transitive count (every parentless lane hangs under it)
+    # still outranks the bridge seat.
+    assert _listed_names(sessions) == ["lead", "aardvark", "leaf", "aa-worker"]
 
 
 def test_reused_name_binding_does_not_pin(
@@ -499,6 +538,7 @@ def test_corrupt_record_orders_nobody(
     registry = tmp_path / "registry"
     _ordering_manage(registry, "sub", "lead")
     _ordering_manage(registry, "leaf", "sub")
+    _ordering_grant(registry, "sub")
     _ordering_designate(registry, "lead")
     assert _listed_names(sessions) == ["lead", "sub", "aardvark", "leaf"]
     assert sessions._children_count("sub") == 1
@@ -508,11 +548,13 @@ def test_corrupt_record_orders_nobody(
     path.write_text(_json.dumps(record))
     assert _listed_names(sessions) == ["lead", "aardvark", "leaf", "sub"]
     rows = {str(row["name"]): row for row in sessions.list(no_probe=True)}
-    assert rows["lead"]["children_count"] == 1
+    # The corrupt leaf counts for nobody; aardvark hangs under the
+    # root beside the sub, as the role-effective tree places it.
+    assert rows["lead"]["children_count"] == 2
     assert rows["sub"]["children_count"] == 0
     assert rows["leaf"]["children_count"] == 0
     assert sessions._children_count("sub") == 0
-    assert sessions._children_counts() == {"lead": 1, "sub": 0, "aardvark": 0}
+    assert sessions._children_counts() == {"lead": 2, "sub": 0, "aardvark": 0}
 
 
 def _nested_v2_record(
@@ -593,6 +635,7 @@ def test_children_counts_read_extension_edges_and_skip_corrupt_records(
     registry = tmp_path / "registry"
     _ordering_manage(registry, "sub", "lead")
     _ordering_manage(registry, "leaf", "sub")
+    _ordering_grant(registry, "sub")
     _ordering_designate(registry, "lead")
     sub_token = str(_ordering_record(registry, "sub")["token"])
     edge = {
@@ -622,7 +665,7 @@ def test_children_counts_read_extension_edges_and_skip_corrupt_records(
     ]
     counts = {str(row["name"]): row["children_count"] for row in rows}
     assert counts == {
-        "lead": 1, "sub": 2, "aardvark": 0,
+        "lead": 2, "sub": 2, "aardvark": 0,
         "corrupt-leaf": 0, "ext-leaf": 0, "leaf": 0,
     }
     assert sessions._children_count("sub") == 2
@@ -758,6 +801,7 @@ def test_field_source_cases_order_nobody_in_a_registry(
     registry_text = _os.path.realpath(registry)
     _ordering_manage(registry, "sub", "lead")
     _ordering_manage(registry, "leaf", "sub")
+    _ordering_grant(registry, "sub")
     _ordering_designate(registry, "lead")
     sub_token = str(_ordering_record(registry, "sub")["token"])
     edge = {
@@ -809,10 +853,13 @@ def test_field_source_cases_order_nobody_in_a_registry(
     write_agent("dotdot-leaf", flat_clone("dotdot-leaf", {
         "managed_by": {**edge, "registry": f"{registry_text}/agents/.."},
     }))
+    _ordering_grant(registry, "nested-parent")
 
     rows = sessions.list(no_probe=True)
     counts = {str(row["name"]): row["children_count"] for row in rows}
-    assert counts["lead"] == 1
+    # Seven lanes hang under the root: the sub and the nested parent
+    # beside every lane whose edge resolved to nobody.
+    assert counts["lead"] == 7
     assert counts["sub"] == 2, counts
     assert counts["nested-parent"] == 1, counts
     for name in ("flat-ext-leaf", "nested-top-leaf", "nul-leaf",
@@ -844,8 +891,9 @@ def test_designation_corners_designate_nobody(
     registry = tmp_path / "registry"
     _ordering_manage(registry, "sub", "lead")
     _ordering_manage(registry, "leaf", "sub")
+    _ordering_grant(registry, "sub")
     _ordering_bridge(registry / "bridges" / "slack", "liaison", [])
-    nobody = ["liaison", "lead", "sub", "aardvark", "leaf"]
+    nobody = ["liaison", "sub", "aardvark", "lead", "leaf"]
     lead_token = str(_ordering_record(registry, "lead")["token"])
 
     _ordering_designate(registry, "agents", token=lead_token)
@@ -908,7 +956,10 @@ def test_bridge_candidates_skip_nul_index_entries(
     assert _listed_names(sessions) == ["lead", "aardvark"]
     write_index("nul-registry", _os.path.realpath(state),
                 _os.path.realpath(registry))
-    assert _listed_names(sessions) == ["aardvark", "lead"]
+    # The bridge counts now; the order alone can't say so, because the
+    # designated lead's transitive count outranks its seat either way.
+    assert sessions._bridge_candidates() != []
+    assert _listed_names(sessions) == ["lead", "aardvark"]
 
 
 def _discovery_sessions(registry: Path) -> Sessions:

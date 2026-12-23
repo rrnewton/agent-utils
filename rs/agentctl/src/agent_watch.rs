@@ -48,15 +48,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent::{AgentError, DrainOptions, QueueMessageState};
+use crate::agent::{AgentError, DrainOptions, QueueMessageState, SendKind};
 
 mod bridge_alerts;
 mod digest_ledger;
+mod finished;
 mod tier0;
 pub use bridge_alerts::{
     BridgeAlertFacts, BridgeAlertRequest, BridgeAlertSettings, BridgeDiscoveryFact, BridgeFact,
     BridgeRead, BridgeRecordFact, BridgeRequestFact, BridgeRosterFact, BridgeStateFact,
 };
+pub use finished::{ControlFact, ControlFacts, StampOutcome, StampRequest};
 #[path = "agent_watch_recovery.rs"]
 mod recovery;
 #[path = "agent_watch_teams.rs"]
@@ -489,6 +491,26 @@ pub struct Observation {
     /// episode row and otherwise ignored here; thread pinning is a tab-order
     /// read the watcher never receives at all.
     pub pinned: bool,
+    /// The record token the status row carried when this lane was
+    /// checked, before its screen or log was read. A finished stamp
+    /// is bound to this generation, never to whatever a control
+    /// view built after the checks happens to name; `None` is a row
+    /// that named no token (unreadable, or a fixture), and no stamp
+    /// or clear is attempted without one.
+    pub record_token: Option<String>,
+    /// Observed only so a finish can be stamped: a paused lane gets
+    /// no ordinary episode, notice, or intervention, because
+    /// pausing is an explicit decision that it may sit, but a paused
+    /// manager that already finished mustn't keep authorizing
+    /// reports until somebody unpauses it.
+    pub finish_only: bool,
+    /// A `gone` status the backend proved, rather than one a probe
+    /// error left unjudged: Herdr or tmux positively named the pane,
+    /// tab, or workspace missing, or a headless wrapper proved not
+    /// running. `gone` alone is only `unknown` beside a probe error,
+    /// which is what every transient Herdr failure records too, so a
+    /// verdict stamp mustn't treat the two as one.
+    pub proved_gone: bool,
 }
 
 use crate::harness::transcript::Activity;
@@ -859,6 +881,16 @@ struct WorkMark {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct AgentMemory {
     episode: Option<Episode>,
+    /// A headless lane's undelivered-queue episode, beside a standing
+    /// `child-done` episode rather than instead of it. The verdict and
+    /// the wrapper's failure to deliver are different facts about
+    /// different subjects, so neither ends the other: the finish keeps
+    /// its stamp proof and idle escalations, and the queue raises its
+    /// own `stalled` notice once per oldest-item clock. Optional and
+    /// defaulted, so an older reader ignores it and older state starts
+    /// with none (the next pass rebuilds it from the queue's own clock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undelivered: Option<Episode>,
     screen_hash: u64,
     screen_changed_at: f64,
     /// Counters of each tool and gate step under the harness, by [`crate::work_state::WorkItem::key`].
@@ -870,6 +902,13 @@ struct AgentMemory {
     /// When the watcher first saw the current stretch of work (status working or a turn running).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     working_since: Option<f64>,
+    /// Consecutive full passes that read the lane `working`. One
+    /// pass is the flicker the episode code already knows about,
+    /// so a finished stamp clears on sustained work, never on a
+    /// single reading. Optional and defaulted: older state counts
+    /// from zero, which only delays a clear by one pass.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    working_passes: u32,
     /// Hash of the declared progress metric's last value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     progress_hash: Option<u64>,
@@ -1041,9 +1080,18 @@ struct PendingNotice {
     /// Who is told, when not the coordinator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recipient: Option<String>,
-    /// A manager could not take this notice, so it goes to the coordinator from now on.
+    /// A manager could not take this notice, so it goes to the coordinator from now on,
+    /// unless a later pass's tree routes the lane somewhere else.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     redirected: bool,
+    /// The manager whose batch couldn't take this notice. A reroute
+    /// back to that same manager would only loop, so the notice
+    /// stays with the sink while the tree still names it; a tree
+    /// that names anyone else moves the notice there. Absent in
+    /// older state, whose redirected notices keep the sink because
+    /// nobody can prove whom they were redirected from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redirected_from: Option<String>,
     /// For `turn-queued` under `--auto-deliver`, what interrupting the turn did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<String>,
@@ -1070,6 +1118,18 @@ struct PendingNotice {
     /// For `child-done`, the harness turn stamp, kept for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_stamp: Option<f64>,
+    /// The parked lane's review time, while this routine notice waits
+    /// for it. A real hold rather than a due time: `due_at` only sorts
+    /// digest lines, while both batch opening and the tier-0 flush
+    /// exclude a notice whose hold hasn't passed. Optional and
+    /// defaulted, so state an older watcher wrote reads unchanged and
+    /// an older reader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_before: Option<f64>,
+    /// The review this notice waited for has passed, so its digest
+    /// line is marked as the lane's parked review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parked_review: bool,
 }
 
 /// One status-file page owed to a digest (#3014). It is not an episode
@@ -1390,6 +1450,33 @@ struct WatchState {
     /// Turnover owed after a stop whose replacement failed (#3100).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     health_turnover_owed: BTreeMap<String, Value>,
+    /// Why no pending notice may be flushed: a full pass stamped
+    /// finishes and then couldn't rebuild the control view, so every
+    /// recipient on file comes from before those stamps. The guard lives in
+    /// the persisted state and is judged in [`flush_notices`] itself,
+    /// because the quick check and the rest between passes flush the
+    /// same notices minutes later and a guard that only ended the
+    /// full pass left them routing by the old tree. A full pass that
+    /// rebuilds (or has no registry at all) clears it before it
+    /// re-decides a single recipient. Optional and defaulted, so an
+    /// older reader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routing_blocked: Option<String>,
+    /// The designated coordinator the last full pass rebuilt its
+    /// control view under, for the direct sends that follow the
+    /// role rather than the configured sink. Never persisted: a
+    /// designation kept across restarts is exactly the stale root
+    /// a fresh pass would contradict, and a sweep that runs before
+    /// any full pass falls back to the configured name instead.
+    #[serde(skip)]
+    pass_designated: Option<String>,
+    /// Every route the last full pass decided, unobserved lanes
+    /// included, since a lane with no episode memory still has a
+    /// manager a direct send should reach. Never persisted, for
+    /// the designation's reason; the remembered per-agent routes
+    /// are what a sweep before any full pass falls back to.
+    #[serde(skip)]
+    pass_routes: BTreeMap<String, Option<String>>,
 }
 
 /// One agent's recovery-ladder episode: when blockage was first seen,
@@ -1442,6 +1529,7 @@ fn run_recovery_ladder(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
+    let routes = direct_routes(state);
     use crate::recovery_ladder::{Ladder, LadderStep};
     let mut rows = Vec::new();
     let no_jams = BTreeSet::new();
@@ -1544,7 +1632,7 @@ fn run_recovery_ladder(
                 json!({"agent": agent, "pane": pane, "ladder": "restart", "action": "dry-run",
                              "passes": entry.passes, "cycles": entry.cycles, "detail": why}),
             );
-            let _ = tell_about(notifier, &agent, &no_jams,
+            let _ = tell_about(&routes, notifier, &agent, &no_jams,
                 &format!("agentctl watch recovery ladder dry-run: {why}; set AGENTCTL_LADDER_RESTART=1 to enable restarts"),
                 &format!("ladder:{agent}:restart:dry-run"), options);
             continue;
@@ -1577,6 +1665,7 @@ fn run_recovery_ladder(
         if !entry.notified.contains(&notice_key) {
             entry.notified.push(notice_key);
             let _ = tell_about(
+                &routes,
                 notifier,
                 &agent,
                 &no_jams,
@@ -1788,6 +1877,70 @@ pub trait Probe {
     /// Observe every agent that should be watched this pass. An error means the team
     /// could not be listed at all; the pass reports it and starts no episodes.
     fn observe(&mut self) -> Result<Vec<Observation>>;
+    /// Read one lane again, fresh, just before a finished stamp
+    /// transaction: its status, screen or event log, transcript and
+    /// held input, with no lock held. Work typed at the pane leaves
+    /// no queue document, so this read is the only thing that can
+    /// catch it between classification and the stamp, and Herdr I/O
+    /// doesn't belong under the transaction's lock set. `None` is a
+    /// probe that can't re-observe, which leaves the pass
+    /// observation standing for episode fixtures; an error is a
+    /// read that failed, and the stamp defers rather than stamping
+    /// on the classification alone.
+    fn reobserve(&mut self, _agent: &str) -> Option<Result<Observation>> {
+        None
+    }
+    /// Whether this pass couldn't tell a down terminal server from a
+    /// dead team: every ordinary lane it checked was gone, and the
+    /// budget cut at least one unpaused lane it didn't. Episodes
+    /// still stand (unreachable is what the pass saw), but no dead
+    /// stamp lands on that evidence, because a stamp rewrites a span
+    /// and clearing doesn't bring it back. A pass that proved the
+    /// server down errors instead, so it never reaches a stamp at
+    /// all. The default judges nothing unproved, for probes whose
+    /// observations don't come through a terminal server.
+    fn terminal_server_unjudged(&mut self) -> bool {
+        false
+    }
+    /// The control view [`Self::observe`] built this pass, designation
+    /// included, when this probe has a registry. The default has none,
+    /// which is what keeps episode fixtures without a manager working:
+    /// they judge episodes and notices, and stamp nothing.
+    fn control_facts(&mut self) -> Option<ControlFacts> {
+        None
+    }
+    /// The control view read again, after this pass's finished stamps
+    /// and rewrites. Recipients come from this view rather than the
+    /// one the observations were made under, so a lane that finished
+    /// this pass doesn't take this pass's notices. The default answers
+    /// with the stored view, which is right for a probe whose facts
+    /// already move with its stamps.
+    fn rebuild_control_facts(&mut self) -> Option<Result<ControlFacts>> {
+        self.control_facts().map(Ok)
+    }
+    /// Stamp one proved finish and rehome its recorded reports in the
+    /// control layer's transaction, with the number of inputs the
+    /// harness itself held. `None` is a probe with no registry to
+    /// write to.
+    fn stamp_finished(
+        &mut self,
+        _agent: &str,
+        _stamp: &StampRequest,
+        _queued_inputs: usize,
+        _expected_token: Option<&str>,
+        _now: f64,
+    ) -> Option<Result<StampOutcome>> {
+        None
+    }
+    /// Clear one lane's finished stamp, judged against the token this
+    /// pass read. `None` is a probe with no registry to write to.
+    fn clear_finished(
+        &mut self,
+        _agent: &str,
+        _expected_token: Option<&str>,
+    ) -> Option<Result<bool>> {
+        None
+    }
     /// Cloud health rows from the pass's one bounded listing; reporting only.
     fn cloud_health(&mut self, _deadline: Instant) -> Vec<Value> {
         Vec::new()
@@ -2065,6 +2218,96 @@ pub trait Notifier {
         let _ = (owed_since, entry_count);
         self.notify_expiring(recipient, text, message_id, None, Some(supersede_key))
     }
+    /// The send-kind forms of the notice methods above. Every watcher
+    /// producer names its kind explicitly — digests, tier-0 and direct
+    /// safety notices are `watcher-notice`, bridge alerts and the
+    /// stranded notice are `bridge-notice` — because a notice that
+    /// inherited `ordinary` by silence would count as work and keep a
+    /// finished lane unstamped. The defaults drop the kind and call
+    /// the plain form, which is what recording tests observe; the
+    /// production notifier overrides every one.
+    fn notify_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<String> {
+        let _ = kind;
+        self.notify(coordinator, text, message_id)
+    }
+    /// [`Self::notify_urgent`] with its send kind named.
+    fn notify_urgent_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<String> {
+        let _ = kind;
+        self.notify_urgent(coordinator, text, message_id)
+    }
+    /// [`Self::notify_urgent_identified`] with its send kind named.
+    fn notify_urgent_identified_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<(String, String)> {
+        let _ = kind;
+        self.notify_urgent_identified(coordinator, text, message_id)
+    }
+    /// [`Self::notify_expiring`] with its send kind named.
+    #[allow(clippy::too_many_arguments)]
+    fn notify_expiring_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+        ttl: Option<Duration>,
+        supersede_key: Option<&str>,
+    ) -> Result<String> {
+        let _ = kind;
+        self.notify_expiring(coordinator, text, message_id, ttl, supersede_key)
+    }
+    /// [`Self::notify_urgent_expiring`] with its send kind named.
+    #[allow(clippy::too_many_arguments)]
+    fn notify_urgent_expiring_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+        ttl: Option<Duration>,
+        supersede_key: Option<&str>,
+    ) -> Result<String> {
+        let _ = kind;
+        self.notify_urgent_expiring(coordinator, text, message_id, ttl, supersede_key)
+    }
+    /// [`Self::notify_tier0`] with its send kind named.
+    #[allow(clippy::too_many_arguments)]
+    fn notify_tier0_with_kind(
+        &mut self,
+        kind: SendKind,
+        recipient: &str,
+        text: &str,
+        message_id: &str,
+        owed_since: f64,
+        entry_count: usize,
+        supersede_key: &str,
+    ) -> Result<String> {
+        let _ = kind;
+        self.notify_tier0(
+            recipient,
+            text,
+            message_id,
+            owed_since,
+            entry_count,
+            supersede_key,
+        )
+    }
     /// When the recipient last took inbound work, for tier0's quiet
     /// bound. The default proves no recent inbound.
     fn last_inbound(&mut self, recipient: &str) -> Option<f64> {
@@ -2158,6 +2401,9 @@ pub trait Notifier {
         Ok(false)
     }
     /// Retry a verified transient failure, under the recipient's lifecycle/input guards.
+    /// The continue prompt itself is queued by the control layer,
+    /// which is where its `recovery-continue` send kind belongs; the
+    /// watcher's own notice about the attempt is a watcher notice.
     fn recover_transient(
         &mut self,
         _agent: &str,
@@ -2538,10 +2784,13 @@ fn classify(
             ));
         }
     }
-    if matches!(observation.status.as_str(), "idle" | "done")
-        && observation.has_delivered
-        && !observation.has_pending
-    {
+    if matches!(observation.status.as_str(), "idle" | "done") && observation.has_delivered {
+        // Anything pending used to suppress this whole block, so a
+        // lane holding one old digest never produced the verdict
+        // the finished transaction exists to judge by send kind.
+        // The verdict is read whatever waits; every other finding
+        // below keeps the old rule, because idle with work queued is
+        // still the delivery path's business, not a missing verdict.
         let running = turn_running(screen);
         // The narrow reads can only turn Some into None (#1942), so they
         // are used only with a process sample that has no tools and (for
@@ -2599,6 +2848,9 @@ fn classify(
             if let Some(verdict) = verdict_line(screen, &options.markers) {
                 return Some(Finding::new(EpisodeKind::ChildDone, verdict));
             }
+        }
+        if observation.has_pending {
+            return None;
         }
         if let (Some(sample), Some(what), false) =
             (observation.work.as_ref(), &counted_shells, running)
@@ -2723,9 +2975,11 @@ fn classify(
 
 /// What is wrong with an agent whose harness no adapter reads (`--harness unknown`), judged from
 /// its screen alone: no Herdr status, turn marker or transcript. A menu or dialog at the bottom is
-/// an approval episode. Once it was delivered a prompt and holds no more, a screen that stood
+/// an approval episode. Once it was delivered a prompt, a screen that stood
 /// still since the last pass is idle, timed from its last change: a finish with a `DONE:` or
-/// `BLOCKED:` line, else idle without a verdict. A screen that keeps changing is working.
+/// `BLOCKED:` line whatever its queue holds, else idle without a verdict when nothing waits.
+/// A screen that keeps changing is working. The episode and its notice stand as they always
+/// did; only the finished stamp asks for more proof than an echoed marker.
 fn classify_generic(
     observation: &Observation,
     options: &WatchAgentsOptions,
@@ -2740,11 +2994,14 @@ fn classify_generic(
         ));
     }
     let still = now - memory.screen_changed_at >= crate::unknown_harness::QUIET.as_secs_f64();
-    if !observation.has_delivered || observation.has_pending || !still {
+    if !observation.has_delivered || !still {
         return None;
     }
     if let Some(verdict) = verdict_line(screen, &options.markers) {
         return Some(Finding::new(EpisodeKind::ChildDone, verdict));
+    }
+    if observation.has_pending {
+        return None;
     }
     Some(Finding::timed(
         EpisodeKind::IdleNoVerdict,
@@ -2839,6 +3096,23 @@ fn classify_headless(
         }
         "idle" => {
             let backlog = &observation.backlog;
+            // A verdict in the last turn's prose is the finish,
+            // whatever waits in the queue: the finished transaction
+            // reads the queue by send kind and cancels it only for
+            // work that still counts, and `update_undelivered`
+            // raises the queue itself as a side episode, so the
+            // verdict doesn't swallow the stalled alarm. A typed
+            // failure keeps its
+            // precedence, so the stalled-queue finding below still
+            // covers a failed turn with input waiting.
+            if backlog.deliverable > 0 && observation.has_delivered && view.last_error.is_none() {
+                if let Some(verdict) = crate::headless::watch::verdict(view, &options.markers) {
+                    return Some(Finding::new(
+                        EpisodeKind::ChildDone,
+                        format!("turn {}: {verdict}", view.turn),
+                    ));
+                }
+            }
             if backlog.deliverable > 0 {
                 let since = now - backlog.oldest_waiting_seconds.unwrap_or(0.0);
                 return Some(Finding::timed(
@@ -3097,6 +3371,61 @@ fn child_done_turn_stamp(observation: &Observation) -> Option<f64> {
         .and_then(|activity| activity.prompt_at.or(activity.last_progress_at))
 }
 
+/// The turn stamp a finished stamp may carry and compare, which is
+/// narrower than [`child_done_turn_stamp`] on purpose. The episode
+/// stamp falls back from a turn's prompt to its newest progress, and
+/// a headless lane names a turn number, so two of those stamps can
+/// measure different things and the same idle turn can read as a
+/// newer one. Here an interactive lane names only when its newest
+/// turn's prompt arrived, and a headless lane names only when its
+/// open turn began; both are the Unix time a turn started, an idle
+/// headless lane names none and settles on its exact turn end, and
+/// progress alone never becomes identity.
+fn stamp_turn_stamp(observation: &Observation) -> Option<f64> {
+    if let Some(view) = &observation.headless {
+        return view.busy_since;
+    }
+    observation
+        .transcript
+        .as_ref()
+        .and_then(|activity| activity.prompt_at)
+}
+
+/// Whether a verdict this observation carries is proof enough to
+/// stamp a finish and rewrite a span. A headless verdict comes from
+/// the wrapper's own event log, so it stands on its own. A screen
+/// verdict has to have been read through the reply structure: one
+/// reply row anywhere on the screen is exactly what keeps
+/// [`verdict_line`] out of its fallback, which takes any marker near
+/// the bottom, tool output and a prompt echoing `DONE:` included.
+/// That fallback isn't proof whoever drew the screen, because a
+/// recognised harness whose reply scrolled away (or never rendered)
+/// leaves the same bare marker an unrecognised TUI does, and a
+/// transcript that names a turn doesn't put the marker in that
+/// turn's prose either. The episode and its notice stand either
+/// way; only the stamp waits. A dead harness needs none of this,
+/// because a gone pane isn't a line anybody echoed.
+fn verdict_is_stamp_proof(observation: &Observation) -> bool {
+    if observation.headless.is_some() {
+        return true;
+    }
+    if !observation
+        .screen
+        .as_deref()
+        .is_some_and(|screen| screen.lines().any(is_reply_row))
+    {
+        return false;
+    }
+    if observation.harness.as_deref().is_some_and(|harness| {
+        !crate::unknown_harness::is_unknown(harness) && crate::harness::adapter(harness).is_some()
+    }) {
+        return true;
+    }
+    observation.transcript.as_ref().is_some_and(|activity| {
+        activity.error.is_none() && (activity.prompt_at.is_some() || !activity.turn_ends.is_empty())
+    })
+}
+
 /// Whether `detail` is the `child-done` verdict already notified for this
 /// agent (#1226): the same harness turn, when both reads name one, else the
 /// same verdict text (a rewrapped fragment counts). A screen change that
@@ -3336,6 +3665,13 @@ fn notice_line(notice: &PendingNotice, now: f64, options: &WatchAgentsOptions) -
         }
         None => line,
     };
+    if notice.parked_review || notice.not_before.is_some_and(|at| now >= at) {
+        let rest = line
+            .strip_prefix(&format!("- {}: ", notice.agent))
+            .unwrap_or(&line)
+            .to_owned();
+        line = format!("- {}: parked review: {rest}", notice.agent);
+    }
     if !notice.next.is_empty() {
         line.push_str(&format!(
             "; Landing queue: {} waited on {} and is next.",
@@ -3466,6 +3802,15 @@ fn mark_notified(state: &mut WatchState, notice: &PendingNotice, now: f64) {
     {
         episode.notified = true;
         episode.notified_at = Some(now);
+    }
+    // The queue beside a verdict is reported by its own notice and
+    // no other: the finish beside it keeps its own clock, and a
+    // plain stalled episode never coexists with the side one.
+    if notice.kind == EpisodeKind::Stalled {
+        if let Some(episode) = &mut memory.undelivered {
+            episode.notified = true;
+            episode.notified_at = Some(now);
+        }
     }
 }
 
@@ -3769,14 +4114,156 @@ pub(crate) fn interactive_prompt(screen: &str, activity: Option<&Activity>) -> b
         })
 }
 
-/// Append at most one new notice for `observation`, after updating its episode memory.
-/// Returns the live episode row for the report, past-threshold or not.
+/// [`update_episode_proved`] without its proof, for tests that
+/// only judge the episode row. The pass itself always wants the
+/// proof, because a lane it couldn't judge stamps nothing.
+#[cfg(test)]
 fn update_episode(
     state: &mut WatchState,
     observation: &Observation,
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Option<Value> {
+    update_episode_proved(state, observation, now, options).0
+}
+
+/// What a judged lane proved this pass. The token and the strict
+/// turn stamp come from the observation itself, never from episode
+/// memory or a later control view: the episode's stamp may name
+/// progress rather than a prompt, and a successor may already stand
+/// under this name by the time the pass writes anything.
+#[allow(clippy::too_many_arguments)]
+fn pass_proof(
+    observation: &Observation,
+    now: f64,
+    kind: Option<EpisodeKind>,
+    detail: String,
+    since: Option<f64>,
+    due: bool,
+    working_passes: u32,
+    turn_end: Option<f64>,
+) -> finished::PassProof {
+    finished::PassProof {
+        agent: observation.name.clone(),
+        status: observation.status.clone(),
+        kind,
+        detail,
+        since,
+        due,
+        turn_stamp: stamp_turn_stamp(observation),
+        turn_end: turn_end.or_else(|| current_turn_end(observation, now)),
+        token: observation.record_token.clone(),
+        verdict_proof: verdict_is_stamp_proof(observation),
+        working_passes,
+    }
+}
+
+/// Judge the queue a headless verdict stands beside, as its own
+/// episode in [`AgentMemory::undelivered`]. One live episode per
+/// lane can't carry both facts without one ending the other: a
+/// `stalled` finding in place of the verdict would withdraw the
+/// unsent finish notice and lose the stamp proof, while the verdict
+/// alone left a wrapper that hadn't delivered ordinary work for
+/// hours raising nothing at all. So the finish stays the primary
+/// episode and the queue gets a side one, timed from its oldest
+/// deliverable item and due after the same window the plain
+/// stalled-queue finding uses (the wrapper delivers at once, so
+/// that window is the dead threshold, not the screen-stall one).
+/// The side episode owes one notice per oldest-item clock; the
+/// finish's idle escalations are untouched, and work actually
+/// delivered ends the side episode with its unsent notice on the
+/// next pass that can judge the lane. An unreadable log never
+/// reaches here, so the episode freezes with the primary one, and
+/// a finish-only lane owes no alarm, because the pause suppresses
+/// ordinary news there too.
+fn update_undelivered(
+    state: &mut WatchState,
+    memory: &mut AgentMemory,
+    observation: &Observation,
+    kind: Option<EpisodeKind>,
+    now: f64,
+    options: &WatchAgentsOptions,
+) {
+    let beside_verdict = kind == Some(EpisodeKind::ChildDone)
+        && observation.headless.is_some()
+        && observation.status == "idle"
+        && !observation.finish_only
+        && observation.backlog.deliverable > 0;
+    if !beside_verdict {
+        if let Some(cleared) = memory.undelivered.take() {
+            withdraw_pending(state, &observation.name, &cleared, now, options);
+        }
+        return;
+    }
+    let since = now - observation.backlog.oldest_waiting_seconds.unwrap_or(0.0);
+    // A different oldest item is a new failure to deliver, by the
+    // same clock rule the primary episodes use; jitter inside one
+    // item's age isn't.
+    if let Some(cleared) = memory
+        .undelivered
+        .take_if(|episode| (episode.since - since).abs() >= CLOCK_SLACK_SECONDS)
+    {
+        withdraw_pending(state, &observation.name, &cleared, now, options);
+    }
+    let mut episode = memory.undelivered.clone().unwrap_or(Episode {
+        kind: EpisodeKind::Stalled,
+        since,
+        notified: false,
+        notified_at: None,
+        turn: None,
+        turn_stamp: None,
+        window: Some(options.dead.as_secs_f64()),
+    });
+    episode.window = Some(options.dead.as_secs_f64());
+    let due = now - episode.since >= episode_window(&episode, options);
+    memory.undelivered = Some(episode.clone());
+    if due
+        && !episode.notified
+        && !options.check_only
+        && !owes_notice(state, &observation.name, EpisodeKind::Stalled)
+    {
+        state.pending.push(PendingNotice {
+            not_before: None,
+            parked_review: false,
+            agent: observation.name.clone(),
+            kind: EpisodeKind::Stalled,
+            since: episode.since,
+            detail: format!(
+                "idle with {} input(s) queued for {} beside its verdict; the wrapper has not \
+                 delivered them{}",
+                observation.backlog.deliverable,
+                crate::turn_state::format_age((now - episode.since).max(0.0)),
+                observation.backlog.incomplete_suffix()
+            ),
+            next: Vec::new(),
+            recipient: observation
+                .recipient
+                .clone()
+                .filter(|recipient| *recipient != options.coordinator),
+            redirected: false,
+            redirected_from: None,
+            delivery: None,
+            retry: Retry::default(),
+            idle_level: None,
+            due_at: Some(now),
+            turn_end_at: None,
+            turn_stamp: None,
+        });
+    }
+}
+
+/// Append at most one new notice for `observation`, after
+/// updating its episode memory, and return the live episode row
+/// beside the evidence the pass actually has. A lane
+/// the pass couldn't judge (unreadable, or scrolled up over the
+/// condition) returns no proof, so a finished stamp is never written
+/// or cleared on a held episode.
+fn update_episode_proved(
+    state: &mut WatchState,
+    observation: &Observation,
+    now: f64,
+    options: &WatchAgentsOptions,
+) -> (Option<Value>, Option<finished::PassProof>) {
     // A headless agent's log stands in for its screen: new events are new output.
     let hash = match &observation.headless {
         Some(view) => stable_hash(&format!("h{}", view.last_seq)),
@@ -3797,15 +4284,18 @@ fn update_episode(
                 .as_ref()
                 .is_some_and(|view| view.unreadable.is_some()))
     {
-        return memory.episode.as_ref().map(|episode| {
-            held_row(
-                observation,
-                episode,
-                now,
-                options,
-                "screen or event log unreadable this pass; episode held",
-            )
-        });
+        return (
+            memory.episode.as_ref().map(|episode| {
+                held_row(
+                    observation,
+                    episode,
+                    now,
+                    options,
+                    "screen or event log unreadable this pass; episode held",
+                )
+            }),
+            None,
+        );
     }
     if memory.screen_hash != hash {
         memory.screen_hash = hash;
@@ -3822,6 +4312,12 @@ fn update_episode(
     }
     let work_moved = remember_work(&mut memory, observation, now);
     remember_motion(&mut memory, observation, now, work_moved);
+    memory.working_passes = if observation.status == "working" {
+        memory.working_passes.saturating_add(1)
+    } else {
+        0
+    };
+    let working_passes = memory.working_passes;
     // A screen-only agent seen working has begun a new turn, so its last
     // notified finish is spent (#1226). With a transcript the turn stamp
     // itself tells a new turn from the old one, and a flicker through
@@ -3851,9 +4347,14 @@ fn update_episode(
         }
     }
     // A standing agent rests idle by design: only its idle-without-verdict finding is dropped.
+    // A finish-only lane (paused) keeps only the two findings a stamp
+    // can stand on; a prompt, a stall, or idleness there is the
+    // pause working as intended, not news.
     let found = classify(observation, options, &memory, now)
         .filter(|finding| {
             !(finding.kind == EpisodeKind::IdleNoVerdict && is_standing(observation, options))
+                && (!observation.finish_only
+                    || matches!(finding.kind, EpisodeKind::ChildDone | EpisodeKind::Dead))
         })
         .map(|finding| (finding.kind, finding.detail, finding.since, finding.window));
     // A view scrolled up hides whatever would show progress or a verdict, so neither a stall
@@ -3892,7 +4393,7 @@ fn update_episode(
                 )
             });
             state.agents.insert(observation.name.clone(), memory);
-            return row;
+            return (row, None);
         }
     }
     // Recovered, or moved to a different condition: an unsent notice for the old
@@ -3916,12 +4417,33 @@ fn update_episode(
         }
     }
     let Some((kind, detail, given_since, window)) = found else {
+        // No verdict stands, so no queue stands beside one either.
+        update_undelivered(state, &mut memory, observation, None, now, options);
         memory.episode = None;
         memory.idle_episode = None;
         memory.stale_background = None;
         state.agents.insert(observation.name.clone(), memory);
-        return None;
+        // Nothing wrong is still evidence: a lane proved working, or
+        // idle on a newer turn, clears a stale finished stamp.
+        return (
+            None,
+            Some(pass_proof(
+                observation,
+                now,
+                None,
+                String::new(),
+                None,
+                false,
+                working_passes,
+                None,
+            )),
+        );
     };
+    // The queue beside a headless verdict, before the primary notice
+    // below: a lane that moved from a verdict to the plain stalled
+    // finding loses its side notice here rather than owing two
+    // `stalled` lines for one queue.
+    update_undelivered(state, &mut memory, observation, Some(kind), now, options);
     // Stale display (#1991): the screen counts background work, no shell
     // runs under the harness, and the work list is empty (the sample has no
     // tools — that is what selected this detail in `classify`). Report it
@@ -3942,8 +4464,21 @@ fn update_episode(
                 .is_some_and(|episode| episode.notified)
                 || owes_notice(state, &observation.name, kind));
         if already {
+            let since = memory.episode.as_ref().map(|episode| episode.since);
             state.agents.insert(observation.name.clone(), memory);
-            return None;
+            return (
+                None,
+                Some(pass_proof(
+                    observation,
+                    now,
+                    Some(kind),
+                    detail,
+                    since,
+                    false,
+                    working_passes,
+                    None,
+                )),
+            );
         }
         if memory.stale_background.as_deref() != Some(key.as_str()) {
             memory.stale_background = Some(key.clone());
@@ -4239,8 +4774,17 @@ fn update_episode(
     // notice at a time, whatever its clock has done since that notice was made: `notified` is
     // set only once a send of it succeeds ([`mark_notified`]), so until then a later pass must
     // not owe a second -- an escalation whose predecessor is still owed waits for it.
-    if notice_due && !options.check_only && !owes_notice(state, &observation.name, kind) {
+    // A finish-only lane owes no notice: its episode exists so the
+    // stamp (and a dead episode's clock) can stand, while the pause
+    // keeps suppressing the ordinary news it always suppressed.
+    if notice_due
+        && !observation.finish_only
+        && !options.check_only
+        && !owes_notice(state, &observation.name, kind)
+    {
         state.pending.push(PendingNotice {
+            not_before: None,
+            parked_review: false,
             agent: observation.name.clone(),
             kind,
             since,
@@ -4259,6 +4803,7 @@ fn update_episode(
                 .clone()
                 .filter(|recipient| *recipient != options.coordinator),
             redirected: false,
+            redirected_from: None,
             delivery: None,
             retry: Retry::default(),
             idle_level,
@@ -4277,7 +4822,7 @@ fn update_episode(
             "reported": episode.notified,
             "owed": false,
             "due": due,
-            "detail": detail,
+            "detail": detail.clone(),
         });
         if stale_key.is_some() {
             row["level"] = json!("info");
@@ -4291,10 +4836,29 @@ fn update_episode(
         if let Some(end) = turn_end {
             row["turn_end_at"] = json!(end);
         }
+        if let Some(undelivered) = &memory.undelivered {
+            row["undelivered"] = json!({
+                "kind": undelivered.kind.as_str(),
+                "since": undelivered.since,
+                "age_seconds": now - undelivered.since,
+                "reported": undelivered.notified,
+                "due": now - undelivered.since >= episode_window(undelivered, options),
+            });
+        }
         row
     });
     state.agents.insert(observation.name.clone(), memory);
-    row
+    let proof = pass_proof(
+        observation,
+        now,
+        Some(kind),
+        detail,
+        Some(since),
+        due,
+        working_passes,
+        turn_end,
+    );
+    (row, Some(proof))
 }
 
 /// Every notice and status page still waiting for a digest.
@@ -4344,7 +4908,10 @@ fn claim_failed_batches_for_urgent(
     let batched = batched_keys(state);
     let mut recipients: Vec<Option<String>> = Vec::new();
     for notice in &state.pending {
+        // A held red alert is urgent in name only: parking said this
+        // lane may sit, so it claims no failed batch either.
         if !batched.contains(&notice.key())
+            && !finished::notice_held(notice, now)
             && bypasses_interval(state, notice, now, options)
             && !recipients.contains(&notice.recipient)
         {
@@ -4465,6 +5032,23 @@ fn flush_notices(
             Vec::new(),
         );
     }
+    // Every flush path comes through here — the full pass, the quick
+    // check, and the rest between passes, tier-0 included — so the
+    // failed-rebuild guard is judged here and nowhere else. Batches
+    // already formed wait with the rest: their recipient was chosen
+    // before the stamps too, and a retry minutes later is exactly
+    // the old-tree routing the guard exists to stop.
+    if let Some(error) = &state.routing_blocked {
+        return (
+            json!({
+                "sent": false,
+                "reason": "the control view couldn't be rebuilt",
+                "error": error,
+                "waiting": pending_count(state),
+            }),
+            Vec::new(),
+        );
+    }
     let mut rows = Vec::new();
     let mut sent = Vec::new();
     // Before any retry: a due failed batch must not go out alone beside
@@ -4507,17 +5091,36 @@ fn flush_notices(
     }
     if rows.is_empty() {
         let batched = batched_keys(state);
-        if state
+        let unbatched: Vec<&PendingNotice> = state
             .pending
             .iter()
-            .any(|notice| !batched.contains(&notice.key()))
+            .filter(|notice| !batched.contains(&notice.key()))
+            .collect();
+        if !unbatched.is_empty()
             || state
                 .pending_status
                 .iter()
                 .any(|page| !batched.contains(&page.key()))
         {
+            // Held notices alone aren't a rate limit, and calling them
+            // one would send an operator hunting the wrong bound.
+            let held_only = !state
+                .pending_status
+                .iter()
+                .any(|page| !batched.contains(&page.key()))
+                && unbatched
+                    .iter()
+                    .all(|notice| finished::notice_held(notice, now));
             return (
-                json!({"sent": false, "reason": "rate limited", "waiting": pending_count(state)}),
+                json!({
+                    "sent": false,
+                    "reason": if held_only { "parked review" } else { "rate limited" },
+                    "waiting": pending_count(state),
+                    "held": unbatched
+                        .iter()
+                        .filter(|notice| finished::notice_held(notice, now))
+                        .count(),
+                }),
                 sent,
             );
         }
@@ -4575,8 +5178,12 @@ fn rate_limited(
 /// now.
 fn open_batch(state: &mut WatchState, now: f64, options: &WatchAgentsOptions) -> Option<String> {
     let batched = batched_keys(state);
+    // A parked hold keeps a notice out of the batch intent and out
+    // of the rate-limit arithmetic entirely, rather than late in one.
     let open = |notice: &PendingNotice| {
-        !batched.contains(&notice.key()) && !tier0::is_tier0(notice, options)
+        !batched.contains(&notice.key())
+            && !tier0::is_tier0(notice, options)
+            && !finished::notice_held(notice, now)
     };
     let open_page = |page: &PendingStatusPage| !batched.contains(&page.key());
     let mut recipients: Vec<Option<String>> = Vec::new();
@@ -4790,7 +5397,14 @@ fn send_batch(
     } else {
         Some((options.min_notice_interval * 2).max(NOTICE_TTL))
     };
-    match notifier.notify_expiring(recipient, &text, &batch.message_id, batch_ttl, None) {
+    match notifier.notify_expiring_with_kind(
+        SendKind::WatcherNotice,
+        recipient,
+        &text,
+        &batch.message_id,
+        batch_ttl,
+        None,
+    ) {
         Ok(outcome) => {
             // The keys and due times still in this batch, before they
             // leave state below (#3019). Only a send that returned an
@@ -4893,6 +5507,7 @@ fn send_batch(
                     if batch.keys.contains(&notice.key()) {
                         notice.recipient = None;
                         notice.redirected = true;
+                        notice.redirected_from = Some(manager.to_string());
                     }
                 }
                 for page in &mut state.pending_status {
@@ -4990,11 +5605,15 @@ fn child_done_rows(
 /// Whom to tell about `agent` this pass, `None` for the coordinator: its nearest reachable
 /// manager, as the probe found it, unless that manager cannot act on a notice now
 /// ([`takes_notices`]), in which case the walk goes on up the managed_by chain, each step being
-/// the skipped manager's own nearest reachable manager. A cycle, or a skipped manager this pass
-/// did not observe, ends at the coordinator.
+/// the skipped manager's own nearest reachable manager. A lane this pass didn't observe —
+/// unchecked, paused, cloud, or simply absent — still has a place in the rebuilt control
+/// view, so the walk reads that view beside the observations rather than leaving a waiting
+/// notice with whoever managed the lane when the notice was made. A cycle ends at the
+/// coordinator.
 fn recipient_for(
     state: &WatchState,
     observations: &[Observation],
+    control: Option<&ControlFacts>,
     agent: &str,
     now: f64,
     options: &WatchAgentsOptions,
@@ -5004,6 +5623,14 @@ fn recipient_for(
             .iter()
             .find(|row| row.name == name)
             .and_then(|row| row.recipient.clone())
+            .or_else(|| {
+                let facts = control?;
+                finished::sink_recipient(
+                    facts.node(name)?.recipient.as_deref(),
+                    facts.designated.as_deref(),
+                    &options.coordinator,
+                )
+            })
             .filter(|recipient| *recipient != options.coordinator)
     };
     let mut seen = vec![agent.to_owned()];
@@ -5025,6 +5652,36 @@ fn recipient_for(
     None
 }
 
+/// Every route this pass can decide: each observed lane, and each
+/// lane the rebuilt control view names whether the pass observed it
+/// or not. Pending notices, status pages, and remembered routes all
+/// read this one map, so an unobserved lane's waiting notice moves
+/// with the tree instead of landing on a manager who finished.
+fn routes_for(
+    state: &WatchState,
+    observations: &[Observation],
+    control: Option<&ControlFacts>,
+    now: f64,
+    options: &WatchAgentsOptions,
+) -> BTreeMap<String, Option<String>> {
+    let names: BTreeSet<String> = observations
+        .iter()
+        .map(|row| row.name.clone())
+        .chain(
+            control
+                .into_iter()
+                .flat_map(|facts| facts.nodes.iter().map(|node| node.name.clone())),
+        )
+        .collect();
+    names
+        .into_iter()
+        .map(|name| {
+            let route = recipient_for(state, observations, control, &name, now, options);
+            (name, route)
+        })
+        .collect()
+}
+
 /// Whether a manager can read a notice about one of its agents. One the watcher is itself
 /// reporting at an approval prompt, unreachable, stopped by a harness failure, or inside a turn
 /// its input waits behind cannot: the notice would sit in its queue unread. An idle manager,
@@ -5043,30 +5700,92 @@ fn takes_notices(memory: &AgentMemory, now: f64, options: &WatchAgentsOptions) -
     }
 }
 
-/// Who may be told about `subject`'s own queue or composer (#844 watch-notice-route): the
-/// coordinator, else each `--notice-fallback` in order, but never `subject` itself and never an
-/// agent in `jammed` (one whose queue is held this pass), because a notice queued there waits
-/// behind the very jam it reports; one sat in a stuck coordinator's composer while hundreds more
-/// starved its real messages. `None` means no agent can be told: the caller logs the notice and
-/// raises one owner alarm ([`alarm_owner`]).
-fn notice_route<'a>(
-    subject: &str,
-    jammed: &BTreeSet<String>,
-    options: &'a WatchAgentsOptions,
-) -> Option<&'a str> {
-    route_from(&options.coordinator, subject, jammed, options)
+/// The routes one pass decided, cloned for a sweep that sends
+/// directly. Episode notices already follow the role walk, with
+/// the configured coordinator overriding the sink alone; direct
+/// sends used to skip the walk entirely and mail the configured
+/// name about every lane on the host, managers or no managers.
+/// A sweep clones this at its start, since it borrows the state
+/// mutably for its own episodes while it sends.
+#[derive(Clone, Debug, Default)]
+struct DirectRoutes {
+    designated: Option<String>,
+    routes: BTreeMap<String, Option<String>>,
 }
 
-/// [`notice_route`] starting from `first` instead of the configured coordinator.
-fn route_from<'a>(
-    first: &'a str,
-    subject: &str,
-    jammed: &BTreeSet<String>,
-    options: &'a WatchAgentsOptions,
-) -> Option<&'a str> {
-    std::iter::once(first)
-        .chain(options.notice_fallback.iter().map(String::as_str))
-        .find(|candidate| *candidate != subject && !jammed.contains(*candidate))
+fn direct_routes(state: &WatchState) -> DirectRoutes {
+    // A blocked pass built no routes it can defend: its control
+    // read failed, so `pass_routes` and every memory's route still
+    // carry an earlier pass's tree, which the change that broke
+    // routing (a designation race, a handover) may have rewired
+    // underneath. Episode notices already fall back to the sink
+    // here; direct sends join them rather than mailing a manager
+    // nobody proved still holds the lane.
+    if state.routing_blocked.is_some() {
+        return DirectRoutes::default();
+    }
+    let mut routes: BTreeMap<String, Option<String>> = state
+        .agents
+        .iter()
+        .map(|(name, memory)| (name.clone(), memory.route.clone()))
+        .collect();
+    routes.extend(
+        state
+            .pass_routes
+            .iter()
+            .map(|(name, route)| (name.clone(), route.clone())),
+    );
+    DirectRoutes {
+        designated: state.pass_designated.clone(),
+        routes,
+    }
+}
+
+impl DirectRoutes {
+    /// Who may be told about `subject`'s own queue or composer
+    /// (#844 watch-notice-route): the manager the role walk chose,
+    /// walking on up while that manager's own queue is jammed, then
+    /// the configured sink, then each `--notice-fallback` in order.
+    /// Never `subject` itself and never an agent in `jammed`,
+    /// because a notice queued there waits behind the very jam it
+    /// reports; one sat in a stuck coordinator's composer while
+    /// hundreds more starved its real messages. The sink is still
+    /// the configured name rather than the designated one, for the
+    /// reason episode notices keep: an explicit `--coordinator`
+    /// overrides the sink alone, while every manager the walk chose
+    /// keeps its notice. `None` means no agent can be told, and the
+    /// caller logs the notice and raises one owner alarm
+    /// ([`alarm_owner`]).
+    fn route(
+        &self,
+        subject: &str,
+        jammed: &BTreeSet<String>,
+        options: &WatchAgentsOptions,
+    ) -> Option<String> {
+        let mut seen = BTreeSet::from([subject.to_owned()]);
+        let mut current = subject.to_owned();
+        while let Some(manager) = self.routes.get(&current).cloned().flatten() {
+            if !seen.insert(manager.clone()) {
+                break;
+            }
+            if manager != subject && !jammed.contains(&manager) {
+                return Some(manager);
+            }
+            current = manager;
+        }
+        std::iter::once(options.coordinator.as_str())
+            .chain(options.notice_fallback.iter().map(String::as_str))
+            .find(|candidate| *candidate != subject && !jammed.contains(*candidate))
+            .map(str::to_owned)
+    }
+
+    /// Whether `agent` holds the coordinator role this pass. With
+    /// nobody designated, or no pass rebuilt yet, the configured
+    /// name is the only coordinator anybody named, so it answers
+    /// here rather than nobody doing so.
+    fn is_coordinator(&self, agent: &str, options: &WatchAgentsOptions) -> bool {
+        self.designated.as_deref().unwrap_or(&options.coordinator) == agent
+    }
 }
 
 /// Who a standalone status page goes to (#3014): the agent's manager as
@@ -5081,10 +5800,7 @@ fn status_recipient(
     jammed: &BTreeSet<String>,
     options: &WatchAgentsOptions,
 ) -> Option<Option<String>> {
-    let manager = state
-        .agents
-        .get(agent)
-        .and_then(|memory| memory.route.clone());
+    let manager = direct_routes(state).routes.get(agent).cloned().flatten();
     let recipient = manager
         .as_deref()
         .into_iter()
@@ -5153,10 +5869,17 @@ fn report_status_requests(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Value {
-    let coordinator = probe
-        .designated_coordinator()
+    // The role and the sink part here. The designated coordinator
+    // alone is skipped, and with nobody designated nobody is: a
+    // stale `--coordinator`, or a designation nobody can resolve,
+    // leaves the lane that name belongs to ordinary, and its status
+    // requests still count. Pages still sink somewhere, though, so
+    // the sink falls back to the configured name.
+    let designated = probe.designated_coordinator();
+    let coordinator = designated
+        .clone()
         .unwrap_or_else(|| options.coordinator.clone());
-    let skip = BTreeSet::from([coordinator.clone(), options.coordinator.clone()]);
+    let skip: BTreeSet<String> = designated.into_iter().collect();
     let found = match probe.status_requests(&skip, now) {
         Ok(Some(found)) => found,
         Ok(None) => {
@@ -5363,9 +6086,10 @@ fn alarm_owner(notifier: &mut dyn Notifier, text: &str, alarm_id: &str) -> (bool
 }
 
 /// Send a notice about `subject`'s own queue or composer, at watcher rank, to whoever
-/// [`notice_route`] picks, or, with no one, log it and raise the owner alarm. Returns the
-/// outcome as row fields; an error means nothing was queued or raised.
+/// the pass's [`DirectRoutes`] pick, or, with no one, log it and raise the owner alarm.
+/// Returns the outcome as row fields; an error means nothing was queued or raised.
 fn tell_about(
+    routes: &DirectRoutes,
     notifier: &mut dyn Notifier,
     subject: &str,
     jammed: &BTreeSet<String>,
@@ -5374,13 +6098,14 @@ fn tell_about(
     options: &WatchAgentsOptions,
 ) -> Result<Value> {
     tell_about_expiring(
-        notifier, subject, jammed, text, message_id, options, None, None,
+        routes, notifier, subject, jammed, text, message_id, options, None, None,
     )
 }
 
 /// [`tell_about`] for a periodic automated notice, with its TTL and supersede key (#1157).
 #[allow(clippy::too_many_arguments)]
 fn tell_about_expiring(
+    routes: &DirectRoutes,
     notifier: &mut dyn Notifier,
     subject: &str,
     jammed: &BTreeSet<String>,
@@ -5390,9 +6115,16 @@ fn tell_about_expiring(
     ttl: Option<Duration>,
     supersede_key: Option<&str>,
 ) -> Result<Value> {
-    match notice_route(subject, jammed, options) {
+    match routes.route(subject, jammed, options) {
         Some(recipient) => notifier
-            .notify_urgent_expiring(recipient, text, message_id, ttl, supersede_key)
+            .notify_urgent_expiring_with_kind(
+                SendKind::WatcherNotice,
+                &recipient,
+                text,
+                message_id,
+                ttl,
+                supersede_key,
+            )
             .map(|outcome| json!({"to": recipient, "outcome": outcome})),
         None => match alarm_owner(notifier, text, message_id) {
             (true, row) => Ok(row),
@@ -5500,6 +6232,12 @@ fn cloud_health_row(row: &Value) -> Value {
         "proof": {"typed_error": matches!(row["lifecycle"].as_str(), Some("launch_failed"|"adopt_failed")), "delivered_after_completed": false,
                   "no_completed_since": false, "grace_elapsed": false, "recheck": false},
         "decision": "cloud reporting only", "cloud": true,
+        // No ordinary episode covers a cloud lane, so the watcher
+        // never stamps one. The row says its finish is unproved
+        // rather than implying a coverage the probe doesn't have;
+        // only a terminal lifecycle, or a stop, settles it.
+        "finished": if matches!(row["lifecycle"].as_str(), Some("stopping"|"stopped"|"launch_failed"|"adopt_failed")) { "lifecycle" } else { "unproved" },
+        "finished_proof": "cloud lanes get no watcher episode, so their finish is unproved until somebody stops them",
     })
 }
 
@@ -5546,11 +6284,13 @@ fn merge_cloud_coordinator(first: &mut Value, cloud: Value) {
     });
     first["cloud_evidence"] = cloud;
 }
-fn tail_order(rows: &mut [Value], cursor: &mut usize, coordinator: &str) {
+fn tail_order(rows: &mut [Value], cursor: &mut usize, designated: Option<&str>) {
     let count = rows.len().max(1);
     rows.sort_by(|a, b| a["agent"].as_str().cmp(&b["agent"].as_str()));
     rows.rotate_left(*cursor % count);
-    rows.sort_by_key(|r| r["agent"] != coordinator);
+    // The designated coordinator goes first; an unresolved
+    // designation pins nobody, least of all the configured sink.
+    rows.sort_by_key(|r| designated.is_none() || r["agent"].as_str() != designated);
 }
 
 fn check_deadline(started: Instant, budget: Option<Duration>) -> Option<Instant> {
@@ -5559,11 +6299,11 @@ fn check_deadline(started: Instant, budget: Option<Duration>) -> Option<Instant>
 fn run_cloud_tails(
     rows: &mut [Value],
     cursor: &mut usize,
-    coordinator: &str,
+    designated: Option<&str>,
     deadline: Instant,
     mut fetch: impl FnMut(&str, &Value) -> Option<Result<Value>>,
 ) {
-    tail_order(rows, cursor, coordinator);
+    tail_order(rows, cursor, designated);
     let mut budget = 2;
     let mut spent = false;
     for row in rows.iter_mut() {
@@ -5731,9 +6471,11 @@ fn health_sweep(
     notifier: &mut dyn Notifier,
     state: &mut WatchState,
     observations: &[Observation],
+    control: Option<&ControlFacts>,
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Value {
+    let routes = direct_routes(state);
     if state
         .health_sweep_at
         .is_some_and(|at| now - at < HEALTH_SWEEP_SECONDS)
@@ -5825,6 +6567,7 @@ fn health_sweep(
                 let message_id = format!("agent-watch-health-sweep-{name}-{}", now as u64);
                 let jammed = BTreeSet::from([name.clone()]);
                 let notice_result = tell_about_expiring(
+                    &routes,
                     notifier,
                     &name,
                     &jammed,
@@ -5887,7 +6630,8 @@ fn health_sweep(
                 .is_none_or(|at| now - at >= 21600.0)
             {
                 let text = format!("[agentctl health monitor] Sweep findings {fingerprint}. Read status, panes and transcript tails read-only first; report to a healthy coordinator or prepare a rescue brief and stop. Do not stop, restart, designate, or answer approvals. Rows: {}", json!(findings.iter().filter(|r| r["cloud"] != true || r["coordinator"] == true).collect::<Vec<_>>()));
-                wake = match notifier.notify_expiring(
+                wake = match notifier.notify_expiring_with_kind(
+                    SendKind::WatcherNotice,
                     monitor,
                     &text,
                     &format!("agent-watch-health-monitor-{}", now as u64),
@@ -5959,6 +6703,10 @@ fn health_sweep(
         "grace_seconds": HEALTH_GRACE_SECONDS,
         "rows": rows,
         "findings": findings.len(),
+        // Recorded reports a finished, stopping or absent agent
+        // still points at itself, by name and with the remedy. The
+        // derivation nests nothing under them; this names what's left.
+        "recorded_report_findings": control.map_or_else(Vec::new, finished::recorded_report_findings),
         "notice": notice,
         "monitor_wake": wake,
         "turnover": turnover,
@@ -5969,7 +6717,7 @@ fn health_sweep(
 /// coordinator itself is parked at a prompt in its TUI (#1158
 /// coordinator-never-blocks): the coordinator is exempt from ordinary episodes,
 /// so without this its blockage is invisible until its queue flushes hours
-/// later. The notice is routed by [`notice_route`] with the coordinator as
+/// later. The notice is routed by [`DirectRoutes::route`] with the coordinator as
 /// subject, so it never waits in the blocked coordinator's own queue; with no
 /// agent route it raises the owner alarm. Repeats at most once per
 /// `--min-notice-interval` (floored at a minute) while blocked. Returns the
@@ -5981,6 +6729,7 @@ fn report_coordinator_blocked(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Option<Value> {
+    let routes = direct_routes(state);
     let (coordinator, harness, screen) = probe.coordinator_screen()?;
     let Some((kind, detail)) = blocked_finding_for(&screen, harness.as_deref()) else {
         if state.coordinator_blocked_since.take().is_some() {
@@ -6057,6 +6806,7 @@ fn report_coordinator_blocked(
     let jammed = BTreeSet::from([coordinator.clone()]);
     let key = format!("coordinator-blocked:{coordinator}");
     match tell_about_expiring(
+        &routes,
         notifier,
         &coordinator,
         &jammed,
@@ -6254,7 +7004,8 @@ fn sweep_permission_denials(
                     denial.prompt
                 ));
                 let note_id = format!("agent-watch-deny-{agent}-{fingerprint}-{since:.0}");
-                row["note"] = match notifier.notify(
+                row["note"] = match notifier.notify_with_kind(
+                    SendKind::WatcherNotice,
                     agent,
                     &denial_note(agent, &denial, now - since),
                     &note_id,
@@ -6262,10 +7013,8 @@ fn sweep_permission_denials(
                     Ok(outcome) => json!(outcome),
                     Err(error) => json!({"error": error.to_string()}),
                 };
-                let manager = state
-                    .agents
-                    .get(agent)
-                    .and_then(|memory| memory.route.clone())
+                let manager = direct_routes(state)
+                    .route(agent, &BTreeSet::new(), options)
                     .unwrap_or_else(|| options.coordinator.clone());
                 if manager != *agent && !manager.is_empty() {
                     let line = format!(
@@ -6275,7 +7024,12 @@ fn sweep_permission_denials(
                         denial.prompt.chars().take(200).collect::<String>()
                     );
                     let fyi_id = format!("agent-watch-deny-fyi-{agent}-{fingerprint}-{since:.0}");
-                    row["fyi"] = match notifier.notify(&manager, &line, &fyi_id) {
+                    row["fyi"] = match notifier.notify_with_kind(
+                        SendKind::WatcherNotice,
+                        &manager,
+                        &line,
+                        &fyi_id,
+                    ) {
                         Ok(outcome) => json!({"to": manager, "outcome": outcome}),
                         Err(error) => json!({"to": manager, "error": error.to_string()}),
                     };
@@ -6448,15 +7202,28 @@ fn watch_agents_once(
         .into_iter()
         .partition(|row| row.status == UNCHECKED);
     let unchecked: Vec<String> = unchecked.into_iter().map(|row| row.name).collect();
+    // Paused lanes are observed so a finish can be stamped, and for
+    // nothing else. Keeping them apart from the ordinary observations
+    // is what holds that line: every sweep, intervention, health row,
+    // and status page below reads the ordinary list alone, so a pause
+    // goes on suppressing everything it always suppressed.
+    let (finish_only, mut observations): (Vec<Observation>, Vec<Observation>) =
+        observations.into_iter().partition(|row| row.finish_only);
     let mut episodes = Vec::new();
+    let mut proofs = Vec::new();
     let mut went_idle = BTreeSet::new();
     if probe_error.is_null() {
-        for observation in &observations {
-            if let Some(row) = update_episode(state, observation, now, options) {
+        for observation in observations.iter().chain(&finish_only) {
+            let (row, proof) = update_episode_proved(state, observation, now, options);
+            if let Some(row) = row {
                 episodes.push(row);
             }
+            if let Some(proof) = proof {
+                proofs.push(proof);
+            }
             let memory = state.agents.entry(observation.name.clone()).or_default();
-            if memory.last_status.as_deref() == Some("working")
+            if !observation.finish_only
+                && memory.last_status.as_deref() == Some("working")
                 && matches!(observation.status.as_str(), "idle" | "done")
             {
                 went_idle.insert(observation.name.clone());
@@ -6515,6 +7282,119 @@ fn watch_agents_once(
                 .retain(|name, _| registered.contains(name));
         }
     }
+    // Finished stamps first, from this pass's own evidence, and the
+    // control view rebuilt after them. Episode recipients, pending
+    // reroutes, parked holds, status pages and every notice sweep
+    // below read the rebuilt view, so a lane that finished this pass
+    // doesn't take this pass's notices and its reports count where
+    // the transaction put them. A probe error, an unchecked lane and
+    // `--check-only` stamp nothing; cloud lanes have no episode here
+    // at all, which the health sweep says out loud.
+    let mut control = None;
+    let mut finished_stamps = Vec::new();
+    if probe_error.is_null() {
+        let before = probe.control_facts();
+        let judged: Vec<&Observation> = observations.iter().chain(&finish_only).collect();
+        finished_stamps =
+            finished::stamp_and_clear(probe, &proofs, &judged, before.as_ref(), now, options);
+        control = if options.check_only {
+            before
+        } else {
+            match probe.rebuild_control_facts() {
+                Some(Ok(facts)) => {
+                    // A tree this pass could read is the one thing
+                    // that lifts an earlier failure's guard, and it
+                    // lifts before a single recipient is re-decided.
+                    state.routing_blocked = None;
+                    Some(facts)
+                }
+                Some(Err(error)) => {
+                    // The stamps are durable and the tree that would
+                    // route this pass couldn't be read, so the pass
+                    // ends here. Routing by the pre-stamp view beside
+                    // an error row is exactly what putting stamping
+                    // first was meant to prevent: every notice would
+                    // go to a manager who just finished. Episodes and
+                    // waiting notices stand in the state the caller
+                    // saves, and the guard in that same state keeps
+                    // the quick check and the rest between passes from
+                    // flushing them by their pre-stamp recipients
+                    // minutes later. The next pass that rebuilds
+                    // routes them from a tree it could actually read.
+                    state.routing_blocked = Some(error.to_string());
+                    finished_stamps.push(json!({
+                        "outcome": "control-view-error",
+                        "error": error.to_string(),
+                    }));
+                    return json!({
+                        "schema": STATE_SCHEMA,
+                        "checked_at": now,
+                        "coordinator": options.coordinator,
+                        "ok": false,
+                        "probe_error": format!(
+                            "the control view couldn't be rebuilt after this pass's finished \
+                             stamps, so nothing was routed or sent: {error}"
+                        ),
+                        "agents": seen.len(),
+                        "episodes": episodes,
+                        "standing": [],
+                        "scrolled": [],
+                        "unchecked": unchecked,
+                        "notice": {"sent": false, "reason": "the control view couldn't be rebuilt", "waiting": pending_count(state)},
+                        "child_done": [],
+                        "waiting": pending_count(state),
+                        "delivery_waits": [],
+                        "masked_processes": [],
+                        "coordinator_blocked": Value::Null,
+                        "hook_confirmations": [],
+                        "queue_drains": [],
+                        "held": [],
+                        "owner_waits": [],
+                        "quarantines": [],
+                        "undelivered": [],
+                        "draft_sweeps": [],
+                        "paste_backstop": [],
+                        "ladder": [],
+                        "status_requests": Value::Null,
+                        "team_declarations": [],
+                        "team_declarations_notice": Value::Null,
+                        "team_notices": [],
+                        "stranded_notices": [],
+                        "team_pump": Value::Null,
+                        "auto_interrupts": [],
+                        "hooks_trust": [],
+                        "permission_denials": [],
+                        "activity": [],
+                        "sender_states": [],
+                        "health_sweep": Value::Null,
+                        "finished_stamps": finished_stamps,
+                    });
+                }
+                None => {
+                    // No registry means no stamps were written and no
+                    // tree to distrust, so an old guard can't hold
+                    // notices for a registry this probe doesn't have.
+                    state.routing_blocked = None;
+                    before
+                }
+            }
+        };
+        if let Some(facts) = &control {
+            finished::apply_recipients(&mut observations, facts, options);
+            // Sweeps before the recipient re-decision below read the
+            // remembered route (a denial's FYI, say), so the routes
+            // move now too and not only the observations. The whole
+            // map stands beside the per-agent memory, because an
+            // unobserved lane has a manager and no memory at all.
+            state.pass_designated.clone_from(&facts.designated);
+            state.pass_routes = routes_for(state, &observations, Some(facts), now, options);
+            for (name, route) in &state.pass_routes.clone() {
+                if let Some(memory) = state.agents.get_mut(name) {
+                    memory.route.clone_from(route);
+                }
+            }
+        }
+    }
     // The auto-interrupt policy ([`AutoDeliver`]): a stuck turn with input queued behind it is
     // interrupted and the input delivered, and the coordinator is told why in a line of its own.
     let mut auto_interrupts = Vec::new();
@@ -6554,6 +7434,8 @@ fn watch_agents_once(
             }
             auto_interrupts.push(json!({"agent": observation.name, "due": true, "acted": true, "reason": reason, "outcome": outcome}));
             state.pending.push(PendingNotice {
+                not_before: None,
+                parked_review: false,
                 agent: observation.name.clone(),
                 kind: EpisodeKind::AutoInterrupt,
                 since: now,
@@ -6561,6 +7443,7 @@ fn watch_agents_once(
                 next: Vec::new(),
                 recipient: None,
                 redirected: false,
+                redirected_from: None,
                 delivery: Some(outcome),
                 retry: Retry::default(),
                 idle_level: None,
@@ -6629,16 +7512,16 @@ fn watch_agents_once(
         .flat_map(|batch| batch.keys.iter().cloned())
         .collect();
     let routes: BTreeMap<String, Option<String>> = if probe_error.is_null() {
-        observations
-            .iter()
-            .map(|row| {
-                let route = recipient_for(state, &observations, &row.name, now, options);
-                (row.name.clone(), route)
-            })
-            .collect()
+        routes_for(state, &observations, control.as_ref(), now, options)
     } else {
         BTreeMap::new()
     };
+    if probe_error.is_null() {
+        state.pass_routes.clone_from(&routes);
+        if let Some(facts) = &control {
+            state.pass_designated.clone_from(&facts.designated);
+        }
+    }
     for (name, route) in &routes {
         if let Some(memory) = state.agents.get_mut(name) {
             memory.route.clone_from(route);
@@ -6646,16 +7529,42 @@ fn watch_agents_once(
     }
     for notice in &mut state.pending {
         // An auto-interrupt is the coordinator's news, whoever manages the agent.
-        if notice.redirected
-            || notice.kind == EpisodeKind::AutoInterrupt
-            || in_flight.contains(&notice.key())
-        {
+        // A notice in a batch already formed keeps that batch's
+        // recipient and message ID, because a copy may already stand
+        // in a queue under it; that window is priced, and this loop
+        // is about everything unbatched.
+        if notice.kind == EpisodeKind::AutoInterrupt || in_flight.contains(&notice.key()) {
             continue;
         }
-        if let Some(route) = routes.get(&notice.agent) {
-            notice.recipient = route.clone();
+        let Some(route) = routes.get(&notice.agent) else {
+            continue;
+        };
+        if notice.redirected {
+            // The sink took this notice when a manager's batch
+            // couldn't. While the tree still names that manager, or
+            // names nobody the sink doesn't already cover, the
+            // notice stays where it is rather than looping; a tree
+            // that now names anyone else moves it there, which is
+            // the case a finished manager leaves behind. Older
+            // state names no origin, so it keeps the sink.
+            if let (Some(from), Some(manager)) = (&notice.redirected_from, route) {
+                if manager != from {
+                    notice.recipient = Some(manager.clone());
+                    notice.redirected = false;
+                    notice.redirected_from = None;
+                }
+            }
+            continue;
         }
+        notice.recipient = route.clone();
     }
+    // Parked holds refresh beside the recipients just re-decided, from
+    // the same rebuilt view. Notices made later this pass by the
+    // sweeps below are direct sends with their own routing, and every
+    // episode notice was in `pending` by now, the auto-interrupt line
+    // included. A status page isn't an episode notice and carries no
+    // hold of its own.
+    finished::refresh_parked_holds(state, control.as_ref(), &in_flight, now, options);
     // A recipient's last send matters only while it can still rate-limit the next one.
     let window = options.min_notice_interval.as_secs_f64();
     state.last_notice_by.retain(|_, at| now - *at < window);
@@ -6675,7 +7584,15 @@ fn watch_agents_once(
         None
     };
     let health = if probe_error.is_null() {
-        health_sweep(probe, notifier, state, &observations, now, options)
+        health_sweep(
+            probe,
+            notifier,
+            state,
+            &observations,
+            control.as_ref(),
+            now,
+            options,
+        )
     } else {
         Value::Null
     };
@@ -6800,6 +7717,18 @@ fn watch_agents_once(
             ingest_pacing_reminders(state, &directory, now);
         }
     }
+    // Finishes are re-judged after the drain, never flushed on the
+    // observation alone: this pass may have typed real work into a
+    // lane it judged finished minutes earlier, and a headless
+    // wrapper may have delivered work during the pass without the
+    // drain touching its queue at all. Flushing first would only
+    // make the stale line true at send time and false by the time
+    // its recipient reads it, beside a stamp the transaction
+    // cancelled for exactly that work. The queues' documents in
+    // every phase prove which lanes got work, so those finishes (and
+    // any undelivered-queue alarm beside them) are withdrawn here,
+    // after every sweep that can deliver and before anything sends.
+    finished::withdraw_finishes_superseded_by_work(probe, state, now, options);
     let finishes: Vec<PendingNotice> = state
         .pending
         .iter()
@@ -6825,6 +7754,22 @@ fn watch_agents_once(
             row["reported"] = json!(episode.notified);
             row["owed"] = json!(owes_notice(state, &agent, episode.kind));
         }
+        if row["undelivered"].is_object() {
+            match state
+                .agents
+                .get(&agent)
+                .and_then(|memory| memory.undelivered.as_ref())
+            {
+                Some(undelivered) => {
+                    row["undelivered"]["reported"] = json!(undelivered.notified);
+                    row["undelivered"]["owed"] =
+                        json!(owes_notice(state, &agent, EpisodeKind::Stalled));
+                }
+                // Work delivered during the pass ended it; the row
+                // shouldn't keep alarming about a queue that moved.
+                None => row["undelivered"] = Value::Null,
+            }
+        }
     }
     // Agents whose view is scrolled up cannot be judged stalled or idle; say which, and do
     // not call the pass ok, so a quiet report is not read as a clean bill.
@@ -6847,8 +7792,10 @@ fn watch_agents_once(
             && queue_drains.iter().all(queue_drain_row_ok)
             && episodes.iter().all(|row| {
                 // A finished child is news for its coordinator, not a fault in the team.
-                row["kind"] == EpisodeKind::ChildDone.as_str()
-                    || (row["reported"] != true && row["due"] != true)
+                // A queue its wrapper hasn't delivered beside that finish is a fault.
+                row["undelivered"]["due"] != true
+                    && (row["kind"] == EpisodeKind::ChildDone.as_str()
+                        || (row["reported"] != true && row["due"] != true))
             })
             && coordinator_blocked
                 .as_ref()
@@ -6910,6 +7857,12 @@ fn watch_agents_once(
     }
     report["sender_states"] = json!(sender_states);
     report["health_sweep"] = health;
+    if !finished_stamps.is_empty() {
+        report["finished_stamps"] = json!(finished_stamps);
+    }
+    if let Some(facts) = &control {
+        report["designation"] = finished::designation_row(facts, options);
+    }
     report
 }
 
@@ -6996,6 +7949,8 @@ fn check_blocked(
         };
         if due && !owes_notice(state, name, kind) {
             state.pending.push(PendingNotice {
+                not_before: None,
+                parked_review: false,
                 agent: name.clone(),
                 kind,
                 since,
@@ -7003,6 +7958,7 @@ fn check_blocked(
                 next: Vec::new(),
                 recipient: route,
                 redirected: false,
+                redirected_from: None,
                 delivery: None,
                 retry: Retry::default(),
                 idle_level: None,
@@ -7017,9 +7973,12 @@ fn check_blocked(
     // agentctl-paste-tail-flush), on the screens just read.
     // The deny sweep runs on the quick check too (#2421), so a prompt is
     // refused within one quick-check interval of its bound.
+    // Only the designated coordinator's own check owns its prompt;
+    // with nobody designated, every screened lane is swept here.
+    let coordinator = probe.designated_coordinator();
     let swept: Vec<(String, String, String)> = editor_screens
         .iter()
-        .filter(|(name, ..)| *name != options.coordinator)
+        .filter(|(name, ..)| Some(name) != coordinator.as_ref())
         .cloned()
         .collect();
     let permission_denials = sweep_permission_denials(probe, notifier, state, &swept, now, options);
@@ -7079,6 +8038,7 @@ fn report_delivery_jams(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
+    let routes = direct_routes(state);
     if options.delivery_wait.is_zero() {
         state.jams_reported.clear();
         return Vec::new();
@@ -7116,6 +8076,7 @@ fn report_delivery_jams(
                 let message_id = format!("agent-watch-jam-{agent}-{}", now as u64);
                 let supersede_key = format!("jam:{agent}");
                 match tell_about_expiring(
+                    &routes,
                     notifier,
                     agent,
                     &jammed,
@@ -7237,6 +8198,7 @@ fn report_masked_processes(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
+    let routes = direct_routes(state);
     let hits = probe.masked_processes();
     let mut rows = Vec::new();
     let mut still_present = BTreeMap::new();
@@ -7263,6 +8225,7 @@ fn report_masked_processes(
             );
             let no_route: BTreeSet<String> = BTreeSet::new();
             match tell_about_expiring(
+                &routes,
                 notifier,
                 &hit.agent,
                 &no_route,
@@ -7318,8 +8281,8 @@ struct OwnerStuckEpisode {
 /// delivery is refused while the agent can look busy all the while, so nothing else would say so.
 ///
 /// One notice per episode (#844 watch-notice-route), and never into the stuck agent's own queue:
-/// it goes to the coordinator, else to the first `--notice-fallback`, skipping the agent itself
-/// and any agent whose own owner requests are stuck this pass ([`notice_route`]). Repeats back
+/// it follows the role walk up the managers, then the configured sink and each `--notice-fallback`, skipping the agent itself
+/// and any agent whose own owner requests are stuck this pass ([`DirectRoutes::route`]). Repeats back
 /// off (#840 watch-notice-backoff, the schedule of the chat bridge's owner alarm, #830): after
 /// 1, 3, 6 and 12 thresholds, then every 36, restarting at one threshold after the last notice
 /// when the kind of reason changes. Each repeat replaces the live copy: it withdraws it first,
@@ -7335,6 +8298,7 @@ fn report_waiting_owner_prompts(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
+    let routes = direct_routes(state);
     use crate::chat_service::owner_alarm::{reason_kind, waiting_on_busy_agent, BACKOFF};
     if options.owner_stuck.is_zero() {
         state.owner_stuck_reported.clear();
@@ -7406,7 +8370,7 @@ fn report_waiting_owner_prompts(
                 }
                 episode
             });
-        let route = notice_route(&agent, &jammed, options).map(str::to_owned);
+        let route = routes.route(&agent, &jammed, options);
         row["notice_to"] = json!(route.as_deref().unwrap_or("owner alarm"));
         // Without an agent to tell, the episode raises one owner alarm; a failed one is retried
         // on the backoff.
@@ -7496,22 +8460,20 @@ fn report_waiting_owner_prompts(
         );
         let message_id = format!("agent-watch-owner-stuck-{agent}-{}", now as u64);
         let sent = match route.as_deref() {
-            Some(recipient) => {
-                notifier
-                    .notify_urgent(recipient, &text, &message_id)
-                    .map(|outcome| {
-                        row["outcome"] = json!(outcome);
-                        OwnerStuckEpisode {
-                            kind: kind.to_owned(),
-                            step,
-                            last_at: now,
-                            next_at: now + wait,
-                            message_id: Some(message_id.clone()),
-                            recipient: Some(recipient.to_owned()),
-                            alarmed: false,
-                        }
-                    })
-            }
+            Some(recipient) => notifier
+                .notify_urgent_with_kind(SendKind::WatcherNotice, recipient, &text, &message_id)
+                .map(|outcome| {
+                    row["outcome"] = json!(outcome);
+                    OwnerStuckEpisode {
+                        kind: kind.to_owned(),
+                        step,
+                        last_at: now,
+                        next_at: now + wait,
+                        message_id: Some(message_id.clone()),
+                        recipient: Some(recipient.to_owned()),
+                        alarmed: false,
+                    }
+                }),
             None => {
                 let (raised, outcome) = alarm_owner(notifier, &text, &message_id);
                 row["alarm"] = outcome;
@@ -7679,9 +8641,10 @@ fn held_hint(agent: &str, kind: &str, reason: &str) -> String {
 /// a draft in the way, or an unknown pane status (#1603 agentctl-orphaned-harness). Such a queue
 /// fails silently otherwise: its senders see their messages accepted, and the agent never sees
 /// them. Once per hold (per agent and kind of refusal), the
-/// coordinator is told, at watcher rank; about the coordinator itself, whose own queue
-/// that notice would wait in, each local agent with a message held there is told instead, with
-/// the first `--notice-fallback` ([`notice_route`], which also skips every queue held this
+/// manager the role walk chose is told, at watcher rank, with the configured sink and the
+/// notice fallbacks after the managers; about the designated coordinator itself, whose own
+/// queue that notice would wait in, each local agent with a message held there is told as well,
+/// beside whoever [`DirectRoutes::route`] reaches (which also skips every queue held this
 /// pass), and agent-teams senders are named in the row (their receipts carry the hold). With no
 /// agent route, one owner alarm is raised for the hold (#844 watch-notice-route). The stale
 /// threshold is `--queue-stale-minutes`. Returns one row per held queue; the drain row gains
@@ -7694,6 +8657,7 @@ fn report_held_queues(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
+    let routes = direct_routes(state);
     let mut rows = Vec::new();
     let mut still = BTreeMap::new();
     // Every queue held this pass: none of them is a place for a notice about a hold (#844).
@@ -7767,7 +8731,11 @@ fn report_held_queues(
         let hint = held_hint(&agent, kind, &reason);
         let mut recipients = Vec::new();
         let mut remote = Vec::new();
-        if agent == options.coordinator {
+        // The role, not the configured sink: a stale `--coordinator`
+        // names an ordinary lane, and its senders don't need telling
+        // past the manager the walk already chose, while the
+        // designated coordinator's senders do whoever the sink is.
+        if routes.is_coordinator(&agent, options) {
             let mut mine: BTreeMap<String, usize> = BTreeMap::new();
             for (_, sender, route) in probe.queued_senders(&agent) {
                 if route.starts_with("agentctl") {
@@ -7796,7 +8764,7 @@ fn report_held_queues(
                 ));
             }
         }
-        // The coordinator, or about its own queue a --notice-fallback; never the held agent.
+        // The role walk's manager, then the sink and fallbacks; never the held agent.
         let general = if kind == "slash-held" {
             format!(
                 "[agentctl daemon] a slash command to {agent} is held for an idle pane: \
@@ -7810,7 +8778,7 @@ fn report_held_queues(
                  {reason}. {hint}"
             )
         };
-        let route = notice_route(&agent, &held_now, options).map(str::to_owned);
+        let route = routes.route(&agent, &held_now, options);
         if let Some(recipient) = &route {
             recipients.push((recipient.clone(), general.clone()));
         }
@@ -7829,7 +8797,8 @@ fn report_held_queues(
         let held_key = format!("held:{agent}:{kind}");
         for (recipient, text) in &recipients {
             let message_id = format!("agent-watch-held-{agent}-{recipient}-{}", now as u64);
-            match notifier.notify_urgent_expiring(
+            match notifier.notify_urgent_expiring_with_kind(
+                SendKind::WatcherNotice,
                 recipient,
                 text,
                 &message_id,
@@ -8013,6 +8982,7 @@ fn sweep_editor_drafts(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
+    let routes = direct_routes(state);
     let mut rows = Vec::new();
     // A draft blocks the pane it sits in, so no notice about it goes there (#844).
     let no_jams = BTreeSet::new();
@@ -8076,6 +9046,7 @@ fn sweep_editor_drafts(
                     {
                         entry.blocked_reported = true;
                         let _ = tell_about(
+                            &routes,
                             notifier,
                             &agent,
                             &no_jams,
@@ -8152,6 +9123,7 @@ fn sweep_editor_drafts(
             {
                 entry.blocked_reported = true;
                 let _ = tell_about(
+                    &routes,
                     notifier,
                     &agent,
                     &no_jams,
@@ -8207,6 +9179,7 @@ fn sweep_editor_drafts(
             Ok(evidence) => {
                 state.draft_sweeps.remove(&agent);
                 let _ = tell_about(
+                    &routes,
                     notifier,
                     &agent,
                     &no_jams,
@@ -8248,6 +9221,7 @@ fn sweep_editor_drafts(
                         entry.blocked_reported = true;
                     }
                     let _ = tell_about(
+                        &routes,
                         notifier,
                         &agent,
                         &no_jams,
@@ -8294,6 +9268,7 @@ fn sweep_paste_backstop(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
+    let routes = direct_routes(state);
     use crate::paste_backstop::{
         delivered_prompts, match_region, static_fingerprint, BackstopConfig,
     };
@@ -8359,6 +9334,7 @@ fn sweep_paste_backstop(
             if !options.check_only && !entry.held_reported {
                 entry.held_reported = true;
                 let _ = tell_about(
+                    &routes,
                     notifier,
                     &agent,
                     &no_jams,
@@ -8432,6 +9408,7 @@ fn sweep_paste_backstop(
                 entry.blocked_reported = true;
                 let pane = probe.agent_pane(&agent).unwrap_or_else(|| "?".to_owned());
                 let _ = tell_about(
+                    &routes,
                     notifier,
                     &agent,
                     &no_jams,
@@ -8459,6 +9436,7 @@ fn sweep_paste_backstop(
                     entry.first_matched = now;
                     let presses = entry.presses;
                     let _ = tell_about(
+                        &routes,
                         notifier,
                         &agent,
                         &no_jams,
@@ -8660,6 +9638,7 @@ fn report_quarantines(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
+    let routes = direct_routes(state);
     let _ = now;
     let prompts = probe.quarantined_misroutes(0.0);
     // Ledger keys are kept while their filing exists, never aged out (#2874);
@@ -8706,6 +9685,7 @@ fn report_quarantines(
             let message_id = format!("agent-watch-quarantine-{:016x}", stable_hash(&digest_key));
             // A delivery to this pane just went astray, so the notice goes elsewhere (#844).
             match tell_about(
+                &routes,
                 notifier,
                 agent,
                 &BTreeSet::new(),
@@ -8896,7 +9876,9 @@ fn report_sender_states(
             "agent-watch-sender-states-{:016x}",
             stable_hash(&keys.join("|"))
         );
-        let told = notifier.notify_urgent(&sender, &text, &message_id).is_ok();
+        let told = notifier
+            .notify_urgent_with_kind(SendKind::WatcherNotice, &sender, &text, &message_id)
+            .is_ok();
         for (key, _) in &items {
             if told {
                 state.delivery_notices.told.insert(key.clone(), now);
@@ -8972,6 +9954,7 @@ fn report_undelivered(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
+    let routes = direct_routes(state);
     let Some(filings) = probe.undelivered_filings() else {
         return Vec::new();
     };
@@ -9129,9 +10112,11 @@ fn report_undelivered(
         };
         // The sender is told on its own unless it is the agent itself or the one the
         // coordinator notice reaches anyway (a coordinator that sent it gets one notice).
-        let route = notice_route(agent, &BTreeSet::new(), options);
+        let route = routes.route(agent, &BTreeSet::new(), options);
         let mut recipients: Vec<String> = Vec::new();
-        if sender != agent && registered.contains(sender.as_str()) && route != Some(sender.as_str())
+        if sender != agent
+            && registered.contains(sender.as_str())
+            && route.as_deref() != Some(sender.as_str())
         {
             recipients.push(sender.clone());
         }
@@ -9163,6 +10148,7 @@ fn report_undelivered(
                     }
                 );
                 tell_about(
+                    &routes,
                     notifier,
                     agent,
                     &BTreeSet::new(),
@@ -9174,7 +10160,7 @@ fn report_undelivered(
             } else {
                 let text = format!("[agentctl daemon] your message to {agent} {what} {kept}");
                 notifier
-                    .notify_urgent(recipient, &text, &message_id)
+                    .notify_urgent_with_kind(SendKind::WatcherNotice, recipient, &text, &message_id)
                     .map(|_| ())
             };
             match outcome {
@@ -9218,7 +10204,8 @@ fn report_undelivered(
             "agent-watch-undelivered-{:016x}-{sender}",
             stable_hash(&keys.join("|"))
         );
-        match notifier.notify_urgent(&sender, &text, &message_id) {
+        match notifier.notify_urgent_with_kind(SendKind::WatcherNotice, &sender, &text, &message_id)
+        {
             Ok(_) => {
                 for (key, _, failed_at, row_index) in &items {
                     state.delivery_notices.told.insert(key.clone(), *failed_at);
@@ -9423,7 +10410,8 @@ pub fn watch_agents(
             });
         }
         if !options.check_only {
-            report["recovery"] = recover_due(&report, notifier, now, options)?;
+            report["recovery"] =
+                recover_due(&report, notifier, now, options, &direct_routes(&state))?;
         }
         if let Some(error) = report["probe_error"].as_str() {
             log(error);
@@ -9703,13 +10691,28 @@ const UNCHECKED: &str = "unchecked";
 
 /// The recent screen last read of an idle agent, with what it was read under: while the agent
 /// stays idle in the same pane, at the bottom, with the same visible rows, nothing new can have
-/// reached its screen, so the costly recent read is not repeated.
+/// reached its screen, so the costly recent read is not repeated. The record token is part of
+/// that key, because the screen is evidence: a successor can take the same name and pane and
+/// show the same visible rows, and it must never inherit its predecessor's verdict as proof.
+/// A row that names no token therefore keeps no screen at all.
 #[derive(Clone)]
 struct KeptScreen {
     pane: String,
     status: String,
     visible: u64,
+    token: String,
     recent: String,
+}
+
+impl KeptScreen {
+    /// Whether this screen still answers for a lane checked under
+    /// `token`, in `pane`, at `status`, with `visible` rows.
+    fn answers_for(&self, pane: &str, status: &str, visible: u64, token: Option<&str>) -> bool {
+        self.pane == pane
+            && self.status == status
+            && self.visible == visible
+            && token == Some(self.token.as_str())
+    }
 }
 
 /// One agent's check, made on a pool thread.
@@ -9725,14 +10728,179 @@ struct Checked {
     coordinator_observation: Option<Observation>,
 }
 
-/// The production probe: one registry, read through Herdr. The coordinator itself,
-/// paused agents, cloud sessions viewed through a terminal, and records that are not
-/// running are not watched; a `launch_failed` record was already reported by `start`.
+/// What one checked lane is to this pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckRole {
+    /// The designated coordinator: no episodes, and its screen is
+    /// read for the blocked-prompt check alone.
+    Coordinator,
+    /// Watched in the ordinary way.
+    Ordinary,
+    /// Paused: observed so a finish can be stamped, and for
+    /// nothing else.
+    FinishOnly,
+    /// Nobody can judge this lane from a screen or a log now.
+    Unwatched,
+}
+
+/// Whether a status row names a lane a check can read at all,
+/// pausing aside. The exclusions that stay are the ones where the
+/// evidence itself can't be trusted, not the ones where watching
+/// would merely be unwelcome: a move-pending lane's pane identity
+/// is exactly what's in doubt, and its row says `unknown` with a
+/// probe error, which would read as a dead harness; a turnover
+/// stops and restarts the wrapper on purpose, with a handoff still
+/// to come, so the log's last verdict isn't the lane's last word;
+/// and an active takeover has its owner at an interactive keyboard
+/// the headless log knows nothing about. A takeover that needs
+/// handback is watched, as it always was, because nothing serves
+/// its queue until then.
+fn row_checkable(row: &Value) -> bool {
+    row["move_pending"] != true
+        && (row["record_error"] == true
+            || (matches!(row["lifecycle"].as_str(), Some("running" | "starting"))
+                && row["adapter"].as_str() != Some("agentcloud")
+                && row["agent_status"] != "turning-over"
+                && (row["agent_status"] != "taken-over" || row["takeover_needs_handback"] == true)))
+}
+
+/// The role `row` takes this pass, given the coordinator the
+/// registry's designation resolves to now. A configured
+/// `--coordinator` never enters here: it overrides the notice sink
+/// alone (design:219), so a stale flag can't exempt a former
+/// coordinator from ever finishing. An unresolved designation names
+/// nobody, for the same reason in the other direction: the name it
+/// carries belongs to a generation that's gone, and a fresh lane
+/// reusing it is an ordinary lane that finishes like any other and
+/// never reaches the health sweep as a turnover candidate. Notices
+/// still sink to the configured name meanwhile, because a sink needs
+/// a recipient even when the role has nobody.
+fn check_role(row: &Value, designated: Option<&str>) -> CheckRole {
+    if designated.is_some() && row["name"].as_str() == designated {
+        return CheckRole::Coordinator;
+    }
+    if !row_checkable(row) {
+        return CheckRole::Unwatched;
+    }
+    if row["paused"] == true {
+        CheckRole::FinishOnly
+    } else {
+        CheckRole::Ordinary
+    }
+}
+
+/// Whether a status row's probe error proved its lane gone. A
+/// headless `dead` is the wrapper proved not running, where
+/// `unreachable` is every other socket failure. An interactive lane
+/// needs the backend to have named this row's own pane, tab, or
+/// workspace missing, by the client's bound reading of Herdr's codes
+/// and tmux's words: panes close around a live lane all the time, and
+/// a refusal that names a neighbour, or nobody at all, says nothing
+/// about the lane this row describes. The session scan skips a
+/// missing neighbour at the resolver too, so the ordinary close
+/// never reaches a row; this is the second lock, for every other
+/// stage that can fold an error into one. Anything else — a timeout,
+/// a refused recipient, a session scan that found no match, a server
+/// that didn't answer — is a lane nobody could read, however long
+/// it's been answering that way.
+fn proved_gone(row: &Value) -> bool {
+    if row["agent_status"] == "dead" {
+        return true;
+    }
+    let Some(error) = row["probe_error"].as_str() else {
+        return false;
+    };
+    crate::client::missing_target_is(
+        error,
+        row["pane_id"].as_str(),
+        row["tab_id"].as_str(),
+        row["workspace_id"].as_str(),
+    )
+}
+
+/// What one pass proved about the terminal server itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalServer {
+    /// Somebody answered, or nobody ordinary was checked: lanes
+    /// stand or fall on their own evidence.
+    Judged,
+    /// Every ordinary lane was gone and no unpaused lane went
+    /// unchecked, so the server, not every harness, is gone.
+    Down,
+    /// Every ordinary lane checked was gone, but the budget cut an
+    /// unpaused lane that might have answered.
+    Unjudged,
+}
+
+/// Judge the terminal server from the lanes a pass checked and
+/// the ones its budget cut, by the rows that name each lane's
+/// adapter. Finish-only lanes don't decide this either way,
+/// checked or not: one paused lane gone on its own isn't a down
+/// server, one answering doesn't make an all-gone team healthy,
+/// and one the budget cut can't suppress the judgement either —
+/// pausing is exactly the decision that a lane may sit
+/// unexamined, so it holds no evidence the pass is missing. An
+/// unpaused lane the budget cut does hold some, so that pass is
+/// unjudged rather than down, and no dead stamp lands on it.
+///
+/// A headless lane holds no evidence either, whichever way it
+/// answers, because its wrapper never needed the terminal server:
+/// one live wrapper mustn't keep an all-gone interactive team
+/// reading as judged, and a headless lane gone or cut says nothing
+/// about Herdr. The adapter comes from the row rather than the
+/// observation's headless view, since a wrapper that's gone — or
+/// one whose log nobody could prove belongs to the record — is
+/// observed with no view at all, which is exactly the lane a view
+/// test would count as interactive. A record-error row holds no
+/// evidence either: it names no adapter, so excluding headless
+/// lanes left one corrupt record counting as the sole ordinary
+/// lane beside live wrappers, and a healthy team read as a down
+/// terminal server.
+fn terminal_server_judgement(
+    rows: &[Value],
+    observations: &[Observation],
+    unchecked: &[usize],
+) -> TerminalServer {
+    let no_evidence = |row: &Value| {
+        row["adapter"].as_str() == Some(crate::headless::ADAPTER) || row["record_error"] == true
+    };
+    let ordinary: Vec<&Observation> = observations
+        .iter()
+        .filter(|observation| !observation.finish_only)
+        .filter(|observation| {
+            !rows
+                .iter()
+                .find(|row| row["name"].as_str() == Some(&observation.name))
+                .is_some_and(no_evidence)
+        })
+        .collect();
+    let gone = ordinary
+        .iter()
+        .filter(|observation| observation.status == "gone")
+        .count();
+    let unchecked_unpaused = unchecked
+        .iter()
+        .filter(|&&index| rows[index]["paused"] != true && !no_evidence(&rows[index]))
+        .count();
+    if ordinary.is_empty() || gone < ordinary.len() {
+        TerminalServer::Judged
+    } else if unchecked_unpaused == 0 {
+        TerminalServer::Down
+    } else {
+        TerminalServer::Unjudged
+    }
+}
+
+/// The production probe: one registry, read through Herdr. The designated
+/// coordinator itself, cloud sessions viewed through a terminal, and records that are not
+/// running are not watched ordinarily, and a paused lane is observed only so a finish
+/// can be stamped; a `launch_failed` record was already reported by `start`.
 /// The coordinator's screen is still read, for the blocked-prompt check alone
 /// (#1158 coordinator-never-blocks): it gets no episodes and no other judgement.
 ///
-/// A pass checks only records that are running or starting and not paused (#571
-/// watch-agents-scale): the rest are judged from the record alone. Up to [`PASS_WORKERS`]
+/// A pass checks only records that are running or starting (#571
+/// watch-agents-scale), paused ones included for that one judgement: the rest are
+/// judged from the record alone. Up to [`PASS_WORKERS`]
 /// agents are checked at once; Herdr's read-only answers are kept for the pass (see
 /// [`crate::client::HerdrClient::snapshotting`]), and so are `/proc`'s process and lock
 /// tables. A pass that reaches its budget reports the agents it had no time for as unchecked
@@ -9768,11 +10936,27 @@ pub struct ManagedProbe<'a, A: ManagedApi + ?Sized> {
     bridge_roster: Vec<BridgeRosterFact>,
     cloud_health_latest: Vec<Value>,
     cloud_cursor: usize,
+    /// This pass's control view and the rows reachability came from,
+    /// so the view rebuilt after finished stamps keeps the same
+    /// answer about who could be probed.
+    control_latest: Option<ControlFacts>,
+    pass_rows: Vec<Value>,
+    /// The coordinator the registry's designation resolved to when
+    /// this pass began, read before any check so the watched set
+    /// follows the designation rather than the configured sink.
+    /// `None` is no designation, or one nobody can resolve: the role
+    /// is empty then, and `coordinator` above stays what it always
+    /// was, the configured notice sink alone.
+    designated_latest: Option<String>,
+    /// Whether the last pass couldn't judge the terminal server, in
+    /// [`Probe::terminal_server_unjudged`]'s terms.
+    terminal_unjudged_latest: bool,
 }
 
 impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
-    /// Watch `registry` through `client`, exempting `coordinator` from episodes
-    /// (its screen is still read for the blocked-prompt check, #1158), and drain
+    /// Watch `registry` through `client`, with `coordinator` as the notice sink
+    /// (the registry's designation decides who is exempt from episodes, and its
+    /// screen is still read for the blocked-prompt check, #1158), and drain
     /// its queues through `drain_client`. The drain client must not share the
     /// observer's pass deadline or snapshot: a budget observation spent must
     /// cancel no typing (#2834 agentctl-delivery-lag).
@@ -9795,7 +10979,64 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             bridge_roster: Vec::new(),
             cloud_health_latest: Vec::new(),
             cloud_cursor: 0,
+            control_latest: None,
+            pass_rows: Vec::new(),
+            designated_latest: None,
+            terminal_unjudged_latest: false,
         }
+    }
+
+    /// The designation as it stands now: the record it resolves to,
+    /// and nothing else. The name an unresolved designation carries
+    /// is deliberately not read, because that name can already
+    /// belong to a fresh lane, and neither is the configured
+    /// coordinator, which is the notice sink alone.
+    ///
+    /// A proved absence and a failed read stay apart, which is what
+    /// makes this survive a merge with a proved `designation()`
+    /// probe beside it. `Ok(None)` is fresh evidence that the role
+    /// is empty, so ordinary lanes finish and their reports go to an
+    /// eligible ancestor or the unowned marker, exactly as the
+    /// transaction re-judges under its locks. An error is no
+    /// evidence at all: the cached designation and coordinator
+    /// screen are dropped, and the caller stops rather than checking
+    /// anyone, so no health state moves on a stale root and nothing
+    /// stamps or rehomes on one either. Notices already owed still
+    /// flush to their recipients and the configured sink, because a
+    /// sink was never the role.
+    fn read_designation(&mut self, manager: &ManagedAgents<'_, A>) -> Result<()> {
+        match manager.designated_coordinator() {
+            Ok(designated) => {
+                self.set_designated(designated);
+                Ok(())
+            }
+            Err(error) => {
+                self.set_designated(None);
+                Err(error)
+            }
+        }
+    }
+
+    /// The one place the cached designation moves, caches and all.
+    /// A move drops the cached screen beside a loss: the screen and
+    /// observation name whichever lane held the role when a pass last
+    /// read them, so keeping either through a handover would page
+    /// the owner about the old coordinator under the new one's name
+    /// until a later pass happened to refill them. Nobody designated
+    /// clears them too, changed or not, because a failed read lands
+    /// here as well and no screen outlives the role it was read for.
+    /// The rebuild after a pass's stamps goes through here for the
+    /// same reason the pass's opening read does. Assigning the name
+    /// alone there left the old coordinator's screen standing for
+    /// the rest of that pass, and the next read saw the new name
+    /// already cached, so it wouldn't clear the screen then either
+    /// while the new coordinator couldn't be read.
+    fn set_designated(&mut self, designated: Option<String>) {
+        if designated.is_none() || designated != self.designated_latest {
+            self.coordinator_latest = None;
+            self.coordinator_observation_latest = None;
+        }
+        self.designated_latest = designated;
     }
 
     /// Read agent-teams declarations, notices and the outbox from `teams_state` instead of the
@@ -9823,6 +11064,80 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
         self
     }
 
+    /// One control view as the pass reads it: the designation the
+    /// view carries, every node's coordination facts, its recorded
+    /// manager, and where the role walk would tell about it.
+    /// Reachability comes from this pass's rows, since a manager who
+    /// couldn't be probed keeps its reports while the walk skips past
+    /// it for one notice.
+    fn build_control_facts(&self, manager: &ManagedAgents<'_, A>) -> Result<ControlFacts> {
+        let (mut nodes, designated, registry) = manager.control_view()?;
+        // Journal pins aren't read here. The stamp transaction
+        // and the clear re-read them under their locks and fail
+        // closed on a journal nobody can read, so a pass snapshot
+        // could only be staler than the judgement that writes.
+        for node in &mut nodes {
+            if let Some(row) = self
+                .pass_rows
+                .iter()
+                .find(|row| row["name"] == node.name.as_str())
+            {
+                node.reachable = node.reachable
+                    && row["paused"] != true
+                    && !(row["agent_status"] == "unknown" && !row["probe_error"].is_null());
+            }
+        }
+        let facts = nodes
+            .iter()
+            .map(|node| {
+                // The recorded edge, resolved by token as the control
+                // layer resolves it. A foreign edge isn't this
+                // registry's to judge, so it names nobody here.
+                let recorded = node
+                    .managed_by
+                    .as_ref()
+                    .filter(|edge| Path::new(&edge.registry) == registry);
+                let manager_node = recorded.and_then(|edge| {
+                    nodes
+                        .iter()
+                        .find(|other| other.name == edge.agent && other.answers_to(&edge.token))
+                        .or_else(|| nodes.iter().find(|other| other.answers_to(&edge.token)))
+                });
+                let parked_manager = node
+                    .parked
+                    .as_ref()
+                    .and_then(|parked| parked.previous_managed_by.as_ref())
+                    .filter(|edge| Path::new(&edge.registry) == registry)
+                    .and_then(|edge| {
+                        nodes
+                            .iter()
+                            .find(|other| other.name == edge.agent && other.answers_to(&edge.token))
+                            .or_else(|| nodes.iter().find(|other| other.answers_to(&edge.token)))
+                    })
+                    .map(|other| other.name.clone());
+                ControlFact {
+                    name: node.name.clone(),
+                    token: node.token.clone(),
+                    lifecycle: node.lifecycle.clone(),
+                    standing: node.standing,
+                    parked_review_at: node.parked.as_ref().map(|parked| parked.review_at),
+                    finished: node.finished.clone(),
+                    departing: node.departing,
+                    recorded_manager: manager_node.map(|other| other.name.clone()),
+                    parked_manager,
+                    recorded_manager_absent: recorded
+                        .filter(|_| manager_node.is_none())
+                        .map(|edge| edge.agent.clone()),
+                    recipient: controller_of(&nodes, &registry, designated.as_deref(), &node.name),
+                }
+            })
+            .collect();
+        Ok(ControlFacts {
+            designated,
+            nodes: facts,
+        })
+    }
+
     fn progress(&self, line: &str) {
         if self.verbose {
             log(line);
@@ -9846,20 +11161,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
         }
         let name = row["name"].as_str().unwrap_or_default().to_owned();
         let row = manager.watch_status(&name, &mut crate::subagents::FleetCache::new());
-        let is_coordinator = name == self.coordinator;
-        let live = row["paused"] != true
-            && row["move_pending"] != true
-            && (row["record_error"] == true
-                || (matches!(row["lifecycle"].as_str(), Some("running" | "starting"))
-                    && row["adapter"].as_str() != Some("agentcloud")
-                    // A headless agent taken over by an interactive terminal has its owner at
-                    // the keyboard; it is watched again only once that session is over and
-                    // nothing serves its queue until `handback`. A turnover in progress
-                    // (#686 agent-turnover) stops and restarts the wrapper on purpose.
-                    && row["agent_status"] != "turning-over"
-                    && (row["agent_status"] != "taken-over"
-                        || row["takeover_needs_handback"] == true)));
-        let watched = !is_coordinator && live;
+        // The row just read carries the token beside the status the
+        // screen is about to be judged under, and the observation
+        // keeps it: a control view built after every check could
+        // name a successor instead.
+        let role = check_role(&row, self.designated_latest.as_deref());
+        let is_coordinator = role == CheckRole::Coordinator;
+        let live = row["paused"] != true && row_checkable(&row);
+        let watched = matches!(role, CheckRole::Ordinary | CheckRole::FinishOnly);
         if !watched {
             // The coordinator gets no episodes, but its screen is still read for
             // the one check that is about it (#1158): a prompt it is parked on.
@@ -9871,7 +11180,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             {
                 let status = row["agent_status"].as_str().unwrap_or("unknown");
                 let harness = row["harness"].as_str().map(str::to_owned);
-                let (screen, kept, reused) = self.screen(manager, &name, status);
+                let (screen, kept, reused) = self.screen(
+                    manager,
+                    &name,
+                    status,
+                    row["token"].as_str().filter(|token| !token.is_empty()),
+                );
                 (screen.map(|screen| (harness, screen)), kept, reused)
             } else {
                 (None, None, false)
@@ -9927,6 +11241,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
                         }),
                     standing: false,
                     pinned: row["pinned"] == true,
+                    record_token: row["token"].as_str().map(str::to_owned),
+                    finish_only: false,
+                    proved_gone: proved_gone(&row),
                 }
             });
             return (!expired()).then_some(Checked {
@@ -9948,9 +11265,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
         let (screen, kept, reused) = if gone || headless {
             (None, None, false)
         } else {
-            self.screen(manager, &name, &status)
+            self.screen(
+                manager,
+                &name,
+                &status,
+                row["token"].as_str().filter(|token| !token.is_empty()),
+            )
         };
-        let observation = self.observation(row.clone(), name, gone, screen, proc_view);
+        let mut observation = self.observation(row.clone(), name, gone, screen, proc_view);
+        observation.finish_only = role == CheckRole::FinishOnly;
         (!expired()).then_some(Checked {
             row,
             observation: Some(observation),
@@ -9968,24 +11291,29 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
         manager: &ManagedAgents<'_, A>,
         name: &str,
         status: &str,
+        token: Option<&str>,
     ) -> (Option<String>, Option<KeptScreen>, bool) {
-        // Only an idle or finished agent's screen holds still long enough to be worth keeping.
-        let visible = (self.keep_screens && matches!(status, "idle" | "done"))
+        // Only an idle or finished agent's screen holds still long
+        // enough to be worth keeping, and only under a token: the
+        // generation is part of the key, so a successor in the same
+        // pane never reuses (or leaves) its predecessor's screen.
+        let visible = (self.keep_screens && token.is_some() && matches!(status, "idle" | "done"))
             .then(|| manager.watch_visible(name, SCREEN_LINES).ok())
             .flatten()
             .filter(|(pane, _)| self.client.pane_at_bottom(pane))
             .map(|(pane, text)| (pane, stable_hash(&text)));
         if let (Some((pane, visible)), Some(kept)) = (visible.as_ref(), self.screens.get(name)) {
-            if kept.pane == *pane && kept.status == status && kept.visible == *visible {
+            if kept.answers_for(pane, status, *visible, token) {
                 return (Some(kept.recent.clone()), Some(kept.clone()), true);
             }
         }
         let recent = manager.watch_read(name, SCREEN_LINES).ok();
-        let kept = match (visible, recent.as_ref()) {
-            (Some((pane, visible)), Some(recent)) => Some(KeptScreen {
+        let kept = match (visible, recent.as_ref(), token) {
+            (Some((pane, visible)), Some(recent), Some(token)) => Some(KeptScreen {
                 pane,
                 status: status.to_owned(),
                 visible,
+                token: token.to_owned(),
                 recent: recent.clone(),
             }),
             _ => None,
@@ -10103,6 +11431,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             standing: row["standing"] == true,
             // Flat records carry it top-level, nested ones in extensions.
             pinned: row["pinned"] == true || row["extensions"]["pinned"] == true,
+            record_token: row["token"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned),
+            finish_only: false,
+            proved_gone: gone && proved_gone(&row),
             name,
         }
     }
@@ -10587,12 +11921,116 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
         crate::subagents::team_declaration_flags(&self.registry, &self.teams_state)
     }
 
+    fn terminal_server_unjudged(&mut self) -> bool {
+        self.terminal_unjudged_latest
+    }
+
+    fn control_facts(&mut self) -> Option<ControlFacts> {
+        self.control_latest.clone()
+    }
+
+    fn rebuild_control_facts(&mut self) -> Option<Result<ControlFacts>> {
+        // The drain client, outside the observer's spent budget: the
+        // rebuilt view is filesystem truth, and a deadline observation
+        // used up mustn't cancel it.
+        let built = ManagedAgents::new(self.drain_client, &self.registry)
+            .and_then(|manager| self.build_control_facts(&manager));
+        if let Ok(facts) = &built {
+            // Always, not only when somebody is designated: a
+            // designation that stopped resolving empties the role.
+            self.set_designated(facts.designated.clone());
+            self.control_latest = Some(facts.clone());
+        }
+        Some(built)
+    }
+
+    fn reobserve(&mut self, agent: &str) -> Option<Result<Observation>> {
+        // The drain client, for the rebuilt view's reason and one
+        // more: the observer answers from the snapshot and the
+        // budget this pass began with, which is exactly the stale
+        // read the re-observation exists to replace, and it keeps
+        // idle screens from earlier passes besides. Nothing here
+        // holds a lock, and the screen is read whole rather than
+        // through the kept-screen path, so a verdict the pane no
+        // longer shows can't come back from a cache.
+        Some((|| {
+            let manager = ManagedAgents::new(self.drain_client, &self.registry)?;
+            let row = manager.watch_status(agent, &mut crate::subagents::FleetCache::new());
+            if row["record_error"] == true {
+                return Err(fail(format!(
+                    "the record couldn't be read again: {}",
+                    row["probe_error"].as_str().unwrap_or("unknown error")
+                )));
+            }
+            if !row_checkable(&row) {
+                return Err(fail(
+                    "the lane is moving, taken over, or no longer running, so its status can't be judged again",
+                ));
+            }
+            let headless = row["adapter"].as_str() == Some(crate::headless::ADAPTER);
+            let gone = (row["agent_status"] == "unknown"
+                || (headless
+                    && matches!(row["agent_status"].as_str(), Some("dead" | "unreachable"))))
+                && !row["probe_error"].is_null();
+            let screen = if gone || headless {
+                None
+            } else {
+                Some(manager.watch_read(agent, SCREEN_LINES)?)
+            };
+            Ok(self.observation(
+                row,
+                agent.to_owned(),
+                gone,
+                screen,
+                &crate::work_state::PassProc::default(),
+            ))
+        })())
+    }
+
+    fn stamp_finished(
+        &mut self,
+        agent: &str,
+        stamp: &StampRequest,
+        queued_inputs: usize,
+        expected_token: Option<&str>,
+        now: f64,
+    ) -> Option<Result<StampOutcome>> {
+        Some(
+            ManagedAgents::new(self.drain_client, &self.registry)
+                .and_then(|manager| {
+                    manager.stamp_finished_and_rehome(
+                        agent,
+                        &stamp.0,
+                        queued_inputs,
+                        expected_token,
+                        now,
+                    )
+                })
+                .map(StampOutcome),
+        )
+    }
+
+    fn clear_finished(
+        &mut self,
+        agent: &str,
+        expected_token: Option<&str>,
+    ) -> Option<Result<bool>> {
+        Some(
+            ManagedAgents::new(self.drain_client, &self.registry)
+                .and_then(|manager| manager.clear_finished_stamp(agent, expected_token)),
+        )
+    }
+
     fn designated_coordinator(&mut self) -> Option<String> {
-        ManagedAgents::new(self.client, &self.registry)
-            .ok()?
-            .designated_coordinator()
-            .ok()
-            .flatten()
+        // Always fresh, never the cache: a designation kept across
+        // passes is exactly the stale root a proved probe beside
+        // this one would contradict. A failed read answers nobody
+        // (and drops the cache in `read_designation`), so status
+        // pages and team notices sink to the configured name rather
+        // than skipping or mailing a lane on old evidence.
+        let manager = ManagedAgents::new(self.client, &self.registry).ok()?;
+        self.read_designation(&manager).ok()?;
+        self.designated_latest.clone()
     }
 
     fn has_bridge_alert_source(&self) -> bool {
@@ -10617,10 +12055,11 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     fn cloud_health(&mut self, deadline: Instant) -> Vec<Value> {
         let client = self.client;
         let registry = self.registry.clone();
+        let designated = self.designated_latest.clone();
         run_cloud_tails(
             &mut self.cloud_health_latest,
             &mut self.cloud_cursor,
-            &self.coordinator.clone(),
+            designated.as_deref(),
             deadline,
             |name, row| {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -10816,6 +12255,15 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             return Vec::new();
         };
         let manager = manager.with_project_workspace_resolved();
+        // A handover between passes moves the blocked-prompt check
+        // with it, rather than leaving the quick check reading the
+        // former coordinator's rows as the coordinator's. A failed
+        // read checks nobody: the quick check can't tell whose
+        // prompt the coordinator's own check owns.
+        if self.read_designation(&manager).is_err() {
+            return Vec::new();
+        }
+        let coordinator = self.designated_latest.clone();
         let client = self.client;
         let mut screens: Vec<(String, String)> =
             bounded_map(&self.screened, PASS_WORKERS, |name| {
@@ -10829,20 +12277,25 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             .into_iter()
             .flatten()
             .collect();
-        // The coordinator is never among the screened (it has no observation),
-        // but the quick check reads its visible rows too (#1158).
-        if !screens.iter().any(|(name, _)| name == &self.coordinator) {
+        // The coordinator is never among the screened (it has no
+        // observation), but the quick check reads its visible rows
+        // too (#1158). With nobody designated there's no such screen:
+        // a lane reusing the dead coordinator's name was screened as
+        // an ordinary lane above, or not at all.
+        if let Some(coordinator) =
+            coordinator.filter(|coordinator| !screens.iter().any(|(name, _)| name == coordinator))
+        {
             if let Some((_, text)) = manager
-                .watch_visible(&self.coordinator, SCREEN_LINES)
+                .watch_visible(&coordinator, SCREEN_LINES)
                 .ok()
                 .filter(|(pane, _)| client.pane_at_bottom(pane))
             {
                 self.coordinator_latest = Some((
-                    self.coordinator.clone(),
-                    self.agent_harness(&self.coordinator),
+                    coordinator.clone(),
+                    self.agent_harness(&coordinator),
                     text.clone(),
                 ));
-                screens.push((self.coordinator.clone(), text));
+                screens.push((coordinator, text));
             }
         }
         // Start the next check further along, so a slow server that cuts every check short at
@@ -10865,13 +12318,24 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             .with_cloud_list_timeout(cloud_timeout);
         let mut rows = manager.watch_rows()?;
         self.coordinator_observation_latest = None;
-        // Only a running or starting record that is not paused is checked live; for every
-        // other record its row is already all the watcher reads.
+        // The designation first, before any check decides who to
+        // watch. One nobody can resolve leaves the role empty for
+        // the checks and the configured name stays the sink, while
+        // one nobody could read ends the observation here: the pass
+        // reports the error and moves no episode, health row, stamp
+        // or span on a root it couldn't prove.
+        self.read_designation(&manager)?;
+        self.terminal_unjudged_latest = false;
+        let coordinator = self.designated_latest.clone();
+        // Only a running or starting record is checked live, a paused
+        // local lane included so its finish can be stamped; a paused
+        // cloud lane has no episode to stamp from, so its row is
+        // already all the watcher reads.
         let live: Vec<usize> = (0..rows.len())
             .filter(|&index| {
                 let row = &rows[index];
                 row["record_error"] != true
-                    && row["paused"] != true
+                    && (row["paused"] != true || row["adapter"].as_str() != Some("agentcloud"))
                     && matches!(row["lifecycle"].as_str(), Some("running" | "starting"))
             })
             .collect();
@@ -10951,13 +12415,16 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                     // freshest word on its blockage, replacing any stale read.
                     // Its kept screen is kept too, so an unchanged idle
                     // coordinator costs no recent read next pass.
-                    if rows[index]["name"].as_str() == Some(self.coordinator.as_str()) {
+                    if let Some(coordinator) = coordinator
+                        .as_ref()
+                        .filter(|name| rows[index]["name"].as_str() == Some(name.as_str()))
+                    {
                         if let Some(kept) = checked.kept.clone() {
-                            screens.insert(self.coordinator.clone(), kept);
+                            screens.insert(coordinator.clone(), kept);
                         }
                         self.coordinator_latest = checked
                             .coordinator_screen
-                            .map(|(harness, screen)| (self.coordinator.clone(), harness, screen));
+                            .map(|(harness, screen)| (coordinator.clone(), harness, screen));
                         self.coordinator_observation_latest = checked.coordinator_observation;
                     }
                     if let Some(observation) = checked.observation {
@@ -10972,9 +12439,15 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             }
         }
         self.screens = screens;
+        // The quick check reports blocked agents, which a paused
+        // lane isn't judged for, so finish-only screens stay out.
         self.screened = observations
             .iter()
-            .filter(|observation| observation.screen.is_some() && observation.headless.is_none())
+            .filter(|observation| {
+                !observation.finish_only
+                    && observation.screen.is_some()
+                    && observation.headless.is_none()
+            })
             .map(|observation| observation.name.clone())
             .collect();
         // A record this build cannot read is watched as unreachable rather than silently
@@ -10982,7 +12455,7 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
         for row in &rows {
             // A record that became unreadable while its check ran was observed by that check.
             if row["record_error"] == true
-                && row["name"] != self.coordinator.as_str()
+                && row["name"].as_str() != coordinator.as_deref()
                 && !observations
                     .iter()
                     .any(|seen| row["name"] == seen.name.as_str())
@@ -11019,55 +12492,57 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                 })
             })
             .collect();
-        // When every watched agent is unreachable at once the terminal server, not
-        // every harness, is gone; `agentctl watch` reports and repairs that.
-        // A partial pass cannot say that: the agents it had no time for may be fine.
-        let all_gone = unchecked.is_empty()
-            && !observations.is_empty()
-            && observations
-                .iter()
-                .all(|observation| observation.status == "gone");
-        if all_gone {
+        // When every watched agent is unreachable at once the
+        // terminal server, not every harness, is gone; `agentctl
+        // watch` reports and repairs that. The budget's cuts are
+        // judged in `terminal_server_judgement`: a paused one
+        // doesn't suppress the error, and an unpaused one leaves
+        // the pass unjudged, which stamps no death below.
+        let judgement = terminal_server_judgement(&rows, &observations, &unchecked);
+        self.terminal_unjudged_latest = judgement == TerminalServer::Unjudged;
+        if judgement == TerminalServer::Down {
             return Err(fail(
                 "no watched agent could be probed; the terminal server may be down",
             ));
         }
-        // Notices about an agent go to the nearest agent up its managed_by chain that can take
-        // one now; a manager that is paused, unreachable or gone passes them further up.
-        let (mut nodes, _, registry) = manager.control_view()?;
-        for node in &mut nodes {
-            if let Some(row) = rows.iter().find(|row| row["name"] == node.name.as_str()) {
-                node.reachable = node.reachable
-                    && row["paused"] != true
-                    && !(row["agent_status"] == "unknown" && !row["probe_error"].is_null());
-            }
-        }
+        // Notices go where the role-effective tree puts them, with
+        // the designation this pass read rather than the one the
+        // watcher started under. The configured coordinator overrides
+        // the sink alone, and the pass rebuilds this view after its
+        // finished stamps before it decides a single recipient.
+        self.pass_rows = rows.clone();
+        let facts = self.build_control_facts(&manager)?;
         for observation in &mut observations {
-            observation.recipient = controller_of(
-                &nodes,
-                &registry,
-                Some(&self.coordinator),
-                &observation.name,
-            )
-            .filter(|recipient| *recipient != self.coordinator);
+            observation.recipient = facts.node(&observation.name).and_then(|node| {
+                finished::sink_recipient(
+                    node.recipient.as_deref(),
+                    facts.designated.as_deref(),
+                    &self.coordinator,
+                )
+            });
         }
-        // A coordinator the live checks never reached still gets a sweep
-        // row (#3100): stopped, paused, cloud, or absent from the roster.
-        // One the budget cut short stays unproven by absence of a row.
-        if self.coordinator_observation_latest.is_none()
-            && !unchecked
-                .iter()
-                .any(|&index| rows[index]["name"].as_str() == Some(self.coordinator.as_str()))
-        {
+        self.control_latest = Some(facts);
+        // A coordinator the live checks never reached still gets a
+        // sweep row (#3100): stopped, paused, cloud, or absent from
+        // the roster. One the budget cut short stays unproven by
+        // absence of a row, and with nobody designated there's no
+        // row at all, so a lane reusing the dead coordinator's name
+        // can't reach the sweep as a turnover candidate.
+        if let Some(coordinator) = coordinator.as_ref().filter(|coordinator| {
+            self.coordinator_observation_latest.is_none()
+                && !unchecked
+                    .iter()
+                    .any(|&index| rows[index]["name"].as_str() == Some(coordinator.as_str()))
+        }) {
             let row = rows
                 .iter()
-                .find(|row| row["name"].as_str() == Some(self.coordinator.as_str()));
+                .find(|row| row["name"].as_str() == Some(coordinator.as_str()));
             let status = row.map_or_else(
                 || "gone".to_owned(),
                 |row| coordinator_health_status(row, false),
             );
             self.coordinator_observation_latest = Some(Observation {
-                name: self.coordinator.clone(),
+                name: coordinator.clone(),
                 status,
                 screen: None,
                 has_delivered: false,
@@ -11085,12 +12560,15 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                 headless: None,
                 standing: false,
                 pinned: false,
+                record_token: row.and_then(|row| row["token"].as_str().map(str::to_owned)),
+                finish_only: false,
+                proved_gone: row.is_some_and(proved_gone),
             });
         }
         // An agent the pass had no time for is named, so the report says the pass was partial.
         for index in unchecked {
             let name = rows[index]["name"].as_str().unwrap_or_default().to_owned();
-            if name == self.coordinator {
+            if Some(&name) == coordinator.as_ref() {
                 continue;
             }
             observations.push(Observation {
@@ -11112,6 +12590,9 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                 headless: None,
                 standing: false,
                 pinned: false,
+                record_token: rows[index]["token"].as_str().map(str::to_owned),
+                finish_only: rows[index]["paused"] == true,
+                proved_gone: false,
             });
         }
         Ok(observations)
@@ -11240,7 +12721,7 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
             brief: Some(brief),
             purpose: None,
             startup_timeout: Duration::from_secs(120),
-            delivery: crate::agent::DrainOptions::default(),
+            delivery: crate::agent::DrainOptions::of_kind(SendKind::Brief),
             cloud: profile.cloud.clone(),
             slot: status["slot"]
                 .as_str()
@@ -11303,27 +12784,15 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
                   "started": started, "designated": designated}))
     }
 
+    // The plain forms stay watcher notices, so a caller this pass
+    // didn't reach can't inherit work-bearing by silence. Producers
+    // name their kind through the `_with_kind` forms below.
     fn notify(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String> {
-        self.queue_notice(
-            ManagedAgents::new(self.client, &self.registry)?,
-            coordinator,
-            text,
-            message_id,
-            None,
-            None,
-        )
+        self.notify_with_kind(SendKind::WatcherNotice, coordinator, text, message_id)
     }
 
     fn notify_urgent(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String> {
-        self.queue_notice(
-            ManagedAgents::new(self.client, &self.registry)?
-                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
-            coordinator,
-            text,
-            message_id,
-            None,
-            None,
-        )
+        self.notify_urgent_with_kind(SendKind::WatcherNotice, coordinator, text, message_id)
     }
 
     fn notify_urgent_identified(
@@ -11332,14 +12801,11 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         text: &str,
         message_id: &str,
     ) -> Result<(String, String)> {
-        self.queue_notice_identified(
-            ManagedAgents::new(self.client, &self.registry)?
-                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
+        self.notify_urgent_identified_with_kind(
+            SendKind::WatcherNotice,
             coordinator,
             text,
             message_id,
-            None,
-            None,
         )
     }
 
@@ -11351,8 +12817,8 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         ttl: Option<Duration>,
         supersede_key: Option<&str>,
     ) -> Result<String> {
-        self.queue_notice(
-            ManagedAgents::new(self.client, &self.registry)?,
+        self.notify_expiring_with_kind(
+            SendKind::WatcherNotice,
             coordinator,
             text,
             message_id,
@@ -11369,9 +12835,8 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         ttl: Option<Duration>,
         supersede_key: Option<&str>,
     ) -> Result<String> {
-        self.queue_notice(
-            ManagedAgents::new(self.client, &self.registry)?
-                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
+        self.notify_urgent_expiring_with_kind(
+            SendKind::WatcherNotice,
             coordinator,
             text,
             message_id,
@@ -11389,14 +12854,136 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         entry_count: usize,
         supersede_key: &str,
     ) -> Result<String> {
+        self.notify_tier0_with_kind(
+            SendKind::WatcherNotice,
+            recipient,
+            text,
+            message_id,
+            owed_since,
+            entry_count,
+            supersede_key,
+        )
+    }
+
+    fn notify_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<String> {
+        self.queue_notice(
+            ManagedAgents::new(self.client, &self.registry)?,
+            kind,
+            coordinator,
+            text,
+            message_id,
+            None,
+            None,
+        )
+    }
+
+    fn notify_urgent_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<String> {
+        self.queue_notice(
+            ManagedAgents::new(self.client, &self.registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
+            kind,
+            coordinator,
+            text,
+            message_id,
+            None,
+            None,
+        )
+    }
+
+    fn notify_urgent_identified_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<(String, String)> {
+        self.queue_notice_identified(
+            ManagedAgents::new(self.client, &self.registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
+            kind,
+            coordinator,
+            text,
+            message_id,
+            None,
+            None,
+        )
+    }
+
+    fn notify_expiring_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+        ttl: Option<Duration>,
+        supersede_key: Option<&str>,
+    ) -> Result<String> {
+        self.queue_notice(
+            ManagedAgents::new(self.client, &self.registry)?,
+            kind,
+            coordinator,
+            text,
+            message_id,
+            ttl,
+            supersede_key,
+        )
+    }
+
+    fn notify_urgent_expiring_with_kind(
+        &mut self,
+        kind: SendKind,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+        ttl: Option<Duration>,
+        supersede_key: Option<&str>,
+    ) -> Result<String> {
+        self.queue_notice(
+            ManagedAgents::new(self.client, &self.registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
+            kind,
+            coordinator,
+            text,
+            message_id,
+            ttl,
+            supersede_key,
+        )
+    }
+
+    fn notify_tier0_with_kind(
+        &mut self,
+        kind: SendKind,
+        recipient: &str,
+        text: &str,
+        message_id: &str,
+        owed_since: f64,
+        entry_count: usize,
+        supersede_key: &str,
+    ) -> Result<String> {
         let manager = ManagedAgents::new(self.client, &self.registry)?;
         manager.set_pacing_status(owed_since, entry_count);
-        let result = manager.queue_identified(
+        // Queue-only, so no DrainOptions carries the kind here. The
+        // kind form of `queue_identified` is the seam the control
+        // layer owns; tier-0 without it would stamp ordinary.
+        let result = manager.queue_identified_kind(
             recipient,
             text,
             None,
             Some(supersede_key),
             Some(message_id),
+            kind,
         )?;
         Ok(result.outcome.as_str().to_owned())
     }
@@ -11604,9 +13191,11 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
 }
 
 impl<A: ManagedApi + ?Sized> ManagedNotifier<'_, A> {
+    #[allow(clippy::too_many_arguments)]
     fn queue_notice(
         &self,
         manager: ManagedAgents<'_, A>,
+        kind: SendKind,
         coordinator: &str,
         text: &str,
         message_id: &str,
@@ -11614,15 +13203,25 @@ impl<A: ManagedApi + ?Sized> ManagedNotifier<'_, A> {
         supersede_key: Option<&str>,
     ) -> Result<String> {
         Ok(self
-            .queue_notice_identified(manager, coordinator, text, message_id, ttl, supersede_key)?
+            .queue_notice_identified(
+                manager,
+                kind,
+                coordinator,
+                text,
+                message_id,
+                ttl,
+                supersede_key,
+            )?
             .0)
     }
 
     /// [`Self::queue_notice`] with the exact attempt id the copy
     /// stands under, a `-rN` requeue's included.
+    #[allow(clippy::too_many_arguments)]
     fn queue_notice_identified(
         &self,
         manager: ManagedAgents<'_, A>,
+        kind: SendKind,
         coordinator: &str,
         text: &str,
         message_id: &str,
@@ -11669,7 +13268,7 @@ impl<A: ManagedApi + ?Sized> ManagedNotifier<'_, A> {
                             ready_timeout: Duration::from_secs(NOTICE_READY_SECONDS),
                             deliver_while_working: true,
                             not_after,
-                            ..DrainOptions::default()
+                            ..DrainOptions::of_kind(kind)
                         },
                         Some(&attempt_id),
                         supersede_key,
@@ -11706,6 +13305,8 @@ mod tests {
     mod notice_digest;
     // #3019: best-effort ledger rows for digest sends and notices withdrawn.
     mod digest_ledger;
+    // Finished stamps, parked holds, and the pass's designation.
+    mod finished;
 
     #[test]
     fn a_coordinator_that_sent_the_filed_message_gets_one_notice() {
@@ -12311,6 +13912,9 @@ mod tests {
             headless: None,
             standing: false,
             pinned: false,
+            record_token: None,
+            finish_only: false,
+            proved_gone: false,
         }
     }
 
@@ -12463,6 +14067,8 @@ mod tests {
 
     fn owed(agent: &str, kind: EpisodeKind, since: f64) -> PendingNotice {
         PendingNotice {
+            not_before: None,
+            parked_review: false,
             agent: agent.to_owned(),
             kind,
             since,
@@ -12470,6 +14076,7 @@ mod tests {
             next: Vec::new(),
             recipient: None,
             redirected: false,
+            redirected_from: None,
             delivery: None,
             retry: Retry::default(),
             idle_level: None,
@@ -12864,6 +14471,50 @@ mod tests {
         let report = watch_agents_once(&mut probe, &mut notifier, &mut fresh, 1_200.0, &check);
         assert_eq!(report["held"][0]["due"], true, "{report}");
         assert_eq!(notifier.sent.len(), 1);
+    }
+
+    #[test]
+    fn a_held_queue_tells_the_manager_and_only_the_roles_senders() {
+        // The pass decided the worker's manager and designated
+        // `coord2`, while the configured sink still names a stale
+        // lane. The hold notice goes to the manager, and the stale
+        // lane's senders aren't told past whoever the walk chose;
+        // the designated coordinator's senders are, whoever the
+        // sink is.
+        let mut options = options();
+        options.coordinator = "stale-sink".to_owned();
+        let mut state = WatchState {
+            pass_designated: Some("coord2".to_owned()),
+            pass_routes: BTreeMap::from([
+                ("cl-mq".to_owned(), Some("manager".to_owned())),
+                ("stale-sink".to_owned(), Some("manager".to_owned())),
+                ("coord2".to_owned(), None),
+            ]),
+            ..WatchState::default()
+        };
+        for (agent, told) in [
+            ("cl-mq", vec!["manager"]),
+            ("stale-sink", vec!["manager"]),
+            ("coord2", vec!["cl-start", "stale-sink"]),
+        ] {
+            let mut probe = HeldProbe {
+                agent: agent.to_owned(),
+                oldest_seconds: 1_800,
+                blocked: Some(UNREADABLE.to_owned()),
+                senders: vec![sender("01c", "cl-start", "agentctl")],
+            };
+            let mut drains = probe.drain_queues(options.queue_stale, false, 0, None);
+            let mut notifier = RecordingNotifier::default();
+            let rows = report_held_queues(
+                &mut probe,
+                &mut notifier,
+                &mut state,
+                &mut drains,
+                1_000.0,
+                &options,
+            );
+            assert_eq!(rows[0]["told"], json!(told), "{agent}: {rows:?}");
+        }
     }
 
     #[test]
@@ -13696,15 +15347,60 @@ mod tests {
         let mut options = options();
         options.notice_fallback = vec!["second".to_owned(), "third".to_owned()];
         let none = BTreeSet::new();
-        assert_eq!(notice_route("lane", &none, &options), Some("coordinator"));
-        assert_eq!(notice_route("coordinator", &none, &options), Some("second"));
+        // No pass decided anything, so the configured sink and the
+        // fallbacks answer exactly as they always did.
+        let routes = DirectRoutes::default();
+        assert_eq!(
+            routes.route("lane", &none, &options).as_deref(),
+            Some("coordinator")
+        );
+        assert_eq!(
+            routes.route("coordinator", &none, &options).as_deref(),
+            Some("second")
+        );
         let jammed = BTreeSet::from(["second".to_owned()]);
         assert_eq!(
-            notice_route("coordinator", &jammed, &options),
+            routes.route("coordinator", &jammed, &options).as_deref(),
             Some("third")
         );
         options.notice_fallback.clear();
-        assert_eq!(notice_route("coordinator", &none, &options), None);
+        assert_eq!(routes.route("coordinator", &none, &options), None);
+
+        // A pass that rebuilt the tree routes by the role instead.
+        // The lane's manager keeps its direct notice however stale
+        // the configured name is, a jammed manager hands it on up
+        // the walk rather than to the sink, and the sink only takes
+        // what the walk itself sinks.
+        options.coordinator = "stale-sink".to_owned();
+        let routes = DirectRoutes {
+            designated: Some("coord2".to_owned()),
+            routes: BTreeMap::from([
+                ("lane".to_owned(), Some("manager".to_owned())),
+                ("manager".to_owned(), Some("lieutenant".to_owned())),
+                ("lieutenant".to_owned(), None),
+                ("orphan".to_owned(), None),
+            ]),
+        };
+        assert_eq!(
+            routes.route("lane", &none, &options).as_deref(),
+            Some("manager")
+        );
+        let jammed = BTreeSet::from(["manager".to_owned()]);
+        assert_eq!(
+            routes.route("lane", &jammed, &options).as_deref(),
+            Some("lieutenant"),
+            "a jammed manager hands the notice on up the walk"
+        );
+        assert_eq!(
+            routes.route("orphan", &none, &options).as_deref(),
+            Some("stale-sink"),
+            "the configured name still overrides the sink alone"
+        );
+        assert!(routes.is_coordinator("coord2", &options));
+        assert!(
+            !routes.is_coordinator("stale-sink", &options),
+            "the sink isn't the role"
+        );
     }
 
     #[test]
@@ -15278,7 +16974,7 @@ mod tests {
             .map(|n| json!({"agent":n}))
             .collect();
         let mut cursor = 0;
-        tail_order(&mut rows, &mut cursor, "c");
+        tail_order(&mut rows, &mut cursor, Some("c"));
         assert_eq!(rows[0]["agent"], "c", "coordinator pinned");
         assert_eq!(cursor, 0, "cursor moves only for tails spent");
         let started = Instant::now();
@@ -15290,7 +16986,7 @@ mod tests {
         // One step per spent sweep reaches every lane.
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..4 {
-            tail_order(&mut rows, &mut cursor, "c");
+            tail_order(&mut rows, &mut cursor, Some("c"));
             seen.insert(rows[1]["agent"].as_str().unwrap_or_default().to_owned());
             cursor += 1; // a tail was spent
         }
@@ -15309,7 +17005,7 @@ mod tests {
             run_cloud_tails(
                 &mut rows,
                 &mut cursor,
-                "a",
+                Some("a"),
                 Instant::now() + Duration::from_secs(30),
                 |n, _| {
                     fetched.push(n.to_owned());
@@ -21082,6 +22778,7 @@ mod tests {
         );
         // The same request read twice in one pass is one request.
         let mut probe = StatusProbe::new(vec![ask.clone(), ask.clone()]);
+        probe.designated = Some("coordinator".to_owned());
         let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
         let pages = status_pages(&notifier);
         assert_eq!(pages.len(), 1, "{report}");
@@ -21103,7 +22800,9 @@ mod tests {
         assert_eq!(notifier.expiring.len(), 1, "{:?}", notifier.expiring);
         assert_eq!(notifier.expiring[0].1, Some(Duration::from_secs(3600)));
         assert_eq!(notifier.expiring[0].2, None, "{:?}", notifier.expiring);
-        // The coordinator's own status file is never read for requests.
+        // The designated coordinator's own status file is never read
+        // for requests. Nobody designated would skip nobody, because
+        // the configured name is the sink alone.
         assert!(probe.skipped[0].contains("coordinator"));
         // Later passes inside the interval page nothing.
         watch_agents_once(&mut probe, &mut notifier, &mut state, 1_900.0, &options);

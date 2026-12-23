@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::agent::{self, AgentError, DrainOptions, QueueOutcome, Target};
+use crate::agent::{self, AgentError, DrainOptions, QueueOutcome, SendKind, Target};
 use crate::client::HerdrClient;
 use crate::error::AdapterError;
 use crate::subagents::{
@@ -305,7 +305,8 @@ fn run(args: Args) -> Result<i32, CliError> {
         working_timeout: Duration::from_secs_f64(args.working_timeout),
         max_attempts: args.max_attempts,
         deliver_while_working: false,
-        ..DrainOptions::default()
+        // CLI traffic; start and goal below say their own kind.
+        ..DrainOptions::of_kind(SendKind::Ordinary)
     };
     let lines = args.lines;
     let (backend, _explicit) = crate::term::select_backend(
@@ -507,7 +508,8 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
         working_timeout: Duration::from_secs_f64(args.working_timeout),
         max_attempts: args.max_attempts,
         deliver_while_working: false,
-        ..DrainOptions::default()
+        // CLI traffic; start and goal below say their own kind.
+        ..DrainOptions::of_kind(SendKind::Ordinary)
     };
     let name = name.unwrap_or_default();
     match command {
@@ -539,7 +541,7 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
                 brief,
                 purpose: None,
                 startup_timeout: Duration::from_secs_f64(args.startup_timeout),
-                delivery,
+                delivery: delivery.with_send_kind(SendKind::Brief),
                 cloud: None,
                 slot: None,
                 record_edges: true,
@@ -597,7 +599,12 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
             } else {
                 None
             };
-            write_json(&manager.goal(name, text.as_deref(), delivery, goal_command.as_deref())?)?;
+            write_json(&manager.goal(
+                name,
+                text.as_deref(),
+                delivery.with_send_kind(SendKind::Goal),
+                goal_command.as_deref(),
+            )?)?;
         }
         "bind-session" => {
             if args.file.is_some() || positional.is_none() {

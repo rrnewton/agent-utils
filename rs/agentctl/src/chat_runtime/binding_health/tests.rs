@@ -1337,6 +1337,11 @@ fn the_route_is_admissions_own_answer_on_a_complete_registry() {
             pinned_explicit: None,
             parent: None,
             purpose: None,
+            control: "unmanaged".to_owned(),
+            departing: false,
+            counting: false,
+            recorded_parent: None,
+            finished: None,
         })
         .collect();
     let bindings = [

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::agent::{self, AgentApi, AgentError, DrainOptions, QueueResult, Target};
+use crate::agent::{self, AgentApi, AgentError, DrainOptions, QueueResult, SendKind, Target};
 use crate::client::{
     muse_editor_rows_empty, muse_model_answers, muse_startup_metadata, muse_trailing_model_answer,
     muse_trust_prompt, muse_verified_pane_status, muse_verified_process_editor_draft,
@@ -43,6 +43,7 @@ mod chat_skill_links;
 mod cloud;
 pub(crate) use cloud::pane_views_session;
 mod control;
+mod coordination;
 mod direct_reports;
 mod headless;
 mod idle_rows;
@@ -74,6 +75,19 @@ pub(crate) use control::{
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
 pub(crate) use control::{HeadlessViewerProof, ViewerEnsureError, ViewerRecreation};
+pub(crate) use coordination::{
+    queue_phase_scan, Finished, FinishedTransaction, QueuePhase, QueuePhaseScan,
+};
+pub use coordination::{render_org_audit, EdgesOff};
+#[cfg(test)]
+pub(crate) use coordination::{
+    test_effective_tree, test_rehome_destination, ManagerRole, Parked, RoleRoot, TestControlNode,
+    TestEdge, TestRehomeDestination, Unowned, MANAGER_ROLE_SCHEMA, PARKED_SCHEMA, UNOWNED_SCHEMA,
+};
+/// The watcher's test probe builds stamp outcomes from these rows;
+/// production reads them inside `coordination` alone.
+#[cfg(test)]
+pub(crate) use coordination::{write_departure, RehomedReport};
 pub(crate) use headless::slot_manager_for_record;
 pub use headless::{
     headless_refusal, HeadlessApprovals, HeadlessStart, TakeoverOptions, TurnoverOptions,
@@ -3264,15 +3278,16 @@ struct DeadAdoptionSnapshot {
     directory_identity: (u64, u64),
 }
 
-/// A dead-record stop whose exact-byte and death guards all stood,
-/// with the archive it will publish into. The retirement and a
-/// handover's preflight ask the same guards, so a stop that can't
-/// run refuses before the designation moves (#3328 review).
+/// A dead-record stop whose exact-byte and death guards all stood.
+/// The guards check a free archive without creating one, and the
+/// route creates and rechecks its own destination, so no
+/// destination rides along here. The retirement and a handover's
+/// preflight ask the same guards, so a stop that can't run refuses
+/// before the designation moves (#3328 review).
 struct DeadRecordStop<'a> {
     expected_token: &'a str,
     expected_hash: &'a str,
     initial: DeadAdoptionSnapshot,
-    destination: PathBuf,
 }
 
 // The legacy-adoption form, which also captures the dead pane's
@@ -3284,7 +3299,6 @@ struct LegacyAdoptionStop<'a> {
     current: LegacyRecordSnapshot,
     before: DeadPaneProof,
     text: String,
-    destination: PathBuf,
 }
 
 #[derive(Debug)]
@@ -6136,29 +6150,10 @@ pub const MISROUTE_NOTE: &str =
     "Ignore the previous message: it was sent to the wrong agent by agentctl.";
 const NOTE_HARNESSES: [&str; 3] = ["claude", "codex", "muse"];
 
-/// The doctor finding for a backend refusal naming a closed workspace, tab, or pane.
+/// The doctor finding for a backend refusal naming a closed workspace, tab, or pane,
+/// by the client's one spelling of it.
 fn missing_target(error: &impl std::fmt::Display) -> Option<&'static str> {
-    let detail = error.to_string();
-    if let Some(code) = crate::client::herdr_error_code(&detail) {
-        return match code.as_str() {
-            "workspace_not_found" => Some("workspace-missing"),
-            "tab_not_found" => Some("tab-missing"),
-            "pane_not_found" => Some("pane-missing"),
-            _ => None,
-        };
-    }
-    // The tmux backend's own not-found spellings, from its pane census and
-    // session/window lookups.
-    if detail.contains("tmux pane ") && detail.contains("not found") {
-        return Some("pane-missing");
-    }
-    if detail.contains("tmux window ") && detail.contains("not found") {
-        return Some("tab-missing");
-    }
-    if detail.contains("tmux session ") && detail.contains("not found") {
-        return Some("workspace-missing");
-    }
-    None
+    crate::client::missing_target(&error.to_string())
 }
 
 /// How often `text` shows in the scrollback `screen`, compared as read-back compares it:
@@ -9900,7 +9895,9 @@ impl Default for StartOptions {
             brief: None,
             purpose: None,
             startup_timeout: Duration::from_secs(30),
-            delivery: DrainOptions::default(),
+            // These controls deliver the initial task, which is a
+            // brief however the caller built the options.
+            delivery: DrainOptions::of_kind(SendKind::Brief),
             cloud: None,
             slot: None,
             record_edges: true,
@@ -9956,6 +9953,195 @@ pub struct StopOptions {
     pub keep_slot: bool,
 }
 
+/// What one stop route proved it did, threaded through
+/// `stop_with_options_inner` because only the route knows.
+///
+/// `irreversible` covers a halted cloud session, a closed pane, a
+/// stopped wrapper, and an ambiguous publication. A route sets it
+/// before an act whose failure can't prove the act didn't happen (a
+/// halt or a pane close that errors), since keeping a departure
+/// marker is always safe — the repeat converges and a cancel reaches
+/// it — while removing one for a lane that really left would make
+/// that lane eligible to hold reports again. `published` is the
+/// pinned-publication answer, ambiguous outcomes included; a proved
+/// rollback clears it inside the publication helper, so it never
+/// rides out on a clean refusal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StopRouteOutcome {
+    pub(super) irreversible: bool,
+    pub(super) published: bool,
+}
+
+impl StopRouteOutcome {
+    /// The route crossed, or may have crossed, an irreversible act.
+    pub(super) fn crossed(&mut self) {
+        self.irreversible = true;
+    }
+
+    /// Fold a pinned publication's answer in. A publication the
+    /// helper couldn't prove rolled back is irreversible either way.
+    pub(super) fn publication(&mut self, published: bool) {
+        if published {
+            self.published = true;
+            self.irreversible = true;
+        }
+    }
+}
+
+/// One live departure preparation, with the nonce this attempt owns.
+/// The already-archived repeat writes no marker, so it never builds
+/// one of these.
+#[derive(Clone, Debug)]
+pub(super) struct PreparedDeparture {
+    /// The lane's canonical name, which the reproof locks exactly.
+    /// Preparation answers no name of its own, and a kept alias would
+    /// name a different lifecycle lock and no record at all.
+    pub(super) name: String,
+    pub(super) preparation: coordination::DeparturePreparation,
+    pub(super) nonce: String,
+}
+
+impl PreparedDeparture {
+    pub(super) fn new(name: &str, preparation: coordination::DeparturePreparation) -> Result<Self> {
+        let nonce = preparation.nonce.clone().ok_or_else(|| {
+            fail("a live departure preparation wrote no marker; refusing to continue unmarked")
+        })?;
+        Ok(Self {
+            name: name.to_owned(),
+            preparation,
+            nonce,
+        })
+    }
+}
+
+/// Whether the record under a route's locks is still the generation
+/// preparation judged, with this attempt's marker still standing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepartureBinding {
+    Bound,
+    /// A same-name replacement or a revive won the gap.
+    Replaced,
+    /// A cancel in the gap cleared the marker.
+    Cancelled,
+}
+
+fn departure_binding(
+    prepared_token: &str,
+    current_token: &str,
+    nonce_standing: bool,
+) -> DepartureBinding {
+    if current_token != prepared_token {
+        DepartureBinding::Replaced
+    } else if !nonce_standing {
+        DepartureBinding::Cancelled
+    } else {
+        DepartureBinding::Bound
+    }
+}
+
+/// What a finished attempt does with departure markers, decided from
+/// the record the wrapper reproved and the route's own outcome.
+///
+/// An absent record or a different token clears every marker for the
+/// prepared token, a slot removal that failed after a clean archival
+/// included, since the record it would have departed is gone either
+/// way. The same token after an irreversible act keeps its markers,
+/// and the repeat converges. The same token after a clean refusal
+/// removes only this attempt's nonce, which is what lets two
+/// concurrent stops of one lane, and a slow removal beside a
+/// successor's fresh marker, stay out of each other's way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepartureReconciliation {
+    ClearToken,
+    Keep,
+    RemoveOwn,
+}
+
+fn reconcile_departure(
+    current_token: Option<&str>,
+    prepared_token: &str,
+    outcome: StopRouteOutcome,
+) -> DepartureReconciliation {
+    match current_token {
+        None => DepartureReconciliation::ClearToken,
+        Some(token) if token != prepared_token => DepartureReconciliation::ClearToken,
+        Some(_) if outcome.irreversible || outcome.published => DepartureReconciliation::Keep,
+        Some(_) => DepartureReconciliation::RemoveOwn,
+    }
+}
+
+/// The reports a preparation already moved, in words an error can
+/// carry. `None` when it moved none and named nothing unreadable, so
+/// an ordinary refusal keeps its exact wording.
+fn departure_moved_note(preparation: &coordination::DeparturePreparation) -> Option<String> {
+    if preparation.reports.is_empty()
+        && preparation.unreadable.is_empty()
+        && preparation.warnings.is_empty()
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !preparation.reports.is_empty() {
+        parts.push(format!(
+            "departure preparation already moved {}",
+            preparation
+                .reports
+                .iter()
+                .map(|report| match &report.destination {
+                    Some(destination) => format!("{} to {destination}", report.name),
+                    None => format!("{} to the unowned marker", report.name),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !preparation.unreadable.is_empty() {
+        parts.push(format!(
+            "it couldn't judge {}",
+            preparation.unreadable.join(", ")
+        ));
+    }
+    parts.extend(preparation.warnings.iter().cloned());
+    Some(parts.join("; "))
+}
+
+/// The departure facts a stop document carries, when preparation did
+/// or found anything worth naming.
+fn departure_document(
+    preparation: &coordination::DeparturePreparation,
+    markers: &str,
+) -> Option<Value> {
+    if preparation.reports.is_empty()
+        && preparation.warnings.is_empty()
+        && preparation.unreadable.is_empty()
+        && markers != "kept"
+    {
+        return None;
+    }
+    Some(json!({
+        "reports": preparation.reports.iter().map(|report| json!({
+            "name": report.name, "destination": report.destination,
+        })).collect::<Vec<_>>(),
+        "warnings": preparation.warnings,
+        "unreadable": preparation.unreadable,
+        "markers": markers,
+    }))
+}
+
+/// `error` with a departure note appended, keeping its typed class
+/// where the class carries words. A client error keeps its own exit
+/// and wording, since flattening it would lose both.
+fn with_departure_note(error: AgentError, note: Option<String>) -> AgentError {
+    let Some(note) = note else { return error };
+    let join = |message: String| format!("{message}; {note}");
+    match error {
+        AgentError::Delivery(message) => AgentError::Delivery(join(message)),
+        AgentError::Refused(message) => AgentError::Refused(join(message)),
+        AgentError::UnknownAgent(message) => AgentError::UnknownAgent(join(message)),
+        other => other,
+    }
+}
+
 /// Non-reversible marker for a record token in printed output (#2743): the
 /// first 12 lowercase hex digits of the token's SHA-256, prefixed so a reader
 /// knows it is a marker and not a value. 48 bits distinguish generations of
@@ -9999,6 +10185,48 @@ fn check_send_generation(record: &AgentRecord, expected_token: Option<&str>) -> 
         )));
     }
     Ok(())
+}
+
+/// Whether this send newly queued or delivered real work, which is
+/// the only thing that clears a finished stamp in the send path.
+///
+/// Work-bearing is the queue schema's one set. Notices, charters,
+/// status requests, restart notices and raw commands aren't work,
+/// and neither is a copy this send didn't create: a duplicate ID
+/// answers the existing prompt's state, a cancelled copy was set
+/// aside untyped, and a reclassified filing was typed by an earlier
+/// drain. The explicit kind is what lets the send path say so
+/// without reading its own message ID back, and `existed_before`,
+/// read under the lifecycle lock before anything queued, is what
+/// separates a new prompt from an answer about an old one. A prompt
+/// still queued after a readiness refusal counts, since a later
+/// drain types it, and so does one that may have been typed. A
+/// vanished or set-aside prompt doesn't, because no drain types it
+/// and the lane got no work from this send.
+fn send_newly_landed(kind: SendKind, existed_before: bool, result: &Result<QueueResult>) -> bool {
+    if !kind.work_bearing() || existed_before {
+        return false;
+    }
+    match result {
+        Ok(result) => {
+            let own = &result.message_id;
+            !own.is_empty()
+                && !result.cancelled.contains(own)
+                && (result.delivered.contains(own)
+                    || result.pending.contains(own)
+                    || result.quarantined.contains(own))
+        }
+        Err(AgentError::Pending(message)) => message.still_queued,
+        Err(AgentError::PossiblySubmitted(_)) => true,
+        Err(_) => false,
+    }
+}
+
+/// Whether `queue` already holds `message_id` in any state. A queue
+/// that can't be read proves no duplicate, and the enqueue itself
+/// refuses a real one under its own lock.
+fn queue_id_existed(queue: &Path, message_id: Option<&str>) -> bool {
+    message_id.is_some_and(|id| matches!(agent::existing_id(queue, id), Ok(Some(_))))
 }
 
 /// A directory or file name as it may be shown: token-shaped segments
@@ -10859,7 +11087,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Some(&notice_id),
             true,
             &agent_queue::fsio::Blocking,
-            |id| agent_queue::queue::plain_item(id, &text),
+            |id| {
+                let mut item = agent_queue::queue::plain_item(id, &text);
+                agent_queue::schema::stamp_send_kind(&mut item, SendKind::BridgeNotice);
+                item
+            },
         );
     }
 
@@ -11224,6 +11456,23 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             != Some(&recorded)
         {
             return false;
+        }
+        // A pinned lane keeps the anchors its journal or stop
+        // judged. This runs inside sends and watch passes, so the
+        // skip is a warning beside the pass rather than its failure.
+        match self.record_write_pin(&record.name, &record.token) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                eprintln!("agentctl: warning: session re-pin skipped, because {reason}");
+                return false;
+            }
+            Err(error) => {
+                eprintln!(
+                    "agentctl: warning: session re-pin of {agent_name:?} skipped, \
+                     because its record pins can't be read: {error}"
+                );
+                return false;
+            }
         }
         self.anchor(agent_name, true, Some(&recorded)).is_ok()
     }
@@ -11927,38 +12176,370 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         Ok(())
     }
 
-    fn save(&self, record: &AgentRecord) -> Result<()> {
-        // The v2-set stamp follows the override on every spec build
-        // (#2558): one place, so revive, refresh, anchor and restart
-        // cannot lose it. A slotted headless lane still carrying the
-        // unslotted wrapper schema takes its stamp here too (#3328
-        // review), so a lane started before the stamp stops being
-        // readable by a build that would run it unboxed at its first
-        // write under a current one, whatever path writes it.
-        let stamped;
-        let record = if record.launch_spec.is_some() || headless::headless_spec_needs_stamp(record)
+    /// Why a non-owner route may not rewrite `name`'s record right
+    /// now, or `None` when nothing pins it.
+    ///
+    /// A pending revive, rename, or restart journal reserves the
+    /// name (both names of a rename or a replace included, through
+    /// `pending_journal_names`) and pins exact record bytes by
+    /// digest, so a rewrite makes completion refuse bytes it can
+    /// no longer prove. A departure marker pins only the exact
+    /// current `token`: a successor generation answers to an older
+    /// token through its former tokens, and it must not depart for
+    /// ever, so an old token's marker pins nobody here and an empty
+    /// token asks about journals alone.
+    ///
+    /// Malformed departure markers and unreadable journals are
+    /// `Err`, not a pin, because neither can be told from a pin on
+    /// this very record and a named command should say which file
+    /// stopped it. [`Self::save_skipping_pinned`] turns that error
+    /// into a reported skip, so an automatic pass still judges the
+    /// rest of the registry either way.
+    fn record_write_pin(&self, name: &str, token: &str) -> Result<Option<String>> {
+        let departures = coordination::read_departures(&self.registry);
+        departures.require_clean()?;
+        if let Some(reason) = self.journal_write_pin(name)? {
+            return Ok(Some(reason));
+        }
+        Ok(departures.names_current_token(token).then(|| {
+            format!(
+                "{name:?} is departing under a departure marker for its current token, \
+                 so its record is the one a stop route pinned; let the departure settle \
+                 first (rerun its stop, or clear the marker with \
+                 `agentctl org departure cancel {name}`)"
+            )
+        }))
+    }
+
+    /// The journal half of [`Self::record_write_pin`], naming each
+    /// kind that reserves `name` and the rerun that finishes it.
+    /// Stop and stale retirement ask this half alone: a departure
+    /// marker is their own work, and a repeat has to converge it.
+    fn journal_write_pin(&self, name: &str) -> Result<Option<String>> {
+        if !self.pending_journal_names()?.contains(name) {
+            return Ok(None);
+        }
+        // The shared set said a journal stands; the kinds say which
+        // rerun finishes it. These reads run only for a pinned
+        // lane, so an ordinary save reads the journals once.
+        let mut reasons = Vec::new();
+        if revive::journals(&self.registry)?
+            .iter()
+            .any(|journal| journal.name == name)
         {
-            let mut clone = record.clone();
-            headless::stamp_headless_spec(&mut clone);
-            if let Some(spec) = clone
-                .launch_spec
-                .as_mut()
-                .and_then(|spec| spec.as_object_mut())
-            {
-                spec.insert(
-                    "schema".to_owned(),
-                    Value::String(if clone.args_override.is_some() {
-                        launch_spec::SCHEMA_SET.to_owned()
-                    } else {
-                        launch_spec::SCHEMA.to_owned()
-                    }),
-                );
+            reasons.push(format!(
+                "{name:?} carries a pending revive journal, which pins its exact record \
+                 bytes; rerun `agentctl revive {name}` to finish it first, because \
+                 rewriting the record would make completion refuse bytes it can no \
+                 longer prove"
+            ));
+        }
+        for journal in self.rename_journals()? {
+            if journal.names(&[name]) {
+                reasons.push(format!(
+                    "{name:?} carries a pending rename journal ('{}' to '{}'), which pins \
+                     its exact record bytes; rerun `agentctl rename {} {}` to finish it \
+                     first, because rewriting the record would make completion refuse \
+                     bytes it can no longer prove",
+                    journal.old, journal.new, journal.old, journal.new
+                ));
             }
-            stamped = clone;
-            &stamped
+        }
+        if self.restart_journal_names()?.contains(name) {
+            reasons.push(format!(
+                "{name:?} carries a pending restart journal (an interrupted restart, \
+                 harness switch, or replace), which pins its exact record bytes; rerun \
+                 that restart, switch, or replace with the same flags to finish it \
+                 first, because rewriting the record would make completion refuse \
+                 bytes it can no longer prove"
+            ));
+        }
+        // A journal that finished between the shared read and these
+        // ones leaves no kind to name. The shared read still saw a
+        // pin, so this write refuses rather than racing the finish.
+        Ok(Some(if reasons.is_empty() {
+            format!(
+                "{name:?} carries a pending revive, rename, or restart journal, which \
+                 pins its exact record bytes; finish that journal first"
+            )
         } else {
-            record
-        };
+            reasons.join("; also ")
+        }))
+    }
+
+    /// Refuse `what` while a journal reserves `name`, for a route
+    /// that owns a departure of its own (stop) and so can't ask
+    /// [`Self::record_write_pin`] whole.
+    fn refuse_journal_pin(&self, what: &str, name: &str) -> Result<()> {
+        match self.journal_write_pin(name)? {
+            Some(reason) => Err(refused(format!(
+                "{what} refused: {reason}; nothing was changed"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuse `what` while a journal this route doesn't own
+    /// reserves any of `names`.
+    ///
+    /// Ownership is exact, and that's the whole point. The routes
+    /// that own a journal used to reach for booleans and loose
+    /// readers instead: `refuse_switch_journal` parsed what it
+    /// could, took the first match, and compared harnesses, so an
+    /// ordinary `exiting` journal, a same-harness `handoff` owing
+    /// slot and rename work, a malformed document, and a second
+    /// journal beside the first all walked through it. This reads
+    /// the three strict readers, malformed documents included,
+    /// skips exactly the restart journal at `own_restart` and
+    /// exactly the revive journal for `own_revive` (the strict
+    /// reader refuses two revive journals for one name, so the
+    /// name names it whole), and exactly the rename journal whose
+    /// token `own_rename` names (its parser pins it to that token's
+    /// file), and refuses everything else. Only a rename rerun
+    /// owns a rename journal; every other route passes `None`.
+    ///
+    /// The check binds only under the locks that exclude the other
+    /// claimants, which is why each route calls it inside the lock
+    /// set it already takes at its binding moment. A dry plan
+    /// calls it without locks as a snapshot, which is all a plan
+    /// can promise.
+    fn refuse_stranger_journals(
+        &self,
+        what: &str,
+        names: &[&str],
+        own_restart: Option<&Path>,
+        own_revive: Option<&str>,
+        own_rename: Option<&str>,
+    ) -> Result<()> {
+        let mut reasons = Vec::new();
+        for journal in revive::journals(&self.registry)? {
+            if names.contains(&journal.name.as_str()) && own_revive != Some(journal.name.as_str()) {
+                reasons.push(format!(
+                    "{:?} carries a pending revive journal, which pins its exact record \
+                     bytes; rerun `agentctl revive {}` to finish it first",
+                    journal.name, journal.name
+                ));
+            }
+        }
+        for journal in self.rename_journals()? {
+            if own_rename == Some(journal.token.as_str()) {
+                continue;
+            }
+            if journal.names(names) {
+                reasons.push(format!(
+                    "a pending rename journal ('{}' to '{}') reserves a name this route \
+                     needs and pins its exact record bytes; rerun `agentctl rename {} {}` \
+                     to finish it first",
+                    journal.old, journal.new, journal.old, journal.new
+                ));
+            }
+        }
+        for journal in self.restart_journals()? {
+            if own_restart == Some(journal.path.as_path()) {
+                continue;
+            }
+            if let Some(name) = names.iter().find(|name| journal.names.contains(**name)) {
+                reasons.push(format!(
+                    "agent '{name}' has an {} in its {} phase, which this route doesn't \
+                     own and which pins its exact record bytes; rerun that restart, \
+                     switch, or replace with the same flags to finish it first",
+                    journal.operation, journal.phase
+                ));
+            }
+        }
+        if reasons.is_empty() {
+            Ok(())
+        } else {
+            Err(refused(format!(
+                "{what} refused: {}; nothing was changed",
+                reasons.join("; also ")
+            )))
+        }
+    }
+
+    /// Refuse `what` while a departure marker pins `name`'s exact
+    /// current token, malformed markers failing closed. Which
+    /// routes call this is a judgement per route, stated beside
+    /// each caller: bringing a lane back from dead supersedes its
+    /// departure, where keeping a live lane alive beside one
+    /// would relaunch a lane whose span already moved and say
+    /// nothing about it.
+    fn refuse_departure_pin(&self, what: &str, name: &str, token: &str) -> Result<()> {
+        let departures = coordination::read_departures(&self.registry);
+        departures.require_clean()?;
+        if departures.names_current_token(token) {
+            return Err(refused(format!(
+                "{what} refused: {name:?} is departing under a departure marker for its \
+                 current token, so a stop route already moved its reports and owns its \
+                 record; let the departure settle first (rerun its stop, or clear the \
+                 marker with `agentctl org departure cancel {name}`); nothing was changed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether a handoff journal is the only pin on `name`: no
+    /// revive or rename journal, no departure for `token`, and
+    /// every restart journal reserving the name stands in
+    /// `handoff`, with at least one standing. Malformed markers
+    /// and unreadable journals stay `Err`, as they do for
+    /// [`Self::record_write_pin`].
+    ///
+    /// This is the one pin `resume` may write beside, and the
+    /// narrowness is the point. By `handoff` the revive has
+    /// published the live harness and the journal owes only work
+    /// beside it — a slot rebind, a notice, a rename — none of
+    /// which judges the live record by digest, so clearing
+    /// `paused` can't make completion refuse bytes it pinned.
+    /// Every earlier phase still builds or exits from the record,
+    /// and a revive, rename, or departure pins exact bytes, so
+    /// none of those qualifies however small the write looks.
+    fn only_handoff_pin(&self, name: &str, token: &str) -> Result<bool> {
+        let departures = coordination::read_departures(&self.registry);
+        departures.require_clean()?;
+        if departures.names_current_token(token)
+            || revive::journals(&self.registry)?
+                .iter()
+                .any(|journal| journal.name == name)
+            || self
+                .rename_journals()?
+                .iter()
+                .any(|journal| journal.names(&[name]))
+        {
+            return Ok(false);
+        }
+        let reserving: Vec<_> = self
+            .restart_journals()?
+            .into_iter()
+            .filter(|journal| journal.names.contains(name))
+            .collect();
+        Ok(!reserving.is_empty() && reserving.iter().all(|journal| journal.phase == "handoff"))
+    }
+
+    /// Refuse creating `name` while a journal reserves it, before
+    /// any side effect. A replace's `new_name`, a rename's new
+    /// name, and a revive journal's name are all names a standing
+    /// operation already built its target around, and a fresh lane
+    /// taking one would leave that operation finishing over the
+    /// wrong record. Malformed markers and unreadable journals
+    /// fail closed here too, adopt included, and the recovery
+    /// adopt usually is doesn't earn an exception. A new token
+    /// can't break a departure's digest, but adopt still writes
+    /// an edge and identity claims into a tree nobody can judge
+    /// while a corrupt marker stands — the marker may pin the
+    /// very caller the edge names — and the refusal already
+    /// names the operator action that clears it. The guarded
+    /// first save would refuse them anyway, so naming them now
+    /// costs no pane. Both editions refuse here.
+    fn refuse_reserved_name(&self, name: &str, what: &str) -> Result<()> {
+        match self.record_write_pin(name, "")? {
+            Some(reason) => Err(refused(format!(
+                "{what} refused: the name is reserved, because {reason}; \
+                 nothing was created"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Write `record`, refusing while a journal or a departure
+    /// pins it. This guarded form is the default for every route
+    /// that doesn't own the pin, which is nearly all of them: the
+    /// pin used to live at call sites, and automatic writers —
+    /// a watcher's session follow, a bridge's session bind, a
+    /// cloud send persisting an endpoint — walked past call sites
+    /// their authors never wrote, breaking the exact bytes a
+    /// departing lane's digest pinned.
+    ///
+    /// The check binds only while the writer holds the lane's
+    /// lifecycle lock, which is the lock every journal owner and
+    /// every departure preparation takes before it writes a pin.
+    /// The one writer that holds no such lock is a wrapper
+    /// launch's effort or mask save, which can't take it before
+    /// `headless.lock` without deadlocking its launcher; it still
+    /// refuses a pin that stands when it asks, but a pin written
+    /// between its check and its write isn't excluded. That
+    /// window is the routes' to close with the lock, not this
+    /// function's to hide by taking one it can't rank.
+    fn save(&self, record: &AgentRecord) -> Result<()> {
+        match self.record_write_pin(&record.name, &record.token)? {
+            Some(reason) => Err(refused(format!(
+                "record write refused: {reason}; nothing was changed"
+            ))),
+            None => self.save_as_owner(record),
+        }
+    }
+
+    /// Write `record` for an automatic pass: `Ok(Some(reason))`
+    /// when a pin (or a marker or journal nobody can read) meant
+    /// nothing was written, `Ok(None)` when the record landed, and
+    /// `Err` only for a real write failure. The caller reports the
+    /// reason where its pass reports things, so one pinned lane
+    /// never stops the pass judging the rest and never goes
+    /// unmentioned either.
+    fn save_skipping_pinned(&self, record: &AgentRecord) -> Result<Option<String>> {
+        match self.record_write_pin(&record.name, &record.token) {
+            Ok(Some(reason)) => Ok(Some(reason)),
+            // An unreadable pin source fails closed for this lane
+            // exactly as a standing pin does; it just isn't a
+            // reason to abandon the neighbouring lanes.
+            Err(error) => Ok(Some(error.to_string())),
+            Ok(None) => self.save_as_owner(record).map(|()| None),
+        }
+    }
+
+    /// Write `record` with no pin check, for the route that owns
+    /// the pin standing over it: revive, rename, restart, stop,
+    /// and departure preparation or settlement, each after it has
+    /// fenced the journals it doesn't own. A route that merely
+    /// runs near a journal isn't its owner and stays with
+    /// [`Self::save`]; a cloud restart and a same-pane restart,
+    /// which write no journal of their own, check the pin before
+    /// anything ends and save guarded for exactly that reason.
+    fn save_as_owner(&self, record: &AgentRecord) -> Result<()> {
+        self.write_record(record)
+    }
+
+    /// `record` with its launch stamps settled, borrowed whole
+    /// when nothing needs one.
+    ///
+    /// The v2-set stamp follows the override on every spec build
+    /// (#2558): one place, so revive, refresh, anchor and restart
+    /// cannot lose it. A slotted headless lane still carrying the
+    /// unslotted wrapper schema takes its stamp here too (#3328
+    /// review), so a lane started before the stamp stops being
+    /// readable by a build that would run it unboxed at its first
+    /// write under a current one, whatever path writes it. The
+    /// archived revive is such a path and no save form names its
+    /// directory, which is why the stamp stands apart from the
+    /// writer below rather than inside it.
+    fn stamped_record(record: &AgentRecord) -> std::borrow::Cow<'_, AgentRecord> {
+        if record.launch_spec.is_none() && !headless::headless_spec_needs_stamp(record) {
+            return std::borrow::Cow::Borrowed(record);
+        }
+        let mut clone = record.clone();
+        headless::stamp_headless_spec(&mut clone);
+        if let Some(spec) = clone
+            .launch_spec
+            .as_mut()
+            .and_then(|spec| spec.as_object_mut())
+        {
+            spec.insert(
+                "schema".to_owned(),
+                Value::String(if clone.args_override.is_some() {
+                    launch_spec::SCHEMA_SET.to_owned()
+                } else {
+                    launch_spec::SCHEMA.to_owned()
+                }),
+            );
+        }
+        std::borrow::Cow::Owned(clone)
+    }
+
+    /// The one record writer both save forms share: the launch
+    /// stamp, a staged revive directory, and the live record.
+    fn write_record(&self, record: &AgentRecord) -> Result<()> {
+        let stamped = Self::stamped_record(record);
+        let record = &*stamped;
         if let Some(storage) = record.storage_directory.as_ref() {
             let pinned = revive::pin_directory(&storage.path, &record.name)?;
             if (pinned.device, pinned.inode) != (storage.device, storage.inode) {
@@ -12482,6 +13063,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         let _identity_lock = self.identity_lock()?;
         let mut record = self.load(agent_name)?;
+        self.refuse_pinned_record("anchor", &record)?;
         // Anchors live only in flat schema-1 records, so a nested row is rewritten in that form.
         let migrated_from = record.migrate_nested_to_flat();
         if matches!(record.adapter.as_str(), "herdr-pane" | "herdr-relay") {
@@ -12914,6 +13496,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let _lock = self.lock(agent_name)?;
         let _identity_lock = self.identity_lock()?;
         let mut record = self.load(agent_name)?;
+        // The queue rebinds before the record saves, so a pin has
+        // to refuse here rather than at the save.
+        self.refuse_pinned_record("anchor new conversation", &record)?;
         // The target the queue was bound to, before a nested row's migration can change it.
         let old_target = record.target();
         let migrated_from = record.migrate_nested_to_flat();
@@ -13248,9 +13833,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         name(agent_name)?;
         let _lock = self.lock(agent_name)?;
         let _identity_lock = self.identity_lock()?;
-        self.refuse_pending_revive(&[agent_name])?;
-        self.refuse_pending_rename(&[agent_name])?;
         let record = self.load(agent_name)?;
+        self.refuse_pinned_record("promote", &record)?;
         if expected_token.is_some_and(|token| !token_matches(token, &record.token)) {
             return Err(fail(format!(
                 "agent {agent_name:?} was replaced before this operation"
@@ -13392,7 +13976,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Rename a live agent: registry entry, Herdr agent name and tab label together.
     pub fn rename(&self, old: &str, new: &str) -> Result<Value> {
-        self.rename_inner(old, new, None, RenameBindings::Refuse, &[])
+        self.rename_inner(old, new, None, RenameBindings::Refuse, &[], None)
     }
 
     /// Rename, keeping `old` as an alias of the agent for `keep_alias`
@@ -13404,7 +13988,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         keep_alias: Option<&str>,
     ) -> Result<Value> {
         let seconds = keep_alias.map(parse_alias_duration).transpose()?;
-        self.rename_inner(old, new, seconds, RenameBindings::Refuse, &[])
+        self.rename_inner(old, new, seconds, RenameBindings::Refuse, &[], None)
     }
 
     /// Rename with a chat-binding action (#2818
@@ -13422,7 +14006,36 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         bridge_states: &[PathBuf],
     ) -> Result<Value> {
         let seconds = keep_alias.map(parse_alias_duration).transpose()?;
-        self.rename_inner(old, new, seconds, bindings, bridge_states)
+        self.rename_inner(old, new, seconds, bindings, bridge_states, None)
+    }
+
+    /// The rename a replace owes its own handoff. The replace
+    /// journal reserves both names for exactly this move, so the
+    /// ordinary fence would leave the rename owed for ever; this
+    /// form owns exactly the restart journal at `own_restart` and
+    /// still refuses a revive journal, a second restart journal,
+    /// or a departure, which no replace owns. Only the replace
+    /// route that proved its journal may call it, and the path by
+    /// then is the handoff journal under the live token: the path
+    /// moves, but the operation knows where it moved to.
+    pub(super) fn rename_with_bindings_for_replace(
+        &self,
+        old: &str,
+        new: &str,
+        keep_alias: Option<&str>,
+        bindings: RenameBindings,
+        bridge_states: &[PathBuf],
+        own_restart: &Path,
+    ) -> Result<Value> {
+        let seconds = keep_alias.map(parse_alias_duration).transpose()?;
+        self.rename_inner(
+            old,
+            new,
+            seconds,
+            bindings,
+            bridge_states,
+            Some(own_restart),
+        )
     }
 
     fn rename_inner(
@@ -13432,9 +14045,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         keep_alias_seconds: Option<f64>,
         bindings: RenameBindings,
         bridge_states: &[PathBuf],
+        own_restart: Option<&Path>,
     ) -> Result<Value> {
-        let mut result =
-            self.rename_record(old, new, keep_alias_seconds, bindings, bridge_states)?;
+        let mut result = self.rename_record(
+            old,
+            new,
+            keep_alias_seconds,
+            bindings,
+            bridge_states,
+            own_restart,
+        )?;
         // The designation follows the agent by token whatever its name; this keeps the name it
         // records readable.
         if let Err(error) = self.follow_rename(new) {
@@ -13657,8 +14277,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         keep_alias_seconds: Option<f64>,
         bindings: RenameBindings,
         bridge_states: &[PathBuf],
+        own_restart: Option<&Path>,
     ) -> Result<Value> {
-        self.refuse_pending_revive(&[old, new])?;
         name(old)?;
         name(new)?;
         if old == new {
@@ -13670,9 +14290,25 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // scan through completion, so no bind can land unscanned.
         let _binding_lock = chat_binding_lock(&self.registry)?;
         let (first, second) = if old < new { (old, new) } else { (new, old) };
-        let _first = self.lock(first)?;
-        let _second = self.lock(second)?;
+        // Exact locks, as every sorted set needs: a live alias from
+        // one name to the other would otherwise resolve both to one
+        // ranked flock and wait on itself. The alias checks below
+        // refuse or prune what the locks didn't resolve.
+        let _first = self.lock_exact(first)?;
+        let _second = self.lock_exact(second)?;
         let _identity_lock = self.identity_lock()?;
+        if let Some(own) = own_restart {
+            if !self
+                .restart_journals()?
+                .iter()
+                .any(|journal| journal.path == own)
+            {
+                return Err(fail(
+                    "the restart journal this rename claimed to own isn't standing; \
+                     nothing was renamed",
+                ));
+            }
+        }
         let pending: Vec<RenameJournal> = self
             .rename_journals()?
             .into_iter()
@@ -13703,6 +14339,21 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     found.old, found.new, found.old, found.new, flag
                 )));
             }
+            // This rerun owns its rename journal, and a handoff
+            // rename owns its replace journal too. Nothing else: a
+            // revive journal, a second restart journal, or a
+            // departure that landed beside either refuses here,
+            // because finishing the rename would move the record
+            // out from under that route without saying anything
+            // superseded it.
+            self.refuse_stranger_journals(
+                "rename",
+                &[old, new],
+                own_restart,
+                None,
+                Some(found.token.as_str()),
+            )?;
+            self.refuse_departure_pin("rename", old, &found.token)?;
             return self.finish_rename(found, true, bridge_states);
         }
         // Renaming through an alias would move the wrong record: name the
@@ -13722,6 +14373,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         self.refuse_live_alias(new)?;
         let record = self.load(old)?;
+        // A restart journal or a departure owns this lane's bytes
+        // and its name, and the new name may be a replace's target
+        // or another journal's. One pair of checks serves both
+        // owners, under the locks: the old boolean skipped every
+        // restart journal for a handoff rename, and its revive
+        // check ran before any lock stood.
+        self.refuse_stranger_journals("rename", &[old, new], own_restart, None, None)?;
+        self.refuse_departure_pin("rename", old, &record.token)?;
         record.refuse_nested_rename()?;
         // A Muse pane (#3137) anchors on its pinned custom process
         // rather than a native harness identity, and Herdr holds no agent
@@ -13816,8 +14475,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .collect()
             }),
         };
-        let _queue_locks = self.queue_locks(old)?;
-        let _pane_lock = self.pane_lock(&pane)?;
+        let queue_locks = self.queue_locks(old)?;
+        let pane_lock = self.pane_lock(&pane)?;
         self.checked(&record)?;
         self.workspace_client(&record)
             .verify_recipient(&pane, true)?;
@@ -13844,7 +14503,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
         }
         self.write_rename_journal(&journal)?;
-        self.complete_rename(&journal, old, record, false, Some(&scan), bridge_states)
+        self.complete_rename(
+            &journal,
+            old,
+            record,
+            false,
+            Some(&scan),
+            bridge_states,
+            queue_locks,
+            pane_lock,
+        )
     }
 
     /// Complete a journalled rename after a crash, refusing any state it did not create.
@@ -13894,12 +14562,22 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             ))
         })?;
         record.validate_loaded(&path, raw_name)?;
-        let _queue_locks = self.queue_locks(current)?;
-        let _pane_lock = self.pane_lock(&journal.pane_id)?;
-        self.complete_rename(journal, current, record, recovered, None, bridge_states)
+        let queue_locks = self.queue_locks(current)?;
+        let pane_lock = self.pane_lock(&journal.pane_id)?;
+        self.complete_rename(
+            journal,
+            current,
+            record,
+            recovered,
+            None,
+            bridge_states,
+            queue_locks,
+            pane_lock,
+        )
     }
 
     /// Run the remaining rename steps; every step checks its own state first.
+    #[allow(clippy::too_many_arguments)]
     fn complete_rename(
         &self,
         journal: &RenameJournal,
@@ -13908,6 +14586,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         recovered: bool,
         fresh_scan: Option<&BindingScan>,
         bridge_states: &[PathBuf],
+        queue_locks: Vec<agent_queue::fsio::HeldLock>,
+        pane_lock: agent::TargetLock,
     ) -> Result<Value> {
         let (old, new) = (journal.old.as_str(), journal.new.as_str());
         let (pane, tab) = (journal.pane_id.as_str(), journal.tab_id.as_str());
@@ -13991,7 +14671,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 });
             }
             // The renamed content is published inside OLD first, so a crash before the move
-            // leaves a record a rerun recognises by its token and journal id.
+            // leaves a record a rerun recognises by its token and journal id. This direct
+            // write is the rename journal's own, which is why it doesn't go through the
+            // guarded save: the record still answers to the old directory here, and the
+            // fences in `rename_record` refused every pin this rename doesn't own.
             agent::atomic_json(&self.directory(old)?.join("agent.json"), &json!(record))?;
             // A layout-1 agent leaves the registry's top level as it is renamed: the new name is
             // always created in layout 2 (#593 registry-agents-subdir).
@@ -14056,6 +14739,35 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 fresh_scan,
                 bridge_states,
             )?;
+        // The queue and pane guards travelled in from the caller and
+        // drop after the binding step, so no send lands in a
+        // half-renamed lane. Binding, both name locks and identity
+        // stand through what follows, because the caller holds them
+        // from the scan through completion.
+        drop(queue_locks);
+        drop(pane_lock);
+        // A revive debt this lane still owes amends here, immediately
+        // before the journal goes: a crash between the two would leave
+        // no debt and no repeatable command once the old name is gone.
+        // The designation lock comes before the cap leaf, since
+        // `coordinator_clear` holds only that lock and the leaf alone
+        // would let the designation disappear between the judgement
+        // and the write. Rename is safer than the debt here for a
+        // stated reason: it holds chat-binding from the scan through
+        // completion, so every writer that could hold designation and
+        // wait for a lifecycle lock is already queued on binding,
+        // while `coordinator_clear` holds designation alone and never
+        // waits for a lifecycle lock.
+        let revive_debt = {
+            let _designation = self.designation_lock()?;
+            let _cap = self.direct_reports_lock()?;
+            // Reloaded under the name locks, so the amendment judges
+            // the record as the move and the alias left it.
+            let mut current_record = self.read_record(new)?;
+            let amended = self.amend_revive_debt_under_rename_locks(&mut current_record)?;
+            record = current_record;
+            amended
+        };
         self.remove_rename_journal(journal)?;
         let mut result = json!({
             "name": new,
@@ -14072,6 +14784,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                  not registered for discovery were not checked"
             ),
         });
+        if let Some(debt) = revive_debt {
+            result["revive_debt"] = debt;
+        }
         if let Some(alias) = &alias {
             result["alias"] = json!({
                 "old": alias.old,
@@ -14582,7 +15297,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 && record.is_owned_native()
                 && journals.is_empty()
             {
-                row["repaired"] = json!(self.repair_presentation(&record.name)?);
+                let (repaired, skipped) = self.repair_presentation(&record.name)?;
+                row["repaired"] = json!(repaired);
+                if let Some(reason) = skipped {
+                    row["repair_skipped"] = json!(reason);
+                }
             }
             if repair_native_sessions
                 && !findings.is_empty()
@@ -14594,9 +15313,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 })
                 && journals.is_empty()
             {
-                if let Some(value) = self.repair_native_session(&record.name)? {
+                let (value, skipped) = self.repair_native_session(&record.name)?;
+                if let Some(value) = value {
                     row["native_session_repaired"] = json!(value);
                     row["repaired"] = json!(true);
+                }
+                if let Some(reason) = skipped {
+                    row["repair_skipped"] = json!(reason);
                 }
             }
             rows.push(row);
@@ -14803,12 +15526,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// its record names none (#1934 backfill). Several held sessions are
     /// never guessed between: the record then keeps the unknown note
     /// capture wrote, and nothing is reported repaired.
-    fn repair_native_session(&self, agent_name: &str) -> Result<Option<String>> {
+    fn repair_native_session(&self, agent_name: &str) -> Result<(Option<String>, Option<String>)> {
         let _lock = self.lock(agent_name)?;
         let _identity_lock = self.identity_lock()?;
-        let mut record = self.load(agent_name)?;
+        // Raw, not `load`: a revive journal would make the load
+        // refuse and take the whole doctor pass with it, where a
+        // pinned lane is one row's reported skip.
+        let mut record = self.read_record(agent_name)?;
         if record.native_session.is_some() || !matches!(record.harness.as_str(), "muse" | "codex") {
-            return Ok(None);
+            return Ok((None, None));
         }
         let before = record.clone();
         let _ = revive::capture_held_session(&mut record);
@@ -14818,18 +15544,28 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .as_ref()
             .map(|native| native.value.clone());
         if value.is_some() || record.extra.contains_key(revive::NATIVE_SESSION_UNKNOWN) {
-            self.save(&record)?;
+            if let Some(reason) = self.save_skipping_pinned(&record)? {
+                return Ok((None, Some(reason)));
+            }
         }
-        Ok(value)
+        Ok((value, None))
     }
 
     /// Restore one owned agent's label and Herdr name when every other anchor holds.
-    fn repair_presentation(&self, agent_name: &str) -> Result<bool> {
+    fn repair_presentation(&self, agent_name: &str) -> Result<(bool, Option<String>)> {
         let _lock = self.lock(agent_name)?;
         let _identity_lock = self.identity_lock()?;
-        let record = self.load(agent_name)?;
+        // Raw and pin-checked, as the native-session repair is:
+        // renaming a tab or a Herdr agent beside a journal or a
+        // stop would move the presentation that route judged.
+        let record = self.read_record(agent_name)?;
+        match self.record_write_pin(&record.name, &record.token) {
+            Ok(None) => {}
+            Ok(Some(reason)) => return Ok((false, Some(reason))),
+            Err(error) => return Ok((false, Some(error.to_string()))),
+        }
         let (Some(pane), Some(tab)) = (record.pane_id.clone(), record.tab_id.clone()) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let _queue_locks = self.queue_locks(agent_name)?;
         let _pane_lock = self.pane_lock(&pane)?;
@@ -14840,7 +15576,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .is_some()
             || self.client.pane_info(&pane)?.agent.as_deref() != Some(record.harness.as_str())
         {
-            return Ok(false);
+            return Ok((false, None));
         }
         if let Some(workspace) = record.workspace_id.as_deref() {
             if self
@@ -14849,12 +15585,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .iter()
                 .any(|(other, label)| label == agent_name && *other != tab)
             {
-                return Ok(false);
+                return Ok((false, None));
             }
         }
         let names = self.client.agent_names()?;
         match names.get(agent_name) {
-            Some(owner) if *owner != pane => return Ok(false),
+            Some(owner) if *owner != pane => return Ok((false, None)),
             Some(_) => {}
             None => self.client.rename_agent(&pane, agent_name)?,
         }
@@ -14862,7 +15598,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             self.client.rename_tab(&tab, agent_name)?;
         }
         guard.verify_recipient(&pane, true)?;
-        Ok(true)
+        Ok((true, None))
     }
 
     /// Read durable metadata even if Herdr is unreachable.
@@ -15113,11 +15849,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// any form needs no store. No
     /// record token is ever part of the report (#2743).
     pub fn archived_native_session_backfill(&self, apply: bool, show_full: bool) -> Result<Value> {
-        let _identity_lock = if apply {
-            Some(self.identity_lock()?)
-        } else {
-            None
-        };
         let archived = self.archived_records_with_paths();
         let store = revive::ArchivedStoreScan::new(
             archived
@@ -15125,6 +15856,34 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .map(|(_, record)| record)
                 .filter(|record| Self::backfill_sessionless(record)),
         );
+        // An apply run locks every sessionless row's name, sorted,
+        // and only then takes identity, which is the global order.
+        // The identity lock alone never bound the pin reading below:
+        // a restart claim writes its journal under the lifecycle
+        // locks and deliberately takes no identity lock, so a
+        // journal could reserve a row between that reading and the
+        // direct write. The long store scan stays outside every
+        // lock, and a row archived during it isn't in this report,
+        // though the claims census below still sees it.
+        let _lifecycle_locks: Vec<LifecycleLock> = if apply {
+            archived
+                .iter()
+                .filter(|(_, record)| {
+                    Self::backfill_sessionless(record) && name(&record.name).is_ok()
+                })
+                .map(|(_, record)| record.name.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .iter()
+                .map(|name| self.lock_exact(name))
+                .collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
+        let _identity_lock = if apply {
+            Some(self.identity_lock()?)
+        } else {
+            None
+        };
         // Claims are read after the long store scan, under the apply
         // identity lock (#2731): a stop that claimed a session during
         // the scan is seen here, never overwritten from a stale census.
@@ -15167,6 +15926,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             bind(&mut bound, staged, false);
             pending_old.insert((old.name.clone(), old.token.clone()));
         }
+        // This writes archived records directly, so no guarded save
+        // covers it. Every journal and the departure markers read
+        // once here, beside the claims: a row a journal reserves,
+        // or whose exact token is departing, stays report-only,
+        // and a marker or journal nobody can read refuses the run
+        // as an unreadable revive journal already does.
+        let pinned_names = self.pending_journal_names()?;
+        let departures = self.clean_departures()?;
         // First pass: each sessionless row's candidates, bound-filtered by
         // generation on every path (the headless mirror included).
         struct BackfillRow {
@@ -15210,6 +15977,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 };
             let exclusion = if pending_old.contains(&generation) {
                 Some("pending-revive")
+            } else if pinned_names.contains(&record.name)
+                || departures.names_current_token(&record.token)
+            {
+                Some("record-pinned")
             } else {
                 Self::archived_backfill_exclusion(path, record)
             };
@@ -15418,7 +16189,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Every archived generation's record, decoded tolerantly: a row this
     /// build cannot decode owns nothing it can name and is skipped, never
-    /// a failure of the scan (#2124).
+    /// a failure of the scan (#2124). The read itself isn't tolerant,
+    /// though. Every caller shares this scan — session ownership, the
+    /// back-fill, and the org audit — and a loose or symlinked
+    /// `agent.json` isn't a record agentctl wrote, so it mustn't bind
+    /// a session or name a span for any of them. An archived departure
+    /// repeat isn't a caller: its route judged one generation under a
+    /// digest, and preparation rejudges that pinned directory instead
+    /// of scanning for a name and token.
     fn archived_records(&self) -> Vec<AgentRecord> {
         self.archived_records_with_paths()
             .into_iter()
@@ -15433,20 +16211,30 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let Ok(entries) = fs::read_dir(&archive) else {
             return Vec::new();
         };
+        // A real directory per generation: a symlinked entry would
+        // let a record outside the archive answer as an archived
+        // one, and the private read below only refuses a symlink in
+        // the final component.
         let mut paths: Vec<PathBuf> = entries
             .flatten()
-            .map(|entry| entry.path().join("agent.json"))
+            .map(|entry| entry.path())
+            .filter(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
+            .map(|path| path.join("agent.json"))
             .collect();
         paths.sort();
         let mut records = Vec::new();
         for path in paths {
-            let Ok(bytes) = fs::read(&path) else {
+            // Private, owned, and not a symlink, exactly as a live
+            // record reads. The nested decoder still answers first
+            // and the flat serde shape still answers the rest, so
+            // only the bytes this scan is willing to look at change.
+            let Ok(document) = agent::read_private_json(&path) else {
                 continue;
             };
-            let record = match nested::decode_bytes(&bytes, &path) {
+            let record = match nested::decode(&document, &path) {
                 Some(Ok(record)) => record,
                 Some(Err(_)) => continue,
-                None => match serde_json::from_slice::<AgentRecord>(&bytes) {
+                None => match serde_json::from_value::<AgentRecord>(document) {
                     Ok(record) => record,
                     Err(_) => continue,
                 },
@@ -15688,6 +16476,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         reasoning_effort: Option<&str>,
     ) -> Result<Value> {
         name(agent_name)?;
+        // Before settings render, slot resolution, or a pane: a
+        // journal's reserved name is not this start's to take. The
+        // locked recheck below is the binding one.
+        self.refuse_reserved_name(agent_name, "start")?;
         if crate::unknown_harness::is_unknown(&options.harness) {
             // An owned launch is judged alive by the kind Herdr reports, which such a harness
             // never has.
@@ -16033,7 +16825,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
         }
         let directory = self.directory(agent_name)?;
-        self.refuse_pending_rename(&[agent_name])?;
+        self.refuse_reserved_name(agent_name, "start")?;
         self.refuse_live_alias(agent_name)?;
         if fs::symlink_metadata(&directory).is_ok() {
             return Err(fail(format!(
@@ -16283,7 +17075,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             self.send_record(
                 &record,
                 &brief,
-                options.delivery,
+                options.delivery.with_send_kind(SendKind::Brief),
                 None,
                 None,
                 readback,
@@ -16403,11 +17195,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// owed, `None` clears it. The record is re-read, so a bind that took
     /// minutes never writes its stale copy back, and a generation that
     /// changed under it is left alone. Best-effort with a warning: the
-    /// bind's own outcome must not be masked by the note about it. No
-    /// lifecycle lock, which revive already holds when it rebinds, but
-    /// the identity lock stands: a bind thread that lands minutes late
-    /// (#3328) must not read a record, lose a race with a session
-    /// switch, and write the old session back.
+    /// bind's own outcome must not be masked by the note about it. The
+    /// identity lock stands inside the write, so a bind thread that
+    /// lands minutes late (#3328) must not read a record, lose a race
+    /// with a session switch, and write the old session back.
     pub(crate) fn note_slot_owner_bind(
         &self,
         agent_name: &str,
@@ -16429,6 +17220,38 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         session: Option<&str>,
         reason: Option<&str>,
     ) {
+        // The lifecycle lock binds the pin check, which the identity
+        // lock alone never did: a restart claim writes its journal
+        // under the lifecycle locks and deliberately takes no
+        // identity lock, so a journal could land between the check
+        // and the write. The wait is short, as the wrapper's own
+        // record hooks pace theirs, because a stop holds this lock
+        // while it waits for the wrapper whose bind thread is
+        // calling; a note that can't lock in time skips with its
+        // warning rather than writing unbound. Revive and the public
+        // rebind already hold the lock and reach the writer directly.
+        match self.lock_with_runtime(
+            agent_name,
+            &agent::GraceRuntime::new(Duration::from_secs(5)),
+        ) {
+            Ok(_lock) => {
+                self.note_slot_owner_bind_writing(agent_name, token, session, reason, false)
+            }
+            Err(error) => eprintln!(
+                "agentctl: warning: could not record the slot-owner bind outcome for \
+                 {agent_name}: {error}"
+            ),
+        }
+    }
+
+    fn note_slot_owner_bind_writing(
+        &self,
+        agent_name: &str,
+        token: Option<&str>,
+        session: Option<&str>,
+        reason: Option<&str>,
+        owner: bool,
+    ) {
         let outcome = (|| -> Result<()> {
             let _identity = self.identity_lock()?;
             let record = self.read_record(agent_name)?;
@@ -16448,7 +17271,17 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             let mut updated = record.clone();
             updated.set_slot_owner_owed(reason);
             if updated != record {
-                self.save(&updated)?;
+                // A bind thread can land beside a journal or a stop
+                // that pinned the record after the bind began. The
+                // note is best-effort, so it skips with the warning
+                // below rather than rewriting pinned bytes.
+                if owner {
+                    // The journal route finishing this lane owns
+                    // the pin standing over it.
+                    self.save_as_owner(&updated)?;
+                } else if let Some(pin) = self.save_skipping_pinned(&updated)? {
+                    return Err(fail(format!("the note was skipped, because {pin}")));
+                }
             }
             Ok(())
         })();
@@ -16464,7 +17297,32 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// harness process as the wrkslots owner of the record's slot. A success
     /// clears any owed bind; a refusal records its reason owed (#1604).
     pub fn rebind_slot(&self, agent_name: &str) -> Result<Value> {
-        let record = self.read_record(agent_name)?;
+        // The lifecycle lock first, then the identity lock the note
+        // takes inside it, as every neighbour orders them. This
+        // command used to read raw and save under the identity lock
+        // alone, so its pin check could not have bound even if it
+        // had made one; a start holds the same lifecycle lock
+        // through its own owner bind, so the subprocess here adds
+        // no new wait.
+        let _lock = self.lock(agent_name)?;
+        let record = self.load(agent_name)?;
+        self.refuse_pinned_record("rebind-slot", &record)?;
+        self.rebind_slot_record(&record, false)
+    }
+
+    /// The rebind a journal route owes its own lane: revive calls
+    /// it under the lifecycle and identity locks it already holds
+    /// (the ranked lifecycle lock isn't reentrant, so the public
+    /// command would wait on itself there), and a switch or replace
+    /// calls it while its handoff journal still reserves the name.
+    /// Neither is a writer beside somebody else's pin, and the note
+    /// writes as owner for the same reason.
+    pub(super) fn rebind_slot_as_owner(&self, agent_name: &str) -> Result<Value> {
+        self.rebind_slot_record(&self.read_record(agent_name)?, true)
+    }
+
+    fn rebind_slot_record(&self, record: &AgentRecord, owner: bool) -> Result<Value> {
+        let agent_name = record.name.as_str();
         let (Some(slot), Some(project)) = (record.slot.as_deref(), record.slot_project.as_deref())
         else {
             return Err(fail(format!("{agent_name} has no recorded slot to rebind")));
@@ -16473,29 +17331,89 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // launch and stop resolves it: this command is the remedy a
         // failed bind prints, so it has to reach a shell-only manager
         // the calling shell knows nothing about.
-        let wrkslots = self.record_slot_wrkslots(&record)?.ok_or_else(|| {
+        let wrkslots = self.record_slot_wrkslots(record)?.ok_or_else(|| {
             fail("no wrkslots found (AGENTCTL_WRKSLOTS_BIN, the manager the lane's record pins, profiles.json \"wrkslots\", or the team folder's bin/wrkslots; PATH is never consulted)")
         })?;
         let project = PathBuf::from(project);
         match self
-            .bind_launched_slot_owner(&record, &wrkslots, &project, slot)
+            .bind_launched_slot_owner(record, &wrkslots, &project, slot)
             .0
         {
             value if value["action"] == "transferred" => {
-                self.note_slot_owner_bind(agent_name, Some(&record.token), None);
+                self.note_slot_owner_bind_writing(
+                    agent_name,
+                    Some(&record.token),
+                    None,
+                    None,
+                    owner,
+                );
                 Ok(value)
             }
             value => {
                 let reason = value["reason"].as_str().unwrap_or("unknown reason");
-                self.note_slot_owner_bind(agent_name, Some(&record.token), Some(reason));
+                self.note_slot_owner_bind_writing(
+                    agent_name,
+                    Some(&record.token),
+                    None,
+                    Some(reason),
+                    owner,
+                );
                 Err(fail(format!("slot rebind refused: {reason}")))
             }
         }
     }
 
+    /// Why the caller `edge` names can't hold a report, when it
+    /// finished or is departing. `None` for a caller no record of
+    /// this registry answers to, whose edge resolves to nobody and
+    /// needs no settling. A malformed departure marker fails closed,
+    /// as it does for every tree writer. Designation wins over a
+    /// stamp, and record standing does too, though neither wins over
+    /// a departure or a terminal lifecycle.
+    fn caller_unavailable(&self, edge: &control::Edge) -> Result<Option<&'static str>> {
+        let departures = coordination::read_departures(&self.registry);
+        departures.require_clean()?;
+        let mut caller = None;
+        for name in self.registered_names()? {
+            if let Some(record) = self.read_record_for_scan(&name)? {
+                if record.token == edge.token {
+                    caller = Some(record);
+                    break;
+                }
+            }
+        }
+        let Some(caller) = caller else {
+            // A former-token caller was revived since the edge was
+            // proved; its current generation isn't the one that
+            // adopted, and the edge itself is stale.
+            return Ok(None);
+        };
+        if departures.names_current_token(&caller.token) {
+            return Ok(Some("departing"));
+        }
+        let designated = designated_coordinator_name(&self.registry);
+        let finished = matches!(
+            caller.lifecycle.as_str(),
+            "stopping" | "stopped" | "launch_failed"
+        ) || (caller.finished().is_some()
+            && !caller.standing()
+            && designated.as_deref() != Some(caller.name.as_str()));
+        Ok(finished.then_some("finished"))
+    }
+
     /// Register an identity-checked live Herdr agent without owning its runtime.
     pub fn adopt(&self, agent_name: &str, mut options: AdoptOptions) -> Result<Value> {
+        // Taken unconditionally, so a deliberate choice can't leak
+        // into a later operation on the same manager.
+        let edges_off = std::mem::take(
+            &mut self
+                .start_edges
+                .lock()
+                .expect("start edges lock poisoned")
+                .edges_off,
+        );
         name(agent_name)?;
+        self.refuse_reserved_name(agent_name, "adopt")?;
         if options.pane_id.is_empty() || options.pane_id.contains('\0') {
             return Err(fail("adopt needs a nonempty pane id without NUL"));
         }
@@ -16594,7 +17512,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // registry-wide identity transaction so simultaneous callers cannot
         // register two panes that report the same native session.
         let _identity_lock = self.identity_lock()?;
-        self.refuse_pending_rename(&[agent_name])?;
+        self.refuse_reserved_name(agent_name, "adopt")?;
         let (_target_lock, info) = match agent::lock_resolved_target(self.client, &target) {
             Ok(locked) => locked,
             Err(error)
@@ -16895,9 +17813,44 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             goal_messages: BTreeMap::new(),
             goal_message_id: None,
         };
-        // Whoever adopts an agent controls it from now on; who started it is unknown.
+        // Whoever adopts an agent controls it from now on; who
+        // started it is unknown, so no branch here records
+        // `created_by`. Adopt created nothing, and creation credit
+        // is what lets a proved caller reclaim a lane without a
+        // grant. A caller that finished or is departing is the one
+        // place adopt stops merely warning, since an edge onto such
+        // a lane breaks the invariant however it's dressed. Its
+        // state reads here, under the identity lock adoption already
+        // holds, so a stamp transaction or a departure preparation
+        // can't land a report after the caller was judged:
+        // `managed_by` doesn't land and the unowned marker does,
+        // where an ancestry start keeps the provenance it really
+        // earned by creating the lane.
+        let mut adopt_edge_warning = None;
         if options.record_edges {
-            record.set_edge(control::MANAGED_BY, self.caller_edge().as_ref());
+            if let Some(caller) = self.caller_edge() {
+                match self.caller_unavailable(&caller)? {
+                    Some(why) => {
+                        record.set_unowned(Some(&coordination::unowned_marker(
+                            unix_seconds(),
+                            json!({"kind": if why == "departing" { "departure" } else { "stop" }}),
+                            &format!("{why}-caller"),
+                        )));
+                        adopt_edge_warning = Some(format!(
+                            "direct reports: caller {:?} is {why}, so {agent_name:?} records no edge to it and counts as deliberately unowned at the coordinator",
+                            caller.agent
+                        ));
+                    }
+                    None => record.set_edge(control::MANAGED_BY, Some(&caller)),
+                }
+            }
+        } else if edges_off == coordination::EdgesOff::Deliberate {
+            let proof = self.unowned_proof();
+            record.set_unowned(Some(&coordination::unowned_marker(
+                unix_seconds(),
+                proof,
+                "no-edges",
+            )));
         }
         // A harness that names its conversation only by the files it holds (#916).
         let before = record.clone();
@@ -16954,7 +17907,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 if let Some(warning) = native_warning {
                     result["native_session_warning"] = Value::String(warning);
                 }
-                let warnings = self.adopt_direct_report_warnings(&record);
+                let mut warnings = self.adopt_direct_report_warnings(&record);
+                if let Some(warning) = adopt_edge_warning {
+                    warnings.insert(0, warning);
+                }
                 if !warnings.is_empty() {
                     result["direct_report_warnings"] = json!(warnings);
                 }
@@ -17032,6 +17988,21 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
     }
 
+    /// Save a record a launch is building. A staged revive
+    /// candidate is the revive journal's own record, in the
+    /// journal's directory rather than over the live bytes the
+    /// journal pins, so its owner writes it unguarded. A live
+    /// start or cloud registration has no journal and refused a
+    /// reserved name before its directory existed, so it saves
+    /// guarded like everything else.
+    fn save_launching(&self, record: &AgentRecord) -> Result<()> {
+        if record.storage_directory.is_some() {
+            self.save_as_owner(record)
+        } else {
+            self.save(record)
+        }
+    }
+
     fn launch(
         &self,
         record: &mut AgentRecord,
@@ -17069,7 +18040,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     "masked_paths does not apply under root slot isolation (the relay runs outside the pane shell); use userns or cgroup isolation, or remove masked_paths",
                 ));
             }
-            self.save(record)?;
+            self.save_launching(record)?;
             self.client.enter_masked_namespace(
                 &pane_id,
                 &masked,
@@ -17159,7 +18130,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 options.startup_timeout,
                 &mut |identity| {
                     record.custom_process_identity = Some(identity);
-                    self.save(record).map_err(|error| {
+                    self.save_launching(record).map_err(|error| {
                         crate::error::AdapterError::unavailable(format!(
                             "cannot persist relay process identity: {error}"
                         ))
@@ -17168,7 +18139,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 hooks,
             )?;
             record.pane_reported_by_agentctl = true;
-            self.save(record)?;
+            self.save_launching(record)?;
         } else if record.adapter == "herdr-pane" {
             let agent_name = record.name.clone();
             let harness = record.harness.clone();
@@ -17182,7 +18153,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 || !masked.is_empty();
             let mut persist = |identity: CustomProcessIdentity| {
                 record.custom_process_identity = Some(identity);
-                self.save(record).map_err(|error| {
+                self.save_launching(record).map_err(|error| {
                     crate::error::AdapterError::unavailable(format!(
                         "cannot persist custom process identity: {error}"
                     ))
@@ -17210,7 +18181,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 )?;
             }
             record.pane_reported_by_agentctl = true;
-            self.save(record)?;
+            self.save_launching(record)?;
             let screen = self.client.read(&pane_id, "visible", Some(200))?;
             (record.startup_warning, record.effective_reasoning_effort) =
                 muse_startup_metadata(&screen);
@@ -17307,7 +18278,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             eprintln!("agentctl: warning: {warning}");
         }
         record.lifecycle = "running".to_owned();
-        self.save(record)?;
+        self.save_launching(record)?;
         let final_info = match self
             .resolve_recovery_target(self.client, &self.target(record)?, exclusion, None)
             .and_then(|_| self.checked_with_recovery(record, exclusion))
@@ -17373,7 +18344,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             record.workspace_id = Some(found.workspace_id.clone());
             record.tab_id = Some(found.tab_id.clone());
             record.pane_id = Some(found.pane_id.clone());
-            self.save(record)?;
+            self.save_launching(record)?;
             return Ok(());
         }
         let selected = options
@@ -17411,7 +18382,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 )?;
                 record.tab_id = Some(tab);
                 record.pane_id = Some(pane);
-                self.save(record)?;
+                self.save_launching(record)?;
             }
             None => {
                 let (workspace, tab, pane) = self.client.create_workspace(
@@ -17422,7 +18393,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 record.workspace_id = Some(workspace);
                 record.tab_id = Some(tab.clone());
                 record.pane_id = Some(pane);
-                self.save(record)?;
+                self.save_launching(record)?;
                 self.client.rename_tab(&tab, &record.name)?;
             }
         }
@@ -17496,6 +18467,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         mut record: AgentRecord,
         missing: &str,
         detail: &str,
+        outcome: &mut StopRouteOutcome,
     ) -> Result<Value> {
         let (archive, destination) = self.archive_destination(&record)?;
         agent::atomic_json(
@@ -17508,8 +18480,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // #2731: no pane remains, but the record's own forms may still name a session.
         let native_session_warning = self.last_chance_native_session(&mut record, None);
         record.lifecycle = "stopped".to_owned();
-        self.save(&record)?;
+        // The stop that prepared this lane's departure owns its marker.
+        self.save_as_owner(&record)?;
+        outcome.crossed();
         self.move_to_archive(agent_name, &destination, &archive)?;
+        outcome.published = true;
         let mut stopped = json!({
             "name": agent_name,
             "archive": destination,
@@ -18303,6 +19278,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     pub fn move_to_project_workspace(&self, agent_name: &str) -> Result<Value> {
         let _generation_lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
+        // The pane moves and the queue rebinds before the record
+        // saves, so the pin refuses before either.
+        self.refuse_pinned_record("move", &record)?;
         record.supported()?;
         if record.adapter != "herdr" || record.lifecycle != "running" {
             return Err(fail(
@@ -19178,11 +20156,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     }
 
     /// Probe exactly `names` with the fleet listing's worker and
-    /// per-agent deadline bounds (#2841). Rows keep input order.
+    /// per-agent deadline bounds (#2841). Rows keep input order,
+    /// and their children counts come from the same one-pass view
+    /// a listing reads rather than a fabricated zero.
     pub(crate) fn probe_named_bounded(&self, names: &[String]) -> Vec<Value> {
+        let counts = self.children_counts();
         self.probe_names_bounded(
             names,
-            None,
+            Some(&counts),
             false,
             false,
             LIST_PROBE_WORKERS,
@@ -19596,7 +20577,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         pacing_state_dir: pacing_state_dir.clone(),
                         pacing_recipient: Some(name.to_owned()),
                         pacing_policy,
-                        ..DrainOptions::default()
+                        // A drain alone, so nothing here stamps a
+                        // kind; the items it types carry their own.
+                        ..DrainOptions::of_kind(SendKind::Ordinary)
                     },
                 );
                 let (mut blocked, mut blocked_id) = match &drained {
@@ -19667,7 +20650,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         pacing_state_dir: pacing_state_dir.clone(),
                         pacing_recipient: Some(name.to_owned()),
                         pacing_policy,
-                        ..DrainOptions::default()
+                        // A drain alone, so nothing here stamps a
+                        // kind; the items it types carry their own.
+                        ..DrainOptions::of_kind(SendKind::Ordinary)
                     };
                     // The retry chooses a prompt pacing allows, owner's
                     // first (#3131): spending it on a held update would
@@ -19777,10 +20762,52 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         rows
     }
 
+    /// Clear `record`'s finished stamp for work this send newly
+    /// queued or delivered, under the lifecycle lock the caller
+    /// holds. The cap leaf goes inside that lock, which is the order
+    /// every other tree writer uses, and clearing doesn't bring the
+    /// old span back: the reports were rewritten when the lane
+    /// finished, so there's nothing to restore.
+    ///
+    /// A stamp that couldn't be cleared doesn't fail the send,
+    /// because the prompt is already durable and an error would claim
+    /// it isn't. A later pass that proves the lane working clears it
+    /// the same way.
+    fn clear_finished_for_work(
+        &self,
+        record: &AgentRecord,
+        kind: SendKind,
+        existed_before: bool,
+        result: &Result<QueueResult>,
+    ) {
+        if send_newly_landed(kind, existed_before, result) {
+            self.clear_finished_for_new_work(record, kind);
+        }
+    }
+
+    /// [`Self::clear_finished_for_work`] for a transport whose own
+    /// success already proved the prompt new: a headless enqueue
+    /// refuses a duplicate in any phase, and a cloud send checks its
+    /// input record before it journals.
+    fn clear_finished_for_new_work(&self, record: &AgentRecord, kind: SendKind) {
+        if !kind.work_bearing() {
+            return;
+        }
+        if let Err(error) = self.clear_finished_stamp_under_lifecycle(&record.name, &record.token) {
+            eprintln!(
+                "agentctl: warning: the prompt to {:?} is queued, but its finished stamp \
+                 couldn't be cleared ({error}); a later watcher pass clears it once the \
+                 lane is working",
+                record.name
+            );
+        }
+    }
+
     /// Queue a prompt for an interactive agent and return at once, without waiting
     /// for its pane (#746): the prompt is durable in its queue and typed by the next
     /// drain. Headless and cloud agents already return once journaled, so callers
-    /// that must not block use their ordinary send for those.
+    /// that must not block use their ordinary send for those. Ordinary
+    /// only: an internal producer calls [`Self::queue_identified_kind`].
     pub fn queue_identified(
         &self,
         agent_name: &str,
@@ -19788,6 +20815,32 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         not_after: Option<u64>,
         supersede_key: Option<&str>,
         message_id: Option<&str>,
+    ) -> Result<QueueResult> {
+        self.queue_identified_kind(
+            agent_name,
+            text,
+            not_after,
+            supersede_key,
+            message_id,
+            SendKind::Ordinary,
+        )
+    }
+
+    /// [`Self::queue_identified`] for a prompt of `kind`. Every
+    /// internal producer calls this one, since only the CLI defaults
+    /// to ordinary: a tier-0 digest, a restore notice or brief, a
+    /// replace's first prompt and a team handoff each name what they
+    /// are, so the next producer can't inherit work-bearing by
+    /// silence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_identified_kind(
+        &self,
+        agent_name: &str,
+        text: &str,
+        not_after: Option<u64>,
+        supersede_key: Option<&str>,
+        message_id: Option<&str>,
+        kind: SendKind,
     ) -> Result<QueueResult> {
         self.queue_identified_core(
             agent_name,
@@ -19797,6 +20850,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             message_id,
             None,
             None,
+            kind,
         )
     }
 
@@ -19810,6 +20864,27 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         message_id: Option<&str>,
         expected_token: &str,
     ) -> Result<QueueResult> {
+        // The delegate roster brief is this path's caller.
+        self.queue_identified_for_generation_kind(
+            agent_name,
+            text,
+            message_id,
+            expected_token,
+            SendKind::Brief,
+        )
+    }
+
+    /// [`Self::queue_identified_for_generation`] for a prompt of
+    /// `kind`: a grant charter aimed at one generation is a charter,
+    /// never the brief the roster path defaults to.
+    pub(crate) fn queue_identified_for_generation_kind(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: Option<&str>,
+        expected_token: &str,
+        kind: SendKind,
+    ) -> Result<QueueResult> {
         self.queue_identified_core(
             agent_name,
             text,
@@ -19818,6 +20893,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             message_id,
             None,
             Some(expected_token),
+            kind,
         )
     }
 
@@ -19844,6 +20920,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             message_id,
             Some(RawSlash::Authorize(owner_console)),
             None,
+            SendKind::Raw,
         )
     }
 
@@ -19856,8 +20933,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         text: &str,
         message_id: &str,
     ) -> Result<Vec<String>> {
-        let (_lock, _) =
-            self.delivery_lock(agent_name, DrainOptions::default(), Some(message_id), false)?;
+        // Only the lock's deadline comes from these controls; the
+        // prompt below is stamped as the brief it is.
+        let (_lock, _) = self.delivery_lock(
+            agent_name,
+            DrainOptions::of_kind(SendKind::Brief),
+            Some(message_id),
+            false,
+        )?;
         let record = self.load(agent_name)?;
         let queue = self.queue(&record.name)?;
         let mut cancelled = Vec::new();
@@ -19872,7 +20955,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
         }
         let stamps = self.enqueue_stamps(&record);
-        agent::queue_identified_managed(
+        let existed = queue_id_existed(&queue, Some(message_id));
+        // A replace's first prompt is a brief, and real work under it
+        // clears a finished stamp the old session left.
+        let result = agent::queue_identified_managed(
             &self.target(&record)?,
             &queue,
             text,
@@ -19880,7 +20966,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             None,
             Some(message_id),
             &stamps,
-        )?;
+            SendKind::Brief,
+        );
+        self.clear_finished_for_work(&record, SendKind::Brief, existed, &result);
+        result?;
         Ok(cancelled)
     }
 
@@ -19894,9 +20983,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         message_id: Option<&str>,
         raw: Option<RawSlash<'_>>,
         expected_token: Option<&str>,
+        kind: SendKind,
     ) -> Result<QueueResult> {
+        // Only the lock's deadline comes from these controls, and
+        // they still name the kind this call is queueing.
         let (_lock, _probe) =
-            self.delivery_lock(agent_name, DrainOptions::default(), message_id, false)?;
+            self.delivery_lock(agent_name, DrainOptions::of_kind(kind), message_id, false)?;
         // After the lock wait, never before it (#2838).
         let provenance = self.raw_slash_provenance(agent_name, raw)?;
         let provenance = provenance.as_ref();
@@ -19989,7 +21081,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 }
             }
         }
-        agent::queue_identified_managed(
+        // Read after the failed-filing recheck above, whose early
+        // answers are duplicates this send didn't create, and before
+        // the enqueue, all under the lifecycle lock.
+        let existed = queue_id_existed(&queue, message_id);
+        let kind = if provenance.is_some() {
+            SendKind::Raw
+        } else {
+            kind
+        };
+        let result = agent::queue_identified_managed(
             &self.target(&record)?,
             &queue,
             text,
@@ -19997,7 +21098,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             supersede_key,
             message_id,
             &stamps,
-        )
+            kind,
+        );
+        self.clear_finished_for_work(&record, kind, existed, &result);
+        result
     }
 
     /// Submit through an injected runtime that can interrupt bounded readiness waits.
@@ -20057,7 +21161,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if record.is_cloud() {
             // The chat bridge's path too: journaled by `agentcloudctl send` under the message id
             // as its idempotency key, never typed (#896 chat-receipt-needs-evidence).
-            return self.cloud_send_journaled(&record, text, message_id);
+            return self.cloud_send_journaled(&record, text, message_id, options.send_kind);
         }
         record.input_allowed()?;
         let queue = self.queue(&record.name)?;
@@ -20072,7 +21176,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             expected_workspace: self.project_workspace()?,
             readback: None,
         };
-        agent::send_identified_managed_with_runtime(
+        let kind = if provenance.is_some() {
+            SendKind::Raw
+        } else {
+            options.send_kind
+        };
+        let existed = queue_id_existed(&queue, Some(message_id));
+        let result = agent::send_identified_managed_with_runtime(
             &client,
             &self.target(&record)?,
             &queue,
@@ -20082,7 +21192,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Some(message_id),
             None,
             &self.enqueue_stamps_with_provenance(&record, provenance),
-        )
+        );
+        self.clear_finished_for_work(&record, kind, existed, &result);
+        result
     }
 
     /// Journal `text` into cloud agent `record`'s session under the idempotency key
@@ -20094,8 +21206,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         record: &AgentRecord,
         text: &str,
         message_id: &str,
+        kind: SendKind,
     ) -> Result<QueueResult> {
-        self.cloud_send_record(record, text, Some(message_id))?;
+        self.cloud_send_record(record, text, Some(message_id), kind)?;
         Ok(agent::QueueResult {
             message_id: message_id.to_owned(),
             delivered: vec![message_id.to_owned()],
@@ -20141,7 +21254,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let record = self.load(agent_name)?;
         if record.is_cloud() {
             // Journaled at once; there is no queue that could also be typed.
-            self.cloud_send_record(&record, text, Some(message_id))?;
+            self.cloud_send_record(&record, text, Some(message_id), options.send_kind)?;
             return Ok(None);
         }
         record.input_allowed()?;
@@ -20167,7 +21280,9 @@ its drain would also type, so it was not queued",
             readback: None,
         };
         let withdrawing = agent::WithdrawUnacceptedRuntime::new(runtime, message_id);
-        let error = match agent::send_identified_managed_with_runtime(
+        let kind = options.send_kind;
+        let existed = queue_id_existed(&queue, Some(message_id));
+        let sent = agent::send_identified_managed_with_runtime(
             &client,
             &self.target(&record)?,
             &queue,
@@ -20177,10 +21292,19 @@ its drain would also type, so it was not queued",
             Some(message_id),
             None,
             &self.enqueue_stamps(&record),
-        ) {
-            Ok(_) => return Ok(None),
+        );
+        let error = match sent {
+            Ok(result) => {
+                self.clear_finished_for_work(&record, kind, existed, &Ok(result));
+                return Ok(None);
+            }
             Err(error) => error,
         };
+        // A prompt taken back out of the inbox gave the lane no work,
+        // so only one that may have been typed clears a stamp here.
+        if matches!(error, AgentError::PossiblySubmitted(_)) {
+            self.clear_finished_for_work(&record, kind, existed, &Err(error.clone()));
+        }
         take_back_unsent(&queue, message_id, error)
     }
 
@@ -20301,7 +21425,7 @@ its drain would also type, so it was not queued",
                 deadline: Some(Duration::from_secs(10)),
                 lock_timeout: Some(Duration::from_secs(2)),
                 not_after: Some(agent::now_millis().saturating_add(10_000)),
-                ..DrainOptions::default()
+                ..DrainOptions::of_kind(SendKind::RecoveryContinue)
             },
             None,
             None,
@@ -20585,6 +21709,11 @@ its drain would also type, so it was not queued",
     pub fn restart_with_resume(&self, agent_name: &str) -> Result<String> {
         let _lock = self.lock(agent_name)?;
         let record = self.load(agent_name)?;
+        // This restart writes no journal of its own, so it owns no
+        // standing pin: a switch, replace, or departure beside it
+        // refuses before the harness ends, and its saves below
+        // stay guarded.
+        self.refuse_pinned_record("restart --resume", &record)?;
         // This path plans no revive and reads the flat fields before
         // the launch spec, the opposite order from revive, so a
         // record naming two conversations refuses here too, before
@@ -20863,7 +21992,9 @@ its drain would also type, so it was not queued",
                     lock_timeout: Some(Duration::from_secs(30)),
                     deadline: Some(Duration::from_secs(120)),
                     max_items: Some(waiting),
-                    ..DrainOptions::default()
+                    // A drain alone, so nothing here stamps a kind;
+                    // the items it types carry their own.
+                    ..DrainOptions::of_kind(SendKind::Ordinary)
                 };
                 match self.drain(agent_name, options) {
                     Ok(result) => {
@@ -21839,7 +22970,9 @@ its drain would also type, so it was not queued",
             // the interrupt left behind.
             lock_timeout: options.lock_timeout,
             idle_only: options.idle_only,
-            ..DrainOptions::default()
+            // The retry drains the prompt the caller queued, so it
+            // keeps that caller's kind rather than inventing one.
+            ..DrainOptions::of_kind(options.send_kind)
         };
         // Between the interrupt releasing the lock and this retry taking it,
         // a watcher drain may type older backlog into the freed composer
@@ -22455,7 +23588,7 @@ its drain would also type, so it was not queued",
                     &generated
                 }
             };
-            return self.cloud_send_journaled(record, text, identifier);
+            return self.cloud_send_journaled(record, text, identifier, options.send_kind);
         }
         record.input_allowed()?;
         let queue = self.queue(&record.name)?;
@@ -22470,7 +23603,13 @@ its drain would also type, so it was not queued",
             expected_workspace: self.project_workspace()?,
             readback,
         };
-        match message_id {
+        let kind = if provenance.is_some() {
+            SendKind::Raw
+        } else {
+            options.send_kind
+        };
+        let existed = queue_id_existed(&queue, message_id);
+        let result = match message_id {
             Some(identifier) => agent::send_identified_managed(
                 &client,
                 &self.target(record)?,
@@ -22490,7 +23629,9 @@ its drain would also type, so it was not queued",
                 supersede_key,
                 &self.enqueue_stamps_with_provenance(record, provenance),
             ),
-        }
+        };
+        self.clear_finished_for_work(record, kind, existed, &result);
+        result
     }
 
     /// [`Self::send_record`] for an urgent prompt: only this prompt is typed, ahead of
@@ -22518,7 +23659,9 @@ its drain would also type, so it was not queued",
             expected_workspace: self.project_workspace()?,
             readback: None,
         };
-        agent::send_priority_managed(
+        let kind = options.send_kind;
+        let existed = queue_id_existed(&queue, message_id);
+        let result = agent::send_priority_managed(
             &client,
             &self.target(record)?,
             &queue,
@@ -22526,10 +23669,24 @@ its drain would also type, so it was not queued",
             options,
             message_id,
             &self.enqueue_stamps(record),
-        )
+        );
+        self.clear_finished_for_work(record, kind, existed, &result);
+        result
     }
 
     /// Hand input ownership to a human, without signaling or suspending the harness.
+    ///
+    /// Pausing saves guarded like everything else. Resuming has
+    /// one exception, made here rather than in `save`: a switch
+    /// or replace whose handoff owes its notice because the lane
+    /// was paused would otherwise be stuck in a circle, since
+    /// the rerun can't queue the notice while the lane is paused
+    /// and a guarded resume can't unpause it while the journal
+    /// stands. The operator's explicit resume is the decision
+    /// that ends human input ownership, so the rerun itself
+    /// doesn't clear the pause behind their back; it queues the
+    /// notice once they have. [`Self::only_handoff_pin`] says
+    /// why that phase alone qualifies.
     pub fn pause(&self, agent_name: &str, paused: bool) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
@@ -22537,7 +23694,11 @@ its drain would also type, so it was not queued",
             record.supported()?;
         }
         record.paused = paused;
-        self.save(&record)?;
+        if !paused && self.only_handoff_pin(&record.name, &record.token)? {
+            self.save_as_owner(&record)?;
+        } else {
+            self.save(&record)?;
+        }
         Ok(json!({"name": agent_name, "token": record.token, "paused": paused}))
     }
 
@@ -22575,6 +23736,7 @@ its drain would also type, so it was not queued",
         }
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
+        self.refuse_pinned_record("repair", &record)?;
         if record.adapter != "turn-runner" {
             return Err(fail(
                 "repair requires a persistent turn-runner session or a running \
@@ -22679,6 +23841,7 @@ its drain would also type, so it was not queued",
     pub fn reset(&self, agent_name: &str) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
+        self.refuse_pinned_record("reset", &record)?;
         if record.adapter != "turn-runner" {
             return Err(fail("reset requires a persistent turn-runner session"));
         }
@@ -22733,6 +23896,7 @@ its drain would also type, so it was not queued",
     pub fn migrate(&self, agent_name: &str, backend: &str, mode: Option<&str>) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
+        self.refuse_pinned_record("migrate", &record)?;
         if record.adapter != "turn-runner" {
             return Err(fail("migrate requires a persistent turn-runner session"));
         }
@@ -23546,9 +24710,38 @@ its drain would also type, so it was not queued",
         session_id: &str,
         goal_command: Option<&[String]>,
     ) -> Result<Value> {
-        let _lock = self.lock(agent_name)?;
+        // An archived-owner transfer writes the owners directly, so
+        // their names join the lock set before identity, sorted, in
+        // the global order. The identity lock the body already held
+        // never bound their pin checks: a restart claim writes its
+        // journal under the lifecycle locks and deliberately takes
+        // no identity lock. This first scan only chooses the set;
+        // the body re-reads the owners under it and refuses a repeat
+        // when the set grew, rather than clearing a generation
+        // nobody locked.
+        name(agent_name)?;
+        let effective = match self.resolve_alias(agent_name)? {
+            Some((current, alias)) => {
+                self.note_alias(agent_name, &alias);
+                current
+            }
+            None => agent_name.to_owned(),
+        };
+        let mut names = std::collections::BTreeSet::from([effective.clone()]);
+        if let Ok(record) = self.read_record(&effective) {
+            names.extend(
+                self.archived_identity_owners(&record.harness, session_id, Some(agent_name))
+                    .into_iter()
+                    .map(|(_, owner)| owner.name)
+                    .filter(|owner| name(owner).is_ok()),
+            );
+        }
+        let _locks: Vec<LifecycleLock> = names
+            .iter()
+            .map(|name| self.lock_exact(name))
+            .collect::<Result<_>>()?;
         let _identity_lock = self.identity_lock()?;
-        self.bind_session_locked(agent_name, session_id, goal_command, true)
+        self.bind_session_locked(agent_name, session_id, goal_command, true, Some(&names))
     }
 
     /// [`Self::bind_session`] for a Claude Code conversation that the chat bridge found through
@@ -23629,10 +24822,25 @@ its drain would also type, so it was not queued",
             return Ok(false);
         }
         let _locks = self.try_record_locks(agent_name, "session bind")?;
-        if !names_none(&self.load(agent_name)?) {
+        let record = self.load(agent_name)?;
+        if !names_none(&record) {
             return Ok(false);
         }
-        self.bind_session_locked(agent_name, session_id, None, false)?;
+        // The bridge logs this lane's problem once and tries again
+        // at a later scan, so a pinned lane is a reported skip in
+        // that log rather than a quiet `false` or a failed loop.
+        match self.record_write_pin(&record.name, &record.token) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return Err(fail(format!("session bind skipped, because {reason}")))
+            }
+            Err(error) => {
+                return Err(fail(format!(
+                    "session bind skipped, because its record pins can't be read: {error}"
+                )))
+            }
+        }
+        self.bind_session_locked(agent_name, session_id, None, false, None)?;
         Ok(true)
     }
 
@@ -23644,6 +24852,11 @@ its drain would also type, so it was not queued",
         session_id: &str,
         goal_command: Option<&[String]>,
         allow_transfer: bool,
+        // The lifecycle lock set an explicit bind took before
+        // identity: the lane and every archived owner its first
+        // scan found. The bridge's discovered bind transfers
+        // nothing, so it names none.
+        locked: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Value> {
         if session_id.is_empty() || session_id.contains('\0') {
             return Err(fail(
@@ -23659,6 +24872,10 @@ its drain would also type, so it was not queued",
             return Err(fail("goal command must be a nonempty argument vector"));
         }
         let mut record = self.load(agent_name)?;
+        // An archived-owner transfer clears the archived
+        // generations before this record saves, so the pin refuses
+        // before anything is cleared.
+        self.refuse_pinned_record("bind session", &record)?;
         // A dead record -- its pane or workspace is positively gone --
         // can still be bound offline: naming its real session is the
         // repair route for a record revive cannot discover safely
@@ -23744,6 +24961,30 @@ its drain would also type, so it was not queued",
                     "native session is already registered as {:?}",
                     archived_owners[0].1.name
                 )));
+            }
+            // An owner the first scan didn't see stands outside the
+            // lock set, so its pin check wouldn't bind. Nothing has
+            // changed yet, and a repeat locks the set as it stands.
+            if let Some((_, owner)) = archived_owners.iter().find(|(_, owner)| {
+                name(&owner.name).is_ok()
+                    && locked.is_none_or(|locked| !locked.contains(&owner.name))
+            }) {
+                return Err(refused(format!(
+                    "bind session refused: archived owner {:?} appeared while the locks \
+                     were taken, so nothing was changed; repeat the bind",
+                    owner.name
+                )));
+            }
+            // Every archived owner is judged before any is cleared:
+            // these are direct writes no guarded save covers, and
+            // clearing one generation only to refuse the next would
+            // leave the session half transferred.
+            for (_, owner) in &archived_owners {
+                if let Some(reason) = self.record_write_pin(&owner.name, &owner.token)? {
+                    return Err(refused(format!(
+                        "bind session refused: {reason}; nothing was changed"
+                    )));
+                }
             }
             // Clear the archived generations first: a failure after
             // this point leaves the session unowned but bindable,
@@ -23916,6 +25157,7 @@ its drain would also type, so it was not queued",
         // a goal never waits without bound behind a stop, an archive or another send.
         let (_lock, options) = self.delivery_lock(agent_name, options, None, false)?;
         let mut record = self.load(agent_name)?;
+        self.refuse_pinned_record("goal", &record)?;
         record.input_allowed()?;
         if record.adapter == "herdr-relay" && record.harness == "codex" {
             // Refused before anything is queued, rather than after waiting for the pane.
@@ -23967,15 +25209,20 @@ its drain would also type, so it was not queued",
             &self.target(&record)?,
             &queue,
             &prompt,
-            options,
+            options.with_send_kind(SendKind::Goal),
             &identifier,
             None,
             &self.enqueue_stamps(&record),
         );
+        // The identifier was minted above, so the prompt can't be a
+        // duplicate. Clearing runs after the goal write, since saving
+        // the record this function still holds would resurrect a stamp
+        // cleared before it.
         match outcome {
             Ok(delivered) => {
                 record.goal_delivery = Some(delivered.outcome.as_str().to_owned());
                 self.save(&record)?;
+                self.clear_finished_for_work(&record, SendKind::Goal, false, &Ok(delivered));
                 Ok(self.goal_result(&record, goal_command))
             }
             Err(error) => {
@@ -23986,6 +25233,7 @@ its drain would also type, so it was not queued",
                         .to_owned(),
                 );
                 self.save(&record)?;
+                self.clear_finished_for_work(&record, SendKind::Goal, false, &Err(error.clone()));
                 Err(error)
             }
         }
@@ -24276,6 +25524,23 @@ its drain would also type, so it was not queued",
     fn archive_destination(&self, record: &AgentRecord) -> Result<(PathBuf, PathBuf)> {
         let archive = self.registry.join("archive");
         agent::create_private_directory(&archive, "agent archive", false, false)?;
+        self.check_archive_destination(record)
+    }
+
+    /// [`Self::archive_destination`] without creating the archive:
+    /// a stop preflight judges a destination free before the route
+    /// has proved the lane it would archive, and a refusal there
+    /// shouldn't leave an empty archive directory as its only
+    /// trace. An archive that already stands is held to the same
+    /// private-directory rules either way, and the route creates
+    /// it through `archive_destination` before anything publishes.
+    fn check_archive_destination(&self, record: &AgentRecord) -> Result<(PathBuf, PathBuf)> {
+        let archive = self.registry.join("archive");
+        match fs::symlink_metadata(&archive) {
+            Ok(_) => agent::validate_private_directory(&archive, "agent archive", false)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(fail(error.to_string())),
+        }
         let destination = archive.join(format!("{}-{}", record.name, record.token));
         match fs::symlink_metadata(&destination) {
             Ok(_) => {
@@ -24298,8 +25563,27 @@ its drain would also type, so it was not queued",
         destination: &Path,
         expected_record: &[u8],
     ) -> Result<()> {
+        self.publish_pinned_directory_reporting(
+            pinned,
+            destination,
+            expected_record,
+            &mut StopRouteOutcome::default(),
+        )
+    }
+
+    /// [`Self::publish_pinned_directory`] for a stop route: the
+    /// publication's own answer folds into `outcome`, ambiguous
+    /// namespace outcomes included. A proved rollback answers not
+    /// published, so a clean refusal keeps nothing.
+    fn publish_pinned_directory_reporting(
+        &self,
+        pinned: &PinnedAgentDirectory,
+        destination: &Path,
+        expected_record: &[u8],
+        outcome: &mut StopRouteOutcome,
+    ) -> Result<()> {
         let mut published = false;
-        self.publish_pinned_directory_with(
+        let result = self.publish_pinned_directory_with(
             pinned,
             destination,
             expected_record,
@@ -24310,7 +25594,9 @@ its drain would also type, so it was not queued",
                 || {},
                 |directory: &File, _label| directory.sync_all(),
             ),
-        )
+        );
+        outcome.publication(published);
+        result
     }
 
     fn publish_pinned_directory_with<Rename, AfterRename, AfterRollback, Sync>(
@@ -24711,6 +25997,7 @@ its drain would also type, so it was not queued",
         Ok(Some(content))
     }
 
+    #[cfg(test)]
     fn publish_archive(
         &self,
         pinned: &PinnedAgentDirectory,
@@ -24719,12 +26006,34 @@ its drain would also type, so it was not queued",
         expected_record: &[u8],
         before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        self.publish_archive_with(
+        self.publish_archive_reporting(
             pinned,
             destination,
             snapshot,
             expected_record,
             before_publish,
+            &mut StopRouteOutcome::default(),
+        )
+    }
+
+    /// Publish an archive for a stop route, reporting the
+    /// publication and any uncertain output install into `outcome`.
+    fn publish_archive_reporting(
+        &self,
+        pinned: &PinnedAgentDirectory,
+        destination: &Path,
+        snapshot: &Value,
+        expected_record: &[u8],
+        before_publish: impl FnOnce() -> Result<()>,
+        outcome: &mut StopRouteOutcome,
+    ) -> Result<()> {
+        self.publish_archive_with_outcome(
+            pinned,
+            destination,
+            snapshot,
+            expected_record,
+            before_publish,
+            outcome,
             (
                 |_pinned, _temporary| Ok(()),
                 |_pinned, _name, _temporary| Ok(()),
@@ -24736,6 +26045,7 @@ its drain would also type, so it was not queued",
         )
     }
 
+    #[cfg(test)]
     fn publish_archive_with<AfterWrite, AfterInstall, Rename, AfterRename, AfterRollback, Sync>(
         &self,
         pinned: &PinnedAgentDirectory,
@@ -24743,6 +26053,50 @@ its drain would also type, so it was not queued",
         snapshot: &Value,
         expected_record: &[u8],
         before_publish: impl FnOnce() -> Result<()>,
+        publication_hooks: (
+            AfterWrite,
+            AfterInstall,
+            Rename,
+            AfterRename,
+            AfterRollback,
+            Sync,
+        ),
+    ) -> Result<()>
+    where
+        AfterWrite: FnOnce(&PinnedAgentDirectory, &str) -> Result<()>,
+        AfterInstall: FnOnce(&PinnedAgentDirectory, &str, &str) -> Result<()>,
+        Rename: FnOnce(&File, &str, &File, &str) -> Result<()>,
+        AfterRename: FnOnce(),
+        AfterRollback: FnOnce(),
+        Sync: FnMut(&File, &str) -> io::Result<()>,
+    {
+        self.publish_archive_with_outcome(
+            pinned,
+            destination,
+            snapshot,
+            expected_record,
+            before_publish,
+            &mut StopRouteOutcome::default(),
+            publication_hooks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_archive_with_outcome<
+        AfterWrite,
+        AfterInstall,
+        Rename,
+        AfterRename,
+        AfterRollback,
+        Sync,
+    >(
+        &self,
+        pinned: &PinnedAgentDirectory,
+        destination: &Path,
+        snapshot: &Value,
+        expected_record: &[u8],
+        before_publish: impl FnOnce() -> Result<()>,
+        outcome: &mut StopRouteOutcome,
         publication_hooks: (
             AfterWrite,
             AfterInstall,
@@ -24777,10 +26131,13 @@ its drain would also type, so it was not queued",
             Err(error) => match error.state {
                 ArtifactInstallState::NotInstalled => return Err(*error.error),
                 ArtifactInstallState::Uncertain => {
+                    // The directory may already hold the new output, so
+                    // this isn't a clean refusal.
+                    outcome.crossed();
                     return Err(fail(format!(
                         "archive output installation is uncertain; replacement was preserved: {}",
                         error.error
-                    )))
+                    )));
                 }
                 ArtifactInstallState::Installed(installed) => {
                     if let Err(rollback) = Self::restore_installed_output_snapshot(
@@ -24813,19 +26170,22 @@ its drain would also type, so it was not queued",
             return Err(error);
         }
         let mut published = false;
-        if let Err(error) = self.publish_pinned_directory_with(
+        let publication = self.publish_pinned_directory_with(
             pinned,
             destination,
             expected_record,
             &mut published,
             (rename, after_rename, after_rollback, sync),
-        ) {
+        );
+        outcome.publication(published);
+        if let Err(error) = publication {
             if published {
                 return Err(error);
             }
             let rollback =
                 Self::restore_installed_output_snapshot(pinned, previous.as_deref(), installed);
             if let Err(rollback) = rollback {
+                outcome.crossed();
                 return Err(fail(format!(
                     "archive publication failed ({error}) and output rollback was incomplete: {rollback}"
                 )));
@@ -24840,8 +26200,9 @@ its drain would also type, so it was not queued",
         record: &AgentRecord,
         pinned: &PinnedAgentDirectory,
         options: &StopOptions,
+        outcome: &mut StopRouteOutcome,
     ) -> Result<Value> {
-        self.recover_legacy_adoption_locked_with(record, pinned, options, || {})
+        self.recover_legacy_adoption_locked_reported(record, pinned, options, outcome, || {})
     }
 
     // Every guard legacy adoption recovery makes before it publishes
@@ -24896,7 +26257,7 @@ its drain would also type, so it was not queued",
                 record.name
             )));
         }
-        let (_archive, destination) = self.archive_destination(current)?;
+        self.check_archive_destination(current)?;
         Ok(LegacyAdoptionStop {
             expected_token,
             expected_hash,
@@ -24904,15 +26265,32 @@ its drain would also type, so it was not queued",
             current: current_snapshot,
             before,
             text,
-            destination,
         })
     }
 
+    #[cfg(test)]
     fn recover_legacy_adoption_locked_with(
         &self,
         record: &AgentRecord,
         pinned: &PinnedAgentDirectory,
         options: &StopOptions,
+        after_output_preparation: impl FnOnce(),
+    ) -> Result<Value> {
+        self.recover_legacy_adoption_locked_reported(
+            record,
+            pinned,
+            options,
+            &mut StopRouteOutcome::default(),
+            after_output_preparation,
+        )
+    }
+
+    fn recover_legacy_adoption_locked_reported(
+        &self,
+        record: &AgentRecord,
+        pinned: &PinnedAgentDirectory,
+        options: &StopOptions,
+        outcome: &mut StopRouteOutcome,
         after_output_preparation: impl FnOnce(),
     ) -> Result<Value> {
         let LegacyAdoptionStop {
@@ -24922,15 +26300,18 @@ its drain would also type, so it was not queued",
             current: current_snapshot,
             before,
             text,
-            destination,
         } = self.legacy_adoption_stop_guards(record, pinned, options)?;
+        // The guards only checked, since a preflight shouldn't leave
+        // an empty archive; the route creates it and rechecks the
+        // destination before anything publishes.
+        let (_, destination) = self.archive_destination(&initial.record)?;
         let record = &initial.record;
         let current = &current_snapshot.record;
         let captured = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| fail(error.to_string()))?
             .as_secs_f64();
-        self.publish_archive(
+        self.publish_archive_reporting(
             pinned,
             &destination,
             &json!({
@@ -24960,6 +26341,7 @@ its drain would also type, so it was not queued",
                 }
                 Ok(())
             },
+            outcome,
         )?;
         self.raise_archived_at(&destination);
         Ok(json!({
@@ -25414,12 +26796,11 @@ its drain would also type, so it was not queued",
             "adopted record changed before dead adoption retirement",
         )?;
         self.require_dead_adoption(&initial.record)?;
-        let (_, destination) = self.archive_destination(&initial.record)?;
+        self.check_archive_destination(&initial.record)?;
         Ok(DeadRecordStop {
             expected_token,
             expected_hash,
             initial,
-            destination,
         })
     }
 
@@ -25442,12 +26823,11 @@ its drain would also type, so it was not queued",
             "native record changed before dead native retirement",
         )?;
         self.require_dead_native(&initial.record, expected_hash, options.keep_slot, recovery)?;
-        let (_, destination) = self.archive_destination(&initial.record)?;
+        self.check_archive_destination(&initial.record)?;
         Ok(DeadRecordStop {
             expected_token,
             expected_hash,
             initial,
-            destination,
         })
     }
 
@@ -25462,6 +26842,7 @@ its drain would also type, so it was not queued",
         agent_name: &str,
         record: &AgentRecord,
         options: &StopOptions,
+        recovery: &mut RecoveryAction,
     ) -> Result<bool> {
         if options.retire_dead_adoption || options.retire_dead_native {
             let pinned = self.pinned_agent_directory(agent_name)?;
@@ -25469,8 +26850,7 @@ its drain would also type, so it was not queued",
             if options.retire_dead_adoption {
                 self.dead_adoption_stop_guards(record, &pinned, &queue, options)?;
             } else {
-                let mut recovery = RecoveryAction::Doctor;
-                self.dead_native_stop_guards(record, &pinned, &queue, options, &mut recovery)?;
+                self.dead_native_stop_guards(record, &pinned, &queue, options, recovery)?;
             }
             // Publication refuses a pending rename or move too; the
             // move was judged before the slot plan, and the rename is
@@ -25497,10 +26877,12 @@ its drain would also type, so it was not queued",
         pinned: &PinnedAgentDirectory,
         queue: &RetirementQueue,
         options: &StopOptions,
+        outcome: &mut StopRouteOutcome,
     ) -> Result<Value> {
-        self.retire_dead_adoption_locked_with(record, pinned, queue, options, || {})
+        self.retire_dead_adoption_locked_reported(record, pinned, queue, options, outcome, || {})
     }
 
+    #[cfg(test)]
     fn retire_dead_adoption_locked_with(
         &self,
         record: &AgentRecord,
@@ -25509,15 +26891,34 @@ its drain would also type, so it was not queued",
         options: &StopOptions,
         after_initial_proof: impl FnOnce(),
     ) -> Result<Value> {
+        self.retire_dead_adoption_locked_reported(
+            record,
+            pinned,
+            queue,
+            options,
+            &mut StopRouteOutcome::default(),
+            after_initial_proof,
+        )
+    }
+
+    fn retire_dead_adoption_locked_reported(
+        &self,
+        record: &AgentRecord,
+        pinned: &PinnedAgentDirectory,
+        queue: &RetirementQueue,
+        options: &StopOptions,
+        outcome: &mut StopRouteOutcome,
+        after_initial_proof: impl FnOnce(),
+    ) -> Result<Value> {
         let DeadRecordStop {
             expected_token,
             expected_hash,
             initial,
-            destination,
         } = self.dead_adoption_stop_guards(record, pinned, queue, options)?;
+        let (_, destination) = self.archive_destination(&initial.record)?;
         after_initial_proof();
         let mut published = false;
-        self.publish_pinned_directory_with_preflight(
+        let publication = self.publish_pinned_directory_with_preflight(
             pinned,
             &destination,
             &initial.content,
@@ -25551,7 +26952,9 @@ its drain would also type, so it was not queued",
                 || {},
                 |directory: &File, _label| directory.sync_all(),
             ),
-        )?;
+        );
+        outcome.publication(published);
+        publication?;
         self.raise_archived_at(&destination);
         Ok(json!({
             "name": record.name,
@@ -25574,15 +26977,16 @@ its drain would also type, so it was not queued",
         queue: &RetirementQueue,
         options: &StopOptions,
         recovery: &mut RecoveryAction,
+        outcome: &mut StopRouteOutcome,
     ) -> Result<Value> {
         let DeadRecordStop {
             expected_token,
             expected_hash,
             initial,
-            destination,
         } = self.dead_native_stop_guards(record, pinned, queue, options, recovery)?;
+        let (_, destination) = self.archive_destination(&initial.record)?;
         let mut published = false;
-        self.publish_pinned_directory_with_preflight(
+        let publication = self.publish_pinned_directory_with_preflight(
             pinned,
             &destination,
             &initial.content,
@@ -25619,7 +27023,9 @@ its drain would also type, so it was not queued",
                 || {},
                 |directory: &File, _label| directory.sync_all(),
             ),
-        )?;
+        );
+        outcome.publication(published);
+        publication?;
         self.raise_archived_at(&destination);
         Ok(json!({
             "name": record.name,
@@ -25638,6 +27044,7 @@ its drain would also type, so it was not queued",
         pinned: &PinnedAgentDirectory,
         options: &StopOptions,
         recovery: &mut RecoveryAction,
+        outcome: &mut StopRouteOutcome,
     ) -> Result<Value> {
         if options.expected_token.is_none() {
             let snapshot = self.managed_record_snapshot(pinned, &record.token)?;
@@ -25655,19 +27062,23 @@ its drain would also type, so it was not queued",
                 keep_slot: false,
             };
         }
-        self.retire_managed_dead_locked_with(
+        self.retire_managed_dead_locked_reported(
             record,
             pinned,
             options.expected_token.as_deref(),
-            || {},
-            || {},
+            outcome,
             (
-                |_pinned, _temporary| Ok(()),
-                |_pinned, _name, _temporary| Ok(()),
+                || {},
+                || {},
+                (
+                    |_pinned, _temporary| Ok(()),
+                    |_pinned, _name, _temporary| Ok(()),
+                ),
             ),
         )
     }
 
+    #[cfg(test)]
     fn retire_managed_dead_locked_with<AfterWrite, AfterInstall>(
         &self,
         record: &AgentRecord,
@@ -25676,6 +27087,31 @@ its drain would also type, so it was not queued",
         after_preparation: impl FnOnce(),
         after_final_record_proof: impl FnOnce(),
         artifact_hooks: (AfterWrite, AfterInstall),
+    ) -> Result<Value>
+    where
+        AfterWrite: FnOnce(&PinnedAgentDirectory, &str) -> Result<()>,
+        AfterInstall: FnOnce(&PinnedAgentDirectory, &str, &str) -> Result<()>,
+    {
+        self.retire_managed_dead_locked_reported(
+            record,
+            pinned,
+            expected_token,
+            &mut StopRouteOutcome::default(),
+            (after_preparation, after_final_record_proof, artifact_hooks),
+        )
+    }
+
+    fn retire_managed_dead_locked_reported<AfterWrite, AfterInstall>(
+        &self,
+        record: &AgentRecord,
+        pinned: &PinnedAgentDirectory,
+        expected_token: Option<&str>,
+        outcome: &mut StopRouteOutcome,
+        (after_preparation, after_final_record_proof, artifact_hooks): (
+            impl FnOnce(),
+            impl FnOnce(),
+            (AfterWrite, AfterInstall),
+        ),
     ) -> Result<Value>
     where
         AfterWrite: FnOnce(&PinnedAgentDirectory, &str) -> Result<()>,
@@ -25772,10 +27208,11 @@ its drain would also type, so it was not queued",
             Err(error) => match error.state {
                 ArtifactInstallState::NotInstalled => return Err(*error.error),
                 ArtifactInstallState::Uncertain => {
+                    outcome.crossed();
                     return Err(fail(format!(
                         "managed retirement output installation is uncertain; replacement was preserved: {}",
                         error.error
-                    )))
+                    )));
                 }
                 ArtifactInstallState::Installed(installed) => {
                     if let Err(rollback) = Self::restore_installed_output_snapshot(
@@ -25832,9 +27269,13 @@ its drain would also type, so it was not queued",
             .pane_id
             .as_deref()
             .expect("proved pane identity");
+        // The pane close is this route's irreversible act, and it
+        // stands before the stopped bytes and the publication, so a
+        // failure after it keeps the departure marker.
+        outcome.crossed();
         self.client.close_pane(pane_id)?;
         atomic_replace_bytes(pinned, "agent.json", &stopped_bytes).map_err(|error| *error.error)?;
-        self.publish_pinned_directory(pinned, &destination, &stopped_bytes)?;
+        self.publish_pinned_directory_reporting(pinned, &destination, &stopped_bytes, outcome)?;
         self.raise_archived_at(&destination);
         let tab_closed = self.client.panes().ok().map(|panes| {
             panes
@@ -26254,7 +27695,7 @@ its drain would also type, so it was not queued",
         options: StopOptions,
     ) -> std::result::Result<Value, StopFailure> {
         let mut recovery = RecoveryAction::Doctor;
-        self.stop_with_options_inner(agent_name, &options, &mut recovery)
+        self.stop_prepared(agent_name, &options, &mut recovery)
             .map_err(|error| StopFailure {
                 error: Box::new(error),
                 recovery: recovery
@@ -26305,21 +27746,361 @@ its drain would also type, so it was not queued",
         Ok(())
     }
 
-    fn stop_with_options_inner(
+    /// `agentctl org departure cancel NAME`: clear every marker for
+    /// the record's current token, under the departing lifecycle lock
+    /// and the cap leaf. `--token` names an older generation whose
+    /// marker a successor has since replaced and no other remedy can
+    /// reach.
+    ///
+    /// The inner check requires a stop's own nonce to still stand
+    /// beside the token, so the two linearize: a cancel in the
+    /// prepare-to-lifecycle gap makes the stop refuse with a repeat,
+    /// and a route already running makes this wait for a real outcome,
+    /// which is why finding no record reports a finished stop rather
+    /// than an error. No record and no token still refuses by name,
+    /// since the name alone may match several markers.
+    pub fn org_departure_cancel(&self, requested: &str, token: Option<&str>) -> Result<Value> {
+        let effective = match self.resolve_alias(requested)? {
+            Some((current, alias)) => {
+                self.note_alias(requested, &alias);
+                current
+            }
+            None => requested.to_owned(),
+        };
+        name(&effective)?;
+        let _lifecycle = self.lock_exact(&effective)?;
+        let _cap = self.cap_leaf_lock()?;
+        let departures = coordination::read_departures(&self.registry);
+        departures.require_clean()?;
+        // An unreadable record isn't an absent one: treating it as
+        // gone would clear markers for a lane nobody could judge.
+        let record = if self.record_absent(&effective)? {
+            None
+        } else {
+            Some(self.read_record(&effective)?)
+        };
+        let Some(target) = token
+            .map(str::to_owned)
+            .or_else(|| record.as_ref().map(|r| r.token.clone()))
+        else {
+            return Err(refused(format!(
+                "no live record names {effective:?}, and its name alone may match several \
+                 departure markers; pass --token to name the generation to clear"
+            )));
+        };
+        // A printed token marker resolves the way every other token
+        // argument does, against this lane's markers alone: the
+        // comparison is per-record, never a global lookup, and this
+        // cancel holds only the named lane's lifecycle lock. The
+        // token arm keeps a lane renamed after its preparation
+        // reachable through its current and former tokens.
+        let scoped: Vec<_> = departures
+            .markers
+            .iter()
+            .filter(|marker| {
+                marker.agent == effective
+                    || record
+                        .as_ref()
+                        .is_some_and(|record| record.answers_to(&marker.token))
+            })
+            .collect();
+        let tokens: BTreeSet<String> = scoped
+            .iter()
+            .filter(|marker| token_matches(&target, &marker.token))
+            .map(|marker| marker.token.clone())
+            .collect();
+        if tokens.len() > 1 {
+            return Err(refused(format!(
+                "that token marker matches {} standing departures for {effective:?}; \
+                 pass the exact token",
+                tokens.len()
+            )));
+        }
+        let nonces: Vec<String> = scoped
+            .iter()
+            .filter(|marker| tokens.contains(&marker.token))
+            .map(|marker| marker.nonce.clone())
+            .collect();
+        let cancelled = coordination::remove_departures(&self.registry, &nonces)?;
+        let target = tokens.into_iter().next().unwrap_or(target);
+        Ok(json!({
+            "name": effective,
+            "token": target,
+            "cancelled": cancelled,
+            "outcome": if record.is_some() { "cancelled" } else { "stop-already-finished" },
+            "detail": if record.is_some() {
+                "the markers are gone; the reports a preparation moved stay moved"
+            } else {
+                "no live record stands, so the stop this cancel was racing already finished"
+            },
+        }))
+    }
+
+    /// One stop, with its departure prepared before any route takes a
+    /// lock of its own.
+    ///
+    /// Placing the rehome inside each route doesn't work, for three
+    /// reasons the routes themselves show. They hold identity, pane
+    /// and pinned-queue locks beside the departing lifecycle lock, so
+    /// an org transaction inside any of them waits on its own flock or
+    /// inverts a sender's order. The exact-byte routes publish what
+    /// an operator pinned, so a write between their guards and
+    /// publication makes them refuse. And a cloud halt or a wrapper
+    /// stop is irreversible long before archival, so no seam inside a
+    /// route honestly precedes everything. This wrapper is where
+    /// preparation lives instead, since both CLIs
+    /// reach [`Self::advised_stop_with_options`] directly.
+    ///
+    /// Deterministic refusals run first, through the prepare variant
+    /// of the control preflight, which judges each runtime's own
+    /// guards and answers the generation it judged. That variant
+    /// deliberately doesn't borrow the headless branch's
+    /// blocked-wrapper refusal, since a real stop retries that
+    /// wrapper, and its recovery sink reaches every site filling one
+    /// today, so an incomplete move keeps the advice this entry point
+    /// exists to print. Preparation must then find the judged token
+    /// once its own locks stand, or a same-name successor that wins
+    /// the gap gets its span rehomed on judgements made about its
+    /// predecessor. A mistyped digest therefore costs nobody their
+    /// span, at the price of repeating a slot judgement that may take
+    /// minutes. What stays with the routes is only what races them
+    /// either way: pane census and identity, queued UI input, the
+    /// halt, the wrapper ask, and publication rechecks.
+    ///
+    /// The invariant that makes the repetition safe is narrower than
+    /// "every proof holds every lock", and it's worth saying plainly.
+    /// The preflight publishes nothing — no record, archive
+    /// destination, departure marker, slot, or wrapper ask — and it
+    /// hands a route only the token it judged, so a route can't lean
+    /// on a judgement the preflight made without that route's locks.
+    /// The proof that publishes is the route's own, under its locks,
+    /// with the final proof inside publication itself. Lock files and
+    /// queue lock files may still be new, and the one decisive cleanup
+    /// is abandoning a provably dead launching candidate, which the
+    /// route always did and still does. Departure preparation is the
+    /// bounded exception on the other side: it rejudges the token and
+    /// the journals under its narrow locks, not death, digest, or
+    /// slot, so a race in the gap can move a span before the route
+    /// refuses, with the marker removed and the moved reports named.
+    /// A mistyped digest costs nobody their span; races remain.
+    ///
+    /// Every route then keeps its own locks, guards and bytes exactly
+    /// as they stand. The only additions are the internal token and
+    /// nonce check after the lifecycle lock and the load, and the
+    /// outcome facts each route reports. Filling the prepared token
+    /// into `expected_token` instead would silently satisfy the
+    /// turn-runner route's requirement that an operator name the
+    /// generation, so the binding travels beside the options and
+    /// never inside them.
+    ///
+    /// A failed adoption needs none of this, and doesn't come through
+    /// here: the adoption holds identity and the new lane's lifecycle
+    /// lock from record creation to archival, so nothing can record a
+    /// report under a token nobody has seen.
+    fn stop_prepared(
         &self,
         agent_name: &str,
         options: &StopOptions,
         recovery: &mut RecoveryAction,
     ) -> Result<Value> {
+        // Preparation and the reproof work by exact name, while the
+        // route keeps the caller's spelling: its lock and load resolve
+        // a kept alias themselves, and its document names what the
+        // caller named.
+        let effective = match self.resolve_alias(agent_name)? {
+            Some((current, alias)) => {
+                self.note_alias(agent_name, &alias);
+                current
+            }
+            None => agent_name.to_owned(),
+        };
+        let judged = self.stop_preflight_prepare(&effective, options, recovery)?;
+        let prepared = PreparedDeparture::new(
+            &effective,
+            self.prepare_departure(&effective, &judged, unix_seconds(), None, None)?,
+        )?;
+        let mut outcome = StopRouteOutcome::default();
+        let result =
+            self.stop_with_options_inner(agent_name, options, recovery, &prepared, &mut outcome);
+        let (markers, warning) = self.settle_departure(&prepared, outcome);
+        match result {
+            Ok(mut result) => {
+                if let Some(departure) = departure_document(&prepared.preparation, markers) {
+                    result["departure"] = departure;
+                }
+                if let Some(warning) = warning {
+                    result["departure_warning"] = json!(warning);
+                }
+                Ok(result)
+            }
+            Err(error) => {
+                let mut notes = Vec::new();
+                if let Some(note) = departure_moved_note(&prepared.preparation) {
+                    notes.push(note);
+                }
+                if markers == "kept" {
+                    notes.push(format!(
+                        "its departure marker stands, so the lane holds no reports meanwhile; \
+                         rerun `{}` to converge it, or `agentctl org departure cancel {}` to \
+                         clear the marker",
+                        self.agentctl_command(&["stop", agent_name]),
+                        prepared.name
+                    ));
+                }
+                if let Some(warning) = warning {
+                    notes.push(warning);
+                }
+                Err(with_departure_note(
+                    error,
+                    (!notes.is_empty()).then(|| notes.join("; ")),
+                ))
+            }
+        }
+    }
+
+    /// Require the record a route loaded under its lifecycle lock to
+    /// be the generation preparation judged, with this attempt's
+    /// nonce still standing beside it.
+    ///
+    /// The two refusals linearize a cancel against a route. A cancel
+    /// in the prepare-to-lifecycle gap cleared the marker, so this
+    /// attempt refuses with a repeat rather than stopping a lane a
+    /// delegate may have landed a report under meanwhile. A route
+    /// already running holds the lifecycle lock, so a cancel waits
+    /// for a real outcome instead. A different current token covers a
+    /// same-name replacement and a revive inside the gap alike.
+    fn check_prepared_departure(
+        &self,
+        record: &AgentRecord,
+        prepared: &PreparedDeparture,
+        repeat: &str,
+    ) -> Result<()> {
+        let departures = coordination::read_departures(&self.registry);
+        departures.require_clean()?;
+        let standing = departures.markers.iter().any(|marker| {
+            marker.nonce == prepared.nonce && marker.token == prepared.preparation.token
+        });
+        match departure_binding(&prepared.preparation.token, &record.token, standing) {
+            DepartureBinding::Bound => Ok(()),
+            DepartureBinding::Replaced => Err(fail(format!(
+                "agent {:?} was replaced or revived after its departure was prepared, so \
+                 this attempt judged a generation that no longer stands; nothing was \
+                 stopped. {repeat}",
+                record.name
+            ))),
+            DepartureBinding::Cancelled => Err(fail(format!(
+                "the departure of agent {:?} was cancelled after it was prepared, so this \
+                 attempt no longer holds the marker that kept reports off the lane; \
+                 nothing was stopped. {repeat}",
+                record.name
+            ))),
+        }
+    }
+
+    /// Reprove the record after a route and settle its markers by
+    /// [`reconcile_departure`], answering what happened to them and a
+    /// warning when they couldn't be settled.
+    ///
+    /// The reproof takes the departing lifecycle lock and the cap
+    /// leaf, in a cancel's order. Reading the record without the
+    /// lifecycle lock wouldn't be enough: an archived headless lane
+    /// revives under its old token, so a wrapper that saw no record
+    /// and cleared that token unlocked could clear a fresh marker the
+    /// revived lane's next stop had just written. The prepared name
+    /// is canonical, so this lock is the one the route
+    /// held even when the caller named a kept alias. A record that can't
+    /// be read, or markers that can't be changed, keeps every marker
+    /// and says so, since a marker left standing is safe and reachable
+    /// while a marker removed on a guess isn't.
+    pub(super) fn settle_departure(
+        &self,
+        prepared: &PreparedDeparture,
+        outcome: StopRouteOutcome,
+    ) -> (&'static str, Option<String>) {
+        let settle = || -> Result<&'static str> {
+            let name = &prepared.name;
+            let _lock = self.lock_exact(name)?;
+            let _cap = self.direct_reports_lock()?;
+            let current = if self.record_absent(name)? {
+                None
+            } else {
+                Some(self.read_record(name)?.token)
+            };
+            Ok(
+                match reconcile_departure(current.as_deref(), &prepared.preparation.token, outcome)
+                {
+                    DepartureReconciliation::ClearToken => {
+                        coordination::clear_departures_for_tokens(
+                            &self.registry,
+                            &BTreeSet::from([prepared.preparation.token.clone()]),
+                        )?;
+                        "cleared"
+                    }
+                    DepartureReconciliation::Keep => "kept",
+                    DepartureReconciliation::RemoveOwn => {
+                        coordination::remove_departures(
+                            &self.registry,
+                            std::slice::from_ref(&prepared.nonce),
+                        )?;
+                        "removed-own"
+                    }
+                },
+            )
+        };
+        match settle() {
+            Ok(markers) => (markers, None),
+            Err(error) => (
+                "kept",
+                Some(format!(
+                    "the departure markers couldn't be settled ({error}), so they stand; \
+                     `agentctl org audit` lists them and `agentctl org departure cancel {}` \
+                     clears them",
+                    prepared.name
+                )),
+            ),
+        }
+    }
+
+    fn stop_with_options_inner(
+        &self,
+        agent_name: &str,
+        options: &StopOptions,
+        recovery: &mut RecoveryAction,
+        prepared: &PreparedDeparture,
+        outcome: &mut StopRouteOutcome,
+    ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         self.abandon_dead_revive_for_stop(agent_name)?;
         let mut record = self.load_with_stop_advice(agent_name, Some(&mut *recovery))?;
+        // Bound to the prepared generation and this attempt's nonce,
+        // after the lifecycle lock and the load and before any route
+        // judges anything else. The options stay the operator's own.
+        self.check_prepared_departure(
+            &record,
+            prepared,
+            &format!(
+                "Rerun `{}` if the lane should still stop",
+                self.agentctl_command(&["stop", agent_name])
+            ),
+        )?;
+        // Preparation judged the subject's journals under its own
+        // lock set, so a journal in the preflight gap costs nobody
+        // their span. This recheck covers the gap after it, where a
+        // compliant restart, switch, replace, or rename now refuses
+        // the standing marker itself and a bare revive of a dead
+        // lane deliberately supersedes it, which the nonce check
+        // above already named. What's left is an older build's
+        // journal, and archiving out from under that one is still
+        // worth refusing; handing the subject's lifecycle lock from
+        // preparation to this route would close the window whole,
+        // and that surgery on the narrow set is priced separately.
+        self.refuse_journal_pin("stop", &record.name)?;
         Self::stop_option_guards(&record, options)?;
         if record.adapter == turn_runner::ADAPTER {
-            return self.retire_turn_runner(record, options, recovery);
+            return self.retire_turn_runner(record, options, recovery, outcome);
         }
         if record.is_headless() {
-            return self.retire_headless(record, options);
+            return self.retire_headless(record, options, outcome);
         }
         if options.retire_dead_adoption {
             Self::dead_adoption_anchor(&record)?;
@@ -26364,7 +28145,7 @@ its drain would also type, so it was not queued",
         }
         record = confirmed_record;
         if record.is_cloud() {
-            return self.cloud_stop(record, options);
+            return self.cloud_stop(record, options, outcome);
         }
         if self.pending_move_destination_for_stop(&record)?.is_some() {
             *recovery = RecoveryAction::Move {
@@ -26399,7 +28180,8 @@ its drain would also type, so it was not queued",
             let (pinned, queue) = retirement
                 .as_ref()
                 .expect("retirement pins and locks are held");
-            let result = self.retire_dead_adoption_locked(&record, pinned, queue, options)?;
+            let result =
+                self.retire_dead_adoption_locked(&record, pinned, queue, options, outcome)?;
             return self.remove_slot_after_retire(&record.name, slot_judgement, result, kept_slot);
         }
         if options.retire_dead_native {
@@ -26407,7 +28189,7 @@ its drain would also type, so it was not queued",
                 .as_ref()
                 .expect("retirement pins and locks are held");
             let result =
-                self.retire_dead_native_locked(&record, pinned, queue, options, recovery)?;
+                self.retire_dead_native_locked(&record, pinned, queue, options, recovery, outcome)?;
             return self.remove_slot_after_retire(&record.name, slot_judgement, result, kept_slot);
         }
         if options.recover_legacy_adoption {
@@ -26417,7 +28199,7 @@ its drain would also type, so it was not queued",
                 .ok_or_else(|| fail("legacy adopted record has no pane identity"))?;
             let _pane_lock = self.pane_lock(pane_id)?;
             let pinned = self.pinned_agent_directory(agent_name)?;
-            let result = self.recover_legacy_adoption_locked(&record, &pinned, options)?;
+            let result = self.recover_legacy_adoption_locked(&record, &pinned, options, outcome)?;
             return self.remove_slot_after_retire(&record.name, slot_judgement, result, kept_slot);
         }
         if options.expected_record_sha256.is_some() {
@@ -26443,8 +28225,9 @@ its drain would also type, so it was not queued",
                     .any(|pane| pane.pane_id == pane_id)
                 {
                     if let Some((missing, detail)) = self.closed_foreign_target(&record) {
-                        let result =
-                            self.archive_closed_foreign(agent_name, record, missing, &detail)?;
+                        let result = self.archive_closed_foreign(
+                            agent_name, record, missing, &detail, outcome,
+                        )?;
                         drop(identity_lock);
                         return self.remove_slot_after_retire(
                             agent_name,
@@ -26514,8 +28297,12 @@ its drain would also type, so it was not queued",
             let native_session_warning =
                 self.last_chance_native_session(&mut record, Some(&persisted_info));
             record.lifecycle = "stopped".to_owned();
-            self.save(&record)?;
+            self.save_as_owner(&record)?; // the prepared departure is this stop's own pin
+                                          // The record now says stopped, and a failed rename can't
+                                          // prove it didn't move: the marker stands for the repeat.
+            outcome.crossed();
             self.move_to_archive(agent_name, &destination, &archive)?;
+            outcome.published = true;
             let mut result = json!({
                 "name": agent_name,
                 "archive": destination,
@@ -26544,7 +28331,7 @@ its drain would also type, so it was not queued",
                 let _pane_lock = self.pane_lock(&recorded[0].pane_id)?;
                 let pinned = self.pinned_agent_directory(agent_name)?;
                 let result =
-                    self.retire_managed_dead_locked(&record, &pinned, options, recovery)?;
+                    self.retire_managed_dead_locked(&record, &pinned, options, recovery, outcome)?;
                 drop(identity_lock);
                 return self.remove_slot_after_retire(
                     &record.name,
@@ -26576,7 +28363,7 @@ its drain would also type, so it was not queued",
                         .is_some_and(|cwd| Some(cwd) == fs::canonicalize(&record.cwd).ok()))
             {
                 record.pane_id = Some(owned[0].pane_id.clone());
-                self.save(&record)?;
+                self.save_as_owner(&record)?; // the prepared departure is this stop's own pin
             }
         }
         let (archive, destination) = self.archive_destination(&record)?;
@@ -26618,10 +28405,14 @@ its drain would also type, so it was not queued",
             native_session_warning =
                 self.last_chance_native_session(&mut record, stop_info.as_ref());
             record.lifecycle = "stopping".to_owned();
-            self.save(&record)?;
-            // Muse records whether its session ended cleanly, and closing the pane kills it
-            // mid-session: its next resume then reports the previous run ended abnormally.
-            // Ask it to exit first; the pane close below ends whatever is left (#920).
+            self.save_as_owner(&record)?; // the prepared departure is this stop's own pin
+                                          // Muse records whether its session ended cleanly, and closing the pane kills it
+                                          // mid-session: its next resume then reports the previous run ended abnormally.
+                                          // Ask it to exit first; the pane close below ends whatever is left (#920).
+                                          // Ending the harness and closing the pane are the acts a
+                                          // failure can't take back, and an error from either can't
+                                          // prove it didn't happen.
+            outcome.crossed();
             if record.harness == "muse" {
                 if let Some(identity) = record
                     .harness_anchor()
@@ -26665,8 +28456,12 @@ its drain would also type, so it was not queued",
             native_session_warning = self.last_chance_native_session(&mut record, None);
         }
         record.lifecycle = "stopped".to_owned();
-        self.save(&record)?;
+        self.save_as_owner(&record)?; // the prepared departure is this stop's own pin
+                                      // An empty pane reaches here without closing anything, so the
+                                      // stopped write is its own point of no return.
+        outcome.crossed();
         self.move_to_archive(agent_name, &destination, &archive)?;
+        outcome.published = true;
         let tab_closed = if owned.is_empty() {
             Some(false)
         } else {
@@ -35816,6 +37611,138 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     }
 
     #[test]
+    fn adopt_records_no_creation_credit_and_grants_no_reclaim() {
+        use agent_queue::identity::{Ancestor, Ancestry};
+
+        // A scratch record copied for the coordinator and the plain
+        // worker who adopts, neither of them granted anything.
+        let scratch = Fixture::new();
+        scratch.start(None);
+        let template =
+            agent::read_private_json(&scratch.root.join("registry/agents/worker/agent.json"))
+                .unwrap();
+        fn document(fixture: &Fixture, name: &str) -> Value {
+            agent::read_private_json(
+                &fixture
+                    .root
+                    .join(format!("registry/agents/{name}/agent.json")),
+            )
+            .unwrap()
+        }
+        fn put(fixture: &Fixture, template: &Value, name: &str, pid: u64) {
+            let mut value = template.clone();
+            value["name"] = json!(name);
+            value["token"] = json!(format!("{name}-generation"));
+            value["pane_id"] = json!(format!("{name}-pane"));
+            value["tab_id"] = json!(format!("{name}-tab"));
+            value["terminal_id"] = Value::Null;
+            value["lifecycle"] = json!("running");
+            value["paused"] = json!(false);
+            value["cwd"] = json!(fixture.root.display().to_string());
+            null_session_fields(&mut value);
+            value["harness_identity"] = json!(Fake::harness(pid));
+            for key in [
+                "created_by",
+                "managed_by",
+                "manager_role",
+                "finished",
+                "purpose",
+                "slot",
+            ] {
+                value.as_object_mut().unwrap().remove(key);
+            }
+            value["slot"] = Value::Null;
+            agent_queue::registry::prepare(&fixture.root.join("registry")).unwrap();
+            let directory = fixture.root.join(format!("registry/agents/{name}"));
+            if !directory.exists() {
+                DirBuilder::new().mode(0o700).create(&directory).unwrap();
+            }
+            agent::atomic_json(&directory.join("agent.json"), &value).unwrap();
+        }
+        fn setup<'a>(
+            fixture: &'a Fixture,
+            template: &Value,
+            finished: bool,
+        ) -> ManagedAgents<'a, Fake> {
+            put(fixture, template, "coord", 88);
+            put(fixture, template, "worker", 77);
+            if finished {
+                let path = fixture.root.join("registry/agents/worker/agent.json");
+                let mut value = document(fixture, "worker");
+                value["finished"] = json!({
+                    "schema": "agentctl-finished/v1", "kind": "done",
+                    "since": 1.0, "verdict": "DONE: the work"
+                });
+                agent::atomic_json(&path, &value).unwrap();
+            }
+            let mut manager = fixture.manager();
+            manager.coordinator_set("coord").unwrap();
+            manager.caller_ancestry = Some(Some(Ancestry {
+                boot_id: "22222222-3333-4444-5555-666666666666".to_owned(),
+                links: vec![
+                    Ancestor {
+                        pid: 999_999,
+                        starttime_ticks: 999_999,
+                    },
+                    Ancestor {
+                        pid: 77,
+                        starttime_ticks: 77,
+                    },
+                ],
+            }));
+            fixture.prepare_foreign();
+            manager
+        }
+
+        // The ordinary branch records the caller edge alone, and
+        // that edge is no reclaim either: a bare `manage` by the
+        // same plain worker still needs a role it doesn't hold.
+        let fixture = Fixture::new();
+        let manager = setup(&fixture, &template, false);
+        manager.adopt("foreign", fixture.adopt_options()).unwrap();
+        let adopted = document(&fixture, "foreign");
+        assert!(adopted.get("created_by").is_none(), "{adopted}");
+        assert_eq!(adopted["managed_by"]["agent"], "worker");
+        assert_eq!(adopted["managed_by"]["token"], "worker-generation");
+        let error = manager.manage("foreign", ManageAction::Caller).unwrap_err();
+        assert!(
+            error.to_string().contains("holds no manager role"),
+            "{error}"
+        );
+
+        // A finished caller lands no edge at all. Real work later
+        // clears its stamp, and the reclaim exception still can't
+        // fire, because the adopt earned no creation credit for it
+        // to prove itself against.
+        let fixture = Fixture::new();
+        let manager = setup(&fixture, &template, true);
+        let result = manager.adopt("foreign", fixture.adopt_options()).unwrap();
+        let adopted = document(&fixture, "foreign");
+        assert!(adopted.get("created_by").is_none(), "{adopted}");
+        assert!(adopted.get("managed_by").is_none(), "{adopted}");
+        assert!(adopted.get("unowned").is_some(), "{adopted}");
+        assert!(
+            result["direct_report_warnings"]
+                .to_string()
+                .contains("records no edge to it"),
+            "{result}"
+        );
+        let path = fixture.root.join("registry/agents/worker/agent.json");
+        let mut worker = document(&fixture, "worker");
+        worker.as_object_mut().unwrap().remove("finished");
+        agent::atomic_json(&path, &worker).unwrap();
+        let error = manager.manage("foreign", ManageAction::Caller).unwrap_err();
+        assert!(
+            error.to_string().contains("holds no manager role"),
+            "{error}"
+        );
+        assert!(
+            document(&fixture, "foreign").get("managed_by").is_none(),
+            "the refused reclaim saved no edge"
+        );
+    }
+
+    #[test]
     fn adoption_refuses_a_duplicate_pane_and_preserves_the_first_generation() {
         let fixture = Fixture::new();
         let adopted = fixture.adopt();
@@ -36069,6 +37996,23 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
         // count every status row used before, edges included.
         let fixture = Fixture::new();
         adopt_fleet(&fixture, &["fleet-a", "fleet-b", "fleet-c"]);
+        // An assigned edge alone creates no authority, so the
+        // manager this case means to count under holds a grant.
+        let path = fixture.root.join("registry/agents/fleet-a/agent.json");
+        let mut document = agent::read_private_json(&path).unwrap();
+        document["manager_role"] = json!({
+            "schema": "agentctl-manager-role/v1", "state": "granted",
+            "grant_id": "0123456789abcdef0123456789abcdef",
+            "root": {"name": "coord",
+                "registry": fs::canonicalize(fixture.root.join("registry"))
+                    .unwrap().display().to_string(),
+                "token": "coord-generation"},
+            "changed_at": 1.0,
+            "proof": {"kind": "designated-coordinator", "agent": "coord",
+                "token": "coord-generation"},
+            "charter_attempt": 1,
+        });
+        agent::atomic_json(&path, &document).unwrap();
         let manager = fixture.manager();
         manager
             .manage("fleet-b", ManageAction::By("fleet-a".to_owned()))
@@ -39297,6 +41241,41 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
         assert!(fixture.client.closed.lock().unwrap().is_empty());
     }
 
+    /// Run `send` behind a held lifecycle lock with the change named, for a
+    /// waiter whose own record isn't the one that moves: `manage`
+    /// loads its manager before it waits for the lane, so the manager
+    /// is what a replacement can stale under it.
+    fn during_lock_wait<T: Send>(
+        fixture: &Fixture,
+        holder: LifecycleLock,
+        name: &str,
+        change: impl FnOnce(),
+        send: impl FnOnce() -> T + Send,
+    ) -> T {
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(send);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let report =
+                    crate::lock_wait::contention(&fixture.root.join(fixture.registry_name), name);
+                if report["waiters"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty())
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the send never registered as a waiter: {report}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            change();
+            drop(holder);
+            waiting.join().unwrap()
+        })
+    }
+
     /// Doctor names a bridged team whose agents can't load the chat skill (#3136).
     mod chat_skill_links;
     /// A stranded Claude Code prompt proved taken by its pinned session's transcript (#1099).
@@ -39305,10 +41284,14 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     mod command_guard;
     /// The coordinator designation, created_by and managed_by edges, manage and the tree.
     mod control;
+    /// Manager roles, parking, markers, and their writers.
+    mod coordination;
     /// Offline retirement of an exact adopted generation with no runtime mutation.
     mod dead_adoption;
     /// Recipient checks around input, anchors, rename transactions and doctor.
     mod definite_hold;
+    /// Departure outcome reconciliation, cancel, stale dry runs and send clearing.
+    mod departures;
     /// The direct-report cap, delegate, and --takes-reports (#3015).
     mod direct_reports;
     /// Launch and live effort options, and their per-harness refusal.
@@ -39365,6 +41348,8 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     /// Turn age and queued input in status and send, urgent delivery, and agents found by their
     /// pinned harness when Herdr misdetects their pane.
     mod progress;
+    /// The pin inside `save`, automatic skips, and reserved names.
+    mod record_pins;
     /// Recorded conversation and launch policy, with no status-time mutation.
     mod recovery_metadata;
     mod redact;

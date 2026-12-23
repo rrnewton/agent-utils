@@ -634,11 +634,32 @@ repair's lane set is dynamic, so a set that changed while its locks were
 taken drops them and plans again, bounded, rather than locking a new name
 out of sorted order. A replacement drops it with its binding lock once the
 designation lands, before declarations work, while an org move keeps its
-whole set through its read-back. It is dropped before any launch, brief delivery, or delegate send, and no path holds it
-under a queue delivery, binding, or pane lock. A drain's delivery yield and
+whole set through its read-back. It is dropped before any launch, brief
+delivery, or delegate send, and no pane lock ever stands beside it.
+
+A finished-stamp round is the path that does hold the cap leaf under a queue
+delivery lock, because scanning a queue a drain is moving work through would
+stamp a lane that's working again. That round takes its whole set differently,
+and the difference is what makes the combination safe rather than a new
+deadlock. Every lock in the set is a nonblocking try in the global order —
+binding, designation, the named lifecycle locks, identity, the subject's queue
+delivery lock, then the cap leaf — so the round never waits on a later lock
+while holding an earlier one, and it adds no wait edge in either direction. A
+busy lock makes it drop everything and come back, and so does a judgement that
+moved under the locks: if rejudging needs a name the round didn't lock, or a
+queue it didn't lock, the round starts over instead of writing from a plan its
+locks don't cover. Two minutes of rounds is the bound, after which the
+transaction refuses and changes nothing. Drainers release delivery across their
+readiness and typing waits, so the holds a try can meet are claims, commits,
+and cancels. That's a reason a round usually gets in, not a guarantee that it
+will: a queue somebody keeps busy for the whole bound leaves the stamp for a
+later pass.
+
+A drain's delivery yield and
 pane retake, a countermand's second pane, per-item claim tries, and layout
-migration's tries inside an agent directory therefore add no edge to or from
-it: a cap waiter waits only on a holder doing registry reads and record
+migration's tries inside an agent directory still add no blocking edge to or
+from the cap. A cap waiter therefore waits only on a holder doing registry
+reads, a queue scan, and record
 saves, plus an org move's designation side effects and read-back, and that
 holder itself waits for no lock. The direct-report cap section below
 says what it serialises and what can still change the tree outside it.
@@ -1404,6 +1425,65 @@ anchors were saved, recovery remains blocked and identifies the retained
 candidate record and terminal for inspection. `--dry-run` does not change
 records, locks, tabs, or processes. Batch recovery skips live and non-running
 records, continues past blocked names, and exits 75 if any name remains blocked.
+
+A Rust dry revive is advice from the evidence it could judge without locks,
+not a promise that the real command will launch. Where a row carries
+`carried_edge`, that field does come from the real edge rejudgement, run on a clone against a snapshot read at
+that moment: a manager still eligible for that edge keeps it, a stale,
+nominal, parked-manager, finished-manager, or cyclic edge takes the
+deliberate-unowned marker, and parked, coordinator, free, and foreign lanes
+say so in their own outcome. A tree nobody can judge — a malformed departure
+marker, for example — reads `unjudged` and blocks a row that would otherwise
+say `revive` or `recover`, because the real command fails closed on it. The
+edge can still change before the real run, since the dry run holds nothing
+while it looks.
+
+What else a dry row proves depends on its shape. A live interactive lane with
+no journal gets the expected-token, lifecycle, death, pane, conversation,
+profile, launch-spec, directory, and slot-policy checks, and a headless lane
+gets its wrapper state and wrapper preflight; a journal row judges the
+candidate and the recorded presentation, and a revive-debt row names the debts
+without settling them. The archived route is the Rust edition's, since Python
+has no `--archived` route, and an archived lane meets its journal fence before
+any row or rename: a rename journal or a switch, replace, or ordinary restart
+journal reserving the name, or a malformed departure marker or journal, is an
+error there, dry run included and with nothing changed, rather than a blocked
+row. A stranger wins over the lane's own journal as much as without one, which
+is a deliberate difference from a plain revive's dry run, where the same
+stranger comes back `blocked`. The lane's own pane journal isn't a stranger,
+and the two branches answer it differently. An archived headless lane is
+judged where it sits in much the same way as a live one, that journal
+included, so its dry row comes back `blocked` naming the archive when one
+stands and the real command errors without renaming anything, since no wrapper
+launch wrote one beside it. An interactive lane whose own pane journal stands
+isn't an archived restore at all: the route hands it directly to a plain
+`revive` of the pending journal before anything renames or rewrites the
+archive. Its dry run therefore returns `recover` when the candidate verifies
+and `blocked` when the inspection or the carried edge can't be judged, with
+`transaction_phase` and `carried_edge` and no `archived` key or restore
+detail, and an expected token has to match the journal's old token. The real
+command publishes the candidate the interrupted revive already launched and
+keeps the exact stopped archive it pinned, or errors with the journal retained
+when the archive or the candidate no longer proves itself. The real
+interactive branch asks again under its locks before any rename, too, since a
+journal can land while those locks are waited for. Beyond the fence, an
+archived interactive row with no journal of its own checks only that its
+sessions don't disagree and what its carried edge would become. It doesn't
+check the expected token, debts, death, pane, or launch plan, so its `revive`
+means only that an archive stands there to restore. No dry shape takes the
+binding, lifecycle, identity, queue, pane, or cap locks, runs the
+evicted-token transaction, or proves that the launch will work. A live
+interactive dry run does fence the journals it doesn't own, though, in both
+editions and after its skips: a lane that's still alive still reads `skip`,
+while a dead one under a rename journal or a switch, replace, or ordinary
+restart journal in `.restarts/` comes back `blocked` with that rerun named,
+and a pending revive journal blocks the same way beside any neighbour its
+completion would refuse. Those reads hold no lock, so they're a snapshot
+rather than the real command's judgement. The real command rejudges everything
+under its locks, and anything that moved, appeared, or became unreadable since
+the dry run can change its answer. Python's dry revive judges less again: a
+coordinated lane comes back blocked by name, with the Rust command, rather
+than carrying a `carried_edge` at all.
 
 A revive interrupted while launching can leave a candidate whose harness never
 came up, for example killed under load (#899 revive-abandon-dead-candidate).
@@ -2491,10 +2571,21 @@ userguide` documents the whole flow.
 
 The direct-report cap is in both editions, because a start that ignored it
 would be the bypass. Designation, the control commands (`coordinator`,
-`tree`, `manage`), `delegate`, `org`, and `start --takes-reports` are Rust edition
-only; the Python edition refuses them by name, records no control edge, and
-reads the tree the Rust edition recorded when it orders agents and counts
-the cap.
+`tree`, `manage`), `delegate`, `manager`, `park`, `unpark`, `org`, and
+`start --takes-reports` are Rust edition
+only; the Python edition refuses them by name and records no control edge,
+role, or park. The one coordination field it writes is the
+deliberate-unowned marker on its own starts, so a lane it creates keeps
+counting instead of spending a span only in its own check. What it does
+share is the reading: the Python edition derives the same role-effective
+tree from the recorded fields, so its cap, its `children_count`, and its
+list ordering don't believe a nominal manager the Rust edition already
+rolled up. Both editions stamp `send_kind` on the queue documents they
+write, too. The editions still differ; the residuals are named where they bite
+below: a coordinated lane is Rust's to stop, revive, and restart, work
+Python queues doesn't itself clear a finished stamp, a turn-runner's turns
+aren't queue documents at all, and Python's `restart --team` still walks
+the raw recorded subtree into refusals for the managed lanes it finds.
 
 One agent of a registry can be designated its coordinator, and in the Rust
 edition every agent records who started it and who controls it now:
@@ -2529,9 +2620,24 @@ reports the old generation's tokens prove, then writes the designation under
 the same locks. The token is the proof, so a lane from before a revive or a
 rename moves with the rest; a coordinator revived after its designation and
 then stopped leaves both tokens in its archive, and lanes carrying either one
-move. Every readable lifecycle moves, a stopped lane included, rather than a
-revive bringing the stale edge back. Nothing else does: an unowned lane,
-another registry's lane, a lane stranded on some other name, a
+move. Health turnover needs one more shape of that proof, because it stops
+the dead coordinator before a replacement exists. Where that stop finds no
+eligible destination, the marker it writes names the generation whose report
+each lane was, and the replacement's set rewires those markers by the same
+tokens, including on a retry after a failed start. That's the ordinary shape,
+but it isn't every report in every registry. A coordinator whose own recorded
+edge rolls its span up to an eligible granted ancestor — a coordinator
+recorded under a granted manager, say — leaves its reports with that ancestor
+instead, because the stop had a real manager to hand them to and wrote no
+marker for a replacement to claim. The replacement then rewires only what a
+standing edge or a departure marker still proves was the old coordinator's,
+and the ancestor keeps the span it was handed. A report a journal or its own
+departure pins doesn't move in the set either; it rides in
+`direct_reports.skipped` with a warning, exact bytes intact, while the rest
+of the team moves. Subject to those two qualifications, every readable
+lifecycle moves, a stopped lane included, rather than a
+revive bringing the stale edge back. Nothing else does: a lane un-owned any
+other way, another registry's lane, a lane stranded on some other name, a
 sub-coordinator's own reports, the new root, and the old coordinator itself
 keep the edges they have, because a shared registry never charges one
 coordinator for another team's lanes. Where the rewired edges would leave the
@@ -2583,7 +2689,11 @@ token, and the corrupt record might be the very manager that does, former
 tokens included, so claiming the set would guess about it. The audit stays
 useful beside it; make the record readable again, then repeat `--apply`.
 Otherwise `--apply` rewires the set to the designated coordinator in name
-order, every readable lifecycle included, and the cap refuses nothing. Where
+order, every readable lifecycle included, and the cap refuses nothing. A
+stranded lane a journal or a departure pins stays in the stranded rows but out
+of `would_rewire` and `rewired`, named in `skipped` with a warning, and a
+pinned coordinator refuses the apply whole; the audit says so rather than
+promising a repair that won't run. Where
 the repair would leave the coordinator in a raw cycle — its recorded manager
 is one of the stranded lanes, say — its own manager edge clears first under
 the same locks, as a replacement does, and a standing cycle clears on a
@@ -2618,13 +2728,32 @@ it syncs Herdr tabs: first the lead — the designated coordinator
 and the liaison seats (the agent a chat bridge targets, and explicitly
 marked liaisons) — then coordinators, then workers pinned to a live chat
 thread, then other workers, with unmanaged tabs last. A coordinator is an
-agent with direct reports in the `managed_by` tree (subcoords included);
-coordinators order by transitive report count descending — every
-descendant counted once — so a coordinator leading a deeper tree comes
-before a shallower one, and the lead stays on top. Lead members order
-among themselves by the same count, then by seat (a bridge target before a
-marked liaison before a designated coordinator holding neither seat), then
-by name. A worker is pinned when an active chat thread binding in a
+agent with direct children in the role-effective tree, not the raw
+`managed_by` edges, so a nominal manager ranks as the worker it is and a
+granted or creating manager keeps its span. The counts read readable
+records in every lifecycle — a stopped child still nests, a corrupt one
+counts for nobody — and coordinators order by transitive count
+descending, every descendant counted once, so a coordinator leading a
+deeper tree comes before a shallower one.
+
+The root fallback decides the top of that order, and it's worth saying
+plainly. When a designation resolves, every parentless readable agent
+hangs directly under the coordinator and every authorized subtree ends
+there too, so the coordinator's transitive count is every other readable
+agent. Lead members order by that count before seat, which means a
+designated coordinator always comes first, however much of the team a
+bridge target or a marked liaison leads: the seat rule (a bridge target
+before a marked liaison before a designated coordinator holding neither
+seat) only separates lead members whose counts tie, which in practice
+means liaison seats beside each other, or a registry with no designation
+at all. Free-floating, stale-token, other-registry, and parked lanes all
+swell the coordinator's ordering count even though several of them spend
+no cap span, because display hangs them there and counting is a separate
+fact about the lane. Take the designation away and the fallback goes with
+it: granted and creation reports still resolve, while a former
+coordinator nobody granted holds nothing and ranks as a worker.
+
+A worker is pinned when an active chat thread binding in a
 discovered bridge's `thread-bindings.json` names it, resolved through
 rename and revive by token; an ended binding does not pin. Everywhere the
 final tie-break is agent name ascending, and unmanaged tabs sort by label,
@@ -2633,11 +2762,16 @@ zero reports no longer ranks an agent as a coordinator: it ranks pinned or
 worker by binding. The order is computed fresh on every pass and is never
 stored. Chat scope and root groups are specific to `!who`: the current agent
 (a bound thread's agent, else the channel's own) shows its sub-team
-alone, while the shared policy orders siblings inside the chart. Persistent lanes carry `· pinned` there; that marker is
-not the thread-pinned ordering class. Chat scope and root groups are specific to `!who`: the current agent
-(a bound thread's agent, else the channel's own) shows its sub-team
-alone, while the shared policy orders siblings inside the chart. Persistent lanes carry `· pinned` there; that marker is
-not the thread-pinned ordering class.
+alone, while the shared policy orders siblings inside the chart.
+Persistent lanes carry `· pinned` there; that marker is not the
+thread-pinned ordering class. A chart line also carries `· departing` when a
+departure marker names the lane's current token and `· finished (KIND)` after
+it when a finished stamp stands, since a span rolled up past a finished
+manager needs that fact to explain its shape. `!who NAME` says the same thing
+in detail as `- finished: KIND`. A manager cycle gets no header of its own in
+a chart agentctl derived, because the derivation cuts an authorized cycle at
+its first member and a nominal one finds nobody; the detail view still calls
+the cut lane's control `cycle`.
 
 After `start`, `revive`, `adopt`, `attach-self` or `coordinator set`, when
 the agent is a coordinator or liaison under this policy, agentctl moves its
@@ -2667,20 +2801,570 @@ each `{"agent", "registry", "token", "proof"}`:
 registered agent of this registry: agentctl walks its own process ancestry to
 the nearest pinned harness process of a registered agent (`proof:
 harness-ancestry`). A human at a shell, a timer, or a process whose ancestry
-stops at a box relay records nothing. `start --no-edges`, `adopt --no-edges`, or
-`"record_edges": false` in a launch profile turn the edges off. Edges name a
+stops at a box relay records nothing, marker included, because nobody
+chose to un-own that lane. `start --no-edges`, `adopt --no-edges`, or
+`"record_edges": false` in a launch profile turn the edges off on purpose,
+and those three do stamp the deliberate-unowned marker below. Edges name a
 token too, so a renamed agent keeps its workers and a revived one answers to its
 earlier tokens, which it lists in `former_tokens`.
 
 Control is a tree, not a star: the designated coordinator is the root, a
-lieutenant whose `managed_by` names the coordinator manages workers whose
-`managed_by` names the lieutenant, and so on to any depth. `agentctl tree`
-prints it, with `--json` for tokens, edges and each agent's `harness_pid`. An
-agent with no manager, a manager no readable record here answers to, a manager in
-another registry, or a cycle cut hangs under the coordinator, while a
-stopped readable manager keeps its children in the tree. Every control
-decision follows `managed_by`, never `created_by`: whom `watch-agents` tells
-about an agent, and the order in which `restore` revives agents.
+lieutenant manages workers, and so on to any depth. `agentctl tree`
+prints it, with `--json` for tokens, edges and each agent's `harness_pid`.
+Which tree it prints matters, and that's the next section: one
+role-effective tree decides whom `watch-agents` tells about an agent, what
+the cap counts, where a lane nests, and the order in which `restore`
+revives agents, while the recorded edges stay visible as annotations
+rather than as its shape. One reader hasn't moved: Python's
+`restart --team` still walks each record's raw `managed_by` edge by name,
+so it restarts a nominal manager's recorded subtree where the Rust
+edition restarts the caller's role-effective descendants.
+
+#### Manager roles, parking, and the role-effective tree (Rust verbs, both editions read)
+
+Management beyond the helpers an agent created itself is a granted role
+with a charter. It isn't a side effect of moving an edge, because that's
+exactly how a cap under pressure manufactures a nominal manager: finished
+seats get delegated to a slice worker for span relief, its brief says the
+lead owns everything, and the watcher, the tree, and the cap all believe
+the edge anyway while the one party who doesn't refuses in prose nobody's
+routing can read.
+
+```sh
+agentctl manager grant lieutenant --brief-file brief.md
+agentctl manager list
+agentctl manager decline
+agentctl park lane-a lane-b --reason 'finished; awaiting retirement' --review-in 2
+agentctl unpark lane-a
+agentctl org audit
+agentctl org audit --json
+agentctl org departure cancel lane-a
+```
+
+A recorded edge is authorized when the manager is the designated
+coordinator, when the manager holds a current explicit grant, or when the
+edge is a creation edge for that lane, which the records already prove.
+Creation authority is edge-scoped and nothing writes it down, so starting
+a helper makes you that helper's manager and can't manufacture authority
+over anyone else. A manager whose role is declined or revoked, or who is
+parked, finished, or departing, authorizes nothing, creation edges
+included. Everyone else walks the recorded chain past the edges nobody
+authorized, and the first real manager the walk reaches is where the lane
+nests, counts, and routes. A lane under a nominal manager therefore
+reaches the coordinator only when there isn't a real manager in between,
+and the nominal manager's line says how many recorded reports it doesn't
+hold. There's no limit on how deep that walk goes. A set of the names one
+walk has already seen is what ends it, never a depth bound, so a nominal
+chain reaches a granted ancestor however far away it stands, while a nominal
+cycle finds nobody and the coordinator fallback claims the lane for display.
+The ancestor, notice-routing, and team-declaration walks end the same way,
+and the Python tree mirrors the roll-up and the authorized-cycle cut. An
+arbitrary bound would strand a lane whose real manager was merely far away,
+which is why nobody should add one back.
+
+**Decision: placement, proof, and counting are three sets.** The tree hangs
+every parentless lane under the designated coordinator, because a lane nobody
+proved still needs somewhere to sit in `tree`, tab order, and
+`children_count`, and its notices still need somebody to tell. Hanging there
+proves nothing, though. A free-floating, stale-token, other-registry,
+malformed-edge, or self-edge lane has no proved parent and counts for nobody,
+however the tree displays it. A resolved edge in this registry (an
+unclassified roll-up and a cycle cut included), a deliberate-unowned marker,
+and a park each prove the parent the derivation landed on instead. Counting
+narrows that set once more: the lane must be live and not the coordinator,
+and a parked lane spends no span until its review passes.
+
+The reason for the split is what the root fallback would otherwise mail.
+`send --to-children` from the coordinator reads proved children, since
+placement alone would broadcast to another team's free lanes in a shared
+registry, and a team restart would restart them. Skip-level marks, raw-slash
+standing, and the coordinator-lean hook's own-lanes test read proved parents
+for the same reason. Parked lanes need one more sentence, because they aren't
+fallback lanes: a park is the coordinator's own list, so a parked lane still
+answers to the coordinator in the proved set, and an overdue park counts
+again. Broadcasts and team restarts drop parked lanes themselves, all the
+same, since parking already decided that finished work may sit until its
+review. A reader that wants a span therefore has to say which set it means,
+and `children_count` is never the answer to that question.
+
+**A finished worker never holds reports.** A `DONE:` or `BLOCKED:` verdict
+stamps the finish on the first watcher pass that proves it, a dead harness
+stamps when its episode is due, and the same transaction rehomes the recorded
+reports it may rewrite to the nearest authorized ancestor, then an eligible
+coordinator, then the deliberate-unowned marker. Real work cancels that stamp
+whether it's still waiting or was already delivered after the verdict's turn.
+The transaction holds the queue's delivery lock while one scan places every
+document in its phase — waiting, claimed, processed, and failed — because a
+headless wrapper or a drain can start work during a pass without ever taking
+a lifecycle lock, and the stamp, the notice-only clearing, and the withdrawal
+below all need the same answer rather than three readings of one queue.
+
+The phases aren't interchangeable evidence, and the scan says so. Waiting
+work nobody claimed is set aside by a tombstone or a deadline, since it will
+never type. A stranded paste that no tombstone recalled is the one pending
+shape that already crossed the barrier: recovery can strip its claim
+stamps when the text may sit in the composer, so the scan carries
+`stranded_at` and dates the item by its newest typing stamp, never by a
+queueing that can fall long before the paste. A proven-not-arrived requeue and
+a never-typed repend carry no such stamp, so they stay ordinary waiting
+work. Claimed work takes the opposite rule: a cancel writes its
+tombstone without a lock and already admits the prompt may be typing, and a
+deadline can pass after the claim, so neither recalls work whose claim or
+paste stamp stands, however it's spelled. A failed filing counts where
+typing may have reached the pane, which is where an acknowledgement deadline
+files work that's running and will never be replayed; a filing proved never
+to have reached its pane doesn't, since a blocked prompt started no turn.
+A verdict doesn't date claimed work at all, because it may be typing now, and
+a stale claim only defers the stamp until recovery files or repends it.
+Processed work is dated by its confirmation or start, and failed work by the
+newest stamp that proves it crossed the barrier, with its filing time only
+where no barrier stamp stands.
+
+A dead stamp answers a narrower question. Work that's merely waiting and
+input the harness holds don't cancel one, since a gone harness runs neither
+and its reports still need to move, and neither does work that crossed the
+barrier before the pass, because the pass re-proved the harness gone after
+it. Work whose newest barrier stamp — its claim, typing, or delivery, with a
+failed filing's own time only where no barrier stamp stands, and a stranded
+paste dated by its typing included — landed after the pass's own clock does
+cancel it: a harness that took real work while the pass judged it
+dead either came back or was never gone, so the next pass judges it afresh. A
+stale claim that a deadline only filed failed during the pass doesn't cancel
+one, because the work crossed long before the pass re-proved the harness
+gone, however fresh the filing looks. Dating that work by its newest barrier
+stamp is conservative in the other direction: a stale claim whose typing or
+start landed during the pass can spare a lane that's gone until the next
+pass.
+
+Work typed at the pane leaves no queue document, so the watcher looks again
+just before each stamp, with no lock held: status, screen or event log,
+transcript, and held input. A turn no document explains defers the stamp, a
+dead stamp needs the harness still gone, and a lane nobody could read again
+waits for the next pass rather than stamping on a classification minutes old.
+A verdict whose lane reads gone on the fresh look stamps only where the
+backend proved that lane itself gone: a headless wrapper proved not running,
+or Herdr or tmux naming the row's own pane, tab, or workspace missing, with
+the identifier standing whole rather than as a prefix of a neighbour's.
+Panes close around a live lane all the time, so the session scan skips a
+missing neighbour, and a refusal that names another lane or nobody at all
+proves nothing here; a timeout, a server that didn't answer, a refused
+recipient, and a session scan that found no match are all a lane nobody
+could read. A dead stamp keeps its wider gone reading instead, since its
+episode already proved the absence sustained past its window.
+What remains is the window between that fresh read and the stamp write,
+because none of the transaction's locks stops somebody typing at the terminal.
+The read happens once, before the transaction, rather than once per round.
+Ordinarily the window is a filesystem judgement and one round of nonblocking
+tries, and a busy lock can send those rounds around again for two minutes;
+that bound governs the rounds rather than the whole window, since the last
+judgement, the queue scan, and the writes sit outside it. Work typed inside it
+can still take a stamp. A later pass clears that stamp once it proves the newer
+turn — work still running takes sustained proof, and a screen-only turn that
+finished between passes may prove nothing — and clearing doesn't bring the span
+back. Reading the pane under the global lock set would only shrink the window.
+Closing it whole would need terminal input excluded across the stamp.
+
+The pass also withdraws a pending finish notice when work crossed the barrier
+after classification, claimed work, a paste stranded in the composer, and
+failed filings included, so the recipient isn't told a working lane finished;
+a copy already standing in somebody's queue can't be unsent. The stranded
+paste counts by its typing stamp even where recovery repended it and stripped
+its claim stamps, once that move has settled, while work that's merely
+waiting doesn't, a proven-not-arrived requeue included. A second scan runs
+only where the first found nothing, since listing the queue again can't
+unfind work; it catches the ordinary move that settles into a counted phase
+between the listings, while an item still moving through both scans, one that
+moves again during the second, and one a tombstone sets aside on its way back
+to the inbox stay the residual the next pass reads under its locks. An
+unreadable queue document the scan examines names itself in the pass report beside the ones that read, since it neither proves
+work nor hides a document that does, so the withdrawal leaves a finish standing
+on an unknown alone. The stamp asks the opposite question and answers it the
+other way: it reports `unjudged` rather than stamping over something nobody
+could read that could be work. A broken waiting or claimed document blocks a
+verdict at any age, exactly as the readable kind would, while one that's
+already crossed the barrier is dated by its file time against the same anchor,
+so a corrupt filing from months ago doesn't strand a span the queue was never
+going to prune. Because every stamp inside a filing was captured before
+some writer wrote the filing, the scan doesn't even read crossed documents whose file time
+puts them before its anchor; it reads waiting and claimed documents whole,
+and the recent crossed ones beside them, instead of a queue's whole history
+under the stamp's locks. An old corrupt filing therefore stops naming itself
+in every pass, too. A lane directory that won't list has no documents to date and blocks
+any stamp its phase could cancel. A dead stamp still ignores an unknown
+pending document outright, since waiting work is what that lane ordinarily
+holds and a harness that's gone runs none of it; a readable stranded paste
+dated after the pass is the narrower proof, and the transaction counts that
+one. Proven work wins over a
+broken document either way, so the report names work where work is what it found.
+
+Stops, retirements, and severing replaces prepare their departure before any
+route takes a lock, so a report never lands on a lane that's leaving. One pin
+rule covers the records those transactions mustn't touch. A pending revive,
+rename, or restart journal — `.restarts/` included, so a replace that crashed
+after its harness exited keeps the span it meant to keep — pins a record by
+digest, and a departure pins the exact bytes its own stop checked. A
+transaction that sweeps a span therefore skips a pinned report with a named
+warning and moves the rest, while a command that named the pinned lane or its
+target refuses whole before it changes anything. An unreadable
+journal or a malformed departure marker fails closed, since nobody can say
+which record it pins. That bargain is deliberately broad, and it's worth
+knowing its price: every guarded record save — the ordinary form that
+refuses and the automatic form that skips alike — scans all the journals
+and departure markers, so one corrupt journal anywhere in the registry
+refuses named writes to lanes it never mentioned and makes every
+automatic write skip until an operator removes or repairs it. The owner
+form checks no pin and scans nothing, since the judgement that earned it
+— an owner route fencing the journals it doesn't own, or the resume
+below proving a handoff journal stands alone — already happened under
+that route's locks. That's where a corrupt journal meets such a route,
+rather than at its save. Nothing is rewritten on a guess in the
+meantime, and the refusal says which journal or marker nobody could judge. An ordinary restart journal in its first phase, where
+nothing has been typed, pins nobody, and neither does one a newer generation
+has left stale, since its
+own route ignores or drops it; a switch or replace journal pins in every
+phase. Completion rejudges the carried edge when it resumes,
+which is what makes leaving the record alone safe rather than merely careful.
+Rewrites never refuse for the cap, because a finish and a stop happen whether
+or not the coordinator has room.
+
+**Decision: the pin lives in the record save, not in a list of callers.** A
+list is only as good as the last writer somebody remembered to add, and the
+writers that walked past it were the automatic ones nobody was looking at: a
+watcher's session follow, a bridge's session bind, a doctor repair, a cloud
+send recording an endpoint. The ordinary save therefore refuses a record a
+journal reserves or a departure marker pins for its current token, as
+`record write refused: {reason}; nothing was changed`. The reason names the
+journal kind and the rerun that finishes it, or the departure with its two
+exits — rerun its stop, or clear the marker with
+`agentctl org departure cancel NAME`. Commands that check the pin before their
+own side effects use a shorter form instead, `{what} refused: {reason};
+nothing was changed`, with the same reason inside it. Snapshot planners still
+have a generic form of their own, so not every pin refusal names the rerun. Apart from the resume
+below, a route writes without the check only for the pin it owns exactly —
+revive, rename, restart, stop, and departure preparation or settlement — and
+each of those fences the journals it doesn't own under the locks that exclude
+the other claimants. Archived backfill and session transfer still write records
+directly under their own pin reads, so the save isn't quite the only writer.
+Loading a record knows only revive and rename journals, by design now that the
+save carries the pin: those two make the generation itself unsure, while a
+departing or restart-held lane still has to list, chart, and answer status. A cloud restart and a same-pane restart
+write no journal of their own, so neither is an owner, and both meet the pin
+before anything ends rather than half way through.
+
+`resume` beside a handoff journal alone is the one exception, and it lives in
+the pause command rather than in the save. A switch or replace whose handoff
+owes its notice because the lane was paused would otherwise be stuck in a
+circle, since the rerun can't queue the notice while the lane is paused and a
+guarded resume couldn't unpause it while the journal stands. By `handoff` the
+live harness is published and the journal owes only work beside it, none of
+which judges the live record by digest, so an explicit resume can clear the
+pause there. Every earlier phase that pins anybody still refuses, as do a
+revive or rename journal and a departure, however small the write looks, and
+pausing the lane again refuses too, because only resuming earns the exception.
+The Python edition mirrors that rule, its turn-runner pause included.
+
+What a caller does with a pin depends on who asked. A command somebody typed
+refuses, since they need to know their change didn't land. An automatic pass
+skips that one lane and reports why where the pass reports things, since one
+pinned lane shouldn't stop it judging the rest and shouldn't go unmentioned
+either. Doctor carries `repair_skipped` on the lane's row, a session follow
+ends as `session follow skipped, because {reason}`, and a session re-pin warns
+`agentctl: warning: session re-pin skipped, because {reason}`. A cloud send
+still goes to the endpoint it resolved and warns that it didn't record it,
+while a wrapper's bookkeeping stays owed so its retry loop pins the harness
+identity later. The check binds while the writer holds the lane's lifecycle
+lock, which is the lock a journal owner takes before it writes a pin. The
+slot-owner note takes a short lifecycle wait for exactly that binding,
+since a stop can hold the lock while it waits for the wrapper whose bind
+thread is calling, and a note that can't lock in time skips with a warning
+rather than writing unbound. The one remaining writer that can't hold the
+lock is a wrapper launch's record update, which would deadlock its
+launcher by taking it before `headless.lock` stands. It still skips a pin
+that stands when it asks, with the update owed, and a pin written between
+its check and its write isn't excluded. That window is that route's to
+close with the lock, not the save's to hide.
+
+A journal reserves names as well as bytes, so creation meets the same pin
+before any side effect, as `{what} refused: the name is reserved, because
+{reason}; nothing was created`. That covers a start, adopt, cloud start,
+attach-self, or registration under a replace's `new_name`, a rename's new
+name, or a revive journal's name, since a fresh lane taking that name would
+leave a standing operation finishing over the wrong record. A malformed
+departure marker refuses creation too, adopt included, in both editions.
+Adopt used to warn and proceed in Python, and recovery doesn't earn that
+exception any more, because the corrupt marker may pin the very caller an
+adopt edge would name and the refusal already names the operator action that
+clears it. That's separate from the cap, where adopt still warns. Stopping a
+lane a journal holds refuses for the mirror reason: the stop would archive it
+out from under an interrupted restart, switch, or replace without saying
+anything superseded it, so the preflight names that rerun and prepares no
+departure. A departure marker isn't checked there, because a repeat stop has
+to converge its own marker. A rename refuses at both ends, the lane it would
+move and the name it would move to, and a rename rerun that finds a revive
+journal, a restart journal it doesn't own, or a departure standing beside
+its own journal stops rather than moving the record out from under any of
+them, in both editions.
+
+The owner routes claim their journals rather than sampling them. A switch or
+replace takes chat-binding and then the sorted locks of every name its journal
+reserves, rejudges the record, the aliases, the bindings, and every journal it
+doesn't own there, and writes the journal's opening phase before it cancels a
+prompt or interrupts a turn; a clean refusal after that removes the journal it
+wrote. A plain restart claims its journal under the lifecycle lock, sweeps only
+ordinary journals a newer generation left stale, and fences strangers again in
+the exit's before-exit hook, since an ordinary journal still in that opening
+phase pins nobody across the idle wait. Departure preparation judges the
+subject's journals inside its own transaction, so a journal landing after a stop's preflight costs nobody
+their span. The handoff rename owns exactly its replace journal's path, where a
+boolean used to skip every restart journal. A bare revive refuses every journal
+it doesn't own in every phase — an ordinary `exiting`, a same-harness
+`handoff`, a malformed document, a second journal beside the first — in its
+pending, minting, and headless branches alike, so a lane a reboot left
+mid-restart now waits for that restart's rerun instead of coming back through
+restore. An explicit `--abandon-candidate` still abandons an unproven
+candidate beside an owning journal, since abandoning launches nothing and the
+mint after it fences again.
+
+Departures divide by what the route is doing, and the code says so beside each
+one. Bringing a lane back from dead or archived deliberately supersedes its
+departure, with the rejudgement or the debt amendment clearing the old markers,
+and a severing replace owns its marker across a crash that fell before the
+journal recorded the nonce. Keeping a live lane alive doesn't earn that: a
+plain restart, a switch, a replace that keeps its bindings, a fresh severing
+replace, and the gentle shutdown all refuse a standing marker, because a stop
+already moved that lane's reports and relaunching it would say nothing about
+the span that's gone. Python writes no restart journal, so its restart holds
+the lifecycle lock from the final idle proof through the bare shell and the
+revive instead, and its pending revive fences a rename journal, a restart
+journal, and a departure it doesn't own.
+
+A lane doesn't lose its stamp for reading its own mail, and the accounting
+matches deliveries to turns one by one instead of counting notices against
+them. Only a confirmed digest explains a turn at all: a claimed one may carry
+nothing but a claim written before any typing, and a failed one is filed
+precisely because nobody proved whether it arrived, so neither can explain a
+turn that definitely ran. Members of one combined prompt are one delivery,
+input the harness still holds comes off the newest deliveries because a queued
+digest hasn't run yet, and each turn since the stamp needs its own delivery.
+A held count the screen can't make exact explains nothing, since Claude Code's
+hint proves only that one or more inputs wait and every confirmed digest could
+be among them. The
+transcript tail also has to reach the stamped turn before any of it counts,
+since a handful of digests shouldn't explain turns nobody can see any more.
+Two calls are worth knowing before you meet them. A digest queued during one
+digest turn and run as the next is explained only within thirty seconds of
+slack, equality included; one begun more than thirty seconds before the
+previous turn ended explains neither turn, and the stamp
+clears once a pass proves the turn. Clearing raises no notice by itself, but
+the lane's later idle or stalled episodes can alarm for reading its own mail. The accounting can't tell that queued digest from work typed at the
+pane with a digest queued behind it, and digests are spaced far wider than a
+digest turn runs, which is why the rule takes the alarm. A screen-only
+interactive lane has no notice-only rule at all, since it offers no transcript
+tail and nothing bounds what somebody typed there; a stamp it would otherwise
+lose clears rather than trusting the queue alone for ever.
+
+Two watcher guards keep the notices honest beside those writes. A headless
+verdict doesn't swallow its queue: work the wrapper still hasn't delivered
+raises its own `stalled` notice, timed from the oldest deliverable item, while
+the finish keeps its stamp proof and idle escalations. And a pass that stamps
+finishes and then can't rebuild the control view flushes nothing by the old
+recipients — not in that pass, not in the quick check or the rest between
+passes, batches already formed included — until a later pass reads a tree it
+can trust and re-decides the recipients from it. Clearing a stamp brings no
+reports back. In the
+Rust edition, work a send newly lands clears it, while notices, charters,
+status requests, and a duplicate of a prompt already queued don't, so a
+coordinator who wants a lane managing again sends it work first and
+delegates after. The kind that decides that is the `send_kind` both
+editions stamp on every queue document they write — ordinary sends, owner
+prompts, briefs, goals, handoffs, and recovery continues are work, the
+rest isn't — rather than a guess at message IDs, though a document an
+older build left unstamped still reads by its old shape. Two paths sit
+outside that sentence. Work the Python edition queues carries the kind
+and still leaves the stamp standing, because only the Rust send path and
+a watcher pass that proves the lane working again, or idle on a newer
+turn, clear one; delegating straight after a Python send can therefore
+meet a lane agentctl still calls finished. And a turn-runner's turns live
+in its own runtime format, not as queue documents, so they carry no
+`send_kind` and no stamp judgment reads them as queued work. Idle without a
+verdict, an API error, a stall, and a prompt prove nothing, since nobody
+showed the work ended. A standing agent and the designated coordinator
+don't finish this way, and a cloud lane's finish is unproved until
+somebody stops it.
+
+Those transactions are the Rust edition's, and Python says so instead of
+bypassing them. A Python `stop`, `revive`, or `restart` refuses a lane
+that holds recorded reports (a parked lane's remembered edge included),
+carries `managed_by`, `created_by`, `manager_role`, `parked`, `finished`,
+`standing`, or `former_tokens`, is the designated coordinator, or stands
+under a departure marker or a revive debt. The refusal prints the exact Rust
+command to repeat, and nothing changes. Python fails closed where it can't
+judge that state, too: a departures directory it can't open or scan, a file
+standing where that directory belongs, a revive-debts directory that isn't
+private or won't scan, and any standing debt entry it can't decode as a
+well-formed debt each count as malformed rather than as nothing standing,
+because a permissions problem shouldn't read more kindly than a malformed
+marker. Only an absent directory is no markers or no debts. The cap stops on
+the same malformed departures, cap off included. A dry revive
+reports that lane blocked, `--all` carries the blocked row past the lanes
+it can still judge, and a journal doesn't make the tree Python's to
+settle. The judgement runs under the cap lock, so a coordination writer
+can't land in the middle of the reading; a report recorded after that
+lock drops, during a long stop, is the one race only the Rust departure
+marker closes. A valid deliberate-unowned marker alone doesn't refuse,
+though, since it carries no edge to rejudge, and that's what lets Python
+stop and revive the lanes its own starts create.
+
+Standing is required where authority is created, and today's caller model
+stands where it isn't. The owner at a console and the designated
+coordinator may grant or revoke anyone but the coordinator itself, and a
+granted manager may do the same inside its own role-effective subtree,
+which is how a real sub-coordinator delegates further down without
+reaching across the tree. A creation-only manager may grant nobody.
+`manager decline` is the proved caller giving its own role back, so it
+takes no name. Decline and revoke are states rather than deletions, which
+is what makes them stick through restarts, revives, and helper starts;
+only a fresh grant, with a new charter, clears one. A grant also survives
+a coordinator change, since managing a span shouldn't flood a new root with
+notices from managers who are still doing the job, and revoke is how a new
+coordinator ends one it doesn't want. None of this is an access-control
+system, and it doesn't claim to be one: every process here runs as one
+user, and what the standing rule stops is a brief or a script creating
+management authority as a side effect of relieving a cap.
+
+The charter goes last and says it wins. Granting queues one message
+agentctl generates — you own your reports, you contact them, you
+disposition their notices, you send your manager one summary per work
+cycle, and a brief that tells you otherwise doesn't change the record —
+and it names the decline command. Your brief can add scope, area, and
+cadence. It can't subtract duties, because the duties aren't in the brief
+any more. `delegate` still sends one message, brief and roster and charter
+together, and a target with no role gets the grant in that same command
+when the caller has standing over the target and the reports' source.
+`start --takes-reports` always creates a grant, judged authoritatively
+after the launch, and a decline that landed while the launch ran leaves
+the lane started with no reports moved and the finishing command named.
+
+Parking is a field on the lane, not an edge to a worker. A parked lane
+reports to the real coordinator, visibly, with a reason and a date by
+which somebody looks again; `--reason` and `--review-in DAYS` are both
+required, and a review is more than 0 and at most 7 days out. Only the
+designated coordinator or the owner console parks and unparks, because the
+parked set is one person's list rather than everybody's overflow. The
+coordinator can't be parked, a lane with live reports can't be parked
+until its reports move or park first, and a stopped lane spends no span so
+it isn't parkable. An unexpired park doesn't count. Expiry makes it count
+again instead of leaving it unmanaged and free, and parking an
+already-parked lane re-parks it, since a coordinator who looked and
+decided again is the review working.
+
+Routine notices about an unexpired parked lane wait for the review and go
+out together, marked as the parked review for that lane. Idle escalations
+wait with the rest, red alert included, because parking is an explicit
+decision that this lane may sit. A blocked prompt, a blocked verdict, and
+a dead harness never wait. Parking quiets bookkeeping, never alarms. A
+send to a parked lane doesn't unpark it either, since silent unparking on
+somebody else's send is how a list stops being trustworthy.
+
+Deliberate un-owning counts, and pre-existing free lanes stay free. In the
+Rust edition a `manage --clear` of a resolved in-registry edge,
+unclassified included, a CLI `start --no-edges`, a profile's
+`record_edges: false` with no explicit manager to win over it, and
+`adopt --no-edges` all stamp the marker, so a live lane counts against
+the coordinator in every later check. A clear that would increase a full
+root past the cap therefore refuses, naming the park command, rather
+than relieving the span it lands on. Clearing a foreign, stale, or
+malformed edge is a repair and stamps nothing, and an unproved Rust caller
+stamps nothing either, since nobody chose to un-own that lane. A Python
+start is a different choice: that edition records no edge at all, so every
+start there stamps the same `no-edges` marker before its first save, cap
+off and no root included, and the lane counts at the coordinator until a
+manager is recorded or it's parked. Lanes that were
+already free-floating at upgrade stay free until somebody records a
+manager, parks them, or un-owns them on purpose, because the cap won't
+claim another team's lanes in a shared registry to close a loophole it
+didn't open. Adopt and bare `manage` get no creation credit, since neither
+created anything; adopt still warns rather than refusing, while bare
+`manage` takes the same role check as `--by` apart from a creator
+reclaiming its own lane.
+
+Existing assigned edges can't all be classified honestly by a program, so
+nothing is guessed and nothing is rewritten. An edge nobody authorized
+reads as **unclassified**, whatever wrote it, and `agentctl org audit`
+lists every unclassified manager with its recorded reports, where each one
+rolls up to, and the two commands that settle each. The audit is partial
+on purpose, because the registries that need it most are the ones with
+something wrong in them: unreadable records, a designation that doesn't
+resolve, cycles, foreign and stale edges, malformed coordination fields,
+reports still pointing at a finished agent, grants under a previous root,
+overdue parks, standing departures, and managers the roll-up left past the
+cap all sit beside the tree it could derive, every row with its remedy and
+the document saying when that tree is partial. It's a read, so it writes
+nothing and creates no lock file, and `--json` carries the same rows.
+
+**Decision: the shared archived-record scan reads privately, for all its
+callers.** Session ownership and its back-fill,
+working-directory neighbours, duplicate sessions, and the org audit all take
+that one scan rather than keeping a coordination-only copy with a stricter
+read. A generation directory that's a symlink is skipped,
+and its `agent.json` has to pass the same private read a live record does: a
+regular file, owned by the caller, no group or other permissions, no symlink
+in the final component. The nested decoder still answers first and the flat
+shape still answers the rest, and a record this build can't decode is skipped
+rather than failing the scan. Only the bytes the scan is willing to look at
+changed. That's deliberate, because a loose or symlinked archive record isn't
+a record agentctl wrote, and it shouldn't bind a session for one caller while
+the audit distrusts it.
+
+An archived departure repeat is the one caller that doesn't belong there, and
+it deliberately doesn't scan. The stale route already judged exact bytes under
+the operator's digest, in a directory it pinned, and a scan by name and token
+could only lose that judgement: it might call a legitimate repeat ambiguous
+beside a same-token copy nobody judged, or move a span from bytes that replaced
+the judged ones. The repeat therefore rejudges the one pinned directory in every
+round, through the same private read, and the record answers only while its
+bytes still match the judged bytes word for word. A same-token copy elsewhere in
+the archive changes nothing, while a rewrite inside the pinned directory refuses
+the repeat. The repeat also locks the name itself, successor or no successor,
+as the stale route does. Without that lock a concurrent archived revive could
+rename a successor back into the name mid-transaction, and the span would move
+from a tree nobody judged; with it, the replan either sees the successor whole
+or doesn't run. A crash that archived the lane before any departure marker
+existed therefore converges on the retry, reports and all, rather than leaving
+them pointing at a generation that's gone.
+
+The upgrade order matters. Run the audit and grant the real lieutenants
+**before** restarting the watcher on the new build, or one pass routes a
+whole team's routine notices up to whoever holds the spans now. That flood
+is bounded, since digests coalesce per recipient, but there's no reason to
+take it. Work already in flight keeps the recipient it was queued to: a
+batch already formed, a live tier-0 copy, and a digest sitting unread in a
+nominal manager's queue all stay there, because a copy that may have been
+typed can't be un-sent. The audit names the managers whose queues may hold
+them, and one pass of stale digests is the cost.
+
+`agentctl org departure cancel NAME [--token TOKEN]` settles a departure a
+crash or an irreversible act left standing. Reports the preparation
+already rehomed stay where they landed, a cancel that waited behind a long
+slot removal and finds no record reports that the stop already finished,
+and `--token` reaches an older generation's marker once a successor has
+replaced it. Org pins, replacement rewires, and `repair-reports` skip
+parked lanes and plan over the effective tree, so a pin points at the
+coordinator or a granted manager by construction and never manufactures a
+nominal one. A root move preserves the previous coordinator's span under a
+`previous-coordinator` grant, while a declined or revoked previous
+coordinator stays that way and its reports roll up.
+
+Each verb prints one JSON document: `agentctl-manager-grant/v1`,
+`agentctl-manager-role-change/v1` for a decline or revoke,
+`agentctl-managers/v1`, `agentctl-park/v1`, `agentctl-unpark/v1`, and
+`agentctl-org-audit/v1` under `--json`, with
+warnings on standard error beside the document.
+
+The four record fields are additive, so a mixed fleet degrades to a finding
+instead of a second tree: an older build keeps them through its rewrites and
+routes by recorded edge as it does today, and where an older build manages a
+parked lane, parking wins in the derivation and the audit flags the conflict.
 
 #### The direct-report cap (both editions, #3015 agentctl-direct-report-cap)
 
@@ -2703,44 +3387,69 @@ the same way: nesting past 127 containers, a lone surrogate escape, or a
 number outside the finite `f64` range anywhere in it, an unknown key
 included, is unusable in either, so one registry never reads as two caps.
 The warning at 6 is fixed: it prints
-whatever enabled cap is set, a larger cap included. With the cap off, a
-plain `start`, `manage`, or `adopt` prints no cap warning at all;
-`delegate` and `start --takes-reports` still name an unreadable record or
-an unresolved designation, because they judge a move in a tree read
-without it.
+whatever enabled cap is set, a larger cap included. With the cap off, no
+span, wider-tree, or snapshot warning prints for a plain `start`,
+`manage`, or `adopt`, though a Rust role warning still can — who owns a
+helper just created, say, or an adopt edge nobody authorized
+— since those are about authority rather than about a span nobody is
+capping. `delegate` and `start --takes-reports` still name an unreadable
+record or an unresolved designation, because they judge a move in a tree
+read without it.
 
-Counted reports are `running` or `starting` records with a resolved
-in-registry `managed_by` edge whose effective parent is the manager
-(#3103 direct-report-unowned). An edge resolves only in this registry, by
-the manager's current or former token, and never to the agent itself. An
-unowned lane counts for nobody: no edge, a stale token or other edge no
-record here answers to, and another registry's edge alike, so a shared
-registry never charges one coordinator for another team's lanes. The
-member a cycle is cut at still counts at the root (the first member in
-name order; an agent that merely leads into a cycle keeps its parent), and
+Counting is a fact about the lane, read from the role-effective tree above
+rather than from raw edges. A live lane counts against its role-effective
+parent when it carries a resolved in-registry edge, unclassified ones
+included, a deliberate-unowned marker, or an expired park (#3103
+direct-report-unowned). It doesn't count while parked and unexpired, and it
+doesn't count when it's free-floating in the older sense. An edge resolves only in this registry, by
+the manager's current or former token, and never to the agent itself. The
+marker is what separates the two unowned shapes: a deliberately unowned
+lane counts at the root, while a free-floating one — no edge and no
+marker, a stale token or other edge no record here answers to, another
+registry's edge — counts for nobody, so a shared registry never charges
+one coordinator for another team's lanes. Both hang under the coordinator
+in the tree either way, which is why the ordering count above and the cap
+count here aren't the same number. The member an authorized cycle is cut
+at still counts at the root (the first member in name order; an agent
+that merely leads into a cycle keeps its parent), and
 the agent a start or adopt itself adds counts once for its own check. The
-coordinator never counts under itself, and a sub-coordinator's reports do
-not count at the root. A stopped readable parent keeps its live children.
+coordinator never counts under itself, and a real
+sub-coordinator's reports do not count at the root, where a nominal one's
+roll up and relieve nobody. A finished, stopped, or departing manager holds
+nothing, since its reports were rehomed and the derivation would roll them up
+either way.
 Stopped, stopping, and launch-failed records count nowhere. An unreadable
 record counts for nobody and is named in a warning rather than guessed. A
 designation file that exists but does not resolve to a readable record is
-named in a warning and designates nobody for the cap. Each change is
-judged on the whole simulated graph, because moving one lane can move a
-cycle cut and other lanes with it.
+named in a warning and designates nobody for the cap. A Rust tree change
+is judged on the whole simulated graph, because moving one lane can move
+a cycle cut and other lanes with it; a Python create adds no edge, so
+there's nothing about its own lane to simulate beyond the root's span.
 
-The effective manager of a Rust create is an explicit `--managed-by`, else
-the ancestry-proved caller when edges are recorded, else the designated
-coordinator. `--no-edges`, `"record_edges": false`, and an unproved caller
-still count the new agent once at the root for that check; the unowned
-lane it leaves counts for nobody afterwards. An explicit
-manager whose token no longer resolves refuses the start rather than
-counting it at the root. With no proved or explicit manager and no root
-there is nobody to cap. The Python edition records no edge and never
-consults caller ancestry for the cap, so its start always counts at the
-designated coordinator, and with no root there is nobody to cap. That is a
-known cost, stated in its refusal: a Python start can refuse where a Rust
-start under a sub-coordinator would allow, until a manager is recorded with
-the Rust `agentctl manage NAME --by MANAGER`.
+A Rust create records an explicit `--managed-by`, else the
+ancestry-proved caller when edges are recorded, else nothing, and the
+role-effective tree then says whose span the new lane spends. `--no-edges`
+and `"record_edges": false` stamp the deliberate-unowned marker, so the
+lane counts at the root for its own check and in every later one. An
+unproved caller is the looser case: the new agent still counts once at
+the root for that check, and then it stays free-floating, because nobody
+chose to un-own it. A caller who declined, was revoked, or is parked
+gets a warning instead of authority: the creation edges are recorded,
+they authorize nothing, and the helper counts against whoever the walk
+reaches. An explicit manager whose token no longer resolves refuses the
+start rather than counting it at the root. With no proved or explicit
+manager and no root there is nobody to cap. The Python edition records
+no edge, and it never consults caller ancestry to place a lane, so its
+start always counts at the designated coordinator, with no root nobody
+to cap. It stamps the deliberate-unowned marker under the cap lock,
+though, with the caller as proof when ancestry proves one, so the lane
+keeps counting in every later check and concurrent starts at the
+boundary count each other. Its adopt still leaves a free-floating shape,
+because adopt recovers a live pane and this edition offers no
+`adopt --no-edges` to choose. The known cost is stated in the refusal: a
+Python start can refuse where a Rust start under a sub-coordinator would
+allow, until a manager is recorded with the Rust
+`agentctl manage NAME --by MANAGER`.
 
 A plain `start` is strict: the effective manager must stay at or below the
 cap after the create, in every mode that creates a record (interactive,
@@ -2750,8 +3459,11 @@ check runs again under the cap lock; an over-cap start refuses with exit 1
 before any pane, record, slot claim, or brief. An already-registered name
 is no create, so that error stands instead. There is no per-start bypass
 flag. The refusal names the manager, its reports, the count now and the
-count the start would make, the cap, and the settings file. It then prints
-the split first (#3129 direct-report-cap-guidance), because a `delegate`
+count the start would make, the cap, and the settings file. Both editions
+name parking and retiring finished reports first, since a span full of
+finished work doesn't need a sub-coordinator, and a span far past the cap
+says several moves or parks will be needed. Either edition then prints
+that split (#3129 direct-report-cap-guidance), because a `delegate`
 command alone assumed a sub-coordinator already existed and a full
 coordinator often has not got one, while a plain start of one refuses too.
 The first command creates that sub-coordinator in one start —
@@ -2775,30 +3487,63 @@ command with a report filled in and the setting to change deliberately
 follow. It claims no lane is finished or idle, because a record alone does
 not prove that.
 
-The warning at 6 carries the same fitted split, in both editions and on
-every path that warns — a start, a `manage`, `delegate`, or `org move` in
-the Rust edition, an over-cap `adopt`, and a root just designated with
-`--as-coordinator` — so the split can be arranged before the cap forces
-one. An `org move` warning about a span already over the cap carries it
-too, as the adopt and replacement warnings do. The warning names counted reports only, because a lane that counted
-for its own check and left no recorded edge cannot be taken. A root just
+The warning at 6 carries the fitted split in both editions, parking
+first in both, and on every path that warns — a
+start or an adopt in either, plus a `manage`, `delegate`, or `org move`
+and a root just designated with `--as-coordinator` in the Rust edition —
+so the split can be arranged before the cap forces one. An `org move`
+warning about a span already over the cap carries it too, as the adopt
+and replacement warnings do. The split names counted reports only,
+because a lane that counted for its own check and left neither an edge
+nor a marker isn't in the counted set the subset draws from. A root just
 designated by any `coordinator set` carries the same warnings too, and so
 does a repair.
 
-Counting only recorded edges still leaves load no refusal will name, so a
-success warns when the tree is materially wider than the counted span
-(#3129): at least three live tree children hang under the manager without
-counting, named whole beside both counts. The warning is judged on the tree
-the change leaves — a delegate that moves the free-floating lanes away does
-not warn about the tree it started from — and it never refuses, because
-unowned, stale-token, and other-registry lanes still count for nobody. Where
-some of them name this coordinator and this registry with a stale token, the
-warning names that stranded set with its `coordinator repair-reports` audit
-and `--apply` commands; the rest need a manager recorded with `manage`, if
-this team owns them at all. A refusal does not carry the warning, because
-that change did not happen, and a cap turned off says nothing about the tree
-either. An `org move` plan carries the same warning for every manager it
-touches, judged on the tree the move leaves and with the coordinator that
+The counted span still leaves load no refusal will name, so a success
+warns when the tree is materially wider than it (#3129): at least three
+live tree children hang under the manager without counting, named whole
+beside both counts. In this tree only the root collects those children,
+since every lane under a real manager reached it through a resolved
+edge. They aren't one kind of lane, either. Free-floating lanes — a lane
+that was already standing, an unproved Rust caller's lane, a Python
+adopt, a stale token, another registry's edge — sit there beside
+unexpired parks, which spend no span
+on purpose until their review passes. The warning is judged on the tree
+the change leaves — a delegate that moves the free-floating lanes away
+doesn't warn about the tree it started from — and it never refuses,
+because none of those lanes is load the cap may charge yet. Where some of
+them name this coordinator and this registry with a stale token, the
+warning names that stranded set with its `coordinator repair-reports`
+audit and `--apply` commands.
+
+Counted isn't movable, and the split guidance knows it in both editions, for
+the spans each edition can reach. Python's cap judges the root alone, because
+its starts and adopts record no manager, so its guidance is that root span
+judged by the same rules — a parked or departing root gets no `--managed-by`
+start, since an explicit destination has to hold reports at all — rather than
+a second implementation of every span Rust can move. A creation-only manager
+full of helpers, a delegate's fallback pool, and a sub-coordinator's own span
+are shapes only Rust commands produce, and only Rust guidance answers for them.
+Where the editions do meet, the arithmetic reads every counted report, while
+the subset it names comes
+only from lanes `delegate` or `--takes-reports` would accept; an overdue park
+gets the re-park that relieves it, a departing or journalled lane is named as
+one that can't move yet, and a span with nothing movable prints no delegate
+or split start at all rather than a command that would refuse. The parking
+command also keys on who's calling, since only the coordinator or the owner
+parks: another lane is told to ask. Grant guidance keys on the caller the same way wherever Rust prints it —
+the audit, a cap split, a refused destination, an adopt warning, and an org
+move included. Python's split prints no grant at all, because its only
+manager is the root and a root that isn't real can't take one. A caller who may grant that target, or an
+unregistered operator process, reads `grant the role with …` in its own
+voice. Anybody else reads `have the coordinator, the owner, or a granted
+manager above "NAME" grant the role with …` instead, with the command present
+either way, since the reader may be the one carrying it to whoever can run
+it. An ambiguous or stale caller gets the attributed form, because guidance
+shouldn't hand out authority on a guess. A refusal doesn't
+carry the wider-tree warning, because that change didn't happen, and with
+the cap turned off that warning doesn't print at all. An `org move` plan
+carries the same warning for every manager it touches, judged on the tree the move leaves and with the coordinator that
 tree designates, so a dry run shows it before anything is written. A refused
 `start --takes-reports` keeps the caller's own names and corrects the
 subset to the nearest count that fits, spelled as `--takes-reports …` on
@@ -2811,18 +3556,30 @@ pane: at 6 or more reports, and also when it leaves the manager over a
 smaller cap. `restore`, `revive`, `rename`, `stop`, `promote`, and
 `attach-self` are not cap-checked. A `manage` move to a manager (caller
 or `--by`) and a `delegate` refuse with exit 1 only when the destination
-would both exceed the cap and increase; `--clear` un-owns the lane, so
-the root's span never refuses it. So a stopped lane, a retry, and any no-increase move
-are allowed even while the destination is over the cap; `manage --pin` and
-`--unpin` are exempt.
+would both exceed the cap and increase. `--clear` takes that same check
+against the root, because the marker it stamps on a resolved edge is
+exactly what makes the lane count there: clearing a lane off a
+sub-coordinator into a root the clear would increase past the cap
+refuses, and parking the lane is the exit the refusal names. A clear
+that increases nothing still passes — the lane already counted at the
+root through the roll-up, it's stopped, there's no edge or the edge was
+foreign, stale, or malformed and stamps nothing, or no designation
+resolves to land on. A
+retry and any other no-increase move are allowed even while the
+destination is over the cap; `manage --pin` and `--unpin` are exempt.
 
 **Serialisation, and the race that remains.** The cap check and the change
 it judges run under `REGISTRY/.direct_reports.lock`, the leaf lock above,
 in both editions. A start holds it from the authoritative check through its
 first record save, then drops it before launch and brief, so the new
-record is visible to the next participant and two recorded-edge starts
-at the boundary cannot both pass on the same tree. An unowned record
-counts for nobody, so concurrent unowned starts do not count each other. `manage` holds it through its
+record is visible to the next participant, so two starts at the boundary
+can't both pass on the same tree when the first one left something the
+cap counts: a recorded edge, or the marker a deliberate `--no-edges`, a
+`record_edges: false`, or any Python start stamps. A free-floating record
+counts for nobody, which is where the race survives. A Rust start whose
+caller couldn't be proved leaves that shape, so several of them at the
+boundary can each count themselves once against the same root and all
+pass. The wider-tree warning is the only signal that load gets. `manage` holds it through its
 save. `delegate` takes the chat-binding lock a rename holds and
 re-canonicalises its target and lanes under it, then their lifecycle locks
 in name order, then the cap lock, revalidates in full, writes the edges, and
@@ -2846,9 +3603,10 @@ the cap by design. The sentence above is about starts, not those paths: `adopt` 
 hold the cap lock through its save, so an adoption during a replacement can
 still record an edge to the old coordinator, and because that edge resolves,
 a later repair does not call the lane stranded. Record its manager again with
-`manage` where that happens. The bound is that no two
-cap-checked changes pass on one stale tree; the next participant counts
-whatever those other commands left.
+`manage` where that happens. The bound is narrower than it sounds: the
+next participant reads the records the earlier commands left, and counts
+the ones counting recognizes, so a free-floating lane is visible in that
+tree and still spends no span.
 
 #### Delegate a subset, or create the exit while full (Rust edition)
 
@@ -2866,7 +3624,8 @@ running, or cloud with a recorded session — and not paused; creating one
 stays `start`. The brief file is required, UTF-8, and nonempty, and at
 least one name is given. Every name is validated before any write, by name
 or kept alias: a readable record, no duplicate, neither the root nor the
-target, no cycle, and the target not increasing past the cap. Reports not
+target, no cycle, not parked or departing, and the target not increasing
+past the cap. Reports not
 already under the target by a resolved edge must share one effective
 parent, so a free-floating lane can be delegated from the root without
 recording an edge by hand, and a lane with no effective parent refuses.
@@ -2909,11 +3668,13 @@ shape. It requires at least two counted live effective direct reports of
 the new agent's effective manager — stopped lanes do not qualify here, and
 one lane cannot become a bypass that adds a layer — and it is judged
 strictly on the tree after the move: both managers at or below the cap. A
-coordinator with 9 recorded reports at a cap of 8 can start a
+coordinator with 9 counted reports at a cap of 8 can start a
 sub-coordinator taking two: the check counts the new agent once, so
-9 - 2 + 1 = 8 passes, while the delegation counts afterwards are 7
-recorded reports at the root and 2 under the sub-coordinator when the
-sub-coordinator itself is unowned. The subset is validated before launch, in the
+9 - 2 + 1 = 8 passes. The counts afterwards depend on what the start
+recorded, since a recorded edge and a deliberate-unowned marker both keep
+the sub-coordinator in the root's span at 8, while an unproved caller
+leaves it free-floating and the delegation counts read 7 at the root and
+2 under the sub-coordinator. The subset is validated before launch, in the
 preflight and again under the cap lock. `--file PATH` is required and must
 be nonempty; `--brief` or no brief refuses, because the file's content
 identifies the roster message and its path is named in the finishing
@@ -2927,7 +3688,7 @@ move or send failure after launch exits 75 and names the started agent, who
 is under it now, and the `delegate` command that finishes the job.
 
 Pacing is guidance, not code. Start nothing new at the cap or while three
-or more finished direct reports are unretired; a notice digest is a work
+or more finished direct reports are unretired and unparked; a notice digest is a work
 list, acted on, retired, or delegated line by line first. Arrange the split
 at 6 reports and add or promote a sibling sub-coordinator by area at 8,
 with its own digest and tick config, so the top reads summaries rather than
@@ -2967,54 +3728,75 @@ agentctl org speaker revoke lieutenant
 ```
 
 The tree forces the designated coordinator to no parent, and it hangs
-every other parentless agent under that root. An agent can therefore look
-like the coordinator's report while recording no manager at all, or a
-stale token, a malformed edge, itself, or one end of a cycle. Moving the
-designation alone drags all of those agents to the new root, which is
-why `org move` exists as one command. It is not `coordinator set` with pins:
-a set is a replacement, so it first rewires the reports the old generation's
-tokens prove to the new coordinator, while an org root move leaves every
-explicit report with the old coordinator and pins only what would drift.
-The shared designation write does neither, because either command reaching
-it has already put the edges where its own plan wants them.
+every other parentless agent under that root for display. Hanging there
+isn't reporting there, though. An agent can look like the coordinator's
+report while recording no manager at all, or a stale token, a malformed
+edge, itself, a manager in another registry, or one end of a cycle, and
+the planner doesn't claim any of those lanes for anybody. `org move` is
+not `coordinator set` either: a set is a replacement, so it first rewires
+the reports the old generation's tokens prove to the new coordinator,
+while a root move leaves the previous coordinator holding the span its
+authorized edges prove. The shared designation write does neither,
+because either command reaching it has already put the edges where its
+own plan wants them.
 
-`org move --root NAME` inserts NAME above the current coordinator. The
-old coordinator keeps every implicit and explicit report it had, and it
-then reports to the new root, which keeps its own children. `org move
-NAME --under PARENT` moves one agent and its subtree. Run `--dry-run`
-first: text is the default, with a summary, the Before and After trees,
-every write with its reason, warnings, and the read-back line, while
-`--json` prints one `agentctl-org-move/v1` document with the same facts
-and both parent maps. A dry run takes no locks and writes nothing at
-all, including no alias prune, layout migration, host index, team
-declaration, or tab.
+`org move --root NAME` inserts NAME above the current coordinator and
+writes the new root, the previous coordinator, and the designation, and
+nobody else. The plan takes its desired parents from the simulated state
+with the previous coordinator's preservation grant already in it, because
+the designation already proved that span. A coordinator who holds a
+current grant keeps it, while one who declined or lost the role, or can't
+hold reports now, gets no grant and its reports roll up to the new root,
+with a warning saying so. Parked and deliberate-unowned lanes follow the
+designation. Free, stale, malformed, self, foreign, and cycle-cut lanes
+display under whichever root stands, records untouched, because a lane
+that only looked like the old team was never a report anybody proved. A
+manager in another registry is a real manager elsewhere, so no plan pins
+over it; moving that agent itself is the explicit way to change it.
+
+`org move NAME --under PARENT` is the other shape. It moves one agent and
+its subtree, and it keeps every other effective parent it was not asked
+to change, pinning a roll-up the move would otherwise carry with it and
+naming each pin with its reason. A pin never touches a parked lane or an
+authorized edge the tree already uses, and it never lands as an assigned
+edge on a parent who holds the lane only by creation. A move no honest
+pin can preserve therefore refuses rather than destroying an edge in use,
+and a creation-only destination names the grant to make first. Run
+`--dry-run` before either form: text is the default, with a summary, the
+Before and After trees, every write with its reason, warnings, and the
+read-back line, while `--json` prints one `agentctl-org-move/v1` document
+with the same facts and both parent maps. A dry run takes no locks and
+writes nothing at all, including no alias prune, layout migration, host
+index, team declaration, or tab.
 
 A real run re-canonicalises and re-plans in full under its locks, so the
 dry run is advice rather than a promise about a tree that moved since.
 Those locks cover every record, so a busy send or revive can make the
-real run wait; the dry run never does.
-It writes preservation pins first in name order, then the edges you
-asked for, and the designation last, with the team-declaration fixes
-and host index `coordinator set` makes. It then reads the complete
-registry back before letting the locks go, and a mismatch is exit 75
-rather than a quiet success. A partial write failure is also exit 75:
-the error names who moved, who did not, and the command to repeat, and
-the repeat accepts edges that are already right.
+real run wait; the dry run never does. It writes a preservation grant
+first where one is owed, then any pins and the edges you asked for, and
+the designation last, with the team-declaration fixes and host index
+`coordinator set` makes. A preservation grant's charter queues after the
+locks drop, with any queue error reported in the document rather than
+undoing the role. The command reads the complete registry back before
+letting the locks go, and a mismatch is exit 75 rather than a quiet
+success. A partial write failure is also exit 75: the error names who
+moved, who did not, and the command to repeat, and the repeat accepts
+edges that are already right.
 
 Ambiguous cases refuse by name with exit 1 and change nothing. That
-covers an unreadable record, a pending rename or revive journal, an
+covers an unreadable record, any pending rename, revive, or restart journal
+(the snapshot reads the whole registry, so a journal on a lane the plan
+wouldn't write still refuses it), an
 unresolved designation, two records answering to a token an edge or the
-designation names, a name that is both a live alias and a live record,
-a launch-failed new root, a self-move, a descendant cycle, and moving
-the designated root with `--under` instead of `--root`. It also covers
-any report the plan would pin over a manager in another registry,
-because that agent has a real manager elsewhere; clear it or move that
-agent deliberately first. Stale, malformed, self, and cycle-cut reports
-are pinned instead, each named with its reason, including the quieter
-case where moving one cycle member would let the cut node follow it.
-An effective match isn't enough to stop planning, because the tree can
-hide a raw cycle through the coordinator's ignored manager while every
-parent already looks right. The planner therefore pins that cycle's
+designation names, a name that is both a live alias and a live record, a
+new root that's stopped, parked, finished, departing, or launch-failed, a
+parked or departing subject, a plan whose pin or root edge would have to
+rewrite a departing lane, a self-move, a descendant cycle, moving the
+designated root with `--under` instead of `--root`, and an `--under`
+parent who isn't the coordinator or a granted manager who can hold
+reports. An effective match isn't enough to stop planning, because the
+tree can hide a raw cycle through the coordinator's ignored manager while
+every parent already looks right. The planner therefore pins that cycle's
 wrong edge too (`coordinator-edge` or `raw-cycle`), whether the move
 created it, reshaped it, attached a lane under it, or merely repeated
 the current root over it; a disconnected cycle stays untouched. That
@@ -3026,16 +3808,16 @@ move asked for or wrote.
 
 The cap treats the two forms differently, on purpose. `--under` follows
 `manage`, so a destination the asked move would increase past
-`direct_report_cap` refuses before any write. Pins and `--root` only
-warn, as adopt and restore do, because the old coordinator's effective
-team did not grow even though its counted span jumps once implicit
-reports become explicit. That jump is real, though: the cap and direct
-children read explicit edges, so counted spans and `--to-children` now
-include the pinned reports. The warnings are the cap's own ones: the
-warning at 6 and an over-cap span each print the fitted sub-coordinator
-split, and a manager whose live tree children are at least three wider than
-its counted span is named with the uncounted lanes, plus the repair commands
-where some are stranded on the coordinator the move leaves designated.
+`direct_report_cap` refuses before any write, while a pin doesn't count
+as the increase the operator asked for. `--root` only warns, because
+refusing it would strand the team on a coordinator it can't replace.
+Free and stranded lanes follow the root in display and still count for
+nobody, since no pin made them explicit. The warnings are the cap's own
+ones: the warning at 6 and an over-cap span each print the fitted
+sub-coordinator split, and a manager whose live tree children are at
+least three wider than its counted span is named with the uncounted
+lanes, plus the repair commands where some are stranded on the
+coordinator the move leaves designated.
 
 Restore gets warnings, not edits. The dry run and the result name a
 `restore.json` that names a different coordinator, excludes the new
@@ -3077,26 +3859,41 @@ workaround for an agent, and nobody should rename the lieutenant or
 edit declarations to get around the gate.
 
 **Messaging by relationship (Rust edition only, #1904).** `agentctl send
---to-manager [--file F | TEXT]` delivers to the calling agent's recorded
-manager without naming it; the caller is proved by process ancestry exactly
-as `agentctl manage` proves its caller, and an unproved caller is refused.
-With no manager (no edge, or none a live record of this registry answers to)
-the prompt goes to the designated coordinator and the delivered header says
-so (`to-manager: none recorded; designated coordinator`); with neither, the
-send is refused. `agentctl send --to-children [--file F | TEXT]` delivers one
-durable copy to each live agent (running or starting) whose `managed_by` is
-the caller, through the same per-target delivery path as a named send, and
+--to-manager [--file F | TEXT]` delivers to the nearest reachable manager in
+the role-effective tree without naming it, since a lane whose manager stopped
+or finished should reach somebody reachable rather than a recorded name; the
+caller is proved by process ancestry exactly as `agentctl manage` proves its
+caller, an unproved caller is refused, and the header says when the answer
+isn't the proved direct parent, whether the walk skipped an unreachable
+manager or nobody proved a parent at all. With nobody real above it the
+prompt goes to the designated coordinator as the sink; with neither, the
+send is refused.
+`agentctl send --to-children [--file F | TEXT]` delivers one durable copy to
+each live agent (running or starting) somebody proved the caller manages,
+through the same per-target delivery path as a named send. Fallback lanes
+the tree only hung under the coordinator take no broadcast, and neither do
+parked lanes, since parking already decided that finished work may sit
+until its review. The command
 prints a summary naming who got it; with no live children it refuses, and an
 explicit `--message-id` is suffixed per child (`ID-CHILD`). With either flag
 the positional is the prompt text, not a recipient; naming a recipient beside
 a flag is refused. A named send to an ancestor that is not the sender's
 direct manager, or a descendant that is not a direct child, is marked in the
-delivered header `skip-level: SENDER -> TARGET via CHAIN` (the `managed_by`
-chain between them); direct manager/child sends and peer or unrelated sends
+delivered header `skip-level: SENDER -> TARGET via CHAIN` (the role-effective
+chain between them, since a header naming a nominal manager as the
+intermediate would be the original lie in a smaller font); direct manager/child sends and peer or unrelated sends
 stay plain. The mark is computed at send time and no record field is added,
 so pinned older builds keep reading the records and ignore the header field.
-`agentctl list` and `agentctl status` rows already carry `managed_by` and
-now also `children_count`, the number of direct children in this registry.
+`agentctl list` and `agentctl status` rows in both editions carry the
+recorded `managed_by` edge beside `children_count`, and the two answer
+different questions. The count is direct children in the role-effective
+tree over readable records in every lifecycle, so a nominal manager
+shows 0 however many edges name it, a stopped child still counts, and a
+corrupt record counts for nobody. At the root it also includes everything
+the fallback hung there, parked and free-floating lanes included, which
+means it isn't the coordinator's cap span and it isn't the live set
+`--to-children` delivers to. Read it as where lanes nest; the cap
+section says which of them spend a span.
 
 **Handing the coordinator role over.** When the old coordinator should
 stay and keep its team, use `agentctl org move --root NEW --dry-run`
@@ -3227,7 +4024,11 @@ yet; background shells or sub-agents left running do not hold back a
 `child-done`. With the default `--child-done-seconds 0` a finish is reported in
 the pass that first sees it; a larger value waits for the screen to hold still
 that long, which debounces a harness whose status says idle while it still
-streams.
+streams. That bottom-lines marker makes the episode and the notice, and it's
+never proof enough to stamp a finish and rewrite a span, whoever drew the
+screen: a stamp needs a verdict read through a reply row on a recognised
+harness, a headless event log, or a due dead episode. An unknown TUI has no
+transcript to vouch for it either, so only its death stamps it.
 
 A finish is reported once per verdict and harness turn (#1226
 watch-verdict-dedupe): a screen change that leaves the verdict and its turn
@@ -4091,8 +4892,12 @@ Recovery receipts (`recovery-NAME.json` in `--state-dir`) are saved before input
 A crash or uncertain result disarms further automatic recovery, including after
 restart, until an operator inspects the recipient and archives that receipt.
 The pass report's `recovery` rows and service journal show backoff, attempts,
-exhaustion, and uncertainty. Each attempt also sends a coordinator notice; failed
-notice delivery is logged explicitly. Use `--once --check-only` before enabling;
+exhaustion, and uncertainty. Each attempt also sends a notice along the pass's role walk, as an
+episode notice goes, with the configured sink and the notice fallbacks after
+the managers and an owner alarm where nobody can be told; failed notice
+delivery is logged explicitly. Direct sends and held-queue sender notices
+follow that same walk, so the configured sink hears about a managed lane only
+when no manager the walk chose can take the notice. Use `--once --check-only` before enabling;
 that mode sends and recovers nothing. Use a separate state directory per registry.
 
 The watcher never answers a prompt and never types into any agent except
@@ -4126,9 +4931,10 @@ beside the urgent message. `BLOCKED:` is
 urgent by its marker only when that exact marker is in the `--done-marker`
 set and opens the verdict, never by free text after another marker. A digest
 puts urgent lines first, then the order notices became due, one line each,
-with the read command once in its trailer. Safety side notices keep their
-own direct routing: a delivery jam, a held queue, owner requests stuck, a
-failed filing, team health, and owner alarms.
+with the read command once in its trailer. Safety side notices stay direct rather than riding a digest — a delivery jam,
+a held queue, owner requests stuck, a failed filing, recovery, team health,
+and owner alarms — and the jam, held-queue, stuck-request, failed-filing,
+and recovery notices follow the same role walk.
 
 A finish is once per turn and escalation level between `child-done` and
 idle without a verdict, whichever kind is read later for the same turn end.
@@ -4716,9 +5522,10 @@ carry supersede keys and per-epoch IDs, so a new epoch's prompt replaces
 an earlier epoch's still-undelivered one untyped instead of stacking
 after every restore.
  The
-coordinator is told about an agent's held queue. When the held queue is the
-coordinator's own, where that notice would wait too, each local agent with a
-message held there is told instead, and agent-teams senders are named in the
+manager the role walk chose is told about an agent's held queue, with the
+configured sink and the notice fallbacks after the managers. When the held
+queue is the designated coordinator's own, where that notice would wait too,
+each local agent with a message held there is told as well, and agent-teams senders are named in the
 report's `held` rows (their receipts carry the hold as `held`).
 
 The Rust edition also delivers ordinary follow-ups to a working Muse pane by

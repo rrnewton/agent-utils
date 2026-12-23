@@ -16,8 +16,8 @@ use serde_json::Value;
 /// The help text every `!help` (and every unrecognised `!` command) posts.
 pub(crate) const HELP_TEXT: &str = "**Owner commands** (handled by the bridge, never sent to an agent):\n\
 - `!help` — this list\n\
-- `!who` — the current agent's nested sub-team alone: a bound thread's agent, or this channel's agent when no thread is bound, with nothing above or beside it. Placement follows the control tree, so a lane whose manager edge does not resolve still hangs under the designated coordinator, while a manager cycle inside the sub-team keeps its own header. `· pinned` marks persistent lanes; managers carry report counts; status is running, idle, staged, stalled, failed, stopped, or unverified; large sub-teams collapse per subtree\n\
-- `!who NAME` — one agent in detail with its sub-team, saying why an unusable manager edge did not count (noted when outside this thread's team); use it to expand a collapsed manager\n\
+- `!who` — the current agent's nested sub-team alone: a bound thread's agent, or this channel's agent when no thread is bound, with nothing above or beside it. Placement follows the control tree, so a lane whose manager edge does not resolve still hangs under the designated coordinator, while an authorized manager cycle nests from the member the derivation cut it at, with no header of its own. `· pinned` marks persistent lanes, `· departing` a lane a stop route owns, and `· finished (KIND)` after it a lane whose finished stamp stands; managers carry report counts; status is running, idle, staged, stalled, failed, stopped, or unverified; large sub-teams collapse per subtree\n\
+- `!who NAME` — one agent in detail with its sub-team, `- finished: KIND` where a stamp stands, saying why an unusable manager edge did not count (noted when outside this thread's team); use it to expand a collapsed manager\n\
 - `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME; a new thread for NAME ends its other direct threads, which are told where the new one is (if Slack turns the start of @NAME into a user mention, the bridge reconstructs the name or explains why it cannot)\n\
 - `!end` — in a bound thread, end the binding; later messages there go to the coordinator\n\
 - `!nobots` anywhere in a message — the bots leave that message alone: no request, no reaction and no reply, whoever sent it, in a bound thread and on a rescan too. It counts as its own token, so `!nobots.` counts and `!nobotsx` doesn't, and quotes or code around it don't change that\n\
@@ -811,6 +811,24 @@ pub(crate) struct BangAgent {
     pub parent: Option<String>,
     /// What the agent is for (#1342 agent-purpose-line), detail view only.
     pub purpose: Option<String>,
+    /// The role-effective tree's note for this lane (`managed`,
+    /// `unclassified`, `parked`, and the rest), from the same
+    /// derivation that placed it.
+    pub control: String,
+    /// A departure marker names this agent's current token exactly.
+    pub departing: bool,
+    /// Whether the lane spends a direct-report span, which display
+    /// placement alone can't say: a free lane hung under the
+    /// coordinator counts for nobody.
+    pub counting: bool,
+    /// The recorded resolved manager, when the effective edge
+    /// rolled up from one.
+    pub recorded_parent: Option<String>,
+    /// The finished stamp, carried from the registry view that
+    /// placed the lane. Without it the chart showed a span rolled
+    /// up past a finished manager and never said the manager had
+    /// finished, which is the one fact that explains the shape.
+    pub finished: Option<crate::subagents::Finished>,
 }
 
 /// The registry as one `!who` answer sees it.
@@ -827,36 +845,40 @@ pub(crate) struct BangSnapshot {
     pub agents: Vec<BangAgent>,
     /// The owner ordering facts (#2950 agentctl-tab-ordering-policy)
     /// `!who` orders roots and children by, so the chat tree agrees
-    /// with `tree()` sibling order. Their parents stay the raw
-    /// token-resolved edges; placement reads [`display_parents`]
-    /// instead (#3127).
+    /// with `tree()` sibling order. Their parents are the
+    /// role-effective ones, root fallback included, and
+    /// [`display_parents`] only fills in what a reader that
+    /// claimed no parents left out (#3127).
     pub facts: crate::tab_order::OrderFacts,
+    /// Why the departure markers couldn't be trusted, when they
+    /// couldn't. The reader claimed no recorded parents then, so
+    /// the chart has to say so rather than let its fallback
+    /// placement pass for a derivation.
+    pub departure_error: Option<String>,
 }
 
 /// The one parent map a `!who` chart places, scopes, counts, and
 /// details agents by (#3127 chat-who-effective-tree).
 ///
-/// The control tree's effective placement wins where a resolved
-/// edge is missing: a registered designated coordinator has no
-/// parent, whatever its own edge resolves to, and every other agent
-/// with no usable parent hangs under it. Its former ancestors keep
-/// their chain below it, so nobody renders twice and a name match
-/// is never treated as generation proof. A `managed_by` cycle that
-/// does not run through the coordinator keeps every one of its
-/// edges, because #2841 shows it as a disconnected component with
-/// a header and a back-edge leaf rather than cutting it into an
-/// ordinary coordinator child; rooting the coordinator is the only
-/// resolved edge this map drops, and that alone breaks a cycle
-/// through it.
-/// With no registered coordinator the map is the resolved edges
+/// The snapshot's parents already carry the role-effective
+/// derivation, root fallback and cycle cut included, so for an
+/// ordinary registry this map only checks them: a registered
+/// designated coordinator has no parent, and every other agent
+/// keeps the one the tree gave it. What the filling-in is still
+/// for is a reader that claimed no parents at all. Malformed
+/// departure markers make the registry view refuse its whole
+/// tree, and the chart then hangs everyone under the coordinator
+/// beside a footnote saying that placement is the display
+/// fallback alone, rather than showing a flat list that reads
+/// like a derivation. A cycle header can likewise only come from
+/// a map nobody derived, since the tree cuts an authorized cycle
+/// at its first member and a nominal one finds nobody.
+/// With no registered coordinator the map is the given parents
 /// themselves, which keeps the missing-designation and
 /// no-designation charts as they were.
 ///
 /// Only edges between registered agents count, and a self-edge is
-/// no usable parent, as the control tree already judges it. The
-/// ordering facts keep the raw resolved parents apart from this,
-/// so #2950 sibling order does not move when display placement
-/// hangs an agent under the coordinator.
+/// no usable parent, as the control tree already judges it.
 pub(crate) fn display_parents(
     coordinator: Option<&str>,
     names: &[String],
@@ -968,12 +990,17 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
                 pinned_explicit: record.pinned_explicit,
                 parent: None,
                 purpose: record.purpose.filter(|purpose| !purpose.is_empty()),
+                control: record.control,
+                departing: record.departing,
+                counting: record.counting,
+                recorded_parent: record.recorded_parent,
+                finished: record.finished,
             }
         })
         .collect();
     let coordinator = view.designated;
-    // Display placement (#3127), not the raw edges below, so the
-    // pinned classification follows the tree the chart shows.
+    // Display placement (#3127), so the pinned classification
+    // follows the tree the chart shows.
     let names: Vec<String> = agents.iter().map(|agent| agent.name.clone()).collect();
     let shown = display_parents(coordinator.as_deref(), &names, &parents);
     for agent in &mut agents {
@@ -1001,9 +1028,8 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
     // The ordering facts (#2950): the same key `tree` sorts siblings
     // by — token-resolved designated, liaison seats from this
     // registry's bridges and explicit marks, report counts from the
-    // raw resolved `managed_by` parents (display placement above
-    // does not rank anyone), and thread-pinned workers from this
-    // registry's bridges.
+    // role-effective parents above, and thread-pinned workers from
+    // this registry's bridges.
     let roles = crate::tab_order::profile_roles(registry);
     // Discovery whole, as tab order reads it: a journal-bearing
     // bridge ranks nobody here either, and its unchecked row rides
@@ -1058,6 +1084,7 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
         host,
         agents,
         facts,
+        departure_error: view.departure_error,
     }
 }
 
@@ -1169,6 +1196,23 @@ mod tests {
             .unwrap()
             .display()
             .to_string()
+    }
+
+    /// `extra` with a current manager grant under `root`. An
+    /// assigned edge alone creates no authority any more, so a
+    /// scene that means a real manager has to grant the role, or
+    /// its reports roll straight past it.
+    fn granted(mut extra: Value, registry: &str, root: &str, root_token: &str) -> Value {
+        extra["manager_role"] = serde_json::json!({
+            "schema": "agentctl-manager-role/v1", "state": "granted",
+            "grant_id": "0123456789abcdef0123456789abcdef",
+            "root": {"name": root, "registry": registry, "token": root_token},
+            "changed_at": 1.0,
+            "proof": {"kind": "designated-coordinator", "agent": root,
+                "token": root_token},
+            "charter_attempt": 1,
+        });
+        extra
     }
 
     fn shown_names(who: &str) -> Vec<&str> {
@@ -1722,6 +1766,16 @@ mod tests {
             pinned_explicit: None,
             parent: parent.map(str::to_owned),
             purpose: (name == "worker").then(|| "fix the parser".to_owned()),
+            control: if parent.is_some() {
+                "managed"
+            } else {
+                "unmanaged"
+            }
+            .to_owned(),
+            departing: false,
+            counting: parent.is_some(),
+            recorded_parent: parent.map(str::to_owned),
+            finished: None,
         };
         let snapshot = BangSnapshot {
             coordinator: Some("coordb".to_owned()),
@@ -1733,6 +1787,7 @@ mod tests {
                 agent("lieutenant", Some("coordb"), true),
                 agent("worker", Some("lieutenant"), false),
             ],
+            departure_error: None,
             facts: crate::tab_order::OrderFacts {
                 designated: Some("coordb".to_owned()),
                 parents: BTreeMap::from([
@@ -1769,6 +1824,10 @@ mod tests {
         assert!(!who.contains("fix the parser"), "{who}");
         assert!(HELP_TEXT.contains("**Owner commands**"));
         assert!(HELP_TEXT.contains("- `!who`"));
+        assert!(HELP_TEXT.contains("`· departing`"));
+        assert!(HELP_TEXT.contains("`· finished (KIND)`"));
+        assert!(HELP_TEXT.contains("`- finished: KIND`"));
+        assert!(!HELP_TEXT.contains("keeps its own header"));
         // #3171: the list is where a person finds the token, so it has to
         // carry the boundary as well as the promise.
         assert!(HELP_TEXT.contains("- `!nobots` anywhere in a message"));
@@ -1840,12 +1899,31 @@ mod tests {
             }
             write_record(&registry, name, token, extra);
         };
+        // The two sub-coordinators hold real grants, since a
+        // nominal manager ranks as the worker it is and its leaves
+        // would roll up to the lead instead of nesting here.
+        let write_manager = |name: &str, token: &str| {
+            write_record(
+                &registry,
+                name,
+                token,
+                granted(
+                    serde_json::json!({"model": "opus", "managed_by": {
+                        "agent": "mm-lead", "registry": registry_text,
+                        "token": "t-lead", "proof": "assigned",
+                    }}),
+                    &registry_text,
+                    "mm-lead",
+                    "t-lead",
+                ),
+            );
+        };
         write_agent("mm-lead", "t-lead", None);
         write_agent("zz-liaison", "t-liaison", Some(("mm-lead", "t-lead")));
-        write_agent("mm-sub-big", "t-sub-big", Some(("mm-lead", "t-lead")));
+        write_manager("mm-sub-big", "t-sub-big");
         write_agent("zz-leaf1", "t-leaf1", Some(("mm-sub-big", "t-sub-big")));
         write_agent("zz-leaf2", "t-leaf2", Some(("mm-sub-big", "t-sub-big")));
-        write_agent("aa-sub-small", "t-sub-small", Some(("mm-lead", "t-lead")));
+        write_manager("aa-sub-small", "t-sub-small");
         write_agent(
             "aa-leaf-small",
             "t-leaf-small",
@@ -1983,10 +2061,11 @@ mod tests {
         // #2950 re-review: `!who` facts read the control tree's
         // readable records and full edge validation. A corrupt-token
         // leaf is no agent here and reports to nobody; a proof-less
-        // edge resolves to no parent, so neither inflates `sub`'s
-        // report count or ranks it above its one true report. The
-        // chart still shows the proof-less lane under the coordinator
-        // (#3127), because ordering facts and placement are apart.
+        // edge proves no parent, so neither inflates `sub`'s report
+        // count or ranks it above its one true report. The
+        // role-effective parents still hang the proof-less lane
+        // under the coordinator (#3127), which is why the lead's
+        // nesting count holds it while its span doesn't.
         let registry = private_registry("who-corrupt");
         let registry_text = registry_text(&registry);
         let edge = |parent: &str, token: &str| {
@@ -1996,7 +2075,12 @@ mod tests {
             }})
         };
         write_record(&registry, "lead", "t-lead", serde_json::json!({}));
-        write_record(&registry, "sub", "t-sub", edge("lead", "t-lead"));
+        write_record(
+            &registry,
+            "sub",
+            "t-sub",
+            granted(edge("lead", "t-lead"), &registry_text, "lead", "t-lead"),
+        );
         write_record(&registry, "leaf", "t-leaf", edge("sub", "t-sub"));
         write_record(
             &registry,
@@ -2025,13 +2109,14 @@ mod tests {
             snap.facts.parents,
             BTreeMap::from([
                 ("leaf".to_owned(), "sub".to_owned()),
+                ("proofless-leaf".to_owned(), "lead".to_owned()),
                 ("sub".to_owned(), "lead".to_owned()),
             ])
         );
         let counts = snap.facts.counts();
         assert_eq!(counts["sub"].direct, 1, "only the true report counts");
         assert_eq!(counts["sub"].transitive, 1);
-        assert_eq!(counts["lead"].transitive, 2);
+        assert_eq!(counts["lead"].transitive, 3);
         let who = render_who(&snap);
         assert_eq!(
             shown_names(&who),
@@ -2085,6 +2170,11 @@ mod tests {
             pinned_explicit: Some(true),
             parent: Some(parent.to_owned()),
             purpose: None,
+            control: "managed".to_owned(),
+            departing: false,
+            counting: true,
+            recorded_parent: Some(parent.to_owned()),
+            finished: None,
         };
         let snapshot = BangSnapshot {
             coordinator: None,
@@ -2099,6 +2189,7 @@ mod tests {
                 agent("yy-leaf2", "zz-big"),
                 agent("zz-big", "mm-mid"),
             ],
+            departure_error: None,
             facts: crate::tab_order::OrderFacts {
                 parents: BTreeMap::from([
                     ("aa-small".to_owned(), "bb-mid".to_owned()),
@@ -2143,12 +2234,13 @@ mod tests {
     }
 
     #[test]
-    fn who_snapshot_cycle_stays_a_disconnected_component() {
-        // #2950 round 3, through `snapshot()` on real records: a
-        // cycle between two subcoords hangs under the designated
-        // coordinator as one nested tree in the Pinned section, cut
-        // at the first cycle member in record order, exactly as
-        // `tree()` presents it.
+    fn who_snapshot_cycle_is_cut_by_the_derivation() {
+        // Through `snapshot()` on real records: a cycle between
+        // two granted managers never reaches the renderer as a
+        // cycle. The derivation cuts it at the first member in
+        // record order and hangs that member under the coordinator,
+        // exactly as `tree()` presents it, so the header and
+        // back-edge leaf above belong only to a map nobody derived.
         let registry = private_registry("who-cycle");
         let registry_text = registry_text(&registry);
         let write_agent = |name: &str, token: &str, parent: Option<(&str, &str)>| {
@@ -2162,17 +2254,33 @@ mod tests {
             write_record(&registry, name, token, extra);
         };
         write_agent("lead", "t-lead", None);
-        write_agent("aa-cycle", "t-aa", Some(("bb-cycle", "t-bb")));
-        write_agent("bb-cycle", "t-bb", Some(("aa-cycle", "t-aa")));
+        for (name, token, parent, parent_token) in [
+            ("aa-cycle", "t-aa", "bb-cycle", "t-bb"),
+            ("bb-cycle", "t-bb", "aa-cycle", "t-aa"),
+        ] {
+            write_record(
+                &registry,
+                name,
+                token,
+                granted(
+                    serde_json::json!({"model": "opus", "managed_by": {
+                        "agent": parent, "registry": registry_text,
+                        "token": parent_token, "proof": "assigned",
+                    }}),
+                    &registry_text,
+                    "lead",
+                    "t-lead",
+                ),
+            );
+        }
         write_agent("mm-leaf", "t-mm", Some(("bb-cycle", "t-bb")));
         write_designation(&registry, "lead", "t-lead");
 
         let snap = snapshot(&registry);
-        // The facts keep the resolved cycle; only the render cuts it.
         assert_eq!(
             snap.facts.parents,
             BTreeMap::from([
-                ("aa-cycle".to_owned(), "bb-cycle".to_owned()),
+                ("aa-cycle".to_owned(), "lead".to_owned()),
                 ("bb-cycle".to_owned(), "aa-cycle".to_owned()),
                 ("mm-leaf".to_owned(), "bb-cycle".to_owned()),
             ])
@@ -2183,17 +2291,25 @@ mod tests {
             ["lead", "aa-cycle", "bb-cycle", "mm-leaf"],
             "{who}"
         );
+        assert!(!who.contains("managed_by cycle"), "{who}");
         assert!(
-            who.contains("- (managed_by cycle)\n  - aa-cycle — claude/opus — unverified · pinned"),
+            who.contains("  - aa-cycle (2 reports) — claude/opus — unverified · pinned"),
             "{who}"
         );
         assert!(
-            who.contains("    - bb-cycle — claude/opus — unverified · pinned"),
+            who.contains("    - bb-cycle (1 report) — claude/opus — unverified · pinned"),
             "{who}"
         );
         assert!(
             who.contains("      - mm-leaf — claude/opus — unverified"),
             "{who}"
+        );
+        // The cut member's detail still says why it sits there.
+        let one = render_who_one(&snap, "aa-cycle");
+        assert!(one.contains("- managed by: lead\n"), "{one}");
+        assert!(
+            one.contains("- control: cycle (recorded manager: bb-cycle); counting: yes"),
+            "{one}"
         );
         assert!(!who.contains("**Ephemeral:**"), "{who}");
         std::fs::remove_dir_all(&registry).unwrap();
@@ -2214,7 +2330,12 @@ mod tests {
             &registry,
             "new-parent",
             "t-new-parent",
-            serde_json::json!({"former_tokens": ["t-old-parent"]}),
+            granted(
+                serde_json::json!({"former_tokens": ["t-old-parent"]}),
+                &registry_text,
+                "lead",
+                "t-lead",
+            ),
         );
         let write_child = |name: &str, token: &str, edge: Value| {
             write_record(
@@ -2296,10 +2417,12 @@ mod tests {
         // #3127, through `snapshot()` on real records, in the live
         // shape that flattened the channel: lanes name the
         // coordinator by an earlier generation's token, beside every
-        // other way an edge can fail to resolve, a resolved
+        // other way an edge can fail to resolve, a granted
         // three-level tree, a stopped-but-registered manager, and a
-        // disconnected cycle. The chart nests the fallbacks, keeps
-        // the cycle apart, and counts only what it shows.
+        // cycle between two granted managers. The derivation hangs
+        // the fallbacks under the coordinator, rolls a stopped
+        // manager's report up to it, and cuts the cycle, so the
+        // chart holds everyone once and counts only what it shows.
         let registry = private_registry("who-effective");
         let registry_text = registry_text(&registry);
         let edge = |parent: &str, token: &str| {
@@ -2372,19 +2495,34 @@ mod tests {
             "t-stopped-child",
             edge("stopped-boss", "t-stopped-boss"),
         );
-        write_record(&registry, "lead", "t-lead", edge("coord", "t-coord"));
+        write_record(
+            &registry,
+            "lead",
+            "t-lead",
+            granted(edge("coord", "t-coord"), &registry_text, "coord", "t-coord"),
+        );
         write_record(&registry, "leaf", "t-leaf", edge("lead", "t-lead"));
         write_record(
             &registry,
             "aa-cycle",
             "t-aa-cycle",
-            edge("bb-cycle", "t-bb-cycle"),
+            granted(
+                edge("bb-cycle", "t-bb-cycle"),
+                &registry_text,
+                "coord",
+                "t-coord",
+            ),
         );
         write_record(
             &registry,
             "bb-cycle",
             "t-bb-cycle",
-            edge("aa-cycle", "t-aa-cycle"),
+            granted(
+                edge("aa-cycle", "t-aa-cycle"),
+                &registry_text,
+                "coord",
+                "t-coord",
+            ),
         );
         write_record(
             &registry,
@@ -2395,8 +2533,11 @@ mod tests {
         write_designation(&registry, "coord", "t-coord");
         let stale_record = std::fs::read(registry.join("agents/stale-one/agent.json")).unwrap();
         let snap = snapshot(&registry);
-        // Ordering facts did not move (#2950): only the resolved
-        // edges are in them, so no fallback ranks anybody.
+        // The ordering facts carry the same role-effective parents
+        // the chart places by (#2950), so the coordinator's nesting
+        // count is everyone else and a nominal manager ranks as a
+        // worker. Counting a span is a different question, and the
+        // detail lines below are where a reader sees it.
         for name in [
             "stale-one",
             "stale-two",
@@ -2406,10 +2547,14 @@ mod tests {
             "missing-child",
             "self-lane",
         ] {
-            assert!(!snap.facts.parents.contains_key(name), "{name}");
+            assert_eq!(
+                snap.facts.parents.get(name).map(String::as_str),
+                Some("coord"),
+                "{name}"
+            );
         }
-        assert_eq!(snap.facts.parents.len(), 8);
-        assert_eq!(snap.facts.counts()["coord"].transitive, 4);
+        assert_eq!(snap.facts.parents.len(), 15);
+        assert_eq!(snap.facts.counts()["coord"].transitive, 15);
         let parent = |name: &str| {
             snap.agents
                 .iter()
@@ -2419,7 +2564,7 @@ mod tests {
                 .as_deref()
         };
         assert_eq!(parent("stale-one"), Some("coord"));
-        assert_eq!(parent("aa-cycle"), Some("bb-cycle"));
+        assert_eq!(parent("aa-cycle"), Some("coord"));
 
         let who = render_who(&snap);
         assert!(who.contains("Sub-agents of coord"), "{who}");
@@ -2431,32 +2576,32 @@ mod tests {
             16,
             "each agent exactly once: {who}"
         );
-        // Twelve under the coordinator, and the cycle's three keep
-        // their header, so the header and the count describe one tree.
-        assert!(who.contains("- coord (12 reports)"), "{who}");
+        // Everyone under the coordinator, in the shape the
+        // derivation gave them: a stale lane and a stopped manager
+        // hold nothing, so their recorded reports sit beside them
+        // rather than under them, and the cycle nests from its cut
+        // member with no header of its own.
+        assert!(who.contains("- coord (15 reports)"), "{who}");
         for line in [
-            "  - stale-one (1 report)",
-            "    - stale-child",
-            "  - stale-two —",
-            "  - loner —",
-            "  - proofless —",
-            "  - foreign —",
-            "  - missing-child —",
-            "  - self-lane —",
-            "  - stopped-boss (1 report) — claude/opus — stopped",
-            "    - stopped-child",
-            "  - lead (1 report)",
-            "    - leaf",
-            "- (managed_by cycle)\n  - aa-cycle —",
-            "    - bb-cycle —",
-            "(cycle: already shown above)",
+            "\n  - stale-one —",
+            "\n  - stale-child —",
+            "\n  - stale-two —",
+            "\n  - loner —",
+            "\n  - proofless —",
+            "\n  - foreign —",
+            "\n  - missing-child —",
+            "\n  - self-lane —",
+            "\n  - stopped-boss — claude/opus — stopped",
+            "\n  - stopped-child —",
+            "\n  - lead (1 report)",
+            "\n    - leaf",
+            "\n  - aa-cycle (2 reports) —",
+            "\n    - bb-cycle (1 report) —",
+            "\n      - cycle-leaf —",
         ] {
             assert!(who.contains(line), "{line:?} in {who}");
         }
-        assert!(
-            !who.contains("aa-cycle (2 reports)") && !who.contains("bb-cycle (2 reports)"),
-            "cycle members uncounted: {who}"
-        );
+        assert!(!who.contains("managed_by cycle"), "{who}");
         assert!(!who.contains("outside this registry or stopped"), "{who}");
         // `· pinned` needs no legend line above the chart.
         assert!(!who.contains("Legend:"), "{who}");
@@ -2472,27 +2617,31 @@ mod tests {
             )
         };
         // This is the loss #3127 names: the coordinator's own thread
-        // used to hold one agent. The cycle stays outside it.
+        // used to hold one agent. The cut cycle is inside it now,
+        // because the derivation gave it a place in this tree.
         let team = bound("coord");
         assert!(team.contains("Sub-team of coord"), "{team}");
-        assert!(team.contains("— 13 agent(s)"), "{team}");
-        assert!(team.contains("- coord (12 reports)"), "{team}");
+        assert!(team.contains("— 16 agent(s)"), "{team}");
+        assert!(team.contains("- coord (15 reports)"), "{team}");
         assert!(team.contains("· this thread"), "{team}");
-        assert_eq!(shown_names(&team).len(), 13, "{team}");
+        assert_eq!(shown_names(&team).len(), 16, "{team}");
         assert!(!team.contains("managed_by cycle"), "{team}");
-        assert!(!team.contains("aa-cycle"), "{team}");
-        // A fallback lane's thread keeps its own reports, with
+        // A granted manager's thread keeps its own reports, with
         // neither the coordinator above it nor a sibling leaking
-        // in (#3197 chat-who-subtree).
-        let under = bound("stale-one");
+        // in (#3197 chat-who-subtree), and a stale lane's thread
+        // holds it alone, since it manages nobody.
+        let under = bound("lead");
         assert!(under.contains("— 2 agent(s)"), "{under}");
         assert!(!under.contains("coord"), "{under}");
-        assert!(under.contains("- stale-one (1 report)"), "{under}");
-        assert!(under.contains("  - stale-child"), "{under}");
+        assert!(under.contains("- lead (1 report)"), "{under}");
+        assert!(under.contains("\n  - leaf"), "{under}");
         assert!(under.contains("\n\nDetails: !who NAME"), "{under}");
-        for sibling in ["lead", "loner", "stale-two", "aa-cycle"] {
+        for sibling in ["stale-one", "loner", "stale-two", "aa-cycle"] {
             assert!(!under.contains(sibling), "{sibling} in {under}");
         }
+        let alone = bound("stale-one");
+        assert!(alone.contains("— 1 agent(s)"), "{alone}");
+        assert!(!alone.contains("stale-child"), "{alone}");
         // One detail cause per fallback, each saying where the
         // chart shows the lane. No token or foreign path prints.
         for (name, line) in [
@@ -2522,9 +2671,12 @@ mod tests {
             ("self-lane", "names this agent itself; shown under coord"),
             (
                 "stopped-child",
-                "- managed by: stopped-boss (stopped; its record is still registered)",
+                "- control: unclassified (recorded manager: stopped-boss); counting: yes",
             ),
-            ("aa-cycle", "- managed by: bb-cycle (managed_by cycle)"),
+            (
+                "aa-cycle",
+                "- control: cycle (recorded manager: bb-cycle); counting: yes",
+            ),
             ("cycle-leaf", "- managed by: bb-cycle\n"),
             (
                 "coord",
@@ -2538,7 +2690,7 @@ mod tests {
             assert!(!one.contains("/elsewhere-registry"), "{name}: {one}");
         }
         let coord = render_who_one(&snap, "coord");
-        assert!(coord.contains("**coord** (12 reports)"), "{coord}");
+        assert!(coord.contains("**coord** (15 reports)"), "{coord}");
         assert_eq!(
             coord
                 .lines()
@@ -2546,20 +2698,20 @@ mod tests {
                     line.trim().starts_with("- ") && line.contains(" — claude/opus —")
                 })
                 .count(),
-            13,
+            16,
             "{coord}"
         );
         let cycle = render_who_one(&snap, "aa-cycle");
-        assert!(!cycle.contains("reports)"), "{cycle}");
-        assert!(cycle.contains("(cycle: already shown above)"), "{cycle}");
-        // A cycle lane looked up from the coordinator's thread is
-        // outside that team, as the bound chart already said.
+        assert!(cycle.contains("**aa-cycle** (2 reports)"), "{cycle}");
+        assert!(cycle.contains("- managed by: coord\n"), "{cycle}");
+        // A lane beside the lead's span, looked up from the lead's
+        // thread, is outside that team.
         let outside = crate::chat_runtime::who::render_who_one(
             &snap,
             "aa-cycle",
             Some(&crate::chat_runtime::who::WhoScope::Bound {
-                name: "coord".to_owned(),
-                token: "t-coord".to_owned(),
+                name: "lead".to_owned(),
+                token: "t-lead".to_owned(),
             }),
             None,
         );
@@ -2582,10 +2734,10 @@ mod tests {
         // a liaison. Effective-root semantics win everywhere, as in
         // `agentctl tree`: the coordinator roots the chart, the
         // liaison hangs under it, and the old designated-first walk
-        // that printed the coordinator's subtree twice is gone.
-        // Sibling order still follows the raw facts, where the
-        // liaison carries four reports, so it leads the children
-        // even though the chart shows it as a leaf (#2950).
+        // that printed the coordinator's subtree twice is gone. The
+        // ordering facts carry the same tree, so the liaison ranks
+        // as the leaf the chart shows rather than leading the
+        // children on reports only its raw edge claimed (#2950).
         let registry = private_registry("who-designated-parent");
         let registry_text = registry_text(&registry);
         let edge = |parent: &str, token: &str| {
@@ -2602,22 +2754,38 @@ mod tests {
         );
         write_record(&registry, "coord", "t-coord", edge("liaison", "t-liaison"));
         write_record(&registry, "lane", "t-lane", edge("coord", "t-coord"));
-        write_record(&registry, "lead", "t-lead", edge("coord", "t-coord"));
+        write_record(
+            &registry,
+            "lead",
+            "t-lead",
+            granted(edge("coord", "t-coord"), &registry_text, "coord", "t-coord"),
+        );
         write_record(&registry, "leaf", "t-leaf", edge("lead", "t-lead"));
         write_designation(&registry, "coord", "t-coord");
 
         let snap = snapshot(&registry);
         assert_eq!(
-            snap.facts.parents.get("coord").map(String::as_str),
-            Some("liaison"),
-            "ordering facts keep the recorded edge"
+            snap.facts.parents.get("coord"),
+            None,
+            "the root has no parent, whatever its edge says"
         );
-        assert_eq!(snap.facts.counts()["liaison"].transitive, 4);
+        assert_eq!(
+            snap.agents
+                .iter()
+                .find(|agent| agent.name == "coord")
+                .unwrap()
+                .recorded_parent
+                .as_deref(),
+            Some("liaison"),
+            "the recorded edge survives as an annotation"
+        );
+        assert_eq!(snap.facts.counts()["liaison"].transitive, 0);
+        assert_eq!(snap.facts.counts()["coord"].transitive, 4);
         let who = render_who(&snap);
         assert!(who.contains("— 5 agent(s)"), "{who}");
         assert_eq!(
             shown_names(&who),
-            ["coord", "liaison", "lead", "leaf", "lane"],
+            ["coord", "lead", "leaf", "lane", "liaison"],
             "{who}"
         );
         assert!(who.contains("- coord (4 reports)"), "{who}");
@@ -2710,6 +2878,11 @@ mod tests {
                 pinned_explicit: Some(true),
                 parent: None,
                 purpose: None,
+                control: "unmanaged".to_owned(),
+                departing: false,
+                counting: false,
+                recorded_parent: None,
+                finished: None,
             })
             .collect();
         let snapshot = BangSnapshot {
@@ -2718,6 +2891,7 @@ mod tests {
             registry: std::path::PathBuf::new(),
             host: "host-a".to_owned(),
             agents,
+            departure_error: None,
             facts: crate::tab_order::OrderFacts::default(),
         };
         let who = render_who(&snapshot);
@@ -2756,6 +2930,16 @@ mod tests {
             pinned_explicit: Some(true),
             parent: parent.map(str::to_owned),
             purpose: None,
+            control: if parent.is_some() {
+                "managed"
+            } else {
+                "unmanaged"
+            }
+            .to_owned(),
+            departing: false,
+            counting: parent.is_some(),
+            recorded_parent: parent.map(str::to_owned),
+            finished: None,
         };
         let snapshot = BangSnapshot {
             coordinator: None,
@@ -2768,6 +2952,7 @@ mod tests {
                 agent("aa-leaf", Some("zz-coord-root")),
                 agent("zz-coord-root", None),
             ],
+            departure_error: None,
             facts: crate::tab_order::OrderFacts {
                 parents: BTreeMap::from([("aa-leaf".to_owned(), "zz-coord-root".to_owned())]),
                 thread_pinned: BTreeSet::from(["aa-pinned-root".to_owned()]),

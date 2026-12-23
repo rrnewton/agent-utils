@@ -5270,6 +5270,132 @@ pub(crate) fn herdr_error_code(detail: &str) -> Option<String> {
     rest.split_once('"').map(|(code, _)| code.to_owned())
 }
 
+/// The doctor finding for a backend refusal naming a closed workspace, tab, or pane.
+///
+/// This says only what kind of thing the backend couldn't find, never
+/// whose it was. A caller that addressed one exact target itself
+/// already knows the subject from the call it made; a caller holding
+/// only the error text, the way the watcher holds a status row's
+/// probe error, has to ask [`missing_target_is`] instead.
+pub(crate) fn missing_target(detail: &str) -> Option<&'static str> {
+    if let Some(code) = herdr_error_code(detail) {
+        return match code.as_str() {
+            "workspace_not_found" => Some("workspace-missing"),
+            "tab_not_found" => Some("tab-missing"),
+            "pane_not_found" => Some("pane-missing"),
+            _ => None,
+        };
+    }
+    // The tmux backend's own not-found spellings, from its pane census and
+    // session/window lookups.
+    if detail.contains("tmux pane ") && detail.contains("not found") {
+        return Some("pane-missing");
+    }
+    if detail.contains("tmux window ") && detail.contains("not found") {
+        return Some("tab-missing");
+    }
+    if detail.contains("tmux session ") && detail.contains("not found") {
+        return Some("workspace-missing");
+    }
+    None
+}
+
+/// The `message` of the Herdr error object quoted in `detail`, where
+/// the object parses whole.
+fn herdr_error_message(detail: &str) -> Option<String> {
+    let document: Value = serde_json::from_str(&detail[detail.find('{')?..]).ok()?;
+    document["error"]["message"]
+        .as_str()
+        .or_else(|| document["message"].as_str())
+        .map(str::to_owned)
+}
+
+/// Whether `detail` proves this exact pane, tab, or workspace gone,
+/// rather than something of that kind.
+///
+/// Herdr's own message is often no help here, since a real refusal
+/// can say only `pane not found`. The label this client puts in front
+/// of it names the subject instead, so a parsed not-found code counts
+/// beside a status probe's own operation on one of these ids: a pane
+/// operation (`pane get`, `pane read`, `pane process-info`,
+/// `agent explain`, or the relay's `report custom agent`) may report
+/// the pane, its tab, or its workspace missing, a `tab get` the tab or
+/// its workspace, and a `workspace get` the workspace alone. The id
+/// has to stand whole between the operation and its colon, because
+/// `w1:p1` is a prefix of `w1:p10` and a substring check would let a
+/// neighbour's close prove this lane gone. Where the label carries no
+/// subject, as a listing's doesn't, Herdr's parsed message has to name
+/// the missing thing exactly (`pane w1:p1 not found`); the id showing
+/// up anywhere else in the text proves nothing, since an error can
+/// quote a screen or a command that mentions it. Tmux spells the whole
+/// refusal itself, so its pane, window, and session forms match whole
+/// or not at all, quoted debug form included.
+///
+/// Anything looser stays unproved on purpose. A generic `pane-missing`
+/// or `no such pane`, a code with neither a labelled operation nor an
+/// exact message, and a refusal naming another lane's ids all read as
+/// a lane nobody could read.
+pub(crate) fn missing_target_is(
+    detail: &str,
+    pane: Option<&str>,
+    tab: Option<&str>,
+    workspace: Option<&str>,
+) -> bool {
+    fn present(id: Option<&str>) -> Option<&str> {
+        id.filter(|id| !id.is_empty())
+    }
+    let Some(missing) = missing_target(detail) else {
+        return false;
+    };
+    let (pane, tab, workspace) = (present(pane), present(tab), present(workspace));
+    if herdr_error_code(detail).is_none() {
+        return match missing {
+            "pane-missing" => pane.is_some_and(|id| detail == format!("tmux pane {id} not found")),
+            "tab-missing" => {
+                tab.is_some_and(|id| detail == format!("tmux window {id:?} not found"))
+            }
+            "workspace-missing" => {
+                workspace.is_some_and(|id| detail == format!("tmux session {id:?} not found"))
+            }
+            _ => false,
+        };
+    }
+    let (noun, named) = match missing {
+        "pane-missing" => ("pane", pane),
+        "tab-missing" => ("tab", tab),
+        "workspace-missing" => ("workspace", workspace),
+        _ => return false,
+    };
+    if named.is_some_and(|id| {
+        herdr_error_message(detail).as_deref() == Some(format!("{noun} {id} not found").as_str())
+    }) {
+        return true;
+    }
+    let subjects: [(&[&str], Option<&str>, &[&str]); 3] = [
+        (
+            &[
+                "pane get",
+                "pane read",
+                "pane process-info",
+                "agent explain",
+                "report custom agent",
+            ],
+            pane,
+            &["pane-missing", "tab-missing", "workspace-missing"],
+        ),
+        (&["tab get"], tab, &["tab-missing", "workspace-missing"]),
+        (&["workspace get"], workspace, &["workspace-missing"]),
+    ];
+    subjects.iter().any(|(operations, id, proves)| {
+        proves.contains(&missing)
+            && id.is_some_and(|id| {
+                operations
+                    .iter()
+                    .any(|operation| detail.starts_with(&format!("{operation} {id}: ")))
+            })
+    })
+}
+
 /// Whether a refused input command reported Herdr's `expectation_failed` error code.
 fn expectation_failed(detail: &str) -> bool {
     detail

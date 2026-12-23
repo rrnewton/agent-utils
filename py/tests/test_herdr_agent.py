@@ -447,6 +447,7 @@ def test_enqueue_artifact_limit_counts_serialized_bytes_before_temporary_write(
     text = "\x00😀\"\\" * 100
     expected = (json.dumps({
         "id": "bounded", "text": text, "queued_at": 123.0, "delivery_attempts": 0,
+        "send_kind": "ordinary",
     }, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     def unexpected_temporary(*args: object, **kwargs: object) -> None:
@@ -1167,6 +1168,7 @@ def test_send_inspects_terminal_artifact_when_another_drain_consumed_its_id(
         del message_id, serialize
         identifier = original_enqueue(
             root, text, message_id="cross-drained", serialize=True,
+            send_kind="ordinary",
             max_artifact_bytes=max_artifact_bytes, deadline_end=deadline_end,
         )
         source = tmp_path / "inbox/cross-drained.json"

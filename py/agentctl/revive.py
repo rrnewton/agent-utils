@@ -24,7 +24,8 @@ from agentctl.profiles import LaunchProfile, check_required_env, check_stored_ov
 from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256, _bind_command,
     _PinnedAgentDirectory, _WorkspaceClient, _differing_session_selectors, _existing_slot_directory,
-    _missing_target, _name, _native_session, _recorded_session_selectors,
+    _has_unowned_marker, _missing_target, _name, _native_session,
+    _recorded_session_selectors,
     _refuse_native_session_disagreement, _rename_directory_noreplace_at,
     _slot_shell_command, _spec_native_session, _spec_native_source, _with_model_override,
     discovered_slot_project,
@@ -1231,6 +1232,22 @@ def _live_slot_owner(manager: ManagedAgents, record: AgentRecord) -> object | No
     return owed(f"slot {slot} is owned by {shown}, not by the live harness pid {identity.pid}")
 
 
+def _pending_old(manager: ManagedAgents, journal: dict[str, object]) -> AgentRecord | None:
+    """A journal's old generation where it stands now, else None. The
+    coordination refusal asks before completion touches anything; a
+    record nobody can read is completion's own error to report, in
+    its own words, rather than a second guess here."""
+    name = cast(str, journal["name"])
+    _operation, _candidate, archived = _paths(manager, journal)
+    path = archived if os.path.lexists(archived) else manager._directory(name)
+    try:
+        record, _content, _held = _read_record(
+            manager, path, name, identity=_identity(journal, "old"))
+    except Exception:
+        return None
+    return record if record.token == journal["old_token"] else None
+
+
 def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None) -> dict[str, object]:
     """Inspect one generation's recovery eligibility without changing state."""
     _name(name)
@@ -1246,6 +1263,28 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
             raise AgentDeliveryError("old revive generation changed")
         if expected_token is not None and not token_matches(expected_token, str(journal["old_token"])):
             raise AgentDeliveryError("revive token changed before this operation")
+        # A plan that could promise a recovery asks the same
+        # neighbour fence the real completion binds under its
+        # locks, as a snapshot and in the real command's order:
+        # a rename or restart journal, a departure for the pinned
+        # token, and malformed markers each block the row rather
+        # than leaving the editions to answer a dry run
+        # differently. Rust's dry pending branch fences strangers
+        # the same way, its own revive journal exempted.
+        try:
+            manager._refuse_revive_neighbours(name, str(journal["old_token"]))
+        except AgentDeliveryError as exc:
+            result = _plan(record, "blocked", str(exc))
+            result["transaction_phase"] = journal["phase"]
+            return result
+        # A journal doesn't make the tree this edition's to settle:
+        # completing it here would publish a candidate whose carried
+        # edge, stamp, or reports nobody rejudged.
+        refusal = manager._coordination_refusal("revive", record.to_document())
+        if refusal is not None:
+            result = _plan(record, "blocked", refusal)
+            result["transaction_phase"] = journal["phase"]
+            return result
         try:
             if _digest(old_content) not in (journal["old_record_sha256"], journal["stopped_record_sha256"]):
                 raise AgentDeliveryError("old revive record bytes changed")
@@ -1297,6 +1336,22 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
             if slot_owner is not None:
                 skipped["slot_owner"] = slot_owner
             return skipped
+        # After the skips, so `--all` doesn't call every live
+        # coordinated lane blocked when there's nothing to revive,
+        # the journals this route doesn't own block the row in the
+        # real command's own words and order: a pending rename
+        # first, then the journal pin (a restart journal here,
+        # since this branch has no revive journal of its own).
+        # Rust fences strangers at exactly this point too, after
+        # its skips and before its preflight. The except below
+        # turns each refusal, an unreadable journal included,
+        # into the blocked row; a departure still reaches the
+        # coordination refusal, which names the Rust command.
+        manager._refuse_pending_rename(name)
+        manager._refuse_journal_pin("revive", name)
+        refusal = manager._coordination_refusal("revive", record.to_document())
+        if refusal is not None:
+            return _plan(record, "blocked", refusal)
         policy = _policy(manager, record)
         _name_available(manager, record, policy.conversation)
         _proof(manager, record, policy.conversation)
@@ -1338,6 +1393,13 @@ def _new_candidate(old: AgentRecord, token: str, policy: _LaunchPolicy) -> Agent
         pane_reported_by_agentctl=False, startup_warning=None, effective_reasoning_effort=None, error=None, runtime_home=None,
         goal_delivery=None, goal_message_id=None, goal_messages={}, goal_session_id=None, goal_command=None)
     candidate._unknown = copy.deepcopy(old._unknown)
+    # A nested row keeps its marker in extensions, which the flat
+    # candidate wouldn't otherwise carry; a valid marker is the one
+    # coordination field a revive here may keep, and losing it would
+    # leave the revived lane free-floating.
+    marker = ManagedAgents._record_field(old.to_document(), "unowned")
+    if _has_unowned_marker(marker):
+        candidate._unknown["unowned"] = copy.deepcopy(marker)
     candidate._unknown["revived_from"] = old.token
     previous = old.launch_spec
     _spec = launch_spec.build(
@@ -1577,7 +1639,7 @@ def _complete_locked(manager: ManagedAgents, journal: dict[str, object]) -> dict
                     "after the saved process and terminal anchors can be verified; no second harness was launched"
                 ) from exc
             recovered._storage = stage, new_identity[0], new_identity[1]
-            manager._save(recovered)
+            manager._save_as_owner(recovered)  # the journal's staged candidate
             candidate, ready_bytes, new_identity = _read_record(manager, stage, name, identity=new_identity)
         _ready(manager, candidate, original, cast(dict[str, object], journal["proof"]))
     if journal["ready_record_sha256"] is not None and _digest(ready_bytes) != journal["ready_record_sha256"]:
@@ -1979,11 +2041,20 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
         if pending:
             if expected_token is not None and not token_matches(expected_token, str(pending[0]["old_token"])):
                 raise AgentDeliveryError("revive token changed before this operation")
+            manager._refuse_revive_neighbours(name, str(pending[0]["old_token"]))
+            if (held := _pending_old(manager, pending[0])) is not None:
+                manager._refuse_coordinated_lifecycle("revive", held)
             return _complete(manager, pending[0])
         manager._refuse_pending_rename(name)
+        # A restart journal or a departure owns the lane's bytes;
+        # this edition's revive has no journal yet to own a pin with.
+        if (reason := manager._journal_write_pin(name)) is not None:
+            raise AgentDeliveryError(f"revive refused: {reason}; nothing was changed")
         old, content, identity = _read_record(manager, manager._directory(name), name)
+        manager._refuse_pinned_record("revive", old)
         if expected_token is not None and not token_matches(expected_token, old.token):
             raise AgentDeliveryError("agent was replaced before revive")
+        manager._refuse_coordinated_lifecycle("revive", old)
         policy = _policy(manager, old, planned_conversation)
         _name_available(manager, old, policy.conversation)
         proof = _proof(manager, old, policy.conversation)
@@ -2004,7 +2075,7 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
         metadata = stage.stat(follow_symlinks=False)
         candidate = _new_candidate(old, uuid.uuid4().hex, policy)
         candidate._storage = stage, metadata.st_dev, metadata.st_ino
-        manager._save(candidate)
+        manager._save_as_owner(candidate)  # the journal's staged candidate
         stopped_document = cast(dict[str, object], json.loads(content))
         stopped_document["lifecycle"] = "stopped"
         stopped = agent._json_text(stopped_document).encode("utf-8")
@@ -2032,7 +2103,7 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
             except (HerdrRunError, OSError, ValueError) as exc:
                 candidate.lifecycle = "launch_failed"
                 candidate.error = (f"revive launch failed ({launch_failure_class(str(exc))}); inspect its retained terminal" if policy.environment else str(exc))
-                manager._save(candidate)
+                manager._save_as_owner(candidate)  # the journal's staged candidate
                 raise AgentDeliveryError(f"revive launch failed; inspect {display_token_shapes(str(stage / 'agent.json'))} and its terminal; rerun `agentctl revive {name}`") from exc
         return _complete(manager, journal)
 
@@ -2051,6 +2122,13 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     """
     _name(name)
     record = manager._load(name)
+    # Before any wait or input: a switch, replace, or departure
+    # beside this restart refuses it with that rerun named.
+    manager._refuse_pinned_record("restart", record)
+    # A restart ends in a revive, so a coordinated lane refuses here,
+    # before any wait or input, rather than exiting its harness first
+    # and meeting the refusal afterwards.
+    manager._refuse_coordinated_lifecycle("restart", record)
     if record.pane_id is None:
         raise AgentDeliveryError(f"agent {name!r} has no recorded pane to restart in")
     if record.harness not in ("muse", "claude", "codex"):
@@ -2192,52 +2270,77 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         stayed, detail = idle()
         if not stayed:
             raise AgentDeliveryError(f"{name!r} did not stay idle (status {detail}); nothing was restarted")
-        # Right before the exit: the harness's own queued UI inputs are
-        # not in agentctl's queue and no resume replays them (#2045).
-        from agentctl.queued_input import check_queued_ui_input
-        queued_screen = manager.client.read(record.pane_id, source="visible", lines=200)
-        discarded_queued_input = check_queued_ui_input(
-            name, record.harness, queued_screen, discard_queued_input)
-        # Same screen, same moment: the panel items this exit stops
-        # (#2838 agentctl-model-failure-idle).
-        from agentctl.background_panel import check_background_panel
-        stopped_background_items = check_background_panel(
-            name, record.harness, queued_screen, stop_background_tasks)
-        bound()
-        manager.client.send_text(record.pane_id, "/exit")
-        manager.client.send_keys(record.pane_id, "Enter")
-        time.sleep(0.5)
-        screen = manager.client.read(record.pane_id, source="visible", lines=200)
-        if "Exit and stop tasks" in screen:
-            if stop_background_tasks:
-                manager.client.send_keys(record.pane_id, "Enter")
-            else:
-                try:
-                    manager.client.send_keys(record.pane_id, "Escape")
-                except Exception:
-                    pass
-                raise AgentDeliveryError(
-                    f"{name!r} has background tasks (its exit dialog appeared); finish or stop "
-                    "them, note what to re-arm, then restart (or pass --stop-background-tasks "
-                    "when the agent confirms they are stale)")
-        shelled = False
-        for attempt in range(2):
-            shell_deadline = time.monotonic() + (15 if attempt == 0 else 60)
-            while time.monotonic() < shell_deadline:
-                if manager.client.pane_is_idle_shell(record.pane_id):
-                    shelled = True
+    # The wait above holds no lock, because a queued prompt has to
+    # drain while `--when-idle` waits. Everything from the final idle
+    # proof through the bare shell and the revive holds the lane's
+    # lifecycle lock instead, as the Rust exit loop does: this
+    # edition writes no restart journal, so the lock is the only
+    # thing that keeps a Rust switch from claiming its journal
+    # between the pin check and `/exit`, or between the shell and
+    # the revive. `_lock` is counted for the thread that holds it,
+    # so the revive's own hold nests, and the carried queue drains
+    # after the lock drops, where it always did.
+    with manager._lock(name):
+        if alive:
+            stayed, detail = idle()
+            if not stayed:
+                raise AgentDeliveryError(f"{name!r} did not stay idle (status {detail}); nothing was restarted")
+            # Right before the exit: the harness's own queued UI inputs are
+            # not in agentctl's queue and no resume replays them (#2045).
+            from agentctl.queued_input import check_queued_ui_input
+            queued_screen = manager.client.read(record.pane_id, source="visible", lines=200)
+            discarded_queued_input = check_queued_ui_input(
+                name, record.harness, queued_screen, discard_queued_input)
+            # Same screen, same moment: the panel items this exit stops
+            # (#2838 agentctl-model-failure-idle).
+            from agentctl.background_panel import check_background_panel
+            stopped_background_items = check_background_panel(
+                name, record.harness, queued_screen, stop_background_tasks)
+            bound()
+            # A journal or a departure can land during a long idle
+            # wait, and `_load` knows only revive and rename journals,
+            # so the last reading before the exit asks the whole pin
+            # set on the record as it stands now. The cap leaf the
+            # coordination refusal takes stays a leaf in here.
+            current = manager._load(record.name)
+            manager._refuse_pinned_record("restart", current)
+            manager._refuse_coordinated_lifecycle("restart", current)
+            manager.client.send_text(record.pane_id, "/exit")
+            manager.client.send_keys(record.pane_id, "Enter")
+            time.sleep(0.5)
+            screen = manager.client.read(record.pane_id, source="visible", lines=200)
+            if "Exit and stop tasks" in screen:
+                if stop_background_tasks:
+                    manager.client.send_keys(record.pane_id, "Enter")
+                else:
+                    try:
+                        manager.client.send_keys(record.pane_id, "Escape")
+                    except Exception:
+                        pass
+                    raise AgentDeliveryError(
+                        f"{name!r} has background tasks (its exit dialog appeared); finish or stop "
+                        "them, note what to re-arm, then restart (or pass --stop-background-tasks "
+                        "when the agent confirms they are stale)")
+            shelled = False
+            for attempt in range(2):
+                shell_deadline = time.monotonic() + (15 if attempt == 0 else 60)
+                while time.monotonic() < shell_deadline:
+                    if manager.client.pane_is_idle_shell(record.pane_id):
+                        shelled = True
+                        break
+                    time.sleep(0.25)
+                if shelled:
                     break
-                time.sleep(0.25)
-            if shelled:
-                break
-            manager.client.send_keys(record.pane_id, "ctrl+c")
-            time.sleep(1)
-            manager.client.send_keys(record.pane_id, "ctrl+c")
-        if not shelled:
-            raise AgentDeliveryError(f"{name!r} did not exit to a bare shell; it was not restarted")
+                manager.client.send_keys(record.pane_id, "ctrl+c")
+                time.sleep(1)
+                manager.client.send_keys(record.pane_id, "ctrl+c")
+            if not shelled:
+                raise AgentDeliveryError(f"{name!r} did not exit to a bare shell; it was not restarted")
+        result = revive(manager, name, expected_token=record.token, startup_timeout=startup_timeout,
+                        planned_conversation=planned.conversation)
+    if result.get("revived") is True:
+        _deliver_carried(manager, name, result)
     old_pid = None if identity is None else identity.pid
-    result = manager.revive(name, expected_token=record.token, startup_timeout=startup_timeout,
-                            _planned_conversation=planned.conversation)
     new = manager._load(name)
     renamed = False
     try:
@@ -2270,7 +2373,8 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     )
     notified = False
     try:
-        manager.send(name, notice, message_id=f"restart-{session[:8]}")
+        manager._send_kind(name, notice, send_kind="restart-notice",
+                           message_id=f"restart-{session[:8]}")
         notified = True
     except Exception:
         notified = False

@@ -404,8 +404,17 @@ def test_crash_after_journal_blocks_both_names_and_rerun_completes(
     for name in ("old", "new"):
         with pytest.raises(AgentDeliveryError, match="rerun `agentctl rename old new`"):
             manager.send(name, "blocked")
-    with pytest.raises(AgentDeliveryError, match="incomplete"):
+    # Creation meets the journal's reservation before any side
+    # effect, and the refusal names the rerun that finishes it
+    # rather than only calling the rename incomplete.
+    with pytest.raises(AgentDeliveryError) as refused:
         manager.start("new", cwd=str(tmp_path), harness="claude")
+    assert str(refused.value) == (
+        "start refused: the name is reserved, because 'new' carries a pending "
+        "rename journal ('old' to 'new'), which pins its exact record bytes; "
+        "rerun `agentctl rename old new` to finish it first, because rewriting "
+        "the record would make completion refuse bytes it can no longer prove; "
+        "nothing was created")
     with pytest.raises(AgentDeliveryError, match="rerun exactly"):
         manager.rename("old", "other")
     monkeypatch.setattr(fake, "rename_tab", real)

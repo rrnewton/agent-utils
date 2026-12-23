@@ -3000,6 +3000,59 @@ def test_session_resolution_uses_foreground_argv_when_no_session_is_reported() -
         agent.resolve_target(fake, target)  # type: ignore[arg-type]
 
 
+def test_session_resolution_skips_a_neighbours_closed_pane(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Panes close around a live lane all the time. The scan lists
+    # the neighbour first, so ending on its refusal would make every
+    # status read of this lane fail on somebody else's close, which
+    # the Rust edition's scan no longer does either.
+    from agentctl import agent
+    fake = FakeManagedClient()
+    fake.create_tab(workspace_id="w1", label="neighbour", cwd="/work")
+    neighbour = fake.presentations[-1].pane_id
+    fake.create_tab(workspace_id="w1", label="worker", cwd="/work")
+    pane = fake.presentations[-1].pane_id
+    fake.infos[pane] = replace(
+        fake.infos[pane], agent="muse", session_agent="muse",
+        session_value="session-1")
+    real_pane_info = fake.pane_info
+    refusals: dict[str, str] = {}
+
+    def pane_info(pane_id: str) -> AgentPaneInfo:
+        if pane_id in refusals:
+            raise HerdrUnavailable(refusals[pane_id])
+        return real_pane_info(pane_id)
+
+    monkeypatch.setattr(fake, "pane_info", pane_info)
+    missing = ('pane get {pane}: {{"error": {{"code": "pane_not_found", '
+               '"message": "pane not found"}}}}')
+    refusals[neighbour] = missing.format(pane=neighbour)
+    target = agent.Target(pane_id=pane, session_agent="muse",
+                          session_value="session-1", expected_agent="muse")
+    assert agent.resolve_target(fake, target).pane_id == pane  # type: ignore[arg-type]
+    # A session-only target asserts no pane, so the same neighbour
+    # is still only a neighbour.
+    session_only = agent.Target(session_agent="muse", session_value="session-1")
+    assert agent.resolve_target(fake, session_only).pane_id == pane  # type: ignore[arg-type]
+
+    # A neighbour nobody could read might be reporting this session,
+    # so only a positively missing pane is skipped.
+    refusals[neighbour] = "pane get: server unavailable"
+    with pytest.raises(HerdrUnavailable, match="server unavailable"):
+        agent.resolve_target(fake, target)  # type: ignore[arg-type]
+
+    # The asserted pane keeps its own refusal.
+    refusals.clear()
+    refusals[pane] = missing.format(pane=pane)
+    with pytest.raises(HerdrUnavailable, match="pane_not_found"):
+        agent.resolve_target(fake, target)  # type: ignore[arg-type]
+    # With nothing asserted, a fleet with no live match stays the
+    # conservative found-0 answer rather than naming a closed pane.
+    refusals[neighbour] = missing.format(pane=neighbour)
+    with pytest.raises(AgentDeliveryError, match="found 0"):
+        agent.resolve_target(fake, session_only)  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("field,value", [("goal_message_id", "../../outside"), ("goal_messages", {"../outside": "task"})])
 def test_goal_operation_identifiers_cannot_escape_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: object) -> None:
     manager, _fake = setup(tmp_path, monkeypatch)

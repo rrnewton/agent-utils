@@ -83,8 +83,10 @@ ALIASES = "aliases"
 #: Every known registry directory, one list shared with the Rust edition:
 #: migration, listing and doctor all refuse these as agent names. ``restore``
 #: and ``restore-reports`` joined after an older migration moved the former
-#: into ``agents/`` as if it were an agent.
-RESERVED_NAMES = ("archive", AGENTS, LOCKS, BRIDGES, ALIASES, "turnover-pins", "restore", "restore-reports", "lean-settings")
+#: into ``agents/`` as if it were an agent, and ``departures`` holds one
+#: marker per stop in flight, so an agent taking that name would put its
+#: record where the markers live.
+RESERVED_NAMES = ("archive", AGENTS, LOCKS, BRIDGES, ALIASES, "turnover-pins", "restore", "restore-reports", "lean-settings", "departures")
 #: Registry-wide ``.<stem>.lock`` files that are fixed items, not agents' layout-1 locks.
 #: ``chat_binding`` and ``direct_reports`` hold an underscore no agent name may, so
 #: they can never be a layout-1 agent's lock; ``.chat-binding.lock`` is that agent's.

@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use super::{
     current_reply_id, format_age, guard_typing_scoped, read_document, valid_key, write_document,
     BridgeState, ChatRuntimeError, CoordinatorDelivery, DrainOptions, QueueMessageState,
-    ReplyAliasRecord, ReplyScope, RequestPhase, RequestRecord, Result, MAX_REQUESTS,
+    ReplyAliasRecord, ReplyScope, RequestPhase, RequestRecord, Result, SendKind, MAX_REQUESTS,
 };
 
 /// The record of reply reminders in the bridge state directory.
@@ -609,6 +609,9 @@ pub(crate) fn reminder_options(options: DrainOptions) -> DrainOptions {
     DrainOptions {
         ready_timeout: options.ready_timeout.min(REPLY_REMINDER_READY_TIMEOUT),
         deliver_while_working: false,
+        // The handed-in controls are the bridge's request traffic;
+        // a reminder is a notice, never the owner's work.
+        send_kind: SendKind::BridgeNotice,
         ..options
     }
 }

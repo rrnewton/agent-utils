@@ -56,6 +56,10 @@ fn put_pid(fixture: &Fixture, template: &Value, name: &str, pid: u64) -> String 
         "purpose",
         "slot",
         "team_speaker",
+        "manager_role",
+        "parked",
+        "unowned",
+        "finished",
     ] {
         value.as_object_mut().unwrap().remove(key);
     }
@@ -78,7 +82,32 @@ fn edge(fixture: &Fixture, agent: &str) -> Value {
     })
 }
 
+/// An assigned edge alone creates no authority, so a fixture that means a
+/// real manager grants the role too.
+fn grant_manager(fixture: &Fixture, manager: &str) {
+    if !directory(fixture, manager).join("agent.json").exists() {
+        return;
+    }
+    let registry_text = fs::canonicalize(registry(fixture))
+        .unwrap()
+        .display()
+        .to_string();
+    edit(fixture, manager, |document| {
+        if document.get("manager_role").is_none() {
+            document["manager_role"] = json!({
+                "schema": "agentctl-manager-role/v1", "state": "granted",
+                "grant_id": "0123456789abcdef0123456789abcdef",
+                "root": {"name": "coord", "registry": registry_text, "token": "coord-generation"},
+                "changed_at": 1.0,
+                "proof": {"kind": "designated-coordinator", "agent": "coord", "token": "coord-generation"},
+                "charter_attempt": 1,
+            });
+        }
+    });
+}
+
 fn managed(fixture: &Fixture, name: &str, manager: &str) {
+    grant_manager(fixture, manager);
     let value = edge(fixture, manager);
     edit(fixture, name, |document| document["managed_by"] = value);
 }
@@ -96,7 +125,7 @@ fn move_root(
     dry: bool,
 ) -> Result<Value> {
     manager.org_move_in(
-        &org::OrgMoveRequest::Root(root.to_owned()),
+        &OrgMoveRequest::Root(root.to_owned()),
         dry,
         &fixture.root.join("teams-state"),
     )
@@ -110,7 +139,7 @@ fn move_under(
     dry: bool,
 ) -> Result<Value> {
     manager.org_move_in(
-        &org::OrgMoveRequest::Under {
+        &OrgMoveRequest::Under {
             agent: agent.to_owned(),
             parent: parent.to_owned(),
         },
@@ -184,11 +213,13 @@ fn owner_err() -> std::result::Result<(String, String), String> {
 }
 
 #[test]
-fn a_new_root_keeps_every_report_the_old_coordinator_only_looked_like_it_had() {
+fn a_new_root_keeps_the_proved_span_and_claims_no_free_lane() {
     // The live shape (#3135): the old coordinator holds an explicit
-    // report, a stopped manager with its own lane, and four agents
-    // the tree merely hangs under it, plus a cycle it cuts there.
-    // The new root already holds a child of its own.
+    // report and a stopped manager whose lane rolls up to it, beside
+    // four agents the tree merely hangs under it and a cycle it
+    // cuts there. Only the authorized edges are a span, so only
+    // they stay; the rest display under the new root, records and
+    // all. The new root already holds a child of its own.
     let fixture = Fixture::new();
     let template = template();
     for name in [
@@ -228,6 +259,28 @@ fn a_new_root_keeps_every_report_the_old_coordinator_only_looked_like_it_had() {
         |d| d["managed_by"] = json!({"agent": "gone", "registry": registry_text, "token": "gone-generation", "proof": "assigned"}),
     );
     edit(&fixture, "malformed", |d| d["managed_by"] = json!("oops"));
+    // `managed` grants every manager it names, but a coordinator
+    // needs no grant, and dropping old's is what makes the plan
+    // prove the preservation grant instead of assuming it.
+    edit(&fixture, "old", |d| {
+        d.as_object_mut().unwrap().remove("manager_role");
+    });
+    // Every recorded edge the move has no business touching, whole,
+    // so the read-back below can say untouched rather than similar.
+    let untouched: Vec<(&str, Option<Value>)> = [
+        "unmanaged",
+        "stale",
+        "malformed",
+        "selfish",
+        "cyc-a",
+        "cyc-b",
+        "cyc-c",
+        "stopped-lane",
+        "liaison-lane",
+    ]
+    .iter()
+    .map(|name| (*name, document(&fixture, name).get("managed_by").cloned()))
+    .collect();
     let manager = fixture.manager();
     designate(&fixture, &manager, "old");
     // Restore would get all three things wrong, and a declaration
@@ -256,41 +309,53 @@ fn a_new_root_keeps_every_report_the_old_coordinator_only_looked_like_it_had() {
     assert_eq!(dry["read_back"]["checked"], false);
     let before = parents(&dry, "before");
     let after = parents(&dry, "after");
+    // The designation is the only thing that ever held these five,
+    // so the simulated tree hangs them under the new root instead.
+    // No pin claims one of them for old on the way past.
     for name in ["unmanaged", "stale", "malformed", "selfish", "cyc-a"] {
         assert_eq!(before[name].as_deref(), Some("old"), "{name} before: {dry}");
-        assert_eq!(after[name].as_deref(), Some("old"), "{name} after: {dry}");
+        assert_eq!(
+            after[name].as_deref(),
+            Some("liaison"),
+            "{name} after: {dry}"
+        );
     }
     assert_eq!(after["liaison"], None);
     assert_eq!(after["old"].as_deref(), Some("liaison"));
     assert_eq!(after["liaison-lane"].as_deref(), Some("liaison"));
-    assert_eq!(after["stopped-lane"].as_deref(), Some("stopped"));
+    assert_eq!(after["explicit"].as_deref(), Some("old"));
+    // A stopped manager holds nothing either side of the move, so
+    // its lane rolls up to old both times rather than nesting
+    // under a finished worker because a root changed.
+    assert_eq!(before["stopped-lane"].as_deref(), Some("old"));
+    assert_eq!(after["stopped-lane"].as_deref(), Some("old"));
+    assert_eq!(after["stopped"].as_deref(), Some("old"));
     assert_eq!(after["cyc-c"].as_deref(), Some("cyc-a"));
     assert_eq!(after["cyc-b"].as_deref(), Some("cyc-c"));
-    let planned = writes(&dry);
-    for expected in [
-        ("pin", "cyc-a", "cycle-cut"),
-        ("pin", "malformed", "malformed-edge"),
-        ("pin", "selfish", "self-edge"),
-        ("pin", "stale", "stale-token"),
-        ("pin", "unmanaged", "unmanaged"),
-        ("subject", "liaison", "requested-root"),
-        ("subject", "old", "previous-coordinator"),
-        ("designation", "liaison", "requested-root"),
-    ] {
-        let expected = (
-            expected.0.to_owned(),
-            expected.1.to_owned(),
-            expected.2.to_owned(),
-        );
-        assert!(
-            planned.contains(&expected),
-            "{expected:?} not in {planned:?}"
-        );
-    }
+    // The whole plan: detach the root, put the previous coordinator
+    // under it with the grant its designation proved, designate.
+    // Every other lane keeps the parent its own edge earns it.
     assert_eq!(
-        planned.last().unwrap().0,
-        "designation",
-        "designation last: {planned:?}"
+        writes(&dry),
+        vec![
+            ("subject".into(), "liaison".into(), "requested-root".into()),
+            (
+                "subject".into(),
+                "old".into(),
+                "previous-coordinator".into()
+            ),
+            (
+                "manager-grant".into(),
+                "old".into(),
+                "previous-coordinator".into()
+            ),
+            (
+                "designation".into(),
+                "liaison".into(),
+                "requested-root".into()
+            ),
+        ],
+        "{dry}"
     );
     let warnings = dry["warnings"].to_string();
     for needle in [
@@ -298,11 +363,15 @@ fn a_new_root_keeps_every_report_the_old_coordinator_only_looked_like_it_had() {
         "restore.json excludes the new root",
         "agents list without",
         "does not change chat bridges",
-        "pins:",
+        "previous-coordinator manager grant",
     ] {
         assert!(warnings.contains(needle), "{needle} not in {warnings}");
     }
-    let text = org::render_org_move(&dry);
+    assert!(
+        !warnings.contains("pins:"),
+        "nothing was pinned: {warnings}"
+    );
+    let text = render_org_move(&dry);
     assert!(
         text.contains("Before\n") && text.contains("After\n"),
         "{text}"
@@ -317,15 +386,27 @@ fn a_new_root_keeps_every_report_the_old_coordinator_only_looked_like_it_had() {
     // The tree on disk is the planned tree, edges included.
     let tree = manager.tree().unwrap();
     assert_eq!(tree["coordinator"], "liaison");
-    for name in ["unmanaged", "stale", "malformed", "selfish", "cyc-a"] {
+    for (name, edge) in &untouched {
         assert_eq!(
-            document(&fixture, name)["managed_by"]["agent"],
-            "old",
-            "{name}"
+            document(&fixture, name).get("managed_by"),
+            edge.as_ref(),
+            "{name} was claimed or repaired by a root move that only changed the root"
         );
     }
     assert!(document(&fixture, "liaison").get("managed_by").is_none());
     assert_eq!(document(&fixture, "old")["managed_by"]["agent"], "liaison");
+    // The grant landed in the same transaction, under the new root,
+    // and its charter queued once the locks dropped.
+    let role = document(&fixture, "old")["manager_role"].clone();
+    assert_eq!(role["state"], "granted", "{role}");
+    assert_eq!(role["proof"]["kind"], "previous-coordinator", "{role}");
+    assert_eq!(role["root"]["name"], "liaison", "{role}");
+    assert_eq!(done["charter"]["agent"], "old", "{done}");
+    assert_eq!(done["charter"]["message_id"], role["charter_message_id"]);
+    assert!(
+        done["charter"].get("error").is_none(),
+        "the charter queued: {done}"
+    );
     // Assembly guard (#3129): a coordinator replacement rewires the
     // old generation's explicit reports to the new root, and this
     // tree is one where that rewire would move them. Org reaches
@@ -375,6 +456,10 @@ fn a_subtree_move_and_a_cycle_member_move_keep_everyone_else_where_they_were() {
     ] {
         managed(&fixture, name, manager_name);
     }
+    // Neither destination holds a lane yet, so `managed` never
+    // granted either one; an assigned edge needs the role first.
+    grant_manager(&fixture, "right");
+    grant_manager(&fixture, "outside");
     let manager = fixture.manager();
     designate(&fixture, &manager, "coord");
 
@@ -388,16 +473,30 @@ fn a_subtree_move_and_a_cycle_member_move_keep_everyone_else_where_they_were() {
     );
     assert_eq!(writes(&done).len(), 1, "one edge was asked for: {done}");
 
-    // Moving one cycle member would let the cut node follow it, so
-    // the cut node is pinned where the tree had cut it.
-    let done = move_under(&fixture, &manager, "cyc-b", "outside", false).unwrap();
-    let after = parents(&done, "after");
-    assert_eq!(after["cyc-b"].as_deref(), Some("outside"));
-    assert_eq!(after["cyc-a"].as_deref(), Some("coord"), "{done}");
-    assert_eq!(after["cyc-c"].as_deref(), Some("cyc-a"));
+    // Moving a member the cut hides behind would let the cut node
+    // follow it, and there's no honest way to stop that: once cyc-b
+    // moves, the tree really uses cyc-a's authorized edge to it, so
+    // a pin back to the coordinator would destroy an edge in use.
+    let error = move_under(&fixture, &manager, "cyc-b", "outside", false).unwrap_err();
     assert!(
-        writes(&done).contains(&("pin".into(), "cyc-a".into(), "cycle-cut".into())),
-        "{done}"
+        error.to_string().contains("no honest pin can make cyc-a"),
+        "{error}"
+    );
+    assert_eq!(document(&fixture, "cyc-b")["managed_by"]["agent"], "cyc-c");
+    assert_eq!(document(&fixture, "cyc-a")["managed_by"]["agent"], "cyc-b");
+
+    // The cut node itself is the member to move, which is what the
+    // audit's remedy names. Its cycle comes with it whole, because
+    // cyc-c and cyc-b keep the parents their edges already earn.
+    let done = move_under(&fixture, &manager, "cyc-a", "outside", false).unwrap();
+    let after = parents(&done, "after");
+    assert_eq!(after["cyc-a"].as_deref(), Some("outside"), "{done}");
+    assert_eq!(after["cyc-c"].as_deref(), Some("cyc-a"));
+    assert_eq!(after["cyc-b"].as_deref(), Some("cyc-c"));
+    assert_eq!(
+        writes(&done),
+        vec![("subject".into(), "cyc-a".into(), "requested-move".into())],
+        "one edge was asked for, and no pin rode along: {done}"
     );
 }
 
@@ -413,6 +512,7 @@ fn a_coordinators_own_manager_does_not_close_a_cycle_through_a_move() {
     }
     managed(&fixture, "b", "a");
     managed(&fixture, "c", "b");
+    grant_manager(&fixture, "c");
     let manager = fixture.manager();
     designate(&fixture, &manager, "b");
     let done = move_under(&fixture, &manager, "a", "c", false).unwrap();
@@ -440,6 +540,9 @@ fn a_move_never_leaves_a_raw_cycle_the_effective_tree_hides() {
     }
     managed(&fixture, "b", "a");
     managed(&fixture, "sub", "b");
+    // The strict split check below lands a on sub, so sub needs the
+    // role; without it that manage refuses for the wrong reason.
+    grant_manager(&fixture, "sub");
     let manager = fixture.manager();
     designate(&fixture, &manager, "b");
     let done = move_under(&fixture, &manager, "a", "b", false).unwrap();
@@ -472,6 +575,8 @@ fn a_move_never_leaves_a_raw_cycle_the_effective_tree_hides() {
     ] {
         managed(&fixture, name, manager_name);
     }
+    grant_manager(&fixture, "c");
+    grant_manager(&fixture, "d");
     let manager = fixture.manager();
     let done = move_under(&fixture, &manager, "b", "c", false).unwrap();
     assert!(
@@ -534,7 +639,7 @@ fn a_move_never_leaves_a_raw_cycle_the_effective_tree_hides() {
 }
 
 #[test]
-fn ambiguous_and_foreign_cases_refuse_by_name_and_change_nothing() {
+fn ambiguous_cases_refuse_by_name_and_a_foreign_edge_is_left_alone() {
     let fixture = Fixture::new();
     let template = template();
     for name in ["coord", "liaison", "lane", "deep", "foreign", "failed"] {
@@ -543,6 +648,9 @@ fn ambiguous_and_foreign_cases_refuse_by_name_and_change_nothing() {
     managed(&fixture, "liaison", "coord");
     managed(&fixture, "lane", "liaison");
     managed(&fixture, "deep", "lane");
+    // Granted, so the cycle refusal below is about the cycle and
+    // not about a destination nobody gave the role to.
+    grant_manager(&fixture, "deep");
     edit(&fixture, "foreign", |d| {
         d["managed_by"] = json!({"agent": "boss", "registry": "/elsewhere/.agentctl",
                                  "token": "boss-generation", "proof": "assigned"})
@@ -577,8 +685,6 @@ fn ambiguous_and_foreign_cases_refuse_by_name_and_change_nothing() {
         move_root(&fixture, &manager, "failed", false),
         "launch_failed",
     );
-    // The plan would pin the foreign report under the old root.
-    refused_with(move_root(&fixture, &manager, "liaison", false), "foreign");
     // A real run takes its locks before it can refuse, so lock files
     // may be new; every record and the designation must be exact.
     let state = |bytes: BTreeMap<String, Option<Vec<u8>>>| {
@@ -593,12 +699,52 @@ fn ambiguous_and_foreign_cases_refuse_by_name_and_change_nothing() {
         "a refusal changed something"
     );
 
-    // Moving the foreign-managed agent itself is explicit.
-    let done = move_under(&fixture, &manager, "foreign", "liaison", false).unwrap();
+    // A manager in another registry is a real manager elsewhere,
+    // and no plan here has to pin over it any more. Its edge
+    // resolves to nobody in this tree, so the lane hangs under
+    // whoever is designated; an under move leaves that exactly as
+    // it was, and a root move takes its desired parents from the
+    // simulated state, where the lane already follows the root.
+    let held = document(&fixture, "foreign")["managed_by"].clone();
+    let done = move_under(&fixture, &manager, "deep", "liaison", false).unwrap();
+    assert_eq!(parents(&done, "after")["foreign"].as_deref(), Some("coord"));
+    assert!(
+        writes(&done).iter().all(|(_, agent, _)| agent != "foreign"),
+        "{done}"
+    );
+    assert_eq!(document(&fixture, "foreign")["managed_by"], held);
+
+    let done = move_root(&fixture, &manager, "liaison", false).unwrap();
+    assert_eq!(done["read_back"]["ok"], true, "{done}");
     assert_eq!(
         parents(&done, "after")["foreign"].as_deref(),
-        Some("liaison")
+        Some("liaison"),
+        "it displays under the new root without being claimed: {done}"
     );
+    assert_eq!(
+        writes(&done),
+        vec![
+            ("subject".into(), "liaison".into(), "requested-root".into()),
+            (
+                "subject".into(),
+                "coord".into(),
+                "previous-coordinator".into()
+            ),
+            (
+                "designation".into(),
+                "liaison".into(),
+                "requested-root".into()
+            ),
+        ],
+        "coord already held a grant, so the root move writes no one else: {done}"
+    );
+    assert_eq!(document(&fixture, "foreign")["managed_by"], held);
+
+    // Moving the foreign-managed agent itself is still explicit,
+    // and that's the one way its edge changes here.
+    let done = move_under(&fixture, &manager, "foreign", "lane", false).unwrap();
+    assert_eq!(parents(&done, "after")["foreign"].as_deref(), Some("lane"));
+    assert_eq!(document(&fixture, "foreign")["managed_by"]["agent"], "lane");
 }
 
 #[test]
@@ -736,11 +882,18 @@ fn the_cap_refuses_an_asked_move_and_only_warns_on_a_new_root() {
     assert!(error.to_string().contains("direct_report_cap 2"), "{error}");
     assert_eq!(document(&fixture, "lane")["managed_by"]["agent"], "coord");
 
-    // The old coordinator's counted span jumps once the unmanaged
-    // report becomes explicit, but its effective team did not grow.
+    // A root move only warns, since refusing it would strand the
+    // team on a coordinator it can't replace. What puts dest over
+    // the cap is coord joining one and two, not the unmanaged lane:
+    // that one displays under dest and still counts for nobody.
     let done = move_root(&fixture, &manager, "dest", false).unwrap();
     let warnings = done["warnings"].to_string();
     assert!(warnings.contains("over direct_report_cap 2"), "{warnings}");
+    assert_eq!(
+        parents(&done, "after")["unmanaged"].as_deref(),
+        Some("dest")
+    );
+    assert!(document(&fixture, "unmanaged").get("managed_by").is_none());
     assert_eq!(done["read_back"]["ok"], true);
 }
 
@@ -748,29 +901,34 @@ fn the_cap_refuses_an_asked_move_and_only_warns_on_a_new_root() {
 fn a_partial_write_and_a_read_back_mismatch_are_named_seventy_fives() {
     let fixture = Fixture::new();
     let template = template();
-    for name in ["coord", "liaison", "a-lane", "z-lane"] {
+    for name in ["coord", "liaison", "free"] {
         put(&fixture, &template, name);
     }
     managed(&fixture, "liaison", "coord");
     let manager = fixture.manager();
     designate(&fixture, &manager, "coord");
+    // A root move writes liaison and then coord, so coord is the
+    // record to make unwritable; the free lane was never in the
+    // plan, and coord already holds a grant, so no preservation
+    // grant write stands in front of the edges.
     fs::set_permissions(
-        directory(&fixture, "z-lane"),
+        directory(&fixture, "coord"),
         fs::Permissions::from_mode(0o500),
     )
     .unwrap();
     let error = move_root(&fixture, &manager, "liaison", false).unwrap_err();
     assert_eq!(error.exit_code(), 75, "{error}");
     let text = error.to_string();
-    assert!(text.contains("moved a-lane"), "{text}");
-    assert!(text.contains("not moved z-lane"), "{text}");
+    assert!(text.contains("moved liaison"), "{text}");
+    assert!(text.contains("not moved coord"), "{text}");
     assert!(text.contains("designation was not written"), "{text}");
     assert!(
         text.contains("org move --root liaison"),
         "the repeat command: {text}"
     );
+    assert!(document(&fixture, "free").get("managed_by").is_none());
     fs::set_permissions(
-        directory(&fixture, "z-lane"),
+        directory(&fixture, "coord"),
         fs::Permissions::from_mode(0o700),
     )
     .unwrap();
@@ -793,7 +951,7 @@ fn a_partial_write_and_a_read_back_mismatch_are_named_seventy_fives() {
     let root = fixture.root.clone();
     let error = manager
         .org_move_with_hook(
-            &org::OrgMoveRequest::Root("liaison".to_owned()),
+            &OrgMoveRequest::Root("liaison".to_owned()),
             false,
             &fixture.root.join("teams-state"),
             &|| {
@@ -827,7 +985,7 @@ fn a_partial_write_and_a_read_back_mismatch_are_named_seventy_fives() {
     let y_edge = edge(&fixture, "y");
     let error = manager
         .org_move_with_hook(
-            &org::OrgMoveRequest::Under {
+            &OrgMoveRequest::Under {
                 agent: "lane".to_owned(),
                 parent: "coord".to_owned(),
             },
@@ -846,38 +1004,44 @@ fn a_partial_write_and_a_read_back_mismatch_are_named_seventy_fives() {
 }
 
 #[test]
-fn nested_records_are_pinned_and_granted_through_their_extensions() {
+fn nested_records_are_moved_and_granted_through_their_extensions() {
     let fixture = Fixture::new();
     let template = template();
-    for name in ["coord", "liaison", "nested-lane", "lane"] {
+    for name in ["coord", "liaison", "lane"] {
         put(&fixture, &template, name);
     }
     managed(&fixture, "liaison", "coord");
-    managed(&fixture, "lane", "nested-lane");
+    managed(&fixture, "lane", "coord");
     let manager = fixture.manager();
     designate(&fixture, &manager, "coord");
-    // The lane that needs a pin, and later a grant, is a nested row.
-    let nested = super::control::nested_v2_record(&document(&fixture, "nested-lane"), json!({}));
-    agent::atomic_json(
-        &directory(&fixture, "nested-lane").join("agent.json"),
-        &nested,
-    )
-    .unwrap();
+    // The previous coordinator is the nested row, because a root
+    // move really writes that one. Its extensions start empty, so
+    // the plan owes it a preservation grant as well as an edge, and
+    // a speaker grant follows both through the same extensions.
+    let nested = super::control::nested_v2_record(&document(&fixture, "coord"), json!({}));
+    agent::atomic_json(&directory(&fixture, "coord").join("agent.json"), &nested).unwrap();
 
     let done = move_root(&fixture, &manager, "liaison", false).unwrap();
     assert_eq!(done["read_back"]["ok"], true, "{done}");
-    let stored = document(&fixture, "nested-lane");
+    assert_eq!(parents(&done, "after")["lane"].as_deref(), Some("coord"));
+    let stored = document(&fixture, "coord");
     assert_eq!(
         stored["schema"], "agentctl-session/v2",
         "still nested: {stored}"
     );
-    assert_eq!(stored["extensions"]["managed_by"]["agent"], "coord");
+    assert_eq!(stored["extensions"]["managed_by"]["agent"], "liaison");
+    assert_eq!(
+        stored["extensions"]["manager_role"]["proof"]["kind"], "previous-coordinator",
+        "{stored}"
+    );
 
-    let granted = manager
-        .org_speaker_grant("nested-lane", owner_ok())
-        .unwrap();
+    let granted = manager.org_speaker_grant("coord", owner_ok()).unwrap();
     assert_eq!(granted["speaker"]["current"], true, "{granted}");
-    let stored = document(&fixture, "nested-lane");
+    let stored = document(&fixture, "coord");
+    assert_eq!(
+        stored["schema"], "agentctl-session/v2",
+        "still nested: {stored}"
+    );
     assert_eq!(
         stored["extensions"]["team_speaker"]["schema"],
         "agentctl-team-speaker/v1"
@@ -985,7 +1149,7 @@ fn a_speaker_grant_is_explicit_revocable_and_stale_under_a_new_root() {
     let tree = manager.tree().unwrap();
     let text = render_tree(&tree);
     assert!(
-        text.contains("lieutenant (running; team speaker)"),
+        text.contains("lieutenant (running; team speaker; granted manager)"),
         "{text}"
     );
     assert!(tree.to_string().contains("\"team_speaker\""));
@@ -1278,11 +1442,13 @@ fn a_set_and_an_org_root_move_take_turns_in_both_orders() {
             .unwrap_or_else(|error| panic!("org_first {org_first}: set refused: {error}"));
         assert_eq!(org["read_back"]["ok"], true, "org_first {org_first}: {org}");
         if org_first {
-            // The move kept coord's team and pinned the unmanaged
-            // lane, and the set that followed read that designation:
+            // The move kept coord's proved span and claimed nobody
+            // else, and the set that followed read that designation:
             // it rewired liaison's one proved report, coord, and
             // cleared successor's own edge rather than close a cycle
-            // through it.
+            // through it. The unmanaged lane still belongs to
+            // nobody, which is why the rewire had nothing to say
+            // about it either.
             assert_eq!(parents(&org, "after")["coord"].as_deref(), Some("liaison"));
             assert_eq!(set["direct_reports"]["previous"], "liaison", "{set}");
             assert_eq!(set["direct_reports"]["rewired"], json!(["coord"]), "{set}");
@@ -1299,17 +1465,17 @@ fn a_set_and_an_org_root_move_take_turns_in_both_orders() {
                 "successor"
             );
             assert_eq!(document(&fixture, "lane")["managed_by"]["agent"], "coord");
-            assert_eq!(
-                document(&fixture, "unmanaged")["managed_by"]["agent"],
-                "coord"
-            );
+            assert!(document(&fixture, "unmanaged").get("managed_by").is_none());
             assert!(document(&fixture, "successor").get("managed_by").is_none());
             assert!(document(&fixture, "liaison").get("managed_by").is_none());
         } else {
             // The set rewired coord's proved reports first, and the
-            // move that followed re-planned on the tree it left: the
-            // implicit coord and unmanaged lane pinned under
-            // successor, and successor itself now under liaison.
+            // move that followed re-planned on the tree it left. The
+            // set left successor holding lane with no grant of its
+            // own, so the move owes successor the preservation grant
+            // and lane stays in that span; coord and the unmanaged
+            // lane record no manager at all, so they display under
+            // liaison and nobody claims them.
             assert_eq!(set["direct_reports"]["previous"], "coord", "{set}");
             assert_eq!(
                 set["direct_reports"]["rewired"],
@@ -1327,14 +1493,44 @@ fn a_set_and_an_org_root_move_take_turns_in_both_orders() {
             let after = parents(&org, "after");
             assert_eq!(after["liaison"], None, "{org}");
             assert_eq!(after["successor"].as_deref(), Some("liaison"), "{org}");
-            for name in ["coord", "lane", "unmanaged"] {
-                assert_eq!(after[name].as_deref(), Some("successor"), "{name}: {org}");
-                assert_eq!(
-                    document(&fixture, name)["managed_by"]["agent"],
-                    "successor",
-                    "{name}"
+            assert_eq!(after["lane"].as_deref(), Some("successor"), "{org}");
+            assert_eq!(
+                document(&fixture, "lane")["managed_by"]["agent"],
+                "successor"
+            );
+            for name in ["coord", "unmanaged"] {
+                assert_eq!(after[name].as_deref(), Some("liaison"), "{name}: {org}");
+                assert!(
+                    document(&fixture, name).get("managed_by").is_none(),
+                    "{name} was claimed by a move that only changed the root"
                 );
             }
+            assert_eq!(
+                writes(&org),
+                vec![
+                    ("subject".into(), "liaison".into(), "requested-root".into()),
+                    (
+                        "subject".into(),
+                        "successor".into(),
+                        "previous-coordinator".into()
+                    ),
+                    (
+                        "manager-grant".into(),
+                        "successor".into(),
+                        "previous-coordinator".into()
+                    ),
+                    (
+                        "designation".into(),
+                        "liaison".into(),
+                        "requested-root".into()
+                    ),
+                ],
+                "{org}"
+            );
+            assert_eq!(
+                document(&fixture, "successor")["manager_role"]["proof"]["kind"],
+                "previous-coordinator"
+            );
             assert_eq!(
                 document(&fixture, "successor")["managed_by"]["agent"],
                 "liaison"
@@ -1401,14 +1597,17 @@ fn org_cap_warnings_carry_the_fitted_split_and_the_wider_tree() {
     );
     assert!(warnings.contains("--takes-reports lane,r-a"), "{warnings}");
 
-    // Pins make most implicit reports counted, but an under move
-    // leaves the root's unowned and stranded lanes where they were.
+    // Nothing here claims the root's free and stranded lanes, so
+    // they're still hanging there uncounted after the move, and
+    // only this warning names them. dest holds nobody yet, so the
+    // destination needs its grant before lane can land on it.
     let fixture = Fixture::new();
     for name in ["coord", "dest", "lane", "free-a", "free-b", "stranded"] {
         put(&fixture, &template, name);
     }
     managed(&fixture, "dest", "coord");
     managed(&fixture, "lane", "coord");
+    grant_manager(&fixture, "dest");
     let registry_text = fs::canonicalize(registry(&fixture))
         .unwrap()
         .display()
@@ -1443,4 +1642,62 @@ fn org_cap_warnings_carry_the_fitted_split_and_the_wider_tree() {
             "dry {dry}: {warnings}"
         );
     }
+}
+
+#[test]
+fn an_org_move_refuses_a_departing_lane_it_would_write() {
+    // The requested names always refused by name. A root move also
+    // writes the previous coordinator's own edge under the new
+    // root, and that lane can be departing without anyone naming
+    // it, so the plan itself has to answer for its writes.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in ["coord", "next", "lane"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "lane", "coord");
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "coord");
+    crate::subagents::coordination::write_departure(
+        &registry(&fixture),
+        "coord",
+        "coord-generation",
+    )
+    .unwrap();
+    let bytes = |name: &str| fs::read(directory(&fixture, name).join("agent.json")).unwrap();
+    let (coord_before, lane_before) = (bytes("coord"), bytes("lane"));
+
+    for dry in [true, false] {
+        let error = move_root(&fixture, &manager, "next", dry).unwrap_err();
+        assert!(
+            error.to_string().contains("departing") && error.to_string().contains("coord"),
+            "dry {dry}: {error}"
+        );
+    }
+    assert_eq!(bytes("coord"), coord_before);
+    assert_eq!(bytes("lane"), lane_before);
+    assert_eq!(manager.coordinator_show().unwrap()["name"], "coord");
+
+    // A speaker grant rewrites the speaker's own record, so a
+    // departing lieutenant refuses there too. The snapshot already
+    // refused every journal before either decision began.
+    let fixture = Fixture::new();
+    for name in ["coord", "lead", "lane"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "lead", "coord");
+    managed(&fixture, "lane", "lead");
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "coord");
+    crate::subagents::coordination::write_departure(&registry(&fixture), "lead", "lead-generation")
+        .unwrap();
+    let lead_before = fs::read(directory(&fixture, "lead").join("agent.json")).unwrap();
+    let error = manager
+        .org_speaker_grant("lead", Ok(("owner".to_owned(), "x".to_owned())))
+        .unwrap_err();
+    assert!(error.to_string().contains("departing"), "{error}");
+    assert_eq!(
+        fs::read(directory(&fixture, "lead").join("agent.json")).unwrap(),
+        lead_before
+    );
 }

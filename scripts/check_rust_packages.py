@@ -328,10 +328,13 @@ def _check_workspace_topology() -> None:
 def _doc_violations(crate: Crate, text: str, *, document_name: str | None = None) -> list[str]:
     errors: list[str] = []
     for foreign in _FOREIGN_DOC_TERMS.finditer(text):
-        # Only the shared operator guide may name the distribution providing
-        # optional adapters. Public rustdoc and other package docs stay scoped.
+        # Only the shared operator documents (the guide and the skill,
+        # whose job is comparing the editions) may name the distribution
+        # providing optional adapters. Public rustdoc and other package
+        # docs stay scoped.
         if (crate.name == "agentctl" and foreign.group(0).lower() == "python"
-                and document_name in ("src/embedded_userguide.md", "src/embedded_agent_userguide.md")):
+                and document_name in ("src/embedded_userguide.md", "src/embedded_agent_userguide.md",
+                                 "src/embedded_agentctl_skill.md")):
             continue
         # Tick-hub catalog wrappers honestly depend on an interpreter, and
         # its disk check takes an explicit checker script path. Hiding

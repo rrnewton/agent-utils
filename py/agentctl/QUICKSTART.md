@@ -236,6 +236,15 @@ State defaults to `.agentctl` in the current directory. Use the same
 `--registry /absolute/path` across callers. Workers share the working directory
 you choose; use separate worktrees when their edits need isolation.
 
+Where this installation registers the team commands, `agentctl tree`
+shows who really manages whom, `agentctl manager grant NAME` names a manager beyond the
+helpers it created itself, and `agentctl park NAME... --reason TEXT
+--review-in DAYS` is where finished lanes go, since a finished worker
+never holds reports and parking is the coordinator's own list rather than
+an edge to a worker. `agentctl org audit` lists whatever a registry can't
+classify, with a remedy each, and it's worth running before you restart a
+watcher on a build with manager roles.
+
 `agentctl userguide` explains lifecycle and recovery. `agentctl start --help`
 and the other subcommand help pages describe every option. Worker, Chat, and
 MCP extensions are installation-dependent; inspect `agentctl capabilities`

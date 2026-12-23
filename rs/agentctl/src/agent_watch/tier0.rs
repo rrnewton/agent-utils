@@ -172,7 +172,13 @@ pub(super) fn flush(
         return Vec::new();
     }
     let mut recipients: Vec<String> = Vec::new();
-    for notice in state.pending.iter().filter(|n| is_tier0(n, options)) {
+    // A parked hold keeps a notice out of the tier-0 digest and
+    // out of its oldest-entry arithmetic, as it does a batch.
+    for notice in state
+        .pending
+        .iter()
+        .filter(|n| is_tier0(n, options) && !super::finished::notice_held(n, now))
+    {
         let recipient = notice
             .recipient
             .clone()
@@ -191,6 +197,7 @@ pub(super) fn flush(
             .iter()
             .filter(|notice| {
                 is_tier0(notice, options)
+                    && !super::finished::notice_held(notice, now)
                     && notice.recipient.as_deref().unwrap_or(&options.coordinator) == recipient
             })
             .cloned()
@@ -223,7 +230,8 @@ pub(super) fn flush(
             lines.join("\n")
         );
         let supersede = format!("pacing-tier0:{recipient}");
-        match notifier.notify_tier0(
+        match notifier.notify_tier0_with_kind(
+            SendKind::WatcherNotice,
             &recipient,
             &text,
             &message_id,

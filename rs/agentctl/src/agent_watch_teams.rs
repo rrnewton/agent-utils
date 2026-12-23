@@ -127,7 +127,8 @@ pub(super) fn report_team_declarations(
     let text = agent_queue::pane::sanitize_pane_text_with_headers(&text, 1);
     let recipient = team_recipient(probe, options);
     let message_id = format!("agent-watch-team-declarations-{}", now as u64);
-    let outcome = match notifier.notify_expiring(
+    let outcome = match notifier.notify_expiring_with_kind(
+        SendKind::WatcherNotice,
         &recipient,
         &text,
         &message_id,
@@ -293,7 +294,8 @@ pub(super) fn report_team_notices(
         );
         let recipient = team_recipient(probe, options);
         told = notifier
-            .notify_expiring(
+            .notify_expiring_with_kind(
+                SendKind::WatcherNotice,
                 &recipient,
                 &text,
                 &message_id,
@@ -354,18 +356,23 @@ pub(super) fn report_stranded_notices(
         row["due"] = json!(true);
         return row;
     }
-    let text = agent_queue::pane::sanitize_pane_text_with_headers(&format!(
-        "[agentctl daemon] {} stranded notice(s) in this registry's .stranded-notices/ ({}): each names items set aside undelivered when their coordinator was archived. Read each, re-send its items, then remove the notice file.",
-        files.len(),
-        names.join(", ")
-    ), 1);
+    let text = agent_queue::pane::sanitize_pane_text_with_headers(
+        &format!(
+            "[agentctl daemon] {} stranded notice(s) in this registry's .stranded-notices/ ({}): each names items set aside undelivered when their coordinator was archived. Read each, re-send its items, then remove the notice file.",
+            files.len(),
+            names.join(", ")
+        ),
+        1,
+    );
     let recipient = team_recipient(probe, options);
     let message_id = format!(
         "agent-watch-stranded-notices-{:016x}-{}",
         stable_hash(&names.join(",")),
         now as u64
     );
-    match notifier.notify_expiring(
+    match notifier.notify_expiring_with_kind(
+        // The stranded notice is bridge traffic, not watcher news.
+        SendKind::BridgeNotice,
         &recipient,
         &text,
         &message_id,

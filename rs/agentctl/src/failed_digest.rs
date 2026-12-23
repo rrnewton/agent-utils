@@ -1327,6 +1327,7 @@ fn queue_digest_locked(
                 "id": id,
                 "text": format!("{DIGEST_HEADER}\n{text}"),
                 DIGEST_FLAG: true,
+                "send_kind": agent_queue::SendKind::WatcherNotice.as_str(),
                 "failed_ids": named,
                 "queued_at": now,
                 "delivery_attempts": 0,

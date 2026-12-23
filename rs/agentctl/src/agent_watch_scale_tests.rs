@@ -72,6 +72,10 @@ fn pane_of(index: usize) -> String {
     format!("wB:p{index}")
 }
 
+fn token_of(index: usize) -> String {
+    format!("1700000000000000000-{index}")
+}
+
 impl Team {
     /// A registry of `members` (the first is the coordinator) in a workspace of `panes` panes;
     /// member `i` owns pane `i` unless its pane is gone, and every other pane runs a shell.
@@ -185,7 +189,7 @@ impl Team {
                 "name_history": [], "pane_id": pane_of(index),
                 "pane_reported_by_agentctl": false, "paused": false, "schema": 1,
                 "tab_id": format!("wB:t{index}"), "terminal_id": format!("term_{index}"),
-                "token": format!("1700000000000000000-{index}"), "workspace_id": "wB",
+                "token": token_of(index), "workspace_id": "wB",
             });
             for absent in [
                 "anchor_rule",
@@ -231,6 +235,26 @@ impl Team {
             let path = directory.join("agent.json");
             fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // The first member really is the coordinator, by a
+        // designation naming its token. A pass no longer falls
+        // back to the configured name when nothing resolves, so
+        // without this the coordinator would be checked as an
+        // ordinary lane and every count below would move for a
+        // reason that isn't scale. Written directly, as the
+        // records are: the production writer would hold
+        // `.coordinator.lock` as the designation lock and then
+        // wait on that same file again as this layout-1
+        // coordinator's lifecycle lock.
+        if let Some(first) = members.first() {
+            crate::agent::atomic_json(
+                &registry.join("coordinator.json"),
+                &json!({
+                    "schema": "agentctl-coordinator/v1", "name": first.name,
+                    "token": token_of(0), "set_at": 1_700_000_000.0,
+                }),
+            )
+            .unwrap();
         }
         Self {
             root,

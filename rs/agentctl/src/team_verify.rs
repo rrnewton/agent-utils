@@ -1975,7 +1975,7 @@ mod tests {
         let registry = temp_registry("snapshot-order");
         fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
         let registry_text = fs::canonicalize(&registry).unwrap().display().to_string();
-        let write_agent = |name: &str, managed_by: Option<&str>| {
+        let write_agent = |name: &str, managed_by: Option<&str>, granted: bool| {
             let dir = registry.join("agents").join(name);
             fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
             let edge = managed_by.map(|parent| {
@@ -1990,14 +1990,34 @@ mod tests {
             if let Some(edge) = edge {
                 record["managed_by"] = edge;
             }
+            if granted {
+                record["manager_role"] = json!({
+                    "schema": "agentctl-manager-role/v1", "state": "granted",
+                    "grant_id": "0123456789abcdef0123456789abcdef",
+                    "charter_message_id":
+                        "manager-charter-0123456789abcdef0123456789abcdef-1",
+                    "charter_attempt": 1,
+                    "root": {"name": "coord", "registry": registry_text,
+                             "token": "t-coord"},
+                    "changed_at": 1.0,
+                    "proof": {"kind": "designated-coordinator", "agent": "coord",
+                              "token": "t-coord"},
+                });
+            }
             let path = dir.join("agent.json");
             fs::write(&path, record.to_string()).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         };
-        write_agent("coord", None);
-        write_agent("sub", Some("coord"));
-        write_agent("leaf", Some("sub"));
-        write_agent("aardvark", Some("coord"));
+        // `sub` holds its span by a grant, since an assigned edge
+        // alone makes nobody a coordinator. `nominal` is that case
+        // kept beside it: `stray` names it, nobody granted it, so
+        // stray rolls up to coord and nominal orders as a worker.
+        write_agent("coord", None, false);
+        write_agent("sub", Some("coord"), true);
+        write_agent("leaf", Some("sub"), false);
+        write_agent("aardvark", Some("coord"), false);
+        write_agent("nominal", Some("coord"), false);
+        write_agent("stray", Some("nominal"), false);
         let found = config(
             &registry,
             r#"{"schema": "agentctl-restore/v1", "coordinator": "coord"}"#,
@@ -2018,8 +2038,9 @@ mod tests {
             collect_team_probe_snapshot(&client, &registry, &host, &found, &options).unwrap();
         assert_eq!(
             snapshot.desired.names,
-            ["coord", "sub", "aardvark", "leaf"],
-            "lead, then the subcoord, then workers by name"
+            ["coord", "sub", "aardvark", "leaf", "nominal", "stray"],
+            "lead, then the granted subcoord, then workers by name; \
+             a nominal manager earns no coordinator place"
         );
         let _ = fs::remove_dir_all(&registry);
     }

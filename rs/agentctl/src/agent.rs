@@ -29,6 +29,7 @@ use agent_queue::queue::{
     repend_stranded_inflight, set_aside, set_aside_reason, unix_seconds,
     DirectoryIdentity as QueueDirectoryIdentity, Lane, QueueDirectories, TYPING_EVIDENCE_KEYS,
 };
+pub use agent_queue::schema::SendKind;
 use fs2::FileExt;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -971,6 +972,11 @@ impl PromptTerminal for HerdrTerminal<'_> {
     }
 }
 
+/// The queue's own delivery-attempt bound: a prompt that reaches
+/// it is filed, while a caller's smaller per-call budget only
+/// stops that call.
+const DEFAULT_MAX_ATTEMPTS: u64 = 3;
+
 /// Timing and retry controls for one queue drain.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DrainOptions {
@@ -1044,6 +1050,58 @@ pub struct DrainOptions {
     /// Whether the drain proved the recipient idle or done; the drain
     /// fills this from the resolved pane, and unknown holds tier0.
     pub pacing_recipient_idle: bool,
+    /// For a send: what kind of prompt this is, stamped as
+    /// `send_kind` at enqueue (see [`SendKind`] for the producer
+    /// table). There's no production `Default`, so every producer
+    /// names its kind through [`Self::of_kind`] (or
+    /// [`Self::with_send_kind`] on controls it was handed) and only
+    /// the CLI says `ordinary` for its own traffic; a notice
+    /// producer can't inherit work-bearing by silence. A drain that
+    /// only types queued prompts ignores it, which is why its sites
+    /// say the kind of the traffic around them, or `ordinary` with
+    /// that reason written down. A raw slash command is stamped
+    /// `raw` whatever this says.
+    pub send_kind: SendKind,
+}
+
+impl DrainOptions {
+    /// The usual controls for a send of `kind`. This is the one
+    /// constructor, and the kind is its one required argument, so a
+    /// producer that needs other controls spells them in a literal
+    /// over `..DrainOptions::of_kind(kind)`.
+    #[must_use]
+    pub fn of_kind(kind: SendKind) -> Self {
+        Self {
+            ready_timeout: Duration::from_secs(900),
+            working_timeout: Duration::from_secs(30),
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            deliver_while_working: false,
+            idle_only: false,
+            lock_timeout: None,
+            deadline: None,
+            max_items: None,
+            not_after: None,
+            batch_working_backlog: false,
+            raw_prompt: false,
+            pending_expiry: None,
+            pace_messages: false,
+            pacing_budget: 12,
+            pacing_state_dir: None,
+            pacing_recipient: None,
+            pacing_policy: agent_queue::pacing::Policy::default(),
+            pacing_recipient_idle: false,
+            send_kind: kind,
+        }
+    }
+
+    /// These controls, sending `kind`. For a producer reusing
+    /// controls it was handed, whose kind is the caller's traffic,
+    /// not its own notice's.
+    #[must_use]
+    pub fn with_send_kind(mut self, kind: SendKind) -> Self {
+        self.send_kind = kind;
+        self
+    }
 }
 
 /// Bounded backoff between composer-unreadable re-probes within one drain.
@@ -1060,28 +1118,14 @@ pub const COMPOSER_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(300),
 ];
 
+/// Tests build controls in bulk and name a kind where the kind is
+/// what they're checking, so they keep the short spelling the CLI's
+/// own traffic would use. Production has no `Default` at all: see
+/// [`DrainOptions::of_kind`].
+#[cfg(test)]
 impl Default for DrainOptions {
     fn default() -> Self {
-        Self {
-            ready_timeout: Duration::from_secs(900),
-            working_timeout: Duration::from_secs(30),
-            max_attempts: 3,
-            deliver_while_working: false,
-            idle_only: false,
-            lock_timeout: None,
-            deadline: None,
-            max_items: None,
-            not_after: None,
-            batch_working_backlog: false,
-            raw_prompt: false,
-            pending_expiry: None,
-            pace_messages: false,
-            pacing_budget: 12,
-            pacing_state_dir: None,
-            pacing_recipient: None,
-            pacing_policy: agent_queue::pacing::Policy::default(),
-            pacing_recipient_idle: false,
-        }
+        Self::of_kind(SendKind::Ordinary)
     }
 }
 
@@ -2377,9 +2421,25 @@ fn resolve_target_bounded<A: AgentApi + ?Sized>(
                     crate::subagents::probe_timeout_message(deadline.expect("checked expired").1),
                 ));
             }
-            let info = client
-                .pane_info_with_runtime(&pane.pane_id, runtime)
-                .map_err(client_error)?;
+            // A pane that closed between the listing and its read isn't
+            // a live match and can't be a duplicate either, so the scan
+            // passes it by, as the session-bind scan does. The asserted
+            // pane keeps its refusal, since that one is the target's own
+            // absence rather than a neighbour's; a session-only target
+            // asserts none, so every missing pane is skipped and finding
+            // nothing stays the conservative answer below. Any other
+            // failure still ends the scan, because a pane nobody could
+            // read might be reporting this session.
+            let info = match client.pane_info_with_runtime(&pane.pane_id, runtime) {
+                Ok(info) => info,
+                Err(error)
+                    if Some(pane.pane_id.as_str()) != asserted_pane
+                        && crate::client::missing_target(&error.to_string()).is_some() =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(client_error(error)),
+            };
             // A pane that reports no session can still be the target when its
             // foreground harness argv resumes the session (#947); a reported
             // session stays authoritative and is never overridden by argv.
@@ -2848,8 +2908,20 @@ fn stamped_sender(stamps: &EnqueueStamps, text: &str) -> Option<String> {
     })
 }
 
-/// Persist one prompt before any readiness or transport operation.
+/// Persist one ordinary prompt before any readiness or transport
+/// operation. Ordinary only: a producer sending anything else calls
+/// [`enqueue_kind`], so nothing inherits work-bearing by silence.
 pub fn enqueue(root: &Path, text: &str, message_id: Option<&str>) -> AgentResult<String> {
+    enqueue_kind(root, text, message_id, SendKind::Ordinary)
+}
+
+/// [`enqueue`] for a prompt of `kind`.
+pub fn enqueue_kind(
+    root: &Path,
+    text: &str,
+    message_id: Option<&str>,
+    kind: SendKind,
+) -> AgentResult<String> {
     Ok(enqueue_internal(
         root,
         text,
@@ -2860,6 +2932,7 @@ pub fn enqueue(root: &Path, text: &str, message_id: Option<&str>) -> AgentResult
         None,
         &SystemRuntime::default(),
         &EnqueueStamps::default(),
+        kind,
     )?
     .id)
 }
@@ -2879,6 +2952,7 @@ fn enqueue_internal(
     supersede_key: Option<&str>,
     runtime: &dyn AgentRuntime,
     stamps: &EnqueueStamps,
+    kind: SendKind,
 ) -> AgentResult<agent_queue::queue::Enqueued> {
     if text.is_empty() {
         return Err(AgentError::delivery("message must not be empty"));
@@ -2925,6 +2999,16 @@ fn enqueue_internal(
             if let Some(key) = supersede_key {
                 item[agent_queue::queue::SUPERSEDE_KEY] = json!(key);
             }
+            // A raw slash command is `raw` whatever the caller said:
+            // its provenance is the proof, and raw isn't work.
+            agent_queue::schema::stamp_send_kind(
+                &mut item,
+                if stamps.raw_slash.is_some() {
+                    SendKind::Raw
+                } else {
+                    kind
+                },
+            );
             // The recipient and sender, recorded at enqueue (#2874): additive fields an
             // older reader carries in the item's extra map and never acts on.
             if let Some(agent) = &stamps.recipient_agent {
@@ -3503,7 +3587,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 // possibly submitted, and the prompts behind it go on (#2804). Under a caller's
                 // smaller per-call budget (a single-prompt drain's re-probe limit) it stays
                 // pending and the drain stops, as before: the next ordinary drain owns it.
-                if options.max_attempts >= DrainOptions::default().max_attempts {
+                if options.max_attempts >= DEFAULT_MAX_ATTEMPTS {
                     let detail = format!(
                         "{}: message {identifier} reached the maximum delivery-attempt count \
                          ({attempts} >= {}); it will not be retried",
@@ -5720,6 +5804,7 @@ fn reclassify_unproven_with<A: AgentApi + ?Sized>(
 /// mid-turn: the prompt is durable in the queue the moment this returns, and the next
 /// drain (the target's own service, a later send, `agentctl drain`) types it. The
 /// outcome is always `pending` with the prompt's identifier in `pending`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn queue_identified_managed(
     target: &Target,
     root: &Path,
@@ -5728,6 +5813,7 @@ pub(crate) fn queue_identified_managed(
     supersede_key: Option<&str>,
     message_id: Option<&str>,
     stamps: &EnqueueStamps,
+    kind: SendKind,
 ) -> AgentResult<QueueResult> {
     let system = SystemRuntime::default();
     // Even a queue-only enqueue waits no longer than the default send
@@ -5753,6 +5839,7 @@ pub(crate) fn queue_identified_managed(
         supersede_key,
         &runtime,
         stamps,
+        kind,
     )?;
     Ok(QueueResult {
         message_id: enqueued.id.clone(),
@@ -6094,6 +6181,7 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
         supersede_key,
         runtime,
         stamps,
+        options.send_kind,
     ) {
         Ok(enqueued) => enqueued,
         Err(error) if runtime.cancelled() => {
@@ -11940,6 +12028,7 @@ exit 2
             None,
             Some("queue-only-1"),
             &EnqueueStamps::default(),
+            SendKind::Ordinary,
         )
         .expect("queue");
         assert_eq!(result.outcome, QueueOutcome::Pending);
@@ -11949,6 +12038,7 @@ exit 2
         // same-id resend answers its pending state, queueing no second copy (#2874).
         let inbox = directory.path().join("inbox").join("queue-only-1.json");
         assert!(inbox.is_file(), "prompt is durable in the queue");
+        assert_eq!(read_json(&inbox).unwrap()["send_kind"], "ordinary");
         assert!(fake.state.lock().expect("fake state").runs.is_empty());
         let again = queue_identified_managed(
             &target(),
@@ -11958,6 +12048,7 @@ exit 2
             None,
             Some("queue-only-1"),
             &EnqueueStamps::default(),
+            SendKind::Ordinary,
         )
         .expect("same-id resend answers pending");
         assert_eq!(again.outcome, QueueOutcome::Pending);
@@ -11977,6 +12068,7 @@ exit 2
             None,
             Some("queue-only-boundary-1"),
             &EnqueueStamps::default(),
+            SendKind::Ordinary,
         )
         .expect("queue");
         assert_eq!(queued.outcome, QueueOutcome::Pending);
@@ -14420,6 +14512,7 @@ exit 2
             None,
             &SystemRuntime::default(),
             &EnqueueStamps::default(),
+            SendKind::OwnerPrompt,
         )
         .unwrap();
         assert!(root.join(format!("inbox.v2/{chat}.json")).exists());
@@ -14476,6 +14569,7 @@ exit 2
             None,
             &SystemRuntime::default(),
             &EnqueueStamps::default(),
+            SendKind::Raw,
         )
         .unwrap();
         enqueue(root, "second owner request", Some(&second)).unwrap();
@@ -14522,6 +14616,7 @@ exit 2
             None,
             &SystemRuntime::default(),
             &EnqueueStamps::default(),
+            SendKind::Raw,
         )
         .unwrap();
         enqueue(
@@ -16279,6 +16374,7 @@ exit 2
             None,
             &SystemRuntime::default(),
             &EnqueueStamps::default(),
+            SendKind::Ordinary,
         )
         .unwrap();
         assert!(root.join("inbox.v2/b-second.json").exists());
@@ -16317,6 +16413,7 @@ exit 2
             None,
             &SystemRuntime::default(),
             &EnqueueStamps::default(),
+            SendKind::Ordinary,
         )
         .unwrap();
         enqueue(root, "withdrawn by a tombstone", Some("gone")).unwrap();
@@ -16386,6 +16483,7 @@ exit 2
             Some("notice:worker"),
             Some("notice-1"),
             &EnqueueStamps::default(),
+            SendKind::WatcherNotice,
         )
         .expect("queue first");
         assert!(first.superseded.is_empty());
@@ -16398,6 +16496,7 @@ exit 2
             Some("notice:worker"),
             Some("notice-2"),
             &EnqueueStamps::default(),
+            SendKind::WatcherNotice,
         )
         .expect("queue second");
         assert_eq!(second.superseded, ["notice-1"]);
@@ -17418,6 +17517,7 @@ exit 2
                         None,
                         &runtime,
                         &EnqueueStamps::default(),
+                        SendKind::Ordinary,
                     )
                     .map(|_| ())
                 } else {

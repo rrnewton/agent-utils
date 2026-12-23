@@ -2,6 +2,7 @@ use super::*;
 use std::collections::VecDeque;
 
 type ProofHook = Option<(u64, Box<dyn FnOnce() + Send>)>;
+type ProofObserver = Option<Box<dyn FnMut(u64) + Send>>;
 
 struct OfflineClient {
     expected: CustomProcessIdentity,
@@ -9,6 +10,10 @@ struct OfflineClient {
     liveness_calls: AtomicU64,
     rpc_calls: AtomicU64,
     proof_hook: Mutex<ProofHook>,
+    /// Called on every liveness proof with its call number, so a
+    /// test can observe the whole sequence rather than hook the
+    /// one call it hopes is the route's.
+    proof_observer: Mutex<ProofObserver>,
     probe_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -20,6 +25,7 @@ impl OfflineClient {
             liveness_calls: AtomicU64::new(0),
             rpc_calls: AtomicU64::new(0),
             proof_hook: Mutex::new(None),
+            proof_observer: Mutex::new(None),
             probe_hook: Mutex::new(None),
         }
     }
@@ -61,6 +67,9 @@ impl ManagedApi for OfflineClient {
             "the proof must use the saved harness pin"
         );
         let call = self.liveness_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(observe) = self.proof_observer.lock().unwrap().as_mut() {
+            observe(call);
+        }
         let mut hook = self.proof_hook.lock().unwrap();
         if hook.as_ref().is_some_and(|(expected, _)| *expected == call) {
             hook.take().unwrap().1();
@@ -238,7 +247,18 @@ fn dead_adoption_retirement_preserves_every_original_artifact_without_server_cal
         .stop_with_options("foreign", assertions.clone())
         .unwrap();
     assert_eq!(client.rpc_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(client.liveness_calls.load(Ordering::Relaxed), 2);
+    // Three proofs, and the count is the point: the stop wrapper's
+    // preflight judges the lane before any span moves, the route
+    // proves death again under its own locks, and publication
+    // proves it a final time inside the rename. Two would mean a
+    // route leaning on a judgement made without its locks.
+    assert_eq!(client.liveness_calls.load(Ordering::Relaxed), 3);
+    assert!(
+        crate::subagents::coordination::read_departures(&fixture.root.join("registry"))
+            .markers
+            .is_empty(),
+        "a settled stop left its departure marker standing"
+    );
     assert_eq!(result.as_object().unwrap().len(), 7);
     assert_eq!(result["name"], "foreign");
     assert_eq!(result["pane_closed"], false);
@@ -367,11 +387,31 @@ fn dead_adoption_retirement_keeps_a_missing_queue_absent() {
 
 #[test]
 fn dead_adoption_retirement_refuses_live_unknown_and_changed_final_death_proofs() {
-    for states in [
-        vec![ProcessLiveness::Alive],
-        vec![ProcessLiveness::Unknown],
-        vec![ProcessLiveness::Dead, ProcessLiveness::Alive],
-        vec![ProcessLiveness::Dead, ProcessLiveness::Unknown],
+    // Every proof can be the one that changes, and the call count
+    // says which: the fake repeats its last state, so without it a
+    // fourth call would pass unseen and the last two cases wouldn't
+    // prove the final proof is what refused.
+    for (states, calls) in [
+        (vec![ProcessLiveness::Alive], 1),
+        (vec![ProcessLiveness::Unknown], 1),
+        (vec![ProcessLiveness::Dead, ProcessLiveness::Alive], 2),
+        (vec![ProcessLiveness::Dead, ProcessLiveness::Unknown], 2),
+        (
+            vec![
+                ProcessLiveness::Dead,
+                ProcessLiveness::Dead,
+                ProcessLiveness::Alive,
+            ],
+            3,
+        ),
+        (
+            vec![
+                ProcessLiveness::Dead,
+                ProcessLiveness::Dead,
+                ProcessLiveness::Unknown,
+            ],
+            3,
+        ),
     ] {
         let (fixture, record) = adopted();
         let path = fixture.root.join("registry/agents/foreign/agent.json");
@@ -382,8 +422,19 @@ fn dead_adoption_retirement_refuses_live_unknown_and_changed_final_death_proofs(
             .unwrap_err();
         assert_eq!(failure.error.exit_code(), 75, "{states:?}");
         assert_eq!(failure.recovery, RecoveryAction::Doctor);
+        assert_eq!(
+            client.liveness_calls.load(Ordering::Relaxed),
+            calls,
+            "{states:?}"
+        );
         assert_eq!(fs::read(&path).unwrap(), raw);
         assert_eq!(client.rpc_calls.load(Ordering::Relaxed), 0);
+        assert!(
+            crate::subagents::coordination::read_departures(&fixture.root.join("registry"))
+                .markers
+                .is_empty(),
+            "{states:?}: a clean refusal left its marker standing"
+        );
         assert!(!fixture
             .root
             .join(format!("registry/archive/foreign-{}", record.token))
@@ -749,8 +800,12 @@ fn dead_adoption_retirement_rechecks_mutations_during_the_final_kernel_proof() {
         let raw = fs::read(&path).unwrap();
         agent::enqueue(&directory.join("queue"), "retained", Some("retained")).unwrap();
         let client = OfflineClient::new(record.harness_anchor().unwrap(), &[ProcessLiveness::Dead]);
+        // The third proof, not the second: preflight and the route's
+        // guards come first, and a mutation at either of those is
+        // caught by an earlier snapshot rather than by the recheck
+        // after the final proof this test is named for.
         *client.proof_hook.lock().unwrap() = Some((
-            2,
+            3,
             Box::new({
                 let directory = directory.clone();
                 let path = path.clone();
@@ -782,6 +837,7 @@ fn dead_adoption_retirement_rechecks_mutations_during_the_final_kernel_proof() {
             .advised_stop_with_options("foreign", options(&fixture, &record))
             .unwrap_err();
         assert_eq!(failure.recovery, RecoveryAction::Doctor, "{case}");
+        assert_eq!(client.liveness_calls.load(Ordering::Relaxed), 3, "{case}");
         assert_eq!(client.rpc_calls.load(Ordering::Relaxed), 0, "{case}");
         assert!(directory.is_dir(), "{case}");
         assert!(
@@ -823,8 +879,11 @@ fn dead_adoption_retirement_preserves_a_late_archive_collision() {
         .root
         .join(format!("registry/archive/foreign-{}", record.token));
     let client = OfflineClient::new(record.harness_anchor().unwrap(), &[ProcessLiveness::Dead]);
+    // During the final proof, so only the no-replace rename can
+    // catch it; at the route's guards the archive check would
+    // refuse first and prove nothing about publication.
     *client.proof_hook.lock().unwrap() = Some((
-        2,
+        3,
         Box::new({
             let archive = archive.clone();
             move || {
@@ -846,6 +905,7 @@ fn dead_adoption_retirement_preserves_a_late_archive_collision() {
         .advised_stop_with_options("foreign", options(&fixture, &record))
         .unwrap_err();
     assert_eq!(failure.recovery, RecoveryAction::Doctor);
+    assert_eq!(client.liveness_calls.load(Ordering::Relaxed), 3);
     assert_eq!(artifacts(&directory), before);
     assert_eq!(
         fs::read(archive.join("retained")).unwrap(),
@@ -857,6 +917,15 @@ fn dead_adoption_retirement_preserves_a_late_archive_collision() {
 
 #[test]
 fn dead_adoption_retirement_holds_all_authority_locks_before_the_kernel_proof() {
+    // The proof that publishes holds every authority lock. The
+    // wrapper's preflight proves death too, before it prepares a
+    // departure, and it doesn't hold identity — so this observes
+    // all three proofs instead of hooking the first call and hoping
+    // it's the route's. What makes the preflight's proof safe to
+    // make without identity is that it publishes nothing: no
+    // marker stands yet, no archive exists, and the record is
+    // byte for byte what it was. Both route proofs then hold
+    // everything, the final one inside publication.
     let (fixture, record) = adopted();
     agent::enqueue(
         &fixture.root.join("registry/agents/foreign/queue"),
@@ -864,35 +933,64 @@ fn dead_adoption_retirement_holds_all_authority_locks_before_the_kernel_proof() 
         Some("retained"),
     )
     .unwrap();
+    let registry = fixture.root.join("registry");
+    let original = fs::read(registry.join("agents/foreign/agent.json")).unwrap();
     let client = OfflineClient::new(record.harness_anchor().unwrap(), &[ProcessLiveness::Dead]);
-    *client.proof_hook.lock().unwrap() = Some((
-        1,
-        Box::new({
-            let registry = fixture.root.join("registry");
-            move || {
-                for suffix in [
-                    "locks/foreign.lock",
-                    ".identity.lock",
-                    "agents/foreign/queue/.delivery.lock",
-                    "agents/foreign/queue/.binding.lock",
-                ] {
-                    let file = agent::open_private_lock(
-                        &registry.join(suffix),
-                        "test held retirement lock",
+    type Proof = (u64, [bool; 4], usize, bool, bool, bool);
+    let proofs: Arc<Mutex<Vec<Proof>>> = Arc::default();
+    *client.proof_observer.lock().unwrap() = Some(Box::new({
+        let proofs = proofs.clone();
+        let registry = registry.clone();
+        let token = record.token.clone();
+        move |call| {
+            let held = [
+                "locks/foreign.lock",
+                ".identity.lock",
+                "agents/foreign/queue/.delivery.lock",
+                "agents/foreign/queue/.binding.lock",
+            ]
+            .map(|suffix| {
+                let path = registry.join(suffix);
+                // A lock nobody created is a lock nobody holds, and
+                // opening it here would create the very file whose
+                // absence is part of the answer.
+                path.exists()
+                    && FileExt::try_lock_exclusive(
+                        &agent::open_private_lock(&path, "test held retirement lock").unwrap(),
                     )
-                    .unwrap();
-                    assert!(
-                        FileExt::try_lock_exclusive(&file).is_err(),
-                        "{suffix} must already be held"
-                    );
-                }
-            }
-        }),
-    ));
+                    .is_err()
+            });
+            proofs.lock().unwrap().push((
+                call,
+                held,
+                crate::subagents::coordination::read_departures(&registry)
+                    .markers
+                    .len(),
+                registry.join("archive").exists(),
+                registry.join(format!("archive/foreign-{token}")).exists(),
+                fs::read(registry.join("agents/foreign/agent.json")).unwrap() == original,
+            ));
+        }
+    }));
     offline_manager(&fixture, &client)
         .stop_with_options("foreign", options(&fixture, &record))
         .unwrap();
     assert_eq!(client.rpc_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        *proofs.lock().unwrap(),
+        vec![
+            // Preflight: lifecycle and the queue locks, no identity,
+            // and nothing published or prepared.
+            (1, [true, false, true, true], 0, false, false, true),
+            // The route's guards, with its departure marker standing.
+            (2, [true, true, true, true], 1, false, false, true),
+            // Publication, where the route has created the archive
+            // and the destination still doesn't stand.
+            (3, [true, true, true, true], 1, true, false, true),
+        ],
+        "call, [lifecycle, identity, delivery, binding], markers, archive, destination, \
+         record unchanged"
+    );
 }
 
 #[test]

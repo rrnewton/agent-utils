@@ -39,6 +39,7 @@ fn queue_raw(directory: &TestDirectory, id: &str, text: &str, stamps: &EnqueueSt
         None,
         Some(id),
         stamps,
+        SendKind::Raw,
     )
     .unwrap();
 }
@@ -110,6 +111,7 @@ fn queue_only_lands_a_bare_slash_line_in_inbox_v2_with_its_provenance() {
             None,
             Some("slash-1"),
             &stamps,
+            SendKind::Raw,
         )
         .unwrap_err();
         assert!(error.to_string().contains("different item"), "{error}");
@@ -123,6 +125,7 @@ fn queue_only_lands_a_bare_slash_line_in_inbox_v2_with_its_provenance() {
         None,
         Some("slash-3"),
         &lead_stamps(),
+        SendKind::Raw,
     )
     .is_err());
 }

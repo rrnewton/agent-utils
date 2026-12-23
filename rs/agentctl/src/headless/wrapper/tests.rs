@@ -1577,6 +1577,7 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
         pin_identity: None,
         pin_pending: false,
         pin_hook_failed: false,
+        pin_error: None,
         pin_last_attempt: Instant::now(),
         boundary: 2,
         turn_had_normal: false,
@@ -1586,6 +1587,188 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
         push_states: Vec::new(),
         push_refreshed: None,
     }
+}
+
+/// Hooks whose pin answers a scripted reason, or lands, counting
+/// every attempt the retry makes.
+struct ScriptedPinHooks {
+    state: RefCell<(usize, Option<String>)>,
+}
+
+impl ScriptedPinHooks {
+    fn failing(message: &str) -> Self {
+        Self {
+            state: RefCell::new((0, Some(message.to_owned()))),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        self.state.borrow().0
+    }
+
+    fn answer(&self, message: Option<&str>) {
+        self.state.borrow_mut().1 = message.map(str::to_owned);
+    }
+}
+
+impl Hooks for ScriptedPinHooks {
+    fn harness_spawned(&self, _pid: u32) -> std::result::Result<(), String> {
+        let mut state = self.state.borrow_mut();
+        state.0 += 1;
+        match &state.1 {
+            Some(message) => Err(message.clone()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Every pin error the event log carries, in the order it took them.
+fn pin_error_messages(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .events()
+        .iter()
+        .filter(|event| event.kind == "error" && event.data["class"] == "record_harness_identity")
+        .filter_map(|event| event.data["message"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A real child in its own process group as the wrapper's harness,
+/// so `retry_pin` observes and records a live identity for real.
+/// Dropping the harness ends the group, as a wrapper leaving on an
+/// error does.
+fn install_sleep_harness(wrapper: &mut Wrapper) {
+    let child = Command::new("/bin/sleep")
+        .arg("300")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    wrapper.pin_pid = Some(child.id());
+    wrapper.harness = Some(Harness {
+        child,
+        input: None,
+        instance: 1,
+        initialized: true,
+        spawned_at: Instant::now(),
+        exited_at: None,
+        stderr: None,
+    });
+}
+
+#[test]
+fn a_pin_failure_stays_owed_without_repeating_its_error() {
+    let fixture = Fixture::new("pin-error", "normal");
+    let mut wrapper = bare_wrapper(&fixture);
+    // The pacing each state earns, at explicit instants rather
+    // than by waiting: a settled pin watches for a later exec
+    // once a second, and a provisional one keeps the quarter
+    // second the exec watch needs.
+    let at = wrapper.pin_last_attempt;
+    assert!(!wrapper.pin_retry_due(at + Duration::from_millis(250)));
+    assert!(wrapper.pin_retry_due(at + Duration::from_secs(1)));
+    wrapper.pin_pending = true;
+    assert!(!wrapper.pin_retry_due(at + Duration::from_millis(249)));
+    assert!(wrapper.pin_retry_due(at + Duration::from_millis(250)));
+
+    install_sleep_harness(&mut wrapper);
+    let hooks = ScriptedPinHooks::failing("the marker is malformed");
+    wrapper.retry_pin(&hooks);
+    assert_eq!(hooks.attempts(), 1);
+    assert!(wrapper.pin_pending && wrapper.pin_hook_failed);
+    assert_eq!(pin_error_messages(&fixture), ["the marker is malformed"]);
+    // A failed hook doesn't retry on the quarter second it had
+    // while the pin was only provisional, since each attempt
+    // scans the registry's journals.
+    let at = wrapper.pin_last_attempt;
+    assert!(!wrapper.pin_retry_due(at + Duration::from_millis(250)));
+    assert!(!wrapper.pin_retry_due(at + Duration::from_millis(4_999)));
+    assert!(wrapper.pin_retry_due(at + Duration::from_secs(5)));
+
+    // The retry itself never stops; only the event stops
+    // repeating while the reason stands.
+    wrapper.retry_pin(&hooks);
+    assert_eq!(hooks.attempts(), 2, "the pin stayed owed");
+    assert!(wrapper.pin_pending && wrapper.pin_hook_failed);
+    assert_eq!(pin_error_messages(&fixture), ["the marker is malformed"]);
+    hooks.answer(Some("a journal pins it now"));
+    wrapper.retry_pin(&hooks);
+    assert_eq!(hooks.attempts(), 3);
+    assert_eq!(
+        pin_error_messages(&fixture),
+        ["the marker is malformed", "a journal pins it now"],
+        "a new reason is news again"
+    );
+
+    hooks.answer(None);
+    wrapper.retry_pin(&hooks);
+    assert_eq!(hooks.attempts(), 4);
+    assert!(!wrapper.pin_hook_failed && !wrapper.pin_pending);
+    // A later exec — another identity than the one pinned — that
+    // meets the same reason says it again, because a landed pin
+    // cleared what the log remembered.
+    wrapper.pin_identity = Some(dead_identity());
+    hooks.answer(Some("a journal pins it now"));
+    wrapper.retry_pin(&hooks);
+    assert_eq!(hooks.attempts(), 5);
+    assert_eq!(
+        pin_error_messages(&fixture),
+        [
+            "the marker is malformed",
+            "a journal pins it now",
+            "a journal pins it now"
+        ],
+        "a failure after a landed pin is news again"
+    );
+    drop(wrapper.harness.take());
+}
+
+#[test]
+fn a_transient_event_log_failure_doesnt_silence_a_pin_reason() {
+    // Recording the reason before the emit let one transient
+    // event-log failure silence it for good, because the retry
+    // path discards the emit result and went on meeting a reason
+    // the wrapper already called said. The failure here is the
+    // log's own: the segment is due to rotate and the next
+    // segment's name is taken, so the append answers an error
+    // even though its line landed — which also prices the trade,
+    // since the retry can repeat that one line rather than risk
+    // silencing a reason whose line never arrived.
+    let fixture = Fixture::new("pin-transient", "normal");
+    let mut wrapper = bare_wrapper(&fixture);
+    install_sleep_harness(&mut wrapper);
+    wrapper.writer.set_segment_limit(1);
+    let blocker = events::directory(&fixture.agent_directory)
+        .join(events::segment_name(wrapper.writer.generation(), 1));
+    fs::write(&blocker, "").unwrap();
+    let hooks = ScriptedPinHooks::failing("the marker is malformed");
+
+    wrapper.retry_pin(&hooks);
+    assert_eq!(hooks.attempts(), 1);
+    assert!(wrapper.pin_pending && wrapper.pin_hook_failed);
+    assert!(
+        wrapper.pin_error.is_none(),
+        "a reason the emit didn't confirm isn't remembered"
+    );
+    assert_eq!(pin_error_messages(&fixture), ["the marker is malformed"]);
+
+    fs::remove_file(&blocker).unwrap();
+    wrapper.retry_pin(&hooks);
+    assert_eq!(hooks.attempts(), 2);
+    assert_eq!(
+        wrapper.pin_error.as_deref(),
+        Some("the marker is malformed")
+    );
+    assert_eq!(
+        pin_error_messages(&fixture),
+        ["the marker is malformed", "the marker is malformed"],
+        "the retry said it again, and this time the emit answered"
+    );
+
+    // Once the emit has answered, the reason stops repeating as
+    // it does without any failure in between.
+    wrapper.retry_pin(&hooks);
+    assert_eq!(hooks.attempts(), 3, "the pin stayed owed");
+    assert_eq!(pin_error_messages(&fixture).len(), 2);
+    drop(wrapper.harness.take());
 }
 
 /// A tombstone written the way `queue::cancel` writes it, without its

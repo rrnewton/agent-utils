@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
 
-use crate::agent::{AgentError, AgentRuntime, DrainOptions, QueueMessageState};
+use crate::agent::{AgentError, AgentRuntime, DrainOptions, QueueMessageState, SendKind};
 use crate::chat_events::{self, PaneEvent, PaneEventStream, PaneEventWake};
 use crate::chat_runtime::{
     self, AckResult, AuthorOrigin, BridgeConfiguration, BridgeState, ChatRuntimeError,
@@ -7988,7 +7988,7 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
         match manager.send_identified(
             &parent,
             &body,
-            DrainOptions::default(),
+            DrainOptions::of_kind(SendKind::BridgeNotice),
             Some(&binding.parent_notice_id),
             None,
         ) {

@@ -1901,7 +1901,16 @@ fn harness_switch_refuses_busy_and_draft_without_a_journal_and_locks_the_exit() 
 fn switch_to_capture_slot(
     target: &str,
     mode: &str,
-    slot: bool,
+    paused: bool,
+) -> (Fixture, AgentRecord, Value, AgentRecord) {
+    switch_to_capture_in(target, mode, paused, false)
+}
+
+fn switch_to_capture_in(
+    target: &str,
+    mode: &str,
+    paused: bool,
+    slotted: bool,
 ) -> (Fixture, AgentRecord, Value, AgentRecord) {
     let fixture = Fixture::new();
     let profile = format!("{target}-fast");
@@ -2029,13 +2038,59 @@ fn switch_to_capture_slot(
         }
         _ => unreachable!(),
     }
-    if slot {
+    if paused {
         let mut record = fixture.manager().load("worker").unwrap();
         record.paused = true;
         fixture.manager().save(&record).unwrap();
     }
+    let mut manager = fixture.manager();
+    if slotted {
+        // The revive fixture's shape: the lane already holds its
+        // slot, and a fake at the team folder's `bin/wrkslots`
+        // answers shell-command, status and transfer-owner while
+        // logging every call, so the test can prove the rebinds ran
+        // rather than only that nothing complained.
+        let mut record = fixture.manager().load("worker").unwrap();
+        record.slot = Some("existing_slot".to_owned());
+        record.slot_project = Some(fixture.root.to_string_lossy().into_owned());
+        record.slot_isolation = Some("userns".to_owned());
+        if let Some(spec) = record.launch_spec.as_mut() {
+            spec["slot"] = json!("existing_slot");
+            spec["slot_isolation"] = json!("userns");
+            spec["slot_project"] = json!(fixture.root.to_string_lossy());
+        }
+        fixture.manager().save(&record).unwrap();
+        let bin_directory = fixture.root.join("bin");
+        fs::create_dir_all(&bin_directory).unwrap();
+        let bin = bin_directory.join("wrkslots");
+        let status = json!({"active": [{
+            "slot": "existing_slot", "generation": 3, "agent": "worker",
+            "owner": {"pid": 4242}, "owner_state": "live",
+        }]})
+        .to_string();
+        let shell = json!({
+            "command": "exec preserved-owner-policy",
+            "slot_path": fixture.root, "cwd": fixture.root, "isolation": "userns",
+        })
+        .to_string();
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n\
+                 *transfer-owner*) echo transferred ;;\n\
+                 *status*) printf '%s\\n' '{}' ;;\n\
+                 *) printf '%s\\n' '{}' ;;\nesac\n",
+                fixture.root.join("wrkslots-calls").display(),
+                status,
+                shell,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        manager.revive_wrkslots_executable = Some(bin);
+    }
     let before = fixture.manager().load("worker").unwrap();
-    let result = fixture.manager().harness_switch(
+    let result = manager.harness_switch(
         "worker",
         &profile,
         &before.token,
@@ -2055,11 +2110,48 @@ fn switch_to_capture(target: &str, mode: &str) -> (Fixture, AgentRecord, Value, 
     switch_to_capture_slot(target, mode, false)
 }
 
+#[test]
+fn a_slotted_switch_finishes_its_rebinds_and_its_journal() {
+    // Both rebinds this switch owes would otherwise stop it. The
+    // revive's finish holds the ranked lifecycle lock, which isn't
+    // reentrant, so the public rebind command waited on itself
+    // there; the handoff's rebind runs beside the switch's own
+    // journal, which the public command refuses as a pin. A clean
+    // result alone wouldn't prove either ran, so the fake's call
+    // log has to show the transfers.
+    let (fixture, _before, result, after) = switch_to_capture_in("codex", "reported", false, true);
+    assert_eq!(after.harness, "codex", "{result}");
+    assert_eq!(after.slot.as_deref(), Some("existing_slot"));
+    assert_eq!(result["notes"], json!([]), "{result}");
+    let restarts = fixture.root.join("registry/.restarts");
+    assert!(
+        !restarts.exists() || fs::read_dir(&restarts).unwrap().next().is_none(),
+        "a switch journal still stands after a clean handoff"
+    );
+    let calls = fs::read_to_string(fixture.root.join("wrkslots-calls")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .filter(|line| line.contains("transfer-owner"))
+            .count()
+            >= 2,
+        "the revive and handoff rebinds didn't both transfer the slot: {calls}"
+    );
+}
+
 fn assert_switch_capture(target: &str) {
     for mode in ["reported", "held", "duplicate", "absent"] {
         let (fixture, before, result, after) = switch_to_capture(target, mode);
         assert_eq!(after.harness, target, "{mode}: {result}");
         assert_eq!(after.pane_id, before.pane_id, "{mode}");
+        // The revive finished under the switch's own journal, and
+        // its debt amended beside exactly that journal rather than
+        // standing as though a stranger pinned the lane. Left
+        // standing, it outranked every later revive plan.
+        assert!(
+            result.get("revive_debt_standing").is_none(),
+            "{target}/{mode}: {result}"
+        );
         let marker = result["harness_switch"]["session"].as_str().unwrap();
         let selectors = [
             after.resume.as_deref(),
@@ -2158,11 +2250,23 @@ fn harness_switch_handoff_journal_is_reachable_by_the_live_token() {
     assert!(!restarts.join(format!("{}.json", before.token)).exists());
     let journal = restarts.join(format!("{}.json", after.token));
     assert!(journal.exists(), "no journal under the live token");
+    // The operator's explicit resume is what ends human input
+    // ownership, and it's allowed beside a handoff journal alone:
+    // a guarded resume would leave the rerun unable to queue the
+    // notice and the operator unable to unpause the lane, while
+    // pausing again still refuses beside the standing journal.
+    let refused = fixture
+        .manager()
+        .pause("worker", true)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("pending restart journal"), "{refused}");
+    assert_eq!(
+        fixture.manager().pause("worker", false).unwrap()["paused"],
+        false
+    );
     // The owed work goes away, and the named rerun finishes cleanly
     // without reviving the live harness again.
-    let mut record = fixture.manager().load("worker").unwrap();
-    record.paused = false;
-    fixture.manager().save(&record).unwrap();
     let result = fixture
         .manager()
         .harness_switch(
@@ -2628,6 +2732,87 @@ fn replace_renames_the_lane_for_its_new_task() {
     let after = fixture.manager().load("mu-parser").unwrap();
     assert_eq!(after.purpose(), Some("Fix the parser".to_owned()));
     assert!(after.former_tokens().is_empty());
+    // The rename ran under the replace's own journal, which
+    // reserves both names, so it finished rather than owing the
+    // rename on every rerun. What does stand is the brief alone:
+    // the fake can't prove Muse read-back (see `typed`), so the
+    // carried brief quarantined as possibly submitted and the
+    // notes ask for an inspected rerun, which is the designed
+    // remedy rather than a rename still owed.
+    let notes = result["notes"].to_string();
+    assert!(!notes.contains("rename to"), "{result}");
+    assert!(notes.contains("--brief-inspected"), "{result}");
+    assert!(result.get("revive_debt_standing").is_none(), "{result}");
+    options.brief_inspected = true;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["name"], "mu-parser", "{result}");
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert_eq!(
+        fixture.manager().load("mu-parser").unwrap().token,
+        after.token,
+        "the inspected rerun revived the lane again"
+    );
+    let restarts = fixture.root.join("registry/.restarts");
+    assert!(
+        !restarts.exists() || fs::read_dir(&restarts).unwrap().next().is_none(),
+        "a replace journal still stands after a clean handoff"
+    );
+}
+
+#[test]
+fn a_replace_handoff_rerun_finishes_the_rename_it_owed() {
+    // A chat binding the preflight couldn't see would refuse the
+    // rename, so this stages the reachable version instead: the
+    // new name's tab label is taken when the handoff first runs,
+    // which owes the rename beside a live harness and a standing
+    // journal. The rerun then has to rename under that same
+    // journal. Calling the ordinary rename there refused both
+    // names the journal reserves, so every rerun reported the
+    // rename owed for ever.
+    let fixture = finished_muse("mu-worker");
+    let mut options = replace_options("Fix the parser");
+    options.new_name = Some("mu-parser".to_owned());
+    // No preflight reads tab labels, so a stray tab carrying the
+    // new name is exactly the refusal only the handoff rename can
+    // meet, and it meets it before its own journal exists.
+    let workspace = fixture
+        .manager()
+        .load("mu-worker")
+        .unwrap()
+        .workspace_id
+        .unwrap();
+    fixture.client.extra_tabs.lock().unwrap().push((
+        workspace,
+        "stray-tab".to_owned(),
+        "mu-parser".to_owned(),
+    ));
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert!(
+        result["notes"]
+            .to_string()
+            .contains("rename to mu-parser owed"),
+        "{result}"
+    );
+    let live = fixture.manager().load("mu-worker").unwrap();
+    let journal = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{}.json", live.token));
+    assert!(journal.exists(), "the handoff journal went with work owed");
+    // The operator clears the label, inspects the pane the brief
+    // notes named — the fake can't prove Muse read-back, so that
+    // brief quarantined as possibly submitted — and reruns the
+    // same replace.
+    fixture.client.extra_tabs.lock().unwrap().clear();
+    options.brief_inspected = true;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(result["name"], "mu-parser", "{result}");
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists(), "the finished handoff kept its journal");
+    let after = fixture.manager().load("mu-parser").unwrap();
+    assert_eq!(after.token, live.token, "the rerun revived the lane again");
+    assert!(fixture.manager().load("mu-worker").is_err());
 }
 
 #[test]
@@ -2881,6 +3066,11 @@ struct SlottedReplaceCalls {
     status: String,
     shell_command: String,
     preflight: String,
+    /// The locked pass's recheck: the same preflight carrying the
+    /// plan the pure pass cached, so its bases and branches stand
+    /// pinned to what that plan judged.
+    pinned_preflight: String,
+    preflight_other_generation: String,
     recycle: String,
     recycle_other_generation: String,
     recover: String,
@@ -2916,6 +3106,8 @@ fn slotted_replace_calls(fixture: &Fixture) -> SlottedReplaceCalls {
             "--project-root {root} shell-command slot-a --isolation cgroup --format json"
         ),
         preflight: recycle(1, " --preflight", "refs/remotes/origin/main"),
+        pinned_preflight: recycle(1, " --preflight", pinned),
+        preflight_other_generation: recycle(2, " --preflight", pinned),
         recycle: recycle(1, "", pinned),
         recycle_other_generation: recycle(2, "", pinned),
         recover: format!(
@@ -2956,7 +3148,9 @@ fn slot_the_lane(fixture: &Fixture) {
 /// stay green on recognition alone. `transfer-owner` is the one call
 /// whose owner pid the test doesn't choose, so the fake checks its
 /// argument count and that the pid is numeric instead of matching one
-/// number. Modes: `happy`, `dirty` (the preflight refuses), `crash`
+/// number. Modes: `happy`, `dirty` (the preflight refuses),
+/// `dirty-after-pure` (the lane dirties its slot after the pure pass
+/// cached a clean plan), `crash`
 /// (the real recycle dies leaving its journal), `active` (it dies
 /// after ACTIVE landed, so the row looks finished beside the journal),
 /// `finish` (somebody else's finish journal appears after the
@@ -3004,13 +3198,14 @@ case "$*" in
   else printf '{"active":[%s],"interrupted_journals":%s}\n' "$row" "$journals"; fi ;;
 '__SHELL__')
   echo '{"command":"sh","slot_path":"__ROOT__","cwd":"__ROOT__","isolation":"cgroup"}' ;;
-'__PREFLIGHT__')
+'__PREFLIGHT__'|'__PINNED_PREFLIGHT__')
   if [ -e '__LOG__.recycled' ] || [ -e '__LOG__.journal' ]; then
     echo 'preflight after the recycle' >&2; exit 2; fi
-  if [ "$mode" = dirty ]; then
+  if [ "$mode" = dirty ] || [ -e '__LOG__.dirty' ]; then
     echo '{"message":"checkout product has uncommitted changes; state: REFUSED -- nothing changed","refusal_class":"operator","remedy":"commit or discard them","retryable":true,"schema":1,"status":"refused"}'
     echo 'REFUSED: checkout product has uncommitted changes' >&2; exit 3; fi
   # The markers stand for other work landing after this check.
+  if [ "$mode" = dirty-after-pure ]; then touch '__LOG__.dirty'; fi
   if [ "$mode" = other ]; then touch '__LOG__.other'; fi
   if [ "$mode" = finish ]; then touch '__LOG__.finish'; fi
   if [ "$mode" = stranger ]; then touch '__LOG__.stranger'; fi
@@ -3028,7 +3223,7 @@ case "$*" in
     touch '__LOG__.targetless'; exit 86; fi
   touch '__LOG__.recycled'
   echo '{"schema":1,"status":"recycled","dry_run":false,"preflight":false,"slot":"slot-a","previous":{"agent":"mu-worker","generation":1,"task":"old"},"agent":"mu-parser","generation":2,"task":"parser-fix","owner_process":"unbound","checkouts":[{"name":"product","branch":"mu-parser/parser-fix","base_ref":"1111111111111111111111111111111111111111","base_sha":"1111111111111111111111111111111111111111"}]}' ;;
-'__RECYCLE_OTHER__')
+'__RECYCLE_OTHER__'|'__PREFLIGHT_OTHER__')
   # Prose naming a recycle journal, with no journal in the status
   # document: recovery must gate on the document, never on this text.
   echo '{"message":"ownership mismatch for slot slot-a: expected mu-parser, got mu-worker; no recycle journal stands","refusal_class":"owner","retryable":true,"schema":1,"status":"refused"}'
@@ -3053,6 +3248,8 @@ esac
         .replace("__MODE__", mode)
         .replace("__STATUS__", &calls.status)
         .replace("__SHELL__", &calls.shell_command)
+        .replace("__PINNED_PREFLIGHT__", &calls.pinned_preflight)
+        .replace("__PREFLIGHT_OTHER__", &calls.preflight_other_generation)
         .replace("__PREFLIGHT__", &calls.preflight)
         .replace("__RECYCLE_OTHER__", &calls.recycle_other_generation)
         .replace("__RECYCLE__", &calls.recycle)
@@ -3087,6 +3284,12 @@ fn same_name_replace_calls(fixture: &Fixture) -> SlottedReplaceCalls {
             "--project-root {root} shell-command slot-a --isolation cgroup --format json"
         ),
         preflight: recycle(" --preflight", ""),
+        pinned_preflight: recycle(
+            " --preflight",
+            " --base product=1111111111111111111111111111111111111111 \
+             --branch product=mu-worker/slot-a-g2",
+        ),
+        preflight_other_generation: String::new(),
         recycle: recycle(
             "",
             " --base product=1111111111111111111111111111111111111111 \
@@ -3124,7 +3327,7 @@ case "$*" in
   printf '{"active":[%s],"interrupted_journals":%s}\n' "$row" "$journals" ;;
 '__SHELL__')
   echo '{"command":"sh","slot_path":"__ROOT__","cwd":"__ROOT__","isolation":"cgroup"}' ;;
-'__PREFLIGHT__')
+'__PREFLIGHT__'|'__PINNED_PREFLIGHT__')
   if [ -e '__LOG__.recycled' ] || [ -e '__LOG__.journal' ]; then
     echo 'preflight after the recycle' >&2; exit 2; fi
   echo '{"schema":1,"status":"preflight","dry_run":true,"preflight":true,"skipped_checks":["owner-death","slot-use"],"slot":"slot-a","machine":"host","previous":{"agent":"mu-worker","generation":1,"task":"old"},"agent":"mu-worker","generation":2,"task":"worker","purpose":"fix-parser","owner_process":"unbound","checkouts":[{"name":"product","old_branch":"mu-worker/old","old_head":"0000000000000000000000000000000000000000","branch":"mu-worker/slot-a-g2","base_ref":"refs/remotes/origin/main","base_sha":"1111111111111111111111111111111111111111"}]}' ;;
@@ -3155,6 +3358,7 @@ esac
         .replace("__MODE__", mode)
         .replace("__STATUS__", &calls.status)
         .replace("__SHELL__", &calls.shell_command)
+        .replace("__PINNED_PREFLIGHT__", &calls.pinned_preflight)
         .replace("__PREFLIGHT__", &calls.preflight)
         .replace("__RECYCLE__", &calls.recycle)
         .replace("__RECOVER__", &calls.recover)
@@ -3199,6 +3403,11 @@ fn replace_recycles_a_slotted_lane_under_its_new_name() {
     let expected = slotted_replace_calls(&fixture);
     let calls = fs::read_to_string(&log).unwrap();
     assert_eq!(wrkslots_call_count(&log, &expected.preflight), 1, "{calls}");
+    assert_eq!(
+        wrkslots_call_count(&log, &expected.pinned_preflight),
+        1,
+        "the locked pass rechecked the cached plan: {calls}"
+    );
     assert_eq!(wrkslots_call_count(&log, &expected.recycle), 1, "{calls}");
     assert_eq!(wrkslots_call_count(&log, &expected.recover), 0, "{calls}");
     assert!(
@@ -3272,48 +3481,41 @@ fn replace_wont_claim_a_slot_other_work_recycled_on_another_base() {
         .replace("mu-worker", &slotted_replace_options())
         .unwrap_err()
         .to_string();
-    // Same agent, same task, same generation, different branch and
-    // base commit: recognition holds the row to the whole plan.
+    // Same agent, same task, different branch and base commit:
+    // recognition holds the row to the whole plan. The locked
+    // recheck is where that surfaces now, so the harness never
+    // exits for a slot other work already recycled and the planned
+    // journal doesn't fence a rerun.
     assert!(error.contains("ownership mismatch"), "{error}");
     let expected = slotted_replace_calls(&fixture);
     let calls = fs::read_to_string(&log).unwrap();
     assert_eq!(
-        wrkslots_call_count(&log, &expected.recycle_other_generation),
+        wrkslots_call_count(&log, &expected.preflight_other_generation),
         1,
         "{calls}"
+    );
+    assert_eq!(
+        wrkslots_call_count(&log, &expected.recycle_other_generation),
+        0,
+        "nothing reached the real recycle: {calls}"
     );
     // The refusal's prose names a recycle journal, but the status
     // document holds none, so nothing recovers.
     assert_eq!(wrkslots_call_count(&log, &expected.recover), 0, "{calls}");
-    // The operation record stands whole for a rerun, plan included.
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "the session exited for a slot other work had recycled"
+    );
     let journals: Vec<_> = fs::read_dir(fixture.root.join("registry/.restarts"))
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .collect();
-    assert_eq!(journals.len(), 1);
-    let doc: Value = serde_json::from_slice(&fs::read(journals[0].path()).unwrap()).unwrap();
-    assert_eq!(doc["replace"]["slot_plan"]["generation"], 1, "{doc}");
-    assert_eq!(
-        doc["replace"]["slot_plan"]["checkouts"][0]["base_sha"],
-        "1111111111111111111111111111111111111111"
-    );
-    // The plan carries the previous identity too, since that's half
-    // of what a standing journal's target is held to.
-    assert_eq!(doc["replace"]["slot_plan"]["machine"], "host", "{doc}");
-    assert_eq!(
-        doc["replace"]["slot_plan"]["previous"]["agent"], "mu-worker",
-        "{doc}"
-    );
-    assert_eq!(doc["replace"]["slot_plan"]["previous"]["task"], "old");
-    assert_eq!(
-        doc["replace"]["slot_plan"]["checkouts"][0]["old_branch"],
-        "mu-worker/old"
-    );
-    assert_eq!(
-        doc["replace"]["slot_plan"]["checkouts"][0]["old_head"],
-        "0000000000000000000000000000000000000000"
-    );
-    assert!(doc["replace"]["brief"].is_string(), "{doc}");
+        .map(|entries| entries.filter_map(|e| e.ok()).collect())
+        .unwrap_or_default();
+    assert!(journals.is_empty(), "a clean refusal left its journal");
 }
 
 #[test]
@@ -3362,6 +3564,11 @@ fn replace_recycles_a_slotted_lane_that_keeps_its_name() {
             wrkslots_call_count(&log, &expected.preflight),
             1,
             "{mode}: {calls}"
+        );
+        assert_eq!(
+            wrkslots_call_count(&log, &expected.pinned_preflight),
+            1,
+            "{mode}: the locked pass rechecked the cached plan: {calls}"
         );
         assert_eq!(
             wrkslots_call_count(&log, &expected.recycle),
@@ -3674,6 +3881,11 @@ fn replace_judges_prompts_that_arrive_during_the_idle_wait() {
                     "{result}"
                 );
                 assert_eq!(wrkslots_call_count(&log, &expected.preflight), 1, "{calls}");
+                assert_eq!(
+                    wrkslots_call_count(&log, &expected.pinned_preflight),
+                    1,
+                    "{calls}"
+                );
                 assert_eq!(wrkslots_call_count(&log, &expected.recycle), 1, "{calls}");
             }
             _ => {
@@ -3783,6 +3995,7 @@ fn replace_preflights_a_dead_lanes_slot_and_a_dirty_tree_never_exits() {
     );
     let expected = slotted_replace_calls(&fixture);
     assert_eq!(wrkslots_call_count(&log, &expected.preflight), 1);
+    assert_eq!(wrkslots_call_count(&log, &expected.pinned_preflight), 1);
     assert_eq!(wrkslots_call_count(&log, &expected.recycle), 1);
 
     let fixture = finished_muse("mu-worker");
@@ -3808,6 +4021,359 @@ fn replace_preflights_a_dead_lanes_slot_and_a_dirty_tree_never_exits() {
     );
     let expected = slotted_replace_calls(&fixture);
     assert_eq!(wrkslots_call_count(&log, &expected.recycle), 0);
+}
+
+#[test]
+fn a_slot_dirtied_after_the_pure_pass_refuses_at_the_locked_recheck() {
+    // A long re-wait is work, and work dirties slots. The cache kept
+    // the pure pass from judging the slot again and again, but it
+    // also skipped the locked pass entirely, so a tree dirtied
+    // during the wait surfaced only at the real recycle — after the
+    // harness had already exited for it.
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "dirty-after-pure");
+    slot_the_lane(&fixture);
+    let before = fixture.manager().load("mu-worker").unwrap();
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &slotted_replace_options())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    let expected = slotted_replace_calls(&fixture);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(wrkslots_call_count(&log, &expected.preflight), 1, "{calls}");
+    assert_eq!(
+        wrkslots_call_count(&log, &expected.pinned_preflight),
+        1,
+        "the locked pass didn't recheck the cached plan: {calls}"
+    );
+    assert_eq!(wrkslots_call_count(&log, &expected.recycle), 0, "{calls}");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "the session exited for a slot that couldn't recycle"
+    );
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        before.token
+    );
+}
+
+fn coordination_record(fixture: &Fixture, name: &str) -> Value {
+    agent::read_private_json(
+        &agent_queue::registry::directory(&fixture.root.join("registry"), name)
+            .unwrap()
+            .join("agent.json"),
+    )
+    .unwrap()
+}
+
+fn edit_coordination_record(fixture: &Fixture, name: &str, change: impl FnOnce(&mut Value)) {
+    let path = agent_queue::registry::directory(&fixture.root.join("registry"), name)
+        .unwrap()
+        .join("agent.json");
+    let mut value = agent::read_private_json(&path).unwrap();
+    change(&mut value);
+    agent::atomic_json(&path, &value).unwrap();
+}
+
+/// One more registered lane beside the started one, copied from its
+/// record the way the coordination fixtures build theirs. Its pane
+/// never has to answer: preparation reads records, not terminals.
+fn put_coordination_record(fixture: &Fixture, template: &Value, name: &str) -> String {
+    let pid = 20_000
+        + name.bytes().fold(0_u64, |held, byte| {
+            held.wrapping_mul(131).wrapping_add(u64::from(byte))
+        }) % 40_000;
+    let mut value = template.clone();
+    let token = format!("{name}-generation");
+    value["name"] = json!(name);
+    value["token"] = json!(token);
+    value["pane_id"] = json!(format!("{name}-pane"));
+    value["tab_id"] = json!(format!("{name}-tab"));
+    value["terminal_id"] = Value::Null;
+    value["lifecycle"] = json!("running");
+    value["paused"] = json!(false);
+    value["slot"] = Value::Null;
+    if let Some(identity) = value["harness_identity"].as_object_mut() {
+        identity.insert("pid".to_owned(), json!(pid));
+        identity.insert("starttime_ticks".to_owned(), json!(pid));
+    }
+    if let Some(identity) = value["custom_process_identity"].as_object_mut() {
+        identity.insert("pid".to_owned(), json!(pid));
+        identity.insert("starttime_ticks".to_owned(), json!(pid));
+    }
+    for key in [
+        "native_session",
+        "session_agent",
+        "session_value",
+        "goal_session_id",
+        "resume",
+    ] {
+        value[key] = Value::Null;
+    }
+    if let Some(spec) = value["launch_spec"].as_object_mut() {
+        // Null, never removed: the spec's slot keys are required
+        // fields whose unslotted value is null, exactly as the
+        // coordination builder leaves the template's own.
+        for key in [
+            "native_session",
+            "slot",
+            "slot_isolation",
+            "slot_project",
+            "slot_path",
+            "slot_checkout_alias",
+        ] {
+            spec.insert(key.to_owned(), Value::Null);
+        }
+    }
+    for key in [
+        "created_by",
+        "managed_by",
+        "purpose",
+        "team_speaker",
+        "manager_role",
+        "parked",
+        "unowned",
+        "finished",
+        "former_tokens",
+        "slot_project",
+        "slot_isolation",
+        "slot_path",
+        "slot_checkout_alias",
+    ] {
+        value.as_object_mut().unwrap().remove(key);
+    }
+    let directory = agent_queue::registry::directory(&fixture.root.join("registry"), name).unwrap();
+    if !directory.exists() {
+        DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    }
+    agent::atomic_json(&directory.join("agent.json"), &value).unwrap();
+    token
+}
+
+fn coordination_edge(fixture: &Fixture, agent: &str, token: &str) -> Value {
+    json!({
+        "agent": agent,
+        "registry": fs::canonicalize(fixture.root.join("registry")).unwrap().display().to_string(),
+        "token": token,
+        "proof": "assigned",
+    })
+}
+
+fn grant_coordination_record(fixture: &Fixture, manager: &str) {
+    let registry = fs::canonicalize(fixture.root.join("registry"))
+        .unwrap()
+        .display()
+        .to_string();
+    edit_coordination_record(fixture, manager, |document| {
+        document["manager_role"] = json!({
+            "schema": "agentctl-manager-role/v1", "state": "granted",
+            "grant_id": "0123456789abcdef0123456789abcdef",
+            "root": {"name": "coord", "registry": registry, "token": "coord-generation"},
+            "changed_at": 1.0,
+            "proof": {"kind": "designated-coordinator", "agent": "coord", "token": "coord-generation"},
+            "charter_attempt": 1,
+        });
+    });
+}
+
+/// The debt file a published revive leaves, spelled as restore's
+/// fixture spells it.
+fn owe_revive_debt(fixture: &Fixture, name: &str, published: &str) {
+    let debts = fixture.root.join("registry/.revive-debts");
+    agent::create_private_directory(&debts, "revive debt directory", false, false).unwrap();
+    agent::atomic_json(
+        &debts.join(format!("{published}.json")),
+        &json!({
+            "schema": "agentctl-revive-debt/v1",
+            "name": name,
+            "journal": "old-generation.json",
+            "published_token": published,
+            "archive_identity": "old-generation",
+            "old_tokens": ["old-generation"],
+            "owed_at": 100.0,
+        }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_severing_replace_rehomes_its_reports_and_keeps_none_of_the_span() {
+    // The real replace, whole: the exit attempt prepares the
+    // departure, the harness exits, and the revive mints a severed
+    // generation. A severing replace doesn't keep its span — only
+    // `Move` and `--keep-bindings` do — so both reports land on the
+    // coordinator, the parked one in its memory, and the new lane
+    // answers to none of the old tokens.
+    let fixture = finished_muse("mu-worker");
+    let manager = fixture.manager();
+    let before = manager.load("mu-worker").unwrap();
+    let template = coordination_record(&fixture, "mu-worker");
+    for name in ["coord", "helper", "parked"] {
+        put_coordination_record(&fixture, &template, name);
+    }
+    manager
+        .coordinator_set_in("coord", &fixture.root.join("none"))
+        .unwrap();
+    grant_coordination_record(&fixture, "mu-worker");
+    let under_coord = coordination_edge(&fixture, "coord", "coord-generation");
+    edit_coordination_record(&fixture, "mu-worker", |d| d["managed_by"] = under_coord);
+    let under_worker = coordination_edge(&fixture, "mu-worker", &before.token);
+    edit_coordination_record(&fixture, "helper", |d| {
+        d["managed_by"] = under_worker.clone();
+        d["created_by"] = under_worker.clone();
+    });
+    let now = unix_seconds();
+    edit_coordination_record(&fixture, "parked", |d| {
+        d["parked"] = json!({
+            "schema": "agentctl-parked/v1",
+            "parked_at": now - 3600.0,
+            "parked_by": {"kind": "owner-console", "user": "owner"},
+            "reason": "finished; awaiting retirement",
+            "review_at": now + 3600.0,
+            "previous_managed_by": under_worker,
+        });
+    });
+
+    let result = manager
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    let moved = result["departure"]["moved"].to_string();
+    for named in ["helper", "parked", "coord"] {
+        assert!(moved.contains(named), "{named} missing from {result}");
+    }
+
+    let after = manager.load("mu-worker").unwrap();
+    assert_ne!(after.token, before.token);
+    assert!(
+        after.former_tokens().is_empty() && !after.answers_to(&before.token),
+        "the severed generation still answers to the old token"
+    );
+    assert_eq!(
+        coordination_record(&fixture, "mu-worker")["managed_by"]["agent"],
+        "coord",
+        "its own edge still stands"
+    );
+    let helper = coordination_record(&fixture, "helper");
+    assert_eq!(helper["managed_by"]["agent"], "coord", "{helper}");
+    assert_eq!(
+        helper["managed_by"]["token"], "coord-generation",
+        "{helper}"
+    );
+    assert!(
+        helper.get("unowned").is_none(),
+        "an eligible coordinator takes the report, not the marker: {helper}"
+    );
+    assert_eq!(
+        helper["created_by"]["token"], before.token,
+        "provenance doesn't move: {helper}"
+    );
+    let parked = coordination_record(&fixture, "parked");
+    assert!(parked.get("managed_by").is_none(), "{parked}");
+    assert!(parked.get("unowned").is_none(), "{parked}");
+    assert_eq!(
+        parked["parked"]["previous_managed_by"]["agent"], "coord",
+        "the park stays and its memory settles: {parked}"
+    );
+    // No marker stands for a generation that's already gone, and
+    // the brief reached the fresh session.
+    let departures = fixture.root.join("registry/departures");
+    assert!(
+        fs::read_dir(&departures)
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+            == 0,
+        "a departure marker outlived the replace"
+    );
+    assert!(typed(&fixture).iter().any(|text| text.contains("New work")));
+}
+
+#[test]
+fn a_replace_settles_a_standing_debt_before_anything_is_typed() {
+    // A switch or replace fences the debt shortcut out of its own
+    // revive, since its restart journal has to let that revive
+    // through. A standing debt therefore used to surface only after
+    // `/exit`, beside a bare shell, with the target already saved
+    // over the edge the amendment would have rejudged.
+    let fixture = finished_muse("mu-worker");
+    let manager = fixture.manager();
+    let before = manager.load("mu-worker").unwrap();
+    let template = coordination_record(&fixture, "mu-worker");
+    for name in ["coord", "lead"] {
+        put_coordination_record(&fixture, &template, name);
+    }
+    manager
+        .coordinator_set_in("coord", &fixture.root.join("none"))
+        .unwrap();
+    let under_lead = coordination_edge(&fixture, "lead", "lead-generation");
+    edit_coordination_record(&fixture, "mu-worker", |d| d["managed_by"] = under_lead);
+    owe_revive_debt(&fixture, "mu-worker", &before.token);
+    // The manager won't decode, so the amendment can't exclude it
+    // and the debt stays standing. That refusal belongs here, with
+    // the harness still running.
+    let lead = agent_queue::registry::directory(&fixture.root.join("registry"), "lead")
+        .unwrap()
+        .join("agent.json");
+    fs::write(&lead, "{not json").unwrap();
+    fs::set_permissions(&lead, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let error = manager
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("revive debt"), "{error}");
+    assert!(error.contains("exited nothing"), "{error}");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "the session exited beside a standing debt"
+    );
+    assert_eq!(manager.load("mu-worker").unwrap().token, before.token);
+    assert!(
+        fixture
+            .root
+            .join("registry/.revive-debts")
+            .join(format!("{}.json", before.token))
+            .exists(),
+        "the debt stands for a rerun"
+    );
+
+    // A debt that can settle does, and the replace plans from the
+    // record the amendment rewrote rather than the stale copy.
+    put_coordination_record(&fixture, &template, "lead");
+    grant_coordination_record(&fixture, "lead");
+    let under_coord = coordination_edge(&fixture, "coord", "coord-generation");
+    edit_coordination_record(&fixture, "lead", |d| d["managed_by"] = under_coord);
+    let result = manager
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert!(
+        !fixture
+            .root
+            .join("registry/.revive-debts")
+            .join(format!("{}.json", before.token))
+            .exists(),
+        "the standing debt settled first"
+    );
+    assert_eq!(
+        coordination_record(&fixture, "mu-worker")["managed_by"]["agent"],
+        "lead"
+    );
 }
 
 #[test]
@@ -3845,4 +4411,201 @@ fn a_replace_journal_write_never_becomes_a_stub() {
     let doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(doc["replace"]["brief"], "the brief", "{doc}");
     assert_eq!(doc["replace"]["arrivals_cancelled"][0], "arrival-1");
+}
+
+fn standing_replace(fixture: &Fixture, token: &str, name: &str, new: &str, phase: &str) -> PathBuf {
+    let restarts = fixture.root.join("registry/.restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    let path = restarts.join(format!("{token}.json"));
+    agent::atomic_json(
+        &path,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": name, "token": token,
+            "session": "fresh", "phase": phase,
+            "harness_switch": {"from": "muse", "harness": "muse", "profile": null, "session": "fresh"},
+            "replace": {"new_name": new, "brief": "b", "digest": "d"},
+        }),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn a_replace_claim_refuses_what_took_its_new_name_during_the_lock_wait() {
+    // Only the claim locks the new name, so a registered waiter
+    // proves the unlocked entry checks already passed. The change
+    // is a plain file write, never a manager call, because the
+    // claim holds chat-binding here.
+    for (kind, needle) in [
+        (
+            "stranger",
+            "agent 'mu-parser' has an interrupted replace in its planned phase",
+        ),
+        ("record", "agent 'mu-parser' is already registered"),
+    ] {
+        let fixture = finished_muse("mu-worker");
+        let manager = fixture.manager();
+        let before = manager.load("mu-worker").unwrap();
+        let template = coordination_record(&fixture, "mu-worker");
+        let mut options = replace_options("New work");
+        options.new_name = Some("mu-parser".to_owned());
+        let holder = manager.lock_exact("mu-parser").unwrap();
+        let error = during_lock_wait(
+            &fixture,
+            holder,
+            "mu-parser",
+            || match kind {
+                "stranger" => {
+                    standing_replace(
+                        &fixture,
+                        "other-generation",
+                        "other",
+                        "mu-parser",
+                        "planned",
+                    );
+                }
+                _ => {
+                    put_coordination_record(&fixture, &template, "mu-parser");
+                }
+            },
+            || {
+                let _processes = super::pretend_processes(Vec::new());
+                manager
+                    .replace("mu-worker", &options)
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains(needle), "{kind}: {error}");
+        assert!(
+            !fixture
+                .root
+                .join(format!("registry/.restarts/{}.json", before.token))
+                .exists(),
+            "{kind}: a refused claim wrote its planned journal"
+        );
+        assert_eq!(
+            manager.load("mu-worker").unwrap().token,
+            before.token,
+            "{kind}"
+        );
+        assert!(
+            !fixture
+                .client
+                .runs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|run| run == "/exit"),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn a_departure_refuses_a_fresh_replace_and_a_severing_rerun_owns_its_marker() {
+    use crate::subagents::coordination::{read_departures, write_departure};
+    let fixture = finished_muse("mu-worker");
+    let manager = fixture.manager();
+    let before = manager.load("mu-worker").unwrap();
+    write_departure(&fixture.root.join("registry"), "mu-worker", &before.token).unwrap();
+    let error = manager
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the replace refused") && error.contains("departing"),
+        "{error}"
+    );
+    assert!(!fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", before.token))
+        .exists());
+    assert!(!fixture
+        .client
+        .runs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|run| run == "/exit"));
+
+    // The relaunch fails readiness once, so the marker beside the
+    // exited journal can only be this operation's own.
+    let fixture = finished_muse("mu-worker");
+    let manager = fixture.manager();
+    let before = manager.load("mu-worker").unwrap();
+    fixture
+        .client
+        .fail_ready_once
+        .store(true, Ordering::Relaxed);
+    let options = replace_options("New work");
+    assert!(manager.replace("mu-worker", &options).is_err());
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", before.token));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&journal).unwrap()).unwrap()["phase"],
+        "exited"
+    );
+    assert_eq!(
+        read_departures(&fixture.root.join("registry"))
+            .markers
+            .len(),
+        1
+    );
+    assert!(fixture
+        .root
+        .join(format!("registry/.revives/{}.json", before.token))
+        .exists());
+    let result = manager.replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_ne!(manager.load("mu-worker").unwrap().token, before.token);
+    assert!(read_departures(&fixture.root.join("registry"))
+        .markers
+        .is_empty());
+}
+
+#[test]
+fn a_replace_rename_refuses_a_second_journal_beside_its_own() {
+    let fixture = finished_muse("mu-worker");
+    let manager = fixture.manager();
+    let record = manager.load("mu-worker").unwrap();
+    let own = standing_replace(&fixture, &record.token, "mu-worker", "mu-parser", "handoff");
+    let second = standing_replace(
+        &fixture,
+        "other-generation",
+        "other",
+        "mu-parser",
+        "planned",
+    );
+    let error = manager
+        .rename_with_bindings_for_replace(
+            "mu-worker",
+            "mu-parser",
+            None,
+            RenameBindings::Refuse,
+            &[],
+            &own,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("rename refused")
+            && error.contains("agent 'mu-parser' has an interrupted replace"),
+        "{error}"
+    );
+    assert!(!fixture.root.join("registry/agents/mu-parser").exists());
+    assert_eq!(manager.load("mu-worker").unwrap().token, record.token);
+    fs::remove_file(&second).unwrap();
+    manager
+        .rename_with_bindings_for_replace(
+            "mu-worker",
+            "mu-parser",
+            None,
+            RenameBindings::Refuse,
+            &[],
+            &own,
+        )
+        .unwrap();
+    assert_eq!(manager.load("mu-parser").unwrap().token, record.token);
 }

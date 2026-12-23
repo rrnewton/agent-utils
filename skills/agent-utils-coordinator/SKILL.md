@@ -157,18 +157,69 @@ optimisation inside that contract. Every difference is named here:
 
 `direct_report_cap` in `REGISTRY/settings.json` caps one manager's live effective direct
 reports in both editions (#3015 agentctl-direct-report-cap): default 8, 0 off, a warning at 6
-or more. Only resolved in-registry edges count (#3103
-direct-report-unowned), so another team's lanes in a shared registry are not your span — and
-an unrecorded edge hides your own, so record the manager for lanes you own. A success warns
+or more. A resolved in-registry edge, a deliberate-unowned marker, and an overdue park count
+(#3103 direct-report-unowned), so Rust's `--no-edges` routes and a `manage --clear` of a
+resolved edge don't relieve your span, and a clear into a full root refuses. Another team's
+lanes in a shared registry still aren't your span, and a lane with neither an edge nor a marker
+hides your own load just as thoroughly — a lane that was already standing, a Python adopt, and a
+Rust lane whose caller couldn't be proved — so record the manager for lanes you own. Every Python
+start stamps the marker, though, since it records no edge, and a coordinated lane refuses a
+Python stop, revive, or restart with the Rust command named, so neither edition strands a span. Counting reads the
+role-effective tree in both editions, so a nominal manager relieves nobody's span: management
+beyond the helpers an agent created itself is a granted role, and an assigned edge nobody
+authorized rolls the lane up to the nearest manager who is real. A success warns
 when at least three live tree children hang under you without counting (#3129), so that hidden
-load has a signal even though the cap won't refuse for it. Replacing a coordinator no longer
-hides it either: every set, handover, and health turnover rewires the old generation's reports
-first. For reports an earlier replacement already stranded, run `agentctl coordinator
+load has a signal even though the cap won't refuse for it. The warning names the kinds in that
+gap — free-floating, stale-token, other-registry, and unexpired-parked lanes — and an unexpired
+park needs no manager recorded. Placement isn't proof, either: the tree hangs a free lane under
+you for display, but `--to-children` and a team restart read proved reports, so they can't reach
+another team's lanes, and neither takes a parked lane. Replacing a coordinator no longer
+hides it either: every set, handover, and health turnover rewires the reports a standing edge or
+a departure marker still proves were the old generation's, first. Don't read that as every
+report, though. A departing coordinator whose recorded edge rolls its span to an eligible
+granted ancestor leaves the span with that ancestor, since its stop had a real manager to hand
+it to, and a report a journal or its own departure pins rides in `skipped` until completion
+rejudges it. For reports an earlier replacement already stranded, run `agentctl coordinator
 repair-reports` to audit without writing, then the `--apply` command it prints; it claims only
 edges naming that coordinator and this registry with a token no readable record answers to, and
-`--apply` refuses while a record stands unreadable, because that record might answer to one. There is no per-start bypass: retire a report, split the team, or deliberately
-change the setting. The cap is code; the pacing below is guidance, and it binds before the cap
+`--apply` refuses while a record stands unreadable, because that record might answer to one. There is no per-start bypass: park or retire a finished report, split the team, or deliberately
+change the setting. Parking and retiring come first, since a span full of finished work doesn't
+need a sub-coordinator at all. The cap is code; the pacing below is guidance, and it binds before the cap
 forces anything.
+
+**A finished worker never holds reports.** That's an invariant the tooling enforces, not a
+tidiness preference. A verdict, a dead harness, a stop, and a departure all rehome the reports
+the transaction may rewrite to the nearest authorized ancestor, and the derivation is the
+backstop, so a finished or parked lane takes no notices for anybody. One scan of every queue
+phase judges the stamp — claimed work a cancel couldn't recall and a failed filing typing may
+have reached included — and the watcher looks again just before stamping. Work typed at the
+pane before that read defers it, while work typed between the read and the locks can still take
+a stamp a later pass clears without bringing the span back. The pin lives in the record save, so a record a revive, rename, or restart
+journal or a departure holds keeps its exact bytes until completion rejudges it, creation under
+a name a journal reserves refuses, adopt beside a malformed departure marker refuses in both
+editions, and so does stopping or renaming the lane a journal holds. `resume` beside a handoff
+journal alone may clear the pause, because that handoff owes its notice to the paused lane;
+pausing again still refuses. Finish the journal the refusal names rather than working around it. Clearing a finished stamp
+doesn't bring the old span back, which means a coordinator who wants a lane managing again really
+does send it work first, through the Rust edition, and delegate after; work Python queues leaves
+the stamp for a watcher pass to prove away. Parking is where finished lanes go in the meantime:
+`agentctl park NAME... --reason TEXT --review-in DAYS` puts them on your own list with a date by
+which somebody looks again, so they spend no span until the review passes and your parked review
+arrives as one digest rather than a notice at a time.
+
+- Never give a slice worker finished seats to relieve your cap, and never brief a manager not to
+  contact its reports. A grant carries a charter agentctl generates, the charter goes last and
+  says it wins, and a brief can add scope and cadence without subtracting duties. If the work
+  isn't real management, park the lanes; if it is, delegate properly and read the manager's
+  summaries instead of working around your own tree with skip-level briefs.
+- A manager who can't do the job runs `agentctl manager decline` rather than refusing in prose.
+  Decline and revoke stick until a fresh grant, and the span rolls up to you, which is the
+  signal to grant somebody else or park what finished.
+- At upgrade, run `agentctl org audit` and grant the real lieutenants before restarting the
+  watcher on the new build. Assigned edges from before manager roles read as unclassified
+  because a program can't tell a lieutenant from a worker holding finished seats, and one
+  watcher pass over an unaudited registry routes a whole team's routine notices up to whoever
+  holds the spans now. The audit prints a remedy per finding, so work it like a queue.
 
 - **Skip.** Start nothing new at the cap, or while three or more finished direct reports are
   unretired. Review, land, or retire first. A notice digest is a work list: each line is acted
@@ -245,9 +296,10 @@ to get around the gate.
 ## Coordinator handover
 
 When a new root should sit above you while you keep your team, use
-`agentctl org move --root NEW --dry-run` first and then the real move; it
-pins implicit reports where they already looked, reads the registry back,
-and warns about restore.json instead of editing it. The steps below are
+`agentctl org move --root NEW --dry-run` first and then the real move; you
+keep only the span your authorized edges prove, lanes nobody proved stay
+unclaimed and display under the new root, and the move reads the registry
+back and warns about restore.json instead of editing it. The steps below are
 for retiring a coordinator.
 
 When you (the coordinator) are being replaced, or you replace another coordinator on a host, inter-team messages follow the registry's designated coordinator only through declarations that name the registry. Hand over in this order, and do not skip ahead:

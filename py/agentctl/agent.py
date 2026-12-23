@@ -22,7 +22,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace as _dataclass_replace
 
-from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient
+from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, herdr_error_code
 from agentctl.errors import (
     AgentDeliveryError,
     AgentPending,
@@ -151,6 +151,27 @@ class _ArtifactTooLarge(AgentDeliveryError):
 
 
 _MESSAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
+
+#: What kind of prompt a producer queued, stamped at enqueue as
+#: `send_kind` so work and notices aren't told apart by guessing at
+#: message IDs. The set is the shared queue schema's, in its order;
+#: cloud is a transport, never a kind. Only a producer inside this
+#: package names one: the public wrappers are ordinary, so nothing
+#: a caller passes can claim to be a brief, a goal, or a notice.
+SEND_KINDS = (
+    "ordinary", "watcher-notice", "restore", "charter", "raw",
+    "status-request", "recovery-continue", "restart-notice", "handoff",
+    "brief", "goal", "bridge-notice", "owner-prompt",
+)
+
+
+def _validated_send_kind(send_kind: str) -> str:
+    if send_kind not in SEND_KINDS:
+        raise AgentDeliveryError(
+            f"unknown send_kind {send_kind!r}: a producer names one of "
+            f"{', '.join(SEND_KINDS)}")
+    return send_kind
+
 _U64_MAX = (1 << 64) - 1
 # Bound diagnostic text before JSON escaping. ASCII control characters can require
 # six serialized bytes per UTF-8 byte, which the reservation envelopes include.
@@ -262,6 +283,9 @@ def queue_artifact_reservation_bytes(text: str, *, message_id: str) -> int:
     initial: dict[str, object] = {
         "id": message_id, "text": text,
         "queued_at": _LONGEST_JSON_FLOAT, "delivery_attempts": 0,
+        # The longest kind the schema names, so the bound covers the
+        # stamp whatever producer queues the prompt.
+        "send_kind": max(SEND_KINDS, key=len),
     }
     return len(_json_text(initial).encode("utf-8")) + QUEUE_UPDATE_MAX_BYTES
 
@@ -354,6 +378,13 @@ def probe_timeout_message(timeout: float) -> str:
     return f"probe timed out after {round(timeout * 1000)}ms"
 
 
+#: Herdr codes for a target that no longer exists, as the Rust
+#: client's one spelling judges them.
+_MISSING_TARGET_CODES = frozenset({
+    "workspace_not_found", "tab_not_found", "pane_not_found",
+})
+
+
 def resolve_target(client: HerdrClient, target: Target, *, deadline: float | None = None, timeout: float | None = None) -> AgentPaneInfo:
     """Resolve by stable session when supplied, then revalidate every asserted field."""
     if not (target.pane_id or target.session_value):
@@ -370,7 +401,23 @@ def resolve_target(client: HerdrClient, target: Target, *, deadline: float | Non
         for pane in client.panes():
             if bound is not None and time.monotonic() >= bound[0]:
                 raise AgentDeliveryError(probe_timeout_message(bound[1]))
-            info = client.pane_info(pane.pane_id)
+            try:
+                info = client.pane_info(pane.pane_id)
+            except HerdrUnavailable as exc:
+                # A pane that closed between the listing and its read
+                # isn't a live match and can't be a duplicate either,
+                # so the scan passes it by, as the session-bind scan
+                # does. The asserted pane keeps its refusal, since
+                # that one is the target's own absence rather than a
+                # neighbour's; a session-only target asserts none, so
+                # every missing pane is skipped and finding nothing
+                # stays the conservative answer below. Any other
+                # failure still ends the scan, because a pane nobody
+                # could read might be reporting this session.
+                if (pane.pane_id != asserted_pane_id
+                        and herdr_error_code(str(exc)) in _MISSING_TARGET_CODES):
+                    continue
+                raise
             # A pane that reports no session can still be the target when its
             # foreground harness argv resumes the session (#947); a reported
             # session stays authoritative and is never overridden by argv.
@@ -1563,11 +1610,29 @@ def enqueue(
 
     The limit is checked before creating a temporary file. None leaves sizes and
     diagnostics unrestricted. Use ``queue_artifact_reservation_bytes`` to allow
-    for subsequent delivery updates as well as this initial write.
+    for subsequent delivery updates as well as this initial write. The prompt
+    is ordinary: a producer sending anything else calls the private
+    ``_enqueue_kind``, so nothing inherits a kind by silence.
     """
+    return _enqueue_kind(
+        root, text, send_kind="ordinary", message_id=message_id,
+        max_artifact_bytes=max_artifact_bytes, atomic_policy=atomic_policy,
+        recipient_agent=recipient_agent, recipient_token=recipient_token,
+        sender_agent=sender_agent)
+
+
+def _enqueue_kind(
+    root: str, text: str, *, send_kind: str, message_id: str | None = None,
+    max_artifact_bytes: int | None = None,
+    atomic_policy: AtomicWritePolicy | None = None,
+    recipient_agent: str | None = None, recipient_token: str | None = None,
+    sender_agent: str | None = None,
+) -> str:
+    """`enqueue` for a prompt an internal producer has classified."""
     with atomic_write_policy(atomic_policy):
         return _enqueue(
-            root, text, message_id=message_id, serialize=True, max_artifact_bytes=max_artifact_bytes,
+            root, text, message_id=message_id, serialize=True,
+            send_kind=send_kind, max_artifact_bytes=max_artifact_bytes,
             recipient_agent=recipient_agent, recipient_token=recipient_token,
             sender_agent=sender_agent,
         )
@@ -1634,6 +1699,7 @@ def queue_only(
         identifier = _enqueue(
             root, text, message_id=message_id,
             serialize=message_id is not None or supersede_key is not None,
+            send_kind="ordinary",
             max_artifact_bytes=max_artifact_bytes,
             recipient_agent=recipient_agent, recipient_token=recipient_token,
             sender_agent=sender_agent,
@@ -1730,6 +1796,7 @@ def _enqueue(
     *,
     message_id: str | None,
     serialize: bool,
+    send_kind: str,
     supersede_key: str | None = None,
     superseded_out: list[str] | None = None,
     max_artifact_bytes: int | None = None,
@@ -1739,7 +1806,7 @@ def _enqueue(
 ) -> str:
     identifier, superseded = _enqueue_outcome(
         root, text, message_id=message_id, serialize=serialize,
-        supersede_key=supersede_key,
+        send_kind=send_kind, supersede_key=supersede_key,
         max_artifact_bytes=max_artifact_bytes,
         deadline_end=deadline_end,
         recipient_agent=recipient_agent, recipient_token=recipient_token,
@@ -1756,12 +1823,16 @@ def _enqueue_outcome(
     *,
     message_id: str | None,
     serialize: bool,
+    send_kind: str,
     supersede_key: str | None = None,
     max_artifact_bytes: int | None = None,
     deadline_end: float | None = None,
     recipient_agent: str | None = None, recipient_token: str | None = None,
     sender_agent: str | None = None,
 ) -> tuple[str, list[str]]:
+    # The one choke point every queue document this module writes
+    # passes: the kind is validated before anything is created.
+    send_kind = _validated_send_kind(send_kind)
     max_artifact_bytes = _effective_artifact_limit(max_artifact_bytes)
     if not text:
         raise AgentDeliveryError("message must not be empty")
@@ -1802,6 +1873,7 @@ def _enqueue_outcome(
             "text": text,
             "queued_at": time.time(),
             "delivery_attempts": 0,
+            "send_kind": send_kind,
         }
         if supersede_key is not None:
             document["supersede_key"] = supersede_key
@@ -5018,7 +5090,18 @@ def send(
     client: HerdrClient, target: Target, root: str, text: str, *, message_id: str | None = None,
     **kwargs: object,
 ) -> QueueResult:
-    """Durably enqueue one prompt, drain its bound FIFO, and return confirmed delivery."""
+    """Durably enqueue one ordinary prompt, drain its bound FIFO, and return confirmed delivery."""
+    return _send_kind(client, target, root, text, send_kind="ordinary",
+                      message_id=message_id, **kwargs)
+
+
+def _send_kind(
+    client: HerdrClient, target: Target, root: str, text: str, *, send_kind: str,
+    message_id: str | None = None, **kwargs: object,
+) -> QueueResult:
+    """`send` for a prompt an internal producer has classified. A
+    `send_kind` smuggled in `kwargs` collides with the explicit one
+    and refuses, so callers of the public wrappers can't forge one."""
     supersede_key = kwargs.pop("supersede_key", None)
     if supersede_key is not None and not isinstance(supersede_key, str):
         raise AgentDeliveryError("supersede_key must be a string or None")
@@ -5027,13 +5110,13 @@ def send(
         raise AgentDeliveryError("atomic_policy must be an AtomicWritePolicy or None")
     with atomic_write_policy(atomic_policy):
         return _send(client, target, root, text, message_id=message_id,
-                     supersede_key=supersede_key,
+                     send_kind=send_kind, supersede_key=supersede_key,
                      atomic_policy=_ACTIVE_ATOMIC_POLICY.get(), **kwargs)
 
 
 def _send(
     client: HerdrClient, target: Target, root: str, text: str, *, message_id: str | None,
-    supersede_key: str | None = None,
+    send_kind: str, supersede_key: str | None = None,
     atomic_policy: AtomicWritePolicy | None, **kwargs: object,
 ) -> QueueResult:
 
@@ -5087,6 +5170,7 @@ def _send(
         identifier = _enqueue(
             root, text, message_id=message_id,
             serialize=message_id is not None or supersede_key is not None,
+            send_kind=send_kind,
             max_artifact_bytes=max_artifact_bytes,
             deadline_end=deadline_end,
             recipient_agent=recipient_agent, recipient_token=recipient_token,  # type: ignore[arg-type]

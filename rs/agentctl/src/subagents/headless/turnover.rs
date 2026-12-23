@@ -1409,6 +1409,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if enqueues {
             headless_sender()?;
         }
+        // Past `--abort`, which writes no record and stays the
+        // remedy for a turnover beside a pin. Every other phase
+        // stops the wrapper, switches the session, or queues a
+        // handoff before its record saves, and the turnover's own
+        // journal isn't one of the pins this check reads, so a
+        // restart journal or a departure refuses the whole
+        // turnover with its journal left intact.
+        self.refuse_pinned_record("turnover", &record)?;
         if record.lifecycle != "running" {
             return Err(fail(format!(
                 "agent {name:?} is {}; nothing to turn over",
@@ -1769,6 +1777,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         None,
                         false,
                         None,
+                        // Asking for a handoff is a status request, not
+                        // the handoff prompt the fresh session gets.
+                        SendKind::StatusRequest,
                     )?;
                 }
                 let _ = self.wake(name);
@@ -2086,7 +2097,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     None,
                     false,
                     None,
+                    SendKind::Handoff,
                 )?;
+                // New work for the fresh session, newly queued under
+                // the lifecycle lock this function holds. The record
+                // reloads below, so the marker write can't resurrect
+                // a stamp cleared here.
+                self.clear_finished_for_new_work(&record, SendKind::Handoff);
             }
             Presence::State(
                 agent_queue::queue::MessageState::Pending

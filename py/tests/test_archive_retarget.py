@@ -130,7 +130,9 @@ def test_archive_notice_names_each_outcome_without_inviting_a_resend(tmp_path: P
 
     notices = list((lead / "queue" / "inbox").glob("*.json"))
     assert len(notices) == 1
-    text = json.loads(notices[0].read_text())["text"]
+    notice = json.loads(notices[0].read_text())
+    assert notice["send_kind"] == "bridge-notice"
+    text = notice["text"]
     assert "[possibly_submitted] raw-flag" in text
     assert "[stranded-archived] plain" in text
     assert "possibly_submitted may have been delivered; do not re-send it under a new id" in text

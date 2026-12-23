@@ -168,7 +168,9 @@ PINS: tuple[Pin, ...] = (
         code=(
             Site(
                 "rs/agentctl/src/agent.rs",
-                r"(?s)impl Default for DrainOptions \{.{0,200}?"
+                # Production has no Default: of_kind is the one
+                # constructor, and the test-only Default delegates to it.
+                r"(?s)pub fn of_kind\(kind: SendKind\) -> Self \{.{0,200}?"
                 r"ready_timeout: Duration::from_secs\((?P<value>[\d_]+)\)",
                 "the Rust delivery default",
             ),

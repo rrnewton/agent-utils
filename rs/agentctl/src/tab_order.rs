@@ -244,17 +244,17 @@ pub fn unmanaged_key(label: &str) -> OrderKey {
     }
 }
 
-/// Direct and transitive report counts of one agent in the `managed_by`
-/// tree.
+/// Direct and transitive nesting counts of one agent in the
+/// role-effective tree, fallback placement included.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReportCounts {
-    /// Agents whose resolved `managed_by` parent is this agent.
+    /// Agents the tree hangs directly under this agent.
     pub direct: usize,
     /// All descendants in the tree (each counted once, even in a cycle).
     pub transitive: usize,
 }
 
-/// Report counts for every name in `parents` (child -> resolved parent),
+/// Nesting counts for every name in `parents` (child -> effective parent),
 /// plus every parent named there. Cycle-safe: a depth-first walk with a
 /// visited set counts each descendant once and never hangs, and a
 /// self-edge is ignored.
@@ -305,7 +305,7 @@ pub struct OrderFacts {
     /// Agents with an explicit liaison mark (record or profile role
     /// `liaison`, or a liaison profile).
     pub liaison_marked: BTreeSet<String>,
-    /// Child -> resolved parent in the live `managed_by` tree.
+    /// Child -> effective parent, every lifecycle, fallback included.
     pub parents: BTreeMap<String, String>,
     /// Workers with a live chat thread binding (see
     /// [`thread_pinned_agents`]).

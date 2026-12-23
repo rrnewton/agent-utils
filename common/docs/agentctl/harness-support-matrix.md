@@ -1908,6 +1908,63 @@ notices withdrawn in the watch state directory, is harness-neutral
 watcher state the same way: it records the digest above and changes no
 cell.
 
+Manager roles, parking, and the role-effective tree are harness-neutral
+registry code, so they change no cell above by themselves. The finished
+stamp that rehomes a finished manager's reports follows this row's
+episode coverage only where the evidence is proof, which is where the
+cells do diverge (`verdict_is_stamp_proof` in
+`rs/agentctl/src/agent_watch.rs`). A headless verdict comes from the
+wrapper's own event log, so it stands on its own. A screen verdict has to
+have been read through the reply structure, and it needs a recognised
+adapter beside that: one reply row anywhere on the screen is exactly what
+keeps `verdict_line` out of its fallback, which takes any marker near the
+bottom, tool output and a prompt echoing `DONE:` included. Claude Code,
+Codex, and Muse therefore stamp on a verdict their reply rows vouch for,
+while the same harness with its reply scrolled away or never rendered
+doesn't stamp at all — the fallback marker isn't proof whoever drew the
+screen, and a transcript naming a turn doesn't put that marker in the
+turn's prose. An unknown TUI has no transcript and no reply bullets of its
+own, so its screen marker still makes the episode and the notice and never
+stamps; a due dead episode is the only thing that stamps it. Pi and
+Antigravity draw no reply bullet their adapters know, so an interactive
+verdict there normally takes the same unproved path, while their headless
+event logs stamp like any other headless lane.
+
+A due dead episode stamps in every local cell, with two qualifications
+that don't diverge by harness. A pass that couldn't tell a down terminal
+server from a dead team stamps no death at all, and work that crossed the
+delivery barrier after the pass's own clock cancels a dead stamp, since
+that harness either came back or was never gone. One queue scan places
+every document in its phase for that judgement, claimed and failed filings
+included, and it doesn't diverge by harness either: a cancelled claim may
+already be typing in every local cell, and an acknowledgement deadline
+files running work as failed in each of them. Real work waiting, claimed,
+or placed after the verdict's turn cancels a verdict stamp, judged under
+the queue's delivery lock, while a re-observation just before the stamp
+catches earlier work typed at the pane where the cell offers a screen or an
+event log to read again; work typed between that read and the stamp write
+can still take a stamp, since no lock there excludes terminal input. The notice accounting that keeps a stamp through a
+lane's own mail does diverge a little: a headless lane's wrapper is its
+only delivery path, so a processed notice there is one the harness started,
+where an interactive lane needs each turn explained by its own delivery and
+a screen-only lane, with no transcript tail to bound anything with, gets no
+notice-only rule at all and clears instead. A digest queued during one
+digest turn and run as the next can alarm the same way, because the
+accounting can't tell it from a typed turn a digest queued behind. A cloud lane gets no episode at all, so its finish
+is unproved until somebody stops it. `org audit` says that plainly rather
+than implying coverage the probe doesn't have. Routing follows the same
+tree in every cell, recovery, direct, and held-queue sender notices included, and parking holds routine notices for the review
+in every cell while a blocked prompt, a blocked verdict, and a dead
+harness never wait. Two watcher guards sit beside the stamp: a headless
+lane whose wrapper hasn't delivered ordinary work raises its own stalled
+notice beside a standing verdict, and a pass that can't rebuild the
+control view after stamping flushes no notice by its pre-stamp recipients,
+in the quick check or the rest either, until a later pass reads the tree.
+
+The row's cells above still stand as written for notices. An unknown TUI's
+screen verdict is partial coverage for the episode, exactly as its cell
+says; only the stamp asks for more evidence than the notice does.
+
 ### Lifecycle-lock ranks (#2834)
 
 Harness-neutral manager code, so no cell diverges by harness
@@ -2917,11 +2974,16 @@ differential lockstep for the interactive core, but it is not identical:
   here reads a screen. The `!who` chart places every lane by the
   control tree in this edition
   alone (#3127): the designated coordinator roots it, a lane whose
-  manager edge does not resolve hangs under the coordinator, a
-  disconnected cycle keeps its header, and no legend line stands
+  manager edge does not resolve hangs under the coordinator, an
+  authorized cycle nests from the member the derivation cut it
+  at with no header of its own, a nominal one finds nobody, and
+  no legend line stands
   above the chart. The chart holds the current agent's subtree alone
   (#3197) — a bound thread's agent, else the channel's own — with
-  its footnotes as their own paragraph. Chart placement reads
+  its footnotes as their own paragraph. A chart line carries
+  `· departing` and then `· finished (KIND)` where those stand,
+  and the detail view says `- finished: KIND`; neither reads a
+  screen, so neither moves a cell. Chart placement reads
   registry records rather than a harness screen, so no harness cell moves. The
   bind guard's chat commands (`adv chat open-thread` restriction, `adv chat
   bindings`, `adv chat unbind`, token routing at admission; #2839

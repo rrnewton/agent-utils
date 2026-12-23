@@ -1,10 +1,13 @@
 //! Who controls whom in one registry: the registry's coordinator designation, and each agent's
 //! `created_by` and `managed_by` edges.
 //!
-//! Control is a tree. The designated coordinator is its root; an agent whose `managed_by` names
-//! another live agent of the registry hangs under it, at any depth, so a lieutenant that manages
-//! its own workers is an ordinary interior node. An agent with no usable `managed_by` hangs
-//! under the root. `created_by` is provenance only and never decides control.
+//! Control is one role-effective tree, and every consumer reads it rather than
+//! re-deriving anything. The designated coordinator is its root and needs no grant; a creation
+//! edge authorizes exactly the helper it created; every other real manager holds a current
+//! explicit grant. A recorded edge nobody authorized reads as unclassified, and that lane rolls
+//! up to the nearest manager who is real, so notices, the cap, display, and tab order can't
+//! believe a nominal manager in different places. Parking puts a lane on the coordinator's
+//! dated list, and a finished, departing, parked, declined, or revoked manager holds nothing.
 //!
 //! Edges name an agent generation by token, not by name: a renamed agent keeps its token, and a
 //! revived one lists its earlier tokens in `former_tokens`, so an edge survives both. A token no
@@ -15,13 +18,14 @@ use std::os::unix::ffi::OsStrExt;
 
 use agent_queue::identity::Ancestry;
 
+use super::coordination::{Departures, Finished, ManagerRole, Parked, Unowned};
 use super::*;
 
 /// The registry file holding the coordinator designation.
 pub(crate) const DESIGNATION_FILE: &str = "coordinator.json";
 /// Schema of [`DESIGNATION_FILE`].
 pub(crate) const DESIGNATION_SCHEMA: &str = "agentctl-coordinator/v1";
-const DESIGNATION_LOCK: &str = ".coordinator.lock";
+pub(super) const DESIGNATION_LOCK: &str = ".coordinator.lock";
 pub(crate) const CREATED_BY: &str = "created_by";
 pub(crate) const MANAGED_BY: &str = "managed_by";
 /// Record key for the explicit pinned (persistent lane) flag (#917 chat-bang-commands).
@@ -114,8 +118,69 @@ const FORMER_TOKENS_MAX: usize = 32;
 pub(crate) const PROOF_ANCESTRY: &str = "harness-ancestry";
 /// The edge was named explicitly with `agentctl manage NAME --by MANAGER`.
 pub(crate) const PROOF_ASSIGNED: &str = "assigned";
-/// Deepest `managed_by` chain followed before a chain is treated as a cycle.
-const MAX_DEPTH: usize = 64;
+/// Why one record's exact bytes belong to another route right now.
+///
+/// A pending revive, rename, or restart journal pins the record by
+/// digest, so a rewrite makes completion refuse bytes it can no
+/// longer prove. A departure marker likewise leaves the record to
+/// the stop route that prepared it. Tree transactions that sweep a
+/// span skip such a lane with a named warning, because the rest of
+/// the span can still move safely; a command whose named subject
+/// or target is pinned refuses whole instead, since doing only
+/// part of what the caller named would read as success.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RecordPin {
+    Journal,
+    Departure,
+}
+
+impl RecordPin {
+    /// The pin on `name`, when one stands. Callers pass the journal
+    /// names and the departing flag from the snapshot they already
+    /// judged, so the guard can't disagree with the plan beside it.
+    pub(super) fn of(name: &str, departing: bool, journals: &BTreeSet<String>) -> Option<Self> {
+        if journals.contains(name) {
+            Some(Self::Journal)
+        } else if departing {
+            Some(Self::Departure)
+        } else {
+            None
+        }
+    }
+
+    /// The warning a sweeping rewrite carries for a lane it left
+    /// alone, in `plan_rehome`'s shape.
+    pub(super) fn skipped_warning(self, name: &str) -> String {
+        match self {
+            Self::Journal => format!(
+                "direct reports: {name:?} carries a pending revive, rename, or restart \
+                 journal, so it wasn't rewritten; the journal pins its record bytes, and \
+                 completion rejudges the carried edge when it resumes"
+            ),
+            Self::Departure => format!(
+                "direct reports: {name:?} is departing, so it wasn't rewritten; a stop \
+                 route pinned its exact record bytes, and the lane can move once the \
+                 departure settles"
+            ),
+        }
+    }
+
+    /// The refusal for a command that named this record itself.
+    pub(super) fn refusal(self, what: &str, name: &str) -> AgentError {
+        match self {
+            Self::Journal => refused(format!(
+                "{what} refused: {name:?} carries a pending revive, rename, or restart \
+                 journal, which pins its exact record bytes; finish that journal first, \
+                 because rewriting the record would make completion refuse bytes it can \
+                 no longer prove; nothing was changed"
+            )),
+            Self::Departure => refused(format!(
+                "{what} refused: {name:?} is departing, so its record is the one a stop \
+                 route pinned; let the departure settle first; nothing was changed"
+            )),
+        }
+    }
+}
 
 /// The relay-proof view of one sender record (#2935), name and
 /// generation together, so a proof never has to look the name up again.
@@ -179,6 +244,7 @@ pub(super) struct StartEdges {
     /// a retained-agent remedy or post-launch delegate can name only
     /// the generation this start made.
     pub(super) created_token: Option<String>,
+    pub(super) edges_off: super::coordination::EdgesOff,
 }
 
 /// Why a start's management needs saying (#2996): detected ancestry and
@@ -739,10 +805,16 @@ pub(crate) fn team_declaration_flags(registry: &Path, teams_state: &Path) -> Vec
         );
     }
     let root_of = |agent: &str| {
+        // A seen set ends this walk, not a depth bound. A nominal
+        // chain has no reason to stop at an arbitrary length, while
+        // a cycle mustn't send the walk round for ever; it yields
+        // the last distinct name before the repeat, so the flag
+        // still names a deterministic lane.
         let mut current = agent.to_owned();
-        for _ in 0..MAX_DEPTH {
+        let mut seen = BTreeSet::from([current.clone()]);
+        loop {
             match records.get(&current).and_then(|(_, parent)| parent.clone()) {
-                Some(parent) if parent != current => current = parent,
+                Some(parent) if seen.insert(parent.clone()) => current = parent,
                 _ => break,
             }
         }
@@ -1396,6 +1468,21 @@ impl AgentRecord {
             let grant = grant.clone();
             self.set_field(super::org::TEAM_SPEAKER, Some(grant));
         }
+        // The role, park, and unowned marker are the agent's too,
+        // carried raw so a value a newer build wrote survives this
+        // one's revive. The finished stamp drops on purpose: a
+        // previous generation's turn proves nothing about this one.
+        for key in [
+            super::coordination::MANAGER_ROLE,
+            super::coordination::PARKED,
+            super::coordination::UNOWNED,
+        ] {
+            if let Some(value) = previous.field(key) {
+                let value = value.clone();
+                self.set_field(key, Some(value));
+            }
+        }
+        self.set_field(super::coordination::FINISHED, None);
     }
 
     /// Whether this record is the generation `token` names, or a revival of it.
@@ -1413,7 +1500,12 @@ impl AgentRecord {
     }
 }
 
-/// One agent as control decisions see it.
+/// One agent as control decisions see it. Role and parking stay
+/// orthogonal facts rather than one node class, because a parked
+/// manager is exactly the case one class can't say. Lifecycle and
+/// the finished stamp also stay apart from `reachable`, which the
+/// watcher overrides for one pass when a harness can't be reached:
+/// a lane nobody could probe this pass hasn't finished anything.
 #[derive(Clone, Debug)]
 pub(crate) struct ControlNode {
     /// Registered name.
@@ -1424,20 +1516,111 @@ pub(crate) struct ControlNode {
     pub(crate) former_tokens: Vec<String>,
     /// The agent's controller edge, if any.
     pub(crate) managed_by: Option<Edge>,
+    /// Whether a `managed_by` value stands but doesn't decode.
+    pub(crate) managed_by_malformed: bool,
+    /// The recorded creator, which a creation edge is judged by.
+    pub(crate) created_by: Option<Edge>,
+    /// Record lifecycle, raw.
+    pub(crate) lifecycle: String,
+    /// Decoded manager role; malformed or newer reads as absent.
+    pub(crate) manager_role: Option<ManagerRole>,
+    /// Decoded park; malformed or newer reads as absent.
+    pub(crate) parked: Option<Parked>,
+    /// Decoded deliberate-unowned marker.
+    pub(crate) unowned: Option<Unowned>,
+    /// Decoded finished stamp.
+    pub(crate) finished: Option<Finished>,
+    /// A departure marker names this node's current token exactly.
+    pub(crate) departing: bool,
+    /// The record says standing. Only record standing counts,
+    /// since a tree reader can't see a watcher flag.
+    pub(crate) standing: bool,
+    /// The snapshot instant parking expiry is judged at.
+    pub(crate) now: f64,
     /// Whether the agent can take a notice: its record says running or starting and its
     /// harness was reachable when last probed.
     pub(crate) reachable: bool,
 }
 
 impl ControlNode {
-    fn answers_to(&self, token: &str) -> bool {
+    pub(crate) fn answers_to(&self, token: &str) -> bool {
         self.token == token || self.former_tokens.iter().any(|former| former == token)
+    }
+
+    /// Running or starting on the record, whatever a probe said.
+    pub(crate) fn live(&self) -> bool {
+        matches!(self.lifecycle.as_str(), "running" | "starting")
+    }
+
+    /// A terminal lifecycle. An archived lane has no live record,
+    /// so no node carries that case.
+    pub(crate) fn terminal(&self) -> bool {
+        matches!(
+            self.lifecycle.as_str(),
+            "stopping" | "stopped" | "launch_failed"
+        )
+    }
+
+    /// Finished as the tree judges it. Designation wins over a
+    /// stamp, though never over a terminal lifecycle or departure.
+    pub(crate) fn finished_for(&self, designated: Option<&str>) -> bool {
+        self.terminal()
+            || (self.finished.is_some() && !self.standing && Some(self.name.as_str()) != designated)
+    }
+
+    pub(crate) fn park_overdue(&self) -> bool {
+        self.parked
+            .as_ref()
+            .is_some_and(|parked| self.now >= parked.review_at)
+    }
+
+    /// Why this lane can't hold reports, when it can't. Writers
+    /// print this by name; the derivation rolls its span up.
+    ///
+    /// Designation wins over a declined or revoked role as it wins
+    /// over a stamp, because a root that held nothing would leave
+    /// its rewired reports unclassified with no remedy: `manage
+    /// --by` would refuse it and `manager grant` refuses the
+    /// coordinator itself. The state stays on the record rather
+    /// than clearing, so a later root move finds a declined
+    /// previous coordinator still declined and makes it no
+    /// preservation grant. Departing, parked, and terminal still
+    /// hold nothing, root included.
+    pub(crate) fn holds_nothing(&self, designated: Option<&str>) -> Option<&'static str> {
+        if self.departing {
+            Some("departing")
+        } else if self.parked.is_some() {
+            Some("parked")
+        } else if self.finished_for(designated) {
+            Some("finished")
+        } else if Some(self.name.as_str()) == designated {
+            None
+        } else if self
+            .manager_role
+            .as_ref()
+            .is_some_and(|role| role.state == "declined")
+        {
+            Some("declined")
+        } else if self
+            .manager_role
+            .as_ref()
+            .is_some_and(|role| role.state == "revoked")
+        {
+            Some("revoked")
+        } else {
+            None
+        }
     }
 }
 
-/// Every record as a control node: its name, its tokens, and its
-/// well-formed `managed_by` edge.
-pub(super) fn control_nodes(records: &[AgentRecord]) -> Vec<ControlNode> {
+/// Every record as a control node at one snapshot instant, with
+/// the departure markers that snapshot read. A simulation and the
+/// tree it prints therefore judge parking expiry at the same time.
+pub(super) fn control_nodes_at(
+    records: &[AgentRecord],
+    departures: &Departures,
+    now: f64,
+) -> Vec<ControlNode> {
     records
         .iter()
         .map(|record| ControlNode {
@@ -1445,6 +1628,16 @@ pub(super) fn control_nodes(records: &[AgentRecord]) -> Vec<ControlNode> {
             token: record.token.clone(),
             former_tokens: record.former_tokens(),
             managed_by: record.edge(MANAGED_BY),
+            managed_by_malformed: record.edge_malformed(MANAGED_BY),
+            created_by: record.edge(CREATED_BY),
+            lifecycle: record.lifecycle.clone(),
+            manager_role: record.manager_role(),
+            parked: record.parked(),
+            unowned: record.unowned(),
+            finished: record.finished(),
+            departing: departures.names_current_token(&record.token),
+            standing: record.standing(),
+            now,
             reachable: matches!(record.lifecycle.as_str(), "running" | "starting"),
         })
         .collect()
@@ -1516,6 +1709,21 @@ pub(crate) struct ReadableAgent {
     pub(crate) pinned_explicit: Option<bool>,
     /// What the agent is for, when recorded.
     pub(crate) purpose: Option<String>,
+    /// Role-effective control note.
+    pub(crate) control: String,
+    /// A departure marker names this agent's current token exactly.
+    pub(crate) departing: bool,
+    /// Whether the lane spends a direct-report span, a fact about
+    /// the lane rather than about where display hung it.
+    pub(crate) counting: bool,
+    /// Recorded resolved manager, when the edge rolled up from one.
+    pub(crate) recorded_parent: Option<String>,
+    /// The finished stamp the record carries, when it carries a
+    /// well-formed one. A record fact rather than a tree claim, so
+    /// it stands even where malformed departure markers made this
+    /// view refuse its parents: those markers can't make a stamp
+    /// the record plainly carries go away.
+    pub(crate) finished: Option<Finished>,
 }
 
 /// A registry's control tree as a reader with no manager sees it:
@@ -1535,8 +1743,10 @@ pub(crate) struct RegistryTreeView {
     pub(crate) designation: Option<(String, String)>,
     /// Canonical registry path edges must name to resolve here.
     pub(crate) registry: PathBuf,
-    /// Child -> resolved parent in the live `managed_by` tree.
+    /// Child -> role-effective parent.
     pub(crate) parents: BTreeMap<String, String>,
+    /// Malformed departure markers, when this view couldn't trust them.
+    pub(crate) departure_error: Option<String>,
 }
 
 /// [`RegistryTreeView`] of `registry`, best-effort: an unreadable
@@ -1551,15 +1761,49 @@ pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
         .as_ref()
         .and_then(|(_, record)| record.as_ref().map(|record| record.name.clone()));
     let designation = designation.map(|(designation, _)| (designation.name, designation.token));
-    let nodes = control_nodes(&records);
+    let departures = super::coordination::read_departures(registry);
+    // The error rides into chat, so each path arrives escaped the
+    // way the unchecked-bridge rows do, plus its markdown: debug
+    // quoting covers a newline or control in a filename, and the
+    // backslashes cover the emphasis and link characters a name
+    // could otherwise open in the footnote around it.
+    let departure_error = (!departures.malformed.is_empty()).then(|| {
+        let escaped: Vec<String> = departures
+            .malformed
+            .iter()
+            .map(|path| {
+                let mut out = String::new();
+                for ch in format!("{path:?}").chars() {
+                    if matches!(ch, '*' | '_' | '~' | '`' | '[' | ']' | '<' | '>' | '|') {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out
+            })
+            .collect();
+        format!("malformed departure marker(s) {}", escaped.join(", "))
+    });
+    let nodes = control_nodes_at(&records, &departures, unix_seconds());
     let registry_path = fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf());
-    let parents = nodes
-        .iter()
-        .filter_map(|node| {
-            tree_parent(&nodes, &registry_path, node)
-                .map(|parent| (node.name.clone(), parent.name.clone()))
-        })
-        .collect();
+    let tree = effective_tree(&nodes, &registry_path, designated.as_deref());
+    // A corrupt marker can't be told from a departure, so this
+    // reader claims nothing of the tree it refused: no parents,
+    // and per agent no edge, control note, departing flag,
+    // counting, or recorded manager either. Blanking only the
+    // parents let a detail view name the recorded manager directly
+    // above a footnote saying the chart claims none, and let a
+    // lane chart as departing off a valid marker beside a
+    // malformed one. The audit is the one exception.
+    let trusted = departure_error.is_none();
+    let parents = if departure_error.is_some() {
+        BTreeMap::new()
+    } else {
+        tree.parents
+            .iter()
+            .filter_map(|(n, p)| p.clone().map(|p| (n.clone(), p)))
+            .collect()
+    };
     let agents = records
         .iter()
         .map(|record| ReadableAgent {
@@ -1576,11 +1820,26 @@ pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
             cwd: record.cwd.clone(),
             pane_id: record.pane_id.clone(),
             created_at: record.created_at,
-            managed_by: record.edge(MANAGED_BY),
-            managed_by_malformed: record.edge_malformed(MANAGED_BY),
+            managed_by: trusted.then(|| record.edge(MANAGED_BY)).flatten(),
+            managed_by_malformed: trusted && record.edge_malformed(MANAGED_BY),
             created_by: record.edge(CREATED_BY).map(|edge| edge.agent),
             pinned_explicit: record.pinned_explicit(),
             purpose: record.purpose(),
+            control: if trusted {
+                tree.notes
+                    .get(&record.name)
+                    .copied()
+                    .unwrap_or("unmanaged")
+                    .to_owned()
+            } else {
+                "unknown".to_owned()
+            },
+            departing: trusted && tree.departing.get(&record.name).copied().unwrap_or(false),
+            counting: trusted && tree.counts(&record.name),
+            recorded_parent: trusted
+                .then(|| tree.raw.get(&record.name).cloned().flatten())
+                .flatten(),
+            finished: record.finished(),
         })
         .collect();
     RegistryTreeView {
@@ -1589,6 +1848,7 @@ pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
         designation,
         registry: registry_path,
         parents,
+        departure_error,
     }
 }
 
@@ -1850,38 +2110,44 @@ pub(super) fn resolve<'n>(
         .or_else(|| nodes.iter().find(|node| node.answers_to(&edge.token)))
 }
 
-/// Whom to tell about `agent`: the nearest reachable agent up its `managed_by` chain, else the
-/// designated coordinator, else `None`. Never the agent itself, and a cycle ends the walk.
+/// Whom to tell about `agent`: the nearest reachable ancestor in
+/// the role-effective tree, else the designated coordinator as the
+/// sink, else `None`. Reachability stays separate from authority,
+/// so a manager nobody could probe this pass keeps its reports
+/// while this walk skips past it for one notice.
 pub(crate) fn controller_of(
     nodes: &[ControlNode],
     registry: &Path,
     designated: Option<&str>,
     agent: &str,
 ) -> Option<String> {
+    nodes.iter().find(|node| node.name == agent)?;
+    let tree = effective_tree(nodes, registry, designated);
+    // No depth bound here either. The seen set is what ends a
+    // cycle, and a cycle then falls back to the designated sink
+    // below, exactly as a chain that simply ends does.
     let mut seen = BTreeSet::from([agent.to_owned()]);
-    let mut current = nodes.iter().find(|node| node.name == agent)?;
-    for _ in 0..MAX_DEPTH {
-        let Some(manager) = current
-            .managed_by
-            .as_ref()
-            .and_then(|edge| resolve(nodes, registry, edge))
-        else {
-            break;
-        };
-        if !seen.insert(manager.name.clone()) {
+    let mut current = tree.parents.get(agent).cloned().flatten();
+    while let Some(name) = current {
+        if !seen.insert(name.clone()) {
             break;
         }
-        if manager.reachable {
-            return Some(manager.name.clone());
+        if nodes
+            .iter()
+            .find(|node| node.name == name)
+            .is_some_and(|node| node.reachable)
+        {
+            return Some(name);
         }
-        current = manager;
+        current = tree.parents.get(&name).cloned().flatten();
     }
     designated
         .filter(|designated| *designated != agent)
         .map(str::to_owned)
 }
 
-/// The parent of `node` in the tree, by its `managed_by` edge only.
+/// The parent of `node` by its recorded `managed_by` edge only.
+/// This is an annotation on the effective tree, never its shape.
 fn tree_parent<'n>(
     nodes: &'n [ControlNode],
     registry: &Path,
@@ -1893,59 +2159,295 @@ fn tree_parent<'n>(
         .filter(|parent| parent.name != node.name)
 }
 
-/// The effective control tree `tree` prints (#3015): raw resolved
-/// parents, the parents after cycle cuts and root fallback, and the
-/// note for each agent. The direct-report cap counts only resolved
-/// in-registry edges in this tree (#3103); the notes name the rest.
-pub(super) struct EffectiveTree {
-    pub(super) raw: BTreeMap<String, Option<String>>,
-    pub(super) parents: BTreeMap<String, Option<String>>,
-    pub(super) notes: BTreeMap<String, &'static str>,
+/// The current explicit grant `node` holds, judged where the
+/// registry exists. The recorded root is provenance, so a changed
+/// coordinator doesn't stale it; a grant naming another registry,
+/// or root or granter tokens two records answer to, isn't current.
+pub(crate) fn current_grant<'n>(
+    nodes: &[ControlNode],
+    registry: &Path,
+    node: &'n ControlNode,
+) -> Option<&'n ManagerRole> {
+    let role = node.manager_role.as_ref().filter(|role| role.granted())?;
+    let root = role.root.as_ref()?;
+    if Path::new(&root.registry) != registry {
+        return None;
+    }
+    let ambiguous = |token: &str| nodes.iter().filter(|n| n.answers_to(token)).count() > 1;
+    if ambiguous(&root.token) {
+        return None;
+    }
+    if role
+        .proof
+        .get("token")
+        .and_then(Value::as_str)
+        .is_some_and(ambiguous)
+    {
+        return None;
+    }
+    Some(role)
 }
 
-/// [`EffectiveTree`] of `nodes`, verbatim the algorithm `tree` used:
-/// raw resolved `managed_by` parents in node order, a cycle cut only
-/// at a walked node that is itself on the cycle, the designated
-/// coordinator forced to no parent, and every other parentless agent
-/// hung under it. Callers keep `nodes` in name order, as records
-/// arrive, so the first sorted cycle member is the one cut.
-pub(super) fn effective_tree(
+/// Whether `node`'s recorded edge to `manager` is the edge its
+/// creation proved: ancestry proof, and a `created_by` in this
+/// registry naming a token that same manager record answers to.
+/// Creation authority is edge-scoped, so this trusts one helper
+/// and grants its creator nothing over anyone else.
+pub(crate) fn is_creation_edge(node: &ControlNode, manager: &ControlNode, registry: &Path) -> bool {
+    node.managed_by
+        .as_ref()
+        .is_some_and(|edge| edge.proof == PROOF_ANCESTRY)
+        && node.created_by.as_ref().is_some_and(|edge| {
+            Path::new(&edge.registry) == registry && manager.answers_to(&edge.token)
+        })
+}
+
+/// What authorizes `node`'s recorded edge to `manager`, or `None`
+/// when nobody did. A declined, revoked, parked, finished, or
+/// departing manager authorizes nothing, creation edges included.
+pub(crate) fn edge_authority(
+    nodes: &[ControlNode],
+    registry: &Path,
+    designated: Option<&str>,
+    node: &ControlNode,
+    manager: &ControlNode,
+) -> Option<&'static str> {
+    if manager.holds_nothing(designated).is_some() {
+        return None;
+    }
+    if Some(manager.name.as_str()) == designated {
+        Some("coordinator")
+    } else if current_grant(nodes, registry, manager).is_some() {
+        Some("grant")
+    } else if is_creation_edge(node, manager, registry) {
+        Some("creation")
+    } else {
+        None
+    }
+}
+
+/// The one role-effective tree every consumer reads.
+///
+/// `raw` keeps the recorded resolved parents as annotations.
+/// `parents` is the shape: the coordinator has none, a parked lane
+/// sits on the coordinator's list, and everyone else walks the
+/// recorded chain skipping unauthorized edges to the first
+/// authorized manager not already on the walk. A walk that ends,
+/// leaves the registry, or closes on itself leaves the lane
+/// parentless; a deterministic cut then settles a cycle the
+/// authorized edges themselves form, and every remaining
+/// parentless agent hangs under the coordinator. Counting is a
+/// fact about the lane, not about where display hung it, and
+/// departing is a flag beside the note because a departing lane
+/// can also be parked or on a cycle.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EffectiveTree {
+    pub(crate) raw: BTreeMap<String, Option<String>>,
+    pub(crate) parents: BTreeMap<String, Option<String>>,
+    pub(crate) notes: BTreeMap<String, &'static str>,
+    pub(crate) counting: BTreeMap<String, bool>,
+    pub(crate) departing: BTreeMap<String, bool>,
+    /// Whether the recorded edge itself was authorized.
+    pub(crate) authorized: BTreeMap<String, bool>,
+    /// Authority of the recorded edge, when it had any.
+    pub(crate) recorded_authority: BTreeMap<String, Option<&'static str>>,
+    /// Authority of the edge that won the roll-up walk. An assigned
+    /// pin needs more than `creation` here.
+    pub(crate) authority: BTreeMap<String, Option<&'static str>>,
+}
+
+impl EffectiveTree {
+    /// Where the tree hangs `name`: placement, display fallback
+    /// included. The tree, tab order, `children_count`, and notice
+    /// routing read this, because a lane nobody proved still needs
+    /// somewhere to sit and somebody to tell.
+    pub(crate) fn parent(&self, name: &str) -> Option<&str> {
+        self.parents.get(name).and_then(|p| p.as_deref())
+    }
+    /// The parent somebody proved, or `None` where placement is
+    /// only the root fallback. A resolved in-registry edge (the
+    /// unclassified roll-up and the cycle cut included), a
+    /// deliberate-unowned marker, and a park each prove the parent
+    /// the derivation landed on; a free-floating, stale-token,
+    /// foreign-registry, malformed-edge, or self-edge lane proves
+    /// nobody, however the tree hangs it. Broadcasts, team
+    /// restarts, and standing read this rather than [`Self::parent`],
+    /// since hanging under the coordinator was never a report
+    /// anybody proved, and the cap narrows it once more through
+    /// [`Self::counts`].
+    pub(crate) fn proved_parent(&self, name: &str) -> Option<&str> {
+        if matches!(
+            self.notes.get(name).copied(),
+            Some("unmanaged" | "manager-not-here")
+        ) {
+            return None;
+        }
+        self.parent(name)
+    }
+    pub(crate) fn counts(&self, name: &str) -> bool {
+        self.counting.get(name).copied().unwrap_or(false)
+    }
+    fn ancestors_by(
+        &self,
+        name: &str,
+        parent: impl for<'a> Fn(&'a Self, &str) -> Option<&'a str>,
+    ) -> Vec<String> {
+        // One seen set per walk, seeded with the lane itself, and
+        // no depth bound. A cycle therefore yields the distinct
+        // ancestors before the first repeat, however long a real
+        // chain above the lane happens to be.
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::from([name.to_owned()]);
+        let mut current = parent(self, name).map(str::to_owned);
+        while let Some(next) = current {
+            if !seen.insert(next.clone()) {
+                break;
+            }
+            current = parent(self, &next).map(str::to_owned);
+            out.push(next);
+        }
+        out
+    }
+    /// Effective ancestors, nearest first, cycle-safe.
+    pub(crate) fn ancestors(&self, name: &str) -> Vec<String> {
+        self.ancestors_by(name, Self::parent)
+    }
+    /// Proved ancestors, nearest first, cycle-safe: the chain
+    /// ends where proof does, so a fallback root never appears.
+    pub(crate) fn proved_ancestors(&self, name: &str) -> Vec<String> {
+        self.ancestors_by(name, Self::proved_parent)
+    }
+    /// Effective descendants after the cycle cut.
+    pub(crate) fn descendant_set(&self, name: &str) -> BTreeSet<String> {
+        self.parents
+            .keys()
+            .filter(|other| {
+                other.as_str() != name && self.ancestors(other).iter().any(|a| a == name)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// [`EffectiveTree`] of `nodes`. Callers keep `nodes` in name order,
+/// as records arrive, so the first sorted authorized cycle member
+/// is the one cut.
+pub(crate) fn effective_tree(
     nodes: &[ControlNode],
     registry: &Path,
     designated: Option<&str>,
 ) -> EffectiveTree {
-    // Each agent's parent, or `None` for a root. An edge into a cycle is cut at the agent
-    // where the cycle was found.
-    let mut parents: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut notes: BTreeMap<String, &'static str> = BTreeMap::new();
+    // A designation naming no node roots nothing.
+    let designated = designated.filter(|root| nodes.iter().any(|n| n.name == *root));
+    let mut raw = BTreeMap::new();
+    let mut recorded_authority = BTreeMap::new();
     for node in nodes {
-        let parent = tree_parent(nodes, registry, node).map(|parent| parent.name.clone());
-        let note = match (&node.managed_by, &parent) {
-            (None, _) => "unmanaged",
-            (Some(_), None) => "manager-not-here",
-            (Some(_), Some(_)) => "managed",
+        let parent = tree_parent(nodes, registry, node);
+        raw.insert(node.name.clone(), parent.map(|p| p.name.clone()));
+        recorded_authority.insert(
+            node.name.clone(),
+            parent.and_then(|manager| edge_authority(nodes, registry, designated, node, manager)),
+        );
+    }
+    let mut parents: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut authority: BTreeMap<String, Option<&'static str>> = BTreeMap::new();
+    let mut notes: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut counting = BTreeMap::new();
+    let mut departing = BTreeMap::new();
+    for node in nodes {
+        departing.insert(node.name.clone(), node.departing);
+        let resolved = raw.get(&node.name).is_some_and(Option::is_some);
+        let note = if node.parked.is_some() {
+            if node.park_overdue() {
+                "parked-overdue"
+            } else {
+                "parked"
+            }
+        } else if resolved {
+            if recorded_authority
+                .get(&node.name)
+                .is_some_and(Option::is_some)
+            {
+                "managed"
+            } else {
+                "unclassified"
+            }
+        } else if node.unowned.is_some() {
+            "unowned"
+        } else if node.managed_by.is_some() {
+            "manager-not-here"
+        } else {
+            "unmanaged"
         };
         notes.insert(node.name.clone(), note);
-        parents.insert(node.name.clone(), parent);
+        counting.insert(
+            node.name.clone(),
+            node.live()
+                && Some(node.name.as_str()) != designated
+                && if node.parked.is_some() {
+                    // Expiry changes the counting, not the ownership.
+                    node.park_overdue()
+                } else {
+                    resolved || node.unowned.is_some()
+                },
+        );
+        if Some(node.name.as_str()) == designated {
+            parents.insert(node.name.clone(), None);
+            authority.insert(node.name.clone(), None);
+            continue;
+        }
+        if node.parked.is_some() {
+            // Parking wins over an edge an older build may have
+            // written beside the park.
+            parents.insert(node.name.clone(), designated.map(str::to_owned));
+            authority.insert(node.name.clone(), designated.map(|_| "coordinator"));
+            continue;
+        }
+        // The roll-up walks until an authorized manager, the end
+        // of the recorded chain, or a name this walk has already
+        // seen. That last case is a nominal cycle, and it finds
+        // nobody, so the coordinator fallback below claims the
+        // lane for display under its standing note. A depth bound
+        // used to cut a long nominal chain short at 64 edges,
+        // which stranded a lane whose granted ancestor was real
+        // and merely far away.
+        let mut seen = BTreeSet::from([node.name.clone()]);
+        let mut current = node;
+        let mut found = None;
+        while let Some(manager) = tree_parent(nodes, registry, current) {
+            if seen.contains(&manager.name) {
+                break;
+            }
+            if let Some(kind) = edge_authority(nodes, registry, designated, current, manager) {
+                found = Some((manager.name.clone(), kind));
+                break;
+            }
+            seen.insert(manager.name.clone());
+            current = manager;
+        }
+        authority.insert(node.name.clone(), found.as_ref().map(|(_, kind)| *kind));
+        parents.insert(node.name.clone(), found.map(|(name, _)| name));
     }
-    let raw = parents.clone();
+    // A cycle the authorized edges themselves form, cut only at a
+    // walked node that's itself on it. One that merely leads into
+    // a cycle keeps its parent, and the note keeps explaining the
+    // counting for a parked or departing lane.
     for node in nodes {
         let mut seen = BTreeSet::from([node.name.clone()]);
         let mut current = parents.get(&node.name).cloned().flatten();
         while let Some(name) = current {
             if !seen.insert(name.clone()) {
-                // Cut the cycle at the agent the walk started from only when that agent is
-                // on it; one that merely leads into a cycle keeps its parent.
                 if name == node.name {
                     parents.insert(node.name.clone(), None);
-                    notes.insert(node.name.clone(), "cycle");
+                    if node.parked.is_none() {
+                        notes.insert(node.name.clone(), "cycle");
+                    }
                 }
                 break;
             }
             current = parents.get(&name).cloned().flatten();
         }
     }
-    // Agents with no parent other than the coordinator itself hang under the coordinator.
     if let Some(root) = designated {
         parents.insert(root.to_owned(), None);
         for (name, parent) in parents.iter_mut() {
@@ -1954,54 +2456,175 @@ pub(super) fn effective_tree(
             }
         }
     }
+    let authorized = recorded_authority
+        .iter()
+        .map(|(name, kind)| (name.clone(), kind.is_some()))
+        .collect();
     EffectiveTree {
         raw,
         parents,
         notes,
+        counting,
+        departing,
+        authorized,
+        recorded_authority,
+        authority,
     }
 }
 
-/// The `managed_by` chain above `agent`, nearest first: its direct manager,
-/// then that agent's manager, and so on. Cycle-safe and depth-bounded; an
-/// edge no live node answers to ends the chain.
-pub(crate) fn manager_chain(nodes: &[ControlNode], registry: &Path, agent: &str) -> Vec<String> {
-    let mut chain = Vec::new();
-    let mut seen = BTreeSet::from([agent.to_owned()]);
-    let mut current = nodes.iter().find(|node| node.name == agent);
-    for _ in 0..MAX_DEPTH {
-        let Some(node) = current else { break };
-        let Some(parent) = tree_parent(nodes, registry, node) else {
-            break;
-        };
-        if !seen.insert(parent.name.clone()) {
-            break;
+/// The one eligibility predicate stop, finish, revive, and org
+/// pins share: the coordinator or a current grant holder who
+/// isn't parked, finished, departing, or terminal, and who isn't
+/// the departing lane, a report being moved, or a descendant of
+/// either in the simulated tree after its cycle cut. A creator
+/// holding a lane only by creation isn't eligible, because an
+/// assigned edge to it would destroy the proof that worked.
+pub(crate) fn eligible_destination(
+    nodes: &[ControlNode],
+    tree: &EffectiveTree,
+    registry: &Path,
+    designated: Option<&str>,
+    candidate: &str,
+    departing: Option<&str>,
+    moving: &[String],
+) -> bool {
+    let Some(node) = nodes.iter().find(|n| n.name == candidate) else {
+        return false;
+    };
+    if node.holds_nothing(designated).is_some() || node.terminal() {
+        return false;
+    }
+    // An ambiguous destination isn't eligible: two records
+    // answering to its current token decide nothing safely.
+    if nodes.iter().filter(|n| n.answers_to(&node.token)).count() > 1 {
+        return false;
+    }
+    if Some(candidate) != designated && current_grant(nodes, registry, node).is_none() {
+        return false;
+    }
+    let mut excluded: BTreeSet<String> = moving.iter().cloned().collect();
+    if let Some(departing) = departing {
+        excluded.insert(departing.to_owned());
+    }
+    for name in excluded.clone() {
+        excluded.extend(tree.descendant_set(&name));
+    }
+    !excluded.contains(candidate)
+}
+
+/// Where one report goes when its manager leaves: an eligible
+/// destination, or the deliberate-unowned marker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RehomeDestination {
+    Manager(String),
+    Unowned,
+}
+
+/// Choose a report's destination over a tree already simulated
+/// with the departing lane finished or removed. `chain` is the
+/// candidate ancestors nearest first, the resolved node itself
+/// included for an archived repeat; an eligible coordinator is
+/// the fallback, then the marker. Rewrites never refuse for the cap.
+pub(crate) fn rehome_destination(
+    nodes: &[ControlNode],
+    tree: &EffectiveTree,
+    registry: &Path,
+    designated: Option<&str>,
+    chain: &[String],
+    departing: Option<&str>,
+    report: &str,
+) -> RehomeDestination {
+    let moving = [report.to_owned()];
+    for candidate in chain.iter().map(String::as_str).chain(designated) {
+        if eligible_destination(
+            nodes, tree, registry, designated, candidate, departing, &moving,
+        ) {
+            return RehomeDestination::Manager(candidate.to_owned());
         }
-        chain.push(parent.name.clone());
-        current = Some(parent);
     }
-    chain
+    RehomeDestination::Unowned
 }
 
-/// The direct children of `agent`: every node whose resolved `managed_by`
-/// parent is `agent`, in name order. `live_only` keeps only reachable nodes
-/// (running or starting), as `--to-children` delivers to.
-pub(crate) fn direct_children(
+/// The proved chain above `agent`, nearest first. Skip-level marks
+/// deliberately don't keep the recorded chain: a header naming a
+/// nominal manager would be the original lie smaller. The root
+/// fallback isn't in it either, so standing, the lean hook's own
+/// lanes, and skip-level marks never claim a lane display merely
+/// hung somewhere; notice routing keeps its sink through
+/// [`controller_of`] instead.
+pub(crate) fn manager_chain(
     nodes: &[ControlNode],
     registry: &Path,
+    designated: Option<&str>,
+    agent: &str,
+) -> Vec<String> {
+    if !nodes.iter().any(|n| n.name == agent) {
+        return Vec::new();
+    }
+    effective_tree(nodes, registry, designated).proved_ancestors(agent)
+}
+
+fn children_by(
+    nodes: &[ControlNode],
+    registry: &Path,
+    designated: Option<&str>,
     agent: &str,
     live_only: bool,
+    parent: impl for<'a> Fn(&'a EffectiveTree, &str) -> Option<&'a str>,
 ) -> Vec<String> {
+    let tree = effective_tree(nodes, registry, designated);
     let mut children: Vec<String> = nodes
         .iter()
         .filter(|node| node.name != agent)
         .filter(|node| !live_only || node.reachable)
-        .filter(|node| {
-            tree_parent(nodes, registry, node).is_some_and(|parent| parent.name == agent)
-        })
+        .filter(|node| parent(&tree, &node.name) == Some(agent))
         .map(|node| node.name.clone())
         .collect();
     children.sort();
     children
+}
+
+/// Direct children the tree hangs under `agent`, in name order,
+/// display fallback included. This is `children_count`'s set, and
+/// it isn't a span: the cap counts only the live subset
+/// [`EffectiveTree::counts`] admits.
+pub(crate) fn tree_children(
+    nodes: &[ControlNode],
+    registry: &Path,
+    designated: Option<&str>,
+    agent: &str,
+    live_only: bool,
+) -> Vec<String> {
+    children_by(
+        nodes,
+        registry,
+        designated,
+        agent,
+        live_only,
+        EffectiveTree::parent,
+    )
+}
+
+/// Direct reports somebody proved `agent` holds, in name order:
+/// [`tree_children`] without the fallback lanes. A parked lane
+/// still answers to the coordinator here, because the park is
+/// that coordinator's list; a broadcast or a team restart drops
+/// parked lanes itself, since finished work takes neither.
+pub(crate) fn proved_children(
+    nodes: &[ControlNode],
+    registry: &Path,
+    designated: Option<&str>,
+    agent: &str,
+    live_only: bool,
+) -> Vec<String> {
+    children_by(
+        nodes,
+        registry,
+        designated,
+        agent,
+        live_only,
+        EffectiveTree::proved_parent,
+    )
 }
 
 /// The skip-level header value for a send from `sender` to `target`, when the
@@ -2013,6 +2636,7 @@ pub(crate) fn direct_children(
 pub(crate) fn skip_level_value(
     nodes: &[ControlNode],
     registry: &Path,
+    designated: Option<&str>,
     sender: &str,
     target: &str,
 ) -> Option<String> {
@@ -2020,7 +2644,7 @@ pub(crate) fn skip_level_value(
         return None;
     }
     // Up: the target among the sender's managers.
-    let up = manager_chain(nodes, registry, sender);
+    let up = manager_chain(nodes, registry, designated, sender);
     if let Some(position) = up.iter().position(|name| name == target) {
         if position == 0 {
             return None; // The direct manager: ordinary.
@@ -2029,7 +2653,7 @@ pub(crate) fn skip_level_value(
         return Some(format!("{sender} -> {target} via {via}"));
     }
     // Down: the sender among the target's managers.
-    let down = manager_chain(nodes, registry, target);
+    let down = manager_chain(nodes, registry, designated, target);
     if let Some(position) = down.iter().position(|name| name == sender) {
         if position == 0 {
             return None; // A direct child: ordinary.
@@ -2041,66 +2665,52 @@ pub(crate) fn skip_level_value(
     None
 }
 
-/// Order `names` so every agent comes after the agents above it in the control tree: the
-/// designated coordinator first, then by depth, then by name.
+/// Order `names` so every agent comes after the agents above it in the role-effective tree:
+/// the designated coordinator first, then by depth, then by name.
 pub(crate) fn tree_order(
     nodes: &[ControlNode],
     registry: &Path,
     designated: Option<&str>,
     names: &[String],
 ) -> Vec<String> {
+    let tree = effective_tree(nodes, registry, designated);
     let depth = |name: &str| -> usize {
         if Some(name) == designated {
-            return 0;
+            0
+        } else {
+            tree.ancestors(name).len().max(1)
         }
-        let mut seen = BTreeSet::new();
-        let mut depth = 1;
-        let mut current = nodes.iter().find(|node| node.name == name);
-        while let Some(node) = current {
-            if !seen.insert(node.name.clone()) || depth > MAX_DEPTH {
-                break;
-            }
-            match tree_parent(nodes, registry, node) {
-                Some(parent) if Some(parent.name.as_str()) != designated => {
-                    depth += 1;
-                    current = Some(parent);
-                }
-                _ => break,
-            }
-        }
-        depth
     };
-    let mut ordered: Vec<(usize, String)> = names
-        .iter()
-        .map(|name| (depth(name), name.clone()))
-        .collect();
+    let mut ordered: Vec<(usize, String)> = names.iter().map(|n| (depth(n), n.clone())).collect();
     ordered.sort();
     ordered.into_iter().map(|(_, name)| name).collect()
 }
 
-/// Every agent managed, at any depth, by `caller`, workers first (deepest
-/// first, then name). The caller itself is never included (R2 team restart).
-pub(crate) fn descendants(nodes: &[ControlNode], registry: &Path, caller: &str) -> Vec<String> {
-    let depth_below = |name: &str| -> Option<usize> {
-        let mut depth = 0;
-        let mut seen = BTreeSet::new();
-        let mut current = nodes.iter().find(|node| node.name == name)?;
-        while current.name != caller {
-            if !seen.insert(current.name.clone()) || depth > MAX_DEPTH {
-                return None;
-            }
-            depth += 1;
-            current = tree_parent(nodes, registry, current)?;
-        }
-        (name != caller).then_some(depth)
-    };
+/// Every proved agent under `caller` at any depth, workers first
+/// (deepest first, then name), for a team restart. Fallback lanes
+/// stay out, since another team's lane hanging under the root for
+/// display isn't this caller's to restart, and parked lanes stay
+/// out too, since finished work is stopped or reviewed rather
+/// than restarted with the team. Every lifecycle otherwise
+/// stands, so the restart can name the stopped lanes it skipped.
+pub(crate) fn descendants(
+    nodes: &[ControlNode],
+    registry: &Path,
+    designated: Option<&str>,
+    caller: &str,
+) -> Vec<String> {
+    let tree = effective_tree(nodes, registry, designated);
     let mut found: Vec<(usize, String)> = nodes
         .iter()
-        .filter_map(|node| depth_below(&node.name).map(|depth| (depth, node.name.clone())))
+        .filter(|n| n.name != caller && n.parked.is_none())
+        .filter_map(|n| {
+            tree.proved_ancestors(&n.name)
+                .iter()
+                .position(|a| a == caller)
+                .map(|d| (d + 1, n.name.clone()))
+        })
         .collect();
-    found.sort_by(|(left_depth, left), (right_depth, right)| {
-        right_depth.cmp(left_depth).then_with(|| left.cmp(right))
-    });
+    found.sort_by(|(a, left), (b, right)| b.cmp(a).then_with(|| left.cmp(right)));
     found.into_iter().map(|(_, name)| name).collect()
 }
 
@@ -2696,6 +3306,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     [CREATED_BY, MANAGED_BY]
                         .iter()
                         .filter_map(|key| record.edge(key))
+                        .chain(record.parked().and_then(|p| p.previous_managed_by))
                         .any(|edge| edge.token == token)
                 })
             })
@@ -2730,6 +3341,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(())
     }
 
+    /// Say why the next start records no edges. The CLI calls this
+    /// with `Deliberate` for `--no-edges` and a profile's
+    /// `record_edges: false`; internal registrations never do, so
+    /// they stamp no unowned marker.
+    pub fn set_start_edges_off(&self, why: super::coordination::EdgesOff) {
+        self.start_edges
+            .lock()
+            .expect("start edges lock poisoned")
+            .edges_off = why;
+    }
+
+    /// Who un-owned a lane, as far as this process can prove it.
+    pub(super) fn unowned_proof(&self) -> Value {
+        match self.caller_edge() {
+            Some(edge) => json!({"kind": "agent", "agent": edge.agent, "token": edge.token}),
+            None => json!({"kind": "unproved"}),
+        }
+    }
+
     /// The warning the last creation produced, taken once (#2996).
     pub fn take_start_edge_warning(&self) -> Option<String> {
         self.start_edges
@@ -2751,6 +3381,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .explicit
             .clone();
         if !record_edges && explicit.is_none() {
+            if self
+                .start_edges
+                .lock()
+                .expect("start edges lock poisoned")
+                .edges_off
+                == super::coordination::EdgesOff::Deliberate
+            {
+                let proof = self.unowned_proof();
+                record.set_unowned(Some(&super::coordination::unowned_marker(
+                    unix_seconds(),
+                    proof,
+                    "no-edges",
+                )));
+            }
             return;
         }
         let ancestry = self.caller_edge();
@@ -2762,8 +3406,133 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .warning = start_edge_warning(&record.name, ancestry.as_ref(), explicit.as_ref());
     }
 
-    fn control_nodes(records: &[AgentRecord]) -> Vec<ControlNode> {
-        control_nodes(records)
+    /// Nodes for this registry at now, departure markers included.
+    /// Callers that must fail closed check the markers first.
+    pub(super) fn control_nodes(&self, records: &[AgentRecord]) -> Vec<ControlNode> {
+        control_nodes_at(
+            records,
+            &super::coordination::read_departures(&self.registry),
+            unix_seconds(),
+        )
+    }
+
+    pub(super) fn clean_departures(&self) -> Result<Departures> {
+        let departures = super::coordination::read_departures(&self.registry);
+        departures.require_clean()?;
+        Ok(departures)
+    }
+
+    /// Refuse a rewrite of `record` while a journal or a departure
+    /// pins it, reading both fresh under whatever locks the caller
+    /// already holds. A malformed departure marker and an unreadable
+    /// journal both fail closed here, since neither can be told from
+    /// a pin on this very record. Snapshot planners use
+    /// [`RecordPin::of`] over the snapshot they judged instead.
+    pub(super) fn refuse_pinned_record(&self, what: &str, record: &AgentRecord) -> Result<()> {
+        match self.record_write_pin(&record.name, &record.token)? {
+            Some(reason) => Err(refused(format!(
+                "{what} refused: {reason}; nothing was changed"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether guidance may tell this process to park in its own
+    /// voice. Parking belongs to the designated coordinator or the
+    /// owner at a console, so the answer keys on who's calling,
+    /// never on whose span the guidance is about. A proved
+    /// registered caller that isn't the coordinator generation
+    /// gets the command attributed to who can run it, and so does
+    /// an ambiguous or stale caller, because guidance shouldn't
+    /// hand out a command on a guess. No registered caller at all
+    /// keeps the direct voice: that's the owner or an unregistered
+    /// operator process, and nobody proved a lane is reading.
+    pub(super) fn caller_may_park(&self, designated: Option<&str>) -> bool {
+        let Ok(records) = self.readable_records() else {
+            return false;
+        };
+        match self.registered_caller(&records) {
+            Ok(None) => true,
+            Ok(Some((name, token))) => {
+                Some(name.as_str()) == designated
+                    && self
+                        .revalidate_registered_caller(&records, &name, &token)
+                        .is_ok()
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Whether guidance may tell this process to grant `target`
+    /// in its own voice, the grant counterpart to
+    /// [`Self::caller_may_park`]. The answer is wider than park's,
+    /// so it isn't restated here: a proved, revalidated caller goes
+    /// through `require_grant_standing` itself, over the same
+    /// nodes and tree the guidance read, which means the lead
+    /// above a nominal manager keeps the direct voice while a plain
+    /// worker and a manager beside it don't. An ambiguous or stale
+    /// caller gets the command attributed, because guidance
+    /// shouldn't hand out authority on a guess. No registered
+    /// caller at all keeps the direct voice, as park has it: that's
+    /// the owner or an unregistered operator process, and nobody
+    /// proved a lane is reading.
+    pub(super) fn caller_may_grant(
+        &self,
+        view: super::coordination::TreeContext<'_>,
+        tree: &EffectiveTree,
+        target: &str,
+    ) -> bool {
+        let Ok(records) = self.readable_records() else {
+            return false;
+        };
+        match self.registered_caller(&records) {
+            Ok(None) => true,
+            Ok(Some((name, token))) => {
+                self.revalidate_registered_caller(&records, &name, &token)
+                    .is_ok()
+                    && self
+                        .require_grant_standing(
+                            "manager grant",
+                            &super::coordination::CoordinationActor::Agent { name, token },
+                            view,
+                            tree,
+                            target,
+                        )
+                        .is_ok()
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// `verb` — a grant phrase such as "grant the role with" — in
+    /// the caller's own voice when this process may grant `target`,
+    /// and attributed to who can when it may not. The command that
+    /// follows stays in the text either way, since the reader may
+    /// be the one carrying it to the coordinator. A capitalised
+    /// verb keeps its sentence: "Grant the role" becomes "Have the
+    /// coordinator … grant the role", not a lower-case opening.
+    pub(super) fn grant_verb(
+        &self,
+        view: super::coordination::TreeContext<'_>,
+        tree: &EffectiveTree,
+        target: &str,
+        verb: &str,
+    ) -> String {
+        if self.caller_may_grant(view, tree, target) {
+            return verb.to_owned();
+        }
+        let mut chars = verb.chars();
+        let first = chars.next().unwrap_or_default();
+        let rest: String = chars.collect();
+        let (have, verb) = if first.is_uppercase() {
+            (
+                "Have",
+                format!("{}{rest}", first.to_lowercase().collect::<String>()),
+            )
+        } else {
+            ("have", verb.to_owned())
+        };
+        format!("{have} the coordinator, the owner, or a granted manager above {target:?} {verb}")
     }
 
     /// The designation and the record it names now, found by token so a rename or revive keeps
@@ -3083,7 +3852,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         };
         self.revalidate_registered_caller(records, &name, &token)
             .map_err(|reason| fail(format!("--raw-slash refused: {reason}; nothing was queued")))?;
-        let nodes = control_nodes(records);
+        self.clean_departures()?;
+        let nodes = self.control_nodes(records);
+        let root = designated.map(|r| r.name.as_str());
         let registry = PathBuf::from(self.registry_text());
         // The designation resolves by token, former tokens included,
         // so a revived coordinator keeps it; the caller's current
@@ -3092,9 +3863,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .is_some_and(|designated| designated.name == name && designated.token == token)
         {
             "designated-coordinator"
-        } else if name != target && manager_chain(&nodes, &registry, target).contains(&name) {
+        } else if name != target && manager_chain(&nodes, &registry, root, target).contains(&name) {
             "manager"
-        } else if !direct_children(&nodes, &registry, &name, true).is_empty() {
+        } else if !proved_children(&nodes, &registry, root, &name, true).is_empty() {
             "coordinator-tier"
         } else {
             return Err(fail(format!(
@@ -3110,57 +3881,103 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         })
     }
 
-    /// Whom `send --to-manager` delivers to for the proved caller `caller`
-    /// (#1904): its recorded direct manager when a live record of this
-    /// registry answers to the edge, else the designated coordinator, with
-    /// the second element saying the header must record the fallback. With
-    /// neither, refused.
+    /// Whom `send --to-manager` delivers to for the proved caller:
+    /// [`controller_of`], because a lane whose manager stopped
+    /// should reach somebody reachable. The second element says the
+    /// answer isn't the proved direct parent, so the header records
+    /// both an unreachable manager the walk skipped and a lane
+    /// nobody proved reaching the coordinator only as the sink.
     pub(crate) fn manager_target(&self, caller: &str) -> Result<(String, bool)> {
         let (nodes, designated, registry) = self.control_view()?;
-        let chain = manager_chain(&nodes, &registry, caller);
-        if let Some(manager) = chain.first() {
-            return Ok((manager.clone(), false));
-        }
-        match designated {
-            Some(coordinator) if coordinator != caller => Ok((coordinator, true)),
-            _ => Err(fail(format!(
-                "agent {caller:?} has no manager recorded and this registry designates no \
-                 coordinator; name the recipient, or record a manager with `agentctl manage`"
+        let tree = effective_tree(&nodes, &registry, designated.as_deref());
+        let direct = tree.proved_parent(caller).map(str::to_owned);
+        match controller_of(&nodes, &registry, designated.as_deref(), caller) {
+            Some(manager) => Ok((manager.clone(), direct.as_deref() != Some(manager.as_str()))),
+            None => Err(fail(format!(
+                "agent {caller:?} has no reachable manager and this registry designates no \
+                 coordinator to take the message; name the recipient, or record a manager \
+                 with `agentctl manage`"
             ))),
         }
     }
 
-    /// The live direct children of the proved caller `caller`, for
-    /// `send --to-children` (#1904), in name order.
+    /// The live direct reports somebody proved `caller` holds, for
+    /// `send --to-children` (#1904), in name order. Fallback lanes
+    /// take no broadcast, since the tree only hung them under the
+    /// coordinator, and parked lanes take none either, since
+    /// parking is an explicit decision that finished work may sit
+    /// until its review.
     pub(crate) fn live_children(&self, caller: &str) -> Result<Vec<String>> {
-        let (nodes, _, registry) = self.control_view()?;
-        Ok(direct_children(&nodes, &registry, caller, true))
+        let (nodes, designated, registry) = self.control_view()?;
+        Ok(
+            proved_children(&nodes, &registry, designated.as_deref(), caller, true)
+                .into_iter()
+                .filter(|name| {
+                    nodes
+                        .iter()
+                        .find(|node| &node.name == name)
+                        .is_some_and(|node| node.parked.is_none())
+                })
+                .collect(),
+        )
     }
 
-    /// Whether `target` answers to `ancestor` through recorded managed_by
-    /// edges, at any depth (#2322): the coordinator-lean hook's test for "one
-    /// of your lanes". Unreadable records answer no.
+    /// Whether `target` answers to `ancestor` through proved
+    /// parents, at any depth (#2322): the coordinator-lean hook's
+    /// test for "one of your lanes". A parked lane is still the
+    /// coordinator's, while fallback placement proves nobody.
+    /// Unreadable records answer no.
     pub(crate) fn manages(&self, ancestor: &str, target: &str) -> bool {
-        let Ok((nodes, _, registry)) = self.control_view() else {
+        let Ok((nodes, designated, registry)) = self.control_view() else {
             return false;
         };
         target != ancestor
-            && manager_chain(&nodes, &registry, target)
+            && manager_chain(&nodes, &registry, designated.as_deref(), target)
                 .iter()
                 .any(|manager| manager == ancestor)
     }
 
-    /// How many direct children `agent` has in this registry, for the
-    /// `children_count` of `list` and `status` rows (#1904). Counts
-    /// read the records' edges only, never the designation, so an
-    /// invalid designation does not zero every count.
+    /// The best-effort listing view: readable records, with an
+    /// unreadable designation meaning a tree with no root rather
+    /// than no tree, since granted and creation reports don't need
+    /// one. The authoritative cap snapshot fails closed instead.
+    fn listing_view(&self) -> Option<(Vec<ControlNode>, Option<String>, PathBuf)> {
+        let records = self.readable_records().ok()?;
+        let designated = self
+            .designated_record(&records)
+            .ok()
+            .flatten()
+            .and_then(|(_, r)| r.map(|r| r.name));
+        Some((
+            self.control_nodes(&records),
+            designated,
+            PathBuf::from(self.registry_text()),
+        ))
+    }
+
+    /// How many direct children the tree hangs under `agent`, for
+    /// the `children_count` of `list` and `status` rows (#1904).
+    /// Placement in every lifecycle, fallback and parked lanes
+    /// included, so it says where lanes nest and never what span
+    /// they spend; the counted direct reports are that set.
     pub(crate) fn children_count(&self, agent: &str) -> usize {
-        let Ok(records) = self.readable_records() else {
+        let Some((nodes, designated, registry)) = self.listing_view() else {
             return 0;
         };
-        let nodes = Self::control_nodes(&records);
-        let registry = PathBuf::from(self.registry_text());
-        direct_children(&nodes, &registry, agent, false).len()
+        tree_children(&nodes, &registry, designated.as_deref(), agent, false).len()
+    }
+
+    /// The live direct reports the cap charges to `agent`, in name
+    /// order, over the same best-effort view a listing reads. A cap
+    /// decision itself never uses this: it judges its locked
+    /// snapshot, malformed departures included.
+    #[cfg(test)]
+    pub(crate) fn counted_direct_reports(&self, agent: &str) -> Vec<String> {
+        let Some((nodes, designated, registry)) = self.listing_view() else {
+            return Vec::new();
+        };
+        let tree = effective_tree(&nodes, &registry, designated.as_deref());
+        super::direct_reports::live_reports(&nodes, &tree, agent)
     }
 
     /// Every agent's direct-children count from ONE records pass, for a
@@ -3169,17 +3986,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// `list` quadratic in the registry size. An unreadable registry
     /// answers no counts, exactly as the per-agent call answers 0.
     pub(crate) fn children_counts(&self) -> BTreeMap<String, usize> {
-        let Ok(records) = self.readable_records() else {
+        let Some((nodes, designated, registry)) = self.listing_view() else {
             return BTreeMap::new();
         };
-        let nodes = Self::control_nodes(&records);
-        let registry = PathBuf::from(self.registry_text());
+        // One derivation for the fleet, not one per agent.
+        let tree = effective_tree(&nodes, &registry, designated.as_deref());
         nodes
             .iter()
             .map(|node| {
                 (
                     node.name.clone(),
-                    direct_children(&nodes, &registry, &node.name, false).len(),
+                    nodes
+                        .iter()
+                        .filter(|n| {
+                            n.name != node.name && tree.parent(&n.name) == Some(node.name.as_str())
+                        })
+                        .count(),
                 )
             })
             .collect()
@@ -3189,8 +4011,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// to `target` (#1904), computed from the current records; `None` when
     /// the send is direct, peer or unrelated, or either name is unknown.
     pub(crate) fn skip_level_for(&self, sender: &str, target: &str) -> Option<String> {
-        let (nodes, _, registry) = self.control_view().ok()?;
-        skip_level_value(&nodes, &registry, sender, target)
+        let (nodes, designated, registry) = self.control_view().ok()?;
+        skip_level_value(&nodes, &registry, designated.as_deref(), sender, target)
     }
 
     /// The ordering facts of this registry (#2950
@@ -3241,14 +4063,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         records: &[AgentRecord],
         designated: Option<String>,
     ) -> crate::tab_order::OrderFacts {
-        let nodes = Self::control_nodes(records);
+        let nodes = self.control_nodes(records);
+        self.ordering_facts_at(records, designated, &nodes)
+    }
+
+    /// [`Self::ordering_facts_from`] over nodes a snapshot already
+    /// built, so an org document orders by the departures and time
+    /// its plan judged rather than a fresh read.
+    fn ordering_facts_at(
+        &self,
+        records: &[AgentRecord],
+        designated: Option<String>,
+        nodes: &[ControlNode],
+    ) -> crate::tab_order::OrderFacts {
         let registry = PathBuf::from(self.registry_text());
-        let parents = nodes
-            .iter()
-            .filter_map(|node| {
-                tree_parent(&nodes, &registry, node)
-                    .map(|parent| (node.name.clone(), parent.name.clone()))
-            })
+        let parents = effective_tree(nodes, &registry, designated.as_deref())
+            .parents
+            .into_iter()
+            .filter_map(|(n, p)| p.map(|p| (n, p)))
             .collect();
         let roles = crate::tab_order::profile_roles(&self.registry);
         let liaison_marked = records
@@ -3302,12 +4134,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// What control decisions read: every readable record as a node, the designated
     /// coordinator's current name, and the registry path edges must name to count.
     pub(crate) fn control_view(&self) -> Result<(Vec<ControlNode>, Option<String>, PathBuf)> {
+        self.clean_departures()?;
         let records = self.readable_records()?;
         let designated = self
             .designated_record(&records)?
             .and_then(|(_, record)| record.map(|record| record.name));
         Ok((
-            Self::control_nodes(&records),
+            self.control_nodes(&records),
             designated,
             PathBuf::from(self.registry_text()),
         ))
@@ -3529,11 +4362,53 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // would strand inter-team delivery on a launch_failed record. A running record
         // whose harness died stays designatable: the designation follows its revive.
         // The check stands before the rewire, so a refused target moves no report.
-        if record.lifecycle == "launch_failed" {
+        if matches!(
+            record.lifecycle.as_str(),
+            "launch_failed" | "stopped" | "stopping"
+        ) {
             return Err(fail(format!(
                 "coordinator target {agent_name:?} is not alive (lifecycle {}); start or revive it first",
                 record.lifecycle
             )));
+        }
+        self.clean_departures()?;
+        if record.parked().is_some() {
+            return Err(refused(format!(
+                "coordinator set refused: {agent_name:?} is parked; {} it first with '{}'",
+                self.park_verb(old.as_deref(), "unpark"),
+                self.unpark_command(&record.name)
+            )));
+        }
+        if super::coordination::read_departures(&self.registry).names_current_token(&record.token) {
+            return Err(refused(format!(
+                "coordinator set refused: {agent_name:?} is departing; designation wins over a stamp, not over a departure")));
+        }
+        // The target refuses whole when a journal pins it, before
+        // any report moves. Designation may clear its finished
+        // stamp and the rewire may clear its own manager edge, and
+        // either rewrite breaks the digest completion checks.
+        // Skipping those writes instead would designate a
+        // generation completion is about to replace.
+        if self.pending_journal_names()?.contains(&record.name) {
+            return Err(RecordPin::Journal.refusal("coordinator set", &record.name));
+        }
+        // A first designation and a same-generation set have no
+        // rewire to borrow locks from, so they lock the target and
+        // the cap leaf themselves.
+        let own_locks = if previous
+            .as_ref()
+            .is_none_or(|p| record.answers_to(&p.token))
+        {
+            Some((self.lock_exact(&record.name)?, self.direct_reports_lock()?))
+        } else {
+            None
+        };
+        if own_locks.is_some() {
+            // A departure or a journal can land during the lock
+            // wait, and no rewire stands here to recheck the target
+            // under its lock. This is that recheck.
+            let locked = self.load(&record.name)?;
+            self.refuse_pinned_record("coordinator set", &locked)?;
         }
         // #3129: the old generation's reports move before the
         // designation does, and the rewire locks stand through the
@@ -3555,14 +4430,31 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let coordinator_edge_cleared = rewire
             .as_ref()
             .is_some_and(|rewire| rewire.coordinator_edge_cleared);
+        let skipped = rewire
+            .as_ref()
+            .map_or_else(Vec::new, |rewire| rewire.skipped.clone());
+        let pin_warnings = rewire
+            .as_ref()
+            .map_or_else(Vec::new, |rewire| rewire.warnings.clone());
+        // Designation wins over a stamp: a finished or dead lane
+        // may be designated, as one whose harness died already may,
+        // and the stamp clears under the locks that stand.
+        let mut record = self.load(&record.name)?;
+        let arrived_finished = record.finished();
+        if arrived_finished.is_some() {
+            record.set_finished(None);
+            self.save(&record)?;
+        }
         self.write_designation_locked(&record)?;
         drop(rewire);
+        drop(own_locks);
         drop(chat_binding);
         let mut report =
             self.designation_report_locked(&record, old.as_deref(), old_identity, teams_state)?;
         report["direct_reports"] = json!({
             "previous": old,
             "rewired": rewired,
+            "skipped": skipped,
             "coordinator_edge_cleared": coordinator_edge_cleared,
         });
         // The new root's span, over the cap included, and a tree
@@ -3570,7 +4462,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // when a coordinator needs to hear both. An org move carries
         // its own warnings for every manager its plan touches, so
         // this stays with the set rather than the shared half.
-        let warnings = self.designated_direct_report_warnings(&record.name);
+        let mut warnings = pin_warnings;
+        warnings.extend(self.designated_direct_report_warnings(&record.name));
+        if let Some(stamp) = &arrived_finished {
+            warnings.insert(0, format!(
+                "direct reports: the new coordinator {:?} arrived finished ({} stamp), and designation cleared the stamp without bringing any old reports back",
+                record.name, stamp.kind));
+            report["arrived_finished"] = json!(stamp.kind);
+        }
         if !warnings.is_empty() {
             report["direct_report_warnings"] = json!(warnings);
         }
@@ -3605,7 +4504,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// chat-binding locks can drop as soon as the designation
     /// lands, before any declarations work; an org move keeps its
     /// whole lock set through both, because its read-back follows.
-    fn write_designation_locked(&self, record: &AgentRecord) -> Result<()> {
+    pub(super) fn write_designation_locked(&self, record: &AgentRecord) -> Result<()> {
         // Never designate a target that never started (#747), as the
         // set checks before its rewire and the org planner refuses
         // by name; this stays as the shared write's own guard.
@@ -3830,17 +4729,57 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// `direct_reports.rs` documents is why the designation can't
     /// stand inside this lock at all.
     pub(crate) fn stop_preflight(&self, old_name: &str, options: &StopOptions) -> Result<String> {
+        self.stop_preflight_inner(old_name, options, None, true)
+    }
+
+    /// The stop wrapper's preflight, with the recovery sink threaded
+    /// to every guard that can name a recovery. Its lock drops before
+    /// departure preparation takes its narrow rounds.
+    pub(crate) fn stop_preflight_prepare(
+        &self,
+        old_name: &str,
+        options: &StopOptions,
+        recovery: &mut RecoveryAction,
+    ) -> Result<String> {
+        // A real stop retries a blocked wrapper, so the prepare
+        // variant doesn't borrow the handover-only refusal. The
+        // guards, the archive and the dead orphan still judge here.
+        self.stop_preflight_inner(old_name, options, Some(recovery), false)
+    }
+
+    fn stop_preflight_inner(
+        &self,
+        old_name: &str,
+        options: &StopOptions,
+        recovery: Option<&mut RecoveryAction>,
+        refuse_blocked_wrapper: bool,
+    ) -> Result<String> {
         let _lock = self.lock(old_name)?;
         self.abandon_dead_revive_for_stop(old_name)?;
-        let record = self.load(old_name)?;
+        let mut local = RecoveryAction::Doctor;
+        let recovery: &mut RecoveryAction = match recovery {
+            Some(recovery) => recovery,
+            None => &mut local,
+        };
+        let record = self.load_with_stop_advice(old_name, Some(recovery))?;
+        // The load fenced a live revive or rename journal, and a
+        // dead revive was abandoned above. A restart journal is
+        // the pin left: stopping here would archive the lane out
+        // from under an interrupted restart, switch, or replace
+        // without saying anything superseded it, so the stop
+        // refuses with that rerun named, as bare revive and plain
+        // restart fence behind a switch. A departure marker is
+        // deliberately not checked, since a repeat stop has to
+        // converge its own marker. This runs in the preflight, so
+        // no departure is prepared and nobody's span moves.
+        self.refuse_journal_pin("stop", &record.name)?;
         Self::stop_option_guards(&record, options)?;
         if record.adapter == turn_runner::ADAPTER {
-            let mut recovery = RecoveryAction::Doctor;
-            self.turn_runner_stop_guards(&record, options, &mut recovery)?;
+            self.turn_runner_stop_guards(&record, options, recovery)?;
             return Ok(record.token);
         }
         if record.is_headless() {
-            self.headless_stop_preflight(&record, options)?;
+            self.headless_stop_preflight(&record, options, refuse_blocked_wrapper)?;
             return Ok(record.token);
         }
         if options.retire_dead_adoption {
@@ -3861,12 +4800,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Ok(record.token);
         }
         if self.pending_move_destination_for_stop(&record)?.is_some() {
+            *recovery = RecoveryAction::Move {
+                name: record.name.clone(),
+                token: record.token.clone(),
+            };
             return Err(fail(format!(
                 "refusing to stop {old_name:?}: move is incomplete"
             )));
         }
         self.slot_stop_plan(old_name, &record, options.keep_slot)?;
-        if self.dead_record_stop_preflight(old_name, &record, options)? {
+        if self.dead_record_stop_preflight(old_name, &record, options, recovery)? {
             return Ok(record.token);
         }
         if options.expected_record_sha256.is_some() {
@@ -3874,7 +4817,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "--expected-record-sha256 requires --recover-legacy-adoption or --retire-dead-adoption",
             ));
         }
-        self.archive_destination(&record)?;
+        self.check_archive_destination(&record)?;
         Ok(record.token)
     }
 
@@ -3905,9 +4848,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     }),
             };
         let revived = if alive {
+            // A live target can still owe the tree a revive debt, and
+            // designating it beside one leaves its edge unrejudged.
+            if let Some(settled) = self.settle_revive_debts_for(new_name)? {
+                if settled["revive_debt_standing"] == true {
+                    return Err(fail(format!(
+                        "a revive debt for {new_name:?} still stands ({}), so the \
+                         handover designated nobody",
+                        settled["debt_outcomes"]
+                    )));
+                }
+            }
             false
         } else {
-            self.revive(new_name, false, None, std::time::Duration::from_secs(30))?;
+            // The plain revive settles a standing debt and launches
+            // nothing, which would hand the team to a lane that never
+            // came up.
+            self.revive_settling_debts(new_name, std::time::Duration::from_secs(30))?;
             true
         };
         let designation = self.coordinator_set(new_name)?;
@@ -4086,6 +5043,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if matches!(action, ManageAction::Pin | ManageAction::Unpin) {
             let _lock = self.lock(agent_name)?;
             let mut record = self.load(agent_name)?;
+            // Pinning skips the cap, not the pin another route holds
+            // on these bytes; this save is unconditional.
+            self.refuse_pinned_record("manage", &record)?;
             let previous = record.pinned_explicit();
             record.set_pinned(match action {
                 ManageAction::Pin => Some(true),
@@ -4130,15 +5090,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // #3015: lifecycle, then the leaf direct-report lock through
         // the save; pin and unpin above are exempt.
         let _direct_lock = self.direct_reports_lock()?;
-        let warnings = self.manage_direct_report_warnings(agent_name, &record, edge.as_ref())?;
+        let (warnings, unowned) = self.manage_direct_report_warnings(
+            agent_name,
+            &record,
+            edge.as_ref(),
+            matches!(action, ManageAction::Caller),
+        )?;
         let previous = record.edge(MANAGED_BY);
         record.set_edge(MANAGED_BY, edge.as_ref());
+        if let Some(marker) = &unowned {
+            record.set_unowned(marker.as_ref());
+        }
         self.save(&record)?;
         let mut result = json!({
             "name": record.name,
             "token": record.token,
             "managed_by": edge,
             "previous": previous,
+            "unowned": record.unowned().is_some(),
         });
         if !warnings.is_empty() {
             result["direct_report_warnings"] = json!(warnings);
@@ -4177,6 +5146,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             record.set_viewer_kind(kind);
         }
         if previous != tab || kind.is_some() {
+            self.refuse_pinned_record("set viewer tab", &record)?;
             self.save(&record)?;
         }
         Ok(json!({
@@ -4197,6 +5167,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if record.lifecycle != "launch_failed" {
             return Ok(false);
         }
+        // A journal or a departure owns the lifecycle it pinned,
+        // however live the pane looks to hygiene.
+        self.refuse_pinned_record("promote launch-failed lane", &record)?;
         record.lifecycle = "running".to_owned();
         record.error = None;
         self.save(&record)?;
@@ -4528,6 +5501,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 if keep {
                     return Ok(tab.to_owned());
                 }
+                // Keeping a viewer writes nothing, so the pin only
+                // matters once this path would replace and record
+                // one. Judging it before the close keeps a refusal
+                // from leaving the lane with no tab at all.
+                self.refuse_pinned_record("viewer ensure", &snapshot)?;
                 // Replace: close ONLY a proven-ours, single-pane tab whose pane is
                 // an idle shell, or (for a recorded tail viewer) provably runs
                 // `agentctl tail NAME` in its foreground. A label alone never
@@ -4564,6 +5542,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
             }
         }
+        self.refuse_pinned_record("viewer ensure", &snapshot)?;
         let (tab, pane) = self
             .client
             .create_tab_with_pane(workspace, agent_name, &snapshot.cwd, &[])
@@ -4591,6 +5570,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     return Ok(theirs);
                 }
             }
+            // The authoritative recheck, under the record lock: a
+            // journal or a departure can land while Herdr works.
+            manager.refuse_pinned_record("viewer ensure", &record)?;
             record.set_viewer_tab(Some(&tab));
             record.set_viewer_kind(Some("console"));
             record.set_viewer_created_at(Some(
@@ -4893,6 +5875,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Ok((recorded, ViewerRecreation::StaleTailProtected(reason)))
             }
             HeadlessViewerProof::Dead(_) | HeadlessViewerProof::StaleTail(_) => {
+                // A live or unproven viewer stays untouched above.
+                // Recreating a dead one records the outcome, so a
+                // pinned record refuses before anything is typed.
+                let pinned = self.load(agent_name)?;
+                self.refuse_pinned_record("viewer recreation", &pinned)?;
                 let tab = recorded.unwrap_or_default();
                 // In place when the recorded tab is ours, holds exactly
                 // one pane, and that pane is a proven idle shell: type the
@@ -4945,6 +5932,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         let _lock = self.lock(agent_name)?;
                         let mut record = self.load(agent_name)?;
                         if record.viewer_tab().as_deref() == Some(tab.as_str()) {
+                            self.refuse_pinned_record("viewer recreation", &record)?;
                             record.set_viewer_kind(Some("console"));
                             record.set_viewer_created_at(Some(
                                 SystemTime::now()
@@ -5179,6 +6167,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut record = self.load(agent_name)?;
         let previous = record.purpose();
         if previous != new {
+            self.refuse_pinned_record("purpose", &record)?;
             record.set_purpose(new.as_deref());
             self.save(&record)?;
         }
@@ -5200,10 +6189,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// part of the record, so it follows the agent through rename, restore and revive.
     pub fn set_standing(&self, agent_name: &str, standing: bool) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
+        // The cap leaf inside the lifecycle lock, as every role
+        // writer owes: clearing a stamp changes who can hold
+        // reports, so a start's locked snapshot must see it whole.
+        let _cap = self.cap_leaf_lock()?;
         let mut record = self.load(agent_name)?;
+        // Standing may clear a finished stamp in the same write,
+        // which is exactly the rewrite a journal's digest and a
+        // stop route both forbid. The refusal stands even for a
+        // no-op, as the departure half always did.
+        self.refuse_pinned_record("set --standing", &record)?;
         let previous = record.standing();
         record.set_standing(standing);
-        if previous != standing {
+        // Standing clears a stamp in the same write, without
+        // bringing any reports back: they were rewritten then.
+        let cleared = standing && record.finished().is_some();
+        if cleared {
+            record.set_finished(None);
+        }
+        if previous != standing || cleared {
             self.save(&record)?;
         }
         Ok(json!({
@@ -5326,17 +6330,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         allow_coordinator: bool,
     ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
-        // An interrupted revive finishes from its journal, which would
-        // overwrite this change: refuse by name, as refresh-profile does.
-        if super::revive::journals(&self.registry)?
-            .iter()
-            .any(|journal| journal.name == agent_name)
-        {
-            return Err(fail(format!(
-                "agent '{agent_name}' has an interrupted revive; run `agentctl revive {agent_name}` to finish it before changing its launch arguments"
-            )));
-        }
         let mut record = self.load(agent_name)?;
+        // An interrupted revive, rename, or restart finishes from
+        // its journal, which pins these bytes by digest, and a
+        // departure leaves them to its stop route. Either refuses
+        // by the record's own name, since an alias the caller typed
+        // isn't the name a journal reserves.
+        self.refuse_pinned_record("set launch arguments", &record)?;
         if record.lifecycle == "starting" {
             return Err(fail(format!(
                 "agent {agent_name:?} is starting (lifecycle 'starting'); wait for its launch to finish, or stop it if the launch is wedged, before changing its launch arguments"
@@ -5739,6 +6739,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// children order by the shared ordering key (#2950 agentctl-tab-ordering-policy), so
     /// coordinators among siblings come first by transitive report count.
     pub fn tree(&self) -> Result<Value> {
+        self.clean_departures()?;
         let records = self.readable_records()?;
         let designation = self.designated_record(&records)?;
         let designated = designation
@@ -5778,14 +6779,76 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         designation: Option<&Designation>,
         designated: Option<&str>,
     ) -> Value {
+        let departures = super::coordination::read_departures(&self.registry);
+        self.tree_document_at(
+            records,
+            designation,
+            designated,
+            &departures,
+            unix_seconds(),
+        )
+    }
+
+    /// [`Self::tree_document`] at a snapshot's own departures and
+    /// time. An org plan judged parking expiry and departure at
+    /// that instant, so its before and after trees must not rebuild
+    /// nodes from a fresh read that could disagree with the plan.
+    pub(super) fn tree_document_at(
+        &self,
+        records: &[AgentRecord],
+        designation: Option<&Designation>,
+        designated: Option<&str>,
+        departures: &Departures,
+        now: f64,
+    ) -> Value {
         let designated = designated.map(str::to_owned);
-        let nodes = Self::control_nodes(records);
+        let nodes = control_nodes_at(records, departures, now);
         let registry = self.registry_text();
         let boot = agent_queue::identity::current_boot_id().ok();
-        let EffectiveTree { parents, notes, .. } =
-            effective_tree(&nodes, Path::new(&registry), designated.as_deref());
+        let effective = effective_tree(&nodes, Path::new(&registry), designated.as_deref());
+        let (parents, notes) = (effective.parents.clone(), effective.notes.clone());
+        // Recorded edges stay visible as annotations rather than as
+        // the shape: a lane names what it rolled up from, and a
+        // nominal manager says how many recorded reports it doesn't hold.
+        let annotations: BTreeMap<String, Value> = nodes.iter().map(|node| {
+            let recorded: Vec<String> = nodes.iter()
+                .filter(|n| effective.raw.get(&n.name).cloned().flatten().as_deref() == Some(node.name.as_str()))
+                .map(|n| n.name.clone()).collect();
+            let held: Vec<&String> = recorded.iter()
+                .filter(|n| effective.parent(n) == Some(node.name.as_str())).collect();
+            (node.name.clone(), json!({
+                "departing": node.departing,
+                "counting": effective.counts(&node.name),
+                "effective_parent": effective.parent(&node.name),
+                "recorded_parent": effective.raw.get(&node.name).cloned().flatten(),
+                "recorded_authority": effective.recorded_authority.get(&node.name).copied().flatten(),
+                "authority": effective.authority.get(&node.name).copied().flatten(),
+                "manager_role": node.manager_role.as_ref().map(|r| json!({
+                    "state": r.state, "grant_id": r.grant_id,
+                    "current": current_grant(&nodes, Path::new(&registry), node).is_some()
+                        && node.holds_nothing(designated.as_deref()).is_none(),
+                    "root": r.root.as_ref().map(|root| root.name.clone()),
+                })),
+                "creation_only": Some(node.name.as_str()) != designated.as_deref()
+                    && current_grant(&nodes, Path::new(&registry), node).is_none()
+                    && nodes.iter().any(|n| effective.raw.get(&n.name).cloned().flatten().as_deref() == Some(node.name.as_str())
+                        && effective.recorded_authority.get(&n.name).copied().flatten() == Some("creation")),
+                "parked": node.parked.as_ref().map(|p| json!({
+                    "reason": p.reason, "parked_at": p.parked_at, "review_at": p.review_at,
+                    "overdue": node.park_overdue(),
+                })),
+                "finished": node.finished.as_ref().map(|f| json!({
+                    "kind": f.kind, "since": f.since, "verdict": f.verdict,
+                })),
+                "unowned": node.unowned.is_some(),
+                "standing": node.standing,
+                "holds_nothing": node.holds_nothing(designated.as_deref()),
+                "recorded_reports": recorded,
+                "recorded_reports_not_held": recorded.len() - held.len(),
+            }))
+        }).collect();
         let restore_agents = restore_agent_names(&self.registry);
-        let facts = self.ordering_facts_from(records, designated.clone());
+        let facts = self.ordering_facts_at(records, designated.clone(), &nodes);
         // The resolved speaker row per agent (#3135), judged against
         // these records and this root, so a stale grant shows as
         // stale in the tree that made it stale.
@@ -5818,6 +6881,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             facts: &crate::tab_order::OrderFacts,
             counts: &BTreeMap<String, crate::tab_order::ReportCounts>,
             speakers: &BTreeMap<String, Value>,
+            annotations: &BTreeMap<String, Value>,
         ) -> Value {
             let record = records.iter().find(|record| record.name == name);
             let mut child_names: Vec<String> = parents
@@ -5844,6 +6908,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         facts,
                         counts,
                         speakers,
+                        annotations,
                     )
                 })
                 .collect();
@@ -5866,6 +6931,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // stale grant stays visible, with the reason it
                 // speaks for nobody now.
                 "team_speaker": speakers.get(name),
+                "coordination": annotations.get(name),
                 "children": children,
             })
         }
@@ -5893,6 +6959,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     &facts,
                     &counts,
                     &speakers,
+                    &annotations,
                 )
             })
             .collect();
@@ -5943,7 +7010,52 @@ pub fn render_tree(tree: &Value) -> String {
                 node["managed_by"]["agent"].as_str().unwrap_or("?")
             )),
             Some("cycle") => facts.push("managed_by forms a cycle; cut here".to_owned()),
+            Some("unclassified") => facts.push(format!(
+                "unclassified edge to {}; rolled up here",
+                node["coordination"]["recorded_parent"]
+                    .as_str()
+                    .unwrap_or("?")
+            )),
+            Some("parked") => facts.push(format!(
+                "parked until review ({})",
+                node["coordination"]["parked"]["reason"]
+                    .as_str()
+                    .unwrap_or("no reason")
+            )),
+            Some("parked-overdue") => facts.push(format!(
+                "parked, review overdue ({})",
+                node["coordination"]["parked"]["reason"]
+                    .as_str()
+                    .unwrap_or("no reason")
+            )),
+            Some("unowned") => {
+                facts.push("deliberately unowned; counts at the coordinator".to_owned())
+            }
             _ => {}
+        }
+        let coordination = &node["coordination"];
+        if coordination["departing"] == true {
+            facts.push("departing".to_owned());
+        }
+        if let Some(kind) = coordination["finished"]["kind"].as_str() {
+            facts.push(format!("finished ({kind})"));
+        }
+        match coordination["manager_role"]["state"].as_str() {
+            Some("granted") if coordination["manager_role"]["current"] == true => {
+                facts.push("granted manager".to_owned())
+            }
+            Some(state @ ("declined" | "revoked")) => facts.push(format!("manager role {state}")),
+            Some(_) => facts.push("manager grant not current".to_owned()),
+            None if coordination["creation_only"] == true => {
+                facts.push("creation-only manager".to_owned())
+            }
+            None => {}
+        }
+        if let Some(not_held) = coordination["recorded_reports_not_held"]
+            .as_u64()
+            .filter(|n| *n > 0)
+        {
+            facts.push(format!("{not_held} recorded report(s) it doesn't hold"));
         }
         let created = node["created_by"]["agent"].as_str();
         let managed = node["managed_by"]["agent"].as_str();
@@ -6014,7 +7126,17 @@ mod tests {
             name: name.to_owned(),
             token: format!("t-{name}"),
             former_tokens: Vec::new(),
+            created_by: managed_by.clone(),
             managed_by,
+            managed_by_malformed: false,
+            lifecycle: "running".to_owned(),
+            manager_role: None,
+            parked: None,
+            unowned: None,
+            finished: None,
+            departing: false,
+            standing: false,
+            now: 1_000_000.0,
             reachable,
         }
     }

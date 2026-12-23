@@ -133,7 +133,22 @@
 //! pane lock; nothing inside it waits for or tries a lifecycle, identity, queue, pane,
 //! chat-binding, or designation lock, and it is dropped before any launch, brief, delegate
 //! send, or drain. The tree writers take one global order (#3129, #3135): chat-binding,
-//! designation, sorted lifecycle locks, identity where a path takes it, then this leaf. A
+//! designation, sorted lifecycle locks, identity where a path takes it, then this leaf, with
+//! one exception. A finished stamp judges its subject's queue as well as its span, and work a
+//! drain delivered after the pass classified the lane is invisible to a scan of the waiting
+//! lanes, so that transaction's narrow rounds try the subject's queue delivery lock between
+//! identity and the leaf — the chain's own lifecycle, identity, delivery position — whenever
+//! the judgement produced a plan that would write. Every lock in a round is a nonblocking try,
+//! a busy one drops the whole set before the round sleeps and rejudges, and the rounds refuse
+//! after two minutes, so nothing in a round ever waits while holding anything and the set adds
+//! no wait edge in either direction. The leaf is therefore tried, never waited for, under
+//! delivery in that one set; a queue that does not exist yet needs no delivery lock there,
+//! since the lane's lifecycle lock already stands before any managed sender can create it. No
+//! other tree set tries a queue lock — departure preparation, an archived repeat, and the
+//! evicted-token transaction ask for no delivery lock at all — and once any set stands,
+//! nothing inside the leaf waits for or tries another lock. A drainer holding delivery across a
+//! claim or a commit only sends a stamp round around again, exactly as a busy lifecycle lock
+//! does. A
 //! coordinator replacement or a repair apply locks its target and lanes and drops the leaf
 //! once its edge writes and, for a replacement, the designation write land, before any
 //! declarations work; an org move or a team-speaker grant or revoke locks every record by
@@ -190,3 +205,4 @@ pub mod schema;
 pub mod text;
 
 pub use error::{Error, ErrorKind, Result};
+pub use schema::SendKind;

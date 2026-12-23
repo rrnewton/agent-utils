@@ -1768,6 +1768,7 @@ def _deregistration_evidence(state: Path) -> tuple[str, str] | None:
             plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
         if (journal.get("schema") != "agentctl-chat-deregistration/v1"
+                or not isinstance(stage, str)
                 or stage not in ("planned", "queues_done", "renamed",
                                  "claims_removed", "complete")
                 or not _deregistration_hex(journal.get("deregistration_id"), 32)
@@ -1822,7 +1823,7 @@ def _deregistration_evidence(state: Path) -> tuple[str, str] | None:
     except (OSError, RuntimeError, ValueError):
         return ("deregistration_unreadable", "unreadable")
     code = "deregistered" if stage == "complete" else "deregistration_incomplete"
-    return (code, cast(str, stage))
+    return (code, stage)
 
 
 def _deregistration_code(state: Path) -> str | None:
@@ -4531,6 +4532,378 @@ def _proc_pids() -> list[int]:
     return [int(name) for name in os.listdir("/proc") if name.isdigit()]
 
 
+# --- The role-effective tree, read-only -------------------------------
+#
+# The manager, park, and departure commands are the Rust edition's,
+# and a lane this edition creates records no edge; the one
+# coordination field it writes is the deliberate-unowned marker on
+# its own starts, so a lane it creates keeps counting instead of
+# spending a span only in its own check. It must also read the tree
+# the Rust edition recorded: the cap, the
+# children counts, and the list ordering all derive from the one
+# tree below, mirroring the Rust `effective_tree`/`edge_authority`
+# and its coordination-field validators. A recorded edge alone
+# never creates authority: the designated coordinator needs no
+# grant, a creation edge authorizes exactly the helper it created,
+# and every other real manager holds a current explicit grant.
+
+_PROOF_ANCESTRY = "harness-ancestry"
+_PROOF_ASSIGNED = "assigned"
+_MAX_PARK_SECONDS = 7.0 * 86_400.0
+_FINISHED_VERDICT_CHARS = 160
+_ABSENT = object()
+
+
+@dataclass(frozen=True)
+class _ControlEdge:
+    agent: str
+    registry: str
+    token: str
+    proof: str
+
+
+@dataclass(frozen=True)
+class _ManagerRole:
+    state: str
+    root_registry: str | None
+    root_token: str | None
+    proof_token: str | None
+
+
+@dataclass(frozen=True)
+class _ControlNode:
+    name: str
+    token: str
+    former_tokens: tuple[str, ...]
+    managed_by: _ControlEdge | None
+    created_by: _ControlEdge | None
+    lifecycle: str
+    manager_role: _ManagerRole | None
+    parked_review_at: float | None  # the park's review, when parked
+    unowned: bool
+    finished: bool
+    departing: bool
+    standing: bool
+    now: float
+
+    def answers_to(self, token: str) -> bool:
+        return self.token == token or token in self.former_tokens
+
+    def live(self) -> bool:
+        return self.lifecycle in ("running", "starting")
+
+    def terminal(self) -> bool:
+        return self.lifecycle in ("stopping", "stopped", "launch_failed")
+
+    def park_overdue(self) -> bool:
+        return self.parked_review_at is not None and self.now >= self.parked_review_at
+
+    def finished_for(self, designated: str | None) -> bool:
+        """Finished as the tree judges it: designation wins over a
+        stamp, though never over a terminal lifecycle."""
+        return self.terminal() or (
+            self.finished and not self.standing and self.name != designated)
+
+    def holds_nothing(self, designated: str | None) -> str | None:
+        """Why this lane can't hold reports, when it can't.
+
+        Designation wins over a declined or revoked role as it wins
+        over a finished stamp, because a root that held nothing
+        would leave its rewired reports unclassified with no remedy:
+        `manage --by` would refuse it and `manager grant` refuses
+        the coordinator itself. The state stays on the record rather
+        than clearing, so a later root move finds a declined
+        previous coordinator still declined. Departing, parked, and
+        terminal still hold nothing, root included, and a standing
+        agent's stamp finishes nothing."""
+        if self.departing:
+            return "departing"
+        if self.parked_review_at is not None:
+            return "parked"
+        if self.finished_for(designated):
+            return "finished"
+        if self.name == designated:
+            return None
+        if self.manager_role is not None and self.manager_role.state in (
+                "declined", "revoked"):
+            return self.manager_role.state
+        return None
+
+
+@dataclass(frozen=True)
+class _EffectiveTree:
+    raw: dict[str, str | None]
+    parents: dict[str, str | None]
+    notes: dict[str, str]
+    counting: dict[str, bool]
+    departing: dict[str, bool]
+    authority: dict[str, str | None]
+    # The snapshot's nodes themselves, because guidance built from
+    # names alone can't tell a movable lane from an overdue park.
+    nodes: tuple[_ControlNode, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Departures:
+    tokens: tuple[str, ...]  # exact current tokens the markers name
+    malformed: tuple[str, ...]
+
+    def require_clean(self) -> None:
+        if self.malformed:
+            raise AgentDeliveryError(
+                f"malformed departure marker(s) {', '.join(self.malformed)}: a corrupt "
+                "marker can't be told from a departure, so tree reads and writes stop "
+                "until an operator removes it; `agentctl org audit` still lists what stands")
+
+
+def _byte_len(value: str) -> int:
+    """A string's UTF-8 length, as the Rust validators' `len()` reads
+    it; a lone surrogate this edition's loader let through is longer
+    than any bound, never a crash."""
+    try:
+        return len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        return 1 << 30
+
+
+def _f64(value: object) -> float | None:
+    """One JSON number as an f64 field decodes it, else None: a
+    boolean, a string, and an integer past the f64 range are no
+    number here."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return float(value)
+    except OverflowError:
+        return None
+
+
+def _finite_time(value: float) -> bool:
+    return math.isfinite(value) and value >= 0.0
+
+
+def _optional(document: dict[str, object], key: str) -> object:
+    """An optional field's value: _ABSENT for absent or null, as a
+    serde `Option` decodes both."""
+    value = document.get(key, _ABSENT)
+    return _ABSENT if value is None else value
+
+
+def _optional_string(document: dict[str, object], key: str) -> str | None | object:
+    """An `Option<String>`: the string, None when absent, _ABSENT
+    when the stored type is no string at all (the whole field then
+    fails to decode)."""
+    value = _optional(document, key)
+    if value is _ABSENT:
+        return None
+    return value if isinstance(value, str) else _ABSENT
+
+
+def _optional_time(document: dict[str, object], key: str) -> float | None | object:
+    value = _optional(document, key)
+    if value is _ABSENT:
+        return None
+    number = _f64(value)
+    return number if number is not None else _ABSENT
+
+
+def _proof_kind(proof: object) -> str | None:
+    if isinstance(proof, dict):
+        kind = proof.get("kind")
+        return kind if isinstance(kind, str) else None
+    return None
+
+
+def _valid_proof(proof: object) -> bool:
+    """Whether a proof object has the shape its kind promises. Agent
+    proofs name a generation; the owner console names a user, and
+    tool-written markers name the operation that settled them."""
+    kind = _proof_kind(proof)
+    if not isinstance(proof, dict):
+        return False
+    if kind in ("designated-coordinator", "manager", "previous-coordinator",
+                "self", "agent"):
+        agent_name, token = proof.get("agent"), proof.get("token")
+        return (isinstance(agent_name, str) and registry_layout.is_agent_name(agent_name)
+                and isinstance(token, str) and bool(token) and _byte_len(token) <= 512)
+    if kind == "owner-console":
+        user = proof.get("user")
+        return (isinstance(user, str) and bool(user) and _byte_len(user) <= 128
+                and "\n" not in user)
+    return kind in ("unproved", "departure", "revive", "coordinator-replacement", "stop")
+
+
+def _decode_edge(value: object) -> _ControlEdge | None:
+    """The well-formed edge `value` carries, else None: four strings,
+    a valid agent name, and a nonempty token, as the Rust edge
+    decode reads it (an empty registry is still an edge; it just
+    resolves in no registry)."""
+    if not isinstance(value, dict):
+        return None
+    named = value.get("agent")
+    edge_registry = value.get("registry")
+    token = value.get("token")
+    proof = value.get("proof")
+    if not (isinstance(named, str) and registry_layout.is_agent_name(named)
+            and isinstance(edge_registry, str)
+            and isinstance(token, str) and token
+            and isinstance(proof, str)):
+        return None
+    return _ControlEdge(named, edge_registry, token, proof)
+
+
+def _valid_edge(edge: _ControlEdge) -> bool:
+    """An edge a writer promises to restore from: absolute registry
+    and one of the two proofs, beyond the plain decode."""
+    return (registry_layout.is_agent_name(edge.agent) and bool(edge.token)
+            and edge.registry.startswith("/")
+            and edge.proof in (_PROOF_ANCESTRY, _PROOF_ASSIGNED))
+
+
+def _decoded_manager_role(value: object) -> _ManagerRole | None:
+    """The well-formed manager role a record carries, else None: a
+    malformed or newer-schema value reads as no authority this build
+    can judge. The stored types must decode first (a grant id that
+    isn't a string fails the whole field, unknown keys don't), then
+    the state's own proof and grant facts must hold."""
+    if not isinstance(value, dict):
+        return None
+    schema, state = value.get("schema"), value.get("state")
+    changed_at = _f64(value.get("changed_at"))
+    if "proof" not in value or not isinstance(schema, str) \
+            or not isinstance(state, str) or changed_at is None:
+        return None
+    grant_id = _optional_string(value, "grant_id")
+    charter_message_id = _optional_string(value, "charter_message_id")
+    brief_sha256 = _optional_string(value, "brief_sha256")
+    attempt = _optional(value, "charter_attempt")
+    if _ABSENT in (grant_id, charter_message_id, brief_sha256):
+        return None
+    if attempt is not _ABSENT and (
+            isinstance(attempt, bool) or not isinstance(attempt, int)
+            or not 0 <= attempt < 2**64):
+        return None
+    root = _optional(value, "root")
+    root_name = root_registry = root_token = None
+    if root is not _ABSENT:
+        if not isinstance(root, dict):
+            return None
+        root_name, root_registry, root_token = (
+            root.get("name"), root.get("registry"), root.get("token"))
+        if not all(isinstance(item, str)
+                   for item in (root_name, root_registry, root_token)):
+            return None
+    root_ok = root is _ABSENT or (
+        isinstance(root_name, str) and registry_layout.is_agent_name(root_name)
+        and isinstance(root_token, str) and bool(root_token)
+        and isinstance(root_registry, str) and root_registry.startswith("/"))
+    proof = value.get("proof")
+    kind = _proof_kind(proof)
+    proof_ok = _valid_proof(proof) and (
+        (state == "granted" and kind in (
+            "designated-coordinator", "manager", "owner-console",
+            "previous-coordinator"))
+        or (state == "declined" and kind == "self")
+        or (state == "revoked" and kind in (
+            "designated-coordinator", "manager", "owner-console")))
+    def journal_id(item: object) -> bool:
+        return isinstance(item, str) and _JOURNAL_ID.fullmatch(item) is not None
+
+    granted_ok = state != "granted" or (journal_id(grant_id) and root is not _ABSENT and root_ok)
+    if not (schema == "agentctl-manager-role/v1"
+            and state in ("granted", "declined", "revoked")
+            and _finite_time(changed_at) and proof_ok and granted_ok
+            and (grant_id is None or journal_id(grant_id)) and root_ok
+            and (attempt is _ABSENT or (isinstance(attempt, int) and attempt >= 1))
+            and (charter_message_id is None or (isinstance(charter_message_id, str)
+                 and bool(charter_message_id) and _byte_len(charter_message_id) <= 255))
+            and (brief_sha256 is None or (isinstance(brief_sha256, str)
+                 and _byte_len(brief_sha256) == 64
+                 and all(character in "0123456789abcdefABCDEF"
+                         for character in brief_sha256)))):
+        return None
+    proof_token = proof.get("token") if isinstance(proof, dict) else None
+    return _ManagerRole(
+        state,
+        root_registry if isinstance(root_registry, str) else None,
+        root_token if isinstance(root_token, str) else None,
+        proof_token if isinstance(proof_token, str) else None)
+
+
+def _decoded_parked_review(value: object) -> float | None:
+    """The review time of the park a record carries, only when it's
+    the park the writer promises: a review after the park and at
+    most seven days on, one bounded reason line, and a coordinator
+    or owner proof. Anything else reads as not parked."""
+    if not isinstance(value, dict):
+        return None
+    parked_at, review_at = _f64(value.get("parked_at")), _f64(value.get("review_at"))
+    reason = value.get("reason")
+    previous = _optional(value, "previous_managed_by")
+    previous_edge = None if previous is _ABSENT else _decode_edge(previous)
+    if previous is not _ABSENT and (
+            not isinstance(previous, dict)
+            or any(not isinstance(previous.get(key), str)
+                   for key in ("agent", "registry", "token", "proof"))):
+        return None  # the stored edge doesn't even decode
+    if parked_at is None or review_at is None or not isinstance(reason, str) \
+            or "parked_by" not in value:
+        return None
+    try:
+        reason_ok = validated_purpose(reason) == reason
+    except AgentDeliveryError:
+        reason_ok = False
+    if not (value.get("schema") == "agentctl-parked/v1"
+            and _finite_time(parked_at) and _finite_time(review_at)
+            and review_at > parked_at
+            and review_at - parked_at <= _MAX_PARK_SECONDS
+            and reason_ok
+            and _valid_proof(value.get("parked_by"))
+            and _proof_kind(value.get("parked_by")) in (
+                "designated-coordinator", "owner-console")
+            and (previous is _ABSENT
+                 or (previous_edge is not None and _valid_edge(previous_edge)))):
+        return None
+    return review_at
+
+
+def _has_unowned_marker(value: object) -> bool:
+    if not isinstance(value, dict) or "proof" not in value:
+        return False
+    unowned_at = _f64(value.get("unowned_at"))
+    reason = _optional_string(value, "reason")
+    return (value.get("schema") == "agentctl-unowned/v1"
+            and unowned_at is not None and _finite_time(unowned_at)
+            and _valid_proof(value.get("proof"))
+            and reason is not _ABSENT
+            and (reason is None or (isinstance(reason, str) and bool(reason)
+                 and _byte_len(reason) <= 64 and "\n" not in reason)))
+
+
+def _has_finished_stamp(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    kind, since = value.get("kind"), _f64(value.get("since"))
+    turn_stamp = _optional_time(value, "turn_stamp")
+    turn_end = _optional_time(value, "turn_end")
+    verdict = _optional_string(value, "verdict")
+    if _ABSENT in (turn_stamp, turn_end, verdict) or since is None:
+        return False
+    if kind in ("done", "blocked", "child-done"):
+        verdict_ok = (isinstance(verdict, str) and bool(verdict)
+                      and len(verdict) <= _FINISHED_VERDICT_CHARS
+                      and "\n" not in verdict and "\r" not in verdict)
+    else:
+        verdict_ok = kind == "dead"
+    return (value.get("schema") == "agentctl-finished/v1"
+            and isinstance(kind, str) and _finite_time(since)
+            and (turn_stamp is None
+                 or (isinstance(turn_stamp, float) and math.isfinite(turn_stamp)))
+            and (turn_end is None
+                 or (isinstance(turn_end, float) and _finite_time(turn_end)))
+            and verdict_ok)
+
+
 @dataclass(frozen=True)
 class _DirectReportAssessment:
     """One direct-report snapshot (#3015): the configured cap and its
@@ -4548,6 +4921,7 @@ class _DirectReportAssessment:
     stranded: tuple[str, ...]
     corrupt: tuple[str, ...]
     designation_unresolved: bool
+    nodes: tuple[_ControlNode, ...] = ()
 
 
 class ManagedAgents:
@@ -4706,6 +5080,272 @@ class ManagedAgents:
             agent._release_flock(descriptor, took)
             os.close(descriptor)
 
+    def _read_departures(self) -> _Departures:
+        """`REGISTRY/departures/` without creating anything, as the
+        Rust `read_departures` reads it. An absent directory is no
+        departures, while an unreadable one — a file standing where
+        the directory belongs, permissions that won't open it, an
+        entry the scan itself can't read — is a malformed finding,
+        because a permissions problem shouldn't fail open where a
+        malformed marker fails closed: the reader can't tell either
+        from a departure it couldn't see. A `.json` file that
+        doesn't decode as a well-formed private marker naming its
+        own nonce is malformed too. Exact current-token matching is
+        load-bearing, since a revived successor answers to the old
+        token only through its former tokens."""
+        directory = self.registry / "departures"
+        malformed: list[str] = []
+        try:
+            scan = os.scandir(directory)
+        except FileNotFoundError:
+            return _Departures((), ())
+        except OSError:
+            return _Departures((), (str(directory),))
+        paths: list[Path] = []
+        with scan:
+            while True:
+                try:
+                    entry = next(scan)
+                except StopIteration:
+                    break
+                except OSError:
+                    malformed.append(str(directory))
+                    continue
+                paths.append(Path(entry.path))
+        paths.sort()
+        tokens: list[str] = []
+        for path in paths:
+            if path.suffix != ".json":
+                continue
+            try:
+                value = agent._read_queue_json(
+                    str(path), "departure marker", require_private=True)
+            except Exception:
+                value = None
+            marker = value if isinstance(value, dict) else {}
+            nonce, named, token = (marker.get("nonce"), marker.get("agent"),
+                                   marker.get("token"))
+            began_at = _f64(marker.get("began_at"))
+            if (marker.get("schema") == "agentctl-departure/v1"
+                    and isinstance(nonce, str) and _JOURNAL_ID.fullmatch(nonce)
+                    and path.stem == nonce
+                    and isinstance(named, str) and registry_layout.is_agent_name(named)
+                    and isinstance(token, str) and token
+                    and began_at is not None and _finite_time(began_at)):
+                tokens.append(token)
+            else:
+                malformed.append(str(path))
+        return _Departures(tuple(tokens), tuple(malformed))
+
+    def _control_nodes(
+            self, documents: dict[str, dict[str, object]],
+            departures: _Departures, now: float) -> list[_ControlNode]:
+        """Every readable document as a control node at one snapshot
+        instant, in name order. Coordination fields come from where
+        the record kind keeps them (`_record_field`), a malformed one
+        reads as absent, and only an exact current token departs."""
+        nodes = []
+        for name in sorted(documents):
+            document = documents[name]
+            token = document.get("token")
+            former = self._record_field(document, "former_tokens")
+            lifecycle = document.get("lifecycle")
+            nodes.append(_ControlNode(
+                name=name,
+                token=token if isinstance(token, str) else "",
+                former_tokens=tuple(
+                    item for item in former if isinstance(item, str))
+                if isinstance(former, list) else (),
+                managed_by=_decode_edge(self._record_field(document, "managed_by")),
+                created_by=_decode_edge(self._record_field(document, "created_by")),
+                lifecycle=lifecycle if isinstance(lifecycle, str) else "",
+                manager_role=_decoded_manager_role(
+                    self._record_field(document, "manager_role")),
+                parked_review_at=_decoded_parked_review(
+                    self._record_field(document, "parked")),
+                unowned=_has_unowned_marker(self._record_field(document, "unowned")),
+                finished=_has_finished_stamp(self._record_field(document, "finished")),
+                departing=isinstance(token, str) and token in departures.tokens,
+                standing=self._record_field(document, "standing") is True,
+                now=now,
+            ))
+        return nodes
+
+    def _current_grant(
+            self, nodes: Sequence[_ControlNode], manager: _ControlNode) -> bool:
+        """Whether `manager` holds a current explicit grant here. The
+        recorded root is provenance, so a changed coordinator
+        doesn't stale a grant; another registry's grant, or root or
+        granter tokens two records answer to, isn't current."""
+        role = manager.manager_role
+        registry_components = self._path_components(
+            self._realpath_or_spelled(self.registry))
+        if role is None or role.state != "granted" \
+                or role.root_registry is None or role.root_token is None \
+                or self._path_components(role.root_registry) != registry_components:
+            return False
+
+        def ambiguous(token: str) -> bool:
+            return sum(node.answers_to(token) for node in nodes) > 1
+
+        return not ambiguous(role.root_token) and not (
+            role.proof_token is not None and ambiguous(role.proof_token))
+
+    def _effective_tree(
+            self, documents: dict[str, dict[str, object]],
+            designated: str | None, *,
+            departures: _Departures | None = None,
+            now: float | None = None) -> _EffectiveTree:
+        """The one role-effective tree every reader here derives.
+
+        `raw` keeps the recorded resolved parents as annotations.
+        `parents` is the shape: the coordinator has none, a parked
+        lane sits on the coordinator's list, and everyone else walks
+        the recorded chain skipping unauthorized edges to the first
+        authorized manager not already on the walk. A seen set ends
+        that walk, never a depth bound, so a nominal chain reaches
+        a granted ancestor however far away it stands while a cycle
+        still finds nobody. A walk that ends, leaves the
+        registry, or closes on itself leaves the lane parentless; a
+        deterministic cut then settles a cycle the authorized edges
+        themselves form, at the first walked member on it, and every
+        remaining parentless agent hangs under the coordinator.
+        Counting is a fact about the lane, not about where display
+        hung it: a live lane counts when its edge resolves, when a
+        deliberate-unowned marker stands, or when its park's review
+        has passed, and the coordinator never counts. One `now`
+        judges every park in the snapshot. Callers that must fail
+        closed on malformed departure markers (the cap) read them
+        first and pass them in; ordering and children counts stay
+        best-effort, as the Rust readers do."""
+        if departures is None:
+            departures = self._read_departures()
+        nodes = self._control_nodes(
+            documents, departures, time.time() if now is None else now)
+        by_name = {node.name: node for node in nodes}
+        # A designation naming no node roots nothing.
+        designated = designated if designated in by_name else None
+        registry_components = self._path_components(
+            self._realpath_or_spelled(self.registry))
+
+        def here(text: str) -> bool:
+            return self._path_components(text) == registry_components
+
+        def resolve(edge: _ControlEdge) -> _ControlNode | None:
+            if not here(edge.registry):
+                return None
+            named = by_name.get(edge.agent)
+            if named is not None and named.answers_to(edge.token):
+                return named
+            return next((node for node in nodes if node.answers_to(edge.token)), None)
+
+        def tree_parent(node: _ControlNode) -> _ControlNode | None:
+            if node.managed_by is None:
+                return None
+            parent = resolve(node.managed_by)
+            return parent if parent is not None and parent.name != node.name else None
+
+        def edge_authority(node: _ControlNode, manager: _ControlNode) -> str | None:
+            if manager.holds_nothing(designated) is not None:
+                return None
+            if manager.name == designated:
+                return "coordinator"
+            if self._current_grant(nodes, manager):
+                return "grant"
+            # Creation authority is edge-scoped: ancestry proof, and a
+            # `created_by` in this registry naming a token that same
+            # manager record answers to.
+            if node.managed_by is not None and node.managed_by.proof == _PROOF_ANCESTRY \
+                    and node.created_by is not None \
+                    and here(node.created_by.registry) \
+                    and manager.answers_to(node.created_by.token):
+                return "creation"
+            return None
+
+        raw: dict[str, str | None] = {}
+        recorded_authority: dict[str, str | None] = {}
+        for node in nodes:
+            parent = tree_parent(node)
+            raw[node.name] = parent.name if parent is not None else None
+            recorded_authority[node.name] = (
+                edge_authority(node, parent) if parent is not None else None)
+        parents: dict[str, str | None] = {}
+        authority: dict[str, str | None] = {}
+        notes: dict[str, str] = {}
+        counting: dict[str, bool] = {}
+        departing: dict[str, bool] = {}
+        for node in nodes:
+            departing[node.name] = node.departing
+            resolved = raw[node.name] is not None
+            if node.parked_review_at is not None:
+                notes[node.name] = "parked-overdue" if node.park_overdue() else "parked"
+            elif resolved:
+                notes[node.name] = (
+                    "managed" if recorded_authority[node.name] else "unclassified")
+            elif node.unowned:
+                notes[node.name] = "unowned"
+            elif node.managed_by is not None:
+                notes[node.name] = "manager-not-here"
+            else:
+                notes[node.name] = "unmanaged"
+            counting[node.name] = node.live() and node.name != designated and (
+                # Expiry changes the counting, not the ownership.
+                node.park_overdue() if node.parked_review_at is not None
+                else resolved or node.unowned)
+            if node.name == designated:
+                parents[node.name] = None
+                authority[node.name] = None
+                continue
+            if node.parked_review_at is not None:
+                # Parking wins over an edge an older build may have
+                # written beside the park.
+                parents[node.name] = designated
+                authority[node.name] = "coordinator" if designated else None
+                continue
+            # The roll-up walks until an authorized manager, the end
+            # of the recorded chain, or a name this walk has already
+            # seen. That last case is a nominal cycle, and it finds
+            # nobody, so the coordinator fallback below claims the
+            # lane for display under its standing note.
+            seen = {node.name}
+            current = node
+            found: tuple[str, str] | None = None
+            while True:
+                manager = tree_parent(current)
+                if manager is None or manager.name in seen:
+                    break
+                kind = edge_authority(current, manager)
+                if kind is not None:
+                    found = (manager.name, kind)
+                    break
+                seen.add(manager.name)
+                current = manager
+            parents[node.name] = found[0] if found else None
+            authority[node.name] = found[1] if found else None
+        # A cycle the authorized edges themselves form, cut only at a
+        # walked node that's itself on it. One that merely leads into
+        # a cycle keeps its parent, and the note keeps explaining the
+        # counting for a parked lane.
+        for node in nodes:
+            seen = {node.name}
+            current_name = parents[node.name]
+            while current_name is not None:
+                if current_name in seen:
+                    if current_name == node.name:
+                        parents[node.name] = None
+                        if node.parked_review_at is None:
+                            notes[node.name] = "cycle"
+                    break
+                seen.add(current_name)
+                current_name = parents.get(current_name)
+        if designated is not None:
+            parents[designated] = None
+            for name, standing_parent in parents.items():
+                if standing_parent is None and name != designated:
+                    parents[name] = designated
+        return _EffectiveTree(
+            raw, parents, notes, counting, departing, authority, tuple(nodes))
+
     def _direct_report_assessment(self) -> _DirectReportAssessment:
         """The effective control tree's live direct reports (#3015).
 
@@ -4719,60 +5359,38 @@ class ManagedAgents:
         the other layout's record, a loose or unsafe directory, and
         an invalid record are all unreadable, while a layout-1 stray
         beside a layout-2 record still reads that record. A
-        queue-only directory or a lone file is no agent. Parents
-        resolve as `_order_parents` resolves them (canonical
-        registry, current or former token, no self-edge), then the Rust tree
-        algorithm runs verbatim over all readable lifecycles in name
-        order: a cycle is cut at the first walked member on it, an
-        agent that merely leads into a cycle keeps its parent, the
-        designated root's parent is cleared, and every other
-        parentless agent hangs under the root. Only then are running
-        or starting reports kept, so a stopped sub-coordinator keeps
-        its live children and stopped, stopping, and launch-failed
-        records count nowhere."""
+        queue-only directory or a lone file is no agent. The
+        role-effective tree (`_effective_tree`) then decides the
+        parents and the counting over all readable lifecycles in name
+        order, so a nominal, finished, parked, departing, declined,
+        or revoked manager relieves nobody's span, an unexpired park
+        spends none, and an overdue park or a deliberate-unowned
+        marker counts at the root; lanes that were already
+        free-floating still count for nobody. Departure markers are
+        read first and a malformed one stops the cap, cap off
+        included, because a corrupt marker can't be told from a
+        departure; one snapshot time judges every park. Only live
+        counted reports are kept, so stopped, stopping, and
+        launch-failed records count nowhere."""
+        departures = self._read_departures()
+        departures.require_clean()
+        now = time.time()
         cap, settings_warning = direct_report_cap(self.registry)
-        documents: dict[str, dict[str, object]] = {}
-        corrupt: list[str] = []
-        for other in registry_layout.recorded_names(self.registry):
-            try:
-                directory = registry_layout.directory(self.registry, other)
-                agent._validate_private_directory(str(directory), "agent directory")
-                documents[other] = AgentRecord._load_for_scan(
-                    directory / "agent.json", other).to_document()
-            except Exception:
-                corrupt.append(other)
+        documents, corrupt = self._coordination_documents()
         root = self._designated_name(documents)
-        resolved = self._order_parents(documents)
-        parents: dict[str, str | None] = {
-            name: resolved.get(name) for name in sorted(documents)
-        }
-        for node in sorted(documents):
-            seen = {node}
-            current = parents[node]
-            while current is not None:
-                if current in seen:
-                    if current == node:
-                        parents[node] = None
-                    break
-                seen.add(current)
-                current = parents.get(current)
-        if root is not None:
-            parents[root] = None
-            for name, parent in parents.items():
-                if parent is None and name != root:
-                    parents[name] = root
-        # #3103: unowned/other-registry lanes (no resolved edge) count
-        # for nobody; the start/adopt subject is added by its caller.
+        tree = self._effective_tree(documents, root, departures=departures, now=now)
+        parents = tree.parents
         reports = {
             manager: tuple(sorted(
                 child for child, parent in parents.items()
-                if resolved.get(child) is not None and parent == manager
-                and documents[child].get("lifecycle") in ("running", "starting")
+                if tree.counting.get(child) and parent == manager
+                and child != manager
             ))
             for manager in sorted(documents)
         }
         # #3129: the tree beside the counted span. Only the root can
-        # hold a child without a resolved edge, and a stranded lane
+        # hold a child the cap doesn't count (a free-floating lane, an
+        # unexpired park), and a stranded lane
         # is the narrow part of that load a repair may claim: it
         # names the root and this registry, with a token no readable
         # record here answers to, the lane itself included. A corrupt
@@ -4810,6 +5428,7 @@ class ManagedAgents:
             stranded=stranded, corrupt=tuple(sorted(corrupt)),
             designation_unresolved=root is None
             and os.path.lexists(self.registry / "coordinator.json"),
+            nodes=tree.nodes,
         )
 
     @staticmethod
@@ -4835,79 +5454,366 @@ class ManagedAgents:
                 "to count under")
         return warnings
 
-    def _direct_report_split_guidance(
-            self, manager: str, counted: tuple[str, ...], cap: int) -> str:
-        """The split a warning or refusal prints (#3129), as the Rust
-        edition spells it. A ``--takes-reports`` start adds the
-        sub-coordinator to the manager it relieves, so taking k of n
-        counted reports leaves n - k + 1 and k, with k at least two;
-        the count named here also leaves a slot when one start can,
-        because guidance that only returns a full manager to exactly
-        the cap sends the refused start back to the same refusal. The
-        commands are the Rust edition's, which is the edition that
-        offers them, and the start names its manager explicitly so it
-        works from any caller. Launch choices only the operator can
-        make stay placeholders, because agentctl invents no profile.
-        Where no single start can fit both managers it says so instead
-        of printing one the cap would refuse again. Widening an
-        existing lane rides beside the split, because related work
-        whose context already matches a lane needs no new span at all;
-        only Muse and Codex have an agentctl ``ultra`` level, so no
-        Claude Code ultracode switch is printed while #2924 is open."""
-        if not counted:
-            return ("record a manager for the live lanes first, because no "
-                    "counted report can move yet")
-        registry = shlex.quote(str(self.registry))
-        least = max(2, len(counted) + 1 - cap)
-        most = min(cap, len(counted))
-        if least > most:
-            subset = counted[:cap]
-            split = (
-                "no single sub-coordinator start can leave both managers "
-                f"inside direct_report_cap {cap}, so delegate a subset to an "
-                "existing live sub-coordinator with room "
-                f"('agentctl --registry {registry} delegate --to SUB "
-                f"{' '.join(subset)} --brief-file BRIEF_FILE') first")
+    def _caller_may_park(self, designated: str | None) -> bool:
+        """Whether guidance may tell this process to park in its own
+        voice, as the Rust `caller_may_park` judges it. Parking
+        belongs to the designated coordinator or the owner at a
+        console, so the answer keys on who's calling, never on
+        whose span the guidance is about. A proved registered
+        caller that isn't the coordinator generation gets the
+        command attributed to who can run it, and so does an
+        ambiguous or stale caller, because guidance shouldn't hand
+        out a command on a guess. No registered caller at all keeps
+        the direct voice: that's the owner or an unregistered
+        operator process, and nobody proved a lane is reading."""
+        from agentctl import relay, sender_header
+
+        try:
+            records = []
+            for other in registry_layout.recorded_names(self.registry):
+                try:
+                    directory = registry_layout.directory(self.registry, other)
+                    agent._validate_private_directory(str(directory), "agent directory")
+                    records.append(AgentRecord._load_for_scan(
+                        directory / "agent.json", other))
+                except Exception:
+                    continue
+        except Exception:
+            return False
+
+        def acting(record: AgentRecord) -> CustomProcessIdentity | None:
+            return record.harness_identity or record.custom_process_identity
+
+        proof = relay.current_proof()
+        if proof is not None:
+            caller = (proof.sender, proof.sender_token)
         else:
+            try:
+                boot = sender_header.boot_id()
+            except OSError:
+                return True  # no ancestry proves nobody, as in Rust
+            links = sender_header.ancestry()
+            pins: list[tuple[int, AgentRecord]] = []
+            for record in records:
+                identity = acting(record)
+                if (identity is None or identity.version != 1
+                        or identity.boot_id != boot or identity.pid <= 0
+                        or identity.starttime_ticks <= 0
+                        or identity.executable_device <= 0
+                        or identity.executable_inode <= 0):
+                    continue
+                depth = next((index for index, link in enumerate(links)
+                              if link == (identity.pid, identity.starttime_ticks)), None)
+                if depth is not None:
+                    pins.append((depth, record))
+            if not pins:
+                return True
+            nearest = min(depth for depth, _record in pins)
+            at_nearest = [record for depth, record in pins if depth == nearest]
+            if len(at_nearest) != 1:
+                return False
+            caller = (at_nearest[0].name, at_nearest[0].token)
+        name, token = caller
+        if name != designated:
+            return False
+        # Revalidate the proved caller against this scan: its exact
+        # current token, answered to by nobody else, its pinned
+        # process its alone, and a live lifecycle.
+        if sum(token in self._record_tokens(record.to_document()) for record in records) > 1:
+            return False
+        caller_record = next((item for item in records if item.name == name), None)
+        if caller_record is None or caller_record.token != token \
+                or caller_record.lifecycle not in ("running", "starting"):
+            return False
+        identity = acting(caller_record)
+        return identity is None or not any(
+            other.name != name and (other_identity := acting(other)) is not None
+            and other_identity.boot_id == identity.boot_id
+            and other_identity.pid == identity.pid
+            and other_identity.starttime_ticks == identity.starttime_ticks
+            for other in records)
+
+    def _pending_journal_names(self) -> set[str]:
+        """Every name a pending revive, rename, or restart journal reserves.
+        A journal pins exact record bytes, so guidance names none
+        of these lanes in a subset or a park command; an unreadable
+        journal raises, and the caller pins every name instead."""
+        from agentctl.revive import journals
+
+        names = {str(journal["name"]) for journal in journals(self)}
+        for journal in self._rename_journals():
+            names.add(str(journal["old"]))
+            names.add(str(journal["new"]))
+        return names | self._restart_journal_names()
+
+    def _restart_journal_names(self) -> set[str]:
+        return {name for names, _ in self._restart_journals() for name in names}
+
+    def _restart_journals(self) -> list[tuple[set[str], str]]:
+        """The standing restart journals as (names, phase), and so the names `.restarts/` pins, as the Rust reader judges
+        them. Two shapes share the directory: an ordinary restart
+        names `old_token`, and a `planned` one pins nobody, since
+        nothing has been typed and the route's own reader ignores
+        the phase; a harness switch or replace carries a
+        `harness_switch` object and pins in every phase, its
+        `replace.new_name` included. Another generation's ordinary
+        journal is one `restart` drops on sight, so a readable live
+        record under another token proves it stale here too, while
+        an absent or unreadable record proves nothing. A document
+        that isn't a well-formed journal raises, as the revive and
+        rename readers do, because nobody can say which record it
+        pins; the file itself reads at any mode, as a restart's own
+        readers take it."""
+        directory = self.registry / ".restarts"
+        if not os.path.lexists(directory):
+            return []
+        agent._validate_private_directory(str(directory), "restart journal directory")
+        journals: list[tuple[set[str], str]] = []
+        for path in sorted(directory.iterdir()):
+            if path.name.startswith("."):
+                continue
+
+            def invalid() -> AgentDeliveryError:
+                return AgentDeliveryError(
+                    f"invalid restart journal: {agent.display_path(str(path))}; "
+                    "nobody can say which record it pins")
+
+            if not (path.suffix == ".json" and _TOKEN_SHAPE.fullmatch(path.stem)
+                    and path.is_file() and not path.is_symlink()):
+                raise invalid()
+            try:
+                document = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                raise invalid() from None
+            if not isinstance(document, dict):
+                raise invalid()
+            switch = isinstance(document.get("harness_switch"), dict)
+            replace = document.get("replace")
+            new_name = replace.get("new_name") if isinstance(replace, dict) else None
+            name, phase = document.get("name"), document.get("phase")
+            token = document.get("token" if switch else "old_token")
+            if not (document.get("schema") == "agentctl-restart/v1"
+                    and isinstance(name, str) and _NAME.fullmatch(name)
+                    and phase in ("planned", "exiting", "exited", "handoff")
+                    and not (phase == "handoff" and not switch)
+                    and isinstance(token, str) and _TOKEN_SHAPE.fullmatch(token)
+                    and (document.get("harness_switch") is None or switch)):
+                raise invalid()
+            if replace is not None and not isinstance(replace, dict):
+                raise invalid()
+            if new_name is not None and not (
+                    isinstance(new_name, str) and _NAME.fullmatch(new_name)):
+                raise invalid()
+            if "started_at" in document and not (
+                    (started := _f64(document["started_at"])) is not None
+                    and _finite_time(started)):
+                raise invalid()
+            if not switch:
+                if phase == "planned":
+                    continue
+                try:
+                    record = AgentRecord._load_for_scan(
+                        registry_layout.directory(self.registry, name) / "agent.json",
+                        name)
+                except Exception:
+                    record = None
+                if record is not None and record.token != token \
+                        and path != directory / f"{record.token}.json":
+                    continue
+            names = {name}
+            if isinstance(new_name, str):
+                names.add(new_name)
+            journals.append((names, str(phase)))
+        return journals
+
+    def _direct_report_split_guidance(
+            self, assessment: _DirectReportAssessment, manager: str,
+            counted: tuple[str, ...]) -> str:
+        """The split a warning or refusal prints (#3129), as the Rust
+        edition spells it, nodes and all. A ``--takes-reports``
+        start adds the sub-coordinator to the manager it relieves,
+        so taking k of n counted reports leaves n - k + 1 and k,
+        with k at least two; the count named here also leaves a
+        slot when one start can, because guidance that only returns
+        a full manager to exactly the cap sends the refused start
+        back to the same refusal. The commands are the Rust
+        edition's, which is the edition that offers them, and the
+        start names its manager explicitly so it works from any
+        caller. Launch choices only the operator can make stay
+        placeholders, because agentctl invents no profile. Where no
+        single start can fit both managers it says so instead of
+        printing one the cap would refuse again. Widening an
+        existing lane rides beside the split, because related work
+        whose context already matches a lane needs no new span at
+        all; only Muse and Codex have an agentctl ``ultra`` level,
+        so no Claude Code ultracode switch is printed while #2924
+        is open.
+
+        The nodes decide what may be named, because counted isn't
+        movable. An overdue park and a departing lane both count,
+        and delegate and ``--takes-reports`` refuse both by name,
+        so a span of overdue parks gets the re-park that relieves
+        it rather than a subset that supposedly fits. A finished
+        lane is named in the park command itself, a lane no node
+        answers to moves nowhere, and parking names who may
+        actually do it: the parked set is the coordinator's list,
+        so a caller who isn't the coordinator or the owner is told
+        to ask rather than handed a command `park` would refuse
+        it, whoever holds the span. The cap here only ever judges
+        the root, so the fallback pool a Rust delegate brings and
+        its creation-only manager are the same code judged on the
+        root alone: a parked or departing root still gets no
+        ``--managed-by`` start, since an explicit destination must
+        hold reports at all."""
+        cap, designated = assessment.cap, assessment.root
+        nodes = {node.name: node for node in assessment.nodes}
+
+        def command(*words: str) -> str:
+            return shlex.join(["agentctl", "--registry", str(self.registry), *words])
+
+        def park_command(names: Sequence[str]) -> str:
+            return command("park", *names, "--reason",
+                           "finished; awaiting retirement", "--review-in", "2")
+
+        # Guidance is infallible, so an unreadable journal pins
+        # every name here rather than printing a subset or a park
+        # command a writer would refuse for a reason nobody can see.
+        try:
+            journals = self._pending_journal_names()
+        except Exception:
+            journals = set(counted)
+        journalled = [name for name in counted if name in journals]
+        departing = [name for name in counted if name not in journals
+                     and (node := nodes.get(name)) is not None and node.departing]
+        overdue = [name for name in counted if name not in journals
+                   and (node := nodes.get(name)) is not None
+                   and not node.departing and node.parked_review_at is not None]
+        movable = [name for name in counted if name not in journals
+                   and (node := nodes.get(name)) is not None
+                   and node.parked_review_at is None and not node.departing]
+        finished = [name for name in movable
+                    if nodes[name].finished_for(designated)]
+        active = [name for name in movable if name not in finished]
+        park_who = ("park" if self._caller_may_park(designated)
+                    else "have the coordinator or the owner park")
+        first_steps: list[str] = []
+        if overdue:
+            first_steps.append(
+                f"{park_who} the overdue parked lanes again "
+                f"({', '.join(overdue)}) with '{park_command(overdue)}', or "
+                "retire them, because an overdue park counts until somebody "
+                "looks at it and no delegate or split start may take a "
+                "parked lane")
+        if finished:
+            first_steps.append(
+                f"{park_who} finished reports first ({', '.join(finished)}) "
+                f"with '{park_command(finished)}' or retire them "
+                f"('{command('stop', finished[0])}'), because finished work "
+                "needs no sub-coordinator")
+        if not first_steps:
+            # No lane here is finished that the nodes can prove, so
+            # the command keeps its placeholder and no stop command
+            # names a live lane as retireable.
+            first_steps.append(
+                f"{park_who} finished reports first "
+                f"('{park_command(['NAME'])}', swapping in the finished "
+                "names) or retire them, because finished work needs no "
+                "sub-coordinator")
+        if departing:
+            first_steps.append(
+                f"{', '.join(departing)} "
+                f"{'is' if len(departing) == 1 else 'are'} departing and "
+                "can't move or park until the departure settles")
+        if journalled:
+            first_steps.append(
+                f"{', '.join(journalled)} "
+                f"{'carries' if len(journalled) == 1 else 'carry'} a "
+                "pending revive, rename, or restart journal and can't move "
+                "or park until completion rejudges the carried record")
+        if len(counted) > cap * 2:
+            first_steps.append(
+                "this span sits far past the cap, so several moves or parks "
+                "will be needed")
+        # The arithmetic reads every counted report, an overdue park
+        # included, while the names may only come from lanes a
+        # delegate or a takes-reports start would actually accept.
+        least = max(2, len(counted) + 1 - cap)
+        most = min(cap, len(active))
+        if counted and least <= most:
             wanted = max(2, len(counted) + 2 - cap)
-            subset = counted[:min(wanted, most)]
+            subset, fits = active[:min(wanted, most)], True
+        else:
+            subset, fits = active[:cap], False
+        if not subset:
+            return (f"{'; '.join(first_steps)}; no counted report can move "
+                    "yet, so no delegate or split start is printed here")
+        delegate = command("delegate", "--to", "SUB", *subset,
+                           "--brief-file", "BRIEF_FILE")
+        manager_node = nodes.get(manager)
+        real_manager = manager_node is not None \
+            and manager_node.holds_nothing(designated) is None \
+            and (manager == designated
+                 or self._current_grant(assessment.nodes, manager_node))
+        if fits and real_manager:
+            start = command(
+                "start", "SUB", "--cwd", "DIR", "--profile", "PROFILE",
+                "--managed-by", manager, "--file", "BRIEF_FILE",
+                "--takes-reports", ",".join(subset))
             split = (
                 "create a sub-coordinator that takes a subset in one start "
-                f"('agentctl --registry {registry} start SUB --cwd DIR "
-                f"--profile PROFILE --managed-by {manager} --file BRIEF_FILE "
-                f"--takes-reports {','.join(subset)}', choosing SUB, DIR, an "
-                "existing PROFILE and a nonempty BRIEF_FILE), or delegate that "
-                "subset to an existing live sub-coordinator with room "
-                f"('agentctl --registry {registry} delegate --to SUB "
-                f"{' '.join(subset)} --brief-file BRIEF_FILE'); the names are a "
-                "counted subset that fits, so swap in one area's reports at "
-                "the same count")
+                f"('{start}', choosing SUB, DIR, an existing PROFILE and a "
+                "nonempty BRIEF_FILE), or delegate that subset to an "
+                f"existing live sub-coordinator with room ('{delegate}'); "
+                "the names are a counted subset that fits, so swap in one "
+                "area's reports at the same count")
+        elif fits:
+            # The arithmetic fits and the start still wouldn't run.
+            # This edition's manager is always the root, and a root
+            # that isn't real is parked, departing, finished, or
+            # terminal, so a grant would refuse it; guidance mustn't
+            # print one, in any voice.
+            why = (manager_node.holds_nothing(designated)
+                   if manager_node is not None else None) or "unavailable"
+            split = (
+                "delegate that subset to an existing live sub-coordinator "
+                f"with room ('{delegate}'); the names are a counted subset "
+                f"that fits, but no sub-coordinator start can name "
+                f'"{manager}" with --managed-by and it can\'t take a grant '
+                f"while it's {why}, so settle that first")
+        else:
+            split = (
+                "no single sub-coordinator start can leave both managers "
+                f"inside direct_report_cap {cap}, so delegate a subset to "
+                f"an existing live sub-coordinator with room ('{delegate}') "
+                "first")
         return (
+            f"{'; '.join(first_steps)}; if live work still fills the span, "
             f"{split}; or widen an existing lane (LANE) where its context "
             "matches, rather than adding load to this span, with "
-            f"('agentctl --registry {registry} set-effort LANE ultra') for a "
-            "Muse or Codex lane (Claude Code has no agentctl ultra or "
-            "ultracode switch yet, and the change is recorded, not forced "
-            "mid-turn), then "
-            f"('agentctl --registry {registry} send LANE --file "
-            "LANE_BRIEF_FILE') bundling the related work and telling it to "
-            "use its own internal subagents or dynamic workflows and report "
-            "one summary")
+            f"('{command('set-effort', 'LANE', 'ultra')}') for a Muse or "
+            "Codex lane (Claude Code has no agentctl ultra or ultracode "
+            "switch yet, and the change is recorded, not forced mid-turn), "
+            f"then ('{command('send', 'LANE', '--file', 'LANE_BRIEF_FILE')}') "
+            "bundling the related work and telling it to use its own "
+            "internal subagents or dynamic workflows and report one summary")
 
     def _direct_report_warnings(
             self, assessment: _DirectReportAssessment, after: int | None,
-            *, adopt: bool = False, subject: str | None = None) -> list[str]:
+            *, adopt: bool = False, subject: str | None = None,
+            subject_counts: bool = False) -> list[str]:
         """Snapshot warnings plus the span warning (#3015): at six or
         more effective direct reports after the change, whatever enabled
         cap is configured, and for an adopt also when it leaves the
         manager over a smaller cap. Both carry the fitted split
-        (#3129), named from counted reports only, because a subject
-        that counted for its own check records no edge here and cannot
-        be taken. A tree materially wider than the counted span warns
-        beside them, spelled as the Rust edition spells it: at least
-        three live tree children the cap does not count, the subject
-        this edition leaves unowned included, because the cap will
-        not refuse for that load and only a warning can name it. The
+        (#3129), named from the reports counted before the change, so
+        the guidance never suggests parking the lane just created. A
+        tree materially wider than the counted span warns beside
+        them, spelled as the Rust edition spells it: at least three
+        live tree children the cap does not count, because the cap
+        will not refuse for that load and only a warning can name it.
+        A start's subject isn't that load -- its marker makes it
+        count -- while an adopt records neither edge nor marker, so
+        its subject still is. The
         commands are the Rust edition's, which is the edition that
         offers them."""
         warnings = self._direct_report_snapshot_warnings(assessment)
@@ -4919,26 +5825,29 @@ class ManagedAgents:
                 f'direct reports: adopt leaves manager "{assessment.root}" '
                 f"with {after} effective direct reports, over "
                 f"direct_report_cap {assessment.cap}; split the span now: "
-                f"{self._direct_report_split_guidance(assessment.root, counted, assessment.cap)}")
+                f"{self._direct_report_split_guidance(assessment, assessment.root, counted)}")
         elif after >= DIRECT_REPORT_WARNING_AT:
             warnings.append(
                 f'direct reports: manager "{assessment.root}" now has {after} '
                 f"effective direct reports (direct_report_cap {assessment.cap}); "
                 "plan a sub-coordinator split before the cap forces one: "
-                f"{self._direct_report_split_guidance(assessment.root, counted, assessment.cap)}")
+                f"{self._direct_report_split_guidance(assessment, assessment.root, counted)}")
         children = list(assessment.tree_children.get(assessment.root, ()))
         if subject is not None and subject not in children:
             children = sorted([*children, subject])
-        uncounted = [lane for lane in children if lane not in counted]
+        counted_after = set(counted)
+        if subject is not None and subject_counts:
+            counted_after.add(subject)
+        uncounted = [lane for lane in children if lane not in counted_after]
         if len(uncounted) >= DIRECT_REPORT_TREE_WARNING_EXCESS:
             registry = shlex.quote(str(self.registry))
             warning = (
                 f'direct reports: manager "{assessment.root}" has '
                 f"{len(children)} live tree children, but the cap counts "
-                f"only {len(counted)} recorded direct reports; "
+                f"only {len(counted_after)} direct reports; "
                 f"{len(uncounted)} lanes hang there in the tree without "
-                f"counting ({', '.join(uncounted)}), because unowned, "
-                "stale-token and other-registry lanes count for nobody "
+                f"counting ({', '.join(uncounted)}), because free-floating, "
+                "stale-token, other-registry and unexpired-parked lanes count for nobody "
                 "and the cap will not refuse for them. Record a manager "
                 "for lanes this team owns "
                 f"('agentctl --registry {registry} manage NAME --by MANAGER')")
@@ -4962,7 +5871,11 @@ class ManagedAgents:
 
         This edition records no manager edge and never consults caller
         ancestry for the cap, so the effective manager is always the
-        designated coordinator; with no root there is nobody to cap. An
+        designated coordinator; with no root there is nobody to cap.
+        The start stamps the deliberate-unowned marker before its
+        first save, under the same cap leaf as this check, so the lane
+        it creates counts at the root in every later check too and
+        concurrent starts at the boundary count each other. An
         already-registered name is no create at all, so the caller's
         own already-registered error stands. Callers run this unlocked
         before slot or settings effects where feasible and again under
@@ -4975,11 +5888,12 @@ class ManagedAgents:
         reports = assessment.reports.get(assessment.root, ())
         after = len(reports) + 1
         if after <= assessment.cap:
-            return self._direct_report_warnings(assessment, after, subject=name)
+            return self._direct_report_warnings(
+                assessment, after, subject=name, subject_counts=True)
         settings = self.registry / "settings.json"
         registry = shlex.quote(str(self.registry))
         guidance = self._direct_report_split_guidance(
-            assessment.root, reports, assessment.cap)
+            assessment, assessment.root, reports)
         refusal = (
             f'direct-report cap refused start of "{name}": manager '
             f'"{assessment.root}" has {len(reports)} effective direct reports '
@@ -4991,11 +5905,217 @@ class ManagedAgents:
             f"{settings}. Python records no manager "
             "edge, so this start counts at the designated coordinator; a "
             f"manager is recorded with the Rust 'agentctl --registry "
-            f"{registry} manage {name} --by MANAGER'."
+            f"{registry} manage {name} --by MANAGER'. A lane Python does "
+            "create carries the deliberate-unowned marker, so it keeps "
+            "counting at the designated coordinator until a manager is "
+            "recorded or it is parked."
         )
         for warning in self._direct_report_snapshot_warnings(assessment):
             refusal += f" Warning: {warning}."
         raise AgentRefused(refusal)
+
+    def _coordination_documents(
+            self) -> tuple[dict[str, dict[str, object]], list[str]]:
+        """Every readable record as a document, plus the unreadable
+        names, by the cap snapshot's scan (`_direct_report_assessment`
+        spells the layout rules). The lifecycle refusal reads the same
+        scan, so a report the cap can see is a report a stop here can
+        see too; an unreadable record is named to the cap and judged
+        by nobody, exactly as the Rust departure plans over it."""
+        documents: dict[str, dict[str, object]] = {}
+        corrupt: list[str] = []
+        for other in registry_layout.recorded_names(self.registry):
+            try:
+                directory = registry_layout.directory(self.registry, other)
+                agent._validate_private_directory(str(directory), "agent directory")
+                documents[other] = AgentRecord._load_for_scan(
+                    directory / "agent.json", other).to_document()
+            except Exception:
+                corrupt.append(other)
+        return documents, corrupt
+
+    def _stamp_unowned_start(self, record: AgentRecord) -> None:
+        """The deliberate-unowned marker one start here stamps, before
+        its first save and under the cap leaf its check held. This
+        edition records no manager edge, so without the marker the
+        lane would count for its own check and then stay
+        free-floating, and a cap of 1 would admit starts without
+        limit. The marker is the Rust `no-edges` one -- schema, when,
+        and who un-owned it as far as this process can prove it -- so
+        both editions count the lane at the designated coordinator in
+        every later check, cap off and no root included, until a
+        manager is recorded or the lane is parked. Adopt stamps
+        nothing: it recovers a live pane, warns instead of refusing,
+        and this edition offers no `adopt --no-edges` to choose."""
+        from agentctl import sender_header
+
+        caller = self._agent_token_for_links(sender_header.ancestry())
+        proof: dict[str, object] = (
+            {"kind": "agent", "agent": caller[0], "token": caller[1]}
+            if caller is not None else {"kind": "unproved"})
+        record._unknown["unowned"] = {
+            "schema": "agentctl-unowned/v1",
+            "unowned_at": record.created_at,
+            "proof": proof,
+            "reason": "no-edges",
+        }
+
+    def _revive_debt_reason(self, tokens: set[str]) -> str | None:
+        """Why the revive debts send a command to Rust, when they do.
+
+        The Rust `revive_debts` fails closed on every shape it
+        can't judge, and this probe mirrors it: an absent directory
+        is no debts, while a directory that isn't private or won't
+        scan, and any standing entry that doesn't decode as a
+        well-formed debt, each refuse by name rather than reading
+        as no debt at all. Reading an unreadable directory as empty
+        was the bug — a permissions problem shouldn't fail open
+        where a malformed marker fails closed. A well-formed debt
+        refuses only when it names one of `tokens`, by published
+        token or by the old token set it carries."""
+        directory = self.registry / ".revive-debts"
+        if not directory.exists():
+            return None
+        try:
+            agent._validate_private_directory(str(directory), "revive debt directory")
+            paths = sorted(directory.iterdir())
+        except Exception as error:
+            return f"the revive debts can't be judged ({error})"
+        for path in paths:
+            if path.name.startswith("."):
+                continue
+            try:
+                value = agent._read_queue_json(
+                    str(path), "revive debt", require_private=True)
+            except Exception as error:
+                return f"the revive debts can't be judged ({error})"
+            debt = value if isinstance(value, dict) else {}
+            old = debt.get("old_tokens")
+            if not (debt.get("schema") == "agentctl-revive-debt/v1"
+                    and all(isinstance(debt.get(key), str) for key in (
+                        "name", "journal", "published_token", "archive_identity"))
+                    and _TOKEN_SHAPE.fullmatch(str(debt.get("published_token")))
+                    and isinstance(old, list) and old
+                    and all(isinstance(item, str) for item in old)
+                    and debt.get("archive_identity") in old
+                    and _f64(debt.get("owed_at")) is not None):
+                return ("the revive debts can't be judged (malformed revive "
+                        f"debt {agent.display_path(str(path))}: it doesn't name "
+                        "a schema, a published token and the old generation's "
+                        "token set this build can judge)")
+            if {debt["published_token"], *old} & tokens:
+                return "a revive debt still owes the tree its amendment"
+        return None
+
+    def _coordination_refusal(
+            self, action: str, document: dict[str, object]) -> str | None:
+        """Why `action` on this lane is the Rust edition's, when it is.
+
+        This edition prepares no departure for a stop and rejudges no
+        carried edge, stamp, or designation for a revive, so a lane
+        that holds recorded reports, carries coordination fields, or
+        stands departing would strand its span exactly as an older
+        build did. The judgement is deliberately blunt where the Rust
+        transactions are precise: any of `managed_by`, `created_by`,
+        `manager_role`, `parked`, `finished`, `standing`, or
+        `former_tokens` standing on the record (a malformed one
+        included, since this edition can't prove what it meant), a
+        recorded report naming the lane's current or former token in
+        this registry (a parked lane's remembered edge included),
+        the designation itself, a departure marker for its exact
+        current token, a malformed departure marker anywhere, or a
+        standing revive debt each send the command to Rust.
+
+        A valid deliberate-unowned marker alone doesn't. It carries
+        no edge to rejudge: archiving the lane spends no span, and a
+        revive candidate copies the marker, so the revived lane keeps
+        counting at the coordinator -- which is what lets this
+        edition stop and revive the lanes its own starts create. An
+        unreadable neighbour doesn't refuse either, because the Rust
+        departure names what it couldn't judge and proceeds; a
+        refusal here would only be stricter than the route it names.
+        No lock is taken and nothing is created, so a dry plan can ask.
+        """
+        name = str(document.get("name") or "")
+        token = document.get("token")
+        tokens = self._record_tokens(document)
+        reasons: list[str] = []
+        departures = self._read_departures()
+        if departures.malformed:
+            reasons.append(
+                f"malformed departure marker(s) {', '.join(departures.malformed)} "
+                "stand in this registry (`agentctl org audit` lists them)")
+        if isinstance(token, str) and token in departures.tokens:
+            reasons.append("a departure marker stands for its current token")
+        if (debt := self._revive_debt_reason(tokens)) is not None:
+            reasons.append(debt)
+        documents, _corrupt = self._coordination_documents()
+        registry_components = self._path_components(
+            self._realpath_or_spelled(self.registry))
+
+        def names_subject(value: object) -> bool:
+            edge = _decode_edge(value)
+            return (edge is not None and edge.token in tokens
+                    and self._path_components(edge.registry) == registry_components)
+
+        reports = []
+        for other, held in documents.items():
+            if other == name:
+                continue
+            parked = self._record_field(held, "parked")
+            remembered = (parked.get("previous_managed_by")
+                          if isinstance(parked, dict) else None)
+            if names_subject(self._record_field(held, "managed_by")) \
+                    or names_subject(remembered):
+                reports.append(other)
+        if reports:
+            reasons.append(
+                f"recorded reports ({', '.join(sorted(reports))}) name it")
+        # The subject may be archived behind a journal, or replaced by
+        # its own candidate, so designation judges it in its own place.
+        designated = dict(documents)
+        designated[name] = document
+        if self._designated_name(designated) == name:
+            reasons.append("it is the designated coordinator")
+        fields = [field for field in (
+            "managed_by", "created_by", "manager_role", "parked", "finished")
+            if self._record_field(document, field) is not None]
+        standing = self._record_field(document, "standing")
+        if standing is not None and standing is not False:
+            fields.append("standing")
+        if self._record_field(document, "former_tokens"):
+            fields.append("former_tokens")
+        marker = self._record_field(document, "unowned")
+        if marker is not None and not _has_unowned_marker(marker):
+            fields.append("a malformed unowned marker")
+        if fields:
+            reasons.append(f"it carries {', '.join(fields)}")
+        if not reasons:
+            return None
+        registry = shlex.quote(str(self.registry))
+        return (
+            f'{action} refused: "{name}" carries coordination this edition '
+            f"can't settle ({'; '.join(reasons)}). Python prepares no "
+            "departure, rejudges no carried edge, and drops no finished "
+            "stamp, so running it here would strand the span or revive a "
+            "stale edge; nothing was changed. Run it with the Rust "
+            f"agentctl: 'DAGRUN_ENGINE=rust agentctl --registry {registry} "
+            f"{action} {name}', keeping any flags this command was given")
+
+    def _refuse_coordinated_lifecycle(self, action: str, record: AgentRecord) -> None:
+        """Refuse one real stop, revive, or restart the Rust edition
+        owns (`_coordination_refusal`), judged under the cap leaf so a
+        coordination writer can't land a grant, edge, park, stamp, or
+        marker in the middle of the reading. Callers hold at most the
+        lane's lifecycle and identity locks, which keeps the leaf a
+        leaf, and they drop it before any pane, queue, or slot work.
+        That leaves one honest race: a report recorded after the leaf
+        drops, while a long stop runs, isn't seen here, because only
+        the Rust departure marker closes that window."""
+        with self._direct_reports_lock():
+            refusal = self._coordination_refusal(action, record.to_document())
+        if refusal is not None:
+            raise AgentRefused(refusal)
 
     @staticmethod
     def _publish_direct_report_warnings(
@@ -5026,6 +6146,14 @@ class ManagedAgents:
         return self._agent_for_links(sender_header.ancestry(pid=pid))
 
     def _agent_for_links(self, links: list[tuple[int, int]]) -> str | None:
+        caller = self._agent_token_for_links(links)
+        return None if caller is None else caller[0]
+
+    def _agent_token_for_links(
+            self, links: list[tuple[int, int]]) -> tuple[str, str] | None:
+        """The nearest registered ancestor as (name, current token),
+        read in one scan so a proof never pairs one generation's name
+        with a successor's token."""
         from agentctl import sender_header
 
         try:
@@ -5033,7 +6161,7 @@ class ManagedAgents:
             names = self._registered_names() if self.registry.exists() else []
         except OSError:
             return None
-        best: tuple[int, str] | None = None
+        best: tuple[int, str, str] | None = None
         for name in names:
             try:
                 record = self._load(name)
@@ -5047,8 +6175,8 @@ class ManagedAgents:
             depth = next((index for index, link in enumerate(links)
                           if link == (identity.pid, identity.starttime_ticks)), None)
             if depth is not None and (best is None or depth < best[0]):
-                best = (depth, record.name)
-        return None if best is None else best[1]
+                best = (depth, record.name, record.token)
+        return None if best is None else (best[1], best[2])
 
     def _assert_relay_sender_current(self) -> None:
         """Re-assert a relay proof under the lifecycle lock (#2935)."""
@@ -5138,8 +6266,14 @@ class ManagedAgents:
                          f"first queued {item['queued_et']}: {item['first_line']}")
         target = directory / "queue" / "inbox"
         target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Written straight into the inbox rather than through
+        # `_enqueue`, which refuses a queue holding lanes this
+        # edition can't honour: archiving a lane must still raise
+        # its stranded prompts beside a coordinator queue like that.
+        # The stamp is the same validated one the choke point writes.
         notice = {"id": f"stranded-{name}-{int(time.time())}", "text": "\n".join(lines) + "\n",
-                  "queued_at": time.time(), "delivery_attempts": 0}
+                  "queued_at": time.time(), "delivery_attempts": 0,
+                  "send_kind": agent._validated_send_kind("bridge-notice")}
         path = target / f"{notice['id']}.json"
         if not os.path.lexists(path):
             agent._atomic_json(str(path), notice)
@@ -6081,7 +7215,194 @@ class ManagedAgents:
         with agent._lock_target(pane_id, "host-wide target lock"):
             yield
 
+    def _record_write_pin(self, name: str, token: str) -> str | None:
+        """Why a non-owner route may not rewrite `name`'s record.
+
+        A pending revive, rename, or restart journal reserves the
+        name (both names of a rename or a replace included) and
+        pins exact record bytes by digest. A departure marker pins
+        only the exact current token, so an old token's marker pins
+        no successor and an empty token asks about journals alone.
+        Malformed markers and unreadable journals raise, because
+        neither can be told from a pin on this record. This edition
+        has no automatic writer to turn that into a reported skip
+        for: watching is Rust-only, chat writes no record, and
+        doctor's repair and the backfill read their own pins, so
+        there's no skipping save here to keep for symmetry.
+        """
+        departures = self._read_departures()
+        departures.require_clean()
+        if (reason := self._journal_write_pin(name)) is not None:
+            return reason
+        if token and token in departures.tokens:
+            return (
+                f"{name!r} is departing under a departure marker for its "
+                "current token, so its record is the one a stop route "
+                "pinned; let the departure settle first (rerun its stop "
+                "in the Rust edition, or clear the marker with "
+                f"`agentctl org departure cancel {name}`)")
+        return None
+
+    def _journal_write_pin(self, name: str) -> str | None:
+        """The journal half of `_record_write_pin`, naming each kind
+        that reserves `name` and the rerun that finishes it. Stop
+        asks this half alone beside its coordination refusal, which
+        already sends a departure to the Rust edition."""
+        if name not in self._pending_journal_names():
+            return None
+        from agentctl.revive import journals
+
+        reasons: list[str] = []
+        if any(journal["name"] == name for journal in journals(self)):
+            reasons.append(
+                f"{name!r} carries a pending revive journal, which pins "
+                f"its exact record bytes; rerun `agentctl revive {name}` "
+                "to finish it first, because rewriting the record would "
+                "make completion refuse bytes it can no longer prove")
+        for journal in self._rename_journals():
+            if name in (journal["old"], journal["new"]):
+                reasons.append(
+                    f"{name!r} carries a pending rename journal "
+                    f"({journal['old']!r} to {journal['new']!r}), which "
+                    "pins its exact record bytes; rerun "
+                    f"`agentctl rename {journal['old']} {journal['new']}` "
+                    "to finish it first, because rewriting the record "
+                    "would make completion refuse bytes it can no longer prove")
+        if name in self._restart_journal_names():
+            reasons.append(
+                f"{name!r} carries a pending restart journal (an "
+                "interrupted restart, harness switch, or replace), which "
+                "pins its exact record bytes; rerun that restart, switch, "
+                "or replace with the same flags in the Rust edition to "
+                "finish it first, because rewriting the record would "
+                "make completion refuse bytes it can no longer prove")
+        return "; also ".join(reasons) or (
+            f"{name!r} carries a pending revive, rename, or restart "
+            "journal, which pins its exact record bytes; finish that "
+            "journal first")
+
+    def _refuse_pinned_record(self, what: str, record: AgentRecord) -> None:
+        """Refuse `what` before its side effects while a pin stands."""
+        if (reason := self._record_write_pin(record.name, record.token)) is not None:
+            raise AgentRefused(f"{what} refused: {reason}; nothing was changed")
+
+    def _refuse_journal_pin(self, what: str, name: str) -> None:
+        if (reason := self._journal_write_pin(name)) is not None:
+            raise AgentRefused(f"{what} refused: {reason}; nothing was changed")
+
+    def _refuse_revive_neighbours(self, name: str, old_token: str) -> None:
+        """Refuse finishing `name`'s revive journal beside a pin it
+        doesn't own, judged under the lane's lifecycle and identity
+        locks. A rename journal naming the lane on either side, a
+        restart journal naming it, and a departure for the
+        journal's old token each own bytes completion would
+        publish over, and malformed markers fail closed. This
+        edition writes no `.restarts/` journal and prepares no
+        departure, so it owns neither kind and needs no exception:
+        a switch's revive journal standing beside its own restart
+        journal belongs to the Rust route that wrote both. The
+        check runs whether or not the old record still reads,
+        because a record nobody can read is no proof its neighbours
+        are quiet."""
+        for journal in self._rename_journals():
+            if name in (journal["old"], journal["new"]):
+                raise AgentRefused(
+                    f"revive refused: {name!r} also carries a pending "
+                    f"rename journal ({journal['old']!r} to "
+                    f"{journal['new']!r}); rerun `agentctl rename "
+                    f"{journal['old']} {journal['new']}` first; "
+                    "nothing was changed")
+        if name in self._restart_journal_names():
+            raise AgentRefused(
+                f"revive refused: {name!r} also carries a pending "
+                "restart journal (an interrupted restart, harness "
+                "switch, or replace); rerun that restart, switch, or "
+                "replace with the same flags in the Rust edition "
+                "first; nothing was changed")
+        departures = self._read_departures()
+        departures.require_clean()
+        if old_token in departures.tokens:
+            raise AgentRefused(
+                f"revive refused: {name!r} is departing under a "
+                "departure marker for the token its revive journal "
+                "pins; let the departure settle first (rerun its stop "
+                "in the Rust edition, or clear the marker with "
+                f"`agentctl org departure cancel {name}`); nothing "
+                "was changed")
+
+    def _only_handoff_pin(self, name: str, token: str) -> bool:
+        """Whether a handoff journal is the only pin on `name`.
+
+        This is the one pin `resume` may write beside, in both
+        editions: by `handoff` the revive has published the live
+        harness and the journal owes only work beside it, none of
+        which judges the live record by digest. Every earlier
+        phase still builds or exits from the record, and a revive,
+        rename, or departure pins exact bytes.
+        """
+        from agentctl.revive import journals
+
+        departures = self._read_departures()
+        departures.require_clean()
+        if token in departures.tokens:
+            return False
+        if any(journal["name"] == name for journal in journals(self)):
+            return False
+        if any(name in (journal["old"], journal["new"])
+               for journal in self._rename_journals()):
+            return False
+        reserving = [phase for names, phase in self._restart_journals()
+                     if name in names]
+        return bool(reserving) and all(phase == "handoff" for phase in reserving)
+
+    def _refuse_reserved_name(self, name: str, what: str) -> None:
+        """Refuse creating `name` while a journal reserves it, before
+        any side effect. A replace's new name, a rename's new name,
+        and a revive journal's name are all names a standing
+        operation built its target around. Malformed markers fail
+        closed here too, adopt included, as they do in Rust: a new
+        token can't break a departure's digest, but adopt still
+        writes an edge and identity claims into a tree nobody can
+        judge while a corrupt marker stands, and the refusal names
+        the operator action that clears it."""
+        if (reason := self._record_write_pin(name, "")) is not None:
+            raise AgentRefused(
+                f"{what} refused: the name is reserved, because {reason}; "
+                "nothing was created")
+
     def _save(self, record: AgentRecord) -> None:
+        """Write `record`, refusing while a journal or a departure
+        pins it. The guarded form is the default in both editions:
+        this edition prepares no departure of its own, so its stop
+        stays guarded too, and only a journal's own staged or
+        renamed record writes as owner. The check binds while the
+        writer holds the lane's lifecycle lock, which every journal
+        owner takes before writing a pin; an unlocked writer still
+        refuses a standing pin, but one written between its check
+        and its write isn't excluded."""
+        if (reason := self._record_write_pin(record.name, record.token)) is not None:
+            raise AgentRefused(
+                f"record write refused: {reason}; nothing was changed")
+        self._write_record(record)
+
+
+    def _save_as_owner(self, record: AgentRecord) -> None:
+        """Write with no pin check, for the route that owns the pin:
+        revive's staged candidate and rename's own record, each
+        after fencing the journals it doesn't own."""
+        self._write_record(record)
+
+    def _save_launching(self, record: AgentRecord) -> None:
+        """Save a record a launch is building. A staged revive
+        candidate is its journal's own record, in the journal's
+        directory rather than over the live bytes it pins; a live
+        start refused a reserved name and saves guarded."""
+        if record._storage is not None:
+            self._save_as_owner(record)
+        else:
+            self._save(record)
+
+    def _write_record(self, record: AgentRecord) -> None:
         if record._storage is None:
             document = record.to_document()
             # The v2-set stamp follows the override on every write
@@ -6676,6 +7997,7 @@ class ManagedAgents:
             refuse_pending(self, (name,))
             self._refuse_pending_rename(name)
             record = self._load_expected(name, expected_token)
+            self._refuse_pinned_record("promote", record)
             if record.lifecycle != "launch_failed":
                 raise AgentDeliveryError(
                     f"promote applies to a launch_failed record; {name!r} is {record.lifecycle}"
@@ -6769,6 +8091,7 @@ class ManagedAgents:
         named agent after inspecting it to archive its artifacts and release its name.
         """
         _name(name)
+        self._refuse_reserved_name(name, "start")
         root = str(Path(cwd).expanduser().resolve())
         if not Path(root).is_dir():
             raise AgentDeliveryError(f"cwd is not a directory: {root}")
@@ -6939,7 +8262,7 @@ class ManagedAgents:
                             f"native session is already registered as {owner.name!r}"
                         )
                 directory = self._directory(name)
-                self._refuse_pending_rename(name)
+                self._refuse_reserved_name(name, "start")
                 self._refuse_live_alias(name)
                 if os.path.lexists(directory):
                     raise AgentDeliveryError(f"agent {name!r} already registered; stop it before reusing the name")
@@ -6965,6 +8288,9 @@ class ManagedAgents:
                     resolved_purpose = resolve_purpose(purpose, None, brief)
                     if resolved_purpose is not None:
                         record.set_purpose(resolved_purpose)
+                    # The marker rides the first save under the cap leaf,
+                    # so the next start's check already counts this lane.
+                    self._stamp_unowned_start(record)
                     # The spec is durable before Herdr starts anything, so a launch that never
                     # reports back can still be replayed exactly.
                     record.set_launch_spec(launch_spec.build(
@@ -7048,8 +8374,10 @@ class ManagedAgents:
                     # its first prompt; it gets as long as it has to start working.
                     readback_seconds=working_timeout,
                 ))
-                agent.send(client, self._target(record), self._queue(name), brief,
-                           ready_timeout=ready_timeout, working_timeout=working_timeout,
+                agent._send_kind(
+                    client, self._target(record), self._queue(name), brief,
+                    send_kind="brief",
+                    ready_timeout=ready_timeout, working_timeout=working_timeout,
                            max_attempts=max_attempts, deliver_while_working=deliver_while_working,
                            allow_legacy_workspace_binding=True)
             # Keep the generation lock until its initial instruction and result
@@ -7170,7 +8498,7 @@ class ManagedAgents:
         if relay_command is not None:
             def persist_relay(identity: CustomProcessIdentity) -> None:
                 record.custom_process_identity = identity
-                self._save(record)
+                self._save_launching(record)
 
             self.client.start_relay_agent(
                 harness, record.pane_id, relay_command,
@@ -7179,11 +8507,11 @@ class ManagedAgents:
                 on_hooks_trust_refused=note_hooks_trust_refused,
             )
             record.pane_reported_by_agentctl = True
-            self._save(record)
+            self._save_launching(record)
         elif record.adapter == "herdr-pane":
             def persist_identity(identity: CustomProcessIdentity) -> None:
                 record.custom_process_identity = identity
-                self._save(record)
+                self._save_launching(record)
 
             if slot_command is not None and record.slot_isolation == "userns":
                 # Mirrors the Rust trait default: clients without a boxed
@@ -7212,7 +8540,7 @@ class ManagedAgents:
                     on_hooks_trust_refused=note_hooks_trust_refused,
                 )
             record.pane_reported_by_agentctl = True
-            self._save(record)
+            self._save_launching(record)
             screen = self.client.read(
                 record.pane_id, source="visible", lines=200
             )
@@ -7260,7 +8588,7 @@ class ManagedAgents:
                 ) from identity_error
         self._anchor_fresh(record, info)
         record.lifecycle = "running"
-        self._save(record)
+        self._save_launching(record)
         try:
             agent.resolve_target(self.client, self._target(record))
             final_info = self._checked(record, ready=True)
@@ -7304,6 +8632,7 @@ class ManagedAgents:
         adapter marks the runtime as foreign so retirement cannot close it.
         """
         _name(name)
+        self._refuse_reserved_name(name, "adopt")
         if not pane_id or "\0" in pane_id:
             raise AgentDeliveryError("adopt needs a nonempty pane id without NUL")
         if not expected_workspace or "\0" in expected_workspace:
@@ -7341,7 +8670,7 @@ class ManagedAgents:
             # registry-wide identity transaction as well, so two callers cannot
             # register different panes that report the same native session.
             with self._identity_transaction():
-                self._refuse_pending_rename(name)
+                self._refuse_reserved_name(name, "adopt")
                 if profile is not None:
                     if not profile or "\0" in profile:
                         raise AgentDeliveryError("launch profile name must be nonempty and contain no NUL")
@@ -7350,13 +8679,22 @@ class ManagedAgents:
                 # often recovery of a live pane. The snapshot runs under
                 # lifecycle, identity, then the cap leaf, dropped before
                 # the pane lock; its warnings publish only on success.
-                with self._direct_reports_lock():
-                    assessment = self._direct_report_assessment()
-                direct_report_warnings = self._direct_report_warnings(
-                    assessment,
-                    None if assessment.root is None
-                    else len(assessment.reports.get(assessment.root, ())) + 1,
-                    adopt=True, subject=name)
+                try:
+                    with self._direct_reports_lock():
+                        assessment = self._direct_report_assessment()
+                except Exception:
+                    # The warnings stay best-effort, as in Rust:
+                    # a snapshot they can't read means no warnings.
+                    # The record write itself doesn't share that
+                    # softness, and a malformed departure marker
+                    # has already refused above.
+                    assessment = None
+                direct_report_warnings = [] if assessment is None else \
+                    self._direct_report_warnings(
+                        assessment,
+                        None if assessment.root is None
+                        else len(assessment.reports.get(assessment.root, ())) + 1,
+                        adopt=True, subject=name)
                 target_lock, _locked_pane, info = agent._lock_resolved_target(self.client, target)
                 try:
                     result = self._adopt_locked(
@@ -7577,7 +8915,7 @@ class ManagedAgents:
                     label=default_label, cwd=record.cwd, environment=environment
                 )
                 record.workspace_id, record.tab_id, record.pane_id = selected, tab, pane
-                self._save(record)
+                self._save_launching(record)
                 self.client.rename_tab(tab, record.name)
             else:
                 record.workspace_id = selected
@@ -7585,7 +8923,7 @@ class ManagedAgents:
                     workspace_id=selected, label=record.name, cwd=record.cwd,
                     environment=environment,
                 )
-                self._save(record)
+                self._save_launching(record)
         finally:
             lock.close()
 
@@ -7967,6 +9305,9 @@ class ManagedAgents:
         """
         with self._lock(name):
             record = self._load(name)
+            # The pane moves and the queue rebinds before the record
+            # saves, so the pin refuses before either.
+            self._refuse_pinned_record("move", record)
             if (record.adapter != "herdr" or record.lifecycle != "running"
                     or record.mode != "interactive" or record.backend != "herdr"):
                 raise AgentDeliveryError(
@@ -8209,29 +9550,31 @@ class ManagedAgents:
         return count
 
     def _children_count(self, name: str) -> int:
-        """Direct children of `name` in this registry (#1904): the
-        readable records whose resolved `managed_by` parent is `name`,
-        from the same documents and parent resolution the ordering
-        key reads (#2950), so a corrupt record counts for nobody and
-        an edge in a nested row's extensions counts as the Rust
-        edition counts it."""
+        """Direct children of `name` in this registry (#1904): its
+        role-effective direct children, every lifecycle included,
+        from the ordering documents, so a corrupt record counts for
+        nobody and a lane under a nominal manager counts where the
+        walk landed it. Best-effort: a malformed departure marker
+        doesn't fail a listing, and an unreadable designation means
+        a tree with no root rather than counts of zero."""
         documents = self._ordering_documents()
         if name not in documents:
             return 0
-        parents = self._order_parents(documents)
-        return sum(1 for parent in parents.values() if parent == name)
+        tree = self._effective_tree(documents, self._designated_name(documents))
+        return sum(1 for child, parent in tree.parents.items()
+                   if parent == name and child != name)
 
     def _children_counts(self) -> dict[str, int]:
         """Every readable agent's direct-children count from one
-        registry pass (#2573 agentctl-list-fast), over the ordering
-        documents and resolved parents (#2950): `_children_count`
-        per agent re-read every record per agent, which made `list`
-        quadratic."""
+        registry pass and one tree derivation (#2573
+        agentctl-list-fast): `_children_count` per agent re-read
+        every record per agent, which made `list` quadratic."""
         documents = self._ordering_documents()
-        parents = self._order_parents(documents)
+        tree = self._effective_tree(documents, self._designated_name(documents))
         counts = {name: 0 for name in documents}
-        for parent in parents.values():
-            counts[parent] += 1
+        for child, parent in tree.parents.items():
+            if parent is not None and parent != child:
+                counts[parent] += 1
         return counts
 
     # The owner ordering policy (#2950 agentctl-tab-ordering-policy),
@@ -8286,19 +9629,13 @@ class ManagedAgents:
 
     def _ordering_documents(self) -> dict[str, dict[str, object]]:
         """Readable registry records by name, as documents: the Rust
-        edition's `readable_records` mirror — a record counts only
-        when its directory is private and the record loads and
-        validates; a corrupt record the Rust edition excludes orders
-        nobody here either."""
-        documents: dict[str, dict[str, object]] = {}
-        for other in self._registered_names():
-            try:
-                directory = self._directory(other)
-                agent._validate_private_directory(str(directory), "agent directory")
-                documents[other] = AgentRecord.load(
-                    directory / "agent.json", other).to_document()
-            except Exception:
-                continue
+        edition's `readable_records` mirror, through the same scan
+        the cap reads. The ordinary loader refuses cloud, tmux, and
+        wrapper records this edition can't drive, and a listing
+        that skipped them would count a cloud lane in its own cap
+        while hanging it under nobody; a corrupt record still
+        orders and counts for nobody."""
+        documents, _corrupt = self._coordination_documents()
         return documents
 
     @staticmethod
@@ -8318,23 +9655,9 @@ class ManagedAgents:
     def _managed_by_edge(
             cls, document: dict[str, object]) -> tuple[str, str, str] | None:
         """The well-formed `managed_by` edge as (agent, registry,
-        token), else None: `agent`, `registry`, `token` and `proof`
-        must all be strings, the named agent must be a valid agent
-        name, and the registry and token must be nonempty, as the
-        Rust edition's edge decode reads it."""
-        edge = cls._record_field(document, "managed_by")
-        if not isinstance(edge, dict):
-            return None
-        named = edge.get("agent")
-        edge_registry = edge.get("registry")
-        token = edge.get("token")
-        if not isinstance(named, str) \
-                or not registry_layout.is_agent_name(named) \
-                or not isinstance(edge_registry, str) or not edge_registry \
-                or not isinstance(token, str) or not token \
-                or not isinstance(edge.get("proof"), str):
-            return None
-        return named, edge_registry, token
+        token), else None, by `_decode_edge`."""
+        edge = _decode_edge(cls._record_field(document, "managed_by"))
+        return (edge.agent, edge.registry, edge.token) if edge is not None else None
 
     def _order_parents(
             self, documents: dict[str, dict[str, object]]) -> dict[str, str]:
@@ -9053,9 +10376,16 @@ class ManagedAgents:
         (class, transitive count descending, lead seat, name ascending)
         — the Rust edition's tab_order key."""
         documents = self._ordering_documents()
-        parents = self._order_parents(documents)
-        counts = self._report_counts(parents)
         designated = self._designated_name(documents)
+        # The role-effective parents, best-effort as the Rust ordering
+        # facts read them: a nominal manager ranks as the worker it
+        # is, and parentless lanes hang under the root.
+        parents = {
+            name: parent
+            for name, parent in self._effective_tree(documents, designated).parents.items()
+            if parent is not None
+        }
+        counts = self._report_counts(parents)
         roles = self._profile_roles()
         # Discovery whole, never candidates alone (#3085): a
         # journal-bearing bridge ranks nobody here, and its
@@ -9547,12 +10877,28 @@ class ManagedAgents:
         if derived != recorded:
             return
         try:
+            reason = self._record_write_pin(record.name, record.token)
+        except AgentDeliveryError as error:
+            reason = str(error)
+        if reason is not None:
+            print(f"agentctl: warning: session re-pin skipped, because {reason}",
+                  file=sys.stderr)
+            return
+        try:
             self.anchor(name, replace=True, session=recorded)
         except Exception:
             pass
 
     def send(self, name: str, text: str, *, message_id: str | None = None, expected_token: str | None = None, **options: object) -> agent.QueueResult:
-        """Serialize against stop, then use the existing durable submission transport."""
+        """Serialize against stop, then use the existing durable submission transport.
+
+        Ordinary, whatever `options` carries: an internal producer
+        with a classified prompt calls `_send_kind` itself."""
+        return self._send_kind(name, text, send_kind="ordinary",
+                               message_id=message_id,
+                               expected_token=expected_token, **options)
+
+    def _send_kind(self, name: str, text: str, *, send_kind: str, message_id: str | None = None, expected_token: str | None = None, **options: object) -> agent.QueueResult:
         self._auto_repin_resumed(name)
         with self._lock(name):
             record = self._load_expected(name, expected_token)
@@ -9564,9 +10910,9 @@ class ManagedAgents:
                 peer_panes=self._peer_panes(record.name), claims=self._peer_claims(record.name),
             ))
             options.setdefault("pending_expiry", self._pending_expiry())
-            return agent.send(
+            return agent._send_kind(
                 client, self._target(record), self._queue(name), text,
-                message_id=message_id,
+                send_kind=send_kind, message_id=message_id,
                 allow_legacy_workspace_binding=True,
                 recipient_agent=record.name, recipient_token=record.token,
                 **options,
@@ -9700,6 +11046,9 @@ class ManagedAgents:
         with self._lock(name):
             with self._identity_transaction():
                 record = self._load(name)
+                # An archived-owner transfer clears generations
+                # before this record saves.
+                self._refuse_pinned_record("bind session", record)
                 info = self._checked(record)
                 # Every census selector is already bound (#1603, #2731).
                 if (_differing_session_selectors(record, session_id)
@@ -9748,6 +11097,8 @@ class ManagedAgents:
                             "native session is already registered as "
                             f"{archived_owners[0][1].name!r}"
                         )
+                    for _, other in archived_owners:
+                        self._refuse_pinned_record("bind session", other)
                     # Clear the archived generations first: a failure
                     # after this point leaves the session unowned but
                     # bindable, never doubly owned.
@@ -11076,8 +12427,9 @@ class ManagedAgents:
                     expected_workspace=self._project_workspace(),
                     peer_panes=self._peer_panes(name), claims=self._peer_claims(name),
                 ))
-                result = agent.send(
+                result = agent._send_kind(
                     client, self._target(record), self._queue(name), prompt,
+                    send_kind="goal",
                     message_id=identifier, allow_legacy_workspace_binding=True,
                     **options,
                 )
@@ -11397,6 +12749,15 @@ class ManagedAgents:
             if confirmed_record.to_document() != record.to_document():
                 raise AgentDeliveryError(f"agent {name!r} record changed before stop")
             record = confirmed_record
+            # Before the move, slot, and runtime guards: a coordinated
+            # lane is the Rust stop's, and judging its slot first would
+            # spend minutes on a command this edition then refuses.
+            self._refuse_coordinated_lifecycle("stop", record)
+            # That refusal sent a departure to the Rust edition and
+            # the load fenced revive and rename journals. A restart
+            # journal is left: archiving out from under a replace
+            # refuses with its rerun named, as in the Rust edition.
+            self._refuse_journal_pin("stop", record.name)
             pending_destination = self._pending_move_destination(record)
             if pending_destination is not None:
                 raise _with_recovery(AgentDeliveryError(
@@ -11888,6 +13249,7 @@ class ManagedAgents:
         with self._lock(name):
             with self._identity_transaction():
                 record = self._load(name)
+                self._refuse_pinned_record("anchor", record)
                 migrated_from = None
                 if record._nested_storage is not None:
                     # Anchors live only in flat schema-1 records, so the record is rewritten
@@ -12171,6 +13533,7 @@ class ManagedAgents:
             raise AgentDeliveryError(f"unknown pending choice {pending!r}")
         with self._lock(name), self._identity_transaction():
             record = self._load(name)
+            self._refuse_pinned_record("anchor new conversation", record)
             old_target = record.target() if record.pane_id else None
             migrated = None
             if record._nested_storage is not None:
@@ -12644,6 +14007,43 @@ class ManagedAgents:
                             f"rename of {found['old']!r} to {found['new']!r} is incomplete; "
                             f"rerun exactly `agentctl rename {found['old']} "
                             f"{found['new']}{flag}`")
+                    # This rerun owns its rename journal and no other
+                    # pin, as in the Rust edition. A revive journal
+                    # naming either name comes first: finishing the
+                    # rename would move the record out from under
+                    # the directory and exact bytes that journal
+                    # pinned, and its completion could then prove
+                    # neither. The sorted name locks and the identity
+                    # transaction already stand, so no claimant can
+                    # land a journal between this read and the move.
+                    from agentctl.revive import journals as _revive_journals
+
+                    for revive_journal in _revive_journals(self):
+                        if revive_journal["name"] in (old, new):
+                            held = str(revive_journal["name"])
+                            raise AgentRefused(
+                                f"rename refused: {held!r} also carries a "
+                                "pending revive journal, which pins its "
+                                f"exact record bytes; rerun `agentctl revive {held}` "
+                                "to finish it first; nothing was changed")
+                    restarts = self._restart_journal_names()
+                    if restarts & {old, new}:
+                        raise AgentRefused(
+                            f"rename refused: {old!r} or {new!r} also carries "
+                            "a pending restart journal (an interrupted "
+                            "restart, harness switch, or replace); rerun that "
+                            "restart, switch, or replace with the same flags "
+                            "in the Rust edition first; nothing was changed")
+                    departures = self._read_departures()
+                    departures.require_clean()
+                    if str(found["token"]) in departures.tokens:
+                        raise AgentRefused(
+                            f"rename refused: {old!r} is departing under a "
+                            "departure marker for its current token; let the "
+                            "departure settle first (rerun its stop in the "
+                            "Rust edition, or clear the marker with "
+                            f"`agentctl org departure cancel {old}`); "
+                            "nothing was changed")
                     return self._finish_rename(
                         found, recovered=True, bridge_states=bridge_states)
                 alias = self._read_alias(old)
@@ -12657,6 +14057,8 @@ class ManagedAgents:
                         )
                 self._refuse_live_alias(new)
                 record = self._load(old)
+                self._refuse_pinned_record("rename", record)
+                self._refuse_reserved_name(new, "rename")
                 if record._nested_storage is not None:
                     raise AgentDeliveryError(
                         f"agent {old!r} uses a nested record format; run `agentctl anchor {old}`, "
@@ -12828,6 +14230,8 @@ class ManagedAgents:
                     "name": old, "renamed_at": journal["started_at"],
                     "journal_id": journal["journal_id"],
                 })
+            # The rename journal's own write, after the fences above
+            # refused every pin this rename doesn't own.
             agent._atomic_json(str(self._directory(old) / "agent.json"), record.to_document())
             # A layout-1 agent leaves the registry's top level as it is renamed: the new name is
             # always created in layout 2 (#593 registry-agents-subdir).
@@ -13383,11 +14787,19 @@ class ManagedAgents:
                         f"cannot inspect {shown(agent_dir / 'agent.json')}: {agent._os_error_text(exc)}"
                     ) from exc
             stopped = True
+            live_token = ""
             if not record_absent:
                 # Every failure but absence propagates: a corrupt live
                 # record never cleans an archive in its place.
-                stopped = self._load(record_name, note_alias=False).lifecycle == "stopped"
+                live = self._load(record_name, note_alias=False)
+                stopped = live.lifecycle == "stopped"
+                live_token = live.token
                 real_directory(agent_dir / "queue")
+            # The queue and events beside the record aren't a save,
+            # so a restart journal or a departure refuses here, dry
+            # run included, as the rename and revive fence did.
+            if (reason := self._record_write_pin(record_name, live_token)) is not None:
+                raise AgentRefused(f"redact refused: {reason}; nothing was changed")
             with self._queue_locks(record_name) if not record_absent else nullcontext():
                 targets: list[tuple[Path, bool, bool]] = []
 
@@ -13903,6 +15315,12 @@ class ManagedAgents:
         # identity lock (#2731): a stop that claimed a session during
         # the scan is seen here, never overwritten from a stale census.
         bound, pending_old = self._session_claims()
+        # Direct archived writes, so no guarded save covers them:
+        # every journal and the markers read once here, and a row
+        # either pins stays report-only.
+        pinned_names = self._pending_journal_names()
+        departures = self._read_departures()
+        departures.require_clean()
 
         def unbound(record: AgentRecord, candidate: str) -> bool:
             return all(owner == _generation(record) for owner in bound.get(candidate, []))
@@ -13920,6 +15338,8 @@ class ManagedAgents:
             )
             candidates = [item for item in candidates if unbound(record, item)]
             exclusion = ("pending-revive" if _generation(record) in pending_old
+                         else "record-pinned" if record.name in pinned_names
+                         or record.token in departures.tokens
                          else self._archived_backfill_exclusion(path, record))
             pending.append((path, record, ended_at, candidates, exclusion))
         sessionless = len(pending)
@@ -14114,7 +15534,10 @@ class ManagedAgents:
             if (repair_labels and findings
                     and set(findings) <= {"label-mismatch", "herdr-name-mismatch"}
                     and record.adapter == "herdr" and not journals):
-                row["repaired"] = self._repair_presentation(record.name)
+                repaired, skipped = self._repair_presentation(record.name)
+                row["repaired"] = repaired
+                if skipped is not None:
+                    row["repair_skipped"] = skipped
             rows.append(row)
         registered = {record.name for record in records}
         claimed_tabs = {record.tab_id for record in records}
@@ -14448,34 +15871,42 @@ class ManagedAgents:
             findings.append("harness-orphaned")
         return findings, orphaned
 
-    def _repair_presentation(self, name: str) -> bool:
+    def _repair_presentation(self, name: str) -> tuple[bool, str | None]:
         """Restore one owned agent's label and Herdr name when every other anchor holds."""
         with self._lock(name):
             with self._identity_transaction():
-                record = self._load(name)
+                # Raw and pin-checked: a revive journal must be one
+                # row's reported skip, not the whole doctor pass.
+                record = AgentRecord.load(self._directory(name) / "agent.json", name)
+                try:
+                    reason = self._record_write_pin(record.name, record.token)
+                except AgentDeliveryError as error:
+                    return False, str(error)
+                if reason is not None:
+                    return False, reason
                 if record.pane_id is None or record.tab_id is None:
-                    return False
+                    return False, None
                 with self._queue_locks(name), self._pane_lock(record.pane_id):
                     guard = _WorkspaceClient(self.client, record, claims=self._peer_claims(name))
                     try:
                         guard.verify_recipient(record.pane_id, presentation=False)
                         if self.client.pane_info(record.pane_id).agent != record.harness:
-                            return False
+                            return False, None
                     except (HerdrUnavailable, AgentDeliveryError):
-                        return False
+                        return False, None
                     names = self.client.agent_names()
                     if names.get(name) not in (None, record.pane_id):
-                        return False
+                        return False, None
                     if record.workspace_id is not None and any(
                             label == name and tab != record.tab_id
                             for tab, label in self.client.tab_labels(record.workspace_id).items()):
-                        return False
+                        return False, None
                     if names.get(name) != record.pane_id:
                         self.client.rename_agent(record.pane_id, name)
                     if self.client.tab_label(record.tab_id) != name:
                         self.client.rename_tab(record.tab_id, name)
                     guard.verify_recipient(record.pane_id)
-                    return True
+                    return True, None
 
     @staticmethod
     def _require_automation(record: AgentRecord) -> None:
@@ -14483,11 +15914,23 @@ class ManagedAgents:
             raise AgentDeliveryError(f"agent {record.name!r} is paused for human input; resume it before automated submission")
 
     def pause(self, name: str, *, paused: bool = True) -> dict[str, object]:
-        """Pause automated input without interrupting an active harness turn."""
+        """Pause automated input without interrupting an active harness turn.
+
+        Pausing saves guarded. Resuming has one exception, made
+        here rather than in `_save`: a switch or
+        replace whose handoff owes its notice because the lane was
+        paused would otherwise be stuck in a circle, and the
+        operator's explicit resume is the decision that ends human
+        input ownership. `_only_handoff_pin` says why that phase
+        alone qualifies.
+        """
         with self._lock(name):
             record = self._load(name)
             record.paused = paused
-            self._save(record)
+            if not paused and self._only_handoff_pin(record.name, record.token):
+                self._save_as_owner(record)
+            else:
+                self._save(record)
             return {"name": name, "token": record.token, "paused": paused}
 
     def attach(self, name: str, *, expected_token: str | None = None) -> dict[str, object]:

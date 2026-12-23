@@ -1029,6 +1029,12 @@ struct Wrapper {
     /// Whether the last hooks pin attempt failed and must be retried even
     /// when the observed identity has not changed.
     pin_hook_failed: bool,
+    /// The failure the event log already carries for this pin, so a
+    /// retry meeting the same reason doesn't emit it again. A
+    /// malformed departure marker otherwise put every respawning
+    /// wrapper into an error event per retry until an operator
+    /// cleared it, and retention could evict real history for spam.
+    pin_error: Option<String>,
     /// When pinning was last attempted, to pace retries.
     pin_last_attempt: Instant,
     /// Completed turn boundaries so far (#2590: fairness is counted in turns, never seconds).
@@ -1261,25 +1267,65 @@ impl Wrapper {
         }
         match hooks.harness_spawned(pid) {
             Ok(()) => {
-                self.pin_hook_failed = false;
+                self.pin_succeeded();
                 // A provisional interpreter pin stays pending: the loop re-pins post-exec.
                 self.pin_pending =
                     agent_queue::identity::observe(u64::from(pid)).is_ok_and(|live| {
                         agent_queue::identity::executable_is_interpreter(&live.executable_path)
                     });
             }
-            Err(message) => {
-                self.pin_pending = true;
-                self.pin_hook_failed = true;
-                self.emit(
-                    "error",
-                    None,
-                    json!({"class": "record_harness_identity", "message": message}),
-                )?;
-            }
+            Err(message) => self.pin_failed(&message)?,
         }
         self.rescan = true;
         Ok(())
+    }
+
+    /// A hooks pin landed: nothing is owed, and a later failure is
+    /// news again even when it reads the same.
+    fn pin_succeeded(&mut self) {
+        self.pin_hook_failed = false;
+        self.pin_error = None;
+    }
+
+    /// A hooks pin failed and stays owed, and the event log hears
+    /// each reason once. The reason is remembered only after the
+    /// emit answers, because recording it first let one transient
+    /// event-log failure silence that reason for good while the
+    /// retry went on meeting it; at worst a failure that lands
+    /// after the line itself repeats that one line, which is the
+    /// cheaper side of the trade. The pin stays owed and paced
+    /// either way, since both flags land before the emit.
+    fn pin_failed(&mut self, message: &str) -> Result<()> {
+        self.pin_pending = true;
+        self.pin_hook_failed = true;
+        if self.pin_error.as_deref() == Some(message) {
+            return Ok(());
+        }
+        self.emit(
+            "error",
+            None,
+            json!({"class": "record_harness_identity", "message": message}),
+        )?;
+        self.pin_error = Some(message.to_owned());
+        Ok(())
+    }
+
+    /// Whether the pin retry is due at `now`. A hook that failed
+    /// retries on seconds rather than the exec watch's quarter
+    /// second, since nothing it waits for — a journal finishing,
+    /// a marker an operator clears, a lock freeing — moves that
+    /// fast, and each attempt scans the registry's journals; a
+    /// pin that's only provisional keeps the quarter second, and
+    /// a settled pin still watches for a later exec once a second.
+    fn pin_retry_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.pin_last_attempt)
+            >= if self.pin_hook_failed {
+                Duration::from_secs(5)
+            } else if self.pin_pending {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(1)
+            }
     }
 
     /// Retry an unfinished post-exec pin (#1221): re-observe the harness and,
@@ -1310,7 +1356,7 @@ impl Wrapper {
         }
         match hooks.harness_spawned(pid) {
             Ok(()) => {
-                self.pin_hook_failed = false;
+                self.pin_succeeded();
                 self.pin_pending = interpreter;
                 if changed {
                     let _ = self.emit(
@@ -1321,13 +1367,10 @@ impl Wrapper {
                 }
             }
             Err(message) => {
-                self.pin_pending = true;
-                self.pin_hook_failed = true;
-                let _ = self.emit(
-                    "error",
-                    None,
-                    json!({"class": "record_harness_identity", "message": message}),
-                );
+                // An event log that can't take the line doesn't stop
+                // the loop, and the reason stays unremembered, so
+                // the next paced retry says it again.
+                let _ = self.pin_failed(&message);
             }
         }
     }
@@ -2465,7 +2508,7 @@ impl Wrapper {
                             self.pin_last_attempt = Instant::now();
                             match hooks.harness_initialized(pid) {
                                 Ok(()) => {
-                                    self.pin_hook_failed = false;
+                                    self.pin_succeeded();
                                     self.pin_pending = agent_queue::identity::observe(u64::from(
                                         pid,
                                     ))
@@ -2475,15 +2518,7 @@ impl Wrapper {
                                         )
                                     });
                                 }
-                                Err(message) => {
-                                    self.pin_pending = true;
-                                    self.pin_hook_failed = true;
-                                    self.emit(
-                                        "error",
-                                        None,
-                                        json!({"class": "record_harness_identity", "message": message}),
-                                    )?;
-                                }
+                                Err(message) => self.pin_failed(&message)?,
                             }
                         }
                     }
@@ -3395,6 +3430,12 @@ impl Wrapper {
                 item["origin"] = origin.clone();
                 item["priority"] = json!("urgent");
                 item["deliver"] = json!("now");
+                // The owner's own line is work, however raw its
+                // transport: a verdict stamp mustn't stand over it.
+                // The wrapper holds no lifecycle lock to clear a stamp
+                // itself, so the stamp transaction and the next pass
+                // read this kind instead.
+                agent_queue::schema::stamp_send_kind(&mut item, agent_queue::SendKind::OwnerPrompt);
                 item
             },
         );
@@ -3862,7 +3903,7 @@ impl Wrapper {
         self.pin_pid = None;
         self.pin_identity = None;
         self.pin_pending = false;
-        self.pin_hook_failed = false;
+        self.pin_succeeded();
         end_process_group(group, Duration::from_secs(5));
         let (native_session, _) = self
             .config
@@ -4016,9 +4057,16 @@ impl Wrapper {
             true,
             &Blocking,
             |identifier| {
-                json!({"id": identifier, "text": text, "queued_at": unix_seconds(),
+                let mut item = json!({"id": identifier, "text": text, "queued_at": unix_seconds(),
                        "delivery_attempts": 0, "from": "wrapper", "priority": "normal",
-                       "deliver": "turn-boundary"})
+                       "deliver": "turn-boundary"});
+                // Both callers queue a restart notice, which isn't work
+                // and mustn't keep a finished lane unstamped.
+                agent_queue::schema::stamp_send_kind(
+                    &mut item,
+                    agent_queue::SendKind::RestartNotice,
+                );
+                item
             },
         );
         if let Err(error) = enqueued {
@@ -4852,6 +4900,7 @@ pub fn run(
         pin_identity: None,
         pin_pending: false,
         pin_hook_failed: false,
+        pin_error: None,
         pin_last_attempt: Instant::now(),
         boundary: 0,
         turn_had_normal: false,
@@ -4928,14 +4977,8 @@ pub fn run(
         // while a pin is pending: on a hot machine a multi-exec launcher
         // chain can settle later than the bounded spawn retry, and a later
         // exec must replace the pin, never leave a wrong one (#1221).
-        if wrapper.harness.is_some()
-            && wrapper.pin_last_attempt.elapsed()
-                >= if wrapper.pin_pending {
-                    Duration::from_millis(250)
-                } else {
-                    Duration::from_secs(1)
-                }
-        {
+        // `pin_retry_due` holds the pacing each state earns.
+        if wrapper.harness.is_some() && wrapper.pin_retry_due(Instant::now()) {
             wrapper.retry_pin(hooks);
         }
         wrapper.check_ack_deadline()?;
