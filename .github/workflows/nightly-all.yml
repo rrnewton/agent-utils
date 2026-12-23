@@ -157,6 +157,13 @@ jobs:
       # boxed validation.
       # Hosted runners also have fewer than eight CPUs, so the CPA planner's memory-cap check
       # (which needs a core budget of eight) is skipped as eight-cpu and is covered locally.
+      # A HARD cpuset pin is a separate capability from the user scope that carries it, and
+      # nightly 50794774776 showed this image has only the scope: the live-scope cases got past
+      # the scope probe (without one they would be boxing skips), then both engines refused the
+      # HARD pin with exit 3, which left cross.dagrun.live-scope INCOMPLETE on the two pin-run
+      # cases. The allowance covers only that identical refusal -- a one-sided pin is a
+      # divergence and an agreed selftest ERROR still fails -- so the pinned cases stay listed
+      # as hard-cpuset skips here and are covered locally.
       # Unprivileged user namespaces are likewise the runner image's to grant or refuse
       # (kernel, sysctl and AppArmor policy), and no hosted run has proved them either way:
       # if both engines refuse them, the live pid-namespace check is a listed pid-namespace
@@ -169,7 +176,7 @@ jobs:
       - name: the entire portable current-toolchain contract
         env:
           BOX_FLAGS: --allow-cgroup-failure
-          AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,pid-namespace
+          AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,hard-cpuset,pid-namespace
           STEPS: ${{ matrix.shard.steps }}
         run: python3 scripts/validate.py --steps "$STEPS" --keep-going
 

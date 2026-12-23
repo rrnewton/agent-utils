@@ -47,7 +47,8 @@ LANES: tuple[dict[str, object], ...] = (
     {"name": "vibe-talk-container", "venue": "hosted", "scheduled": False,
      "note": "its own workflow, never scheduled"},
     {"name": "boxed-and-namespace", "venue": "real-host", "scheduled": False,
-     "note": "hosted runners declare boxing, eight-CPU and pid-namespace skipped"},
+     "note": "hosted runners declare boxing, eight-CPU, HARD cpuset pins and "
+             "pid-namespace skipped"},
     {"name": "disabled-optin", "venue": "real-host", "scheduled": False,
      "note": "report-only: how many pass today is data, not a gate"},
     {"name": "vibe-talk-msrv", "venue": "hosted", "scheduled": False,

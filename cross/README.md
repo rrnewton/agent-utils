@@ -285,7 +285,7 @@ kind: eight-cpu 1, multi-cpu 2)`. An unknown kind is refused.
 | `make cross`, invoked by hand | full: every skip fails. No workflow or scheduled job runs it ([agent-utils issue 165](https://github.com/rrnewton/agent-utils/issues/165)) |
 | validation nodes `cross.dagrun.differential` and `cross.dagrun.cpuset-differential` | partial for `delegated-live-scope` only; boxing stays required |
 | validation node `cross.dagrun.live-scope` | full: it runs, with `--only-kind delegated-live-scope`, exactly the seven live-scope checks the two nodes above skip, outside their delegated cgroup, and allows no skip. `scripts/validate.py` counts a delegated node's `delegated-live-scope` skip as measured only when this node's record of the same run lists that check as passed, so a full validation with every step green ends `OK` (#2388) |
-| hosted repository CI and the nightly full run | additionally partial for `boxing`, because hosted runners run the graph with `--allow-cgroup-failure`, for `eight-cpu`, because hosted runners have fewer than eight CPUs, and for `pid-namespace`, because unprivileged user namespaces are the runner image's to grant or refuse |
+| hosted repository CI and the nightly full run | additionally partial for `boxing`, because hosted runners run the graph with `--allow-cgroup-failure`, for `eight-cpu`, because hosted runners have fewer than eight CPUs, for `hard-cpuset`, because both engines refused a HARD pin through a user scope that does work, and for `pid-namespace`, because unprivileged user namespaces are the runner image's to grant or refuse |
 
 The CPA memory-cap check needs a core budget of eight inside the
 `cross.dagrun.differential` node. The node asks for eight
@@ -300,6 +300,18 @@ the local validate run, fails `INCOMPLETE` until the caller declares
 `AGENT_UTILS_CROSS_ALLOW_SKIP=eight-cpu`. The node's width stays resizable
 rather than fixed at eight, because dagrun refuses a fixed width above the
 run's `--max-cpus`, and four-core hosted runners must still run it.
+
+Only the hosted lanes allow `hard-cpuset`. A working user scope doesn't imply
+a HARD pin inside it, and nightly 50794774776 separated the two: the
+live-scope cases got past the scope probe, which without a scope would have
+listed them as `boxing` skips, and then both engines refused the pin with
+exit 3, leaving `cross.dagrun.live-scope` `INCOMPLETE` on the two pin-run
+cases. That identical refusal is still a parity check, the pinned cases stay
+listed as skipped, and the run ends `PARTIAL` rather than `OK`. A one-sided
+pin remains a divergence and an agreed selftest `ERROR` still fails, so the
+allowance can't turn a divergence or a no-result into a skip. Locally the
+graph declares it nowhere, so a gate host that loses HARD pinning fails the
+live-scope node by name.
 
 Only the hosted lanes allow `pid-namespace`. Unprivileged user namespaces
 depend on the runner image's kernel, sysctl and AppArmor policy, and no
