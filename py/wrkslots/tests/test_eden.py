@@ -8,7 +8,7 @@ import json
 import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
-from typing import cast
+from typing import Literal, cast
 from pathlib import Path
 
 import pytest
@@ -1527,7 +1527,7 @@ def test_eden_create_counts_mounted_clones_with_only_unmanaged_instances(
     monkeypatch.setattr(
         wrkslots_cli,
         "_eden_cap_report",
-        lambda config: real(config, cmdlines=unmanaged_only, host_mounts=table),
+        lambda config, **_kw: real(config, cmdlines=unmanaged_only, host_mounts=table),
     )
 
     assert wrkslots_cli._cmd_create(_eden_create_args(root)) == 0
@@ -3868,7 +3868,7 @@ def test_partition_splits_outer_in_image_and_dedupes_aliases(
                 str(image / "s1" / "checkout"), "fuse", "edenfs:", "0:12"
             ),
         ),
-        ((str(alias / "s1" / "checkout"), "/slots/s1/.eden-state"),),
+        (eden.ListedCheckout(str(alias / "s1" / "checkout"), "/slots/s1/.eden-state"),),
     )
 
     outer, in_image = eden.partition_census(checkouts, (str(image),))
@@ -3964,9 +3964,12 @@ def test_eden_cap_report_counts_both(tmp_path: Path) -> None:
         "cap": 3,
         "outer": 1,
         "in_image": 1,
+        "excluded_dead": 0,
         "total": 2,
         "outer_mounts": ["/host/one"],
         "in_image_mounts": [f"{image}/s1/checkout"],
+        "excluded_dead_mounts": [],
+        "excluded_dead_checkouts": [],
         "unmanaged_state_dirs": [],
     }
 
@@ -3998,21 +4001,25 @@ def test_checkouts_by_state_dir_pairs_and_dedupes() -> None:
     a, b = "/a/.eden-state", "/b/.eden-state"
     runner = _fake_runner(
         {
-            a: (0, "/m/one\n/m/two\n", ""),
+            a: (0, "/m/one\n/m/two\n/m/dead (not mounted)\n", ""),
             b: (0, "/m/two\n/m/three\n", ""),
         }
     )
 
     pairs = eden.checkouts_by_state_dir(runner, (a, b))
 
+    # The not-mounted reading rides along, and a mount two state dirs
+    # claim is ambiguous rather than hiding behind the first (#3382).
     assert pairs == (
-        ("/m/one", a),
-        ("/m/two", a),
-        ("/m/three", b),
+        eden.ListedCheckout("/m/one", a),
+        eden.ListedCheckout("/m/two", a, ambiguous=True),
+        eden.ListedCheckout("/m/dead", a, not_mounted=True),
+        eden.ListedCheckout("/m/three", b),
     )
     assert eden.count_checkouts(runner, (a, b)) == (
         "/m/one",
         "/m/two",
+        "/m/dead",
         "/m/three",
     )
 
@@ -4092,7 +4099,7 @@ def test_eden_cap_report_stays_fail_closed_for_a_managed_instance(
     monkeypatch.setattr(
         wrkslots_cli,
         "_eden_cap_report",
-        lambda config: real(config, runner=runner, cmdlines=_HOST_CMDLINES),
+        lambda config, **_kw: real(config, runner=runner, cmdlines=_HOST_CMDLINES),
     )
     with pytest.raises(wrkslots_cli.Refusal, match="cannot list"):
         wrkslots_cli._assert_eden_host_cap(config)
@@ -4219,7 +4226,7 @@ def test_eden_create_refuses_when_adhoc_clones_hold_the_cap(
     monkeypatch.setattr(
         wrkslots_cli,
         "_eden_host_mount_table",
-        lambda: tuple(
+        lambda timeout=None: tuple(
             _eden_mount(f"/data/users/u/adhoc-{index}", f"0:{300 + index}")
             for index in range(config.eden_host_cap)
         ),
@@ -4248,7 +4255,7 @@ def test_eden_cap_refuses_when_the_host_table_cannot_be_read(
     config = _image_config(tmp_path, worktrees_image=None)
     monkeypatch.setattr(slotimage, "box_kind", lambda: None)
 
-    def unreadable(fresh: bool = False) -> list[slotimage.MountEntry]:
+    def unreadable(fresh: bool = False, timeout: float | None = None) -> list[slotimage.MountEntry]:
         assert fresh
         raise slotimage.ImageError("cannot read /proc/self/mountinfo: boom")
 
@@ -10916,3 +10923,643 @@ def test_unused_validate_plans_pay_no_clean_check(
             agent_batch=None,
             validate_plan_may_defer=may_defer,
         ) is None
+
+
+# --- the cap and proved-dead rows (#3382 eden-dead-rows) ----------------
+
+
+def _cap_runner(lists: dict[str, str]) -> eden.Runner:
+    def run(argv: Sequence[str], timeout: float | None = None) -> tuple[int, str, str]:
+        _fail_on_default_instance(argv)
+        if argv[3:4] == ["socket"]:
+            return (0, f"{argv[2]}/socket\n", "")
+        return (0, lists[argv[2]], "")
+
+    return run
+
+
+def _cap_agent_record(
+    config: wrkslots_cli.Config,
+    slot: str = "s1",
+    *,
+    owner: str = "dead",
+    heartbeat: str = "2026-11-15T00:00:00Z",
+    slot_type: str = "agent",
+) -> wrkslots_cli.ActiveRecord:
+    identity = wrkslots_cli._read_process_identity(os.getpid())
+    owners = {
+        "dead": dataclasses.replace(identity, boot_id="an-earlier-boot"),
+        "live": identity,
+        "absent": None,
+    }
+    slot_path = wrkslots_cli._slot_directory(config, slot, "agent")
+    return wrkslots_cli.ActiveRecord(
+        slot=slot, agent=f"agent-{slot}", task="task-1", purpose="testing",
+        slot_type=slot_type, machine="node-a", generation=2,
+        created_at="2026-11-15T00:00:00Z", heartbeat_at=heartbeat,
+        heartbeat_ttl_seconds=60, owner=owners[owner],
+        coordinator_lease=identity, coordinator_recovery_note=None,
+        handoff=None,
+        checkouts=(
+            wrkslots_cli.Checkout(
+                name="main",
+                path=(slot_path / "checkout").relative_to(config.root).as_posix(),
+                repository="/backing/repo", branch=eden.EDEN_BRANCH,
+                start_point=REV, remote=eden.EDEN_REMOTE,
+                remote_url_sha256=DIGEST, landed_ref=eden.EDEN_LANDED_REF,
+                head=REV, containing_remote_refs=(), vcs="eden",
+            ),
+        ),
+    )
+
+
+def _cap_report(
+    config: wrkslots_cli.Config,
+    record: wrkslots_cli.ActiveRecord | None,
+    *,
+    listing: str | None = None,
+    host_mounts: Sequence[slotimage.MountEntry] = (),
+    liveness_state: str = "dead",
+    connect: Callable[[str, float], bool] | None = None,
+    known: Sequence[str] | None = None,
+    lists: dict[str, str] | None = None,
+    asked: list[tuple[str, ...]] | None = None,
+) -> dict[str, object]:
+    slot_path = wrkslots_cli._slot_directory(config, "s1", "agent")
+    state = str(slot_path / ".eden-state")
+    mount = str(slot_path / "checkout")
+
+    def liveness(
+        records: Sequence[wrkslots_cli.ActiveRecord],
+    ) -> dict[tuple[str, str, int], wrkslots_cli._LivenessAnswer]:
+        if asked is not None:
+            asked.append(tuple(item.slot for item in records))
+        return {
+            (item.machine, item.slot, item.generation):
+            wrkslots_cli._LivenessAnswer(liveness_state, "scripted")
+            for item in records
+        }
+
+    return wrkslots_cli._eden_cap_report(
+        config,
+        runner=_cap_runner(
+            lists if lists is not None
+            else {state: listing if listing is not None else f"{mount} (not mounted)\n"}
+        ),
+        cmdlines=(),
+        known=(state,) if known is None else known,
+        host_mounts=tuple(host_mounts),
+        records=() if record is None else (record,),
+        liveness=liveness,
+        connect=(lambda _p, _t: False) if connect is None else connect,
+    )
+
+
+def test_the_cap_excludes_only_a_proved_dead_checkout(tmp_path: Path) -> None:
+    config = _image_config(tmp_path, worktrees_image=None, eden_host_cap=1)
+    record = _cap_agent_record(config)
+    slot_path = wrkslots_cli._slot_directory(config, "s1", "agent")
+    mount = str(slot_path / "checkout")
+    asked: list[tuple[str, ...]] = []
+
+    report = _cap_report(config, record, asked=asked)
+
+    assert asked == [("s1",)]
+    assert report == {
+        "cap": 1,
+        "outer": 0,
+        "in_image": 0,
+        "excluded_dead": 1,
+        "total": 1,
+        "outer_mounts": [],
+        "in_image_mounts": [],
+        "excluded_dead_mounts": [mount],
+        "excluded_dead_checkouts": [{
+            "slot": "s1", "agent": "agent-s1", "generation": 2,
+            "checkout": "main", "mount": mount,
+            "state_dir": str(slot_path / ".eden-state"),
+        }],
+        "unmanaged_state_dirs": [],
+    }
+    assert wrkslots_cli._eden_cap_line(report) == (
+        "eden: outer=0 cap=1 in-image=0 excluded-dead=1 total=1"
+    )
+    with pytest.raises(eden.EdenError, match=r"proved-dead not counted: 1: s1 \("):
+        eden.assert_under_cap(
+            ["/host/one"], 1, (), wrkslots_cli._eden_excluded_dead_labels(report)
+        )
+
+
+def test_everything_short_of_proved_dead_keeps_counting(tmp_path: Path) -> None:
+    import datetime as dt
+
+    config = _image_config(tmp_path, worktrees_image=None)
+    record = _cap_agent_record(config)
+    slot_path = wrkslots_cli._slot_directory(config, "s1", "agent")
+    mount = str(slot_path / "checkout")
+    fresh = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    cases: dict[str, dict[str, object]] = {
+        "live owner": {"record": _cap_agent_record(config, owner="live")},
+        "absent owner": {"record": _cap_agent_record(config, owner="absent")},
+        "fresh heartbeat": {"record": _cap_agent_record(config, heartbeat=fresh)},
+        "validate row": {"record": _cap_agent_record(config, slot_type="validate")},
+        "orphan state dir": {"record": None},
+        "liveness alive": {"record": record, "liveness_state": "alive"},
+        "liveness unverifiable": {"record": record, "liveness_state": "unverifiable"},
+        "socket answers": {"record": record, "connect": lambda _p, _t: True},
+        "listed plain": {"record": record, "listing": f"{mount}\n"},
+        "mounted fuse": {
+            "record": record, "host_mounts": (_eden_mount(mount, "0:11"),),
+        },
+        # The table check asks every row: an NFS mount carries no Eden
+        # marker, and the alias groups alone couldn't see it mounted.
+        "mounted nfs": {
+            "record": record,
+            "host_mounts": (_eden_mount(
+                mount, "0:12", fstype="nfs", source="server:/export"
+            ),),
+        },
+    }
+    for name, kwargs in cases.items():
+        report = _cap_report(config, **kwargs)  # type: ignore[arg-type]
+        assert report["outer"] == 1 and report["excluded_dead"] == 0, name
+        assert report["outer_mounts"] == [mount], name
+
+    def unqueryable(_path: str, _timeout: float) -> bool:
+        raise eden.UnqueryableEdenError("socket timed out")
+
+    report = _cap_report(config, record, connect=unqueryable)
+    assert report["outer"] == 1 and report["excluded_dead"] == 0
+
+    # Conflicting claims count, whatever either says alone.
+    other = str(tmp_path / "other" / ".eden-state")
+    state = str(slot_path / ".eden-state")
+    report = _cap_report(
+        config, record, known=(state, other),
+        lists={state: f"{mount} (not mounted)\n", other: f"{mount}\n"},
+    )
+    assert report["outer"] == 1 and report["excluded_dead"] == 0
+
+    # Cheaper evidence rejecting a candidate means liveness isn't asked.
+    asked: list[tuple[str, ...]] = []
+    _cap_report(config, _cap_agent_record(config, owner="live"), asked=asked)
+    _cap_report(config, None, asked=asked)
+    assert asked == []
+
+
+def test_an_in_image_dead_checkout_stays_in_image(tmp_path: Path) -> None:
+    config = _image_config(tmp_path)
+    image = config.control / ".slots-image"
+    # Bind the slot into the image the way the roots helper records it.
+    worktreesimage.save_bind_records(
+        config.control,
+        {"s1": worktreesimage.BindRecord(
+            subvolume="s1", target=str(config.worktrees / "s1")
+        )},
+    )
+    assert image
+    asked: list[tuple[str, ...]] = []
+    report = _cap_report(config, _cap_agent_record(config), asked=asked)
+    assert report["in_image"] == 1 and report["excluded_dead"] == 0
+    assert asked == []
+
+
+def test_absent_row_verbs_refuse_an_eden_row_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Neither verb can judge an Eden row (#3382): the live-owner retire
+    # runs no census at all, and absent recovery would ask Git for
+    # refs/heads/eden. Both name Eden and write no journal.
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record = dataclasses.replace(_cap_agent_record(config, owner="live"), slot="s1")
+    _write_row(config, record)
+    args = _cli_args(
+        root, "remove", "s1", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "2", "--retire-absent-row",
+        "--agent", "agent-s1",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="holds an Eden checkout"):
+        args.handler(args)
+    assert [row.slot for row in wrkslots_cli._load_active(config).slots] == ["s1"]
+
+    monkeypatch.setattr(wrkslots_cli, "_short_hostname", lambda: "node-a")
+    for extra in ((), ("--apply", "--coordinator-authorized",
+                        "--coordinator-pid", str(os.getpid()))):
+        args = _cli_args(
+            root, "recover-absent-agent-row", "s1",
+            "--expected-generation", "2",
+            "--record-sha256", wrkslots_cli._record_sha256(record), *extra,
+        )
+        with pytest.raises(
+            wrkslots_cli.Refusal, match="holds an Eden checkout.*absent-directory"
+        ):
+            args.handler(args)
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert [row.slot for row in wrkslots_cli._load_active(config).slots] == ["s1"]
+
+
+def test_create_cap_judges_the_rows_the_commit_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _image_config(tmp_path, worktrees_image=None, eden_host_cap=1)
+    (tmp_path / "live.py").write_text("# probe\n")
+    record = _cap_agent_record(config)
+    slot_path = wrkslots_cli._slot_directory(config, "s1", "agent")
+    (slot_path / ".eden-state").mkdir(parents=True)
+    state = str(slot_path / ".eden-state")
+    mount = str(slot_path / "checkout")
+    monkeypatch.setattr(
+        wrkslots_cli, "_eden_runner",
+        _cap_runner({state: f"{mount} (not mounted)\n"}),
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_proc_cmdlines", lambda: [])
+    monkeypatch.setattr(
+        wrkslots_cli, "_eden_socket_connect", lambda _p, _t: False
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="host Eden cap reached"):
+        wrkslots_cli._assert_eden_host_cap(config)
+    wrkslots_cli._assert_eden_host_cap(config, (record,))
+
+
+class _DeadDaemonStub(_StubEdenRemoval):
+    """A down daemon listing its checkout unmounted (#3382)."""
+
+    def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        rest = list(
+            argv[3:] if len(argv) > 2 and argv[1] == "--config-dir"
+            else argv[1:]
+        )
+        if argv[0] == "eden" and rest[:1] == ["list"]:
+            self.calls.append(tuple(argv))
+            return (0, f"{self.mount} (not mounted)\n", "")
+        if argv[0] == "eden" and rest[:1] == ["info"]:
+            self.calls.append(tuple(argv))
+            return (1, "", "daemon does not answer")
+        return super().__call__(argv)
+
+
+def test_batch_and_expired_retire_pending_never_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The restart scope's two look-alikes, trapped (#3382).
+
+    An agent-batch item renames its command to ``remove`` and is
+    told apart only by its batch and candidate, while an expired
+    retire-pending candidate clears its candidate and passes no
+    batch, leaving the command name and the wait deadline to tell
+    it apart. Hand enumeration says the predicate is right today;
+    these cases exist because that's exactly what a later refactor
+    breaks quietly. The trap records rather than only raising,
+    since both routes turn an unexpected exception into a report
+    row.
+    """
+
+    restarts: list[tuple[object, ...]] = []
+
+    def trap(*args: object, **_kwargs: object) -> object:
+        restarts.append(args)
+        raise AssertionError("a route that selected the slot restarted it")
+
+    monkeypatch.setattr(eden, "restart_slot_daemon", trap)
+    _stub_batch_censuses(monkeypatch)
+    for label in ("batch", "expired"):
+        root = _eden_project(tmp_path / label)
+        config = wrkslots_cli._load_config(str(root), "node-a")
+        record, mount = _eden_agent_row(config, tmp_path / label)
+        if label == "expired":
+            # Unhanded, heartbeat long past its time-to-live, the
+            # recorded owner dead and live.py answering dead: the
+            # attemptable expired shape, not an action row.
+            record = dataclasses.replace(record, handoff=None)
+            state = wrkslots_cli._load_active(config)
+            wrkslots_cli._write_active_state(
+                config, wrkslots_cli._replace_record(state, record),
+                action="slot-created", slot="eden-a", evidence={},
+            )
+        daemon = _DeadDaemonStub(mount)
+        monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+        if label == "batch":
+            code = wrkslots_cli.main([
+                "--project-root", str(root), "remove-agent-batch",
+                "--coordinator-pid", str(os.getpid()),
+                "--coordinator-authorized", "--slot=eden-a=1",
+                "--format", "json",
+            ])
+            payload = json.loads(capsys.readouterr().out)
+            assert code == 1 and payload["error"] is None, payload
+            assert payload["removed"] == [], payload
+            rows = payload["refused"]
+        else:
+            code = wrkslots_cli.main([
+                "--project-root", str(root), "retire-pending",
+                "--limit", "1", "--coordinator-pid", str(os.getpid()),
+                "--coordinator-authorized", "--include-expired-unhanded",
+                "--format", "json",
+            ])
+            payload = json.loads(capsys.readouterr().out)
+            assert code == 0 and payload["removed"] == [], payload
+            assert payload["actions"] == [], payload
+            assert payload["could_not_determine"] == [], payload
+            rows = payload["retained"]
+        assert [row["slot"] for row in rows] == ["eden-a"], payload
+        assert "is not mounted" in rows[0]["reason"], payload
+        assert restarts == [], label
+        assert mount.is_dir(), label
+        assert [
+            row.slot for row in wrkslots_cli._load_active(config).slots
+        ] == ["eden-a"], label
+        assert wrkslots_cli._outstanding_journals(config) == [], label
+        # The pre-lock pass really did read the dead checkout, so
+        # the empty trap isn't a route that never got there.
+        assert any("list" in call for call in daemon.calls), label
+
+
+def _eden_owner_release(
+    record: wrkslots_cli.ActiveRecord, tmp_path: Path
+) -> wrkslots_cli._OwnerRelease:
+    assert record.owner is not None
+    return wrkslots_cli._OwnerRelease(
+        sequence=1, recorded_at="2026-11-15T00:00:00Z", slot=record.slot,
+        generation=record.generation, agent=record.agent,
+        owner=record.owner, heartbeat_at=record.heartbeat_at,
+        handoff_path=tmp_path / "handoff.json", sha256="a" * 64,
+        intent_sequence=1,
+    )
+
+
+def test_only_a_passing_gate_caches_its_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timing alone can't refuse a gated salvage (#3382 review).
+
+    The first checkout stands unmounted while the tentative
+    judgement can't pass, and the blocker clears while the dirty
+    sibling enumerates. A hold makes admission refuse, and a dead
+    owner's release does something quieter: it admits before the
+    heartbeat time-to-live expires, with an empty gate. Caching
+    either shape -- the empty gate, or the admission behind it --
+    left the needed salvage refused on a judgement nobody re-took.
+    Nothing here needs a daemon: the seams around the cache are
+    the whole case, and the pass itself, its gate and its reuse
+    test run for real.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    base, mount = _eden_agent_row(config, tmp_path)
+    other = dataclasses.replace(
+        base.checkouts[0], name="other",
+        path=(mount.parent / "other").relative_to(config.root).as_posix(),
+    )
+    record = dataclasses.replace(
+        base, checkouts=(base.checkouts[0], other), handoff=None
+    )
+    manifest = wrkslots_cli._EdenManifest(
+        checkout_name="other", source_revision=REV, recorded_head=REV,
+        backing_repo="/backing/repo",
+        entries=(wrkslots_cli._EdenFileEntry(
+            path="notes.txt", status="?", kind="file", sha256="c" * 64,
+            size=5, executable=False, copy_source=None,
+            parent_filenode=None, target=None,
+        ),),
+        parents=(), unjudged_custody=(), drafts=(), bases=(),
+        bundle_nodes=(), excluded_cache=(), excluded_provisioned=(),
+        wc_patch=b"", digest="d" * 64,
+    )
+    proof = wrkslots_cli._EdenSalvageProof(
+        checkout_name="other", archive_dir=tmp_path / "archive",
+        receipt_path=tmp_path / "archive" / "receipt.json",
+        digest=manifest.digest, source_revision=REV, manifest=manifest,
+    )
+    release = _eden_owner_release(record, tmp_path)
+    monkeypatch.setattr(
+        wrkslots_cli, "_eden_not_mounted",
+        lambda _c, _r, checkout: checkout.name == "main",
+    )
+    monkeypatch.setattr(
+        wrkslots_cli, "_eden_checkout_gone", lambda *_a: False
+    )
+    for label in ("held", "released"):
+        blocked = True
+        admissions: list[bool] = []
+        gates: list[wrkslots_cli._EdenSalvageGate] = []
+
+        def admission_now(
+            *_args: object, **_kwargs: object
+        ) -> wrkslots_cli._RemovalAdmission:
+            admissions.append(blocked)
+            if label == "held" and blocked:
+                raise wrkslots_cli.Refusal("slot eden-a is held")
+            released = label == "released"
+            return wrkslots_cli._RemovalAdmission(
+                age=30.0 if blocked else 120.0, expired=not blocked,
+                owner_state="dead", detail="",
+                live_validate_owner=False, owner_consent=None,
+                owner_release=release if released else None,
+                consent_liveness=(
+                    ("dead", "liveness reports dead") if released else None
+                ),
+                attested_stop=None, attested_never_started=None,
+                dead_liveness_detail=(
+                    None if released else "liveness reports dead"
+                ),
+                owner_unrecorded=False,
+            )
+
+        def enumerate_dirty(*_args: object, **_kwargs: object) -> object:
+            nonlocal blocked
+            blocked = False
+            return manifest
+
+        def salvage(*_args: object, **kwargs: object) -> object:
+            gates.append(
+                cast("wrkslots_cli._EdenSalvageGate", kwargs["gate"])
+            )
+            return proof
+
+        monkeypatch.setattr(wrkslots_cli, "_removal_admission", admission_now)
+        monkeypatch.setattr(
+            wrkslots_cli, "_enumerate_eden_manifest", enumerate_dirty
+        )
+        monkeypatch.setattr(wrkslots_cli, "_salvage_eden_checkout", salvage)
+        plan = wrkslots_cli._eden_salvage_before_locks(
+            config, record, argparse.Namespace(coordinator_authorized=True),
+            coordinator=record.coordinator_lease, handoff_writer=None,
+            salvage_archive_root=None, agent_batch=None,
+            explicit_agent_remove=True,
+        )
+
+        # Judged while blocked -- twice, for the restart and the
+        # receipt -- then judged again once the dirty checkout
+        # needed salvage, in the released shape as much as the held
+        # one. A cached ungated admission makes this one call.
+        assert admissions == [True, True, False], label
+        assert [gate.basis for gate in gates] == ["dead-liveness"], label
+        assert plan is not None, label
+        planned = plan.checkout("other")
+        assert planned is not None and planned.proof is proof, label
+        unmounted = plan.checkout("main")
+        assert unmounted is not None and unmounted.proof is None, label
+
+
+def test_a_dead_proof_needs_the_current_gate(tmp_path: Path) -> None:
+    """A receipt can't outlive its gate (#3382 review).
+
+    A release lets admission succeed with liveness merely
+    recorded, so liveness flipping to alive between the pre-lock
+    pass and preparation still admits the removal. A mounted
+    checkout has the finish's re-enumeration behind it, while a
+    gone one has only the receipt, and the evidence claims the
+    owner was proved dead again now. The salvage pass therefore
+    asks the current admission for its gate before it accepts a
+    dead checkout's proof.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, _mount = _eden_agent_row(config, tmp_path)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "receipt.json").write_text(json.dumps({
+        "schema": 1, "kind": "wrkslots-eden-salvage",
+        "recorded_at": "2026-11-16T00:00:00Z",
+    }))
+    manifest = wrkslots_cli._EdenManifest(
+        checkout_name="main", source_revision=REV, recorded_head=REV,
+        backing_repo="/backing/repo", entries=(), parents=(),
+        unjudged_custody=(), drafts=(), bases=(), bundle_nodes=(),
+        excluded_cache=(), excluded_provisioned=(), wc_patch=b"",
+        digest="d" * 64,
+    )
+    proof = wrkslots_cli._EdenSalvageProof(
+        checkout_name="main", archive_dir=archive,
+        receipt_path=archive / "receipt.json", digest=manifest.digest,
+        source_revision=REV, manifest=manifest,
+    )
+
+    def admission(liveness: str) -> wrkslots_cli._RemovalAdmission:
+        return wrkslots_cli._RemovalAdmission(
+            age=120.0, expired=True, owner_state="dead", detail="",
+            live_validate_owner=False, owner_consent=None,
+            owner_release=_eden_owner_release(record, tmp_path),
+            consent_liveness=(liveness, f"liveness reports {liveness}"),
+            attested_stop=None, attested_never_started=None,
+            dead_liveness_detail=None, owner_unrecorded=False,
+        )
+
+    def salvage(
+        state: Literal["mounted", "not-mounted", "gone"], liveness: str
+    ) -> tuple[str, ...]:
+        plan = wrkslots_cli._EdenRemovalPlan(
+            wrkslots_cli._record_sha256(record),
+            (wrkslots_cli._EdenCheckoutPlan(
+                checkout_name="main",
+                mount_state=state,
+                manifest=manifest if state == "mounted" else None,
+                proof=proof, head=REV,
+            ),),
+        )
+        _git, evidence, proofs = wrkslots_cli._removal_salvage(
+            config, record, admission(liveness),
+            salvage_archive_root=None, archive_drifted=False,
+            archive_private_history=False, eden_plan=plan,
+            coordinator=record.coordinator_lease,
+            coordinator_authorized=True, eden_salvage_may_run=False,
+        )
+        assert proofs == (proof,)
+        return evidence
+
+    for state in ("gone", "not-mounted"):
+        with pytest.raises(
+            wrkslots_cli.Refusal, match="current admission doesn't pass"
+        ) as raised:
+            salvage(state, "alive")
+        assert "nothing was removed" in str(raised.value), state
+        evidence = salvage(state, "dead")
+        assert any("proved dead again now" in line for line in evidence)
+    # The mounted shape keeps its old path: the finish
+    # re-enumerates it, so this pass doesn't demand the gate again.
+    assert salvage("mounted", "alive")
+
+def test_a_receipt_checkout_that_mounts_again_refuses_in_the_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """The finish re-probe in its new shape (#3382 review).
+
+    The older remounted case holds no receipt, so reclaim refuses
+    it before the finish ever looks. Here a verified receipt
+    carries the unmounted checkout through the locks and the
+    journal, and the checkout mounts again before the unlocked
+    deletion. The receipt no longer describes what's there, so
+    the finish has to refuse it rather than delete work nobody
+    enumerated.
+    """
+
+    class _ReceiptDaemon(_StubEdenSalvage):
+        mounted = True
+
+        def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+            rest = list(
+                argv[3:] if len(argv) > 2 and argv[1] == "--config-dir"
+                else argv[1:]
+            )
+            if not self.mounted and argv[0] == "eden" and rest[:1] == ["list"]:
+                self.calls.append(tuple(argv))
+                return (0, f"{self.mount} (not mounted)\n", "")
+            if not self.mounted and argv[0] == "eden" and rest[:1] == ["info"]:
+                self.calls.append(tuple(argv))
+                return (1, "", "daemon does not answer")
+            return super().__call__(argv)
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    (mount / "notes.txt").write_text("receipt work\n")
+    daemon = _ReceiptDaemon(mount, status="? notes.txt\n")
+    runner = _install_lock_recording(monkeypatch, daemon)
+    _stub_batch_censuses(monkeypatch)
+    proof = wrkslots_cli._salvage_eden_checkout(
+        config, record, record.checkouts[0],
+        gate=wrkslots_cli._EdenSalvageGate(
+            "dead-liveness", None, record.coordinator_lease
+        ),
+        archive_root=None,
+    )
+    assert proof is not None and proof.archive_dir.is_dir()
+    daemon.mounted = False
+
+    def failed_restart(*_args: object, **_kwargs: object) -> object:
+        raise eden.EdenError("unit failed to start")
+
+    monkeypatch.setattr(eden, "restart_slot_daemon", failed_restart)
+    real_delete = wrkslots_cli._delete_prepared_deferred_finish
+    journals_at_delete: list[int] = []
+
+    def remount_then_delete(*args: object, **kwargs: object) -> object:
+        # A journal standing here is what says the receipt really
+        # carried this checkout through the locked phase.
+        journals_at_delete.append(len(wrkslots_cli._outstanding_journals(config)))
+        daemon.mounted = True
+        (mount / "later.txt").write_text("work after the receipt\n")
+        return real_delete(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(
+        wrkslots_cli, "_delete_prepared_deferred_finish", remount_then_delete
+    )
+    args = _cli_args(
+        root, "remove", "eden-a", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--coordinator-authorized",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="stands otherwise now"):
+        args.handler(args)
+
+    assert journals_at_delete == [1]
+    assert mount.is_dir() and (mount / "later.txt").exists()
+    assert [row.slot for row in wrkslots_cli._load_active(config).slots] == [
+        "eden-a"
+    ]
+    assert wrkslots_cli._outstanding_journals(config) == []
+    assert not any(call[3:4] == ("remove",) for call, _l in runner.calls)

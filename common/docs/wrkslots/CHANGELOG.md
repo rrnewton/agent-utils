@@ -5,6 +5,41 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.0] - 2026-12-22
+
+### Added
+
+- Dead Eden rows can leave, and the host cap can free their room
+  (#3382 eden-dead-rows). One explicit remove whose salvage gate
+  passes restarts the slot's own dead daemon through the user manager
+  and then enumerates and salvages the checkout as it stands, so work
+  in the overlay gets preserved rather than trusted; batch,
+  retire-pending, private and validate routes restart nothing. Where
+  no restart can help, the newest salvage receipt across the explicit
+  and default roots stands in for the enumeration nobody can make,
+  re-verified in full and bound to the row — machine, mount, backing,
+  head, basis and time included, custody-only archives among them.
+  A finalized archive whose receipt
+  won't load refuses by name, since no older archive may stand in for
+  it, and a gone checkout with no receipt keeps refusing. The cap
+  excludes a managed outer checkout only when the daemon listing, the
+  host table, the row, registered liveness and the daemon socket all
+  prove it dead, reports it separately in status and doctor, and
+  re-decides room for the one checkout `restart-slot-daemons` prices.
+  There's still no host-wide lock, starting a daemon mounts every
+  checkout it configures, and the guide names those excesses rather
+  than calling the cap hard.
+
+### Fixed
+
+- Neither absent-row verb can take an Eden row by accident.
+  `--retire-absent-row` ran no census or custody judgement at all, and
+  `recover-absent-agent-row` judged the backing with Git; both now
+  refuse by name. An Eden row whose slot directory itself is gone
+  stays for the absent-directory slice the issue records. The pre-lock
+  pass also reads the never-started attestation it was missing, since
+  it asked for a destination the parser never sets.
+
 ## [0.29.2] - 2026-12-22
 
 ### Fixed

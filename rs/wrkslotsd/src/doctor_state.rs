@@ -6,7 +6,9 @@
 //! interrupted atomic writes, and an active-slot cap breach. Registry
 //! storage inconsistencies, slot-image attachment findings, and
 //! event-derived owner releases stay with the existing `doctor`.
-//! Read-only.
+//! There's no Eden census here either, so this reader shows no `eden`
+//! cap section or finding where Python shows one (#3382 eden-dead-rows);
+//! that's a declared gap, not a second count. Read-only.
 
 use std::path::{Path, PathBuf};
 

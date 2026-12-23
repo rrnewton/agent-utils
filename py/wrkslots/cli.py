@@ -858,10 +858,14 @@ CONFIG_KEY_DOCS: dict[str, str] = {
     ),
     "max_active_slots": "Cap on active slots. Absent means uncapped.",
     "eden_host_cap": (
-        "Host cap on OUTER Eden checkouts (outside the worktrees image), counted "
-        "from the host mount table plus managed slot daemons, so a clone made "
-        "outside wrkslots holds the cap too; in-image checkouts are bounded by "
-        "the image."
+        "Host cap on OUTER Eden checkouts (outside the worktrees image), counted from "
+        "the host mount table plus managed slot daemons, so a clone made outside "
+        "wrkslots holds the cap too; in-image checkouts are bounded by the image. A "
+        "managed checkout stops counting only when the census proves it dead -- "
+        "listed unmounted, absent from the host table, and mapped to an agent row "
+        "whose exact owner and registered liveness are dead with the daemon socket "
+        "down -- and restarting such a daemon re-decides the cap first "
+        "(#3382 eden-dead-rows)."
     ),
     "eden_mount_root": (
         "Absolute host-local directory under which Eden checkouts mount, at "
@@ -41689,12 +41693,12 @@ class _EdenCheckoutPlan:
     """What the pre-lock pass established about one checkout (#3187).
 
     A mounted agent checkout carries its manifest, clean or not, and
-    the salvage proof where the gated path made one; a not-mounted
-    one carries neither, because there was no working copy to
-    enumerate.  ``gone`` is validate's state alone (#3187 slice 3b):
-    a gone agent checkout still refuses in enumeration, exactly as
-    it did before this plan existed, while a validate checkout
-    Eden already removed has no working copy to judge.  A mounted
+    the salvage proof where the gated path made one.  A not-mounted
+    or gone agent checkout carries no manifest, because there was no
+    working copy to enumerate, and it carries a proof only where a
+    verified salvage receipt stands in for that enumeration (#3382);
+    without one it keeps the refusal it always had.  A validate
+    checkout Eden already removed has no working copy to judge.  A mounted
     validate checkout carries no manifest either, because its
     judgement is the clean check, not an enumeration; the head
     that check read is what the unlocked finish pins.  The
@@ -41708,9 +41712,13 @@ class _EdenCheckoutPlan:
     manifest: _EdenManifest | None
     proof: _EdenSalvageProof | None
     # The enumerated or clean-checked revision for a mounted
-    # checkout, and the recorded head for a not-mounted or gone
-    # one, which is all that pass could read.
+    # checkout, the receipt's source revision for a proof-carrying
+    # dead one, and the recorded head otherwise.
     head: str
+    # This removal restarted the slot's own dead daemon before it
+    # could enumerate the checkout (#3382). The archive evidence says
+    # so, since the journal gains no Eden keys to carry it.
+    restarted: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -44062,6 +44070,63 @@ def _assert_eden_salvage_current_timed(
     return dataclasses.replace(checkout, head=manifest.source_revision)
 
 
+def _eden_finalized_salvage_archives(parent: Path) -> list[Path]:
+    # Only a finalized archive is a candidate: the .failed and
+    # .interrupted asides (numbered or not) and any .staging
+    # leftover are not (#2824 cold review: .failed-2 escaped the
+    # bare .failed test).
+    return [
+        candidate
+        for candidate in sorted(parent.glob("*-eden-*"))
+        if candidate.is_dir()
+        and not re.search(
+            r"\.(failed|interrupted)(-\d+)?$|\.staging$", candidate.name
+        )
+    ]
+
+
+def _eden_proof_from_verified_archive(
+    config: Config,
+    checkout: Checkout,
+    candidate: Path,
+    receipt: dict[str, object],
+    *,
+    runner: eden.Runner,
+    expected_parents: Sequence[_EdenParentEntry] | None = None,
+) -> _EdenSalvageProof:
+    """Re-verify one selected archive in full, recording the result."""
+
+    manifest = _manifest_from_receipt(receipt, candidate)
+    backing = Path(manifest.backing_repo)
+    source = backing if backing.exists() else _stored_path(
+        config, checkout.path, "checkout path"
+    )
+    verification = _verify_eden_archive(
+        candidate, receipt, runner=runner, source=source, full=True,
+        expected_parents=expected_parents,
+    )
+    if verification["failed_check"] is not None:
+        receipt["verification"] = verification
+        receipt["result"] = "failed"
+        _atomic_write_json(candidate / "receipt.json", receipt)
+        raise Refusal(
+            f"Eden salvage verification failed "
+            f"({verification['failed_check']}) for checkout "
+            f"{checkout.name}: {verification.get('detail')}; the "
+            f"archive is kept at {candidate} with its receipt "
+            "recording the failed check; nothing was removed"
+        )
+    receipt["verification"] = verification
+    receipt["result"] = _eden_verification_result(verification)
+    _atomic_write_json(candidate / "receipt.json", receipt)
+    return _EdenSalvageProof(
+        checkout_name=checkout.name, archive_dir=candidate,
+        receipt_path=candidate / "receipt.json",
+        digest=manifest.digest,
+        source_revision=manifest.source_revision, manifest=manifest,
+    )
+
+
 def _find_eden_salvage_proof(
     config: Config,
     record: ActiveRecord,
@@ -44111,10 +44176,18 @@ def _find_eden_salvage_proof_timed(
     the locks instead. A well-formed custody list that merely
     read the shared store at another moment is still a proof: the
     digest doesn't carry the store, and salvage keeps the
-    archive's snapshot. The
-    gone and not-mounted routes know no fresh parents, so they
-    pass none and stand on the filenode discrimination and the
-    full verification below.
+    archive's snapshot. Recovery's gone and not-mounted routes
+    know no fresh parents, so they pass none and stand on the
+    filenode discrimination and the full verification below.
+
+    This finder stays repair-friendly on purpose (#3382): roots are
+    searched in order, and a finalized archive whose receipt won't
+    load is skipped. A journal pins the record on every route that
+    reaches it, and the enumerated routes can salvage again, so
+    that skipping is what lets them repair damage instead of
+    refusing forever. A fresh removal has neither pin, which is
+    why it selects its receipt in
+    ``_find_fresh_eden_receipt_proof`` and never calls this finder.
     """
 
     if runner is None:
@@ -44124,15 +44197,7 @@ def _find_eden_salvage_proof_timed(
         if not parent.is_dir():
             continue
         candidates: list[tuple[str, Path, dict[str, object]]] = []
-        for candidate in sorted(parent.glob("*-eden-*")):
-            # Only a finalized archive is a candidate: the
-            # .failed and .interrupted asides (numbered or not)
-            # and any .staging leftover are not (#2824 cold
-            # review: .failed-2 escaped the bare .failed test).
-            if not candidate.is_dir() or re.search(
-                r"\.(failed|interrupted)(-\d+)?$|\.staging$", candidate.name
-            ):
-                continue
+        for candidate in _eden_finalized_salvage_archives(parent):
             try:
                 receipt = _load_eden_receipt(candidate)
             except (Refusal, StateError, OSError):
@@ -44170,36 +44235,315 @@ def _find_eden_salvage_proof_timed(
         # earlier state never substitutes for it (#2824).
         candidates.sort(key=lambda item: item[0], reverse=True)
         for _recorded, candidate, receipt in candidates[:1]:
-            manifest = _manifest_from_receipt(receipt, candidate)
-            backing = Path(manifest.backing_repo)
-            source = backing if backing.exists() else _stored_path(
-                config, checkout.path, "checkout path"
-            )
-            verification = _verify_eden_archive(
-                candidate, receipt, runner=runner, source=source, full=True,
+            return _eden_proof_from_verified_archive(
+                config, checkout, candidate, receipt, runner=runner,
                 expected_parents=expected_parents,
             )
-            if verification["failed_check"] is not None:
-                receipt["verification"] = verification
-                receipt["result"] = "failed"
-                _atomic_write_json(candidate / "receipt.json", receipt)
-                raise Refusal(
-                    f"Eden salvage verification failed "
-                    f"({verification['failed_check']}) for checkout "
-                    f"{checkout.name}: {verification.get('detail')}; the "
-                    f"archive is kept at {candidate} with its receipt "
-                    "recording the failed check; nothing was removed"
-                )
-            receipt["verification"] = verification
-            receipt["result"] = _eden_verification_result(verification)
-            _atomic_write_json(candidate / "receipt.json", receipt)
-            return _EdenSalvageProof(
-                checkout_name=checkout.name, archive_dir=candidate,
-                receipt_path=candidate / "receipt.json",
-                digest=manifest.digest,
-                source_revision=manifest.source_revision, manifest=manifest,
-            )
     return None
+
+
+def _eden_receipt_preserved(receipt: Mapping[str, object]) -> dict[str, object]:
+    """A receipt without its verification bookkeeping (#3382).
+
+    ``verification``, ``result`` and the draft and working-copy
+    proof annotations record how well an archive last verified,
+    not what it preserves, and a fresh verification rewrites the
+    first two in place. Everything else stays, coordinator, basis
+    and timestamp spelling included: a different judgement in the
+    same second is a reasonable thing for a tie to refuse.
+    """
+
+    state = {
+        key: value for key, value in receipt.items()
+        if key not in ("verification", "result")
+    }
+    drafts = state.get("drafts")
+    if isinstance(drafts, list):
+        state["drafts"] = [
+            {
+                key: value for key, value in row.items() if key != "proof"
+            } if isinstance(row, dict) else row
+            for row in drafts
+        ]
+    patch = state.get("working_copy_patch")
+    if isinstance(patch, dict):
+        state["working_copy_patch"] = {
+            key: value for key, value in patch.items() if key != "proof"
+        }
+    return state
+
+
+def _find_fresh_eden_receipt_proof(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    roots: Sequence[Path],
+) -> _EdenSalvageProof | None:
+    """The newest finalized archive across every root, or a refusal (#3382).
+
+    A fresh removal has no journal pinning the record and no
+    enumeration it can salvage again, so recovery's repair-friendly
+    finder can't select for it. That finder searches roots in
+    order, which lets an explicit root's old receipt beat a newer
+    default one, and it skips a receipt that won't load, which lets
+    an older archive substitute for the damaged newest state. Here
+    every finalized archive in this row's parents must load and
+    name one of the row's own checkouts, every archive for this
+    checkout must carry a readable time, and the candidates then
+    compete across roots on that time alone. Damage refuses by
+    name instead of leaving the field to something older. The
+    checkout name gets judged rather than merely matched, because
+    it's the one field selection does filter on: a known sibling's
+    archive isn't this checkout's and skips, while an empty or
+    unknown name refuses, since the writer only archives the row's
+    own checkouts and this route reaches all-Eden rows alone, so no
+    legitimate archive can carry one. Skipping it as a sibling's
+    would let a damaged newest state yield to an older genuine
+    one. A name corrupted into a known sibling's stays
+    indistinguishable from that sibling's archive without trusting
+    the directory name, which this code has never done.
+
+    Candidates aren't filtered on slot, generation or machine
+    either, even though the parent path names all three. A receipt
+    inside the parent that names another life of the row is still
+    the newest thing standing there when its time says so, and the
+    binding in ``_eden_verified_receipt_proof`` refuses it rather
+    than an older genuine archive quietly taking its place.
+    Receipts carry second precision, so differing receipts at the
+    newest time are ambiguous in the same way and refuse too. The
+    preserved receipt gets compared, not just its digest, because
+    custody and parent records sit outside that digest on purpose
+    (#3187): two custody-only archives written in one second can
+    differ in exactly what they preserve, and picking by path
+    would guess. Verification bookkeeping doesn't count, since
+    verifying the winner rewrites its ``verification`` and
+    ``result`` -- a stored proof level can be stale -- and the
+    draft and patch proof annotations record that same level
+    rather than bytes. Counting any of it would make exact copies
+    that passed once refuse as ambiguous on the rerun, blaming an
+    ambiguity the removal itself created.
+    """
+
+    with _eden_item_stretch("Eden proof"):
+        candidates: list[tuple[dt.datetime, Path, dict[str, object]]] = []
+        known = {item.name for item in record.checkouts}
+        for root in roots:
+            parent = _eden_archive_parent(config, record, root)
+            if not parent.is_dir():
+                continue
+            for candidate in _eden_finalized_salvage_archives(parent):
+                try:
+                    receipt = _load_eden_receipt(candidate)
+                except (Refusal, StateError, OSError) as exc:
+                    raise Refusal(
+                        f"finalized Eden salvage archive {candidate} for "
+                        f"slot {record.slot} generation "
+                        f"{record.generation} has a receipt that won't "
+                        f"load ({exc}); a fresh removal can't tell "
+                        "whether it's the newest state of checkout "
+                        f"{checkout.name}, so no older archive may "
+                        "substitute for it, and nothing was removed. "
+                        "remedy: inspect or repair that archive, or "
+                        "move it aside yourself once you've judged "
+                        "what it held, then rerun remove"
+                    ) from exc
+                named = receipt.get("checkout")
+                if not isinstance(named, str):
+                    raise Refusal(
+                        f"finalized Eden salvage archive {candidate} for "
+                        f"slot {record.slot} generation "
+                        f"{record.generation} doesn't name its checkout "
+                        f"({named!r}); a fresh removal can't tell whether "
+                        f"it belongs to checkout {checkout.name}, so no "
+                        "older archive may substitute for it, and "
+                        "nothing was removed. remedy: inspect or repair "
+                        "that archive, then rerun remove"
+                    )
+                if named not in known:
+                    raise Refusal(
+                        f"finalized Eden salvage archive {candidate} for "
+                        f"slot {record.slot} generation "
+                        f"{record.generation} names a checkout this row "
+                        f"doesn't hold ({named!r}); the writer only "
+                        "archives the row's own checkouts, so a fresh "
+                        "removal can't tell whether it's the newest "
+                        f"state of checkout {checkout.name} or a "
+                        "sibling's, and no older archive may "
+                        "substitute for it, and nothing was removed. "
+                        "remedy: inspect or repair that archive, or "
+                        "move it aside yourself once you've judged "
+                        "what it held, then rerun remove"
+                    )
+                if named != checkout.name:
+                    continue
+                recorded_at = receipt.get("recorded_at")
+                try:
+                    if not isinstance(recorded_at, str):
+                        raise StateError("recorded_at isn't a string")
+                    recorded = _parse_timestamp(
+                        recorded_at, "Eden salvage receipt.recorded_at"
+                    )
+                except (Refusal, StateError) as exc:
+                    raise Refusal(
+                        f"finalized Eden salvage archive {candidate} for "
+                        f"checkout {checkout.name} carries no readable "
+                        f"recorded_at ({recorded_at!r}: {exc}); a fresh "
+                        "removal can't tell whether it's the newest "
+                        "state, so no older archive may substitute for "
+                        "it, and nothing was removed. remedy: inspect "
+                        "or repair that archive, then rerun remove"
+                    ) from exc
+                candidates.append((recorded, candidate, receipt))
+        if not candidates:
+            return None
+        newest_at = max(item[0] for item in candidates)
+        newest = sorted(
+            (item for item in candidates if item[0] == newest_at),
+            key=lambda item: str(item[1]),
+        )
+        preserved = _eden_receipt_preserved(newest[0][2])
+        if any(
+            _eden_receipt_preserved(item[2]) != preserved
+            for item in newest[1:]
+        ):
+            shown = ", ".join(str(item[1]) for item in newest)
+            raise Refusal(
+                f"Eden salvage archives {shown} all claim the newest "
+                f"recorded_at for checkout {checkout.name} while their "
+                "receipts differ; custody and parent records sit "
+                "outside the digest, so even copies of one digest can "
+                "preserve different things, and receipts carry second "
+                "precision, so a fresh removal can't tell which state "
+                "came last and won't pick one, and nothing was removed. "
+                "remedy: inspect those archives and move aside the ones "
+                "that aren't the checkout's last state, then rerun remove"
+            )
+        _recorded, candidate, receipt = newest[0]
+        try:
+            return _eden_proof_from_verified_archive(
+                config, checkout, candidate, receipt,
+                runner=_eden_remove_runner,
+            )
+        except _EdenRemovalBudgetRefusal:
+            raise
+        except (StateError, OSError) as exc:
+            # The receipt loaded, but its manifest or an archived
+            # file it names didn't. That's damage in the newest
+            # archive, so it refuses by name here rather than
+            # escaping as a state error or yielding to an older one.
+            raise Refusal(
+                f"the newest Eden salvage archive {candidate} for "
+                f"checkout {checkout.name} is damaged ({exc}); no "
+                "older archive may substitute for it, and nothing was "
+                "removed. remedy: inspect or repair that archive, "
+                "then rerun remove"
+            ) from exc
+
+
+def _eden_verified_receipt_proof(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    archive_root: Path | None,
+) -> _EdenSalvageProof | None:
+    """The newest salvage receipt, bound to this row in full (#3382).
+
+    Selection is the fresh route's own
+    (``_find_fresh_eden_receipt_proof``), because recovery's finder
+    searches roots in order and skips damage it can repair, and
+    either habit would let an older archive stand for a newer state
+    here. The archive that wins across roots gets re-verified in
+    full, and then this function compares the rest against the row:
+    the receipt's own machine, slot, generation, mount, backing
+    repository, head, basis and time. A damaged archive refuses by
+    name inside the selection; a receipt that verifies but names
+    another life of the row refuses here, rather than reading as no
+    receipt at all or yielding to an older genuine one.
+
+    Custody-only archives qualify. They were the point of the receipt,
+    and refusing them would strand the common case where the lane's
+    own work landed and only the shared store held unjudged drafts.
+    What no receipt proves is anything after ``recorded_at``: the
+    caller has independently proved the owner dead now, and the
+    archive limitations name that residual.
+    """
+
+    roots: list[Path] = []
+    for root in (archive_root, _default_salvage_archive_root(config)):
+        if root is not None and root not in roots:
+            roots.append(root)
+    proof = _find_fresh_eden_receipt_proof(config, record, checkout, roots)
+    if proof is None:
+        return None
+    receipt = _load_eden_receipt(proof.archive_dir)
+    mount = _stored_path(config, checkout.path, "checkout path")
+    mismatches: list[str] = []
+    for label, recorded, expected in (
+        ("machine", receipt.get("machine"), record.machine),
+        ("slot", receipt.get("slot"), record.slot),
+        ("generation", receipt.get("generation"), record.generation),
+        ("checkout", receipt.get("checkout"), checkout.name),
+        ("mount", receipt.get("mount"), str(mount)),
+        ("digest", receipt.get("digest"), proof.digest),
+    ):
+        if recorded != expected:
+            mismatches.append(f"{label} {recorded!r} rather than {expected!r}")
+    backing = receipt.get("backing_repo")
+    # Real paths, because the row records what create was given while
+    # the manifest records what the daemon reported, and a symlinked
+    # backing shouldn't make a genuine receipt fail forever.
+    if not isinstance(backing, str) or os.path.realpath(
+        backing
+    ) != os.path.realpath(checkout.repository):
+        mismatches.append(
+            f"backing repository {backing!r} rather than "
+            f"{checkout.repository!r}"
+        )
+    if checkout.head not in (
+        receipt.get("recorded_head"), receipt.get("source_revision")
+    ):
+        mismatches.append(
+            f"head {receipt.get('recorded_head')!r} at source "
+            f"{receipt.get('source_revision')!r} rather than the row's "
+            f"{checkout.head!r}"
+        )
+    if receipt.get("basis") not in (
+        "dead-liveness", "attested-stop", "attested-never-started"
+    ) or receipt.get("coordinator_authorized") is not True:
+        mismatches.append(
+            f"basis {receipt.get('basis')!r} without the gated "
+            "coordinator-authorized dead-owner judgement"
+        )
+    recorded_at = receipt.get("recorded_at")
+    try:
+        # The boundary itself counts: both stamps truncate to
+        # seconds, so a receipt written within a second of expiry
+        # lands exactly on heartbeat plus time-to-live.
+        timely = isinstance(recorded_at, str) and _parse_timestamp(
+            recorded_at, "Eden salvage receipt.recorded_at"
+        ) >= _parse_timestamp(
+            record.heartbeat_at, f"slot {record.slot} heartbeat"
+        ) + dt.timedelta(seconds=record.heartbeat_ttl_seconds)
+    except (Refusal, StateError):
+        timely = False
+    if not timely:
+        # A genuine receipt always passes, since the gate required the
+        # heartbeat expired before salvage ran.
+        mismatches.append(
+            f"recorded_at {recorded_at!r}, which falls before the "
+            "row's heartbeat and its time-to-live"
+        )
+    if mismatches:
+        raise Refusal(
+            f"Eden salvage receipt at {proof.archive_dir} doesn't bind "
+            f"to slot {record.slot} checkout {checkout.name}: "
+            + "; ".join(mismatches)
+            + "; the archive and the slot are kept, and nothing was "
+            "removed. remedy: remount the checkout so remove can "
+            "enumerate and salvage it as it stands, or inspect the "
+            "archive before trusting it with this row"
+        )
+    return proof
 
 
 def _eden_not_mounted(config: Config, record: ActiveRecord, checkout: Checkout) -> bool:
@@ -55457,9 +55801,15 @@ def _reclaim_preconditions(
                     raise StateError(
                         f"deferred Eden plan does not name checkout {checkout.name}"
                     )
-                if record.slot_type == "agent" and planned.mount_state != "mounted":
+                if (
+                    record.slot_type == "agent"
+                    and planned.mount_state != "mounted"
+                    and planned.proof is None
+                ):
                     # A fresh removal never deletes a working copy
-                    # nobody could enumerate.  That's stricter than
+                    # nobody could enumerate, and a verified salvage
+                    # receipt bound to the row is the one enumeration
+                    # somebody already made (#3382).  That's stricter than
                     # the parent in one shape (#3187): a
                     # multi-checkout agent with one salvaged sibling
                     # skipped the handoff tail, whose daemon check
@@ -55474,8 +55824,13 @@ def _reclaim_preconditions(
                         "(eden list, before the locks), so its Eden "
                         "daemon does not answer for a mounted "
                         "checkout; the slot is unchanged and nothing "
-                        "was removed. remedy: remount the checkout "
-                        "or repair its daemon, then rerun remove"
+                        "was removed. remedy: run 'wrkslots eden "
+                        "restart-slot-daemons' for this slot or remount "
+                        "the checkout, then rerun remove; a "
+                        "coordinator-authorized remove of a proven-dead "
+                        "owner restarts the slot's own dead daemon "
+                        "itself, and a verified salvage receipt stands "
+                        "in where no restart can"
                     )
                 final.append(dataclasses.replace(checkout, head=planned.head))
                 continue
@@ -60625,6 +60980,8 @@ def _eden_salvage_before_locks(
     salvage_archive_root: Path | None,
     agent_batch: _AgentRemoveBatchContext | None,
     validate_plan_may_defer: bool = True,
+    explicit_agent_remove: bool = False,
+    owner: ProcessIdentity | None = None,
 ) -> _EdenRemovalPlan | None:
     """Salvage Eden work lock-free, or refuse before any lock (#2824).
 
@@ -60639,8 +60996,23 @@ def _eden_salvage_before_locks(
     refuses here by name, without archiving, with the slot
     unchanged. A checkout with an outstanding finish journal is a
     resume: this step skips it, and recovery re-derives the proof
-    from the archive. A not-mounted checkout likewise falls
-    through to the removal sequence.
+    from the archive.
+
+    One explicit agent remove can also revive what it needs to judge
+    (#3382 eden-dead-rows). Where the salvage gate passes -- the same
+    admission, holds included -- an unmounted checkout or a daemon
+    that doesn't answer gets the slot's own daemon restarted through
+    the restart verb's machinery, and enumeration then runs as it
+    always did, dirty work and all. A restart that answers with a
+    failure changes nothing: the checkout keeps today's reading,
+    unless a verified salvage receipt bound to the row stands in
+    for the enumeration nobody can make, which is also the only way
+    a gone checkout leaves. A restart call that hangs instead
+    refuses the removal by name on its budget, the way every other
+    removal call does (#3187), so that attempt never reaches the
+    receipt. Batch items, retire-pending, private cleanup and validate
+    never restart anything here, since a route that selected the slot
+    itself shouldn't start daemons on its own authority.
 
     The readings come back as a plan (#3187) rather than only the
     proofs, so the clean manifest this pass computed isn't thrown
@@ -60714,24 +61086,163 @@ def _eden_salvage_before_locks(
         return _EdenRemovalPlan(_record_sha256(record), tuple(planned_validate))
     if record.slot_type != "agent":
         return None
+    coordinator_authorized = bool(getattr(args, "coordinator_authorized", False))
+    cached_admission: _RemovalAdmission | None = None
+    cached_gate: _EdenSalvageGate | None = None
+    gate_judged = False
+
+    def admission_now() -> _RemovalAdmission:
+        # A fresh judgement unless a passing gate cached its pair
+        # below. Storing every success here would hand the needed
+        # salvage an admission taken before the heartbeat expired.
+        if cached_admission is not None:
+            return cached_admission
+        return _removal_admission(
+            config,
+            record,
+            coordinator=coordinator,
+            retirement_candidate=getattr(args, "_retirement_candidate", None),
+            attest_agent=getattr(args, "attest_agent_stopped", None),
+            never_started_agent=getattr(
+                args, "attest_agent_never_started", None
+            ),
+            attest_note=getattr(args, "attest_note", None),
+            validate_complete=False,
+            coordinator_authorized=coordinator_authorized,
+            include_owner_consented=(
+                getattr(args, "include_owner_consented", False) is True
+            ),
+            handoff_writer=handoff_writer,
+            agent_batch=agent_batch,
+            unlocked_refusal=None,
+            owner=owner,
+        )
+
+    def dead_owner_gate() -> _EdenSalvageGate | None:
+        # Tentative, because admission refuses rather than closes the
+        # gate for a hold or a live owner (#3382). Catching that
+        # refusal keeps today's reading and lets the ordinary
+        # admission raise the proper refusal in its proper site;
+        # only a spent budget escapes. Only a passing gate caches,
+        # with the admission that passed it. A refusal doesn't, and
+        # neither does a successful admission whose gate is empty --
+        # a dead owner's release admits before the heartbeat
+        # time-to-live expires, so that shape is real, not a corner.
+        # The heartbeat can expire, a hold can go away or liveness
+        # can start answering while a later checkout enumerates, and
+        # caching either empty judgement would then refuse a gated
+        # salvage on an admission nobody holds any more. Caching the
+        # passing pair does mean a hold placed between two
+        # checkouts' restarts won't stop the second daemon starting;
+        # the locked admission still refuses the removal, and
+        # starting a daemon isn't destructive.
+        nonlocal cached_admission, cached_gate, gate_judged
+        if gate_judged:
+            return cached_gate
+        if not explicit_agent_remove or not coordinator_authorized:
+            return None
+        try:
+            admission = admission_now()
+        except _EdenRemovalBudgetRefusal:
+            raise
+        except Refusal:
+            return None
+        gate = _eden_salvage_gate(
+            admission,
+            coordinator_authorized=coordinator_authorized,
+            coordinator=coordinator,
+        )
+        if gate is None:
+            return None
+        cached_admission, cached_gate, gate_judged = admission, gate, True
+        return cached_gate
+
+    def receipt_proof(checkout: Checkout) -> _EdenSalvageProof | None:
+        # All-Eden rows only: a mixed row never defers, and the inline
+        # path re-enumerates a proof, so a receipt there would only
+        # move the refusal.
+        if dead_owner_gate() is None or not _record_is_eden(record):
+            return None
+        return _eden_verified_receipt_proof(
+            config, record, checkout, salvage_archive_root
+        )
+
     # Record order throughout, with a not-mounted checkout kept as
     # its own reading instead of dropped (#3187).  ``manifests``
     # stays the mounted subset the gate below judges.
     planned: list[_EdenCheckoutPlan] = []
     manifests: list[tuple[Checkout, _EdenManifest]] = []
     for checkout in eden_checkouts:
+        restarted = False
         if _eden_not_mounted(config, record, checkout):
-            planned.append(
-                _EdenCheckoutPlan(
-                    checkout_name=checkout.name,
-                    mount_state="not-mounted",
-                    manifest=None,
-                    proof=None,
-                    head=checkout.head,
+            if dead_owner_gate() is not None and (
+                _eden_restart_dead_daemon_for_remove(config, record, checkout)
+            ):
+                restarted = not _eden_not_mounted(
+                    config, record, checkout
+                ) and not _eden_checkout_gone(config, record, checkout)
+            if not restarted:
+                proof = receipt_proof(checkout)
+                planned.append(
+                    _EdenCheckoutPlan(
+                        checkout_name=checkout.name,
+                        mount_state="not-mounted",
+                        manifest=None,
+                        proof=proof,
+                        head=(
+                            proof.source_revision
+                            if proof is not None
+                            else checkout.head
+                        ),
+                    )
                 )
-            )
-            continue
-        manifest = _enumerate_eden_manifest(config, record, checkout)
+                continue
+            manifest = _enumerate_eden_manifest(config, record, checkout)
+        elif _eden_checkout_gone(config, record, checkout):
+            proof = receipt_proof(checkout)
+            if proof is not None:
+                planned.append(
+                    _EdenCheckoutPlan(
+                        checkout_name=checkout.name,
+                        mount_state="gone",
+                        manifest=None,
+                        proof=proof,
+                        head=proof.source_revision,
+                    )
+                )
+                continue
+            if dead_owner_gate() is not None and _record_is_eden(record):
+                raise Refusal(
+                    f"checkout {checkout.name} is gone -- its mount is "
+                    "absent and its slot's own Eden instance doesn't "
+                    "list it -- and no verified Eden salvage receipt "
+                    "stands for it; the slot is unchanged and nothing "
+                    "was removed. Nothing can prove what the checkout "
+                    "held now, since the row names a backing store and "
+                    "a revision rather than the drafts or dirt the lane "
+                    "left. remedy: the row stays for an operator "
+                    "decision; restore the checkout if the work "
+                    "matters, or judge the backing's unrecorded drafts "
+                    "by hand before anyone retires the row"
+                )
+            manifest = _enumerate_eden_manifest(config, record, checkout)
+        else:
+            try:
+                manifest = _enumerate_eden_manifest(config, record, checkout)
+            except _EdenRemovalBudgetRefusal:
+                raise
+            except Refusal as original:
+                # A down daemon can refuse anywhere in enumeration,
+                # since eden info may answer from config while Sapling
+                # is what fails. A healthy daemon beside a genuine
+                # refusal costs one probe and restarts nothing, so the
+                # original refusal stands (#3382).
+                if dead_owner_gate() is None or not (
+                    _eden_restart_dead_daemon_for_remove(config, record, checkout)
+                ):
+                    raise original
+                restarted = True
+                manifest = _enumerate_eden_manifest(config, record, checkout)
         manifests.append((checkout, manifest))
         planned.append(
             _EdenCheckoutPlan(
@@ -60740,32 +61251,21 @@ def _eden_salvage_before_locks(
                 manifest=manifest,
                 proof=None,
                 head=manifest.source_revision,
+                restarted=restarted,
             )
         )
     needed = [(item, manifest) for item, manifest in manifests if manifest.needed]
     if not needed:
         return _EdenRemovalPlan(_record_sha256(record), tuple(planned))
-    admission = _removal_admission(
-        config,
-        record,
-        coordinator=coordinator,
-        retirement_candidate=getattr(args, "_retirement_candidate", None),
-        attest_agent=getattr(args, "attest_agent_stopped", None),
-        never_started_agent=getattr(args, "attest_never_started", None),
-        attest_note=getattr(args, "attest_note", None),
-        validate_complete=False,
-        coordinator_authorized=bool(getattr(args, "coordinator_authorized", False)),
-        include_owner_consented=(
-            getattr(args, "include_owner_consented", False) is True
-        ),
-        handoff_writer=handoff_writer,
-        agent_batch=agent_batch,
-        unlocked_refusal=None,
-    )
-    gate = _eden_salvage_gate(
-        admission,
-        coordinator_authorized=bool(getattr(args, "coordinator_authorized", False)),
-        coordinator=coordinator,
+    admission = admission_now()
+    gate = (
+        cached_gate
+        if gate_judged and cached_admission is admission and explicit_agent_remove
+        else _eden_salvage_gate(
+            admission,
+            coordinator_authorized=coordinator_authorized,
+            coordinator=coordinator,
+        )
     )
     if gate is None:
         paths = [
@@ -60798,7 +61298,9 @@ def _eden_salvage_before_locks(
     return _EdenRemovalPlan(
         _record_sha256(record),
         tuple(
-            dataclasses.replace(item, proof=proofs.get(item.checkout_name))
+            dataclasses.replace(
+                item, proof=proofs.get(item.checkout_name, item.proof)
+            )
             for item in planned
         ),
     )
@@ -61269,6 +61771,114 @@ def _accounting_runner(
     return run
 
 
+def _eden_restart_dead_daemon_for_remove(
+    config: Config, record: ActiveRecord, checkout: Checkout
+) -> bool:
+    """Restart this slot's own dead daemon so remove can enumerate it (#3382).
+
+    The restart verb's machinery, on the removal's budget: the socket
+    must prove the daemon down, the user manager starts the slot's own
+    unit in the host namespace, and the same probe verifies the mount
+    reads afterwards. Only ``restarted`` and ``started-elsewhere``
+    count, since a healthy daemon beside a genuine refusal changed
+    nothing and the original refusal should stand. A live daemon whose
+    checkout is unmounted refuses inside the probe, as it does for the
+    verb -- nothing here asks a live daemon to remount -- and every
+    other ``EdenError`` answers False the same way, so the caller keeps
+    the reading it already had. Time doesn't fold back as neatly. A
+    call that starts and hangs -- a stuck ``eden socket``, say --
+    raises the removal budget's refusal rather than an
+    ``EdenError``, so the removal refuses by name and never falls
+    back to a receipt on that attempt, which is the #3187 rule that
+    a hang isn't an answer. A pool already spent before the deadline
+    below gets computed goes the other way: eden.py's clipped
+    timeout raises ``EdenError`` before any call runs, this helper
+    answers False, and a custody-only receipt then needs no budgeted
+    call merely to verify. The later budgeted probes still enforce
+    the pool, so that isn't a promise the removal finishes. A third
+    shape sits between those two: a sequence that spends the slot
+    deadline across slow successful calls gets the clipped
+    timeout's ``EdenError`` before its next call, and a socket
+    connect that times out raises ``UnqueryableEdenError`` rather
+    than going through the budgeted external call at all. Both
+    answer False here, so a fully re-verified receipt can still
+    carry that attempt; only a call that starts and hangs refuses
+    the removal outright.
+
+    The cap fence the restart verb passes isn't passed here. This
+    daemon comes back only so the removal can salvage and delete the
+    row, and fencing it would let a full cap strand the very rows
+    whose removal frees room. Starting a daemon mounts every
+    checkout its state dir configures, though, so a multi-checkout
+    row can sit past the advisory cap until the removal finishes,
+    and longer when a later check refuses it.
+    In-image mounts don't get the verb's discovery proof either: a
+    down daemon can't pass a ``sl root`` proof by construction, and
+    enumeration judges the mount with ``sl -R`` explicitly.
+    """
+
+    mount = _stored_path(config, checkout.path, "checkout path")
+    slot_path = _record_slot_directory(config, record)
+    config_dir = slot_path / ".eden-state"
+    if not config_dir.is_dir():
+        return False
+    problem = eden.eden_state_containment_problem(
+        str(config_dir), str(slot_path),
+        str(slot_path.parent) if mount.is_absolute() else None,
+    )
+    if problem is not None:
+        return False
+    budget = _EDEN_REMOVAL_BUDGET.get()
+    pool_left = (
+        _EDEN_SLOT_BUDGET_SECONDS
+        if budget is None
+        else _EDEN_PRE_DESTRUCTIVE_SECONDS - budget.pre_destructive_seconds
+    )
+    deadline = _wall_now() + min(_EDEN_SLOT_BUDGET_SECONDS, pool_left)
+
+    def budgeted(raw: Callable[[], eden.Runner]) -> eden.Runner:
+        # The timeout the restart path clipped to its deadline is the
+        # cap, rather than _eden_call_cap's table: eden socket and
+        # systemd-run aren't in it, and its systemctl cap would clip
+        # the start the restart path asked for. The pool still clips
+        # further inside _eden_budgeted_external.
+        def run(
+            argv: Sequence[str], timeout: float | None = None
+        ) -> tuple[int, str, str]:
+            cap = eden.INFO_TIMEOUT_SECONDS if timeout is None else timeout
+
+            def call(allowance: float) -> tuple[int, str, str]:
+                runner = raw()
+                if eden._runner_accepts_timeout(runner):
+                    return runner(argv, timeout=allowance)  # type: ignore[call-arg]
+                return runner(argv)
+
+            return _eden_budgeted_external(
+                " ".join(list(argv)[:6]), cap, call
+            )
+
+        return run
+
+    try:
+        with _eden_item_stretch("Eden daemon restart"):
+            status = eden.restart_slot_daemon(
+                budgeted(lambda: _eden_runner),
+                str(config_dir),
+                str(mount),
+                manager_runner=budgeted(lambda: _eden_manager_runner),
+                connect=_eden_socket_connect,
+                hand_units=tuple(
+                    pattern.replace("{slot}", record.slot)
+                    for pattern in config.eden_hand_unit_patterns
+                ),
+                probe_slice=config.eden_probe_slice,
+                deadline=deadline,
+            )
+    except eden.EdenError:
+        return False
+    return status in ("restarted", "started-elsewhere")
+
+
 def _cmd_eden_help(args: argparse.Namespace) -> int:
     parser = args.eden_parser
     assert isinstance(parser, argparse.ArgumentParser)
@@ -61286,6 +61896,114 @@ def _cmd_eden_help(args: argparse.Namespace) -> int:
 _EDEN_SLOT_BUDGET_SECONDS = 180.0
 
 
+def _eden_restart_cap_fence(
+    config: Config,
+    records: Sequence[ActiveRecord],
+    record: ActiveRecord,
+    mount: Path,
+    config_dir: Path,
+    deadline: float,
+) -> Callable[[], None] | None:
+    """Re-decide the host cap before reviving an excluded daemon (#3382).
+
+    Only a checkout the census could have stopped counting pays for
+    this: an agent row whose exact owner is dead with its heartbeat
+    expired. Anything else is counted, in-image or unlisted, and
+    censusing it would let another project's unqueryable instance
+    block an ordinary restart. The hook itself runs after the probe
+    has proved the daemon down, so a healthy daemon never reaches it
+    either. A counted or in-image target restarts whatever the cap
+    says, since the cap already holds it; an excluded or absent one
+    needs room, and a full cap refuses that slot alone. The census
+    draws on the slot's restart budget -- the host table and every
+    ``eden list`` clip to what's left -- although a slow liveness
+    authority can still overrun it by its own bound, which the check
+    after the census turns into a refusal before any start.
+
+    The fence prices one checkout, and it can't promise more than
+    that. Starting the daemon mounts every checkout its state dir
+    configures, so a multi-checkout row can overshoot the cap even
+    when this checkout had room; real records hold one Eden
+    checkout, and the cap is advisory without a host lock in any
+    case. The dead-owner precondition is also judged here, before
+    the probe, so a heartbeat that expires while the probe runs
+    escapes fencing on that attempt and the next census counts
+    whatever mounted.
+    """
+
+    if record.slot_type != "agent" or not _eden_row_owner_proved_dead(record):
+        return None
+
+    def fence() -> None:
+        left = deadline - _wall_now()
+        if left <= 0:
+            raise eden.EdenError(
+                f"per-slot Eden restart budget exhausted for {mount}; "
+                "rerun the verb for this slot"
+            )
+        host_mounts = _eden_host_mount_table(timeout=left)
+
+        def runner(
+            argv: Sequence[str], timeout: float | None = None
+        ) -> tuple[int, str, str]:
+            remaining = deadline - _wall_now()
+            if remaining <= 0:
+                raise eden.EdenError(
+                    f"per-slot Eden restart budget exhausted for {mount}; "
+                    "rerun the verb for this slot"
+                )
+            bound = remaining if timeout is None else min(timeout, remaining)
+            try:
+                if eden._runner_accepts_timeout(_eden_runner):
+                    return _eden_runner(argv, timeout=bound)
+                return _eden_runner(argv)
+            except subprocess.TimeoutExpired as exc:
+                raise eden.EdenError(
+                    f"host cap census call timed out after {bound:g}s "
+                    f"while judging {mount}; nothing was started"
+                ) from exc
+
+        report = _eden_cap_report(
+            config, runner=runner, host_mounts=host_mounts,
+            records=records, deadline=deadline,
+        )
+        if _wall_now() > deadline:
+            raise eden.EdenError(
+                f"per-slot Eden restart budget exhausted for {mount} "
+                "during the host cap census; rerun the verb for this slot"
+            )
+        point = eden.managed_mount_spelling(str(mount))
+        excluded = any(
+            isinstance(row, Mapping)
+            and row.get("mount") == point
+            and os.path.normpath(str(row.get("state_dir")))
+            == os.path.normpath(str(config_dir))
+            for row in cast("list[object]", report["excluded_dead_checkouts"])
+        )
+        if not excluded and (
+            point in cast("list[str]", report["outer_mounts"])
+            or point in cast("list[str]", report["in_image_mounts"])
+        ):
+            return
+        try:
+            eden.assert_under_cap(
+                cast("list[str]", report["outer_mounts"]),
+                config.eden_host_cap,
+                cast("list[str]", report["in_image_mounts"]),
+                _eden_excluded_dead_labels(report),
+            )
+        except eden.EdenError as exc:
+            raise eden.EdenError(
+                f"restarting the dead daemon for {mount} would mount a "
+                f"checkout the host cap isn't counting: {exc}; nothing "
+                "was started. remedy: remove an outer Eden checkout, "
+                "remove this dead slot, or raise "
+                "configuration.eden_host_cap, then rerun"
+            ) from exc
+
+    return fence
+
+
 def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
     """Restart this project's dead per-slot Eden daemons (#1977).
 
@@ -61299,10 +62017,12 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
     a named slot that is no longer in the active records reports a
     ``refused`` row while the rest still run; only a malformed slot
     name refuses the whole verb. With ``--dry-run`` a dead daemon
-    reports ``would-restart`` and nothing is started. No checkout is
-    created, so the host cap that creation checks is not re-decided
-    here: an existing checkout already counts, and restarting its
-    daemon adds nothing to it. This verb takes no project lock against
+    reports ``would-restart`` and nothing is started. The host cap is
+    re-decided for one shape only (#3382): a dead agent daemon whose
+    checkout the census had stopped counting as proved dead needs room
+    before it mounts again, so a full cap refuses that slot, dry runs
+    included, while a counted or in-image checkout restarts as it
+    always did. This verb takes no project lock against
     a concurrent slot remove, so a remove racing a restart can
     resurrect a daemon for a slot being deleted (recorded limitation,
     #1977).
@@ -61482,6 +62202,10 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
                     ),
                     probe_slice=config.eden_probe_slice,
                     deadline=slot_deadline,
+                    before_start=_eden_restart_cap_fence(
+                        config, state.slots, record, mount, config_dir,
+                        slot_deadline,
+                    ),
                 )
             except eden.EdenError as exc:
                 add_row(
@@ -61738,7 +62462,25 @@ def _eden_image_roots(config: Config) -> tuple[str, ...]:
     return tuple(sorted(roots))
 
 
-def _eden_host_mount_table() -> tuple[slotimage.MountEntry, ...]:
+def _eden_proc_cmdlines() -> list[str]:
+    """Every process command line this host lets us read."""
+
+    read_cmdlines: list[str] = []
+    for cmdline in Path("/proc").glob("*/cmdline"):
+        try:
+            read_cmdlines.append(
+                cmdline.read_bytes().replace(b"\0", b" ").decode(
+                    "utf-8", "replace"
+                )
+            )
+        except OSError:
+            continue
+    return read_cmdlines
+
+
+def _eden_host_mount_table(
+    timeout: float | None = None,
+) -> tuple[slotimage.MountEntry, ...]:
     """The host's mount table, fresh, or a refusal to census blind.
 
     A coordinator box reads it in the host namespace through the user
@@ -61755,11 +62497,134 @@ def _eden_host_mount_table() -> tuple[slotimage.MountEntry, ...]:
             "coordinator box"
         )
     try:
-        return tuple(slotimage.verification_table(fresh=True))
+        return tuple(slotimage.verification_table(fresh=True, timeout=timeout))
     except slotimage.ImageError as exc:
         raise eden.EdenError(
             f"cannot read the host mount table for the Eden census: {exc}"
         ) from exc
+
+
+def _eden_row_owner_proved_dead(record: ActiveRecord) -> bool:
+    """Whether a row's exact owner is dead and its heartbeat has expired.
+
+    The cheap half of the proved-dead judgement (#3382): local reads
+    only, so the cap can ask it before it pays for liveness and
+    restart can ask it before it pays for a census. A missing or
+    degenerate owner isn't a dead one here. Salvage accepts that row
+    because its other guards protect the work, but a cap exclusion
+    has no such guards behind it.
+    """
+
+    try:
+        return (
+            record.owner is not None
+            and not _owner_record_is_absent(record)
+            and _process_state(record.owner)[0] == "dead"
+            and _heartbeat_diagnosis(record)[1]
+        )
+    except (Refusal, StateError, OSError):
+        return False
+
+
+def _eden_excluded_dead(
+    config: Config,
+    outer: Sequence[eden.CensusCheckout],
+    records: Sequence[ActiveRecord],
+    runner: eden.Runner,
+    liveness: Callable[
+        [Sequence[ActiveRecord]], dict[tuple[str, str, int], _LivenessAnswer]
+    ],
+    connect: Callable[[str, float], bool] | None,
+    deadline: float | None,
+) -> tuple[tuple[eden.CensusCheckout, dict[str, object]], ...]:
+    """Outer checkouts the cap stops counting, with the row that proves it.
+
+    A checkout leaves the count only when every source agrees it's
+    dead (#3382 eden-dead-rows): its slot's own daemon lists it
+    ``(not mounted)`` with no conflicting claim, the host table holds
+    no mount at its exact point in any filesystem, exactly one active
+    agent row of this project and machine names that state dir and
+    mount, the row's exact owner generation is dead with its heartbeat
+    expired, registered liveness answers dead, and the daemon socket
+    is refused or missing. Anything else counts, which is the point:
+    an orphaned state dir, a validate row, another project's or
+    machine's row, a live or unverifiable agent, a mount that merely
+    probes slowly, and a checkout nobody can map all keep holding the
+    cap. The checkout is still configured, so this isn't a claim that
+    it costs the host nothing; the cap now bounds what can mount and
+    run, and ``restart-slot-daemons`` re-decides it before reviving a
+    daemon the census had excluded.
+    """
+
+    candidates = [
+        item
+        for item in outer
+        if item.state_dir is not None
+        and item.listed_not_mounted
+        and not item.listing_ambiguous
+        and not item.in_host_table
+    ]
+    if not candidates:
+        return ()
+    rows: dict[tuple[str, str], list[tuple[ActiveRecord, Checkout]]] = {}
+    for record in records:
+        if record.slot_type != "agent" or record.machine != config.machine:
+            continue
+        for checkout in record.checkouts:
+            if checkout.vcs != "eden":
+                continue
+            try:
+                state_dir = _record_slot_directory(config, record) / ".eden-state"
+                mount = _stored_path_reference(config, checkout.path, "checkout path")
+            except (Refusal, StateError, OSError):
+                continue
+            key = (
+                os.path.normpath(str(state_dir)),
+                eden.managed_mount_spelling(str(mount)),
+            )
+            rows.setdefault(key, []).append((record, checkout))
+    judged: list[tuple[eden.CensusCheckout, ActiveRecord, Checkout]] = []
+    for item in candidates:
+        assert item.state_dir is not None
+        matches = rows.get((os.path.normpath(item.state_dir), item.mount), [])
+        if len(matches) != 1:
+            continue
+        record, checkout = matches[0]
+        if _eden_row_owner_proved_dead(record):
+            judged.append((item, record, checkout))
+    if not judged:
+        return ()
+    # One liveness call for every survivor, deduplicated by row: the
+    # batch authority where one is configured, the concurrent
+    # per-agent probes where it isn't.
+    unique = {
+        (record.machine, record.slot, record.generation): record
+        for _item, record, _checkout in judged
+    }
+    answers = liveness(tuple(unique.values()))
+    excluded: list[tuple[eden.CensusCheckout, dict[str, object]]] = []
+    for item, record, checkout in judged:
+        answer = answers.get((record.machine, record.slot, record.generation))
+        if answer is None or answer.state != "dead":
+            continue
+        assert item.state_dir is not None
+        if not eden.daemon_socket_dead(
+            runner, item.state_dir, item.mount,
+            connect=connect, deadline=deadline,
+        ):
+            continue
+        excluded.append((
+            item,
+            {
+                "slot": record.slot,
+                "agent": record.agent,
+                "generation": record.generation,
+                "checkout": checkout.name,
+                "mount": item.mount,
+                "state_dir": item.state_dir,
+            },
+        ))
+    return tuple(excluded)
 
 
 def _eden_cap_report(
@@ -61768,6 +62633,13 @@ def _eden_cap_report(
     cmdlines: Sequence[str] | None = None,
     known: Sequence[str] | None = None,
     host_mounts: Sequence[slotimage.MountEntry] | None = None,
+    *,
+    records: Sequence[ActiveRecord] = (),
+    liveness: Callable[
+        [Sequence[ActiveRecord]], dict[tuple[str, str, int], _LivenessAnswer]
+    ] | None = None,
+    connect: Callable[[str, float], bool] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, object]:
     """Outer/in-image Eden checkout counts against the host cap (#1566).
 
@@ -61780,6 +62652,13 @@ def _eden_cap_report(
     is right after a reboot, stays invisible until its daemon returns,
     and so does an unmanaged NFS checkout, whose table row carries no
     Eden marker to tell it from any other NFS mount.
+
+    Partitioning comes first, and only an outer checkout can then stop
+    counting as proved dead (#3382, ``_eden_excluded_dead``), since an
+    in-image one was never in this cap and shouldn't pay for liveness
+    to stay out of it. ``records`` defaults to none, which keeps the
+    measured-host reading for a caller that holds no rows: every
+    managed checkout is then unmapped, and unmapped counts.
     """
 
     # The table first: a slot box or an unreadable table refuses before
@@ -61789,17 +62668,7 @@ def _eden_cap_report(
     if runner is None:
         runner = _eden_runner
     if cmdlines is None:
-        read_cmdlines: list[str] = []
-        for cmdline in Path("/proc").glob("*/cmdline"):
-            try:
-                read_cmdlines.append(
-                    cmdline.read_bytes().replace(b"\0", b" ").decode(
-                        "utf-8", "replace"
-                    )
-                )
-            except OSError:
-                continue
-        cmdlines = read_cmdlines
+        cmdlines = _eden_proc_cmdlines()
     if known is None:
         known = _eden_known_config_dirs(config)
     managed, unmanaged = eden.split_managed_config_dirs(
@@ -61816,24 +62685,79 @@ def _eden_cap_report(
         ),
         pairs,
     )
-    outer, in_image = eden.partition_census(
+    outer_items, in_image_items = eden.partition_census_checkouts(
         checkouts, _eden_image_roots(config)
     )
+    excluded = _eden_excluded_dead(
+        config,
+        outer_items,
+        records,
+        runner,
+        (
+            liveness
+            if liveness is not None
+            else lambda rows: _registered_liveness_states(config, rows)
+        ),
+        _eden_socket_connect if connect is None else connect,
+        deadline,
+    )
+    excluded_ids = {id(item) for item, _row in excluded}
+    counted = [item for item in outer_items if id(item) not in excluded_ids]
     return {
         "cap": config.eden_host_cap,
-        "outer": len(outer),
-        "in_image": len(in_image),
-        "total": len(outer) + len(in_image),
-        "outer_mounts": list(outer),
-        "in_image_mounts": list(in_image),
+        "outer": len(counted),
+        "in_image": len(in_image_items),
+        "excluded_dead": len(excluded),
+        # Every checkout the census found, so the three parts sum to it.
+        "total": len(counted) + len(in_image_items) + len(excluded),
+        "outer_mounts": [item.mount for item in counted],
+        "in_image_mounts": [item.mount for item in in_image_items],
+        "excluded_dead_mounts": [item.mount for item, _row in excluded],
+        "excluded_dead_checkouts": [row for _item, row in excluded],
         "unmanaged_state_dirs": list(unmanaged),
     }
 
 
+def _eden_excluded_dead_labels(report: Mapping[str, object]) -> list[str]:
+    """``slot (mount)`` for each proved-dead checkout a report excluded."""
+
+    labels: list[str] = []
+    rows = report.get("excluded_dead_checkouts")
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, Mapping):
+                labels.append(f"{row.get('slot')} ({row.get('mount')})")
+    return labels
+
+
+def _eden_cap_line(section: Mapping[str, object]) -> str:
+    """The one human cap line status and doctor share."""
+
+    if section.get("error") is not None:
+        return f"eden: error: {section['error']}"
+    return (
+        f"eden: outer={section['outer']} "
+        f"cap={section['cap']} "
+        f"in-image={section['in_image']} "
+        f"excluded-dead={section.get('excluded_dead', 0)} "
+        f"total={section['total']}"
+    )
+
+
 def _eden_cap_section(
-    config: Config, states: Sequence[ActiveState]
+    config: Config,
+    states: Sequence[ActiveState],
+    liveness: Callable[
+        [Sequence[ActiveRecord]], dict[tuple[str, str, int], _LivenessAnswer]
+    ] | None = None,
 ) -> dict[str, object] | None:
-    """Cap report for status/doctor; only Eden projects pay the probe."""
+    """Cap report for status/doctor; only Eden projects pay the probe.
+
+    Only this machine's rows can prove an exclusion, even when the
+    caller asked for every machine, and the caller passes its
+    liveness cache so the census reuses answers the scan already paid
+    for (#3382).
+    """
 
     has_eden = any(
         checkout.vcs == "eden"
@@ -61843,9 +62767,12 @@ def _eden_cap_section(
     )
     if not has_eden:
         return None
+    local = next(
+        (state.slots for state in states if state.machine == config.machine), ()
+    )
     try:
-        return _eden_cap_report(config)
-    except (eden.EdenError, OSError) as exc:
+        return _eden_cap_report(config, records=local, liveness=liveness)
+    except (eden.EdenError, OSError, _ScanTimeout) as exc:
         return {"error": str(exc)}
 
 
@@ -61925,14 +62852,36 @@ def _eden_create_plan(
     return name, _resolve_eden_backing(config, backing), rev_map.get(name)
 
 
-def _assert_eden_host_cap(config: Config) -> None:
-    """Refuse at the OUTER host Eden cap (#1566); writes nothing."""
+def _assert_eden_host_cap(
+    config: Config, records: Sequence[ActiveRecord] = ()
+) -> None:
+    """Refuse at the OUTER host Eden cap (#1566); writes nothing.
+
+    Create calls this under its mutation locks with this machine's
+    rows as the commit holds them, so a proved-dead exclusion judges
+    the same snapshot the record write will extend (#3382). The
+    candidate-only liveness call rides in that hold beside the census
+    and the clone that were already there, and the survivors' sockets
+    then probe one at a time under the same locks, each call carrying
+    its own bound beside ``eden list`` calls that weren't bounded
+    there before either. Candidates stay narrow, since cheaper
+    evidence rejects almost everything first, so this is a latency
+    risk on a sick host rather than a correctness one. There's no
+    host-wide lock, though: two projects can still spend the same
+    last room, a restart
+    can race this create, and hand-made clones stay outside every
+    lock, so the cap is advisory against concurrent actors and the
+    next census is what counts what actually mounted.
+    """
 
     try:
-        report = _eden_cap_report(config)
+        report = _eden_cap_report(config, records=records)
         outer = cast("list[str]", report["outer_mounts"])
         in_image = cast("list[str]", report["in_image_mounts"])
-        eden.assert_under_cap(outer, config.eden_host_cap, in_image)
+        eden.assert_under_cap(
+            outer, config.eden_host_cap, in_image,
+            _eden_excluded_dead_labels(report),
+        )
     except eden.EdenError as exc:
         raise Refusal(str(exc)) from exc
 
@@ -63292,7 +64241,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             if getattr(args, "repo", None) or getattr(args, "branch", None):
                 raise Refusal("create --eden cannot combine with --repo/--branch")
             checkout_name, backing, requested_rev = _eden_create_plan(config, args)
-            _assert_eden_host_cap(config)
+            _assert_eden_host_cap(config, state.slots)
             created_at = _utc_now()
             operation_id = uuid.uuid4().hex
             journal_path = _create_journal_path(config, args.slot)
@@ -85317,7 +86266,10 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
         partial_detail = _MEMORY_BOUND_SYSTEM_ERROR_DETAIL
         states, findings, rows = [], [], []
     eden_section = (
-        _eden_cap_section(config, states) if partial_detail is None else None
+        _eden_cap_section(
+            config, states,
+            lambda rows: cache.owner_liveness(config, rows),
+        ) if partial_detail is None else None
     )
     if (
         eden_section is not None
@@ -85331,8 +86283,14 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
                 config.machine,
                 f"host Eden cap reached: {eden_section['outer']} outer "
                 f"checkout(s) at cap {eden_section['cap']} "
-                f"({eden_section['in_image']} in-image not counted); "
-                "remove an outer Eden checkout or raise "
+                f"({eden_section['in_image']} in-image not counted"
+                + (
+                    "; proved-dead not counted: "
+                    + ", ".join(_eden_excluded_dead_labels(eden_section))
+                    if _eden_excluded_dead_labels(eden_section)
+                    else ""
+                )
+                + "); remove an outer Eden checkout or raise "
                 "configuration.eden_host_cap",
             )
         )
@@ -85430,15 +86388,7 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
         if wt_scope is not None:
             print(f"worktrees-image: {wt_scope}")
         if eden_section is not None:
-            if eden_section.get("error") is not None:
-                print(f"eden: error: {eden_section['error']}")
-            else:
-                print(
-                    f"eden: outer={eden_section['outer']} "
-                    f"cap={eden_section['cap']} "
-                    f"in-image={eden_section['in_image']} "
-                    f"total={eden_section['total']}"
-                )
+            print(_eden_cap_line(eden_section))
         if kache_section is not None:
             print(kachedoctor.format_section(kache_section))
         if machine_note is not None:
@@ -86006,7 +86956,10 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
         partial_detail = _MEMORY_BOUND_SYSTEM_ERROR_DETAIL
         states, storage_inconsistencies, records, journals = [], (), [], []
     eden_section = (
-        _eden_cap_section(config, states) if partial_detail is None else None
+        _eden_cap_section(
+            config, states,
+            lambda rows: cache.owner_liveness(config, rows),
+        ) if partial_detail is None else None
     )
     # #2645, output only: an unbound owner is said explicitly, beside the
     # unchanged owner/owner_state fields (added here, outside _status_record,
@@ -86081,15 +87034,7 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
     if _local_override_line(config) is not None:
         print(_local_override_line(config))
     if eden_section is not None:
-        if eden_section.get("error") is not None:
-            print(f"eden: error: {eden_section['error']}")
-        else:
-            print(
-                f"eden: outer={eden_section['outer']} "
-                f"cap={eden_section['cap']} "
-                f"in-image={eden_section['in_image']} "
-                f"total={eden_section['total']}"
-            )
+        print(_eden_cap_line(eden_section))
     if journals:
         for journal in journals:
             print(f"RECOVERY REQUIRED: {journal}")
@@ -91373,6 +92318,7 @@ def _finish_remove_paths_in_policy(
             else None
         )
         deferred_gone: dict[str, bool] = {}
+        deferred_not_mounted: dict[str, bool] = {}
         if deferred_plan is not None:
             if finish.private_cleanup is not None:
                 fresh = finish.private_cleanup.fresh_census
@@ -91422,7 +92368,33 @@ def _finish_remove_paths_in_policy(
                                 "new revision is judged and journaled"
                             )
                     continue
-                if gone_now or _eden_not_mounted(config, record, checkout):
+                not_mounted_now = not gone_now and _eden_not_mounted(
+                    config, record, checkout
+                )
+                if planned.mount_state != "mounted":
+                    # A proof-carrying dead checkout (#3382) must still
+                    # stand exactly as the receipt was judged. One that
+                    # mounted again, vanished, or came back gets judged
+                    # from the start, because the receipt no longer
+                    # describes what's there.
+                    stands = (
+                        gone_now
+                        if planned.mount_state == "gone"
+                        else not_mounted_now
+                    )
+                    if planned.proof is None or not stands:
+                        raise Refusal(
+                            f"checkout {checkout.name} was "
+                            f"{planned.mount_state} before the locks and "
+                            "stands otherwise now; the slot is unchanged "
+                            "and nothing was removed. remedy: inspect "
+                            "it, then rerun remove so the new state is "
+                            "judged from the start"
+                        )
+                    deferred_gone[checkout.name] = gone_now
+                    deferred_not_mounted[checkout.name] = not_mounted_now
+                    continue
+                if gone_now or not_mounted_now:
                     # The resume branch below verifies a receipt
                     # standalone, but this is a fresh removal: the
                     # locked reclaim would have refused a checkout
@@ -91432,10 +92404,12 @@ def _finish_remove_paths_in_policy(
                         f"checkout {checkout.name} stopped being "
                         "mounted after the finish journal; the slot "
                         "is unchanged and nothing was removed. "
-                        "remedy: remount the checkout or repair its "
-                        "daemon, then rerun remove"
+                        "remedy: run 'wrkslots eden "
+                        "restart-slot-daemons' for this slot or remount "
+                        "the checkout, then rerun remove"
                     )
                 deferred_gone[checkout.name] = False
+                deferred_not_mounted[checkout.name] = False
                 judge_agent_checkout(checkout, mount)
             if record.slot_type == "agent" and not finish.eden_salvage:
                 # Exactly the tail reclaim used to return, in its
@@ -91480,7 +92454,7 @@ def _finish_remove_paths_in_policy(
                     record.slot_type == "validate" or checkout.name in removing
                 ) and _eden_checkout_gone(config, record, checkout)
             )
-            not_mounted = False
+            not_mounted = deferred_not_mounted.get(checkout.name, False)
             if deferred_plan is None and record.slot_type == "agent" and not gone:
                 rc_l, list_out, _e = _eden_remove_runner(
                     ["eden", "--config-dir", config_dir, "list"]
@@ -92996,8 +93970,19 @@ def _eden_deferred_plan(
             continue
         if record.slot_type != "agent":
             return None
-        if planned.mount_state == "not-mounted":
-            if planned.manifest is not None or planned.proof is not None:
+        if planned.mount_state in ("not-mounted", "gone"):
+            # No manifest either way (#3382): copying the receipt's in
+            # would blur an enumeration this removal made with one an
+            # earlier removal recorded. A gone entry needs its receipt,
+            # while a not-mounted one without keeps reclaim's refusal.
+            if planned.manifest is not None:
+                return None
+            if planned.mount_state == "gone" and planned.proof is None:
+                return None
+            if planned.proof is not None and (
+                planned.proof.checkout_name != checkout.name
+                or planned.proof.source_revision != planned.head
+            ):
                 return None
             continue
         if planned.mount_state != "mounted" or planned.manifest is None:
@@ -94627,7 +95612,15 @@ def _removal_salvage(
     manifest without a proof all keep the old path below exactly:
     a mount probe, an enumeration, and a refusal under the locks
     when salvage is needed there.  Proofs ride in the plan now, so
-    a mismatched record doesn't get to keep one by name either.
+    a mismatched record doesn't get to keep one by name either.  A
+    proof carrying a gone or unmounted checkout needs this
+    admission's gate as well as the one that selected its receipt
+    (#3382).  A release lets admission succeed with liveness merely
+    recorded, so liveness can flip to alive between the pre-lock
+    pass and preparation; a mounted checkout has the finish's
+    re-enumeration as its backstop, while a dead one has nothing
+    but this check between the receipt and deletion, and the
+    evidence below claims the owner was proved dead again now.
     """
 
     if record.slot_type == "validate":
@@ -94742,6 +95735,13 @@ def _removal_salvage(
         for item in eden_checkouts:
             proof = by_name.get(item.name)
             planned = None if plan is None else plan.checkout(item.name)
+            if planned is not None and planned.restarted:
+                eden_evidence.append(
+                    f"checkout {item.name}: this removal restarted the "
+                    "slot's own dead Eden daemon through the user manager "
+                    "before the locks, then enumerated the checkout as "
+                    "it stood (#3382)"
+                )
             if proof is None and planned is not None:
                 if planned.mount_state == "not-mounted":
                     eden_evidence.append(
@@ -94822,6 +95822,24 @@ def _removal_salvage(
                     )
                 proofs.append(proof)
                 by_name[item.name] = proof
+            if (
+                planned is not None
+                and planned.proof is proof
+                and planned.mount_state != "mounted"
+                and gate is None
+            ):
+                raise Refusal(
+                    f"checkout {item.name} is {planned.mount_state} and "
+                    "stands only on a salvage receipt selected before "
+                    "the locks, but the current admission doesn't pass "
+                    f"the Eden salvage gate: {denial}; the archive and "
+                    "the slot are kept, and nothing was removed. A "
+                    "receipt can't outlive the judgement that admitted "
+                    "it, and no enumeration can judge this checkout as "
+                    "it stands. remedy: rerun remove once the owner is "
+                    "proved dead on the gated path, or remount the "
+                    "checkout so remove can enumerate it"
+                )
             custody = proof.manifest.unjudged_custody
             eden_evidence.append(
                 f"checkout {item.name}: eden salvage archive "
@@ -94832,6 +95850,21 @@ def _removal_salvage(
                 # a zero it never read.
                 + ("" if custody is None else f" unjudged-custody {len(custody)}")
             )
+            if planned is not None and planned.mount_state != "mounted":
+                recorded_at = _load_eden_receipt(proof.archive_dir).get(
+                    "recorded_at"
+                )
+                eden_evidence.append(
+                    f"checkout {item.name}: the checkout was "
+                    f"{planned.mount_state} and couldn't be "
+                    "re-enumerated, so this removal stands on that "
+                    f"verified receipt alone; the archive is the state "
+                    f"at {recorded_at}, the owner was proved dead "
+                    "again now, and anything a third party changed "
+                    "after the receipt isn't in it. Landed drafts "
+                    "aren't listed, and unjudged drafts stay in the "
+                    "backing repository the receipt names (#3382)"
+                )
         evidence += tuple(eden_evidence)
     return salvage, evidence, tuple(proofs)
 
@@ -95851,7 +96884,10 @@ def _retire_absent_row(
 
     The only retirement that runs no salvage, census, or Git work: the
     storage is already gone. Every condition is rechecked under the
-    mutation locks before the row is deleted.
+    mutation locks before the row is deleted. An Eden row never takes
+    it (#3382), because the premise fails there: the mount, the
+    daemon's registration and the backing drafts aren't in the slot
+    directory, so an absent directory proves nothing about them.
     """
 
     if record is None:
@@ -95876,6 +96912,21 @@ def _retire_absent_row(
             f"slot {args.slot!r} is a validate slot; retire its absent "
             "row with 'remove --validate-complete' (absent-row recovery) "
             "or recover-absent-validate-rows, which judge absent storage"
+        )
+    if any(checkout.vcs == "eden" for checkout in record.checkouts):
+        raise Refusal(
+            f"slot {args.slot!r} holds an Eden checkout; "
+            "--retire-absent-row runs no census, no daemon "
+            "deregistration and no custody judgement, and an Eden "
+            "mount can still be listed, or even mounted, outside the "
+            "absent slot directory. state: REFUSED -- nothing was "
+            "retired. remedy: use ordinary 'remove' while the slot "
+            "directory and its .eden-state stand -- a "
+            "coordinator-authorized remove of a proven-dead owner "
+            "restarts the slot's own dead daemon, and a verified "
+            "salvage receipt covers a checkout that can't come back "
+            "-- and keep an absent-directory Eden row for the "
+            "recovery slice #3382 eden-dead-rows still owes"
         )
     try:
         bind_records = worktreesimage.load_bind_records(config.control)
@@ -96291,6 +97342,27 @@ def _cmd_remove_budgeted(
     coordinator, runner, handoff_writer, proof_fd = _capture_remove_processes(
         args.coordinator_pid, remove_owner
     )
+    # One explicit remove of an agent slot, judged before the batch of
+    # one is synthesized below (#3382). The command name matters as
+    # much as the contexts: an expired retire-pending path clears its
+    # candidate and passes no batch, so contexts alone would read it
+    # as explicit. The generation must match too, since nothing has
+    # checked it against the preflight record yet and a daemon restart
+    # shouldn't act for a stale generation.
+    explicit_agent_remove = (
+        getattr(args, "command", None) == "remove"
+        and agent_batch is None
+        and private_cleanup is None
+        and validation_removal_proof is None
+        and proof_manifest is None
+        and not bool(args.validate_complete)
+        and getattr(args, "_retirement_candidate", None) is None
+        and getattr(args, "_batch_candidate", None) is None
+        and getattr(args, "_wait_deadline", None) is None
+        and _preflight_record is not None
+        and _preflight_record.slot_type == "agent"
+        and _preflight_record.generation == args.expected_generation
+    )
     single_item = (
         agent_batch is None
         and private_cleanup is None
@@ -96359,6 +97431,8 @@ def _cmd_remove_budgeted(
                 validation_removal_proof is None
                 and not (private_cleanup is not None and private_cleanup.unit_proof)
             ),
+            explicit_agent_remove=explicit_agent_remove,
+            owner=remove_owner,
         )
     # A plain remove of one agent slot is a guarded item too (#1367
     # piece 2b): it validates lock-free and commits one record, like a
@@ -117500,6 +118574,25 @@ def _assert_absent_agent_safe(
     tuple[dict[str, object], ...],
     str | None,
 ]:
+    if any(checkout.vcs == "eden" for checkout in record.checkouts):
+        # Before holds, storage and every Git judgement (#3382): this
+        # ladder asks Git for refs/heads/eden and a remote named eden,
+        # and none of its refusals tells an operator the row is Eden.
+        # The absent-directory slice -- the receipt proof, the daemon
+        # unit, bind records and an archive shape of its own -- is
+        # still owed, and a named refusal beats half a journal.
+        raise Refusal(
+            f"slot {record.slot!r} holds an Eden checkout; "
+            "recover-absent-agent-row preserves a row through Git "
+            "branch witnesses and rescue refs, and an Eden row names "
+            "a backing store and a revision rather than anything Git "
+            "can judge. state: REFUSED -- nothing was recovered and "
+            "no journal was written. remedy: while the slot directory "
+            "and its .eden-state stand, ordinary 'remove' owns this "
+            "row, on a restarted daemon or a verified salvage "
+            "receipt; an Eden row whose directory is gone stays for "
+            "the absent-directory slice #3382 eden-dead-rows records"
+        )
     _assert_absent_validate_rows_not_held(config, (record,))
     paths = _assert_absent_agent_storage(config, record)
     _assert_handoff_read(
@@ -132503,8 +133596,10 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "dead that way is started only through the user manager "
             "('systemctl --user start' of its edenfs@ unit, so the mount "
             "lands in the host namespace), then re-probed. A dry run "
-            "never contacts the manager, so its already-healthy is a "
-            "socket-level judgement without the host mount read. A "
+            "starts nothing and probes no mount through the manager, so "
+            "its already-healthy is a socket-level judgement without the "
+            "host mount read, although a cap census in a coordinator box "
+            "reads the host table through the manager. A "
             "hand-made unit already serving the state dir, a live "
             "daemon whose mount does not read, an edenfs@ unit that is "
             "active while its daemon does not answer, a missing "
@@ -132519,10 +133614,16 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "refuses that slot and starts nothing. Idempotent: a "
             "healthy daemon records already-healthy and is never "
             "started. Only this project's active records are read; "
-            "another project's slots are never enumerated. No checkout "
-            "is created, so the host Eden cap that creation checks is "
-            "not re-decided: an existing checkout already counts toward "
-            "it. Run this from the coordinator or agentctl restore, "
+            "another project's slots are never enumerated. The host Eden "
+            "cap is re-decided for one shape only (#3382): a dead agent "
+            "daemon whose checkout the census had stopped counting as "
+            "proved dead needs room before it mounts again, so a full cap "
+            "refuses that slot, dry runs included, while a counted or "
+            "in-image checkout restarts as it always did. The fence "
+            "prices that one checkout, although starting a daemon "
+            "mounts every checkout its state dir configures, and the cap "
+            "has no host-wide lock, so it stays advisory. Run this from "
+            "the coordinator or agentctl restore, "
             "not from a lane shell."
         ),
         epilog=(
@@ -132539,7 +133640,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
     )
     eden_restart.add_argument(
         "--dry-run", action="store_true",
-        help="report what would start without starting anything and without contacting the user manager: a dead daemon reports would-restart, a healthy one already-healthy (default: off)",
+        help="report what would start without starting anything or probing the mount through the manager (a cap census may still read the host table through it): a dead daemon reports would-restart, a healthy one already-healthy (default: off)",
     )
     eden_restart.add_argument(
         "--format", choices=("human", "json"), default="human",
