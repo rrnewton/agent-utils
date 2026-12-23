@@ -2534,6 +2534,31 @@ def test_the_farmd_target_lanes_see_pull_requests() -> None:
         assert triggers["pull_request"]["paths"] == triggers["push"]["paths"], name
 
 
+def test_the_musl_lane_installs_the_c_compiler_ring_needs() -> None:
+    """#3116 farmd-static-binary: the whole workflow died in ring's build
+    script (hosted run 50932902154), because the Rust target brings no C
+    compiler and cc-rs found no `x86_64-linux-musl-gcc`. Ubuntu's
+    musl-tools ships that compiler as plain `musl-gcc`. The locked
+    cc-rs would fall back to that name, but the lane shouldn't lean on
+    a fallback inside a build dependency, so the build step names it
+    through cc-rs's target-specific variable — and the package has to
+    land before cargo runs."""
+    steps = _steps(_job(_workflow("farmd-static.yml"), "musl"))
+    installs = [i for i, step in enumerate(steps)
+                if "apt-get install -y musl-tools" in str(step.get("run", ""))]
+    builds = [i for i, step in enumerate(steps)
+              if str(step.get("run", "")).startswith("cargo build")
+              and "--target x86_64-unknown-linux-musl" in str(step.get("run", ""))]
+    assert len(installs) == 1 and len(builds) == 1, steps
+    assert installs[0] < builds[0]
+    install = str(steps[installs[0]]["run"])
+    # A stale runner index 404s the package, so the update comes first.
+    assert install.index("apt-get update") < install.index("apt-get install")
+    env = steps[builds[0]].get("env")
+    assert isinstance(env, dict)
+    assert env.get("CC_x86_64_unknown_linux_musl") == "musl-gcc"
+
+
 def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixture[str]) -> None:
     """#3244: the plan job generates namespaces from validate's own plan,
     so a new step can't be forgotten and named work runs once."""

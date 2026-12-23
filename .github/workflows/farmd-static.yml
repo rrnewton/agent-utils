@@ -25,7 +25,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
+      # Ring, rustls's crypto provider in farmd, compiles C through
+      # cc-rs, which looks for x86_64-linux-musl-gcc first.
+      # Ubuntu's musl-tools ships that compiler as plain musl-gcc, so
+      # the build names it outright instead of leaning on cc-rs's
+      # fallback search. The Rust target alone brings no C compiler.
+      - name: Install the musl C compiler ring needs
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build static farmd
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --locked --release --manifest-path rs/Cargo.toml -p farmd --target x86_64-unknown-linux-musl
       - name: Prove it is static and runs
         run: |
