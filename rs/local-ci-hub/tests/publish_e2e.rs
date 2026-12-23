@@ -1081,10 +1081,16 @@ fn wait_for_marker(path: &Path, what: &str) {
 }
 
 fn kill_process_group(child: &mut std::process::Child) {
+    // `--` before the negative pgid, as in run_engine_e2e's
+    // kill_group: procps kill delivers a bare `-<pgid>` but
+    // reports the outcome backwards and silently, so the
+    // bare form only ever worked here because nobody read
+    // the status. Output stays captured for the same reason
+    // the guard there captures it.
     let pid = child.id();
     let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .status();
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .output();
     let _ = child.wait();
 }
 
