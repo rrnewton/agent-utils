@@ -583,14 +583,17 @@
 #doc-body > :first-child {
   margin-top: 0;
 }
-/* The scrubber navigator (`#1541`, revised `#2266`): two rows inside
-   the orange read strip, in place of the flat per-block timeline while
-   a document read stands. Row one is every section flat in document
-   order — its § number never truncated, its title beside it where the
-   regime shows titles — and the row scrolls sideways when long; row
-   two is the current section's blocks as unnumbered ticks stretching
+/* The scrubber navigator (`#1541`, revised `#2266` and `#3397
+   frontier-top-row`): two rows inside the orange read strip, in place
+   of the flat per-block timeline while a document read stands. Row one
+   slices the section tree at the read — every top-level section, the
+   read's ancestors expanded to their neighbouring siblings, one
+   ellipsis per hidden run — with a section's § number never truncated
+   and its title beside it where the regime shows titles; the row
+   scrolls sideways when long, many top-level sections scrolling off
+   either edge. Row two is the chunks as unnumbered ticks stretching
    to the row's width, compressing to their minimum before the row
-   scrolls. Nothing is folded and no run hides behind a gap cell. */
+   scrolls. */
 #read-steer #doc-nav {
   flex: 1 0 100%;
   min-width: 0;
@@ -655,6 +658,14 @@
 .doc-nav-num {
   flex: 0 0 auto;
   font-weight: 600;
+}
+/* `#3397`: a hidden run's ellipsis keeps the section cells' height and
+   surface (R15), centred where a number would stand and wide enough
+   to press between its neighbours. */
+.doc-nav-ellipsis {
+  justify-content: center;
+  min-width: 2.5rem;
+  color: var(--muted);
 }
 .doc-nav-title {
   display: none;
