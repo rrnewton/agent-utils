@@ -890,6 +890,19 @@ fn tee_writer(which: Stream, tee: Arc<Tee>) {
 /// snapshot lock included). gh-paced does not wait for it. False when there is no drainer or it
 /// could not be started; the stream is then closed.
 fn hand_off(src: File, which: Stream, drain: Option<&DrainCommand>) -> bool {
+    let ambient: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    hand_off_with_env(src, which, drain, &ambient)
+}
+
+/// [`hand_off`] with the ambient environment handed in, so a test
+/// can say what the caller exported without mutating the whole test
+/// process around parallel neighbours.
+fn hand_off_with_env(
+    src: File,
+    which: Stream,
+    drain: Option<&DrainCommand>,
+    ambient: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> bool {
     let Some(d) = drain else {
         return false;
     };
@@ -897,16 +910,16 @@ fn hand_off(src: File, which: Stream, drain: Option<&DrainCommand>) -> bool {
     // The drainer is gh-paced itself and makes no call, but "every spawn"
     // shouldn't have a quiet exception: ambient tokens and the per-call
     // variables don't ride into it either.
-    for name in crate::identity::TOKEN_VARIABLES {
-        cmd.env_remove(name);
-    }
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_str()
-            .is_some_and(crate::identity::per_call_child_variable)
-        {
-            cmd.env_remove(&name);
+    cmd.env_clear();
+    for (name, value) in ambient {
+        let text = name.to_str();
+        if text.is_some_and(|n| {
+            crate::identity::TOKEN_VARIABLES.contains(&n)
+                || crate::identity::per_call_child_variable(n)
+        }) {
+            continue;
         }
+        cmd.env(name, value);
     }
     for (k, v) in &d.env {
         cmd.env(k, v);
@@ -1752,19 +1765,24 @@ mod tests {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Ambient values the settled ones have to beat. This process is
-        // the test harness, and the names are restored below.
-        let ambient = [
+        // Ambient values the settled ones have to beat, handed in
+        // rather than set on this process: the test binary runs in
+        // parallel, and a neighbour reading its environment
+        // mid-mutation isn't a failure anyone can reproduce.
+        let ambient: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
             ("GH_PACED_ACCOUNT", "ambient-account"),
             ("GH_HOST", "ambient.example"),
             ("GH_TEAM_HOST", "ambient.example"),
             ("GH_TOKEN", "synthetic-token"),
             ("GITHUB_PAT", "synthetic-pat"),
+            ("GHCR_TOKEN", "synthetic-ghcr"),
+            ("LD_PRELOAD", "/nowhere.so"),
             ("NODE_TLS_REJECT_UNAUTHORIZED", "0"),
-        ];
-        for (k, v) in ambient {
-            std::env::set_var(k, v);
-        }
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .chain(std::env::var_os("PATH").map(|path| ("PATH".into(), path)))
+        .collect();
         let empty = dir.join("empty");
         std::fs::write(&empty, "").unwrap();
         let drain = DrainCommand {
@@ -1772,10 +1790,12 @@ mod tests {
             args: Vec::new(),
             env: crate::identity::identity_env("settled", "github.example", None),
         };
-        let handed = hand_off(File::open(&empty).unwrap(), Stream::Out, Some(&drain));
-        for (k, _) in ambient {
-            std::env::remove_var(k);
-        }
+        let handed = hand_off_with_env(
+            File::open(&empty).unwrap(),
+            Stream::Out,
+            Some(&drain),
+            &ambient,
+        );
         assert!(handed, "the drainer didn't start");
         let begun = Instant::now();
         let mut text = String::new();

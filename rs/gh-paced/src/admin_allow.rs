@@ -371,6 +371,19 @@ fn read_small_text(path: &str) -> Option<String> {
 
 /// Every body field a `gh api` call sends, or why they cannot be known.
 pub fn extract_fields(a: &ApiArgs) -> FieldSet {
+    extract_fields_for(a, None)
+}
+
+/// [`extract_fields`] for one endpoint reading, its query included.
+///
+/// Gh moves fields into the URL for a read and beside `--input`, so a
+/// query parameter is a field in another spelling. Reading only the
+/// body let `repos/o/r?private=true` ride an entry that admitted
+/// `default_branch` alone. The query answers per endpoint rather
+/// than pooling across the line, because readings are alternatives
+/// for the one call gh makes and one endpoint's parameters shouldn't
+/// widen or sink another's.
+pub fn extract_fields_for(a: &ApiArgs, endpoint: Option<&str>) -> FieldSet {
     let mut fields: Vec<String> = Vec::new();
     for pair in a.raw_fields.iter().chain(a.typed_fields.iter()) {
         let key = field_key(pair);
@@ -394,14 +407,23 @@ pub fn extract_fields(a: &ApiArgs) -> FieldSet {
                 "the --input file {shown:?} cannot be read for inspection"
             ));
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        let Some(value) = crate::identity::Json::parse(text.as_bytes()) else {
             return FieldSet::Unknown(format!("the --input file {shown:?} is not valid JSON"));
         };
-        let Some(obj) = value.as_object() else {
+        let crate::identity::Json::Object(pairs) = value else {
             return FieldSet::Unknown(format!("the --input file {shown:?} is not a JSON object"));
         };
-        for key in obj.keys() {
-            fields.push(key.clone());
+        for (key, _) in pairs {
+            fields.push(key);
+        }
+    }
+    if let Some(endpoint) = endpoint {
+        for (key, _) in crate::classify::endpoint_parameters(endpoint) {
+            let key = key.split('[').next().unwrap_or("").to_string();
+            if key.is_empty() {
+                return FieldSet::Unknown("a query parameter has an empty key".to_string());
+            }
+            fields.push(key);
         }
     }
     FieldSet::Known(fields)

@@ -574,6 +574,152 @@ formatting, strict mypy, the embedded guides and the version checker clean. Full
 validate and the farm haven't run and the host wasn't hot, so this says nothing
 yet about a hot host or about what only the real CLI could confirm.
 
+A CHANGES review of 0.6.0 found the central cross-product pricing holding, and
+this delta breaking ordinary Rust planner git calls whenever a net wrapper was
+configured. That regression belongs up front rather than in a footnote, because
+it's the sharpest thing the round did to a caller who hadn't asked for any of
+this: the spawn guessed a wrapped call's inner program from the wrapper's
+length, even though local calls never went through `net()`, so an unwrapped
+`git rev-parse …` after a fetch looked for `rev-parse` on `PATH`, usually
+refusing and otherwise rewriting the subcommand to whatever executable carried
+that name. Beside that sat a bare explicit override still trusting an empty
+`PATH` entry, a configured real gh meeting no hardlink or wrapper judgment on
+direct and `gh-team` routes, typed file fields and duplicated JSON keys
+laundering a token sent as data, credential keys failing open on ordinary
+variants, endpoint query strings answering to neither GraphQL pricing nor admin
+`fields=`, and a fatal limit scan refusing normal attached shorthand values
+beginning with `L`. Nobody ran a real gh in the review or in this round.
+
+Each judgment lives in the one place every route meets it now. `net()` is the
+one place that knows a host call carries the wrapper — the priority command
+still knows its own composition, a network wrapper in front of a resolved `bash
+-c` — so local git resolves `git` itself with its subcommands verbatim, and a
+missing `gh` at collection time stops a live run at exit 2 while enrichment
+alone degrades if `gh` stops resolving after the list. Those aren't the same
+claim, and the guides don't merge them. Bare explicit programs resolve through
+nonempty entries or refuse by name: `$AGENT_UTILS_GH`'s first word, `--gh-cmd`,
+Python wrkviz's `GhApiTransport(gh=...)` with an empty command raising at
+construction, a bare `$GH_PACED_REAL_GH` in both resolvers, Rust dagrun's sync
+`gh`, `git` and `unzip`, and the Python planner's version-stamp `git`, which
+prints `unknown` instead. Only the first word is anyone's to resolve, so `env
+FOO=1 gh`, `bash -c` and a caller's own wrapper still search `PATH` on their
+own terms, which the guide names as a limit. Python dagrun's git backend, other
+tools' bare spawns and Rust dagrun outside sync mean the empty-entry claim
+still isn't tree-wide. Gh-paced's `resolve_real_gh` is the choke point in the
+same way. Every configured and default real gh is judged by device and inode
+against the pacer and scanned as a script, the whole readable `#!` script
+naming gh-paced anywhere, comments included, and direct, `gh-team` and
+printed-wrapper routes all pass through it, so the scripts needed no second
+copy. A fake that merely mentions gh-paced in a comment therefore refuses as
+the real gh at 78; a fixed location that fails is skipped for the next one on a
+direct call, where the wrappers name the first fixed file outright and meet the
+refusal, and a directory or a missing file stays at 127.
+
+Credentials can't launder themselves through a file or an ordinary spelling.
+Typed `-F @file` and `@-` content is judged after the snapshot, sharing one
+stdin read with `--input -`, and because it's one field value a Markdown body
+and a GraphQL document run while JSON, XML, parameter and URL spellings refuse.
+JSON keeps every duplicate key for the credential check, the content guard,
+admin fields and GraphQL query extraction alike; `{"token":false}`, `[]`,
+`null`, `{}` and `""` carry no material and run, and a number can be a PIN. Raw
+`--input` text stays stricter than a JSON string on purpose, which the guide
+says plainly, since that file is the request itself. The key grammar took its
+plurals, `authentication` and `authorisation`, a verifier or an assertion, ssh,
+deploy, gpg, host and storage keys, key material or a key file, a connection
+string, recovery and device codes, and `pin`, `otp`, `csrf` and `hmac` as exact
+components, so `tokens=1` and a public `deploy_key` refuse while
+`authenticated`, `keypath`, `pinned`, `private` and `client_id` run, and the
+scrubber covers `a[token]=…` and XML elements. Non-JSON bodies answer for a
+callback URL's userinfo and `<token>` elements with namespaces and CDATA,
+homepage, TUF and OIDC flags meet the target reading, and a bare
+`secret@evil.example/o/r` clone target is URL-bearing where `foo@bar/baz`
+isn't. The environment sweep answers by component meaning rather than by prefix
+— `GH`, `GITHUB`, `GHE`, `GHCR` or `ACTIONS` anywhere, the glued `GITHUBTOKEN`,
+any `SSL` or `TLS` component, the whole `LD_`/`DYLD_` family and the startup
+files — with `GHOST` and `ACTIONS_CACHE_URL` staying, no generic `*_TOKEN`
+sweep, and `LD_LIBRARY_PATH`, a named TLS version and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN` as costs worth stating rather than smoothing
+over.
+
+An endpoint's query string is part of the call. One parameter reader, decoded
+to a fixed point with `&`, `;`, `,`, `?` and `#` all separating and a fragment
+counted, serves GraphQL documents and an admin entry's `fields=` per reading; a
+query in the URL alone is a READ, and an innocent `?per_page=100` beside a
+restricted entry refuses unless the entry names it, which the guide states
+plainly. Method overrides refuse as spellings in a header, a field, a query or
+a body file, the collaborator exemption names exactly one segment, and
+`--preview` with its `-p` shorthand has to name a plain preview or a comma list
+of them, the value redacted whole. That gh turns a preview into an `Accept`
+header is inference, because nobody here has confirmed it against a real gh,
+and a front end honouring a URL document or an override is inference in the
+same way. The limit scan uses the guard's arity tables inside a shorthand
+group, so `-lLTS`, `-aLinus`, `-bLTS`, `browse -bL0`, `status -eL0/x` and
+`codespace ports -cL0` run again. Browse and status were regressions 0.6.0
+introduced when every read met the one limit reader, and that round didn't
+disclose them; this entry owns them rather than presenting six restored lines
+as a loosening nobody caused. Bundled booleans still price, an unknown letter
+doesn't stop the scan, a separate value that looks like the flag keeps the
+superset, a limit past Go's 64-bit int refuses at 64 as unreadable, and the
+largest readable one prices at the unbounded cost, where admission answers 75.
+An admin allow is recorded only after the body and content checks pass,
+although admission can still refuse the call for its budget, so the event isn't
+proof gh ran it.
+
+The scoping got the same treatment as the code, because several sentences
+promised more than any route did. Configured resolver routes validate
+`x.example:8443:` in both editions that have a resolver, and gh-paced and the
+wrappers do; the Rust planner, Rust dagrun, `$AGENT_UTILS_GH`, which returns
+before the account or host are interpreted, the no-account route, Python's
+`--gh-cmd`, Python wrkviz's explicit transport and the planners' git fetches
+don't read a host at all. Both wrkviz editions pin `--hostname github.com` in
+the api line they build, although only Python can be handed a command, and the
+ambient variables still travel everywhere, which is how a `gh-team` found by
+the Rust planner validates the host itself. Non-UTF-8 `PATH` entries survive in
+the Rust planner, whose lossy conversion 0.5.0 had introduced, and in Rust
+dagrun. A relative entry counts from the process's directory rather than
+`--git-dir` in both planners, and Rust dagrun's git backend moves from its
+fresh checkout the same way; the planner half of that break happened in db0479
+without a changelog line, so the line now stands in the planner's 0.5.0 entry,
+while dagrun's belongs to this round and isn't a correction to an earlier one.
+Earlier entries keep only the corrections of claims that were false when they
+were written. `release verify-asset` already stood in the parent's READ table,
+a directory as the real gh already answered 127, and `gh-team` succeeding under
+`PATH=/nope` was a loosening 0.6.0 hadn't named; the hardlink judgment reaching
+only the resolvers, a huge parseable limit answering 75, a wait read back from
+a refusal message and an admin allow audited before a credential could stop the
+call are corrected beside them. The paragraphs above this one therefore
+describe what those rounds meant to do in a few places where the changelogs now
+describe what they did.
+
+The replay tests stopped reading their evidence out of a message. A
+lock-contention observer carries it — the code tells it the wait being offered
+the first time another process holds the lock, and the test releases its holder
+in answer — with no real-time release and no 300 ms rendezvous left, while the
+drainer test hands its environment in instead of mutating the process around
+parallel neighbours. The gh-team and conformance suites honour
+`GH_PACED_TEST_PATH`, so a hermetic run can point at coreutils with no gh on
+it. This round takes gh-paced 0.7.0, wrkviz 0.6.0, dagrun 0.29.0 and the
+planner 0.6.0, each its own breaking minor because the checker enforces a bump
+per commit and every one of them changed code, with every copy moved:
+manifests, `__init__` versions, `Cargo.lock`, the planner's version and guide
+test pins, and the dependency snippets in the fragments and their rendered
+guides. Dagrun's run exit didn't move in either edition, planner refusals
+answer exit 2, and wrkviz records a fetch failure.
+
+Verification is hermetic and focused, against recorder fakes with synthetic
+values, under `env -i` with no gh on `PATH`, no gh configuration or
+credentials, and no network. The runs I observed passed 203 gh-paced library
+tests, 128 cli, 9 conformance, 11 gh-team and 32 replay, beside the Rust
+planner's 70, wrkviz's 47, dagrun's 6 sync tests and 177 Python tests across
+the resolver, the rollup and the planner CLI under a hostile ambient account;
+the doctests, the embedded-guides check, the version checker against HEAD and
+`bash -n gh-team` were clean, and the four resolver copies match exactly. One
+gh-team run inside the combined suite hit `Text file busy` copying its script
+and passed alone afterward, which is a race in the test harness rather than
+evidence either way. Full validate and the farm haven't run and the host wasn't
+hot, so this says nothing yet about a hot host or about what only the real CLI
+could confirm.
+
 ## Terms
 
 - **Configured identity**: an account named outright, with the GitHub host its

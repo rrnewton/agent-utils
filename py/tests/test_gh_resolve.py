@@ -787,18 +787,21 @@ def test_an_empty_normalizing_host_refuses_in_both_orders(tmp_path: Path, branch
     assert not record.exists()
 
 
-# The override split, identical in the Rust mirror.
+# The override split, identical in the Rust mirror. Every program here
+# carries a slash, so the table stays about splitting: a bare word now
+# has to name a file in a nonempty PATH entry, and the test below this
+# one owns that reading in both editions.
 _OVERRIDE_CASES = [
     ('/opt/gh "" x', ["/opt/gh", "", "x"]),
     ("/opt/gh ''", ["/opt/gh", ""]),
     ('"/opt/my gh" --x', ["/opt/my gh", "--x"]),
     (r"/opt/a\ b c", ["/opt/a b", "c"]),
-    (r'"a\$b"', [r"a\$b"]),
-    (r"'a\b'", [r"a\b"]),
-    ("a #b", ["a", "#b"]),
-    ("a\tb", ["a", "b"]),
-    ("a\x0bb", ["a\x0bb"]),
-    ("a\rb", ["a", "b"]),
+    (r'"/a\$b"', [r"/a\$b"]),
+    (r"'/a\b'", [r"/a\b"]),
+    ("/a #b", ["/a", "#b"]),
+    ("/a\tb", ["/a", "b"]),
+    ("/a\x0bb", ["/a\x0bb"]),
+    ("/a\rb", ["/a", "b"]),
 ]
 _BAD_OVERRIDES = ['"a', "'a", "a\\", '""', '"" x', "'' x"]
 
@@ -1225,6 +1228,158 @@ def test_a_configured_real_gh_meets_the_path_judgement(tmp_path: Path) -> None:
     # A clean configured file and a missing one both stand as spelled,
     # so gh-paced's own missing-gh refusal still answers for the latter.
     real = _real_gh(tmp_path / "real")
-    for configured in (str(real), str(tmp_path / "no-such-gh")):
-        command = resolve_gh({**env, "GH_PACED_REAL_GH": configured}, use_source_root=False)
-        assert command.argv[-3:] == ["--real-gh", configured, "--"]
+    for spelled in (str(real), str(tmp_path / "no-such-gh")):
+        command = resolve_gh({**env, "GH_PACED_REAL_GH": spelled}, use_source_root=False)
+        assert command.argv[-3:] == ["--real-gh", spelled, "--"]
+
+
+def test_a_bare_override_never_spawns_the_current_directorys_gh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The guide recommends AGENT_UTILS_GH=gh, and that spelling came back
+    # as the word itself: a spawn then read an empty PATH entry as the
+    # working directory and ran the planted ./gh. The same cases stand in
+    # the Rust mirror.
+    stray, record = tmp_path / "stray", tmp_path / "record"
+    work = tmp_path / "work"
+    _recorder(work / "gh", stray)
+    _recorder(tmp_path / "real" / "gh", record)
+    monkeypatch.chdir(work)
+    for path in ("", ":", ":/nope", "/nope"):
+        with pytest.raises(GhResolveError, match="AGENT_UTILS_GH: gh isn't"):
+            command = resolve_gh(
+                {"PATH": path, "AGENT_UTILS_GH": "gh"}, use_source_root=False
+            )
+            subprocess.run([*command.argv, "pr", "list"], check=False,
+                           env={"PATH": path})
+    assert not stray.exists(), "the current directory's gh ran"
+
+    real = str((tmp_path / "real" / "gh").resolve())
+    # An account and a host nobody could validate don't change the choice:
+    # the override is the documented escape hatch, and only its file
+    # naming got honest.
+    command = resolve_gh(
+        {"PATH": f":{tmp_path / 'real'}:", "AGENT_UTILS_GH": "gh",
+         "GH_PACED_ACCOUNT": "example-user", "GH_HOST": "x.example:8443:"},
+        use_source_root=False,
+    )
+    assert command == GhCommand([real])
+    subprocess.run([*command.argv, "pr", "list"], check=True, env={})
+    assert json.loads(record.read_text())["argv"] == ["pr", "list"]
+    assert not stray.exists()
+
+    # Only the first word is the program this code spawns. Later words
+    # stand verbatim, program-shaped or not, quoting makes one bare name
+    # with a space in it, and with no shell in sight an env-style
+    # assignment is the program being looked for.
+    _recorder(tmp_path / "real" / "my gh", record)
+    _recorder(tmp_path / "real" / "env", record)
+    env = {"PATH": str(tmp_path / "real")}
+    assert resolve_gh({**env, "AGENT_UTILS_GH": "gh pr gh --flag"},
+                      use_source_root=False).argv == [real, "pr", "gh", "--flag"]
+    assert resolve_gh({**env, "AGENT_UTILS_GH": '"my gh" --x'},
+                      use_source_root=False).argv == [
+        str((tmp_path / "real" / "my gh").resolve()), "--x"]
+    assert resolve_gh({**env, "AGENT_UTILS_GH": "env FOO=1 gh"},
+                      use_source_root=False).argv == [
+        str((tmp_path / "real" / "env").resolve()), "FOO=1", "gh"]
+    with pytest.raises(GhResolveError, match=r"FOO=1 isn't"):
+        resolve_gh({**env, "AGENT_UTILS_GH": "FOO=1 gh"}, use_source_root=False)
+    # A slash stands exactly as spelled, missing or working-directory
+    # relative, because a spawn doesn't search for it.
+    for text in ("/no-such/gh --x", "./gh", "tools/gh"):
+        assert resolve_gh({"PATH": ":/nope", "AGENT_UTILS_GH": text},
+                          use_source_root=False).argv[0] == text.split()[0]
+
+    # A relative entry counts from this process's directory, and a
+    # non-UTF-8 one runs the judged file rather than its decoy.
+    monkeypatch.chdir(tmp_path)
+    assert resolve_gh({"PATH": "real", "AGENT_UTILS_GH": "gh"},
+                      use_source_root=False).argv == [real]
+    bad = tmp_path / os.fsdecode(b"bad-\xff")
+    _recorder(bad / "gh", record)
+    _recorder(tmp_path / "bad-\ufffd" / "gh", stray)
+    command = resolve_gh({"PATH": str(bad), "AGENT_UTILS_GH": "gh"},
+                         use_source_root=False)
+    assert os.fsencode(command.argv[0]).endswith(b"bad-\xff/gh")
+    subprocess.run([*command.argv, "pr", "list"], check=True, env={})
+    assert not stray.exists()
+
+
+def test_every_explicit_seam_names_a_file_or_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # GhCommand is the seat the planner's --gh-cmd and wrkviz's explicit
+    # transport both build, so neither can forget to ask. An empty
+    # transport command used to make "api" the program it spawned.
+    from wrkviz.github_metadata import GhApiTransport
+
+    stray, record = tmp_path / "stray", tmp_path / "record"
+    work = tmp_path / "work"
+    _recorder(work / "gh", stray)
+    _recorder(tmp_path / "real" / "gh", record, "HTTP/2.0 200 OK\r\n\r\n{}")
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("PATH", ":/nope")
+    for build in (
+        lambda: GhCommand(["gh"]),
+        lambda: GhCommand(["gh", "--flag"]),
+        lambda: GhApiTransport(gh="gh"),
+        lambda: GhApiTransport(gh=["gh", "--flag"]),
+    ):
+        with pytest.raises(GhResolveError, match="gh isn't in a nonempty PATH"):
+            build()
+    for build in (
+        lambda: GhCommand([]),
+        lambda: GhCommand([""]),
+        lambda: GhApiTransport(gh=[]),
+        lambda: GhApiTransport(gh=""),
+    ):
+        with pytest.raises(GhResolveError, match="no program|empty program"):
+            build()
+    assert not stray.exists()
+    assert GhCommand(["/no-such/gh"]).argv == ["/no-such/gh"]
+
+    monkeypatch.setenv("PATH", f":{tmp_path / 'real'}")
+    transport = GhApiTransport(gh="gh")
+    assert transport.gh is not None
+    assert transport.gh.argv == [str((tmp_path / "real" / "gh").resolve())]
+    response = transport.get(
+        url="https://api.github.com/repos/o/r/pulls/1", headers={},
+        timeout_seconds=5.0,
+    )
+    assert response.status == 200
+    assert json.loads(record.read_text())["argv"][:3] == [
+        "api", "--hostname", "github.com"]
+    assert not stray.exists()
+
+
+def test_a_bare_configured_real_gh_is_the_judged_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Judging Path("gh") read ./gh, while gh-paced would have searched
+    # PATH for the word it was handed. A wrapper planted here and a clean
+    # gh on PATH tell the two readings apart. Identical in the Rust mirror.
+    paced = _program(tmp_path / "paced" / "gh-paced", "")
+    real = _real_gh(tmp_path / "real")
+    work = tmp_path / "work"
+    _script(work / "gh", "#!/bin/bash\nexec gh-paced --account someone -- \"$@\"\n")
+    monkeypatch.chdir(work)
+    env = {"PATH": f":{tmp_path / 'paced'}:{tmp_path / 'real'}",
+           "GH_PACED_ACCOUNT": "example-user", "GH_PACED_REAL_GH": "gh"}
+    command = resolve_gh(env, use_source_root=False)
+    assert command.argv[-3:] == ["--real-gh", str(real.resolve()), "--"]
+    assert command.argv[0] == str(paced.resolve())
+    # No nonempty entry holds it: the resolver refuses by name, where a
+    # slash-carrying missing file still stands for gh-paced to refuse.
+    with pytest.raises(GhResolveError, match="GH_PACED_REAL_GH: gh isn't"):
+        resolve_gh({**env, "PATH": f":{tmp_path / 'paced'}:/nope"},
+                   use_source_root=False)
+    assert resolve_gh({**env, "GH_PACED_REAL_GH": "/no-such/gh"},
+                      use_source_root=False).argv[-3:] == [
+        "--real-gh", "/no-such/gh", "--"]
+    # And a bare wrapper script meets the don't-wrap judgement.
+    _script(tmp_path / "wrap" / "gh",
+            "#!/bin/bash\nexec gh-paced --account someone -- \"$@\"\n")
+    with pytest.raises(GhResolveError, match="GH_PACED_REAL_GH names"):
+        resolve_gh({**env, "PATH": f"{tmp_path / 'paced'}:{tmp_path / 'wrap'}"},
+                   use_source_root=False)

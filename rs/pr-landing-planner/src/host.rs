@@ -1,6 +1,7 @@
 //! VCS-host seam and the production GitHub/`git` implementation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -99,6 +100,9 @@ pub struct GitHubHost {
     remote: String,
     wrapper: Vec<String>,
     gh: String,
+    // Tests name the PATH they mean instead of mutating the process
+    // environment under their siblings; production reads it per spawn.
+    path_env: Option<OsString>,
 }
 
 const TOKEN_VARIABLES: [&str; 4] = [
@@ -116,13 +120,25 @@ const TOKEN_VARIABLES: [&str; 4] = [
 /// let an empty entry run the working directory's file — this planner
 /// ran `./gh` and `./git` that way while the Python resolver beside it
 /// refused to return a bare name at all.
-pub(crate) fn program_on_path(program: &str) -> Result<String, String> {
+///
+/// The answer is an OS string, as it is in Python and in the Rust
+/// wrkviz mirror. `to_string_lossy()` used to turn a program under a
+/// non-UTF-8 directory into its replacement-character decoy, which is
+/// a different file or no file at all. Resolution happens in this
+/// process, so a relative entry counts from this process's directory
+/// even when the child later runs in the clone: `PATH=tools` shouldn't
+/// name one `gh` and a different `git` inside whichever clone
+/// `--git-dir` happened to point at.
+pub(crate) fn program_on_path(program: &OsStr) -> Result<OsString, String> {
     program_in_path(program, &std::env::var_os("PATH").unwrap_or_default())
 }
 
-pub(crate) fn program_in_path(program: &str, path_env: &std::ffi::OsStr) -> Result<String, String> {
-    if program.contains('/') {
-        return Ok(program.to_string());
+pub(crate) fn program_in_path(program: &OsStr, path_env: &OsStr) -> Result<OsString, String> {
+    if program.is_empty() {
+        return Err("an empty program name isn't a file to run; name an executable instead".into());
+    }
+    if carries_slash(program) {
+        return Ok(program.to_os_string());
     }
     for directory in std::env::split_paths(path_env) {
         if directory.as_os_str().is_empty() {
@@ -131,16 +147,39 @@ pub(crate) fn program_in_path(program: &str, path_env: &std::ffi::OsStr) -> Resu
         let candidate = directory.join(program);
         if let Ok(resolved) = std::fs::canonicalize(&candidate) {
             if is_executable_file(&resolved) {
-                return Ok(resolved.to_string_lossy().into_owned());
+                return Ok(resolved.into_os_string());
             }
         }
     }
+    let program = program.to_string_lossy();
     Err(format!(
         "{program} isn't in a nonempty PATH entry, so nothing here can name the file \
          to run; install it or put its directory on PATH. The bare name isn't \
          spawned instead, because an empty PATH entry would run the working \
          directory's ./{program}"
     ))
+}
+
+fn carries_slash(program: &OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        program.as_bytes().contains(&b'/')
+    }
+    #[cfg(not(unix))]
+    {
+        program.to_string_lossy().contains('/')
+    }
+}
+
+/// An argv for a message. Lossy is fine here and nowhere else: a reader
+/// wants the shape of the call, while the spawn got the exact bytes.
+fn shown(args: &[OsString]) -> String {
+    shell_words::join(
+        args.iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -156,7 +195,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn git_or_gh_command(program: &str, scrub_tokens: bool) -> Command {
+fn git_or_gh_command(program: &OsStr, scrub_tokens: bool) -> Command {
     let mut command = Command::new(program);
     if scrub_tokens {
         for name in TOKEN_VARIABLES {
@@ -174,10 +213,16 @@ impl GitHubHost {
             remote,
             wrapper,
             gh,
+            path_env: None,
         }
     }
 
-    fn run(&self, args: &[String], cwd: Option<&Path>, allowed: &[i32]) -> Result<Output, String> {
+    fn run(
+        &self,
+        args: &[OsString],
+        cwd: Option<&Path>,
+        allowed: &[i32],
+    ) -> Result<Output, String> {
         self.spawn(args, cwd, allowed, false)
     }
 
@@ -186,29 +231,31 @@ impl GitHubHost {
     /// has to cover ambient tokens too, or a credential helper could
     /// spend one nobody configured. The account and host stay ambient,
     /// which keeps a wrapper credential helper working.
-    fn run_git(&self, args: &[String], allowed: &[i32]) -> Result<Output, String> {
+    fn run_git(&self, args: &[OsString], allowed: &[i32]) -> Result<Output, String> {
         self.spawn(args, Some(&self.git_dir), allowed, true)
     }
 
     fn spawn(
         &self,
-        args: &[String],
+        args: &[OsString],
         cwd: Option<&Path>,
         allowed: &[i32],
         scrub_tokens: bool,
     ) -> Result<Output, String> {
-        // The program, and the gh or git standing behind a net wrapper,
-        // both resolve here: a wrapper handed a bare name would search
-        // PATH again and find the working directory's file.
+        // Only the first word resolves here, because only the first word
+        // is this spawn's program. Guessing from the wrapper's length
+        // which later word might be one mistook a local `git rev-parse`
+        // for a wrapped call whenever a wrapper existed, since local git
+        // never went through `net()` at all: it looked for `rev-parse` on
+        // PATH and rewrote the subcommand to an absolute path when it
+        // found one. `net()` knows which calls it wrapped, so it resolves
+        // the program behind the wrapper, and subcommands, wrapper
+        // arguments and later arguments all stand verbatim.
         let mut args = args.to_vec();
         if args.is_empty() {
             return Err("cannot run an empty command".to_owned());
         }
-        args[0] = program_on_path(&args[0])?;
-        if !self.wrapper.is_empty() && args.len() > self.wrapper.len() {
-            let inner = self.wrapper.len();
-            args[inner] = program_on_path(&args[inner])?;
-        }
+        args[0] = program_in_path(&args[0].clone(), &self.path_env())?;
         let (program, rest) = args.split_first().expect("checked above");
         let mut command = git_or_gh_command(program, scrub_tokens);
         command.args(rest);
@@ -216,25 +263,47 @@ impl GitHubHost {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        let output = command.output().map_err(|error| {
-            format!(
-                "failed to run {}: {error}",
-                shell_words::join(args.to_vec())
-            )
-        })?;
+        let output = command
+            .output()
+            .map_err(|error| format!("failed to run {}: {error}", shown(args)))?;
         let code = output.status.code().unwrap_or(-1);
         if !allowed.contains(&code) {
             return Err(format!(
                 "command failed ({code}): {}\n{}",
-                shell_words::join(args.to_vec()),
+                shown(args),
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
         Ok(output)
     }
 
-    fn net(&self, command: Vec<String>) -> Vec<String> {
-        self.wrapper.iter().cloned().chain(command).collect()
+    fn path_env(&self) -> OsString {
+        self.path_env
+            .clone()
+            .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default())
+    }
+
+    /// A networked call with the wrapper in front of it, if there is one.
+    ///
+    /// This is the one place that knows a call carries the wrapper, so
+    /// it's where the gh or git behind it resolves: a wrapper handed a
+    /// bare name would search PATH again on its own and find the working
+    /// directory's file. It resolves with no wrapper too, as the Python
+    /// edition's `_net` does, which leaves `spawn` one job. The wrapper's
+    /// own arguments aren't programs and aren't touched, however
+    /// program-shaped they look.
+    fn net(&self, command: Vec<OsString>) -> Result<Vec<OsString>, String> {
+        let mut inner = command;
+        if inner.is_empty() {
+            return Err("cannot run an empty command".to_owned());
+        }
+        inner[0] = program_in_path(&inner[0].clone(), &self.path_env())?;
+        Ok(self
+            .wrapper
+            .iter()
+            .map(OsString::from)
+            .chain(inner)
+            .collect())
     }
 
     fn graphql_connection(
@@ -251,30 +320,30 @@ impl GitHubHost {
             return Err(format!("repository {repo:?} lacks owner/name"));
         };
         let args = self.net(vec![
-            self.gh.clone(),
+            self.gh.clone().into(),
             "api".into(),
             "graphql".into(),
             "--paginate".into(),
             "--slurp".into(),
             "-f".into(),
-            format!("query={query}"),
+            format!("query={query}").into(),
             "-F".into(),
-            format!("owner={owner}"),
+            format!("owner={owner}").into(),
             "-F".into(),
-            format!("name={name}"),
+            format!("name={name}").into(),
             "-F".into(),
-            format!("number={number}"),
-        ]);
+            format!("number={number}").into(),
+        ])?;
         let output = self.run(&args, None, &[0])?;
         graphql_connection_from_slurp(&output.stdout, number, connection)
     }
 
     fn retirement_permission(&self, repo: &str, author: &str) -> Result<String, String> {
         let args = self.net(vec![
-            self.gh.clone(),
+            self.gh.clone().into(),
             "api".into(),
-            format!("repos/{repo}/collaborators/{author}/permission"),
-        ]);
+            format!("repos/{repo}/collaborators/{author}/permission").into(),
+        ])?;
         let output = self.run(&args, None, &[0])?;
         repository_permission(&output.stdout, author)
     }
@@ -326,27 +395,34 @@ impl GitHubHost {
     }
 
     fn fetch_enrichment(&self, repo: &str, number: i64) -> Result<Option<HostEnrichment>, String> {
-        let args = self.net(vec![
-            self.gh.clone(),
+        // A gh no nonempty entry holds degrades this PR, as a failed
+        // spawn always did, rather than aborting the whole plan from a
+        // helper that now answers before the spawn.
+        let Ok(args) = self.net(vec![
+            self.gh.clone().into(),
             "pr".into(),
             "view".into(),
-            number.to_string(),
+            number.to_string().into(),
             "--repo".into(),
             repo.into(),
             "--json".into(),
             "number,headRefOid,reviewDecision,statusCheckRollup".into(),
-        ]);
+        ]) else {
+            return Ok(None);
+        };
         let output = match self.run(&args, None, &[0]) {
             Ok(output) => output,
             Err(_) => return Ok(None),
         };
-        let inline_args = self.net(vec![
-            self.gh.clone(),
+        let Ok(inline_args) = self.net(vec![
+            self.gh.clone().into(),
             "api".into(),
             "--paginate".into(),
             "--slurp".into(),
-            format!("repos/{repo}/pulls/{number}/comments?per_page=100"),
-        ]);
+            format!("repos/{repo}/pulls/{number}/comments?per_page=100").into(),
+        ]) else {
+            return Ok(None);
+        };
         let inline_output = match self.run(&inline_args, None, &[0]) {
             Ok(output) => output,
             Err(_) => return Ok(None),
@@ -904,7 +980,7 @@ fn raw_pr_from_list_entry(obj: &Map<String, Value>, enrichment: Option<&HostEnri
 impl VcsHost for GitHubHost {
     fn list_open_prs(&mut self, repo: &str, _base: Option<&str>) -> Result<Vec<RawPr>, String> {
         let args = self.net(vec![
-            self.gh.clone(),
+            self.gh.clone().into(),
             "pr".into(),
             "list".into(),
             "--repo".into(),
@@ -912,10 +988,10 @@ impl VcsHost for GitHubHost {
             "--state".into(),
             "open".into(),
             "--limit".into(),
-            PR_LIST_LIMIT.to_string(),
+            PR_LIST_LIMIT.to_string().into(),
             "--json".into(),
-            LIGHT_FIELDS.join(","),
-        ]);
+            LIGHT_FIELDS.join(",").into(),
+        ])?;
         let output = self.run(&args, None, &[0])?;
         let entries = light_pr_entries(&output.stdout)?;
         let numbers = entries
@@ -945,18 +1021,18 @@ impl VcsHost for GitHubHost {
             "fetch".into(),
             "--quiet".into(),
             "--no-tags".into(),
-            self.remote.clone(),
+            self.remote.clone().into(),
         ];
         command.extend(
             refspecs
                 .iter()
-                .map(|(source, dest)| format!("+{source}:{dest}")),
+                .map(|(source, dest)| OsString::from(format!("+{source}:{dest}"))),
         );
-        let args = self.net(command);
+        let args = self.net(command)?;
         self.run_git(&args, &[0])?;
         let mut resolved = BTreeMap::new();
         for (_, dest) in refspecs {
-            let args = vec!["git".into(), "rev-parse".into(), dest.clone()];
+            let args = vec!["git".into(), "rev-parse".into(), dest.clone().into()];
             let output = self.run_git(&args, &[0])?;
             resolved.insert(
                 dest.clone(),
@@ -1021,7 +1097,7 @@ impl VcsHost for GitHubHost {
             "git".into(),
             "diff".into(),
             "--name-only".into(),
-            format!("{merge_base}...{head_sha}"),
+            format!("{merge_base}...{head_sha}").into(),
         ];
         let output = self.run_git(&args, &[0])?;
         Ok(String::from_utf8_lossy(&output.stdout)
@@ -1036,7 +1112,7 @@ impl VcsHost for GitHubHost {
             "git".into(),
             "rev-list".into(),
             "--count".into(),
-            format!("{head_sha}..{base_sha}"),
+            format!("{head_sha}..{base_sha}").into(),
         ];
         let output = self.run_git(&args, &[0])?;
         Ok(String::from_utf8_lossy(&output.stdout)
@@ -1364,7 +1440,7 @@ mod tests {
 
     #[test]
     fn git_spawns_scrub_every_token_variable() {
-        let git = super::git_or_gh_command("git", true);
+        let git = super::git_or_gh_command(std::ffi::OsStr::new("git"), true);
         let removed: Vec<_> = git
             .get_envs()
             .filter(|(_, value)| value.is_none())
@@ -1374,7 +1450,7 @@ mod tests {
         for name in super::TOKEN_VARIABLES {
             assert!(removed.iter().any(|key| key == name), "{name}");
         }
-        let gh = super::git_or_gh_command("gh-fake", false);
+        let gh = super::git_or_gh_command(std::ffi::OsStr::new("gh-fake"), false);
         assert_eq!(gh.get_envs().count(), 0);
     }
 
@@ -1391,18 +1467,234 @@ mod tests {
             std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         for path in ["", ":", "::"] {
-            let why = super::program_in_path("git", std::ffi::OsStr::new(path)).unwrap_err();
+            let why =
+                super::program_in_path(std::ffi::OsStr::new("git"), std::ffi::OsStr::new(path))
+                    .unwrap_err();
             assert!(why.contains("nonempty PATH"), "{why}");
         }
         let with_empty = format!(":{}", dir.join("tools").display());
         assert_eq!(
-            super::program_in_path("git", std::ffi::OsStr::new(&with_empty)).unwrap(),
-            std::fs::canonicalize(&git).unwrap().to_string_lossy()
+            super::program_in_path(
+                std::ffi::OsStr::new("git"),
+                std::ffi::OsStr::new(&with_empty)
+            )
+            .unwrap(),
+            std::fs::canonicalize(&git).unwrap().into_os_string()
         );
         assert_eq!(
-            super::program_in_path("./git", std::ffi::OsStr::new("")).unwrap(),
+            super::program_in_path(std::ffi::OsStr::new("./git"), std::ffi::OsStr::new(""))
+                .unwrap(),
             "./git"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn fake_dir(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "planner-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A shell fake appending `label|cwd|argv` to *record*, then *body*.
+    #[cfg(unix)]
+    fn recording_fake(path: &std::path::Path, record: &std::path::Path, label: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            format!(
+                "#!/bin/sh\nprintf '{label}|%s|%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'\n{body}",
+                record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_wraps_networked_calls_and_local_git_keeps_its_subcommand() {
+        // The regression: `spawn` guessed from the wrapper's length, so
+        // the unwrapped `git rev-parse` after a wrapped fetch looked for
+        // `rev-parse` on PATH — refusing usually, and rewriting the
+        // subcommand to an absolute path when a file of that name stood
+        // there, as one does here. The wrapper's own "git" argument is
+        // program-shaped on purpose, and local git never meets it.
+        use super::{GitHubHost, VcsHost as _};
+        let dir = fake_dir("wrapper");
+        let (tools, clone) = (dir.join("tools"), dir.join("clone"));
+        let (record, stray) = (dir.join("record"), dir.join("stray"));
+        std::fs::create_dir_all(&clone).unwrap();
+        recording_fake(&tools.join("net"), &record, "net", "shift\nexec \"$@\"\n");
+        recording_fake(
+            &tools.join("git"),
+            &record,
+            "git",
+            "case \"$1\" in rev-parse) printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n';; esac\n",
+        );
+        recording_fake(&tools.join("gh"), &record, "gh", "printf '[]\\n'\n");
+        recording_fake(&tools.join("rev-parse"), &stray, "rev-parse", "");
+        recording_fake(&clone.join("git"), &stray, "planted-git", "");
+
+        let mut host = GitHubHost::new(
+            clone.clone(),
+            "origin".into(),
+            vec!["net".into(), "git".into()],
+            "gh".into(),
+        );
+        host.path_env = Some(format!(":{}", tools.display()).into());
+        assert_eq!(
+            host.prefetch_refs(&[("refs/heads/x".into(), "refs/planner/x".into())])
+                .unwrap()
+                .get("refs/planner/x")
+                .map(String::as_str),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(host.merge_tree("left", "right").unwrap().is_empty());
+        assert!(host.list_open_prs("owner/repo", None).unwrap().is_empty());
+
+        let calls: Vec<String> = std::fs::read_to_string(&record)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let here = std::fs::canonicalize(&clone).unwrap();
+        let git = std::fs::canonicalize(tools.join("git")).unwrap();
+        let gh = std::fs::canonicalize(tools.join("gh")).unwrap();
+        assert_eq!(
+            calls[0],
+            format!(
+                "net|{}|git {} fetch --quiet --no-tags origin +refs/heads/x:refs/planner/x",
+                here.display(),
+                git.display()
+            )
+        );
+        assert_eq!(
+            calls[1],
+            format!(
+                "git|{}|fetch --quiet --no-tags origin +refs/heads/x:refs/planner/x",
+                here.display()
+            )
+        );
+        assert_eq!(
+            calls[2],
+            format!("git|{}|rev-parse refs/planner/x", here.display())
+        );
+        assert_eq!(
+            calls[3],
+            format!(
+                "git|{}|merge-tree --write-tree --name-only --messages left right",
+                here.display()
+            )
+        );
+        // gh runs from this process's directory, wrapped, with the
+        // wrapper's argument still verbatim in front of the resolved file.
+        assert!(
+            calls[4].contains(&format!("|git {} pr list --repo owner/repo", gh.display())),
+            "{}",
+            calls[4]
+        );
+        assert!(
+            calls[5].contains("|pr list --repo owner/repo"),
+            "{}",
+            calls[5]
+        );
+        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert!(!stray.exists(), "a subcommand or planted git ran");
+
+        // A gh no nonempty entry holds degrades one PR's enrichment, as a
+        // failed spawn always did, while the list itself refuses by name.
+        host.path_env = Some(":/nope".into());
+        assert!(host.fetch_enrichment("owner/repo", 1).unwrap().is_none());
+        let why = host.list_open_prs("owner/repo", None).unwrap_err();
+        assert!(why.contains("gh isn't in a nonempty PATH"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_non_utf8_and_empty_path_entries_name_one_program() {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+        use super::GitHubHost;
+        let dir = fake_dir("path-entries");
+        let (record, stray) = (dir.join("record"), dir.join("stray"));
+        // Deep enough that the relative spelling below, built from this
+        // process's directory, names nothing from inside the clone.
+        let mut clone = dir.join("clone");
+        for index in 0..12 {
+            clone.push(format!("d{index}"));
+        }
+        std::fs::create_dir_all(&clone).unwrap();
+        recording_fake(
+            &dir.join("tools/git"),
+            &record,
+            "tools-git",
+            "printf 'tools-git\\n'\n",
+        );
+        recording_fake(&clone.join("git"), &stray, "planted-git", "");
+        let mut host = GitHubHost::new(clone.clone(), "origin".into(), vec![], "gh".into());
+
+        // An empty entry beside a planted ./git refuses rather than runs it.
+        host.path_env = Some(":/nope".into());
+        let why = host
+            .run_git(&["git".into(), "rev-parse".into(), "HEAD".into()], &[0])
+            .unwrap_err();
+        assert!(why.contains("git isn't in a nonempty PATH"), "{why}");
+        assert!(!stray.exists());
+
+        // Tests share the process directory, so the relative entry is
+        // spelled from wherever this process stands. The child still
+        // runs in the clone.
+        let here = std::env::current_dir().unwrap();
+        let mut relative = std::path::PathBuf::new();
+        for _ in here.components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(dir.join("tools").strip_prefix("/").unwrap());
+        host.path_env = Some(relative.into_os_string());
+        let out = host
+            .run_git(&["git".into(), "rev-parse".into(), "HEAD".into()], &[0])
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tools-git");
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap().trim(),
+            format!(
+                "tools-git|{}|rev-parse HEAD",
+                std::fs::canonicalize(&clone).unwrap().display()
+            )
+        );
+
+        // A non-UTF-8 directory holds the program that runs, beside the
+        // replacement-character decoy `to_string_lossy()` used to name.
+        let mut bad = dir.clone().into_os_string().into_vec();
+        bad.extend_from_slice(b"/bad-\xff");
+        let bad = std::path::PathBuf::from(std::ffi::OsString::from_vec(bad));
+        recording_fake(
+            &bad.join("git"),
+            &record,
+            "bad-git",
+            "printf 'bad-git\\n'\n",
+        );
+        recording_fake(&dir.join("bad-\u{fffd}/git"), &stray, "decoy", "");
+        let resolved =
+            super::program_in_path(std::ffi::OsStr::new("git"), bad.as_os_str()).unwrap();
+        assert!(
+            resolved.as_bytes().ends_with(b"bad-\xff/git"),
+            "{resolved:?}"
+        );
+        host.path_env = Some(bad.into_os_string());
+        let out = host.run_git(&["git".into()], &[0]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "bad-git");
+        assert!(!stray.exists(), "the decoy or planted git ran");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

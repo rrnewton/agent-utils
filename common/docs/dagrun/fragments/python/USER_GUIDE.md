@@ -47,10 +47,21 @@ each validated and normalized, a disagreement or an invalid host such as `.`
 refusing, and neither meaning github.com. Gh-paced then proves that login from
 the local credential store before it lists or downloads anything, and a missing
 login refuses rather than falling back to the active account. An explicit
-`$AGENT_UTILS_GH` wins outright and carries no added environment. With an
+`$AGENT_UTILS_GH` wins as a choice and carries no added environment, although a
+bare first word still has to resolve to the canonical first executable in a
+nonempty `PATH` entry or refuse by name, since naming a program isn't a reason
+to let a spawn read an empty entry as the current directory. A bare
+`$GH_PACED_REAL_GH` resolves the same way before it's judged. Only the first
+word is the program, so the `gh` inside `env FOO=1 gh` or a caller's own
+wrapper still searches `PATH` on its own terms, and the override and
+no-account routes read no host at all, whatever ambient variables travel with
+them. With an
 account configured but no gh-paced anywhere, `gh` answers only when the first
 one in a nonempty `PATH` entry declares the `# gh-paced-wrapper/v1` contract, so
 a plain `gh` refuses naming the account and its remedies; without an account,
 plain `gh` still answers for a tool installed alone, neither paced nor
-identity-proved. The `git:` backend is networked git rather than a GitHub
-command, so it authenticates however git's configuration says.
+identity-proved. A resolver refusal degrades the backend rather than failing
+the run, so dagrun's run exit doesn't move. The `git:` backend is networked git
+rather than a GitHub command, so it authenticates however git's configuration
+says, and this edition still spawns bare `git` there; the empty-`PATH` claim
+isn't tree-wide.

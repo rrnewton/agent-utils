@@ -23,7 +23,6 @@ use gh_paced::wrapper::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
 
 /// Measured start offsets of the 44 calls, seconds after 11:04:12.356 ET. Even indices are the
 /// POSTs (summary, then parts 1..=21); odd indices are the read-backs.
@@ -246,6 +245,22 @@ fn gh_on(
     cfg: &Config,
     args: &[String],
 ) -> (Outcome, Vec<String>, bool) {
+    gh_on_observed(clock, fake, dir, cfg, args, None)
+}
+
+/// [`gh_on`] with an observer told the wait being offered whenever
+/// the state lock turns out to be held. That's the evidence a lock
+/// test asserts — the number the code computed, and a holder it can
+/// release in answer — rather than a number read back out of a
+/// refusal message or a real-time delay racing the call to the lock.
+fn gh_on_observed(
+    clock: &dyn Clock,
+    fake: &dyn Runner,
+    dir: &Path,
+    cfg: &Config,
+    args: &[String],
+    on_lock_contended: Option<&(dyn Fn(f64) + Sync)>,
+) -> (Outcome, Vec<String>, bool) {
     let alive = always_alive;
     let mut w = Wrapper {
         clock,
@@ -278,6 +293,7 @@ fn gh_on(
         stderr_deadline: None,
         gh_started: false,
         credential_started: None,
+        on_lock_contended,
     };
     let outcome = w.run(args);
     let quit = answers_quit(w.credential_started.is_some(), w.gh_started, outcome);
@@ -706,20 +722,27 @@ fn time_is_read_after_the_lock_is_taken() {
     };
     let paths = Paths::new(dir.clone(), "replay");
     let held = state::lock(&paths).unwrap();
+    // The observer is the rendezvous: the test moves only once
+    // the worker is actually waiting for the lock, so no delay
+    // has to guess when that happened.
+    let (waiting, is_waiting) = std::sync::mpsc::channel::<f64>();
+    let waiting = Mutex::new(waiting);
+    let observe = |wait| {
+        let _ = waiting.lock().unwrap().send(wait);
+    };
     std::thread::scope(|s| {
         let worker = s.spawn(|| {
-            gh(
+            let (outcome, messages, _) = gh_on_observed(
                 &clock,
                 &fake,
                 &dir,
                 &cfg,
                 &strings(&["pr", "comment", "1", "--body", "hi"]),
-            )
+                Some(&observe),
+            );
+            (outcome, messages)
         });
-        // Only a chance for the worker to reach the lock; the
-        // assertions below hold however long this actually took,
-        // because the lock stays held and its wait is an hour.
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(is_waiting.recv().unwrap(), 3600.0);
         assert!(!worker.is_finished(), "the call waits for the lock");
         assert!(fake.runs().is_empty());
         clock.advance_to(T0 + 100.0);
@@ -1109,6 +1132,7 @@ fn in_flight_wait_warns_on_every_poll() {
         stderr_deadline: None,
         gh_started: false,
         credential_started: None,
+        on_lock_contended: None,
     };
     let outcome = w.run(&strings(&["issue", "comment", "1", "--body", "short note"]));
     assert_eq!(outcome, Outcome::Exit(0), "{:?}", w.messages);
@@ -1797,21 +1821,6 @@ fn credential_get_stops_when_its_clock_cannot_set_its_timer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The lock wait a call actually offered the state lock, read back
-/// from its refusal: the state layer names the seconds it was asked
-/// to wait. That number, with the outcome and a holder that's still
-/// holding when the call returns, is what these tests assert. No
-/// test here measures how long anything took, because a hot machine
-/// gets to deschedule this process for as long as it likes and that
-/// says nothing about the bound the code computed.
-fn lock_wait_offered(text: &str) -> f64 {
-    let (_, rest) = text
-        .split_once("is still held by another gh-paced process after ")
-        .unwrap_or_else(|| panic!("no lock refusal in: {text}"));
-    let (secs, _) = rest.split_once(" s;").expect("lock refusal names its wait");
-    secs.parse().expect("lock wait is a number")
-}
-
 /// A clock that moves only when a test moves it: every sleep and every
 /// [`ScriptedClock::advance`] pass at once, and real time doesn't
 /// show on it at all. A call waiting for the state lock therefore
@@ -1874,7 +1883,7 @@ impl Clock for ScriptedClock {
         self.advance(secs.max(0.0));
         self.rewind(self.rewind_after_sleep);
         if let Some(paths) = &self.lock_after_sleep {
-            let holder = hold_lock(paths, None);
+            let holder = hold_lock(paths);
             self.holders.lock().unwrap().push(holder);
         }
     }
@@ -1882,14 +1891,13 @@ impl Clock for ScriptedClock {
 
 /// A gh for [`ScriptedClock`] tests. It counts its runs, takes `secs` of clock time, shows
 /// `stderr` to the scanner and exits 0. With `hold_after` set, another thread takes the state
-/// lock just before it exits, keeping it until the test releases it or, when a duration stands
-/// beside the paths, until that delay lets it go — the shape a call that must wait a lock out
-/// needs, since only the holder can end that wait.
+/// lock just before it exits, keeping it until the test releases it — in answer to the
+/// call turning out to be waiting, when a call must wait a lock out.
 struct RateGh<'a> {
     clock: &'a ScriptedClock,
     secs: f64,
     stderr: &'static [u8],
-    hold_after: Option<(Paths, Option<Duration>)>,
+    hold_after: Option<Paths>,
     runs: AtomicU64,
     holders: Mutex<Vec<LockHolder>>,
 }
@@ -1910,6 +1918,14 @@ impl<'a> RateGh<'a> {
         self.runs.load(Ordering::SeqCst)
     }
 
+    fn release_holders(&self) {
+        self.holders
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .for_each(LockHolder::release);
+    }
+
     fn join_holders(&self) -> usize {
         let holders = std::mem::take(&mut *self.holders.lock().unwrap());
         let n = holders.len();
@@ -1923,8 +1939,8 @@ impl Runner for RateGh<'_> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         scanner.feed(self.stderr);
         self.clock.advance(self.secs);
-        if let Some((paths, hold)) = &self.hold_after {
-            let holder = hold_lock(paths, *hold);
+        if let Some(paths) = &self.hold_after {
+            let holder = hold_lock(paths);
             self.holders.lock().unwrap().push(holder);
         }
         Ok(Ran {
@@ -1945,8 +1961,7 @@ impl Runner for RateGh<'_> {
     }
 }
 
-/// A thread holding the state lock. It lets go when the test finishes
-/// it, or after its own delay when it was given one.
+/// A thread holding the state lock until the test lets it go.
 struct LockHolder {
     release: Option<std::sync::mpsc::Sender<()>>,
     handle: std::thread::JoinHandle<()>,
@@ -1957,29 +1972,26 @@ impl LockHolder {
         drop(self.release.take());
         self.handle.join().unwrap();
     }
+
+    /// Let the lock go without joining, in answer to the call under
+    /// test turning out to be waiting for it.
+    fn release(&mut self) {
+        drop(self.release.take());
+    }
 }
 
 /// Take the state lock in another thread and return once it is held.
-/// With no delay the holder keeps the lock until the test finishes it,
-/// so a call that returns meanwhile gave up on a lock that was still
+/// The holder keeps it until the test finishes or releases it, so a
+/// call that returns meanwhile gave up on a lock that was still
 /// held, however long the machine kept it waiting to be scheduled.
-/// A delay instead lets the lock go on its own, for the calls that
-/// are supposed to wait it out.
-fn hold_lock(paths: &Paths, hold: Option<Duration>) -> LockHolder {
+fn hold_lock(paths: &Paths) -> LockHolder {
     let (tx, rx) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let paths = paths.clone();
     let handle = std::thread::spawn(move || {
         let guard = state::lock_within(&paths, 3600.0).unwrap();
         tx.send(()).unwrap();
-        match hold {
-            Some(delay) => {
-                let _ = released.recv_timeout(delay);
-            }
-            None => {
-                let _ = released.recv();
-            }
-        }
+        let _ = released.recv();
         drop(guard);
     });
     rx.recv().unwrap();
@@ -1992,8 +2004,8 @@ fn hold_lock(paths: &Paths, hold: Option<Duration>) -> LockHolder {
 /// A credential call waits for the state lock only within its bound: held by another process
 /// just as its token comes free, the lock is waited for only for what is left of the bound,
 /// not for GH_PACED_LOCK_WAIT, and git is told to quit. The holder keeps the lock until the
-/// test releases it, so the call's return and the wait its refusal names carry the whole
-/// assertion, with no clock on the machine.
+/// test releases it, so the call's return and the wait the code offered the lock carry
+/// the whole assertion, with no clock on the machine.
 #[test]
 fn credential_get_waits_for_the_state_lock_only_within_its_bound() {
     let dir = scratch("cred-lock");
@@ -2010,11 +2022,14 @@ fn credential_get_waits_for_the_state_lock_only_within_its_bound() {
     // The next call, 0.6 s later, sleeps about 9.4 s for its token; the lock is then held
     // until this test lets it go, with 0.6 s of its bound left.
     clock.advance(0.6);
-    let (outcome, messages, quit) = gh_on(&clock, &gh, &dir, &cfg, &credential_get());
+    let waits = Mutex::new(Vec::new());
+    let observe = |wait| waits.lock().unwrap().push(wait);
+    let (outcome, messages, quit) =
+        gh_on_observed(&clock, &gh, &dir, &cfg, &credential_get(), Some(&observe));
     assert_eq!(outcome, Outcome::Exit(EXIT_INTERNAL), "{messages:?}");
     assert!(quit, "git is told to quit");
     let text = messages.join("\n");
-    let offered = lock_wait_offered(&text);
+    let offered = *waits.lock().unwrap().last().expect("the call waited");
     assert!(
         (offered - 0.6).abs() < 0.01,
         "offered the lock {offered} s of a 10 s bound with 9.4 s slept: {text}"
@@ -2028,16 +2043,19 @@ fn credential_get_waits_for_the_state_lock_only_within_its_bound() {
     // Before any wait the lock gets the whole bound when that is shorter than
     // GH_PACED_LOCK_WAIT, and a bound of 0 is a single try.
     let clock = ScriptedClock::new(None);
-    let holder = hold_lock(&paths, None);
+    let holder = hold_lock(&paths);
     for bound in [0.3, 0.0] {
         let short = Config {
             git_credential_max_wait_secs: bound,
             ..Config::default()
         };
-        let (outcome, messages, quit) = gh_on(&clock, &gh, &dir, &short, &credential_get());
+        let waits = Mutex::new(Vec::new());
+        let observe = |wait| waits.lock().unwrap().push(wait);
+        let (outcome, messages, quit) =
+            gh_on_observed(&clock, &gh, &dir, &short, &credential_get(), Some(&observe));
         assert_eq!(outcome, Outcome::Exit(EXIT_INTERNAL), "{messages:?}");
         assert!(quit);
-        let offered = lock_wait_offered(&messages.join("\n"));
+        let offered = *waits.lock().unwrap().last().expect("the call waited");
         assert!(
             (offered - bound).abs() < 1e-6,
             "bound {bound}: offered the lock {offered} s: {messages:?}"
@@ -2269,12 +2287,15 @@ fn credential_get_bound_is_measured_on_the_monotonic_clock() {
     assert_eq!(outcome, Outcome::Exit(0), "{messages:?}");
     clock.advance(0.6);
     let wall = clock.now();
-    let (outcome, messages, quit) = gh_on(&clock, &gh, &dir, &cfg, &credential_get());
+    let waits = Mutex::new(Vec::new());
+    let observe = |wait| waits.lock().unwrap().push(wait);
+    let (outcome, messages, quit) =
+        gh_on_observed(&clock, &gh, &dir, &cfg, &credential_get(), Some(&observe));
     assert!(clock.now() < wall - 100.0, "the wall time went back");
     assert_eq!(outcome, Outcome::Exit(EXIT_INTERNAL), "{messages:?}");
     assert!(quit, "git is told to quit");
     let text = messages.join("\n");
-    let offered = lock_wait_offered(&text);
+    let offered = *waits.lock().unwrap().last().expect("the call waited");
     assert!(
         (offered - 0.6).abs() < 0.01,
         "the rewind lengthened the bound: offered {offered} s: {text}"
@@ -2336,18 +2357,21 @@ fn credential_get_bookkeeping_after_gh_waits_only_within_its_bound() {
         ..Config::default()
     };
     let clock = ScriptedClock::new(None);
-    let busy = |clock, hold| RateGh {
+    let busy = |clock| RateGh {
         secs: 9.5,
-        hold_after: Some((paths.clone(), hold)),
+        hold_after: Some(paths.clone()),
         ..RateGh::new(clock)
     };
-    let gh = busy(&clock, None);
-    let (outcome, messages, quit) = gh_on(&clock, &gh, &dir, &cfg, &credential_get());
+    let gh = busy(&clock);
+    let waits = Mutex::new(Vec::new());
+    let observe = |wait| waits.lock().unwrap().push(wait);
+    let (outcome, messages, quit) =
+        gh_on_observed(&clock, &gh, &dir, &cfg, &credential_get(), Some(&observe));
     assert_eq!(outcome, Outcome::Exit(0), "{messages:?}");
     assert!(!quit, "gh ran");
     assert_eq!(gh.runs(), 1);
     let text = messages.join("\n");
-    let offered = lock_wait_offered(&text);
+    let offered = *waits.lock().unwrap().last().expect("the call waited");
     assert!(
         (offered - 0.5).abs() < 0.01,
         "offered the lock {offered} s with 0.5 s of the bound left: {text}"
@@ -2361,12 +2385,24 @@ fn credential_get_bookkeeping_after_gh_waits_only_within_its_bound() {
         "{text}"
     );
     assert_eq!(gh.join_holders(), 1);
-    // The READ's holder lets itself go, since only that release can
-    // end a wait the READ is supposed to sit out. The delay gives the
-    // call its chance to reach the lock; what's asserted is that the
-    // bookkeeping landed, not how long the machine took over it.
-    let gh = busy(&clock, Some(Duration::from_millis(500)));
-    let (outcome, messages, quit) = gh_on(&clock, &gh, &dir, &cfg, &get_args(0));
+    // The holder lets go only when the call turns out to be waiting
+    // for the lock, so the release itself proves the READ sat the
+    // wait out. A real-time delay couldn't: a descheduled call could
+    // reach a lock the delay had already freed and pass without
+    // waiting at all.
+    let gh = busy(&clock);
+    let waits = Mutex::new(Vec::new());
+    let observe = |wait| {
+        waits.lock().unwrap().push(wait);
+        gh.release_holders();
+    };
+    let (outcome, messages, quit) =
+        gh_on_observed(&clock, &gh, &dir, &cfg, &get_args(0), Some(&observe));
+    assert_eq!(
+        waits.lock().unwrap().last().copied(),
+        Some(3600.0),
+        "the READ offered the lock its whole wait"
+    );
     assert_eq!(outcome, Outcome::Exit(0), "{messages:?}");
     assert!(!quit);
     assert_eq!(gh.runs(), 1);
@@ -2392,13 +2428,21 @@ fn reads_still_wait_the_whole_lock_wait() {
         lock_wait_secs: 1.0,
         ..Config::default()
     };
-    let holder = hold_lock(&paths, None);
-    let (outcome, messages, quit) = gh_on(&clock, &fake, &dir, &cfg, &get_args(0));
+    let holder = hold_lock(&paths);
+    let waits = Mutex::new(Vec::new());
+    let observe = |wait| waits.lock().unwrap().push(wait);
+    let (outcome, messages, quit) =
+        gh_on_observed(&clock, &fake, &dir, &cfg, &get_args(0), Some(&observe));
     assert_eq!(outcome, Outcome::Exit(EXIT_INTERNAL), "{messages:?}");
     assert!(!quit);
     let text = messages.join("\n");
     assert_eq!(
-        lock_wait_offered(&text),
+        waits
+            .lock()
+            .unwrap()
+            .last()
+            .copied()
+            .expect("the call waited"),
         1.0,
         "the credential bound of 0 shortened a READ's lock wait: {text}"
     );
@@ -2413,12 +2457,11 @@ fn reads_still_wait_the_whole_lock_wait() {
 }
 
 /// A gh whose stderr shows a secondary rate limit, that runs `secs` of fake time and, just
-/// before it exits, has another process take the state lock for `hold` of real time.
+/// before it exits, has another process take the state lock until the test releases it.
 struct PushbackGh<'a> {
     clock: &'a FakeClock,
     paths: Paths,
     secs: f64,
-    hold: std::time::Duration,
     holder: Mutex<Option<LockHolder>>,
 }
 
@@ -2429,7 +2472,7 @@ impl Runner for PushbackGh<'_> {
               blocked\n",
         );
         self.clock.advance_to(self.clock.now() + self.secs);
-        *self.holder.lock().unwrap() = Some(hold_lock(&self.paths, Some(self.hold)));
+        *self.holder.lock().unwrap() = Some(hold_lock(&self.paths));
         Ok(Ran {
             exit: Exit::Code(1),
             deadline_hit: false,
@@ -2506,10 +2549,30 @@ fn credential_get_records_pushback_past_its_bound() {
         clock: &clock,
         paths: Paths::new(dir.clone(), "replay"),
         secs: 12.0,
-        hold: std::time::Duration::from_millis(500),
         holder: Mutex::new(None),
     };
-    let (outcome, messages, quit) = gh_on(&clock, &pushback, &dir, &cfg, &credential_get());
+    // Released only when the bookkeeping turns out to be waiting, so
+    // the test can't pass on a lock a delay had already freed.
+    let waits = Mutex::new(Vec::new());
+    let observe = |wait| {
+        waits.lock().unwrap().push(wait);
+        if let Some(holder) = pushback.holder.lock().unwrap().as_mut() {
+            holder.release();
+        }
+    };
+    let (outcome, messages, quit) = gh_on_observed(
+        &clock,
+        &pushback,
+        &dir,
+        &cfg,
+        &credential_get(),
+        Some(&observe),
+    );
+    assert_eq!(
+        waits.lock().unwrap().last().copied(),
+        Some(3600.0),
+        "the pushback bookkeeping offered the lock its whole wait"
+    );
     assert_eq!(outcome, Outcome::Exit(1), "{messages:?}");
     assert!(!quit);
     let text = messages.join("\n");

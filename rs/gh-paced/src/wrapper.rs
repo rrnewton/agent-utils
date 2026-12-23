@@ -193,6 +193,11 @@ pub struct Wrapper<'a> {
     /// after gh runs. Recording pushback is the exception: it is cleared once gh's output shows
     /// pushback, so that cooldown is recorded within the whole GH_PACED_LOCK_WAIT.
     pub credential_started: Option<f64>,
+    /// Told the wait being offered whenever the state lock turns out
+    /// to be held, when a caller sets one. Production sets `None`;
+    /// the replay tests use it as their evidence that a call waited,
+    /// and for how long it meant to.
+    pub on_lock_contended: Option<&'a (dyn Fn(f64) + Sync)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,17 +472,18 @@ impl Wrapper<'_> {
     fn lock(&self) -> Result<(state::LockGuard, bool), String> {
         let (wait, note) = self.lock_wait();
         let left = || self.credential_left().unwrap_or(f64::INFINITY);
-        state::lock_within_noting_until(&self.paths, wait, &left).map_err(|e| {
-            let note = note.or_else(|| {
-                self.credential_left()
-                    .filter(|left| *left <= 0.0)
-                    .map(|_| self.credential_lock_note(0.0))
-            });
-            match note {
-                Some(n) => format!("{e}; {n}"),
-                None => e,
-            }
-        })
+        state::lock_within_noting_until_observed(&self.paths, wait, &left, self.on_lock_contended)
+            .map_err(|e| {
+                let note = note.or_else(|| {
+                    self.credential_left()
+                        .filter(|left| *left <= 0.0)
+                        .map(|_| self.credential_lock_note(0.0))
+                });
+                match note {
+                    Some(n) => format!("{e}; {n}"),
+                    None => e,
+                }
+            })
     }
 
     fn child_env(&self) -> Vec<(String, String)> {
@@ -1092,10 +1098,13 @@ impl Wrapper<'_> {
                 "hostname" | "host" => held(&format!("`--{flag}`"), value)
                     .or_else(|| judge(&format!("`--{flag}`"), Some(value.clone()))),
                 // External by design, so their host isn't judged; a
-                // credential standing in one still is.
-                "homepage" | "tuf-url" | "cert-oidc-issuer" => {
-                    shaped_held(&format!("`--{flag}`"), value)
-                }
+                // credential standing in one still is, with the
+                // target reading rather than the shaped one, since
+                // the place already says a URL belongs here. The
+                // shaped reading missed a token standing where the
+                // user name belongs (`https://SYNTHSECRET@host/x`),
+                // because no password colon stands before the `@`.
+                "homepage" | "tuf-url" | "cert-oidc-issuer" => held(&format!("`--{flag}`"), value),
                 "signer-repo" => repository("`--signer-repo`", value),
                 // `[host/]owner/repo/.github/workflows/<file>@<ref>`:
                 // the host is there only when `.github` stands fourth.
@@ -1851,6 +1860,19 @@ impl Wrapper<'_> {
             }
             return Outcome::Exit(EXIT_USAGE);
         }
+        let api_stdin = match self.api_input(&c, rest, &summary) {
+            Ok(s) => s,
+            Err(code) => return Outcome::Exit(code),
+        };
+        let stdin = match self.content_guard(&c, rest, &summary, api_stdin) {
+            Ok(s) => s.or(credential_stdin),
+            Err(code) => return Outcome::Exit(code),
+        };
+        // The allow is recorded only once nothing else can refuse
+        // the call. Auditing it before the body check left an
+        // `admin-allow` record for a call a credential in its input
+        // then stopped, which reads in the log as an admin call that
+        // ran.
         if let Some(allowed) = c.admin_allow.clone() {
             let fields = if allowed.fields.is_empty() {
                 "-".to_string()
@@ -1872,14 +1894,6 @@ impl Wrapper<'_> {
             }
             self.flush();
         }
-        let api_stdin = match self.api_input(&c, rest, &summary) {
-            Ok(s) => s,
-            Err(code) => return Outcome::Exit(code),
-        };
-        let stdin = match self.content_guard(&c, rest, &summary, api_stdin) {
-            Ok(s) => s.or(credential_stdin),
-            Err(code) => return Outcome::Exit(code),
-        };
         let admitted = match self.admit(&c, &summary) {
             Ok(a) => a,
             Err(outcome) => return outcome,
@@ -2092,13 +2106,19 @@ impl Wrapper<'_> {
         }
     }
 
-    /// Judge a `gh api --input` body, and answer the stdin bytes when
-    /// the body stood there so the content guard and gh get the same
-    /// copy. The file reading happens on the snapshot, so the bytes
-    /// judged are the bytes gh sends. A body past the classifier's
-    /// inspection bound can't be proved clean and refuses, which is
-    /// the price of a large binary upload through `gh api --input`;
-    /// an ordinary request body is nowhere near it.
+    /// Judge every body a `gh api` call sends from a file or stdin,
+    /// and answer the stdin bytes when one stood there so the content
+    /// guard and gh get the same copy. A `--input` body is the whole
+    /// request and a typed `@file` or `@-` field is one value in it,
+    /// so each meets its own reading in [`identity`]; reading only
+    /// `--input` let `-F data=@file` carrying `{"token":"…"}` run the
+    /// call the inline spelling refuses, because the key was benign
+    /// and nobody opened the file. The file reading happens on the
+    /// snapshot, so the bytes judged are the bytes gh sends, and one
+    /// stdin read serves `--input -` and `@-` together. A body past
+    /// the classifier's inspection bound can't be proved clean and
+    /// refuses, which is the price of a large binary upload through
+    /// either spelling; an ordinary request body is nowhere near it.
     fn api_input(
         &mut self,
         c: &Classification,
@@ -2108,13 +2128,36 @@ impl Wrapper<'_> {
         if c.family != "api" {
             return Ok(None);
         }
-        // Every `--input`, not the last one pflag would keep: which
-        // copy gh sends is its habit, and a first file carrying a
-        // token shouldn't escape because a clean one followed it.
+        // Every `--input` and every typed file field, not the last
+        // one pflag would keep: which copy gh sends is its habit, and
+        // a first file carrying a token shouldn't escape because a
+        // clean one followed it.
         let a = parse_api(rest);
+        let mut sources: Vec<(bool, String)> = a
+            .all_inputs()
+            .into_iter()
+            .map(|input| (false, input.clone()))
+            .collect();
+        for pair in &a.typed_fields {
+            let Some((_, value)) = pair.split_once('=') else {
+                continue;
+            };
+            if let Some(path) = value.strip_prefix('@') {
+                if !path.is_empty() {
+                    // `@-` is stdin, in the spelling the loop below
+                    // already reads.
+                    sources.push((true, path.to_string()));
+                }
+            }
+        }
         let limit = usize::try_from(crate::classify::MAX_INSPECT_BYTES).unwrap_or(usize::MAX);
         let mut stdin: Option<Vec<u8>> = None;
-        for input in a.all_inputs() {
+        for (field, input) in &sources {
+            let what = if *field {
+                "a `gh api` field file"
+            } else {
+                "a `gh api --input` body"
+            };
             let bytes = if input == "-" {
                 match &stdin {
                     Some(bytes) => bytes.clone(),
@@ -2124,7 +2167,7 @@ impl Wrapper<'_> {
                             self.refuse_before_gh(
                                 c,
                                 summary,
-                                &format!("cannot read the `gh api --input` body: {e}"),
+                                &format!("cannot read {what}: {e}"),
                                 EXIT_USAGE,
                             )
                         })?;
@@ -2142,7 +2185,7 @@ impl Wrapper<'_> {
                         c,
                         summary,
                         &format!(
-                            "cannot read the `gh api --input` body {}: {e}",
+                            "cannot read {what} {}: {e}",
                             identity::strip_credentials(input)
                         ),
                         EXIT_USAGE,
@@ -2154,17 +2197,24 @@ impl Wrapper<'_> {
                 return Err(self.refuse_before_gh(
                     c,
                     summary,
-                    "the `gh api --input` body is too large to inspect for a credential of \
-                     its own, so gh-paced won't send it beside the login it proved",
+                    &format!(
+                        "{what} is too large to inspect for a credential of its own, so \
+                         gh-paced won't send it beside the login it proved"
+                    ),
                     EXIT_USAGE,
                 ));
             }
-            if let Some(what) = identity::api_input_credential(&bytes) {
+            let found = if *field {
+                identity::api_field_file_credential(&bytes)
+            } else {
+                identity::api_input_credential(&bytes)
+            };
+            if let Some(found) = found {
                 let why = format!(
-                    "a `gh api --input` body carries {what}, and gh-paced only runs a call \
-                     with the stored login it proved for {} on {}; drop the credential from \
-                     the body and let the configured login answer. A call that means to send \
-                     a token as data can't run through the pacer",
+                    "{what} carries {found}, and gh-paced only runs a call with the stored \
+                     login it proved for {} on {}; drop the credential from the body and let \
+                     the configured login answer. A call that means to send a token as data \
+                     can't run through the pacer",
                     self.paths.account, self.github_host
                 );
                 return Err(self.refuse_before_gh(c, summary, &why, EXIT_USAGE));

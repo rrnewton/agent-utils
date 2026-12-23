@@ -7,7 +7,16 @@ The order, first match wins:
    carries no added environment, because naming a command outright is already
    the explicit choice. The split keeps an explicit empty argument (``""``)
    and refuses an unbalanced quote, a trailing backslash or an empty program,
-   the same reading in both editions.
+   the same reading in both editions. Winning as a choice doesn't make a bare
+   program word a file, though: ``gh`` resolves to the canonical first
+   executable in a nonempty ``PATH`` entry and refuses by name when no such
+   entry holds it, since spawning the word itself ran the working directory's
+   ``./gh`` behind an empty entry. A name carrying a slash stands exactly as
+   spelled, missing or not, and every word after the first is an argument
+   nobody here rewrites — this code spawns without a shell, so ``FOO=1`` in
+   ``FOO=1 gh`` is the program it looks for, while a ``gh`` handed to ``env``,
+   a shell or the caller's own wrapper is that program's search, not this
+   resolver's.
 2. The gh-paced pacing wrapper: first a build in the source checkout this
    module runs from (``target/release/gh-paced`` or
    ``target/<host>/release/gh-paced`` in its build tree), then a ``gh-paced``
@@ -75,7 +84,10 @@ a checkout come back as canonical absolute paths, resolved at resolution
 time, so a relative entry or a later directory change can't redirect the
 child. Empty ``PATH`` entries are skipped rather than treated as the current
 directory the way ``execvp`` treats them, which is why this isn't plain
-``PATH`` order: it's the first match in a nonempty entry. A canonical target
+``PATH`` order: it's the first match in a nonempty entry. A relative entry
+resolves from this process's directory, never from a directory some caller
+later gives the child as its working directory, so one ``PATH`` names one set
+of programs for every call. A canonical target
 does change ``argv[0]`` from ``gh`` to, say, ``gh-team``, so the wrapper
 contract says a wrapper mustn't dispatch on its own name. A non-UTF-8
 ``PATH`` entry or file name survives as the judged path, while a non-UTF-8
@@ -162,10 +174,30 @@ class GhCommand:
     rather than in a ``/usr/bin/env`` prefix, because a planner
     ``--net-wrapper`` would then see ``env`` where it expects ``gh`` and
     proxy or pane allowlists key on the program.
+
+    The first word is a file by the time a command exists. Explicit seams
+    build this type directly — the planner's ``--gh-cmd`` and wrkviz's
+    ``GhApiTransport(gh=...)`` among them — so resolving here is what keeps
+    every one of them from spawning a bare name through an empty ``PATH``
+    entry, including a seam added later that forgets to ask. An empty argv
+    refuses too, since a caller appending ``api`` to one would otherwise
+    spawn ``api``. :func:`resolve_gh` resolves against the environment it
+    was handed before it gets here, so a program carrying a slash doesn't
+    meet the process ``PATH`` a second time.
     """
 
     argv: list[str]
     env: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.argv:
+            raise GhResolveError(
+                "a GitHub command names no program, so nothing here can say what to "
+                "run; name an executable instead of an empty command"
+            )
+        object.__setattr__(
+            self, "argv", [program_on_path(self.argv[0]), *self.argv[1:]]
+        )
 
     def environment(self, base: Mapping[str, str] | None = None) -> dict[str, str]:
         """*base* (the process environment by default) with this command's pairs over it."""
@@ -689,8 +721,18 @@ def program_on_path(program: str, env: Mapping[str, str] | None = None) -> str:
     directory's file, which is how a planner ran ``./gh`` and ``./git``
     while the resolver beside it refused to. Callers that spawn ``gh``,
     ``git`` or a shell next to this resolver use the same reading.
+
+    Resolution happens in this process, so a relative entry counts from
+    this process's directory even when the child later runs somewhere
+    else. The alternative would let ``PATH=tools`` name one ``gh`` and a
+    different ``git`` inside whichever clone ``--git-dir`` happened to
+    point at.
     """
 
+    if not program:
+        raise GhResolveError(
+            "an empty program name isn't a file to run; name an executable instead"
+        )
     if "/" in program:
         return program
     environment = os.environ if env is None else env
@@ -708,11 +750,20 @@ def program_on_path(program: str, env: Mapping[str, str] | None = None) -> str:
 def _real_gh(env: Mapping[str, str], paced: Path) -> str | None:
     configured = _trim(env.get(REAL_GH_VARIABLE, ""))
     if configured:
+        # A bare name becomes a file first. Judging Path("gh") read the
+        # working directory's ./gh while gh-paced would have searched
+        # PATH for the word it was handed, so the judged file and the
+        # executed one weren't the same file at all. A name carrying a
+        # slash stands as spelled, missing included, so gh-paced's own
+        # missing-gh refusal still answers for that one.
+        try:
+            configured = program_on_path(configured, env)
+        except GhResolveError as error:
+            raise GhResolveError(f"{REAL_GH_VARIABLE}: {error}") from error
         # A configured file meets the same judgement a PATH candidate
         # does. A hardlink to gh-paced, or a script that might wrap it,
         # refuses by name rather than being skipped, because somebody
-        # named this one outright; a file that isn't there stands as
-        # spelled, so gh-paced's own missing-gh refusal still answers.
+        # named this one outright.
         judged = _canonical(Path(configured))
         if judged is not None and (_same_file(judged, paced) or _might_wrap_gh_paced(judged)):
             raise GhResolveError(
@@ -759,6 +810,22 @@ def resolve_gh(
             ) from error
         if not command or not command[0]:
             raise GhResolveError(f"{OVERRIDE_VARIABLE} names no command")
+        # The choice wins outright — no wrapper shape, account or host
+        # gets a say — but the file naming still has to be honest. Only
+        # the first word is the program this code spawns, and it resolves
+        # against the PATH of the environment handed in, so GhCommand
+        # doesn't read the process PATH for it a second time. Quoting has
+        # already done its work by then (``"my gh"`` is one bare name with
+        # a space in it), and with no shell in sight an env-style
+        # ``FOO=1 gh`` looks for a program called ``FOO=1`` rather than
+        # treating the assignment as one. Everything after the first word
+        # belongs to that program: ``env FOO=1 gh`` and ``bash -c ...``
+        # search PATH again on their own terms, exactly as a wrapper
+        # script's insides do.
+        try:
+            command[0] = program_on_path(command[0], environment)
+        except GhResolveError as error:
+            raise GhResolveError(f"{OVERRIDE_VARIABLE}: {error}") from error
         return GhCommand(command)
     account = _trim(_variable(environment, ACCOUNT_VARIABLE))
 

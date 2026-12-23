@@ -1,5 +1,6 @@
 //! Pluggable landing priority sources (lower numbers land first).
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -141,9 +142,10 @@ fn run_priority_command(
     source: &mut CommandPriority,
 ) -> i64 {
     // A bare bash or wrapper name would let an empty PATH entry run
-    // the working directory's file, so both resolve first. The
-    // command inside the shell is its author's own, as ever.
-    let bash = match crate::host::program_on_path("bash") {
+    // the working directory's file, so both resolve first, here where
+    // the composition is known. The wrapper's own arguments and the
+    // command inside the shell stay their author's, as ever.
+    let bash = match crate::host::program_on_path(OsStr::new("bash")) {
         Ok(bash) => bash,
         Err(why) => {
             source.last_error = Some(why);
@@ -151,7 +153,7 @@ fn run_priority_command(
         }
     };
     let mut command = if let Some((program, prefix)) = wrapper.split_first() {
-        let program = match crate::host::program_on_path(program) {
+        let program = match crate::host::program_on_path(OsStr::new(program)) {
             Ok(program) => program,
             Err(why) => {
                 source.last_error = Some(why);
@@ -159,7 +161,7 @@ fn run_priority_command(
             }
         };
         let mut command = Command::new(program);
-        command.args(prefix).args([bash.as_str(), "-c", rendered]);
+        command.args(prefix).arg(&bash).args(["-c", rendered]);
         command
     } else {
         let mut command = Command::new(bash);

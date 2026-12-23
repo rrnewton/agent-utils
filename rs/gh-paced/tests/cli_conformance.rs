@@ -30,7 +30,10 @@ impl Sandbox {
     fn command(&self) -> Command {
         let mut c = Command::new(BIN);
         c.env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env(
+                "PATH",
+                std::env::var("GH_PACED_TEST_PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+            )
             .env("HOME", self.dir.join("home"))
             .env("GH_PACED_STATE_DIR", self.dir.join("state"))
             .env("GH_PACED_CONFIG", self.dir.join("config.json"))

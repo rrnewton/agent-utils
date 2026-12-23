@@ -882,13 +882,15 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                         }
                     }
                 }
-                if is_api && (name == "header" || name == "method") {
+                if is_api && matches!(name, "header" | "method" | "preview") {
                     // A header goes whole, and a method keeps only a
                     // name gh could send: cleaning the classification
                     // alone left `-X PLANTED` standing in the summary
-                    // beside `api <method>`.
+                    // beside `api <method>`. A preview value goes with
+                    // the header, since gh turns it into one and a
+                    // refused spelling may be the credential itself.
                     let clean = |v: &str| {
-                        if name == "header" {
+                        if name != "method" {
                             redact_header(v)
                         } else {
                             crate::classify::shown_method(v)
@@ -971,9 +973,9 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                             out.push(generic_text(v));
                         }
                     }
-                    if is_api && matches!(*ch, 'H' | 'X') {
+                    if is_api && matches!(*ch, 'H' | 'X' | 'p') {
                         let clean = |v: &str| {
-                            if *ch == 'H' {
+                            if *ch != 'X' {
                                 redact_header(v)
                             } else {
                                 crate::classify::shown_method(v.strip_prefix('=').unwrap_or(v))
@@ -1930,7 +1932,7 @@ fn known_long(name: &str) -> bool {
 /// discussion and `--comments` on a view, and only one of those may
 /// swallow the next word. A letter a command doesn't have is gh's to
 /// reject before it runs, as with the long flags.
-fn short_takes_value(c: &Classification, ch: char) -> bool {
+pub(crate) fn short_takes_value(c: &Classification, ch: char) -> bool {
     let cmd = c.command.as_str();
     match ch {
         'A' | 'B' | 'D' | 'F' | 'H' | 'L' | 'O' | 'R' | 'S' | 'T' | 'b' | 'g' | 'i' | 'j' | 'k'
@@ -2550,15 +2552,6 @@ fn trim_ascii(line: &[u8]) -> &[u8] {
     &line[start..end.max(start)]
 }
 
-fn json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
-    match value {
-        serde_json::Value::String(s) => out.push(s.clone()),
-        serde_json::Value::Array(items) => items.iter().for_each(|v| json_strings(v, out)),
-        serde_json::Value::Object(map) => map.values().for_each(|v| json_strings(v, out)),
-        _ => {}
-    }
-}
-
 /// Outcome of the content guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -2658,9 +2651,11 @@ fn evaluate_after(
     for (flag, bytes, json, truncated) in &texts {
         let mut run = longest_base64_run(bytes);
         if *json {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            // The duplicate-aware reader, since an escaped first
+            // `body` beside a small second one is still data gh sends.
+            if let Some(value) = crate::identity::Json::parse(bytes) {
                 let mut strings = Vec::new();
-                json_strings(&value, &mut strings);
+                value.strings(&mut strings);
                 for s in strings {
                     run = run.max(longest_base64_run(s.as_bytes()));
                 }

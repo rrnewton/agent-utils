@@ -18,6 +18,7 @@
 // summary object it reads/writes is named per identity), so a heterogeneous fleet keeps one summary
 // per homogeneous runner class.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,86 @@ impl std::error::Error for SyncError {}
 
 fn err<T>(msg: String) -> Result<T, SyncError> {
     Err(SyncError(msg))
+}
+
+/// *program* as a file to execute, never through an empty `PATH` entry.
+///
+/// These backends used to hand `gh`, `git` and `unzip` to a spawn as bare
+/// names, so an empty entry ran the working directory's file, and Python's
+/// artifacts backend refused a bare `gh` beside them. A name carrying a
+/// slash stands as spelled; a bare one becomes the canonical first
+/// executable in a nonempty entry, and a name no nonempty entry holds
+/// refuses by name instead. Resolution happens in this process, so a
+/// relative entry counts from this process's directory rather than from
+/// the fresh checkout the git backend runs its child in, and the bytes
+/// survive a non-UTF-8 directory rather than naming its decoy.
+///
+/// This is the file naming, not an identity: this edition still doesn't
+/// resolve a GitHub command or read an account or a host, so a wrapper
+/// first on `PATH` is what covers the artifacts backend, and that wrapper
+/// applies the host rule where it reads the host.
+fn program_in_path(program: &OsStr, path_env: &OsStr) -> Result<OsString, SyncError> {
+    if program.is_empty() {
+        return err(
+            "an empty program name isn't a file to run; name an executable instead".to_string(),
+        );
+    }
+    #[cfg(unix)]
+    let slashed = {
+        use std::os::unix::ffi::OsStrExt as _;
+        program.as_bytes().contains(&b'/')
+    };
+    #[cfg(not(unix))]
+    let slashed = program.to_string_lossy().contains('/');
+    if slashed {
+        return Ok(program.to_os_string());
+    }
+    for directory in std::env::split_paths(path_env) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(resolved) = fs::canonicalize(directory.join(program)) {
+            if is_executable_file(&resolved) {
+                return Ok(resolved.into_os_string());
+            }
+        }
+    }
+    let program = program.to_string_lossy();
+    err(format!(
+        "{program} isn't in a nonempty PATH entry, so nothing here can name the file \
+         to run; install it or put its directory on PATH. The bare name isn't \
+         spawned instead, because an empty PATH entry would run the working \
+         directory's ./{program}"
+    ))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // X_OK for this process, not any execute bit, as in pid_namespace.
+        // SAFETY: `c_path` is a live NUL-terminated string.
+        path.is_file() && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// The `PATH` a backend resolves against: the one a test named, else the
+/// process's own, read per spawn so nothing has to mutate it under siblings.
+fn path_env(named: &Option<OsString>) -> OsString {
+    named
+        .clone()
+        .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default())
+}
+
+fn program(named: &Option<OsString>, name: &str) -> Result<OsString, SyncError> {
+    program_in_path(OsStr::new(name), &path_env(named))
 }
 
 /// How many times [`GitBranchBackend`] re-fetches + re-merges + re-pushes on a rejected push.
@@ -152,6 +233,7 @@ pub struct GitBranchBackend {
     subdir: String,
     retries: usize,
     before_push: Option<BeforePush>,
+    path_env: Option<OsString>,
 }
 
 impl GitBranchBackend {
@@ -169,6 +251,7 @@ impl GitBranchBackend {
             subdir: if sd.is_empty() { ".".to_string() } else { sd },
             retries: DEFAULT_GIT_RETRIES,
             before_push: None,
+            path_env: None,
         }
     }
 
@@ -189,7 +272,7 @@ impl GitBranchBackend {
     }
 
     fn git(&self, args: &[&str], cwd: &Path) -> Result<std::process::Output, SyncError> {
-        Command::new("git")
+        Command::new(program(&self.path_env, "git")?)
             .args(args)
             .current_dir(cwd)
             .output()
@@ -339,6 +422,7 @@ pub struct GitHubArtifactsBackend {
     name: String,
     repo: Option<String>,
     staging_dir: PathBuf,
+    path_env: Option<OsString>,
 }
 
 impl GitHubArtifactsBackend {
@@ -349,6 +433,7 @@ impl GitHubArtifactsBackend {
             name: name.into(),
             repo,
             staging_dir: PathBuf::from("."),
+            path_env: None,
         }
     }
 
@@ -373,7 +458,8 @@ impl SyncBackend for GitHubArtifactsBackend {
 
     fn download(&self, machine_id: &str, container_class: &str) -> Result<Summary, SyncError> {
         let repo = self.require_repo()?;
-        let listing = Command::new("gh")
+        let gh = program(&self.path_env, "gh")?;
+        let listing = Command::new(&gh)
             .args([
                 "api",
                 &format!("repos/{repo}/actions/artifacts"),
@@ -401,7 +487,7 @@ impl SyncBackend for GitHubArtifactsBackend {
         let work = unique_tmp_dir("dagrun-sync-gha-")?;
         let result = (|| {
             let zip_path = work.join("artifact.zip");
-            let zip = Command::new("gh")
+            let zip = Command::new(&gh)
                 .args([
                     "api",
                     &format!("repos/{repo}/actions/artifacts/{artifact_id}/zip"),
@@ -419,7 +505,7 @@ impl SyncBackend for GitHubArtifactsBackend {
             fs::write(&zip_path, &zip.stdout).map_err(|e| {
                 SyncError(format!("github-artifacts backend: write zip failed: {e}"))
             })?;
-            let unzip = Command::new("unzip")
+            let unzip = Command::new(program(&self.path_env, "unzip")?)
                 .args(["-o", "-q"])
                 .arg(&zip_path)
                 .arg("-d")
@@ -663,7 +749,7 @@ mod tests {
     }
 
     fn init_bare(path: &Path) -> String {
-        Command::new("git")
+        Command::new(program(&None, "git").unwrap())
             .args(["init", "--bare", "-q"])
             .arg(path)
             .output()
@@ -729,6 +815,80 @@ mod tests {
         let final_steps: std::collections::BTreeSet<String> =
             final_.buckets.keys().map(|(s, _, _)| s.clone()).collect();
         assert_eq!(final_steps.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_programs_never_come_from_an_empty_path_entry() {
+        // The artifacts backend handed a bare `gh` to a spawn, so an empty
+        // entry ran ./gh while Python's backend refused one. A recorder
+        // on PATH, an empty entry beside it, and a non-UTF-8 directory
+        // cover the spawns this module owns.
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = unique_dir("path");
+        let record = dir.join("record");
+        let fake = |path: &Path, body: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{body}",
+                    record.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        fake(&dir.join("tools/gh"), "printf '{\"artifacts\":[]}'\n");
+
+        let mut backend = GitHubArtifactsBackend::new("sum", Some("o/r".into()));
+        backend.path_env = Some(":/nope".into());
+        let why = backend.download(MID, CC).unwrap_err().0;
+        assert!(why.contains("gh isn't in a nonempty PATH"), "{why}");
+        assert!(!record.exists());
+        backend.path_env = Some(format!(":{}", dir.join("tools").display()).into());
+        assert_eq!(
+            summary::summary_stats(&backend.download(MID, CC).unwrap()).0,
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(&record).unwrap().trim(),
+            "api repos/o/r/actions/artifacts --paginate"
+        );
+
+        // Slash names stand, empty ones refuse, and a non-UTF-8 entry
+        // names its own file rather than the replacement-character decoy.
+        assert_eq!(
+            program_in_path(OsStr::new("./gh"), OsStr::new(":/nope")).unwrap(),
+            "./gh"
+        );
+        assert!(program_in_path(OsStr::new(""), OsStr::new("")).is_err());
+        let mut bad = dir.clone().into_os_string().into_vec();
+        bad.extend_from_slice(b"/bad-\xff");
+        let bad = PathBuf::from(OsString::from_vec(bad));
+        fake(&bad.join("git"), "");
+        fake(&dir.join("bad-\u{fffd}/git"), "");
+        let resolved = program_in_path(OsStr::new("git"), bad.as_os_str()).unwrap();
+        assert!(
+            resolved.as_bytes().ends_with(b"bad-\xff/git"),
+            "{resolved:?}"
+        );
+        // A relative entry counts from this process's directory, which
+        // tests share, so it's spelled from wherever this process stands.
+        let here = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for _ in here.components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(dir.join("tools").strip_prefix("/").unwrap());
+        assert_eq!(
+            program_in_path(OsStr::new("gh"), relative.as_os_str()).unwrap(),
+            fs::canonicalize(dir.join("tools/gh"))
+                .unwrap()
+                .into_os_string()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

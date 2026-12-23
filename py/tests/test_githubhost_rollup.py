@@ -637,3 +637,132 @@ def test_an_empty_path_entry_cant_supply_git_gh_or_bash(
     monkeypatch.setenv("PATH", f":{tools}")
     assert githubhost._run(["git"], cwd=str(tmp_path)).stdout.strip() == "tools-git"
     assert not ran.exists()
+
+
+def _recording_fake(path: Path, record: Path, label: str, body: str = "") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        f"open({str(record)!r}, 'a').write(json.dumps("
+        f"[{label!r}, os.getcwd(), *sys.argv[1:]]) + '\\n')\n" + body
+    )
+    path.chmod(0o755)
+    return path
+
+
+def test_the_wrapper_wraps_networked_calls_and_local_git_keeps_its_subcommand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # _net knows which calls it wrapped, so nothing downstream guesses
+    # from the wrapper's length. The Rust edition guessed and looked for
+    # `rev-parse` on PATH after every wrapped fetch; a rev-parse fake and
+    # a program-shaped wrapper argument keep both editions honest here.
+    record, stray = tmp_path / "record", tmp_path / "stray"
+    tools, clone = tmp_path / "tools", tmp_path / "clone"
+    clone.mkdir()
+    _recording_fake(
+        tools / "net", record, "net", "os.execv(sys.argv[2], sys.argv[2:])\n"
+    )
+    _recording_fake(
+        tools / "git", record, "git",
+        "print('a' * 40) if sys.argv[1] == 'rev-parse' else None\n",
+    )
+    _recording_fake(tools / "gh", record, "gh", "print('[]')\n")
+    _recording_fake(tools / "rev-parse", stray, "rev-parse")
+    _recording_fake(clone / "git", stray, "planted-git")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f":{tools}")
+    host = GitHubHost(git_dir=str(clone.resolve()), net_wrapper=["net", "git"], gh_cmd="gh")
+
+    assert host.prefetch_refs([("refs/heads/x", "refs/planner/x")]) == {
+        "refs/planner/x": "a" * 40
+    }
+    assert host.merge_tree("left", "right") == ()
+    assert host._run_gh(["pr", "list"]).stdout.strip() == "[]"
+
+    calls = [json.loads(line) for line in record.read_text().splitlines()]
+    git, gh = str((tools / "git").resolve()), str((tools / "gh").resolve())
+    # The wrapper's own "git" argument stands verbatim in front of the
+    # resolved program it wraps, for the fetch and for gh alike.
+    assert calls[0] == ["net", str(clone.resolve()), "git", git, "fetch", "--quiet",
+                        "--no-tags", "origin", "+refs/heads/x:refs/planner/x"]
+    assert calls[1] == ["git", str(clone.resolve()), "fetch", "--quiet", "--no-tags",
+                        "origin", "+refs/heads/x:refs/planner/x"]
+    # Local git never met the wrapper, and its subcommands are words.
+    assert calls[2] == ["git", str(clone.resolve()), "rev-parse", "refs/planner/x"]
+    assert calls[3] == ["git", str(clone.resolve()), "merge-tree", "--write-tree",
+                        "--name-only", "--messages", "left", "right"]
+    assert calls[4] == ["net", str(tmp_path.resolve()), "git", gh, "pr", "list"]
+    assert calls[5] == ["gh", str(tmp_path.resolve()), "pr", "list"]
+    assert not stray.exists()
+
+
+def test_relative_and_non_utf8_path_entries_name_one_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A relative entry counts from this process's directory, not from the
+    # clone the child runs in, so PATH=tools can't name one gh and a
+    # different git inside the clone. The decoy inside the clone and the
+    # replacement-character decoy are the two wrong files on offer.
+    import os
+
+    record, stray = tmp_path / "record", tmp_path / "stray"
+    clone = tmp_path / "clone"
+    _recording_fake(tmp_path / "tools" / "git", record, "tools-git",
+                    "print('tools-git')\n")
+    _recording_fake(clone / "tools" / "git", stray, "clone-git")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "tools")
+    out = githubhost._run(["git", "rev-parse", "HEAD"], cwd=str(clone))
+    assert out.stdout.strip() == "tools-git"
+    assert json.loads(record.read_text()) == [
+        "tools-git", str(clone.resolve()), "rev-parse", "HEAD"]
+    assert not stray.exists()
+
+    bad = tmp_path / os.fsdecode(b"bad-\xff")
+    _recording_fake(bad / "git", record, "bad-git", "print('bad-git')\n")
+    _recording_fake(tmp_path / "bad-\ufffd" / "git", stray, "decoy")
+    monkeypatch.setenv("PATH", str(bad))
+    assert githubhost._run(["git"], cwd=str(clone)).stdout.strip() == "bad-git"
+    assert not stray.exists()
+
+
+def test_priority_and_the_version_stamp_spawn_no_bare_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The rest of this planner's spawns: a wrapper and bash in front of
+    # the priority shell command, and the git --version asks for a commit.
+    # The shell command itself stays its author's, verbatim.
+    from pr_landing_planner import cli
+    from pr_landing_planner.priority import CommandPriority
+
+    record, stray = tmp_path / "record", tmp_path / "stray"
+    tools = tmp_path / "tools"
+    _recording_fake(
+        tools / "net", record, "net", "os.execv(sys.argv[2], sys.argv[2:])\n"
+    )
+    _recording_fake(tools / "bash", record, "bash", "print(7)\n")
+    _recording_fake(
+        tools / "git", record, "git",
+        "print('b' * 40) if 'rev-parse' in sys.argv else None\n",
+    )
+    _recording_fake(tmp_path / "git", stray, "planted")
+    _recording_fake(tmp_path / "bash", stray, "planted")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f":{tools}")
+    source = CommandPriority("gh pr list {pr}", wrapper=["net", "bash"])
+    assert source.priority(3, []) == 7
+    calls = [json.loads(line) for line in record.read_text().splitlines()]
+    assert calls[0] == ["net", str(tmp_path.resolve()), "bash",
+                        str((tools / "bash").resolve()), "-c", "gh pr list 3"]
+    assert calls[1] == ["bash", str(tmp_path.resolve()), "-c", "gh pr list 3"]
+
+    monkeypatch.setattr(sys, "argv", ["planner", "--version"])
+    monkeypatch.delenv("PLANNER_TEST_COMMIT", raising=False)
+    assert cli._build_commit("PLANNER_TEST_COMMIT") == "b" * 40
+    monkeypatch.setenv("PATH", ":/nope")
+    assert cli._build_commit("PLANNER_TEST_COMMIT") == "unknown"
+    source = CommandPriority("printf 1", wrapper=["net"])
+    assert source.priority(3, []) == source._default
+    assert "nonempty PATH" in (source.last_error or "")
+    assert not stray.exists()

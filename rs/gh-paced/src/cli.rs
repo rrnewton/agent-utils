@@ -54,15 +54,28 @@ nothing in the configured family, so a hostname, a repository in any spelling
 gh accepts, an api or positional URL, or a git credential request naming
 another host refuses first (exit 64), as does a target carrying a
 credential of its own on any host - userinfo beyond a plain safe user
-name, a credential parameter wherever one stands, an api field, JSON
-body or header naming one, or a value that's wholely a credential -
-since gh would otherwise hold a second real credential beside the
-proved one. Every --input is inspected (past 1 MiB refuses, binary
-uploads included), config's --host and a clone's git-flag values
-answer as targets or credentials, and a git credential request is
-read whole for get, store and erase alike, only a clean one replayed
-byte for byte. A token sent as data - checking one, a webhook secret,
-storing a password through git - can't run through the pacer. A
+name, a credential parameter wherever one stands, an api field or a
+typed @file or @- field's content, a JSON body or header naming one,
+or a value that's wholly a credential - since gh would otherwise hold
+a second real credential beside the proved one. Keys answer by their
+components, plurals, authentication, a verifier, ssh and deploy keys
+and a connection string included, while authenticated, keypath,
+pinned, private and client_id run; tokens=1 and a public deploy_key
+refuse all the same. JSON keeps every duplicate key, {\"token\":false}
+carries no material and runs, and a number can be a PIN. Every --input
+and field file is inspected on the snapshot (past 1 MiB refuses, binary
+uploads included, and one stdin read serves --input - and @- together).
+A field value keeps its prose, so a Markdown body and a GraphQL query
+file run, where raw --input text stays stricter than a JSON string on
+purpose, since that file is the request itself; a callback URL's
+userinfo and an XML <token> element refuse there, git@ excepted.
+Config's --host and a clone's git-flag values answer as targets or
+credentials, a bare secret@evil.example/o/r included, a homepage, TUF
+or OIDC flag meets the target credential reading, and a git credential
+request is read whole for get, store and erase alike, only a clean one
+replayed byte for byte. A token sent as data, in a file any more than
+inline - checking one, a webhook secret, storing a password through
+git - can't run through the pacer. A
 gist name counts as the host beside it, and a positional counts by the
 place it stands in, so a clone's directory or a skill path isn't a
 target, unless an empty word or a bare - uncounts the places, when
@@ -95,10 +108,15 @@ their percent escapes before the admin check or any record sees one.
 Every spawn drops GIT_* apart from a short exact allowlist for the
 index, prefix, discovery bounds, terminal prompting and commit
 identity, SSH_ASKPASS included in the drop, beside the certificate,
-TLS and keylog variables gh, git and the common stacks read (SSL_*,
-OPENSSL_*, CURL_*, GNUTLS_*, X509_*, SSLKEYLOGFILE, GODEBUG and the
-named CA bundles, the TLS-weakening switches and JVM or Node options
-beside them), GitHub token aliases, GH_DEBUG and its kin, which log
+TLS and keylog variables gh, git and the common stacks read (any name
+carrying an SSL or TLS component, OPENSSL_*, CURL_*, GNUTLS_*, X509_*,
+SSLKEYLOGFILE, GODEBUG and the named CA bundles, the TLS-weakening
+switches, JVM or Node options, the whole LD_/DYLD_ loader family and
+the shell and Python startup files beside them, so LD_LIBRARY_PATH and
+a named TLS version don't survive), GitHub token aliases by component
+meaning (GHCR_TOKEN, GITHUBTOKEN and MY_GITHUB_PAT included, GHOST and
+GITHUB_ACTIONS staying, and no generic *_TOKEN sweep), GH_DEBUG and
+its kin, which log
 headers, and the browser and pager programs (GH_BROWSER, BROWSER,
 GH_PAGER, PAGER, LESSOPEN). Apart from the configuration homes named
 next, no per-call variable can choose a transport, credential
@@ -199,7 +217,14 @@ PASS-THROUGH OPTIONS (before the required `--`)
                    default.
   --real-gh PATH   Absolute path of the real gh. Default: $GH_PACED_REAL_GH,
                    else /usr/bin/gh, else /usr/local/bin/gh. PATH is never
-                   searched, and a path that resolves to gh-paced is refused.
+                   searched here, although a resolver may hand over a
+                   canonical file it found there. Every candidate meets one
+                   judgment here, the wrappers' files included, since they
+                   exec gh-paced with this flag: gh-paced itself by device
+                   and inode, a hardlink included, or a readable script
+                   naming gh-paced anywhere, a comment included, refuses at
+                   78. A direct call skips a fixed location that fails for
+                   the next one; a directory or a missing file stays at 127.
   --admin-allow-file PATH
                    Host-local admin allowlist file. Default:
                    $GH_PACED_ADMIN_ALLOW_FILE, else
@@ -232,11 +257,22 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   Each method on the line is priced on each api endpoint, and the
   call takes the tightest bucket beside the largest cost, so a benign
   GraphQL query can't reprice a delete as a read in either order; only
-  GET and POST read GraphQL. Repeated priced flags all count, and a
+  GET and POST read GraphQL. The endpoint's own query string is part of
+  the call - decoded to a fixed point, & ; , ? and # all separating, a
+  fragment counted - so a mutation in the URL can't hide behind a benign
+  field, a query there alone is a READ, and ?private=true answers to an
+  admin entry's fields=. A method override refuses as a spelling in a
+  header, a field, a query or a body file, and --preview or -p has to
+  name a plain preview, a comma list of them allowed, its value redacted
+  whole. Repeated priced flags all count, and a
   later --paginate=false doesn't unprice pagination an earlier word
   asked for. A limit that can't be priced - zero, negative,
-  non-numeric, missing or huge - refuses at exit 64 on every read and
-  search, as a missing watch interval does.
+  non-numeric, missing or past Go's 64-bit int - refuses at exit 64 on
+  every read and search, as a missing watch interval does; the largest
+  limit gh can read prices instead, and admission answers 75. Inside a
+  shorthand group the arity tables say which letter took the rest, so
+  -lLTS, -aLinus, browse -bL0 and status -eL0/x run again, while a
+  separate value that looks like the flag keeps the superset reading.
   `gh api --paginate` costs 10 tokens, for writes too. A call costing more
   than its class's burst (for example a SEARCH --paginate, or a --limit that
   needs more pages than the burst) is refused at once (exit 75): one gh call
@@ -258,11 +294,13 @@ GITHUB PUSHBACK
   (webhooks, Actions permissions, rulesets, branch protection and collaborator
   changes, repository or organization settings) are refused before they reach
   GitHub (exit 64) unless GH_PACED_ALLOW_ADMIN_API=1 or the exact method, path
-  (and, when the entry names fields=, body fields) match the host-local admin
-  allowlist. Every method-and-endpoint reading meets that check, a
-  branch rename is a POST alone, and an admitted call keeps the price
+  (and, when the entry names fields=, every field the call sends, the endpoint's
+  query included, so an unlisted ?per_page=100 refuses) match the host-local
+  admin allowlist. Every method-and-endpoint reading meets that check, a
+  branch rename is a POST alone, only a DELETE naming exactly one collaborator
+  is somebody removing themselves, and an admitted call keeps the price
   it was classified at. It prints one GH-PACED ADMIN-ALLOW line and is
-  recorded in the audit log.
+  recorded in the audit log once the body and content checks pass.
 
 ENVIRONMENT
   GH_PACED_ACCOUNT           default for --account
@@ -280,7 +318,8 @@ ENVIRONMENT
   GH_CONFIG_DIR              chooses gh's config, aliases included, for
                              gh-paced and gh alike; a standing
                              configuration the caller owns, like HOME
-  GH_PACED_REAL_GH           default for --real-gh
+  GH_PACED_REAL_GH           default for --real-gh, an absolute path here; a
+                             resolver resolves a bare value first
   GH_PACED_MAX_WAIT          longest total sleep before refusing, seconds
                              (default 900); a longer wait exits 75
   GH_PACED_GIT_MAX_WAIT      longest total wait for a GIT_CREDENTIAL call,
@@ -340,12 +379,15 @@ EXIT STATUS
       command, or a target
       naming another host or account than the configured one, or
       carrying a credential of its own; a limit that can't be priced,
-      a missing interval, or an --input past the inspection bound)
+      a missing interval, a method override, a --preview or -p value
+      that isn't a plain name, or an --input or field file past the
+      inspection bound)
   70  internal error: pacing state cannot be read or written, or its lock was
       not obtained within GH_PACED_LOCK_WAIT (within what is left of
       GH_PACED_GIT_MAX_WAIT for GIT_CREDENTIAL)
-  78  configuration error, a non-UTF-8 $XDG_STATE_HOME included, and
-      no usable stored login for the
+  78  configuration error, a non-UTF-8 $XDG_STATE_HOME and a real gh
+      that's gh-paced itself or a script that might wrap it included,
+      and no usable stored login for the
       configured account on the configured host (a GIT_CREDENTIAL call then
       also prints `quit=1`, as it does for every failure before gh starts)
   127 the real gh cannot be found or run
@@ -416,8 +458,10 @@ expands them; the expansion is shown on an `alias:` line (an `alias` key with
 --json). REFUSED shows only the refusals decided from the command line, the
 configuration and gh's aliases: a watch without GH_PACED_ALLOW_WATCH=1, an
 unreadable or too-short --interval on a watch, a limit that can't be
-priced on a read or search, an alias gh-paced cannot
-resolve, a gh api endpoint that needs admin rights, a shared-state auth or
+priced on a read or search, a method override or a
+--preview or -p value that isn't a plain name on the line, an alias
+gh-paced cannot resolve, a gh api endpoint that needs admin rights,
+its query string counted among an entry's fields, a shared-state auth or
 identity config command (`config get oauth_token` included), a flag
 gh-paced doesn't recognise before the command is complete, cobra's
 __complete and __completeNoDesc, a malformed git-credential operation,
@@ -711,19 +755,89 @@ fn hostname_from(opt: Option<String>) -> Result<String, (i32, String)> {
         .unwrap_or_else(|| crate::identity::DEFAULT_HOSTNAME.to_string()))
 }
 
+/// Whether two paths name one file, by device and inode. Canonical
+/// path equality catches a symlink chain and misses a hardlink, and
+/// a hardlink to gh-paced handed back as the real gh would pace the
+/// pacer.
+fn same_file(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(one), Ok(other)) => (one.dev(), one.ino()) == (other.dev(), other.ino()),
+        _ => false,
+    }
+}
+
+/// Whether a readable script names gh-paced anywhere, comments
+/// included — the resolvers' broad "don't wrap this again" reading,
+/// in the one place every route passes through.
+///
+/// Wrapping an unmarked custom wrapper proves one account outside
+/// and lets the inner wrapper drop those tokens and prove whatever
+/// account it hard-codes, so the scan streams the whole script with
+/// enough overlap that a mention straddling a chunk boundary still
+/// counts, and a read that fails partway counts too, since the
+/// unread rest could name anything. A file nobody can read proves
+/// neither thing: execute-only is how a real binary can stand, while
+/// a script in that state can't even be run by its interpreter. The
+/// cost is plain, and it lands on tests first: a fake or a shim
+/// script that merely mentions gh-paced in a comment now refuses as
+/// the real gh, so the fakes in this tree don't.
+fn might_wrap_gh_paced(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut tail: Vec<u8> = Vec::new();
+    let mut first = true;
+    loop {
+        let mut chunk = [0u8; 8192];
+        let read = match file.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => n,
+            Err(_) => return !first,
+        };
+        if first {
+            if !chunk[..read].starts_with(b"#!") {
+                return false;
+            }
+            first = false;
+        }
+        let mut data = std::mem::take(&mut tail);
+        data.extend_from_slice(&chunk[..read]);
+        if data.windows(8).any(|w| w == b"gh-paced") {
+            return true;
+        }
+        let keep = data.len().min(7);
+        tail = data[data.len() - keep..].to_vec();
+    }
+}
+
 /// Resolve the real gh from an explicit option, the environment, then the fixed locations.
+///
+/// Every candidate meets the same judgement here, because this is
+/// the choke point: `gh-team` and the wrappers the guides print all
+/// exec gh-paced with `--real-gh`, a direct caller names one or
+/// takes a fixed location, and no route runs gh without passing
+/// through this function. The judgement used to live only in the
+/// tools' resolvers, so a configured hardlink to the pacer (canonical
+/// paths differ) and a script naming another account both ran on
+/// direct and `gh-team` routes while the guide claimed otherwise. A
+/// configured file that fails refuses by name, since somebody named
+/// it outright; a fixed location that fails is skipped for the next
+/// one, as a PATH candidate is.
 pub fn resolve_real_gh(
     opt: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
     self_exe: Option<&Path>,
 ) -> Result<PathBuf, (i32, String)> {
+    let judged =
+        |path: &Path| !self_exe.is_some_and(|me| same_file(path, me)) && !might_wrap_gh_paced(path);
     let chosen: Option<(PathBuf, &str)> = match opt {
         Some(p) => Some((PathBuf::from(p), "--real-gh")),
         None => env("GH_PACED_REAL_GH")
             .filter(|p| !p.is_empty())
             .map(|p| (PathBuf::from(p), "GH_PACED_REAL_GH")),
     };
-    let path = match chosen {
+    match chosen {
         Some((p, source)) => {
             if !p.is_absolute() {
                 return Err((
@@ -743,40 +857,47 @@ pub fn resolve_real_gh(
                     ),
                 ));
             }
-            p
-        }
-        None => match DEFAULT_REAL_GH
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-        {
-            Some(p) => p,
-            None => {
+            if !judged(&p) {
                 return Err((
+                    EXIT_CONFIG,
+                    format!(
+                        "{source} {} is gh-paced itself or a script that might wrap it (a \
+                         hardlink counts, since identity is device and inode), and pacing a \
+                         wrapper again proves one account outside while the inner one proves \
+                         another; point it at the real GitHub CLI",
+                        crate::identity::strip_credentials(&p.display().to_string())
+                    ),
+                ));
+            }
+            Ok(p)
+        }
+        None => {
+            let files: Vec<PathBuf> = DEFAULT_REAL_GH
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect();
+            if let Some(p) = files.iter().find(|p| judged(p)) {
+                return Ok(p.clone());
+            }
+            if files.is_empty() {
+                Err((
                     EXIT_NO_GH,
                     format!(
                         "no real gh found at {}; pass --real-gh PATH",
                         DEFAULT_REAL_GH.join(" or ")
                     ),
                 ))
+            } else {
+                Err((
+                    EXIT_CONFIG,
+                    "the gh in the fixed locations is gh-paced itself or a script that might \
+                     wrap it, so nothing there is the real GitHub CLI; pass --real-gh PATH"
+                        .to_string(),
+                ))
             }
-        },
-    };
-    if let (Ok(real), Some(me)) = (
-        path.canonicalize(),
-        self_exe.and_then(|p| p.canonicalize().ok()),
-    ) {
-        if real == me {
-            return Err((
-                EXIT_CONFIG,
-                format!(
-                    "real gh {} is gh-paced itself; refusing to recurse",
-                    path.display()
-                ),
-            ));
         }
     }
-    Ok(path)
 }
 
 fn short_host() -> String {
@@ -1007,6 +1128,7 @@ fn paced_outcome(
         stderr_deadline: None,
         gh_started: false,
         credential_started: None,
+        on_lock_contended: None,
     };
     let outcome = w.run(gh_args);
     *credential |= w.credential_started.is_some();

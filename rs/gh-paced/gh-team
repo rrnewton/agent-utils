@@ -174,7 +174,10 @@ if [[ -z "$real_gh" || ! -f "$real_gh" || ! -x "$real_gh" ]]; then
     exit 127
 fi
 # -ef compares device and inode, so a hardlink to this wrapper refuses the
-# way a symlink chain already did.
+# way a symlink chain already did. Judging the real gh against gh-paced isn't
+# this script's work: it execs gh-paced with --real-gh below, where the one
+# judgment every route meets refuses a hardlink to the pacer or a readable
+# script that might wrap it, a comment naming gh-paced included.
 if [[ "$real_gh" -ef "$self" ]]; then
     say "GH_PACED_REAL_GH resolves to this wrapper; refusing to recurse"
     exit 78

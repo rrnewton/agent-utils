@@ -9,6 +9,13 @@ use std::process::{Command, Output, Stdio};
 
 const PACED: &str = env!("CARGO_BIN_EXE_gh-paced");
 
+/// The PATH a test child sees beside the team's own bin.
+/// `GH_PACED_TEST_PATH` lets a hermetic run point at coreutils with
+/// no `gh` in them at all.
+fn test_path() -> String {
+    std::env::var("GH_PACED_TEST_PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
+}
+
 /// A fake real gh: the pacer's local identity read for team-account prints a stored token, on
 /// github.com or on a tenant, and only when no ambient token variable is present; any other call
 /// logs its arguments, hosts, and token.
@@ -66,7 +73,7 @@ impl Team {
             .env_clear()
             .env(
                 "PATH",
-                format!("{}:/usr/bin:/bin", self.dir.join("bin").display()),
+                format!("{}:{}", self.dir.join("bin").display(), test_path()),
             )
             .env("HOME", self.dir.join("home"))
             .env("GH_PACED", PACED)
@@ -536,7 +543,7 @@ fn an_empty_path_entry_cant_supply_readlink() {
         &["pr", "view", "5"],
         &[
             ("GH_PACED_ACCOUNT", "team-account"),
-            ("PATH", ":/usr/bin:/bin"),
+            ("PATH", &format!(":{}", test_path())),
         ],
         Some(&work),
     );
@@ -549,4 +556,51 @@ fn an_empty_path_entry_cant_supply_readlink() {
         "{}",
         team.log()
     );
+}
+
+/// The wrapper execs gh-paced, and gh-paced judges the real gh it
+/// was handed, so neither a hardlink to the pacer nor a script that
+/// proves another account inside runs through the team route.
+#[test]
+fn a_configured_real_gh_is_judged_through_the_team_route() {
+    let team = Team::new("real-gh-judged");
+    let hardlink = team.dir.join("hardlinked-pacer");
+    std::fs::hard_link(PACED, &hardlink).unwrap();
+    let script = team.dir.join("wrapper-gh");
+    std::fs::write(
+        &script,
+        "#!/bin/bash\nexec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for candidate in [&hardlink, &script] {
+        let output = team.run(
+            &["pr", "view", "5"],
+            &[
+                ("GH_PACED_ACCOUNT", "team-account"),
+                ("GH_PACED_REAL_GH", candidate.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(78),
+            "{candidate:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("might wrap it"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    assert_eq!(team.log(), "");
+    // The loosening an earlier round earned and didn't name: the
+    // wrapper needs nothing from PATH, so a PATH that holds nothing
+    // still runs the fake it was configured with.
+    let output = team.run(
+        &["pr", "view", "5"],
+        &[("GH_PACED_ACCOUNT", "team-account"), ("PATH", "/nope")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(team.log().contains("call pr view 5"), "{}", team.log());
 }

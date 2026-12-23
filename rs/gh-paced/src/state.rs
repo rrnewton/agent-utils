@@ -274,6 +274,21 @@ pub fn lock_within_noting_until(
     wait_secs: f64,
     left: &dyn Fn() -> f64,
 ) -> Result<(LockGuard, bool), String> {
+    lock_within_noting_until_observed(paths, wait_secs, left, None)
+}
+
+/// [`lock_within_noting_until`], also telling `on_contended` the wait
+/// being offered the first time another process turns out to hold
+/// the lock. A test can then assert the number the code computed,
+/// and release its holder in answer, instead of reading the wait
+/// back out of a refusal message or letting a real-time delay race
+/// the call to the lock.
+pub(crate) fn lock_within_noting_until_observed(
+    paths: &Paths,
+    wait_secs: f64,
+    left: &dyn Fn() -> f64,
+    on_contended: Option<&(dyn Fn(f64) + Sync)>,
+) -> Result<(LockGuard, bool), String> {
     ensure_dir(&paths.dir)?;
     let file = OpenOptions::new()
         .read(true)
@@ -301,6 +316,11 @@ pub fn lock_within_noting_until(
         match err.raw_os_error() {
             Some(libc::EINTR) => continue,
             Some(libc::EWOULDBLOCK) => {
+                if !contended {
+                    if let Some(observe) = on_contended {
+                        observe(wait);
+                    }
+                }
                 contended = true;
                 let left = deadline
                     .saturating_duration_since(std::time::Instant::now())

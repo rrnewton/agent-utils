@@ -5,11 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.29.0] - 2026-12-23
+
+### Changed
+
+- Breaking, as a minor below 1.0: Rust dagrun's sync backends resolve the programs they spawn, and a relative `PATH` entry changes meaning there. The artifacts backend's `gh` and `unzip` and the `git:` backend's `git` each name the canonical first executable in a nonempty entry or refuse by name, an unset `PATH` counting as an empty one and executability judged for this user, so an empty entry can't run the working directory's copy and a non-UTF-8 entry survives as bytes. A relative entry counts from dagrun's own directory rather than from the fresh checkout the git child runs in, which is this round's own break rather than a correction to an earlier one: an entry that used to find `git` beside the checkout now finds whatever stands beside the process, or nothing. This edition still resolves no identity and reads no account or host at all, so `x.example:8443:` refuses in a `gh-team` it finds, not in dagrun, and the ambient variables travel to that wrapper as spelled. A backend that can't resolve its program degrades, a download planning from the local store and an upload warning, so dagrun's run exit stays whatever the steps earned. Dagrun outside sync still spawns bare names — a perf stamp, `getconf`, the scheduler's `bash` and their kin — and only the first word of a configured command is anyone's to resolve, so a step's shell command searches `PATH` on its own terms. Dagrun's copy of the shared Python resolver moves beside it: a bare `$AGENT_UTILS_GH` first word and a bare `$GH_PACED_REAL_GH` resolve in a nonempty entry or refuse by name, an empty command refuses, and a bare real gh therefore works through the resolver where the word used to travel on to gh-paced's absolute-path refusal. Python's `git:` backend still spawns bare `git`, so the empty-entry claim isn't tree-wide in either edition (#3381 gh-identity).
+
 ## [0.28.0] - 2026-12-23
 
 ### Changed
 
-- Breaking, as a minor below 1.0: dagrun's copy of the shared resolver makes the same two judgments gh-paced already made, which is the only dagrun code this round changes. A trailing colon goes only when it's an empty port, so `x.example:8443:` is invalid here rather than coming back unnormalized, and a configured `$GH_PACED_REAL_GH` that hardlinks gh-paced or might wrap it refuses by name instead of being skipped for another file. The backend degrades on that resolver error as it does on the others, so dagrun's run exit doesn't move. The Rust edition still doesn't resolve, and its version moves only to keep the editions agreeing (#3381 gh-identity).
+- Breaking, as a minor below 1.0: dagrun's copy of the shared resolver makes the same two judgments gh-paced already made, which is the only dagrun code this round changes. A trailing colon goes only when it's an empty port, so `x.example:8443:` is invalid on the configured Python resolver route rather than coming back unnormalized — Rust dagrun reads no host, and the override and no-account routes don't either — and a configured `$GH_PACED_REAL_GH` that hardlinks gh-paced or might wrap it refuses by name instead of being skipped for another file. The backend degrades on that resolver error as it does on the others, so dagrun's run exit doesn't move. The Rust edition still doesn't resolve, and its version moves only to keep the editions agreeing (#3381 gh-identity).
 
 ## [0.27.0] - 2026-12-23
 

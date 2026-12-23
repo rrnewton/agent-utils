@@ -1211,8 +1211,21 @@ fn short_group_value(group: &str, target: char) -> GroupValue<'_> {
 /// flag therefore keeps its occurrence whatever stands there — missing, empty, or a
 /// word the superset scan may have taken from another flag's value — and the caller
 /// that can't price one of them refuses rather than guessing which reading gh took.
-/// The scan itself is the same superset, for the same reason.
+///
+/// Inside a shorthand group the scan isn't a superset any more,
+/// because the guard's arity tables know which letters take a value
+/// on this command and pflag gives such a letter the rest of the
+/// token. Scanning on past one refused ordinary lines whose attached
+/// value began with `L`: `pr list -lLTS` is a label, `issue list
+/// -aLinus` an assignee, `run list -bLTS` and `browse -bL0` branches,
+/// `status -eL0/x` an exclusion and `codespace ports -cL0` a
+/// codespace, and none of them carries a limit. An unknown letter
+/// still doesn't stop the scan, since nobody can say whether it took
+/// the rest, and a token standing as another flag's separate value
+/// is still examined in its own right, which is where the superset
+/// bargain above still earns its keep.
 fn priced_flag_values<'a>(
+    c: &Classification,
     rest: &'a [String],
     short: Option<char>,
     long: &str,
@@ -1246,7 +1259,7 @@ fn priced_flag_values<'a>(
                 });
                 break;
             }
-            if ch == '=' || ch == 'R' {
+            if ch == '=' || crate::guard::short_takes_value(c, ch) {
                 break;
             }
         }
@@ -1636,7 +1649,13 @@ fn parse_go_int(value: &str) -> Option<i128> {
         return None;
     }
     let n = i128::from_str_radix(&body, radix).ok()?;
-    Some(if negative { -n } else { n })
+    let n = if negative { -n } else { n };
+    // pflag parses an integer flag as Go's 64-bit int, so a number
+    // past that range is one gh itself can't read. Pricing it at the
+    // cap instead made a huge limit answer the budget refusal (75)
+    // where the guide promises the usage refusal (64) every other
+    // unreadable limit gets.
+    i64::try_from(n).ok().map(i128::from)
 }
 
 /// Parse a watch `--interval` value the way gh must read it to sleep for that many seconds.
@@ -2273,7 +2292,7 @@ fn fail_safe(family: &str, sub: Option<String>, command: String, why: &str) -> C
 /// spelled `-dL` refuses for the same reason a label spelled `-L50001` always cost 501:
 /// writing the text with `=` (`--label=-dL`) keeps it one word.
 fn apply_limit_cost(c: &mut Classification, rest: &[String]) {
-    let values = priced_flag_values(rest, Some('L'), "--limit");
+    let values = priced_flag_values(c, rest, Some('L'), "--limit");
     if values.is_empty() {
         return;
     }
@@ -2348,7 +2367,7 @@ fn apply_watch(c: &mut Classification, rest: &[String], cfg: &Config) {
     // Every `--interval` occurrence must be one gh sleeps for, a flag with no value
     // included, so a single non-positive or unreadable one anywhere is refused and the
     // smallest valid value sets the pace.
-    let values = priced_flag_values(rest, Some('i'), "--interval");
+    let values = priced_flag_values(c, rest, Some('i'), "--interval");
     if values.iter().any(|v| v.and_then(parse_interval).is_none()) {
         // The value itself stays out: a refusal is audited, and an
         // interval nobody can parse may be a credential somebody
@@ -2879,6 +2898,10 @@ pub struct ApiArgs {
     pub include: bool,
     /// Positional arguments. Every one of them is an endpoint to the classifier.
     pub positionals: Vec<String>,
+    /// Every `--preview` value, in order. Gh turns one into an
+    /// `Accept` header, so it has to be a plain preview name before
+    /// anything can judge the line.
+    pub previews: Vec<String>,
     /// First flag the parser did not recognise.
     pub unknown: Option<String>,
 }
@@ -2974,6 +2997,7 @@ fn api_store(a: &mut ApiArgs, name: &str, value: String) {
             a.inputs.push(value);
         }
         "H" | "header" => a.headers.push(value),
+        "p" | "preview" => a.previews.push(value),
         "hostname" => a.hostnames.push(value),
         _ => {}
     }
@@ -3131,6 +3155,37 @@ fn read_small(path: &str) -> Option<String> {
     Some(buf)
 }
 
+/// The parameters an endpoint's query or fragment carries, decoded
+/// to a fixed point before anything splits them, so an escaped
+/// separator can't hide a parameter from pricing or from an admin
+/// entry's `fields=`. Commas and semicolons separate beside `&`, for
+/// the reason the credential scan reads them that way: a front end
+/// that treats one as a separator is exactly the habit the wrapper
+/// won't lean on. A fragment counts too, although gh presumably
+/// doesn't send one, because nobody here has confirmed that.
+/// Nesting past the decoding bound answers no parameters at all,
+/// since the credential check has already refused that spelling.
+pub(crate) fn endpoint_parameters(endpoint: &str) -> Vec<(String, String)> {
+    let Some(decoded) = crate::identity::percent_decoded(endpoint) else {
+        return Vec::new();
+    };
+    let Some(at) = decoded.find(['?', '#']) else {
+        return Vec::new();
+    };
+    decoded[at + 1..]
+        .split(['&', ';', ',', '?', '#'])
+        .filter(|piece| !piece.is_empty())
+        .map(|piece| {
+            let (key, value) = piece.split_once('=').unwrap_or((piece, ""));
+            (
+                key.trim().replace('+', " ").trim().to_string(),
+                value.replace('+', " "),
+            )
+        })
+        .filter(|(key, _)| !key.is_empty())
+        .collect()
+}
+
 /// Every GraphQL document a `gh api graphql` call may send, or `None` when any part of the
 /// request body cannot be inspected without consuming stdin.
 ///
@@ -3140,13 +3195,15 @@ fn read_small(path: &str) -> Option<String> {
 ///
 /// - every `-f/-F query=...` value (a typed `@file` is read; `@-` is uninspectable);
 /// - a key such as `query[...]`, which gh nests into an object, is uninspectable;
+/// - every `query=` in an endpoint's own query string, which is a document
+///   candidate like a field is;
 /// - every `--input FILE`, which must be a JSON object with a string `query`; its raw text
 ///   is also returned so the word `mutation` anywhere in it (a second operation, an
 ///   escaped name) counts. The parser once kept only the last file, so a query standing
 ///   after a mutation or after stdin priced the whole call;
 /// - `--input -` is uninspectable, and so is an empty or blank query wherever it stands,
 ///   since there's nothing in it to vouch for a read.
-fn graphql_documents(a: &ApiArgs) -> Option<Vec<String>> {
+fn graphql_documents(a: &ApiArgs, endpoints: &[&String]) -> Option<Vec<String>> {
     let mut docs = Vec::new();
     fn push_query(docs: &mut Vec<String>, query: String) -> Option<()> {
         if query.trim().is_empty() {
@@ -3175,14 +3232,46 @@ fn graphql_documents(a: &ApiArgs) -> Option<Vec<String>> {
             return None;
         }
     }
+    // The endpoint's own query is a document candidate like a field
+    // is. Collecting documents from fields and inputs alone priced
+    // `api -X GET 'graphql?query=mutation{x}' -f 'query=query{x}'`
+    // as a read, because the benign field was the only document
+    // anyone read; whether GitHub honours the URL copy beside a
+    // field is inference, and the rule here is not to lean on the
+    // front end rejecting it.
+    for endpoint in endpoints {
+        for (key, value) in endpoint_parameters(endpoint) {
+            if key == "query" {
+                push_query(&mut docs, value)?;
+            } else if key.starts_with("query[") {
+                return None;
+            }
+        }
+    }
     for input in a.all_inputs() {
         if input == "-" {
             return None;
         }
         let text = read_small(input)?;
-        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let query = value.as_object()?.get("query")?.as_str()?.to_string();
-        push_query(&mut docs, query)?;
+        // Every `query` occurrence, since a duplicate key's first
+        // copy can hold the mutation the last one hides.
+        let crate::identity::Json::Object(pairs) = crate::identity::Json::parse(text.as_bytes())?
+        else {
+            return None;
+        };
+        let mut found = false;
+        for (key, held) in &pairs {
+            if key == "query" {
+                let crate::identity::Json::String(query) = held else {
+                    return None;
+                };
+                push_query(&mut docs, query.clone())?;
+                found = true;
+            }
+        }
+        if !found {
+            return None;
+        }
         docs.push(text);
     }
     Some(docs)
@@ -3237,8 +3326,8 @@ enum GraphqlBody {
     Uninspectable,
 }
 
-fn graphql_body(a: &ApiArgs) -> GraphqlBody {
-    match graphql_documents(a) {
+fn graphql_body(a: &ApiArgs, endpoints: &[&String]) -> GraphqlBody {
+    match graphql_documents(a, endpoints) {
         Some(docs) if docs.is_empty() => GraphqlBody::NoQuery,
         Some(docs) if docs.iter().all(|d| !contains_word(d, "mutation")) => GraphqlBody::Query,
         Some(_) => GraphqlBody::Mutation,
@@ -3453,7 +3542,7 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
         endpoints.iter().map(|e| Some(*e)).collect()
     };
     let body = if endpoints.iter().any(|e| is_graphql(e)) {
-        graphql_body(&a)
+        graphql_body(&a, &endpoints)
     } else {
         GraphqlBody::NoQuery
     };
@@ -3501,14 +3590,84 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
         include: a.include,
     });
     charge_pagination(&mut c, paginate, cfg);
+    // A method override isn't a reading anyone can price, and a
+    // preview name that isn't plain isn't a header anyone can judge.
+    // `X-HTTP-Method-Override: DELETE` and `_method=DELETE` left a
+    // GraphQL POST at READ and kept the branch-rename exemption,
+    // because the classifier priced the method it could see and
+    // ignored the one asking to replace it; whether GitHub honours
+    // either spelling is unverified, so the spellings refuse, in a
+    // header, a field, an endpoint's query or a body file alike.
+    // `--preview` reached no structure at all before this: gh turns
+    // it into an `Accept` header (inference — nobody here ran real
+    // gh), so a value carrying a newline, a credential or header
+    // punctuation can't be shown to be a preview name.
+    let header_name = |header: &str| {
+        let header = header.trim();
+        let cut = header.find([':', '=', ' ', '\t']).unwrap_or(header.len());
+        header[..cut].trim().to_string()
+    };
+    let override_on_line = a
+        .headers
+        .iter()
+        .any(|h| crate::identity::method_override_header(&header_name(h)))
+        || a.raw_fields
+            .iter()
+            .chain(a.typed_fields.iter())
+            .any(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair.as_str(), ""));
+                !value.trim().is_empty()
+                    && crate::identity::method_override_key(key.trim_start_matches('-'))
+            })
+        || endpoints.iter().any(|endpoint| {
+            endpoint_parameters(endpoint).iter().any(|(key, value)| {
+                !value.trim().is_empty() && crate::identity::method_override_key(key)
+            })
+        });
+    if override_on_line {
+        c.refusal = Some(format!(
+            "{} carries a method override, and gh-paced can't price a call whose method \
+             another part of the line asks the server to replace; spell the method with \
+             `-X` instead",
+            c.command
+        ));
+        return c;
+    }
+    let plain_preview = |value: &str| {
+        !value.is_empty()
+            && value.split(',').all(|name| {
+                let name = name.trim();
+                !name.is_empty()
+                    && name.len() <= 64
+                    && name
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphanumeric())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    && !crate::identity::credential_key(name)
+            })
+    };
+    if a.previews.iter().any(|value| !plain_preview(value)) {
+        c.refusal = Some(format!(
+            "{} has a --preview value that isn't a plain preview name, and gh turns that \
+             value into a header, so gh-paced won't hand over one it can't read; pass a \
+             name like `--preview inertia`",
+            c.command
+        ));
+        return c;
+    }
     if !cfg.allow_admin_api {
         // Every reading, so an allowlisted call can't cover an admin endpoint standing
         // behind it, and an entry for one method can't cover another method beside it.
         // Pagination doesn't widen an entry either: it prices the call the entry admits,
         // and that price is already above the default write burst.
-        let fields = crate::admin_allow::extract_fields(&a);
         let mut admitted: Vec<(&str, &String, crate::admin_allow::AdminAllow)> = Vec::new();
         'readings: for endpoint in &endpoints {
+            // Per reading, since the endpoint's own query is part of
+            // what that reading sends.
+            let fields = crate::admin_allow::extract_fields_for(&a, Some(endpoint));
             for method in &methods {
                 let Some(what) = admin_only(method, endpoint) else {
                     continue;
@@ -3624,7 +3783,13 @@ pub fn admin_only(method: &str, endpoint: &str) -> Option<&'static str> {
         {
             Some("a change to branch protection")
         }
-        ["repos", _, _, "collaborators", ..] if write && method != "DELETE" => {
+        // Anyone may remove themselves, so a DELETE naming exactly
+        // one collaborator stays exempt. The prefix reading covered
+        // `collaborators/u/permission` and a DELETE on the collection
+        // itself, neither of which is somebody leaving.
+        ["repos", _, _, "collaborators", rest @ ..]
+            if write && !(method == "DELETE" && rest.len() == 1) =>
+        {
             Some("a change to the repository's collaborators")
         }
         ["orgs", _] if write => Some("the organization's settings"),
@@ -6069,5 +6234,174 @@ mod tests {
         let p = auth(&["auth", "status", "--hostname=", "--"], "status");
         assert_eq!(p.flags_end, 1);
         assert_eq!(p.value_spans("hostname"), [(0, 1, String::new(), None)]);
+    }
+    /// An endpoint's query is part of the call: a mutation there
+    /// prices as a write beside a benign field, `private=true` there
+    /// answers to an admin entry's `fields=`, and an override or a
+    /// preview name nobody can read refuses the line.
+    #[test]
+    fn an_endpoint_query_answers_for_pricing_and_admin_fields() {
+        for args in [
+            &[
+                "api",
+                "-X",
+                "GET",
+                "graphql?query=mutation{x}",
+                "-f",
+                "query=query{x}",
+            ][..],
+            &["api", "-X", "GET", "graphql?query=mutation%7Bx%7D"][..],
+            &["api", "graphql?x=1;query=mutation{x}"][..],
+            &["api", "graphql#query=mutation{x}"][..],
+            &[
+                "api",
+                "-X",
+                "GET",
+                "https://api.github.com/graphql?query=mutation{x}",
+            ][..],
+            &[
+                "api",
+                "-X",
+                "GET",
+                "graphql",
+                "repos/o/r?query=mutation{x}",
+                "-f",
+                "query=query{x}",
+            ][..],
+            &["api", "-X", "GET", "graphql?query="][..],
+            &["api", "-X", "GET", "graphql?query[x]=mutation{x}"][..],
+        ] {
+            let c = cls_argv(args);
+            assert_eq!(c.class, Class::Write, "{args:?}: {c:?}");
+        }
+        // A query in the URL alone is a document too, so the read gh
+        // would make isn't charged as a write for want of a field.
+        let c = cls_argv(&["api", "-X", "GET", "graphql?query=query{x}"]);
+        assert_eq!((c.class, c.cost), (Class::Read, 1), "{c:?}");
+        let cfg = cfg_allow("PATCH repos/o/r fields=default_branch\n");
+        for line in [
+            "api -X PATCH repos/o/r?private=true -f default_branch=main",
+            "api -X PATCH repos/o/r?private%3Dtrue -f default_branch=main",
+            "api -X PATCH repos/o/r?x=1;private=true -f default_branch=main",
+            "api -X PATCH repos/o/r#private=true -f default_branch=main",
+            "api -X PATCH repos/o/r?nested[private]=true -f default_branch=main",
+        ] {
+            let c = cls_allow(line, &cfg);
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+            assert!(c.admin_allow.is_none(), "{line:?}");
+        }
+        // The query answers per reading: a parameter on the ordinary
+        // endpoint beside it doesn't sink the admitted one.
+        let c = cls_allow(
+            "api -X PATCH repos/o/r user?private=true -f default_branch=main",
+            &cfg,
+        );
+        assert!(c.refusal.is_none(), "{c:?}");
+        // Method overrides refuse as spellings, wherever they stand
+        // on the line, and a rename doesn't keep its exemption
+        // beside one.
+        for args in [
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=query{x}",
+                "-H",
+                "X-HTTP-Method-Override: DELETE",
+            ][..],
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=query{x}",
+                "-H",
+                "x-http-method: DELETE",
+            ][..],
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=query{x}",
+                "-f",
+                "_method=DELETE",
+            ][..],
+            &["api", "graphql?_method=DELETE", "-f", "query=query{x}"][..],
+            &[
+                "api",
+                "-X",
+                "POST",
+                "repos/o/r/branches/protection/rename?_method=DELETE",
+                "-f",
+                "new_name=x",
+            ][..],
+            &["api", "user", "--preview", "inertia\r\nAuthorization: x"][..],
+            &["api", "user", "--preview="][..],
+            &["api", "user", "--preview", "a b"][..],
+            &["api", "user", "--preview", "token"][..],
+            &["api", "user", "-p", "a b"][..],
+            &["api", "user", "-pSYNTHSECRET\\nX: y"][..],
+        ] {
+            let c = cls_argv(args);
+            assert!(c.refusal.is_some(), "{args:?}: {c:?}");
+            assert!(c.admin_allow.is_none(), "{args:?}");
+        }
+        for args in [
+            &["api", "user", "--preview", "inertia"][..],
+            &["api", "user", "--preview=inertia-preview,nebula"][..],
+            &["api", "user", "-H", "Accept: application/vnd.github+json"][..],
+            &["api", "-X", "DELETE", "repos/o/r/collaborators/me"][..],
+        ] {
+            assert!(cls_argv(args).refusal.is_none(), "{args:?}");
+        }
+        // The collaborator exemption names exactly one segment.
+        for line in [
+            "api -X DELETE repos/o/r/collaborators/u/permission",
+            "api -X DELETE repos/o/r/collaborators",
+            "api -X DELETE repos/o/r/collaborators/u/extra/deep",
+        ] {
+            assert!(cls(line).refusal.is_some(), "{line:?}: {:?}", cls(line));
+        }
+    }
+
+    /// An attached shorthand value that begins with `L` isn't a
+    /// limit: the guard's arity tables say which letter took the
+    /// rest of the token on this command.
+    #[test]
+    fn an_attached_value_beginning_with_l_isnt_a_limit() {
+        for line in [
+            "pr list -lLTS",
+            "issue list -aLinus",
+            "run list -bLTS",
+            "browse -bL0",
+            "status -eL0/x",
+            "codespace ports -cL0",
+            "pr list -lL0",
+            "pr list -sL0",
+            "issue list -l=L0",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
+        // Bundled booleans before the limit still price it, an
+        // unknown letter doesn't stop the scan, and a separate value
+        // that looks like the flag keeps the superset reading.
+        assert_eq!(cls("pr list -dL1000").cost, 10);
+        assert_eq!(cls("run list -aL1000").cost, 10);
+        assert_eq!(cls("pr list -lLTS -L 1000").cost, 10);
+        for line in [
+            "pr list -dL0",
+            "pr list --label -dL --limit 1000",
+            "pr list --limit 99999999999999999999999",
+            "pr list --limit 9223372036854775808",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+            assert_eq!(c.cost, u32::MAX, "{line:?}");
+        }
+        // The largest integer gh itself can read prices at the cap
+        // rather than refusing as usage; admission then answers 75.
+        let c = cls("pr list --limit 9223372036854775807");
+        assert!(c.refusal.is_none(), "{c:?}");
+        assert_eq!(c.cost, u32::MAX);
     }
 }

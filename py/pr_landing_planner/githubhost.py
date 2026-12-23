@@ -174,8 +174,11 @@ def _run(
     allowed: tuple[int, ...] = (0,),
     env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    # The program resolves before the spawn, so an empty PATH entry
-    # can't run the working directory's ./git or ./gh.
+    # Only the first word resolves, and it does so in this process, so
+    # an empty PATH entry can't run the working directory's ./git or
+    # ./gh and a relative entry counts from here rather than from the
+    # clone the child is about to run in. Subcommands and later
+    # arguments stand verbatim, however program-shaped they look.
     resolved = list(cmd)
     try:
         resolved[0] = program_on_path(resolved[0])
@@ -525,21 +528,29 @@ class GitHubHost:
         ``gh_cmd`` bypasses the resolver completely, so it can run a
         configured account unpaced and unproved. That's the explicit-choice
         bargain ``AGENT_UTILS_GH`` makes too, and it carries no added
-        environment.
+        environment. It isn't split, either: the whole flag value is one
+        program name, and ``GhCommand`` turns a bare one into the canonical
+        file in a nonempty ``PATH`` entry or refuses it by name. A
+        slash-carrying name stands as spelled.
         """
         if self._gh_prefix is None:
-            if self._gh_cmd is not None:
-                self._gh_prefix = GhCommand([self._gh_cmd])
-            else:
-                try:
-                    self._gh_prefix = resolve_gh()
-                except GhResolveError as error:
-                    raise HostCommandError(["gh"], 2, str(error)) from error
+            try:
+                self._gh_prefix = (
+                    GhCommand([self._gh_cmd])
+                    if self._gh_cmd is not None
+                    else resolve_gh()
+                )
+            except GhResolveError as error:
+                raise HostCommandError(["gh"], 2, str(error)) from error
         return self._gh_prefix
 
     def _net(self, cmd: Sequence[str]) -> list[str]:
-        # The gh or git behind a wrapper resolves too, since a wrapper
-        # handed a bare name would search PATH again on its own.
+        # This is the one place that knows a call carries the wrapper, so
+        # it's where the gh or git behind it resolves: a wrapper handed a
+        # bare name would search PATH again on its own. Local git never
+        # comes through here, and nothing downstream guesses from the
+        # wrapper's length which word might be a program — that reading
+        # mistook ``rev-parse`` for one in the Rust edition.
         inner = list(cmd)
         try:
             inner[0] = program_on_path(inner[0])

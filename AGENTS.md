@@ -57,22 +57,38 @@ configured account to a plain `gh`, because it accepts `gh` only when the
 first one in a nonempty `PATH` entry declares the `# gh-paced-wrapper/v1`
 contract, and it hands the configured account and host to that child in its
 environment under one rule for `GH_HOST` and `GH_TEAM_HOST`, which `gh-team`
-follows for direct callers too, as gh-paced itself now does. `gh-team` proves
+follows for direct callers too, as gh-paced itself now does. That rule covers
+the routes that read a host and no others: the Rust planner, Rust dagrun, an
+explicit `$AGENT_UTILS_GH`, the no-account route, Python's `--gh-cmd` and
+explicit wrkviz transport and the planners' git fetches don't interpret one,
+although the ambient variables still travel to whatever they run. Gh-paced also
+judges the real gh itself on every route, since the wrappers hand it the file
+with `--real-gh`, so a hardlink to the pacer or a script that might wrap it —
+a comment naming gh-paced is enough — refuses at 78 on a direct or `gh-team`
+route too. `gh-team` proves
 and paces every non-local call that reaches it, extensions calling back through
 `GH_PATH` included where gh honours a pre-set value; local calls need no login,
 so `--version` and help still answer on a machine where nothing is signed in,
 with the caller's token variables dropped all the same, although a credential
 request still gets judged whole, so storing a password through git can't run
 there and neither can sending a token as data. A tool an agent invokes
-can still get there another way, though. Rust dagrun's artifacts, the Rust
-planner's default, Python local-ci-hub's remote provider (which dispatches
-workflows, so it writes) and the minibeads submodule run `gh` from `PATH`, so
-the wrapper covers them only where a host actually put it first — and
+can still get there another way, though. Rust dagrun's sync backends and the
+Rust planner's default resolve each bare program they spawn to the canonical
+first executable in a nonempty `PATH` entry or refuse by name, reading no
+account or host of their own, while Python local-ci-hub's remote provider
+(which dispatches workflows, so it writes) and the minibeads submodule still
+run bare `gh` from `PATH`. The wrapper therefore covers the first two where it
+stands first in a nonempty entry, and the rest only where a host actually put
+it first — and
 minibeads' `--token` loses its meaning there, since the wrapper drops it and a
 bot-attributed call goes out as the configured account, a reading that comes
 from the pinned submodule and can't be checked from an archive where
 `ext/minibeads` is an empty gitlink. The Python planner's `--gh-cmd` bypasses the
-resolver completely. Networked git is a class of its own: the merge queue
+resolver's choice and identity, although a bare program still has to resolve in
+a nonempty entry. Only the first word of an explicit command is anyone's to
+resolve, so the `gh` inside `env FOO=1 gh`, a `bash -c` command or a caller's
+own wrapper searches `PATH` on its own terms, and Python dagrun's git backend,
+other tools' bare spawns and Rust dagrun outside sync still spawn bare names. Networked git is a class of its own: the merge queue
 lands by pushing beside its fetches and `ls-remote` reads, and anything that
 fetches, pushes, clones or runs `ls-remote` authenticates however git's
 configuration says, so a wrapper reaches it only when the credential helper

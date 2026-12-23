@@ -1013,7 +1013,10 @@ This scans only evidenced pull links, conditionally fetches their title, state, 
 and a bounded body excerpt, then rebuilds the detail JSON. Each request runs
 `gh api` through the shared GitHub resolver, in both editions, rather than
 through whatever `gh` and login PATH happens to offer. An explicit
-`$AGENT_UTILS_GH` wins outright; otherwise gh-paced built in the checkout or
+`$AGENT_UTILS_GH` wins as a choice, although a bare first word still has to
+resolve to the canonical first executable in a nonempty PATH entry or refuse
+by name, since `AGENT_UTILS_GH=gh` under `PATH=:/nope` used to run the working
+directory's `./gh`; otherwise gh-paced built in the checkout or
 installed in a nonempty PATH entry proves the account configured in
 `$GH_PACED_ACCOUNT`, and with an account configured but no gh-paced
 anywhere, `gh` answers only when the first one in a nonempty entry declares
@@ -1021,10 +1024,18 @@ the `# gh-paced-wrapper/v1` contract, as a linked `gh-team` does. A plain
 binary or an unmarked script refuses instead of quietly running as
 whichever login is active, while without an account plain `gh` in a nonempty
 entry still answers, neither paced nor identity-proved, and no candidate at
-all refuses rather than spawning a bare name. A non-UTF-8 account or host
-refuses in both editions too, instead of dropping the identity in one of them.
+all refuses rather than spawning a bare name, and an explicit command answers
+the same way. Only its first word is the program, so the `gh` inside
+`env FOO=1 gh` or a caller's own wrapper still searches PATH on its own terms.
+A non-UTF-8 account or host refuses in both editions on the routes that read
+one, instead of dropping the identity in one of them; the override returns
+before either is interpreted and the no-account route checks nothing, although
+the ambient variables still travel to the child in both cases.
 A configured `$GH_PACED_REAL_GH` that hardlinks gh-paced or might wrap it
-refuses by name rather than being skipped. One rule covers `$GH_HOST` and
+refuses by name rather than being skipped, a bare value resolving through a
+nonempty entry before it's judged, so `GH_PACED_REAL_GH=gh` works through the
+resolver now. Gh-paced makes that judgment again at its own door, which is what
+covers a direct call and `gh-team` beside the resolvers. One rule covers `$GH_HOST` and
 `$GH_TEAM_HOST` — each validated and normalized, a trailing colon going only
 when it's an empty port so `x.example:8443:` is invalid,
 an invalid host such as `.` or a disagreement refusing, neither meaning
@@ -1035,8 +1046,19 @@ validated URLs ever mean: a configured tenant therefore refuses in gh-paced
 instead of quietly answering on github.com as the same login name. Wrkviz
 reads no token and opens no connection of its own on that default transport,
 and nothing about the credential enters the cache. The library seam is the
-exception worth knowing about: a caller that supplies its own transport has
-chosen its own HTTP client and credential, which the resolver never sees, and Python's `GhApiTransport(gh=...)` chooses a command instead of the resolver's choice while keeping the github.com pin in the line. ETags make unchanged
+exception worth knowing about. A caller that supplies its own transport has
+chosen its own HTTP client and credential, which the resolver never sees, and
+that transport builds its own line with no github.com pin from wrkviz.
+`GhApiTransport(gh=...)`
+chooses a command instead of the resolver's choice while keeping the
+github.com pin in the line wrkviz builds. A bare first word there resolves in a
+nonempty entry at construction and an empty command raises at construction
+too, rather than failing as a fetch later, and a string isn't split. That route
+reads no host, although the ambient host variables still travel, so a wrapper
+named there can refuse an invalid one before the pin matters. A resolver
+refusal on the default route records a fetch failure for that pull and keeps the
+successful records, with the command exiting 2 after the rebuild if any pull
+failed. ETags make unchanged
 reruns byte-stable. `refresh --github-metadata` performs the same optional step after its normal
 build. Successful records are saved individually, so a rate limit or unavailable repository cannot
 discard metadata already fetched.

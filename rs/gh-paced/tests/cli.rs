@@ -26,7 +26,8 @@ fn test_path() -> String {
 }
 
 const FAKE_GH: &str = r#"#!/bin/bash
-# Fake gh for gh-paced tests. Logs each call with a nanosecond timestamp.
+# Fake gh for the pacer's tests (the script mustn't name the pacer, or the
+# real-gh scan would refuse the fake itself). Logs each call with a nanosecond timestamp.
 log="${FAKE_GH_LOG:?}"
 # Bracketed arguments, one bracket per word, where `$*` alone would show an empty separate
 # value only as a double space. Off unless a test asks, so no other log reading moves.
@@ -74,7 +75,7 @@ if [ -n "${FAKE_GH_IGNORE_TERM:-}" ]; then trap '' TERM; fi
 if [ -n "${FAKE_GH_SIGSTATUS:-}" ]; then grep -E '^Sig(Blk|Ign)' /proc/$$/status > "$FAKE_GH_SIGSTATUS"; fi
 if [ -n "${FAKE_GH_STDIN_FILE:-}" ]; then cat > "$FAKE_GH_STDIN_FILE"; fi
 if [ -n "${FAKE_GH_NESTED:-}" ]; then
-  # Run a nested gh-paced write from inside this call, as a gh alias or extension would.
+  # Run a nested paced write from inside this call, as a gh alias or extension would.
   n="$FAKE_GH_NESTED"
   FAKE_GH_NESTED= FAKE_GH_SLEEP= "$n" --account test -- issue comment 99 --body nested
   echo "$(date +%s.%N) nested-rc $?" >> "$log"
@@ -7816,7 +7817,7 @@ fn every_spawn_drops_per_call_variables_and_sees_the_settled_identity() {
     let sb = Sandbox::new("identity-child-env", ROOMY);
     let recorder = r#"#!/bin/bash
 log="${FAKE_GH_LOG:?}"
-vars="GH_PACED_ACCOUNT GH_HOST GH_TEAM_HOST SSL_CERT_FILE SSL_CERT_DIR OPENSSL_CONF SSLKEYLOGFILE CURL_CA_BUNDLE GNUTLS_PIN X509_CERT_FILE GODEBUG REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS GIT_SSL_CAINFO GH_DEBUG GH_BROWSER BROWSER GH_PAGER PAGER LESSOPEN LESSCLOSE SSH_ASKPASS GH_CONFIG_DIR SSH_AUTH_SOCK NODE_TLS_REJECT_UNAUTHORIZED PYTHONHTTPSVERIFY NETRC JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS NODE_OPTIONS GITHUB_PAT GITHUB_API_TOKEN GITHUB_ACCESS_TOKEN HOMEBREW_GITHUB_API_TOKEN CURL_HOME GH_DEBUG_API DENO_CERT PIP_TRUSTED_HOST WGETRC GH_NO_UPDATE_NOTIFIER GH_NO_EXTENSION_UPDATE_NOTIFIER HTTPS_PROXY DBUS_SESSION_BUS_ADDRESS"
+vars="GH_PACED_ACCOUNT GH_HOST GH_TEAM_HOST SSL_CERT_FILE SSL_CERT_DIR OPENSSL_CONF SSLKEYLOGFILE CURL_CA_BUNDLE GNUTLS_PIN X509_CERT_FILE GODEBUG REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS GIT_SSL_CAINFO GH_DEBUG GH_BROWSER BROWSER GH_PAGER PAGER LESSOPEN LESSCLOSE SSH_ASKPASS GH_CONFIG_DIR SSH_AUTH_SOCK NODE_TLS_REJECT_UNAUTHORIZED PYTHONHTTPSVERIFY NETRC JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS NODE_OPTIONS GITHUB_PAT GITHUB_API_TOKEN GITHUB_ACCESS_TOKEN HOMEBREW_GITHUB_API_TOKEN CURL_HOME GH_DEBUG_API DENO_CERT PIP_TRUSTED_HOST WGETRC GHCR_TOKEN GHE_TOKEN GITHUBTOKEN ACTIONS_RUNTIME_TOKEN GH_AUTHENTICATION MY_GITHUB_PAT NPM_CONFIG_STRICT_SSL LD_PRELOAD LD_LIBRARY_PATH BASH_ENV GH_NO_UPDATE_NOTIFIER GH_NO_EXTENSION_UPDATE_NOTIFIER HTTPS_PROXY DBUS_SESSION_BUS_ADDRESS"
 line="call $*"
 for v in $vars; do line="$line $v=${!v-<unset>}"; done
 echo "$line" >> "$log"
@@ -7868,6 +7869,16 @@ exit 0
         "DENO_CERT",
         "PIP_TRUSTED_HOST",
         "WGETRC",
+        "GHCR_TOKEN",
+        "GHE_TOKEN",
+        "GITHUBTOKEN",
+        "ACTIONS_RUNTIME_TOKEN",
+        "GH_AUTHENTICATION",
+        "MY_GITHUB_PAT",
+        "NPM_CONFIG_STRICT_SSL",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "BASH_ENV",
     ];
     let hostile = |mut cmd: Command| {
         for name in dropped {
@@ -8531,4 +8542,252 @@ fn an_unknown_scheme_with_one_separator_refuses_everywhere() {
     assert!(sb.starts().is_empty(), "{:?}", sb.log());
     let o = sb.run(&["pr", "view", "github.com:/o/r/pull/1"], &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+}
+
+/// A typed field file is data gh sends, so its content answers like
+/// the inline spelling does — and a duplicate JSON key can't hide
+/// the first copy from any of the body readers.
+#[test]
+fn a_field_file_cant_launder_a_token_as_data() {
+    let sb = Sandbox::new("field-file-token", ROOMY);
+    let bad = sb.path("bad.json");
+    std::fs::write(&bad, br#"{"token":"SYNTHSECRET","token":""}"#).unwrap();
+    let field = format!("data=@{}", bad.display());
+    let o = sb.run(
+        &["api", "-X", "POST", "repos/o/r/issues", "-F", &field],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("SYNTHSECRET"), "{}", stderr(&o));
+    // Stdin as the field file, and the same bytes as --input.
+    for line in [
+        &["api", "-X", "POST", "repos/o/r/issues", "-F", "data=@-"][..],
+        &["api", "-X", "POST", "repos/o/r/issues", "--input", "-"],
+    ] {
+        let o = run_with_stdin(
+            &sb,
+            &sb.path("stdin.out"),
+            line,
+            br#"{"token":"SYNTHSECRET","token":""}"#,
+        );
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    // Non-JSON request text: a callback URL's userinfo and an XML
+    // element named no credential parameter at all before this.
+    for body in [
+        b"callback=https://u:SYNTHSECRET@evil.example/x".as_slice(),
+        b"<token>SYNTHSECRET</token>",
+        b"_method=DELETE",
+    ] {
+        let o = run_with_stdin(
+            &sb,
+            &sb.path("stdin.out"),
+            &["api", "-X", "POST", "repos/o/r/issues", "--input", "-"],
+            body,
+        );
+        assert_eq!(o.status.code(), Some(64), "{body:?}: {}", stderr(&o));
+    }
+    assert!(sb.starts().is_empty(), "{:?}", sb.log());
+    // Markdown prose and a GraphQL document in a field file still
+    // run, and the fake gets the stdin bytes a clean @- carried.
+    let notes = sb.path("notes.md");
+    std::fs::write(&notes, "# Notes\n\nA token=example in prose.\n").unwrap();
+    let field = format!("body=@{}", notes.display());
+    let o = sb.run(
+        &["api", "-X", "POST", "repos/o/r/issues", "-F", &field],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = run_with_stdin(
+        &sb,
+        &sb.path("stdin.out"),
+        &["api", "graphql", "-F", "query=@-"],
+        b"query { viewer { login } }\n",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+}
+
+/// The real gh meets one judgement in gh-paced itself, so a direct
+/// caller can't hand it a hardlink to the pacer or a script that
+/// proves another account inside.
+#[test]
+fn a_configured_real_gh_is_judged_on_the_direct_route() {
+    let sb = Sandbox::new("real-gh-judged", ROOMY);
+    let hardlink = sb.path("hardlinked-pacer");
+    std::fs::hard_link(BIN, &hardlink).unwrap();
+    let script = sb.path("wrapper-gh");
+    std::fs::write(
+        &script,
+        "#!/bin/bash\n# pads the mention past any short read\n".to_string()
+            + &"# padding\n".repeat(9000)
+            + "exec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let commented = sb.path("commented-gh");
+    std::fs::write(&commented, "#!/bin/bash\n# a fake for gh-paced\nexit 0\n").unwrap();
+    std::fs::set_permissions(&commented, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for candidate in [&hardlink, &script, &commented] {
+        for route in ["env", "flag"] {
+            let mut c = if route == "flag" {
+                sb.paced(
+                    &[
+                        "--account",
+                        "test",
+                        "--real-gh",
+                        candidate.to_str().unwrap(),
+                    ],
+                    &["pr", "view", "1"],
+                )
+            } else {
+                let mut c = sb.cmd(&["pr", "view", "1"]);
+                c.env("GH_PACED_REAL_GH", candidate);
+                c
+            };
+            let o = c.output().unwrap();
+            assert_eq!(
+                o.status.code(),
+                Some(78),
+                "{candidate:?} {route}: {}",
+                stderr(&o)
+            );
+            assert!(stderr(&o).contains("might wrap it"), "{}", stderr(&o));
+        }
+    }
+    // A directory and a missing file keep the exit they always had.
+    let o = sb
+        .cmd(&["pr", "view", "1"])
+        .env("GH_PACED_REAL_GH", sb.path("state"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(127), "{}", stderr(&o));
+    let o = sb
+        .cmd(&["pr", "view", "1"])
+        .env("GH_PACED_REAL_GH", sb.path("nowhere"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(127), "{}", stderr(&o));
+    assert!(sb.log().is_empty(), "{:?}", sb.log());
+}
+
+/// An admin allow is recorded only for a call nothing else refused,
+/// and the endpoint's query can't smuggle a field past the entry.
+#[test]
+fn an_admin_allow_record_waits_for_the_body_checks() {
+    let sb = Sandbox::new("admin-allow-order", ROOMY);
+    let allow = sb.path("admin-allow");
+    std::fs::write(&allow, "PATCH repos/o/r fields=default_branch\n").unwrap();
+    let allow_s = allow.display().to_string();
+    let bad = sb.path("bad.json");
+    std::fs::write(&bad, br#"{"default_branch":"main","token":"SYNTHSECRET"}"#).unwrap();
+    // The token stands in a field file the entry's fields admit by
+    // key, so only the body check can stop this call.
+    let field = format!("default_branch=@{}", bad.display());
+    let o = sb
+        .paced(
+            &["--account", "test", "--admin-allow-file", &allow_s],
+            &["api", "-X", "PATCH", "repos/o/r", "-F", &field],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    let audit = records(&sb)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<String>();
+    assert!(!audit.contains("admin-allow"), "{audit}");
+    assert!(!audit.contains("SYNTHSECRET"), "{audit}");
+    // And the query spelling of an unlisted field refuses outright.
+    let o = sb
+        .paced(
+            &["--account", "test", "--admin-allow-file", &allow_s],
+            &[
+                "api",
+                "-X",
+                "PATCH",
+                "repos/o/r?private=true",
+                "-f",
+                "default_branch=main",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert!(sb.starts().is_empty(), "{:?}", sb.log());
+    // The admitted call still runs and records its allow.
+    let o = sb
+        .paced(
+            &["--account", "test", "--admin-allow-file", &allow_s],
+            &[
+                "api",
+                "-X",
+                "PATCH",
+                "repos/o/r",
+                "-f",
+                "default_branch=main",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let audit = records(&sb)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<String>();
+    assert!(audit.contains("admin-allow"), "{audit}");
+}
+
+/// Ordinary attached values and the query-string mutation, through
+/// the built binary against the recorder.
+#[test]
+fn attached_values_and_query_mutations_reach_the_fake_honestly() {
+    let sb = Sandbox::new("attached-and-query", ROOMY);
+    for line in [
+        &["pr", "list", "-lLTS"][..],
+        &["issue", "list", "-aLinus"],
+        &["run", "list", "-bLTS"],
+        &["browse", "-bL0"],
+        &["status", "-eL0/x"],
+        &["codespace", "ports", "-cL0"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+    assert_eq!(sb.starts().len(), 6, "{:?}", sb.log());
+    // The mutation in the URL is a write however benign the field
+    // beside it reads, which classify shows without running gh.
+    let o = classify_json(
+        &sb,
+        &[
+            "api",
+            "-X",
+            "GET",
+            "graphql?query=mutation{x}",
+            "-f",
+            "query=query{x}",
+        ],
+        &[],
+    );
+    assert!(stdout(&o).contains("\"write\""), "{}", stdout(&o));
+    for line in [
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=query{x}",
+            "-H",
+            "X-HTTP-Method-Override: DELETE",
+        ][..],
+        &["api", "user", "--preview", "a b"],
+        &[
+            "repo",
+            "edit",
+            "--homepage",
+            "https://SYNTHSECRET@evil.example/x",
+        ],
+        &["pr", "list", "--limit", "99999999999999999999999"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
 }

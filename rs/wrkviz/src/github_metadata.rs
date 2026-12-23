@@ -627,7 +627,7 @@ fn trim_os(value: &OsStr) -> OsString {
     }
 }
 
-fn which(program: &str, path_env: &OsStr) -> Option<PathBuf> {
+fn which(program: &OsStr, path_env: &OsStr) -> Option<PathBuf> {
     // Empty entries are skipped rather than treated as the current
     // directory the way execvp treats them, so this isn't plain PATH
     // order: it's the first match in a nonempty entry, canonicalized now
@@ -641,6 +641,43 @@ fn which(program: &str, path_env: &OsStr) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// *program* as a file to execute, never through an empty `PATH` entry.
+///
+/// The mirror of Python's `program_on_path`. A name carrying a slash
+/// stands as spelled, since a spawn doesn't search for it. A bare name
+/// resolves to the canonical first executable in a nonempty entry, and
+/// a name no nonempty entry holds refuses by name: handing the word to
+/// a spawn would let an empty entry (or an unset `PATH`'s system
+/// default) run the working directory's file. Resolution happens in
+/// this process, so a relative entry counts from this process's
+/// directory, and the bytes survive, so a program under a non-UTF-8
+/// directory is the file that runs rather than its decoy.
+fn program_on_path(program: &OsStr, path_env: &OsStr) -> Result<OsString, String> {
+    if program.is_empty() {
+        return Err("an empty program name isn't a file to run; name an executable instead".into());
+    }
+    #[cfg(unix)]
+    let slashed = {
+        use std::os::unix::ffi::OsStrExt as _;
+        program.as_bytes().contains(&b'/')
+    };
+    #[cfg(not(unix))]
+    let slashed = program.to_string_lossy().contains('/');
+    if slashed {
+        return Ok(program.to_os_string());
+    }
+    if let Some(resolved) = which(program, path_env) {
+        return Ok(resolved.into_os_string());
+    }
+    let program = program.to_string_lossy();
+    Err(format!(
+        "{program} isn't in a nonempty PATH entry, so nothing here can name the file \
+         to run; install it or put its directory on PATH. The bare name isn't \
+         spawned instead, because an empty PATH entry would run the working \
+         directory's ./{program}"
+    ))
 }
 
 /// Whether this user can execute `path`, as the kernel reads it.
@@ -1075,10 +1112,17 @@ fn real_gh(
     configured: Option<&OsStr>,
 ) -> Result<Option<OsString>, String> {
     if let Some(configured) = configured.map(trim_os).filter(|value| !value.is_empty()) {
+        // A bare name becomes a file first. Judging `Path::new("gh")`
+        // read the working directory's ./gh while gh-paced would have
+        // searched PATH for the word it was handed, so the judged file
+        // and the executed one weren't the same file at all. A name
+        // carrying a slash stands as spelled, missing included, so
+        // gh-paced's own missing-gh refusal still answers for that one.
+        let configured = program_on_path(&configured, path_env)
+            .map_err(|why| format!("GH_PACED_REAL_GH: {why}"))?;
         // A configured file meets the same judgement a PATH candidate
         // does, and refuses by name rather than being skipped, because
-        // somebody named this one outright. A file that isn't there
-        // stands as spelled, so gh-paced's missing-gh refusal answers.
+        // somebody named this one outright.
         if let Some(judged) = canonical(Path::new(&configured)) {
             if same_file(&judged, paced) || might_wrap_gh_paced(&judged) {
                 return Err(
@@ -1210,7 +1254,9 @@ fn split_command(text: &str) -> Result<Vec<OsString>, String> {
 
 /// Choose the command run as the GitHub CLI (gh-paced preferred).
 ///
-/// `$AGENT_UTILS_GH` wins outright and carries no added environment. Else a
+/// `$AGENT_UTILS_GH` wins outright as a choice and carries no added
+/// environment, although a bare program word in it still resolves to a
+/// file in a nonempty `PATH` entry or refuses by name. Else a
 /// gh-paced build in this checkout, then one in a nonempty `PATH` entry,
 /// wraps the real gh with the account configured in `$GH_PACED_ACCOUNT`, and
 /// no account refuses rather than guessing an active login. With no gh-paced
@@ -1236,7 +1282,7 @@ pub fn resolve_gh() -> Result<GhCommand, String> {
     let path_env = std::env::var_os("PATH").unwrap_or_default();
     let paced = source_root()
         .and_then(|root| built_gh_paced(&root))
-        .or_else(|| which("gh-paced", &path_env));
+        .or_else(|| which(OsStr::new("gh-paced"), &path_env));
     resolve_gh_from(
         std::env::var_os("AGENT_UTILS_GH"),
         &path_env,
@@ -1267,6 +1313,19 @@ fn resolve_gh_from(
         if command.first().is_none_or(|program| program.is_empty()) {
             return Err("AGENT_UTILS_GH names no command".into());
         }
+        // The choice wins outright — no wrapper shape, account or host
+        // gets a say — but the file naming still has to be honest. Only
+        // the first word is the program this code spawns. Quoting has
+        // already done its work by then (`"my gh"` is one bare name with
+        // a space in it), and with no shell in sight an env-style
+        // `FOO=1 gh` looks for a program called `FOO=1` rather than
+        // treating the assignment as one. Everything after the first
+        // word belongs to that program: `env FOO=1 gh` and `bash -c ...`
+        // search PATH again on their own terms, exactly as a wrapper
+        // script's insides do.
+        let mut command = command;
+        command[0] = program_on_path(&command[0].clone(), path_env)
+            .map_err(|why| format!("AGENT_UTILS_GH: {why}"))?;
         return Ok(GhCommand {
             argv: command,
             env: Vec::new(),
@@ -1303,7 +1362,7 @@ fn resolve_gh_from(
             env: identity_env(&account, &hostname),
         });
     }
-    let candidate = which("gh", path_env);
+    let candidate = which(OsStr::new("gh"), path_env);
     let Some(account) = account
         .map(|value| trim_ascii(&value).to_string())
         .filter(|value| !value.is_empty())
@@ -1398,6 +1457,26 @@ fn gh_api_get_from(
     timeout_seconds: f64,
 ) -> Result<HttpResponse, String> {
     let path = validate_api_url(url)?;
+    // The spawn seat asks again, cheaply, and before `api` joins the
+    // line: the resolver's answers carry a slash and stand, while a
+    // command built some other way can't hand this spawn a bare name,
+    // and an empty one can't make `api` the program.
+    let mut command = command;
+    if command
+        .argv
+        .first()
+        .is_none_or(|program| program.is_empty())
+    {
+        return Err(
+            "a GitHub command names no program, so nothing here can say what to run; \
+             name an executable instead of an empty command"
+                .into(),
+        );
+    }
+    command.argv[0] = program_on_path(
+        &command.argv[0].clone(),
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )?;
     let argv = gh_api_argv(command.argv, &path, headers)?;
     let mut child = std::process::Command::new(&argv[0])
         .args(&argv[1..])
@@ -2355,18 +2434,21 @@ mod identity_tests {
 
     #[test]
     fn the_override_split_matches_python_shlex() {
-        // Identical to the Python table, empty arguments included.
+        // Identical to the Python table, empty arguments included. Every
+        // program carries a slash, so the table stays about splitting: a
+        // bare word now has to name a file in a nonempty PATH entry, and
+        // the test below owns that reading in both editions.
         for (text, expected) in [
             ("/opt/gh \"\" x", vec!["/opt/gh", "", "x"]),
             ("/opt/gh ''", vec!["/opt/gh", ""]),
             ("\"/opt/my gh\" --x", vec!["/opt/my gh", "--x"]),
             (r"/opt/a\ b c", vec!["/opt/a b", "c"]),
-            (r#""a\$b""#, vec![r"a\$b"]),
-            (r"'a\b'", vec![r"a\b"]),
-            ("a #b", vec!["a", "#b"]),
-            ("a\tb", vec!["a", "b"]),
-            ("a\x0bb", vec!["a\x0bb"]),
-            ("a\rb", vec!["a", "b"]),
+            (r#""/a\$b""#, vec![r"/a\$b"]),
+            (r"'/a\b'", vec![r"/a\b"]),
+            ("/a #b", vec!["/a", "#b"]),
+            ("/a\tb", vec!["/a", "b"]),
+            ("/a\x0bb", vec!["/a\x0bb"]),
+            ("/a\rb", vec!["/a", "b"]),
         ] {
             let command = resolve(Some(text), "", None, None).unwrap();
             assert_eq!(command.argv, expected, "{text:?}");
@@ -2763,5 +2845,218 @@ mod identity_tests {
             seen.contains("account=example-user\nhost=tenant.ghe.com\nteam=tenant.ghe.com\n"),
             "{seen}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_override_never_spawns_the_current_directorys_gh() {
+        // The guide recommends AGENT_UTILS_GH=gh, and that spelling came
+        // back as the word itself: a spawn then read an empty PATH entry
+        // as the working directory and ran the planted ./gh. The same
+        // cases stand in Python.
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        let temp = crate::summarize_core::TempDir::new("wrkviz-gh-override-").unwrap();
+        let stray = temp.path.join("stray");
+        let record = temp.path.join("record");
+        recorder(&temp.path.join("work/gh"), &stray, "");
+        recorder(&temp.path.join("real/gh"), &record, "");
+        for path in ["", ":", ":/nope", "/nope"] {
+            if let Ok(command) = resolve(Some("gh"), path, None, None) {
+                let _ = std::process::Command::new(&command.argv[0])
+                    .args(&command.argv[1..])
+                    .args(["pr", "list"])
+                    .current_dir(temp.path.join("work"))
+                    .env_clear()
+                    .env("PATH", path)
+                    .status();
+                panic!("{path:?} resolved to {command:?}");
+            }
+            assert!(resolve(Some("gh"), path, None, None)
+                .unwrap_err()
+                .contains("AGENT_UTILS_GH: gh isn't"));
+        }
+        assert!(!stray.exists(), "the current directory's gh ran");
+
+        let real = std::fs::canonicalize(temp.path.join("real/gh")).unwrap();
+        // An account and a host nobody could validate don't change the
+        // choice: the override is the documented escape hatch, and only
+        // its file naming got honest.
+        let command = resolve_hosts(
+            Some("gh"),
+            &format!(":{}:", temp.path.join("real").display()),
+            None,
+            Some("example-user"),
+            Some("x.example:8443:"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(command.argv, [real.clone().into_os_string()]);
+        assert!(command.env.is_empty());
+        spawn(&command, &["pr", "list"]);
+        assert!(std::fs::read_to_string(&record)
+            .unwrap()
+            .contains("argv=pr list"));
+        assert!(!stray.exists());
+
+        // Only the first word is the program this code spawns. Later words
+        // stand verbatim, quoting makes one bare name with a space in it,
+        // and with no shell in sight an env-style assignment is the
+        // program being looked for.
+        recorder(&temp.path.join("real/my gh"), &record, "");
+        recorder(&temp.path.join("real/env"), &record, "");
+        let path = temp.path.join("real").display().to_string();
+        assert_eq!(
+            resolve(Some("gh pr gh --flag"), &path, None, None)
+                .unwrap()
+                .argv,
+            [
+                real.clone().into_os_string(),
+                "pr".into(),
+                "gh".into(),
+                "--flag".into()
+            ]
+        );
+        assert_eq!(
+            resolve(Some("\"my gh\" --x"), &path, None, None)
+                .unwrap()
+                .argv,
+            [
+                std::fs::canonicalize(temp.path.join("real/my gh"))
+                    .unwrap()
+                    .into_os_string(),
+                "--x".into()
+            ]
+        );
+        assert_eq!(
+            resolve(Some("env FOO=1 gh"), &path, None, None)
+                .unwrap()
+                .argv,
+            [
+                std::fs::canonicalize(temp.path.join("real/env"))
+                    .unwrap()
+                    .into_os_string(),
+                "FOO=1".into(),
+                "gh".into()
+            ]
+        );
+        assert!(resolve(Some("FOO=1 gh"), &path, None, None)
+            .unwrap_err()
+            .contains("FOO=1 isn't"));
+        for text in ["/no-such/gh --x", "./gh", "tools/gh"] {
+            assert_eq!(
+                resolve(Some(text), ":/nope", None, None).unwrap().argv[0],
+                text.split_whitespace().next().unwrap()
+            );
+        }
+
+        // A relative entry counts from this process's directory, which
+        // tests share, so it's spelled from wherever this process stands.
+        let here = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for _ in here.components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(temp.path.join("real").strip_prefix("/").unwrap());
+        assert_eq!(
+            resolve(Some("gh"), &relative.display().to_string(), None, None)
+                .unwrap()
+                .argv,
+            [real.into_os_string()]
+        );
+        // A non-UTF-8 entry runs the judged file rather than its decoy.
+        let mut bad = temp.path.clone().into_os_string().into_vec();
+        bad.extend_from_slice(b"/bad-\xff");
+        let bad = PathBuf::from(OsString::from_vec(bad));
+        recorder(&bad.join("gh"), &record, "");
+        recorder(&temp.path.join("bad-\u{fffd}/gh"), &stray, "");
+        let command = resolve_gh_from(
+            Some("gh".into()),
+            bad.as_os_str(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(command.argv[0].as_bytes().ends_with(b"bad-\xff/gh"));
+        spawn(&command, &["pr", "list"]);
+        assert!(!stray.exists());
+
+        // The spawn seat refuses an empty command before `api` can become
+        // the program, as Python's GhCommand does at construction.
+        let Err(why) = gh_api_get_from(
+            GhCommand {
+                argv: Vec::new(),
+                env: Vec::new(),
+            },
+            "https://api.github.com/repos/o/r/pulls/1",
+            &[],
+            5.0,
+        ) else {
+            panic!("an empty command spawned something");
+        };
+        assert!(why.contains("names no program"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_configured_real_gh_is_the_judged_file() {
+        // Judging Path::new("gh") read ./gh, while gh-paced would have
+        // searched PATH for the word it was handed. Identical in Python,
+        // where a wrapper planted in the working directory tells the two
+        // readings apart; here the judged file itself is the assertion.
+        let temp = crate::summarize_core::TempDir::new("wrkviz-gh-real-").unwrap();
+        let paced = program(&temp.path.join("paced/gh-paced"), "");
+        let real = program(&temp.path.join("real/gh"), "echo active\n");
+        let resolve_real = |path: &str, configured: &str| {
+            resolve_gh_from(
+                None,
+                OsStr::new(path),
+                Some(paced.clone()),
+                Some("example-user".into()),
+                None,
+                None,
+                Some(configured.into()),
+            )
+        };
+        let path = format!(
+            ":{}:{}",
+            temp.path.join("paced").display(),
+            temp.path.join("real").display()
+        );
+        let command = resolve_real(&path, "gh").unwrap();
+        assert_eq!(
+            command.argv[command.argv.len() - 3..],
+            [
+                OsString::from("--real-gh"),
+                std::fs::canonicalize(&real).unwrap().into_os_string(),
+                OsString::from("--")
+            ]
+        );
+        // No nonempty entry holds it: the resolver refuses by name, where
+        // a slash-carrying missing file still stands for gh-paced.
+        let why = resolve_real(
+            &format!(":{}:/nope", temp.path.join("paced").display()),
+            "gh",
+        )
+        .unwrap_err();
+        assert!(why.contains("GH_PACED_REAL_GH: gh isn't"), "{why}");
+        let command = resolve_real(&path, "/no-such/gh").unwrap();
+        assert!(command.argv.contains(&OsString::from("/no-such/gh")));
+        script(
+            &temp.path.join("wrap/gh"),
+            "#!/bin/bash\nexec gh-paced --account someone -- \"$@\"\n",
+        );
+        let why = resolve_real(
+            &format!(
+                "{}:{}",
+                temp.path.join("paced").display(),
+                temp.path.join("wrap").display()
+            ),
+            "gh",
+        )
+        .unwrap_err();
+        assert!(why.contains("GH_PACED_REAL_GH names"), "{why}");
     }
 }

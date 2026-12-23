@@ -9,7 +9,7 @@ use, declare the dependency; the crate and its import name are the same word:
 
 ```toml
 [dependencies]
-dagrun = "0.28"
+dagrun = "0.29"
 ```
 
 ```rust
@@ -43,12 +43,26 @@ The low-level `allocate_widths(...)` helper returns
 self-managed fixed command an explicit error rather than an executable-looking
 width map.
 
-A `github-artifacts:<name>[#<owner/repo>]` profile backend runs `gh` from
-`PATH` to list and download artifacts, because this edition doesn't resolve a
-GitHub command of its own. A declared wrapper such as `gh-team` first on `PATH`
-is therefore what covers it, and that wrapper needs `$GH_PACED_ACCOUNT` set to
+A `github-artifacts:<name>[#<owner/repo>]` profile backend runs `gh` to list
+and download artifacts, and this edition resolves no identity of its own: it
+reads no account and no host at all. It does resolve the programs its sync
+backends spawn, though. `gh`, the `unzip` a download needs and the `git:`
+backend's `git` each name the canonical first executable in a nonempty `PATH`
+entry or refuse by name, so an empty entry can't run the working directory's
+copy, a non-UTF-8 entry survives as bytes, and a relative entry counts from
+dagrun's own directory rather than from the fresh checkout the child runs in.
+That last one is a break worth knowing about, since a relative entry that used
+to find `git` beside the checkout now finds whatever stands beside the
+process, or nothing. A backend that can't resolve its program degrades — a
+download plans from the local store and an upload warns — so the run exit stays
+whatever the steps earned. Dagrun outside sync still spawns bare names, and only
+the first word of a configured command is anyone's to resolve, so a step's own
+shell command searches `PATH` on its own terms. A declared wrapper such as
+`gh-team` first in a nonempty entry is therefore what covers the artifacts
+backend, and that wrapper needs `$GH_PACED_ACCOUNT` set to
 the login it should prove, with `$GH_HOST` and `$GH_TEAM_HOST` naming the host
-under one rule; an invalid or disagreeing host refuses there. A plain `gh`
-first on `PATH` instead runs unpaced as whichever login gh holds active. The
-`git:` backend is networked git rather than a GitHub command, so it
+under one rule; an invalid or disagreeing host refuses there, in the wrapper,
+since dagrun itself never reads one. A plain `gh`
+first in a nonempty entry instead runs unpaced as whichever login gh holds
+active. The `git:` backend is networked git rather than a GitHub command, so it
 authenticates however git's configuration says.

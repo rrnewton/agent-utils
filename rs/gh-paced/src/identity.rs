@@ -240,22 +240,37 @@ pub fn retargeting_git_variable(name: &str) -> bool {
 /// `NODE_OPTIONS`, `RUBYOPT` and `PERL5OPT` go with the JVM options,
 /// because each one preloads code into a stack an extension might run,
 /// which is a transport chosen for one call however it's spelled. A
-/// standing configuration can still name an authority, the system store
+/// prefix list wasn't the whole class, though: `NPM_CONFIG_STRICT_SSL`
+/// turns verification off for npm without standing under any prefix
+/// above, so a name carrying an `SSL` or `TLS` component goes wherever
+/// the component stands, and `LD_PRELOAD` preloads code into gh itself
+/// rather than into some stack beside it. The whole dynamic-loader
+/// family goes with it (`LD_`, `DYLD_`), beside the shell and Python
+/// startup files (`BASH_ENV`, `ENV`, `PYTHONSTARTUP`). That's a real
+/// cost worth naming: a caller who exports `LD_LIBRARY_PATH` so an
+/// extension finds its libraries, or names a TLS version their stack
+/// should use, doesn't get either through the pacer. A standing
+/// configuration can still name an authority, the system store
 /// included; what can't is one call. The proxies themselves stay, and
 /// they're a named limit rather than part of this class.
 ///
-/// GitHub token aliases answer by meaning inside their own prefixes:
-/// any `GH_`, `GITHUB_` or `HOMEBREW_GITHUB_` name whose components name
-/// a credential goes, so `GITHUB_PAT`, `GH_PAT`, `GITHUB_API_TOKEN`,
-/// `GITHUB_ACCESS_TOKEN` and the next alias somebody invents can't sit
-/// beside the proved token for an extension to find. The rule stops at
-/// those prefixes on purpose. A generic `*_TOKEN` or credential-shaped
-/// sweep would take `SSH_AUTH_SOCK` and `DBUS_SESSION_BUS_ADDRESS` with
-/// it — the keyring gh reads its stored login from needs the second —
-/// and a token for some other service is that service's business, not a
-/// second GitHub login. [`TOKEN_VARIABLES`] itself is still removed by
-/// name wherever a child is spawned, because the settled token goes
-/// back into exactly one of them.
+/// GitHub token aliases answer by meaning rather than by prefix. A
+/// name whose components say GitHub — `GH`, `GITHUB`, `GHE`, `GHCR`
+/// or `ACTIONS` standing anywhere among them — and whose components
+/// also name a credential goes, and so does a glued spelling like
+/// `GITHUBTOKEN` or `GHTOKEN`, where what follows the GitHub word is
+/// itself a credential key. The prefix reading this replaces let
+/// `GHCR_TOKEN`, `GHE_TOKEN`, `GITHUBTOKEN`, `ACTIONS_RUNTIME_TOKEN`,
+/// `GH_AUTHENTICATION` and a plain `MY_GITHUB_PAT` ride through, which
+/// is the next alias somebody invents arriving early. The rule still
+/// stops at GitHub on purpose. A generic `*_TOKEN` or
+/// credential-shaped sweep would take `SSH_AUTH_SOCK` and
+/// `DBUS_SESSION_BUS_ADDRESS` with it — the keyring gh reads its
+/// stored login from needs the second — and a token for some other
+/// service is that service's business, not a second GitHub login.
+/// [`TOKEN_VARIABLES`] itself is still removed by name wherever a
+/// child is spawned, because the settled token goes back into exactly
+/// one of them.
 ///
 /// `GH_DEBUG` and its kin go for the reason the git traces do, since
 /// they log the request and its headers. `GH_BROWSER`, `BROWSER`,
@@ -277,11 +292,24 @@ pub fn retargeting_git_variable(name: &str) -> bool {
 /// SSH clones outright; the guides name that limit instead, since an
 /// SSH clone authenticates through a key rather than the proved token.
 pub fn per_call_child_variable(name: &str) -> bool {
-    retargeting_git_variable(name)
-        || (["GH_", "GITHUB_", "HOMEBREW_GITHUB_"]
+    let parts = key_components(name);
+    let github = parts
+        .iter()
+        .any(|p| matches!(p.as_str(), "gh" | "github" | "ghe" | "ghcr" | "actions"))
+        // A glued alias has no component boundary to read, so what
+        // follows the GitHub word has to be a credential key itself:
+        // `GITHUBTOKEN` and `GHTOKEN` go, while `GHOST` and
+        // `GITHUBER` name nothing.
+        || ["GITHUB", "GHCR", "GHE", "GH"]
             .iter()
-            .any(|prefix| name.starts_with(prefix))
-            && credential_key(name))
+            .any(|word| name.strip_prefix(word).is_some_and(credential_key));
+    retargeting_git_variable(name)
+        || (github && credential_key(name))
+        // `PGSSLMODE` glues the word in, so the component only has
+        // to carry it.
+        || parts.iter().any(|p| p.contains("ssl") || p.contains("tls"))
+        || name.starts_with("LD_")
+        || name.starts_with("DYLD_")
         || matches!(
             name,
             "SSLKEYLOGFILE"
@@ -312,6 +340,11 @@ pub fn per_call_child_variable(name: &str) -> bool {
                 | "LESSCLOSE"
                 | "SUDO_ASKPASS"
                 | "SSH_ASKPASS_REQUIRE"
+                | "BASH_ENV"
+                | "ENV"
+                | "PYTHONSTARTUP"
+                | "NPM_CONFIG_CAFILE"
+                | "NODE_EXTRA_CA_CERTS"
         )
         || [
             "SSL_",
@@ -336,6 +369,11 @@ pub fn per_call_child_variable(name: &str) -> bool {
             "_CAPATH",
             "_KEYLOG_FILE",
             "_KEY_LOG_FILE",
+            "_CAFILE",
+            "_CACERT",
+            "_CA_STORE",
+            "_TRUSTSTORE",
+            "_KEYSTORE",
         ]
         .iter()
         .any(|suffix| name.ends_with(suffix))
@@ -613,15 +651,26 @@ fn key_components(key: &str) -> Vec<String> {
 /// only with a modifier that makes it a secret — `privatekey`,
 /// `accesskey`, `signing_key`, `encryptionkey` — because GitHub's cache
 /// list takes a bare `key`, and `sort_key`, `public_key`, `monkey` and
-/// `keyboard` mean something else. `tokenizer`, `tokens`, `secretary`,
-/// `author` and `passenger` don't count either, since none of their
-/// components is a credential word; `pass`, `cred`, `creds`, `pat` and
-/// `sig` count only standing alone as a component, which is what keeps
-/// those neighbours benign while `passphrase` and `passcode` are stems
-/// of their own. A variant nobody enumerated here therefore fails
-/// closed whenever it joins a credential stem to ordinary glue, and
-/// the price is a metadata name like `token_type`, which refuses
-/// beside the token it describes.
+/// `keyboard` mean something else. A plural is ordinary glue too, so
+/// `passwords`, `secrets`, `cookies` and `tokens` answer for their
+/// singulars — an earlier reading kept `tokens` benign as a count and
+/// let the other plurals through with it, which wasn't a distinction
+/// anything could defend. `authentication` and `authorisation` are
+/// stems beside `authorization`, since `auth` alone left both
+/// spellings carrying a suffix that made another word, and a verifier
+/// or an assertion counts wherever it stands, which is what covers
+/// `code_verifier` and `client_assertion` without naming OAuth's
+/// whole vocabulary one field at a time. `tokenizer`, `secretary`,
+/// `author`, `authenticated` and `passenger` still don't count, since
+/// none of their components is a credential word; `pass`, `cred`,
+/// `creds`, `pat`, `sig`, `pin` and `otp` count only standing alone
+/// as a component, which is what keeps those neighbours benign while
+/// `passphrase` and `passcode` are stems of their own. A variant
+/// nobody enumerated here therefore fails closed whenever it joins a
+/// credential stem to ordinary glue, and the price is a metadata name
+/// like `token_type`, which refuses beside the token it describes,
+/// and a `deploy_key` or `ssh_key` field, which refuses although
+/// GitHub's own deploy keys are public halves.
 pub(crate) fn credential_key(key: &str) -> bool {
     const STEMS: &[&str] = &[
         "token",
@@ -634,6 +683,8 @@ pub(crate) fn credential_key(key: &str) -> bool {
         "credential",
         "credentials",
         "authorization",
+        "authorisation",
+        "authentication",
         "cookie",
         "oauth",
         "session",
@@ -641,36 +692,58 @@ pub(crate) fn credential_key(key: &str) -> bool {
         "bearer",
         "signature",
         "extraheader",
+        "verifier",
+        "assertion",
+        "keypair",
+        "keystore",
+        "connectionstring",
         "auth",
     ];
-    const EXACT: &[&str] = &["pass", "cred", "creds", "pat", "sig", "basic", "apikey"];
+    const EXACT: &[&str] = &[
+        "pass", "cred", "creds", "pat", "sig", "basic", "apikey", "pin", "otp", "totp", "csrf",
+        "xsrf", "hmac", "dsn", "pkey", "privkey", "mnemonic",
+    ];
     // What may follow a stem in one joined word: how the value is held,
     // an index, or another credential word. `type` is deliberately not
     // here in joined form (`tokentype` is metadata), although a
     // separated `token` component already answers for `token_type`.
     let suffix = |rest: &str| {
+        // A plural stands wherever the singular could: `secrets`,
+        // `secretvalues` and `tokens2`'s cousins all carry the same
+        // glue with an `s` in it.
+        let bare = rest.strip_suffix('s').unwrap_or(rest);
+        // `passwords2` and `token2` alike: an optional plural, then
+        // an index.
+        let indexed = rest
+            .strip_prefix('s')
+            .unwrap_or(rest)
+            .bytes()
+            .all(|b| b.is_ascii_digit());
         !rest.is_empty()
-            && (rest.bytes().all(|b| b.is_ascii_digit())
+            && (rest == "s"
+                || indexed
                 || matches!(
-                    rest,
+                    bare,
                     "id" | "key"
-                        | "keys"
                         | "value"
                         | "code"
                         | "header"
                         | "string"
                         | "hash"
                         | "digest"
-                        | "bytes"
+                        | "byte"
                         | "text"
                         | "data"
                         | "material"
                         | "file"
                         | "path"
+                        | "list"
+                        | "array"
+                        | "set"
                 )
-                || STEMS
-                    .iter()
-                    .any(|stem| rest == *stem || rest.ends_with(stem)))
+                || STEMS.iter().any(|stem| {
+                    rest == *stem || rest.ends_with(stem) || bare == *stem || bare.ends_with(stem)
+                }))
     };
     let key_modifier = |word: &str| {
         [
@@ -688,19 +761,52 @@ pub(crate) fn credential_key(key: &str) -> bool {
             "credential",
             "bearer",
             "oauth",
+            "ssh",
+            "deploy",
+            "gpg",
+            "pgp",
+            "host",
+            "ssl",
+            "tls",
+            "hmac",
+            "shared",
+            "consumer",
+            "service",
+            "account",
+            "storage",
+            "vault",
+            "recovery",
+            "device",
+            "user",
+            "certificate",
+            "cert",
         ]
         .iter()
         .any(|m| word == *m || word.ends_with(m))
     };
     let parts = key_components(key);
-    if parts
-        .windows(2)
-        .any(|w| matches!(w[1].as_str(), "key" | "keys") && key_modifier(&w[0]))
-    {
+    // A key's modifier usually stands before it. Material, a pair, a
+    // store or a file standing after one says the same thing, and a
+    // connection string carries its password inside it, so those
+    // pairs count in the order they're written.
+    if parts.windows(2).any(|w| {
+        (matches!(w[1].as_str(), "key" | "keys") && key_modifier(&w[0]))
+            || (w[0] == "key"
+                && matches!(
+                    w[1].as_str(),
+                    "material" | "pair" | "store" | "file" | "ring"
+                ))
+            || (w[0] == "connection" && w[1] == "string")
+            || (matches!(
+                w[0].as_str(),
+                "recovery" | "backup" | "device" | "verification"
+            ) && matches!(w[1].as_str(), "code" | "codes"))
+    }) {
         return true;
     }
     parts.iter().any(|part| {
-        EXACT.contains(&part.as_str())
+        // `creds2` and `pat2` are the exact word with an index.
+        EXACT.contains(&part.trim_end_matches(|c: char| c.is_ascii_digit()))
             // A stem anywhere in one joined word counts, whatever
             // glue stands before it, as long as what follows says only
             // how the value is held: `clientsecretstring` and
@@ -715,9 +821,15 @@ pub(crate) fn credential_key(key: &str) -> bool {
             })
             || part.match_indices("key").any(|(at, _)| {
                 let (before, rest) = (&part[..at], &part[at + 3..]);
-                !before.is_empty()
+                (!before.is_empty()
                     && key_modifier(before)
-                    && (rest.is_empty() || rest == "s" || suffix(rest))
+                    && (rest.is_empty() || rest == "s" || suffix(rest)))
+                    // `keymaterial` and `keyfile` in joined form.
+                    // `keyboard`, `keynote` and `keypath` carry a
+                    // suffix that makes another word, so the list
+                    // here is narrower than [`suffix`].
+                    || (before.is_empty()
+                        && matches!(rest, "material" | "file" | "files" | "ring"))
             })
     })
 }
@@ -734,7 +846,7 @@ const MAX_PERCENT_ROUNDS: usize = 32;
 /// of encoding, or `None` when the nesting outlasts
 /// [`MAX_PERCENT_ROUNDS`]. Only judging and redaction read this;
 /// nothing sends it.
-fn percent_decoded(text: &str) -> Option<String> {
+pub(crate) fn percent_decoded(text: &str) -> Option<String> {
     let mut text = text.to_string();
     for _ in 0..MAX_PERCENT_ROUNDS {
         let decoded = percent_decoded_round(&text);
@@ -881,21 +993,156 @@ pub(crate) fn password_or_parameter_credential(value: &str) -> Option<&'static s
     None
 }
 
+/// A JSON value that keeps every key occurrence, in order.
+///
+/// `serde_json::Value` keeps the last duplicate key, so
+/// `{"token":"…","token":""}` read as a body with no token in it
+/// while gh sent the original bytes, and a large first `body` beside
+/// a small second one hid from the content guard the same way. Which
+/// occurrence GitHub's front end keeps is exactly the habit this
+/// wrapper won't lean on, so one reader that loses nothing serves
+/// the credential check, the content guard and the admin field set.
+#[derive(Debug, Clone)]
+pub(crate) enum Json {
+    Null,
+    Bool,
+    Number,
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Json> {
+        serde_json::from_slice(bytes).ok()
+    }
+
+    /// Every string under this value, duplicates included.
+    pub(crate) fn strings(&self, out: &mut Vec<String>) {
+        match self {
+            Json::String(s) => out.push(s.clone()),
+            Json::Array(items) => items.iter().for_each(|v| v.strings(out)),
+            Json::Object(pairs) => pairs.iter().for_each(|(_, v)| v.strings(out)),
+            _ => {}
+        }
+    }
+
+    /// Whether anything material stands here: a non-blank string or a
+    /// number, at any depth. `false`, `null`, `[]`, `{}` and `""`
+    /// carry no credential however the key above them is named, while
+    /// a number can be a PIN, so `{"token":false}` runs and
+    /// `{"token":123456}` doesn't.
+    fn material(&self) -> bool {
+        match self {
+            Json::String(s) => !s.trim().is_empty(),
+            Json::Number => true,
+            Json::Array(items) => items.iter().any(Json::material),
+            Json::Object(pairs) => pairs.iter().any(|(_, v)| v.material()),
+            Json::Null | Json::Bool => false,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Json {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Json, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Json;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Json, E> {
+                Ok(Json::Bool)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Json, E> {
+                Ok(Json::Number)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Json, E> {
+                Ok(Json::Number)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
+                Ok(Json::Number)
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Json, E> {
+                Ok(Json::String(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Json, E> {
+                Ok(Json::String(v))
+            }
+            fn visit_unit<E>(self) -> Result<Json, E> {
+                Ok(Json::Null)
+            }
+            fn visit_none<E>(self) -> Result<Json, E> {
+                Ok(Json::Null)
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Json, D::Error> {
+                <Json as serde::Deserialize>::deserialize(d)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Json::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some(pair) = map.next_entry()? {
+                    pairs.push(pair);
+                }
+                Ok(Json::Object(pairs))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+/// Whether a key asks a server to read the call as another method:
+/// `_method` in any nesting, or a method-override name. Server
+/// support for either spelling is unverified, and refusing the
+/// spelling is simpler than pricing a GraphQL POST as a read while
+/// an override beside it says DELETE.
+pub(crate) fn method_override_key(key: &str) -> bool {
+    let Some(decoded) = percent_decoded(key) else {
+        return true;
+    };
+    decoded
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .filter(|s| !s.is_empty())
+        .any(|segment| {
+            let lower = segment.to_ascii_lowercase();
+            lower == "_method" || lower == "_http_method" || method_override_header(segment)
+        })
+}
+
+/// [`method_override_key`] for a header name, where the override is
+/// spelled with hyphens: `X-HTTP-Method-Override`, `X-HTTP-Method`,
+/// `X-Method-Override` and their case spellings. A plain `Method`
+/// header isn't one, since nothing reads it as an override.
+pub(crate) fn method_override_header(name: &str) -> bool {
+    let parts = key_components(name.trim());
+    parts.iter().any(|p| p == "method")
+        && (parts.iter().any(|p| p == "override")
+            || parts.iter().any(|p| p == "http")
+            || parts.first().is_some_and(|p| p == "x"))
+        && parts.len() > 1
+}
+
 /// Whether a JSON body carries a credential: a credential-named key
-/// with something under it at any depth, or a string that's wholly a
-/// credential-bearing value. Prose inside a string stays prose, since
-/// a body that mentions a URL in a sentence is a body; the string
-/// answers only when the whole of it is the shaped value.
-fn json_credential(value: &serde_json::Value) -> bool {
+/// with material under it at any depth, every duplicate occurrence
+/// counted, or a string that's wholly a credential-bearing value.
+/// Prose inside a string stays prose, since a body that mentions a
+/// URL in a sentence is a body; the string answers only when the
+/// whole of it is the shaped value.
+fn json_credential(value: &Json) -> bool {
     match value {
-        serde_json::Value::Object(map) => map.iter().any(|(key, held)| {
-            (percent_decoded(key).is_none_or(|k| credential_key(&k))
-                && !matches!(held, serde_json::Value::Null)
-                && held.as_str().is_none_or(|s| !s.trim().is_empty()))
+        Json::Object(pairs) => pairs.iter().any(|(key, held)| {
+            (percent_decoded(key).is_none_or(|k| credential_key(&k)) && held.material())
+                || (method_override_key(key) && held.material())
                 || json_credential(held)
         }),
-        serde_json::Value::Array(items) => items.iter().any(json_credential),
-        serde_json::Value::String(s) => field_value_credential(s),
+        Json::Array(items) => items.iter().any(json_credential),
+        Json::String(s) => field_value_credential(s),
         _ => false,
     }
 }
@@ -916,20 +1163,166 @@ fn field_value_credential(value: &str) -> bool {
     };
     for candidate in [value, decoded.trim()] {
         if candidate.starts_with(['{', '[']) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(candidate) {
+            if let Some(json) = Json::parse(candidate.as_bytes()) {
                 if json_credential(&json) {
                     return true;
                 }
                 continue;
             }
         }
-        if !candidate.chars().any(char::is_whitespace)
-            && (named_credential(candidate) || password_shaped(candidate))
+        if candidate.starts_with('<') && xml_credential(candidate) {
+            return true;
+        }
+        let shaped = |text: &str| {
+            named_credential(text)
+                || password_shaped(text)
+                || embedded_url_credential(text)
+                || override_parameter(text)
+        };
+        if !candidate.chars().any(char::is_whitespace) && shaped(candidate) {
+            return true;
+        }
+        // Parameter text on several lines isn't prose for holding
+        // newlines: `access_token=…\nx=1` in a field file is a form
+        // body, while a paragraph has spaces on its lines.
+        let lines: Vec<&str> = candidate
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() > 1
+            && lines.iter().all(|l| !l.chars().any(char::is_whitespace))
+            && lines.iter().any(|l| shaped(l))
         {
             return true;
         }
     }
     false
+}
+
+/// Whether text carries a schemeful URL with userinfo of its own,
+/// wherever the URL stands. A named-parameter scan can't see
+/// `callback=https://u:…@evil.example/x`, because `callback` names
+/// no credential and the password isn't a parameter of anything; a
+/// token standing where the user name belongs counts too, since it
+/// can't be told from somebody else's user name. `git` and
+/// `x-access-token` with nothing after them stay, as they do on a
+/// target.
+fn embedded_url_credential(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let after = &rest[at + 3..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '\'' | '<' | '>')
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..end];
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') || !matches!(userinfo, "git" | "x-access-token") {
+                return true;
+            }
+        }
+        rest = &after[end.min(after.len())..];
+        if rest.is_empty() {
+            break;
+        }
+    }
+    false
+}
+
+/// The credential-named XML elements in `text`, as `(name start,
+/// value start)` for each one with material inside it. A namespace
+/// prefix isn't part of the name that matters, attributes answer
+/// through the named-parameter scan beside this, and an empty or
+/// self-closing element carries nothing.
+fn xml_credential_elements(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(open) = text[i..].find('<') {
+        let start = i + open;
+        let Some(close) = text[start..].find('>') else {
+            break;
+        };
+        let tag = &text[start + 1..start + close];
+        i = start + close + 1;
+        if tag.starts_with(['/', '!', '?']) || tag.trim_end().ends_with('/') {
+            continue;
+        }
+        let name = tag
+            .split(|c: char| c.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .rsplit(':')
+            .next()
+            .unwrap_or("");
+        if name.is_empty() || !credential_key(name) {
+            continue;
+        }
+        let value_start = start + close + 1;
+        let value = &text[value_start..];
+        let end = value.find('<').unwrap_or(value.len());
+        if !value[..end].trim().is_empty()
+            || value.starts_with("<![CDATA[")
+                && value
+                    .get(9..)
+                    .is_some_and(|v| !v.split("]]>").next().unwrap_or("").trim().is_empty())
+        {
+            out.push((start, value_start));
+        }
+    }
+    out
+}
+
+fn xml_credential(text: &str) -> bool {
+    !xml_credential_elements(text).is_empty()
+}
+
+/// Whether parameter text carries a method override, in any
+/// separator spelling the named-credential scan reads.
+fn override_parameter(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        if !matches!(b, b'=' | b':') {
+            return false;
+        }
+        let rest = text[i + 1..].trim_start_matches([' ', '\t', '"', '\'', '`']);
+        if rest.is_empty() || rest.starts_with(['&', '#', ';', ',', '|', '?', '}', ']', ')']) {
+            return false;
+        }
+        let mut start = i;
+        while start > 0
+            && !matches!(
+                bytes[start - 1],
+                b'?' | b'&'
+                    | b'#'
+                    | b';'
+                    | b','
+                    | b'|'
+                    | b'/'
+                    | b'\\'
+                    | b' '
+                    | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b'('
+                    | b')'
+                    | b'{'
+                    | b'}'
+                    | b'<'
+                    | b'>'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b'='
+                    | b':'
+            )
+        {
+            start -= 1;
+        }
+        let key = text[start..i].trim_matches([' ', '\t', '"', '\'']);
+        !key.is_empty() && method_override_key(key)
+    })
 }
 
 /// What credential a `gh api` field carries, when it carries one: a
@@ -946,9 +1339,11 @@ fn field_value_credential(value: &str) -> bool {
 /// write isn't a habit to lean on either; the price is real, since a
 /// call that means to send a token as data (checking or revoking one,
 /// a webhook's secret) can't run through the pacer. A typed `@file` or
-/// `@-` value isn't scanned, because its key already answered and the
-/// content is a body; ordinary body text, a GraphQL query and a
-/// `key=build-1` cache name all run as they did.
+/// `@-` value answers here only for its key, because the wrapper
+/// reads the content itself after the snapshot and judges it the way
+/// it judges `--input` — an earlier reading stopped at the key, so
+/// `-F data=@file` carrying `{"token":"…"}` ran the call the inline
+/// spelling refuses.
 pub(crate) fn api_field_credential(pair: &str, typed: bool) -> Option<&'static str> {
     let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
     if value.trim().is_empty() {
@@ -960,23 +1355,73 @@ pub(crate) fn api_field_credential(pair: &str, typed: bool) -> Option<&'static s
     if percent_decoded(key).is_none_or(|k| credential_key(&k)) {
         return Some("a credential under a credential-named field");
     }
+    if method_override_key(key) {
+        return Some("a method override");
+    }
     if typed && value.starts_with('@') {
         return None;
     }
     field_value_credential(value).then_some("a credential in a field value")
 }
 
-/// What credential a `gh api --input` body carries, when it carries
-/// one. JSON gets read as JSON, so a credential key at any depth
-/// refuses while prose in a body string stays prose. Anything else is
-/// read as the parameter text it could be, since a form-encoded
-/// `access_token=…` body is the same request without the braces.
+/// What credential a request body carries, when it carries one: a
+/// `gh api --input` body and the content of a typed `@file` or `@-`
+/// field alike, since gh sends both as data and the place a token
+/// stood in shouldn't decide whether anyone read it.
+///
+/// JSON gets read as JSON with every duplicate key kept, so a
+/// credential key with material under it refuses at any depth while
+/// prose in a body string stays prose and `{"token":false}` carries
+/// nothing to refuse. Anything else answers for what it could be: a
+/// form-encoded `access_token=…` is the same request without the
+/// braces, a URL with userinfo counts wherever it stands
+/// (`callback=https://u:…@evil.example/x` named no credential
+/// parameter at all), an XML `<token>…</token>` element counts, and
+/// a `_method` override refuses in either shape. Raw text stays
+/// stricter than a JSON string on purpose, because a `--input` file
+/// is the request itself rather than a place for prose: a paragraph
+/// mentioning `token=example` refuses there, while the same sentence
+/// inside `{"body":"…"}` runs.
 pub(crate) fn api_input_credential(bytes: &[u8]) -> Option<&'static str> {
-    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) {
+    if let Some(json) = Json::parse(bytes) {
         return json_credential(&json).then_some("a credential in the request body");
     }
     let text = String::from_utf8_lossy(bytes);
-    credential_parameter(&text).then_some("a credential in the request body")
+    let Some(decoded) = percent_decoded(&text) else {
+        return Some("percent-encoding nested too deeply to read in the request body");
+    };
+    [text.as_ref(), decoded.as_str()]
+        .iter()
+        .find_map(|candidate| {
+            if override_parameter(candidate) {
+                Some("a method override in the request body")
+            } else if named_credential(candidate)
+                || password_shaped(candidate)
+                || embedded_url_credential(candidate)
+                || xml_credential(candidate)
+            {
+                Some("a credential in the request body")
+            } else {
+                None
+            }
+        })
+}
+
+/// What credential the content of a typed `@file` or `@-` field
+/// carries. The content is one field value, so it meets the inline
+/// value's reading rather than `--input`'s: JSON and XML answer
+/// however they're spaced, parameter text and a URL with userinfo
+/// answer when they stand as the value, and a Markdown body that
+/// mentions `token=example` in a sentence stays the prose it is.
+/// That keeps `-F body=@notes.md` and a GraphQL query file running
+/// while `-F data=@file` holding `{"token":"…"}` refuses exactly as
+/// the inline spelling does.
+pub(crate) fn api_field_file_credential(bytes: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(bytes);
+    if override_parameter(text.trim()) && !text.trim().chars().any(char::is_whitespace) {
+        return Some("a method override in a field file");
+    }
+    field_value_credential(&text).then_some("a credential in a field file")
 }
 
 /// The scheme and authority of a value, even when the host after the
@@ -1527,7 +1972,11 @@ fn scrub_named_credential(text: &str) -> String {
         return "<redacted>".to_string();
     };
     let bytes = decoded.as_bytes();
-    let key_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    // Brackets belong to the name: `a[token]=…` refused as a
+    // parameter while it stayed whole in free text, because the
+    // scan wouldn't read back past the `]`.
+    let key_char =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']');
     // The earliest name wins, so `http.extraheader=Authorization: …`
     // stops at the git key rather than inside its value. The second
     // number is the separator, or the end of the name for a space.
@@ -1609,6 +2058,9 @@ fn scrub_named_credential(text: &str) -> String {
                 note(start, end, b' ');
             }
         }
+    }
+    for (start, value_start) in xml_credential_elements(&decoded) {
+        note(start, value_start - 1, b'>');
     }
     let Some((_, at, kind)) = best else {
         return text.to_string();
@@ -1806,11 +2258,24 @@ pub(crate) fn url_bearing(value: &str) -> bool {
     let read = |value: &str| {
         split_authority(value).is_some()
             || (unknown_scheme_endpoint(value).is_some() && value.contains(['/', '\\', '@']))
-            || (value.contains('@')
-                && value
-                    .split(['/', '\\'])
-                    .next()
-                    .is_some_and(|first| first.contains('@') && first.contains(':')))
+            || {
+                // Userinfo with something under it bears a target
+                // even with no colon anywhere: a clone flag carrying
+                // `SYNTHSECRET@evil.example/o/r` wasn't URL-bearing
+                // enough to reach target judgement, so a token-only
+                // bare target ran while the schemeful spelling
+                // refused. A branch like `foo@bar/baz` keeps its
+                // exemption, since nothing there looks like a host
+                // with a repository under it.
+                let parts = bare_parts(value);
+                parts.first().is_some_and(|first| {
+                    first.rsplit_once('@').is_some_and(|(userinfo, host)| {
+                        !userinfo.is_empty()
+                            && !host.is_empty()
+                            && (first.contains(':') || host.contains('.') || parts.len() >= 3)
+                    })
+                })
+            }
     };
     read(value) || percent_decoded(value).is_some_and(|d| read(&d))
 }
@@ -2899,7 +3364,7 @@ mod tests {
             "a `gh api` Authorization header would win over the credential gh-paced \
              proved for acct on github.com; the configured login is the only one \
              this call may run as, so drop the header",
-            "the stored token has a shape no token has, and tokens=1 tokenizer=x \
+            "the stored token has a shape no token has, and tokenizer=x \
              secretary=y",
             "do not store GH_TOKEN or GITHUB_TOKEN here",
             "a `url...insteadOf` or `credential.helper` in a config value",
@@ -3326,6 +3791,12 @@ mod tests {
             format!("access_token%3d{canary}"),
             format!("config set oauth_token {canary}"),
             format!("--jq token={canary}"),
+            format!("a[token]={canary} rest"),
+            format!("a[passwords][]={canary}"),
+            format!("passwords={canary}"),
+            format!("Authentication: {canary}"),
+            format!("<token>{canary}</token> rest"),
+            format!("tokens={canary}"),
         ] {
             let clean = strip_credentials(&text);
             assert!(!clean.contains(canary), "{text:?} -> {clean:?}");
@@ -3335,7 +3806,7 @@ mod tests {
         // credential behind them keep their spelling.
         for text in [
             "the stored token has a shape no token has",
-            "tokens=1 tokenizer=x secretary=y author=z key=cache-1",
+            "tokenizer=x secretary=y author=z key=cache-1",
             "auth status --active and secret set NAME",
             "bearer token, basic auth, and basic checks still run",
             "repos/o/r/branches/feat%2Fx a%3Db",
@@ -3404,6 +3875,25 @@ mod tests {
             "",
         ] {
             assert_eq!(target_credential(value, "octocat"), None, "{value:?}");
+        }
+        // A bare token-only target bears a URL wherever a clone flag
+        // carries one, while a branch and a filter don't.
+        for value in [
+            "SYNTHSECRET@evil.example/o/r",
+            "SYNTHSECRET@intranet/o/r",
+            "git@github.com:o/r.git",
+            "https://evil.example/o/r",
+        ] {
+            assert!(url_bearing(value), "{value:?}");
+        }
+        for value in [
+            "foo@bar/baz",
+            "blob:none",
+            "release-1.2/fix",
+            "main",
+            "2026-01-01",
+        ] {
+            assert!(!url_bearing(value), "{value:?}");
         }
         // A credential request beside another credential refuses too.
         assert!(
@@ -3606,6 +4096,44 @@ mod tests {
             "sessioncredentialbytes",
             "myprivatekey",
             "jwtvalue",
+            // Plurals and the ordinary concepts a cold review walked
+            // past the predicate with, beside neighbours it didn't
+            // name.
+            "passwords",
+            "secrets",
+            "cookies",
+            "tokens",
+            "authentication",
+            "authorisation",
+            "ssh_key",
+            "deploy_key",
+            "code_verifier",
+            "client_assertion",
+            "sessions",
+            "signatures",
+            "passphrases",
+            "secretvalues",
+            "gpg_key",
+            "host_key",
+            "storage_key",
+            "key_material",
+            "keyfile",
+            "connection_string",
+            "connectionstring",
+            "recovery_code",
+            "device_code",
+            "otp",
+            "csrf",
+            "pin",
+            "hmac",
+            "Authentication",
+            "a[token]",
+            "a[passwords][]",
+            "mysshkey",
+            "assertionvalue",
+            "passwords2",
+            "creds2",
+            "authentications",
         ] {
             assert!(credential_key(key), "{key}");
         }
@@ -3615,12 +4143,16 @@ mod tests {
             "keyboard",
             "sort_key",
             "public_key",
-            "deploy_key",
             "key",
             "key_id",
+            "keypath",
+            "keynote",
             "tokenizer",
-            "tokens",
             "secretary",
+            "authenticated",
+            "pinned",
+            "private",
+            "client_id",
             "passenger",
             "tokentype",
             "X-GitHub-Api-Version",
@@ -3701,6 +4233,65 @@ mod tests {
             None
         );
         assert_eq!(api_input_credential(b"ordinary request text"), None);
+        // Duplicate keys keep every occurrence, since gh sends the
+        // original bytes whichever copy a front end keeps. Material
+        // is the question, so an empty or boolean token carries
+        // nothing while a numeric one can be a PIN.
+        for body in [
+            br#"{"token":"SYNTHSECRET","token":""}"#.as_slice(),
+            br#"{"token":"","token":"SYNTHSECRET"}"#,
+            br#"{"a":{"secret":"x","secret":null}}"#,
+            br#"{"tok\u0065n":"SYNTHSECRET","body":"ok"}"#,
+            br#"{"token":123456}"#,
+            br#"{"token":[null,"SYNTHSECRET"]}"#,
+            br#"{"_method":"DELETE"}"#,
+            b"_method=DELETE&x=1",
+            b"callback=https://u:SYNTHSECRET@evil.example/x",
+            b"callback=https://SYNTHSECRET@evil.example/x",
+            b"<token>SYNTHSECRET</token>",
+            b"<x><ns:password> SYNTHSECRET </ns:password></x>",
+            b"<token><![CDATA[SYNTHSECRET]]></token>",
+            b"passwords=SYNTHSECRET",
+            b"a[token]=SYNTHSECRET",
+        ] {
+            assert!(api_input_credential(body).is_some(), "{body:?}");
+        }
+        for body in [
+            br#"{"token":false}"#.as_slice(),
+            br#"{"token":[]}"#,
+            br#"{"token":null,"secret":{},"password":""}"#,
+            br#"{"body":"a token=example in prose"}"#,
+            b"<token></token>",
+            b"<token/>",
+            b"callback=https://evil.example/x",
+            b"callback=https://git@evil.example/x",
+        ] {
+            assert_eq!(api_input_credential(body), None, "{body:?}");
+        }
+        // Raw request text stays stricter than a JSON string: the
+        // file is the request itself, not a place for prose.
+        assert!(api_input_credential(b"a token=example in prose").is_some());
+        // A field file is one value, so Markdown prose and a GraphQL
+        // document run while the shaped spellings refuse exactly as
+        // they do inline.
+        for body in [
+            br#"{"token":"SYNTHSECRET","token":""}"#.as_slice(),
+            b"token=SYNTHSECRET\n",
+            b"access_token=SYNTHSECRET\nx=1\n",
+            b"<token>SYNTHSECRET</token>",
+            b"https://u:SYNTHSECRET@evil.example/x",
+            b"_method=DELETE",
+        ] {
+            assert!(api_field_file_credential(body).is_some(), "{body:?}");
+        }
+        for body in [
+            b"# Notes\n\nA token=example in prose, and a token has a shape.\n".as_slice(),
+            b"query { viewer { login } }\n",
+            b"query { repository(owner:\"o\", name:\"r\") { id } }",
+            br#"{"body":"a token=example in prose"}"#,
+        ] {
+            assert_eq!(api_field_file_credential(body), None, "{body:?}");
+        }
         for header in [
             "X-Api-Key: SYNTHSECRET",
             "X-GitHub-Token: SYNTHSECRET",
@@ -3715,6 +4306,9 @@ mod tests {
             "Accept: Bearer SYNTHSECRET",
             "X-Custom: token=SYNTHSECRET",
             "X-Custom: https://u:SYNTHSECRET@evil.example/",
+            "Authentication: SYNTHSECRET",
+            "Authorisation: SYNTHSECRET",
+            "X-Cookies: SYNTHSECRET",
         ] {
             assert!(credential_header(header).is_some(), "{header}");
         }
@@ -3879,6 +4473,25 @@ mod tests {
             "GH_DEBUG_API",
             "WGETRC",
             "KEYLOGFILE",
+            "GHCR_TOKEN",
+            "GHE_TOKEN",
+            "GITHUBTOKEN",
+            "GHTOKEN",
+            "ACTIONS_RUNTIME_TOKEN",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            "GH_AUTHENTICATION",
+            "MY_GITHUB_PAT",
+            "TEAM_GH_SECRET",
+            "NPM_CONFIG_STRICT_SSL",
+            "NPM_CONFIG_CAFILE",
+            "PGSSLMODE",
+            "MY_TLS_VERIFY",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "PYTHONSTARTUP",
         ] {
             assert!(per_call_child_variable(name), "{name}");
         }
@@ -3890,7 +4503,10 @@ mod tests {
             "GH_CONFIG_DIR",
             "GH_PACED_ACCOUNT",
             "GITHUB_ACTIONS",
+            "ACTIONS_CACHE_URL",
+            "GHOST",
             "HOME",
+            "PATH",
         ] {
             assert!(!per_call_child_variable(name), "{name}");
         }

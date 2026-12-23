@@ -116,7 +116,36 @@ names only the settled host, and every spawn drops TLS weakening and GitHub
 token aliases by meaning. The inventory also stopped naming three configurable
 seams where the tree has them by the dozen, herdr-run's default `gh` allowlist,
 the planner's `--net-wrapper` and Python wrkviz's `GhApiTransport(gh=...)`
-included. The identity rounds were checked
+included. The review of that round found the central pricing holding and the
+neighbouring spellings still carrying credentials or another identity past the
+proof, beside a plain regression of its own: the Rust planner guessed a wrapped
+call's inner program from the wrapper's length, so any `--net-wrapper` made an
+unwrapped `git rev-parse …` look for `rev-parse` on `PATH`. `net()` is the one
+place that knows a host call carries a wrapper now, local git never meets one,
+and a bare explicit program — `$AGENT_UTILS_GH`'s first word, `--gh-cmd`,
+Python wrkviz's transport, a bare `$GH_PACED_REAL_GH`, Rust dagrun's sync
+`gh`, `git` and `unzip` — resolves to the canonical first executable in a
+nonempty entry or refuses by name. Only the first word is anyone's to resolve,
+so `env FOO=1 gh`, a `bash -c` command and a caller's own wrapper still search
+`PATH` on their own terms, and Python dagrun's git backend, other tools' bare
+spawns and Rust dagrun outside sync mean the empty-entry claim still isn't
+tree-wide. The real gh meets one judgment in gh-paced itself, since `gh-team`
+and the printed wrappers exec it with `--real-gh` and a direct caller arrives
+there too; the scripts needed no second copy, and a fake that merely mentions
+gh-paced in a comment now refuses as the real gh. A typed field file's content
+answers like the inline spelling, JSON keeps every duplicate key for the
+credential check, the content guard, admin fields and query extraction alike,
+and credential keys, non-JSON bodies and the environment sweep all answer by
+component meaning rather than by the prefixes a review walked past. The host
+claim got its scope at the same time, because `x.example:8443:` is invalid
+wherever a route reads a host — the configured resolver routes, gh-paced and
+the wrappers — while the Rust planner, Rust dagrun, the override and no-account
+routes, Python's `--gh-cmd` and explicit transport and the planners' git
+fetches don't read one, although the ambient variables still travel. Two breaks
+the earlier round made without saying so are named where they happened: a
+relative `PATH` entry in both planners started counting from the process's
+directory rather than `--git-dir`, and `browse -bL0` and `status -eL0/x`
+refused once every read met the one limit reader. The identity rounds were checked
 hermetically, against recorder fakes with synthetic values and no gh on
 `PATH`; no real gh, credential store or network stood behind them, so what
 only the real CLI could confirm stays named as unconfirmed rather than
@@ -164,12 +193,35 @@ check answers for every reading rather than that winner, so a hooks `GET`
 entry doesn't cover a `DELETE` beside it, every `--input` contributes its
 fields, a branch rename is a POST alone, and every write on `repos/o/r` is its
 settings. An admitted hooks `GET` stays a READ, since admission never repriced
-anything. One limit reader serves every read and search except `auth status`,
+anything. The endpoint's own query string joined those readings in the following
+round, since collecting GraphQL documents from fields and inputs alone priced
+`graphql?query=mutation{x}` beside a benign field as a read, and an admin
+entry's `fields=` ignored `repos/o/r?private=true` beside an allowed
+`default_branch`. One parameter reader serves both questions — decoded to a fixed
+point before anything splits, `&`, `;`, `,`, `?` and `#` all separating, a
+fragment counted — and the query answers per reading, because readings are
+alternatives for one call. A query in the URL alone is a READ, an innocent
+`?per_page=100` beside a restricted entry refuses unless the entry names it, a
+method override refuses as a spelling in a header, a field, a query or a body
+file, `--preview` and `-p` have to name a plain preview or a comma list of them,
+and the collaborator exemption names exactly one segment. Whether GitHub honours
+a URL document beside a field, an override, or a preview turned into an `Accept`
+header is inference in each case; nobody here has confirmed any of it against a
+real gh, and the wrapper doesn't lean on a front end rejecting the shape. An
+admin allow is recorded only after the body and content checks pass, although
+admission can still refuse the call for its budget, so the event isn't proof gh
+ran it. One limit reader serves every read and search except `auth status`,
 whose exact parser refuses a `-L`; a zero, negative, non-numeric, empty,
-missing or too-large limit refuses at an unbounded cost (exit 64) beside a
-valid one too, and a missing watch interval answers the same way, because
-charging one token leaned on gh rejecting a shape nobody had confirmed on every
-list. Every priced flag counts — each method, `--input`, limit and interval —
+missing or past-Go's-64-bit-int limit refuses at an unbounded cost (exit 64)
+beside a valid one too, and a missing watch interval answers the same way,
+because charging one token leaned on gh rejecting a shape nobody had confirmed
+on every list. The largest limit gh can read prices at that cost instead and
+admission answers 75, which is the exit the code always gave a huge parseable
+limit, whatever the guide once promised. Inside a shorthand group the scan uses
+the guard's arity tables now, so `-lLTS`, `-aLinus`, `-bLTS`, `browse -bL0`,
+`status -eL0/x` and `codespace ports -cL0` run again, while bundled booleans
+still price, an unknown letter doesn't stop the scan, and a separate value that
+looks like the flag keeps the superset. Every priced flag counts — each method, `--input`, limit and interval —
 and pagination or a watch is on when any occurrence is on. That's honest about
 scripts rather than convenient for them: `--paginate --paginate=false` costs
 10, so a wrapper that means to override its caller drops the caller's flag,
@@ -177,7 +229,9 @@ while a single false is off and `--include` keeps pflag's last occurrence
 because it only describes output. `pr list --label -dL --limit 1000` refuses
 for the same reason, and `--label=-dL` is the remedy. The tree comes from gh's
 reference, which has no `repo deploy-key view`, so that word stays opaque WRITE
-beside a READ list, while `release verify-asset` reads beside `verify`.
+beside a READ list, while `release verify-asset` reads beside `verify`, as it
+already did in the parent commit; only the guide's tree caught up there, and the
+changelog's exit sentence shouldn't have claimed a move.
 
 gh's own aliases are expanded first, the way gh 2.97 expands them, and the
 expansion is what is classified, guarded and passed to gh (see round 5).
@@ -340,14 +394,21 @@ snapshot halves it when the search pool drops to 50%.
 
 All of these run in `cargo test -p gh-paced` (`tests/replay.rs`) with a fake gh
 and a scripted clock, so no network is used and nothing measures the host. The
-clock moves only when a test moves it, a lock holder stays until the test
-releases it, and the assertions are outcomes: the wait the code computed in its
-refusal, the lock loop's monotonic readings, who ran and who didn't. No `SLACK`
+clock moves only when a test moves it, and the assertions are outcomes: the lock
+loop's monotonic readings, who ran and who didn't. A lock-contention observer
+carries the waiting evidence now. The code tells it the wait being offered the
+first time another process turns out to hold the lock, so a test asserts the
+number the code computed and releases its holder in answer, instead of reading
+a wait back out of a refusal message, letting a 500 ms real-time release race the
+call to the lock, or sleeping 300 ms and hoping the worker arrived. No `SLACK`
 and no elapsed window remain, after a review found one-second units governing
 refusal and bound assertions under a claim that the tests didn't time a hot
 machine. Capture got the same treatment beside them, since its spawn and
 collection now split and a deadline starts only after the descendant under test
-exists, while the cli tests check computed waits rather than elapsed ones.
+exists, while the cli tests check computed waits rather than elapsed ones. The
+drainer test hands its ambient environment in rather than mutating the whole test
+process around parallel neighbours, and the gh-team and conformance suites honour
+`GH_PACED_TEST_PATH`, so a hermetic run can point at coreutils with no gh on it.
 Numbers below are the test's own `eprintln!` output from one run.
 
 ### (a) The content guard refuses the archive parts

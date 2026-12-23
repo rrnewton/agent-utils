@@ -1292,8 +1292,9 @@ profile summaries. `run --profile-sync BACKEND` can download a shared summary
 before planning and upload merged samples afterward. Run the relevant command
 with `--help` for backend and direction syntax. A
 `github-artifacts:<name>[#<owner/repo>]` backend reaches GitHub through `gh`,
-so it needs the account configuration "Installation and library use" describes
-before it can list or download anything; a `git:` backend authenticates however
+on the terms "Installation and library use" describes for this edition, since
+which side resolves an identity and which side only resolves programs differs
+between them; a `git:` backend authenticates however
 git's configuration says.
 
 ## Boxing one command
