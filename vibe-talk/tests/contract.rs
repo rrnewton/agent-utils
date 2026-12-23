@@ -2043,6 +2043,7 @@ fn samples() -> Value {
                     },
                     covered_ids: vec![MessageId("1010".into())],
                     cited_ids: vec![MessageId("1010".into())],
+                    cited_addresses: Some(vec!["?c=chan&v=all&m=discord:chan:1010".into()]),
                     fresh_ids: vec![MessageId("1010".into())],
                     markable_ids: vec![MessageId("1010".into())],
                     footer_links: vec![CatchupFooterLink {

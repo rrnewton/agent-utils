@@ -627,11 +627,11 @@ async fn run_channel(
         },
         covered_ids,
         cited_ids,
-        cited_addresses: {
+        cited_addresses: Some({
             let mut held: Vec<_> = trusted.iter().cloned().collect();
             held.sort();
             held
-        },
+        }),
         fresh_ids: Vec::new(),
         // A daily summary doesn't offer to mark its whole day read. The
         // reader's read state isn't the job's to move, by button or otherwise.

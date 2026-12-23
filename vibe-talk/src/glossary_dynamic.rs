@@ -159,6 +159,19 @@ pub fn live_entries(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
         .collect()
 }
 
+/// Entries for one channel, scoped rows ahead of legacy ones.
+#[must_use]
+pub fn for_channel(entries: Vec<DynamicEntry>, channel: Option<&str>) -> Vec<DynamicEntry> {
+    let mut held: Vec<_> = entries
+        .into_iter()
+        .filter(|row| {
+            channel.is_none_or(|held| row.channel.as_deref().is_none_or(|scope| scope == held))
+        })
+        .collect();
+    held.sort_by_key(|row| row.channel.is_none());
+    held
+}
+
 /// Load the live dynamic entries for `state_dir` (empty when no file exists).
 #[must_use]
 pub fn load_entries(state_dir: &Path) -> Vec<DynamicEntry> {
@@ -476,5 +489,16 @@ mod candidate_tests {
             "a tool that rewrites deployment manifests",
             &[usage]
         ));
+    }
+
+    #[test]
+    fn a_scoped_definition_wins_over_a_legacy_one() {
+        let mut scoped = entry("moonbase", "this channel's job");
+        scoped.channel = Some("c1".to_owned());
+        let mut other = entry("moonbase", "another channel's job");
+        other.channel = Some("c2".to_owned());
+        let held = for_channel(vec![entry("moonbase", "legacy"), scoped, other], Some("c1"));
+        assert_eq!(held[0].definition, "this channel's job");
+        assert_eq!(held.len(), 2);
     }
 }
