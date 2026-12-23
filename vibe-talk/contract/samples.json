@@ -175,6 +175,9 @@
     {
       "current_summary": {
         "backend": "meta-gateway",
+        "cited_addresses": [
+          "?c=chan&v=all&m=discord:chan:1010"
+        ],
         "cited_ids": [
           "1010"
         ],

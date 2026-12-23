@@ -405,7 +405,10 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       const root = document.getElementById(id);
       if (!root) continue;
       for (const button of Array.from(root.querySelectorAll(".glossary-term"))) {
-        button.replaceWith(document.createTextNode(button.textContent || ""));
+        const held = normalize(button.getAttribute("data-glossary-term") || button.textContent || "");
+        if (termsChannel !== channel || !list.some((entry) => normalize(entry.term) === held)) {
+          button.replaceWith(document.createTextNode(button.textContent || ""));
+        }
       }
     }
     termsChannel = channel;

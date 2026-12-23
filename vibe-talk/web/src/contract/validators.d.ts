@@ -1348,6 +1348,12 @@ export interface DiscussSummary {
    */
   backend: string;
   /**
+   * Exact citation addresses the server shaped into `text`. Update trusts
+   * these recorded addresses when it re-renders merged sections; it never
+   * parses addresses back out of model prose. Absent in legacy records.
+   */
+  cited_addresses?: string[] | null;
+  /**
    * The cited subset of `covered_ids`, first-citation order.
    */
   cited_ids: MessageId[];

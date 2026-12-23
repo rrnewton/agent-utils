@@ -26,7 +26,6 @@ use super::api;
 use crate::auth::Scope;
 use crate::model::{ChannelId, ChannelInfo, Message};
 use crate::state::AppState;
-use crate::store::StateStore as _;
 
 /// How long one channel waits between daily attempts, success or failure.
 pub const DAILY_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
@@ -779,6 +778,12 @@ async fn resolve_pending(
     let mut unresolved: Vec<String> = pending.terms.iter().skip(cap).cloned().collect();
     let used = pending.terms.len().min(cap);
     for term in pending.terms.iter().take(cap) {
+        if api::dynamic_glossary_entries(state).iter().any(|row| {
+            row.channel.as_deref() == Some(channel.id.as_str())
+                && row.norm == crate::glossary_dynamic::normalize(term)
+        }) {
+            continue;
+        }
         match api::extract_glossary_reply(
             state,
             Scope::Read,
@@ -824,6 +829,7 @@ async fn resolve_pending(
     used
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn learn_terms(
     state: &AppState,
     channel: &ChannelInfo,

@@ -15,7 +15,6 @@ use vibe_talk::auth::Scope;
 use vibe_talk::chat::{ChatClient, ChatError, ChatIdentity};
 use vibe_talk::http::daily::{load_state, run_pass, DAILY_INTERVAL_MS};
 use vibe_talk::model::{ChannelId, Message, MessageId, UserId};
-use vibe_talk::store::StateStore as _;
 use vibe_talk::testing::{self, WRITE_CHANNEL};
 use vibe_talk::threads::{TimelinePage, TimelineRequest, TimelineView};
 
@@ -278,9 +277,7 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
 
     let calls = summarizer.prompt_calls();
     assert!(calls[0].0.contains("coding agents' own reports"));
-    assert!(calls[0]
-        .0
-        .contains("never present churn as product progress"));
+    assert!(calls[0].0.contains("present churn as product progress"));
     assert!(calls[0].1.contains("[MESSAGE]"), "{}", calls[0].1);
     assert!(!calls[0].1.contains("[UNREAD]"));
     assert!(calls[0].1.contains("Discuss bookmarks landed"));

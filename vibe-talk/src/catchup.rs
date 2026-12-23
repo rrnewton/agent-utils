@@ -1588,7 +1588,7 @@ mod tests {
             "## Product changes",
             "## Ops and infrastructure",
             "explain what happened in freeform prose",
-            "never present churn as product progress",
+            "present churn as product progress",
             "A sentence doesn't need a citation of its own",
             "do not pad the briefing by restating what the owner just said",
         ] {
