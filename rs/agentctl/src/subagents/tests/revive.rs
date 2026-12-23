@@ -10492,10 +10492,12 @@ fn an_interrupted_auto_fresh_revive_keeps_its_notice_and_its_order() {
 }
 
 #[test]
-fn a_fresh_restart_whose_teaching_hasnt_landed_keeps_its_journal() {
+fn a_fresh_restart_whose_teaching_hasnt_landed_keeps_its_barrier() {
     // The fresh mark rides the record, and the lane is paused, so the
-    // teaching queues as its barrier and nothing drains. The result
-    // carries its state and the restart journal stands.
+    // teaching queues as its barrier and nothing drains. The barrier
+    // is the fence: the restart journal stood under the old token and
+    // fenced nothing, so it goes, and the re-arm notice queues behind
+    // the teaching instead of vanishing into a refused send.
     let (fixture, mut old) = live_muse_worker();
     old.paused = true;
     old.extra.insert(
@@ -10515,11 +10517,269 @@ fn a_fresh_restart_whose_teaching_hasnt_landed_keeps_its_journal() {
         "{result}"
     );
     assert!(
-        fixture
+        !fixture
             .root
             .join("registry/.restarts")
             .join(format!("{}.json", old.token))
             .exists(),
-        "the restart journal stands: {result}"
+        "the restart journal promised a fence it wasn't: {result}"
+    );
+    assert_eq!(result["notified"], true, "{result}");
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    let notice = fs::read_dir(queue.join("inbox"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with("restart-"))
+        .unwrap_or_else(|| panic!("no re-arm notice queued for the resume: {result}"));
+    let notice = notice.trim_end_matches(".json");
+    assert_eq!(
+        agent::receipt(&queue, notice).unwrap().0["state"],
+        "held",
+        "the notice waits behind the teaching"
+    );
+}
+
+const ACKED: &str = "failed-archive-2026-12-16";
+
+/// One failure `failed ack` already moved to a dated archive, sidecar
+/// and all, in the old generation's queue.
+fn queue_old_acknowledged(fixture: &Fixture, id: &str, text: &str, order: Option<Value>) {
+    let lane = fixture
+        .root
+        .join(format!("registry/agents/worker/queue/{ACKED}"));
+    agent::create_private_directory(&lane, "test queue lane", true, false).unwrap();
+    let mut document = json!({
+        "id": id, "text": text,
+        "queued_at": agent_queue::queue::unix_seconds() - 3600.0,
+        "delivery_attempts": 3,
+        "delivery_error": "the paste may have been submitted",
+    });
+    if let Some(order) = order {
+        document["delivery_order"] = order;
+    }
+    agent::atomic_json(&lane.join(format!("{id}.json")), &document).unwrap();
+    agent::atomic_json(
+        &lane.join(format!("{id}.json.error")),
+        &json!({"error": "the paste may have been submitted"}),
+    )
+    .unwrap();
+}
+
+/// Every copy of `id` a queue holds, whatever directory it's in.
+fn queue_copies(queue: &Path, id: &str) -> Vec<PathBuf> {
+    let mut copies: Vec<PathBuf> = fs::read_dir(queue)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .map(|lane| lane.join(format!("{id}.json")))
+                .filter(|path| path.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    copies.sort();
+    copies
+}
+
+#[test]
+fn an_acknowledged_barrier_carries_its_hold_and_a_fresh_revive_supersedes_it() {
+    // Acknowledging a failed digest is tidying, not an operator's
+    // word about the teaching. The carry used to read `failed/`
+    // alone, so a barrier the ack had moved to a dated archive lost
+    // its hold at the revive and the old queue typed untaught.
+    let (fixture, _old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    queue_old_acknowledged(
+        &fixture,
+        "teach-1",
+        "the teaching",
+        Some(json!({"kind": "barrier", "sequence": 0})),
+    );
+    queue_old_acknowledged(&fixture, "old-failed", "an ordinary failure", None);
+    queue_old_acknowledged(
+        &fixture,
+        "after-1",
+        "a teaching behind a slash",
+        Some(json!({"kind": "after", "id": "m-1"})),
+    );
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    // Same-named archive, sidecar and all, and still holding: the
+    // revive's own drain typed nothing behind it.
+    assert!(
+        queue.join(format!("{ACKED}/teach-1.json")).exists(),
+        "{result}"
+    );
+    assert!(
+        queue.join(format!("{ACKED}/teach-1.json.error")).exists(),
+        "{result}"
+    );
+    assert_eq!(result["queued_pending"], json!(["m-1"]), "{result}");
+    assert!(
+        fixture.client.runs.lock().unwrap().is_empty(),
+        "the ack released the hold: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    let held = agent::receipt(&queue, "m-1").unwrap().0;
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(
+        held["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("teach-1"),
+        "{held}"
+    );
+    // Only the barrier had force left. An ordinary acknowledged
+    // failure, and a failed dependency, stay forensic.
+    assert!(queue_copies(&queue, "old-failed").is_empty(), "{result}");
+    assert!(queue_copies(&queue, "after-1").is_empty(), "{result}");
+    // The Rust cancel verb is the operator's word that ends it, on
+    // the archived copy itself, and the work behind it then types.
+    fixture
+        .manager()
+        .cancel_message("worker", "teach-1", "the operator set it aside")
+        .unwrap();
+    let drained = fixture
+        .manager()
+        .drain("worker", DrainOptions::default())
+        .unwrap();
+    assert_eq!(drained.delivered, ["m-1"], "{drained:?}");
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["queued prompt m-1"]);
+
+    // A fresh conversation supersedes the same filing instead: the
+    // old teaching mustn't hold or teach it, wherever the ack put it.
+    let (fixture, _old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    queue_old_acknowledged(
+        &fixture,
+        "old-teach",
+        "the old conversation's teaching",
+        Some(json!({"kind": "barrier", "sequence": 0})),
+    );
+    queue_old_acknowledged(&fixture, "old-failed", "an ordinary failure", None);
+    fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["orientation"]["delivered"], true, "{result}");
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [orientation_text(), "queued prompt m-1".to_owned()]
+    );
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    assert_eq!(
+        queue_copies(&queue, "old-teach"),
+        [queue.join("cancelled/old-teach.json")],
+        "{result}"
+    );
+    let aside = agent::read_private_json(&queue.join("cancelled/old-teach.json")).unwrap();
+    assert_eq!(aside["cancel_reason"], "superseded", "{aside}");
+    assert_eq!(
+        aside["superseded_by"], result["orientation"]["message_id"],
+        "{aside}"
+    );
+    assert!(queue_copies(&queue, "old-failed").is_empty(), "{result}");
+}
+
+#[test]
+fn a_plain_restart_reports_a_null_orientation() {
+    // A plain restart carries the orientation field too, null when
+    // the revive taught nobody, so a reader never has to guess
+    // whether an absent key means untaught or unreported.
+    let (fixture, _old) = live_muse_worker();
+    *fixture.client.muse_editor.lock().unwrap() = Some(
+        super::herdr_compatibility::MuseEditor::new("Launch overrides", false, None),
+    );
+    let result = fixture
+        .manager()
+        .restart_stopping(
+            "worker",
+            false,
+            Duration::from_secs(30),
+            TIMEOUT,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(result["orientation"], Value::Null, "{result}");
+    assert_eq!(result["notes"], json!([]), "{result}");
+
+    // The fresh case the paused test beside this one can't reach.
+    // A teaching already failed at the revive finish errors there
+    // and keeps that journal, so this one has to file during the
+    // restart itself: the fake's Muse pane can't take literal
+    // input, and the revive drain quarantines the barrier as
+    // possibly submitted. The restart's own drain and its re-arm
+    // send then run against the filing, which is the combined path.
+    let (fixture, mut old) = live_muse_worker();
+    old.extra.insert(
+        "fresh_revive".to_owned(),
+        json!({"schema": "agentctl-fresh-revive/v1", "session": "sess-fresh-358",
+               "reason": "the operator asked for a fresh conversation"}),
+    );
+    fixture.manager().save(&old).unwrap();
+    let result = fixture
+        .manager()
+        .restart_stopping(
+            "worker",
+            false,
+            Duration::from_secs(30),
+            TIMEOUT,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(result["orientation"]["state"], "failed", "{result}");
+    assert_eq!(result["orientation"]["delivered"], false, "{result}");
+    let notes = result["notes"].to_string();
+    assert!(notes.contains("is failed, not delivered"), "{result}");
+    assert!(
+        notes.contains("its barrier keeps everything behind it from typing first"),
+        "{result}"
+    );
+    // The note names the failure itself, from the queue as it
+    // stands after every drain, not a stale pre-drain reason.
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    let id = result["orientation"]["message_id"].as_str().unwrap();
+    let filed = agent::read_private_json(&queue.join(format!("failed/{id}.json"))).unwrap();
+    let error = filed["delivery_error"].as_str().unwrap_or_default();
+    assert!(!error.is_empty(), "{filed}");
+    assert_eq!(result["orientation"]["reason"], error, "{result}");
+    // The re-arm notice queued behind the filing and stayed there:
+    // no drain this restart made typed past the barrier.
+    let notice = fs::read_dir(queue.join("inbox"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with("restart-"))
+        .unwrap_or_else(|| panic!("no re-arm notice queued behind the barrier: {result}"));
+    let notice = notice.trim_end_matches(".json");
+    let held = agent::receipt(&queue, notice).unwrap().0;
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(
+        held["reason"].as_str().unwrap_or_default().contains(id),
+        "{held}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("restarted in place")),
+        "the notice typed past a failed barrier: {:?}",
+        fixture.client.runs.lock().unwrap()
     );
 }

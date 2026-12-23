@@ -369,7 +369,8 @@ instructions, add a `CLAUDE.md` whose first line is `@AGENTS.md`.) For `{{SLOT_P
 `{{AGENT_UTILS_COMMIT}}` with `git -C "$H/agent-utils" rev-parse --short HEAD`. Leave the "Project
 rules" section for the owner. Neither protocol block teaches reporting or messaging, because
 the one-time orientation agentctl puts above a fresh lane's brief already does that once —
-`DONE:` and `BLOCKED:` only, with waiting counted as blocked — and a second copy in every
+the registry's configured verdict words, `DONE:` and `BLOCKED:` by default, with waiting
+counted as blocked — and a second copy in every
 brief would just cost tokens and drift from the first.
 
 Sandbox off (`cgroup`):

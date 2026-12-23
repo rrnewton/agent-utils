@@ -18,7 +18,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agentctl import __version__, registry_layout, sender_header
-from agentctl.agent import _shown_error
+from agentctl.agent import QueueResult, _shown_error
 from agentctl.client import HerdrClient
 from agentctl.errors import (
     AgentPending, AgentPossiblySubmitted, HerdrRunError, resend_decision, safe_to_retry, still_queued,
@@ -158,6 +158,29 @@ def _print_json_error(args: argparse.Namespace, message: str, exit_code: int) ->
     except BrokenPipeError:
         pass  # the pipe went away under the document; stderr still answers
     print(f"agentctl: {message}", file=sys.stderr)
+
+
+def _drain_exit(result: QueueResult) -> int:
+    """A drain's exit, in the ranking both editions share (#3091).
+
+    An unknown queue state outranks a quarantine, a quarantine
+    outranks a remainder, and a drain that only set prompts aside
+    untyped isn't a success. Reading ``blocked`` first hid exactly
+    the filing a caller most needs to see: a teaching quarantined at
+    its attempt bound, with the work behind it still held, exited 75
+    here and 76 in Rust over byte-identical documents (owner 358).
+    This edition's own paths never name an unknown prompt, since it
+    runs no wrapper, but the ranking still answers for one.
+    """
+    if result.unknown:
+        return 1
+    if result.quarantined:
+        return 76
+    if result.blocked is not None:
+        return 75
+    if result.cancelled and not result.delivered:
+        return 65
+    return 0
 
 
 #: How the top level groups the commands it still lists. Names and
@@ -367,7 +390,7 @@ def _delivery(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--working-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",
         help="interactive only: wait for evidence that input was accepted (default: 30 seconds)")
     parser.add_argument("--max-attempts", type=_bounded_uint, default=3, metavar="COUNT",
-        help="interactive only: delivery attempt limit; uncertain input is never replayed automatically (default: 3)")
+        help="interactive only: delivery attempt limit; a pane drain files any prompt whose attempts reach a call bound of at least 3, ordinary prompts included, and work behind an ordinary filing goes on while a filed barrier keeps holding its queue; a smaller per-call budget keeps the prompt pending and stops that drain, and uncertain input is never replayed automatically (default: 3)")
     parser.add_argument("--deliver-while-working", action="store_true",
         help="interactive only: also type into a Claude Code pane that is working, native or behind a root slot "
              "relay, and let Claude Code queue the prompt behind its turn (default: off, which waits for idle or "
@@ -510,14 +533,16 @@ def parser() -> argparse.ArgumentParser:
     start.epilog = (start.epilog or "") + (
         "\n\nOrientation: a fresh conversation with a brief gets a short orientation once, above "
         "the brief, naming the agent, who it answers to, the verdict words it may claim, and how "
-        "to message other agents (`agentctl orientation` prints the same text). A resumed "
+        "to message other agents (`agentctl orientation` renders that template from the registry's current settings, so it won't reproduce what a lane taught earlier received). A resumed "
         "conversation and a start with no brief get nothing, later sends never repeat it, and a "
         "single-line slash brief such as /goal travels bare with the orientation ordered after it "
         "as its own message; both queue before either drains, so a brief left pending keeps its "
-        "teaching beside it. The exact text that will queue is checked against the 120 KiB typed "
-        "limit before the record exists, a resumed brief included. The verdict words are "
+        "teaching beside it. An interactive start checks the exact text that will queue against "
+        "the 120 KiB typed limit before the record exists, a resumed brief included; that limit "
+        "is new in this edition, and its turn-runner has none, since numbered turns go to its "
+        "runner rather than a pane. A whitespace-only brief refuses either way. The verdict words are "
         "done_markers in REGISTRY/settings.json (1 to 16 markers of 1 to 64 bytes each, no "
-        "duplicates, no leading or trailing whitespace, no control or direction character, and no "
+        "duplicates, no leading or trailing whitespace, no control, direction, line-separator or default-ignorable character, and no "
         "first character the verdict parsers strip (whitespace, *, _, # or a reply bullet); with "
         "exactly two the order is finished, then blocked; absent is DONE: and BLOCKED:, and a "
         "present but unusable value is the default whole with a warning)."
@@ -734,15 +759,27 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--pacing-reason", help="why a blocker is time-sensitive")
     send.add_argument("--raw-slash", action="store_true",
         help="deliver one trimmed slash line bare, without the sender header, only for a positively proven sender (the owner console proof, or a coordinator proved by registry identity, never the environment alone or the text), idle-gated and proved taken by a new harness answer row (an error or intermediate row counts, so delivered never means it succeeded or completed); the Rust edition only, so this edition refuses it before relaying, migrating or queueing anything (default: off; slash-shaped text is attributed text) (#2838)")
-    drain = command("drain", "Deliver safely pending interactive requests; never replay uncertain submissions.",
+    drain = command("drain", "Deliver safely pending interactive requests; never replay uncertain submissions. "
+        "Exit 0 when every examined prompt was confirmed, 75 when prompts remain pending "
+        "(not ready, a bound reached, or a lock timeout), 76 when one was quarantined as "
+        "possibly submitted, 65 when every examined prompt was set aside untyped, and 1 "
+        "when one's queue state is unknown; a quarantine outranks a remainder (#3091).",
         "agentctl drain reviewer --ready-timeout 0", named=True)
     _delivery(drain)
     receipt = command("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
         "with whether it reached the pane, or set aside. It reads the agent's interactive queue without changing it "
         "and prints one JSON document: agent, message_id, sender, recipient_agent, recipient_token (a sha256:<12 hex> "
         "marker of the recipient generation, never the raw token), state, pane, and resend, which says what the sender "
-        "should do. A prompt a delivery order holds behind a barrier or the brief it follows, or one behind an "
-        "incomplete rename or revive, reads held with the reason named. `agentctl status NAME --message ID` prints "
+        "should do. A prompt a delivery order holds behind a barrier (a failed barrier included, an "
+        "acknowledged archive copy too, until an operator answers it) or the brief it follows, or one "
+        "behind an incomplete rename or revive, which wins where both apply, reads held with the reason "
+        "named. An ordering item is exempt from the pending bound and blocked-pass filing and writers "
+        "can't give it a not_after, so its deadline is null; ordinary work an order holds is exempt "
+        "from that bound too, though its own not_after still ends it. There's no requeue verb and this "
+        "edition has no cancel or failed ack either: the Rust edition's `agentctl cancel` always "
+        "releases a failed barrier, while a same-id resend only requeues on proven non-arrival and "
+        "reclassifies it delivered on transcript proof, and acknowledging a filing doesn't release "
+        "anything. `agentctl status NAME --message ID` prints "
         "the same document with the same exit status, and a stopped agent's prompts answer from its newest archive "
         "record. Exit 0 delivered, 75 pending, held or inflight, 76 failed, 65 cancelled, 1 unknown. This edition "
         "refuses a harness-wrapper or agentcloud lane by name, because its journal isn't an interactive queue "
@@ -750,7 +787,7 @@ def parser() -> argparse.ArgumentParser:
         "are numbered and carry no message id; tmux records hold a queue and answer normally.",
         "agentctl adv delivery receipt reviewer 01796601875304671607-3287431", named=True)
     receipt.add_argument("message_id", metavar="MESSAGE_ID",
-        help="queue message ID the send printed (its message_id), or the --message-id it was given")
+        help="queue message ID the command printed (its message_id: a send, a start whose brief stayed pending, a goal), or the --message-id it was given")
     _json_argument(receipt, "the same document with schema agentctl-receipt/v1, the exit status "
                    "still saying how the prompt ended")
     command("prompts", "Inspect a blocking question; reveal collapsed forms without selecting or submitting.",
@@ -1116,11 +1153,11 @@ def parser() -> argparse.ArgumentParser:
         "words it may claim, and how to message other agents; an unknown caller gets the same text with blanks "
         "rather than an error, and every record class counts, so a headless coordinator can be named and a cloud "
         "caller gets the cloud paragraph. The verdict words are done_markers in REGISTRY/settings.json (1 to 16 "
-        "markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control or direction "
+        "markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control, direction, line-separator or default-ignorable "
         "character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet); with "
         "exactly two the order is finished, then blocked; absent is DONE: and BLOCKED:, and a present but unusable "
         "value is the default whole with a warning). Nothing routine repeats this text: a fresh brief carries it once, "
-        "resumed conversations and ordinary sends don't, and this command is how an agent reads it again. It reads "
+        "resumed conversations and ordinary sends don't, and this command renders the template from the registry's current settings rather than replaying what a lane taught earlier received. It reads "
         "only, so it migrates and writes nothing, a registry that doesn't exist yet included.",
         "agentctl orientation")
     command("quickstart", "Print a short working setup, available offline.", "agentctl quickstart")
@@ -1854,7 +1891,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "drain":
             outcome = sessions.drain(name, **options)
             print(json.dumps(_shown(outcome.document(), args), indent=2, sort_keys=True))
-            return 75 if outcome.blocked else (76 if outcome.quarantined else 0)
+            return _drain_exit(outcome)
         elif args.command == "goal":
             result = sessions.goal(name, _text(args, optional=True), goal_command=_goal_command(args), **options)
         elif args.command == "set-effort":

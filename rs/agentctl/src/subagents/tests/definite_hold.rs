@@ -112,3 +112,89 @@ fn a_token_matched_rename_carries_a_queued_prompt_and_the_old_name_reaches_the_s
         .last()
         .is_some_and(|typed| typed.contains("a prompt the bystander queued for the worker")));
 }
+
+#[test]
+fn a_journal_held_barrier_and_an_archived_hold_keep_honest_wording() {
+    // Owner 358 review: a barrier is exempt from the pending bound,
+    // so its journal hold must not promise that ending, and an
+    // archived held copy must not keep the live drain's promise.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let queue = fixture.manager().queue("worker").unwrap();
+    agent_queue::queue::prepare(&queue).unwrap();
+    let item = |id: &str, text: &str, order: Value| {
+        let mut document = json!({
+            "id": id, "text": text, "queued_at": 1_700_000_000.0,
+            "delivery_attempts": 0,
+        });
+        if !order.is_null() {
+            document["delivery_order"] = order;
+        }
+        agent::atomic_json(&queue.join("inbox").join(format!("{id}.json")), &document).unwrap();
+    };
+    item("old-1", "carried work", Value::Null);
+    item(
+        "teach-1",
+        "the teaching",
+        json!({"kind": "barrier", "sequence": 0}),
+    );
+    FAIL_RENAME_DIRECTORY_MOVE.with(|fail_once| fail_once.set(true));
+    fixture
+        .manager()
+        .rename("worker", "reviewer")
+        .expect_err("injected crash");
+    let (barrier, _) = fixture.manager().receipt("worker", "teach-1").unwrap();
+    assert_eq!(barrier["state"], "held", "{barrier}");
+    assert!(
+        barrier["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("incomplete"),
+        "{barrier}"
+    );
+    assert_eq!(
+        barrier["resend"],
+        "no: it is held untyped until that completes, and the pending bound won't \
+         set it aside; a drain then delivers it under its delivery order",
+        "{barrier}"
+    );
+    // Ordinary work the barrier holds is exempt too: the journal
+    // hold used to promise it the pending bound anyway, beside the
+    // null deadline the queue reader had already given it.
+    let (ordinary, _) = fixture.manager().receipt("worker", "old-1").unwrap();
+    assert_eq!(ordinary["deadline"], Value::Null, "{ordinary}");
+    assert_eq!(
+        ordinary["resend"],
+        "no: it is held untyped until that completes, and the pending bound won't \
+         set it aside; a drain then delivers it under its delivery order",
+        "{ordinary}"
+    );
+
+    // Finish the rename, then archive the generation as a stop
+    // would leave it: the archived reader judges the queue alone.
+    fixture.manager().rename("worker", "reviewer").unwrap();
+    let registry = fixture.root.join("registry");
+    fs::create_dir_all(registry.join("archive")).unwrap();
+    fs::rename(
+        registry.join("agents/reviewer"),
+        registry.join("archive/reviewer-1"),
+    )
+    .unwrap();
+    let (archived, code) = fixture.manager().receipt("reviewer", "old-1").unwrap();
+    assert_eq!(code, agent::RECEIPT_IN_TRANSIT, "{archived}");
+    assert_eq!(archived["state"], "held", "{archived}");
+    assert_eq!(archived["archived"], true, "{archived}");
+    assert!(
+        archived["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("held by delivery order"),
+        "{archived}"
+    );
+    assert_eq!(
+        archived["resend"],
+        "yes, if still wanted: the recipient was archived while a delivery order \
+         held this copy, so no live drain will settle that order or type it",
+        "{archived}"
+    );
+}

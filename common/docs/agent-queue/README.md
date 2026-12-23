@@ -34,6 +34,20 @@ too, marked `superseded`. These directories exist only once something used
 them, so a drainer that knows only the first four can tell a queue it must not
 touch.
 
+An `inbox/` item may also carry a delivery order: a barrier with a sequence,
+or a dependency on a named item. Writers can't combine an order with
+`not_after`, and the crate's lane rule refuses the shape. An in-flight barrier
+holds everything; otherwise pending and failed barriers rank together, so a
+failed head — in `failed/` or a dated archive, a malformed order included —
+means nothing types until transcript proof, a proven non-arrival, or an
+operator's cancel ends the hold. Only barriers join the gate from `failed/`,
+which is why a failed ordinary dependency releases what waited on it.
+Cancelling a failed barrier stamps `delivery_order_released_at` and its reason
+on the filing where it stands rather than moving it, and a tombstone a
+contended cancel leaves is honoured by the gate at once, then settled onto the
+copies by the next Rust drain or wrapper scan. Acknowledging a failure only
+archives it, so it releases nothing.
+
 The queue item, cancellation tombstone and quarantine sidecar formats are
 defined once by the types in `src/schema.rs`; the JSON Schemas generated
 from them are checked in under `validation/schemas/` in the source

@@ -57,6 +57,11 @@ pub const SUPERSEDE_KEY_MAX: usize = 255;
 /// see and honour it; a drainer older than the field ignores it, which is
 /// the named cost of a rollback.
 pub const DELIVERY_ORDER: &str = "delivery_order";
+/// Item field: Unix seconds when an operator cancelled a failed barrier,
+/// releasing the queue it was holding without relabelling the failure.
+pub const DELIVERY_ORDER_RELEASED_AT: &str = "delivery_order_released_at";
+/// Item field: why the operator released a failed barrier.
+pub const DELIVERY_ORDER_RELEASE_REASON: &str = "delivery_order_release_reason";
 
 /// A delivery order a drainer enforces, however the item arrived.
 ///
@@ -69,13 +74,23 @@ pub const DELIVERY_ORDER: &str = "delivery_order";
 /// claim time; this crate only defines and validates the field.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[schemars(deny_unknown_fields)]
 pub enum DeliveryOrder {
-    /// While any barrier is pending or inflight, only the lowest-sequence
-    /// barrier may type (ties in queue order) and everything else is held,
-    /// owner and urgent work included.
+    /// An in-flight barrier holds everything. Otherwise pending and
+    /// failed barriers rank together by sequence (ties in queue order, a
+    /// malformed order ahead of every valid one), so only a pending head
+    /// may type, a pending sequence 0 still goes before a failed
+    /// sequence 1, and nothing types behind a failed head. Everything
+    /// else is held, owner and urgent work included. A barrier filed
+    /// failed isn't settled: it keeps holding until transcript proof
+    /// reclassifies it delivered, a same-id resend proves it never
+    /// arrived, or an operator cancels it, because a filing that
+    /// released the queue would type the backlog into a conversation
+    /// nobody taught.
     Barrier {
         /// Barriers type in this order: a revive's orientation is 0 and
         /// its auto-fresh notice is 1.
+        #[schemars(range(min = 0, max = 4294967295_u64))]
         sequence: u32,
     },
     /// Held only while the named item is pending or inflight. A processed,
@@ -84,6 +99,7 @@ pub enum DeliveryOrder {
     /// barrier holds it like anything else.
     After {
         /// The message identifier that must settle first.
+        #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$"))]
         id: String,
     },
 }
@@ -100,10 +116,30 @@ pub enum DeliveryOrder {
 pub fn delivery_order(
     document: &Map<String, Value>,
 ) -> Option<std::result::Result<DeliveryOrder, String>> {
+    delivery_order_named(document, document.get("id").and_then(Value::as_str))
+}
+
+/// [`delivery_order`] for an item whose identity is its file name, which is
+/// what a dependency names and what a claim moves. Drainers use this form:
+/// judging a self-dependency against the document's own `id` would let
+/// `teach.json` carrying `"id": "other"` and `after: teach` hold forever
+/// waiting for itself instead of filing invalid at its turn.
+#[must_use]
+pub fn delivery_order_for(
+    document: &Map<String, Value>,
+    filename_id: &str,
+) -> Option<std::result::Result<DeliveryOrder, String>> {
+    delivery_order_named(document, Some(filename_id))
+}
+
+fn delivery_order_named(
+    document: &Map<String, Value>,
+    identifier: Option<&str>,
+) -> Option<std::result::Result<DeliveryOrder, String>> {
     let value = document.get(DELIVERY_ORDER)?;
     Some(parse_delivery_order(value).and_then(|order| {
         if let DeliveryOrder::After { id } = &order {
-            if document.get("id").and_then(Value::as_str) == Some(id.as_str()) {
+            if identifier == Some(id.as_str()) {
                 return Err(
                     "delivery_order after names the item itself, so it could never settle"
                         .to_owned(),
@@ -112,6 +148,203 @@ pub fn delivery_order(
         }
         Ok(order)
     }))
+}
+
+/// How a barrier ranks among barriers, or `None` when the item isn't one.
+/// A malformed order ranks ahead of every valid barrier, because it counts
+/// as a barrier head for the others and no ordering beside it can be
+/// trusted until an operator has seen it. That includes a malformed item
+/// already filed failed: an orientation carrying `"sequence": "0"` is
+/// still the teaching, so filing it invalid mustn't release the queue.
+#[must_use]
+pub fn delivery_barrier_rank(
+    document: &Map<String, Value>,
+    filename_id: &str,
+) -> Option<(u8, u32)> {
+    match delivery_order_for(document, filename_id) {
+        Some(Err(_)) => Some((0, 0)),
+        Some(Ok(DeliveryOrder::Barrier { sequence })) => Some((1, sequence)),
+        _ => None,
+    }
+}
+
+/// One barrier filed failed, with the file that holds it.
+#[derive(Clone, Debug)]
+pub struct FailedBarrier {
+    /// The file name, which is the identifier a dependency names.
+    pub id: String,
+    /// `failed/<id>.json`, or a dated `failed-archive-*/` copy.
+    pub path: PathBuf,
+    /// The filing, whole: its order, its error and its reach verdict.
+    pub document: Map<String, Value>,
+}
+
+/// Every directory a failed filing can sit in: `failed/` and the dated
+/// archives `failed ack` moves acknowledged entries to. Acknowledging a
+/// digest is tidying, not an operator's word about the teaching, so an
+/// archived barrier holds exactly as an unacknowledged one does.
+#[must_use]
+pub fn failed_directories(directories: &QueueDirectories) -> Vec<PathBuf> {
+    let mut found = vec![directories.failed.clone()];
+    if let Some(root) = directories.inbox.parent() {
+        let mut archives: Vec<PathBuf> = fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("failed-archive-")
+            })
+            .map(|entry| entry.path())
+            .collect();
+        archives.sort();
+        found.extend(archives);
+    }
+    found
+}
+
+fn failed_barrier_copies(directories: &QueueDirectories) -> Vec<FailedBarrier> {
+    let mut copies = Vec::new();
+    for directory in failed_directories(directories) {
+        for path in json_paths(&directory).unwrap_or_default() {
+            let Ok(id) = message_id_from_path(&path) else {
+                continue;
+            };
+            let Ok(document) = load_message(&path) else {
+                continue;
+            };
+            if delivery_barrier_rank(&document, &id).is_some() {
+                copies.push(FailedBarrier { id, path, document });
+            }
+        }
+    }
+    copies
+}
+
+/// Whether an operator already released this failed barrier: the release
+/// stamp [`cancel`] records on the filing, a tombstone a contended cancel
+/// left for the next drain to settle, or a copy already in `cancelled/`.
+#[must_use]
+pub fn failed_barrier_released(
+    directories: &QueueDirectories,
+    identifier: &str,
+    document: &Map<String, Value>,
+) -> bool {
+    document
+        .get(DELIVERY_ORDER_RELEASED_AT)
+        .is_some_and(Value::is_number)
+        || fs::symlink_metadata(directories.cancel.join(format!("{identifier}.json"))).is_ok()
+        || fs::symlink_metadata(directories.cancelled.join(format!("{identifier}.json"))).is_ok()
+}
+
+/// The failed barriers still holding this queue. A drainer ranks these
+/// beside its pending barriers and types nothing behind one: the filing
+/// says the teaching didn't land (or can't be proved to have landed), so
+/// only a requeue, an explicit cancel, or transcript proof that it did
+/// arrive may end the hold. A failed item that isn't a barrier never
+/// appears here, which is why a failed slash dependency still releases
+/// its teaching. An unreadable filing can't appear either, since no order
+/// can be read from it; atomic writes make that a hand-edit residual.
+#[must_use]
+pub fn holding_failed_barriers(directories: &QueueDirectories) -> Vec<FailedBarrier> {
+    failed_barrier_copies(directories)
+        .into_iter()
+        .filter(|barrier| !failed_barrier_released(directories, &barrier.id, &barrier.document))
+        .collect()
+}
+
+/// Record an operator's release on every failed copy of `identifier`,
+/// keeping the failure, its reach verdict and its typing stamps exactly
+/// as filed. Moving the item through `set_aside` would strip those stamps
+/// and relabel a possibly-submitted prompt untyped, and leaving the
+/// tombstone as the only record would make the other edition refuse the
+/// queue for a waiting cancellation.
+fn stamp_failed_barrier_release(
+    directories: &QueueDirectories,
+    identifier: &str,
+    reason: &str,
+) -> Result<bool> {
+    let copies: Vec<FailedBarrier> = failed_barrier_copies(directories)
+        .into_iter()
+        .filter(|barrier| barrier.id == identifier)
+        .collect();
+    for copy in &copies {
+        if copy
+            .document
+            .get(DELIVERY_ORDER_RELEASED_AT)
+            .is_some_and(Value::is_number)
+        {
+            continue;
+        }
+        let mut document = copy.document.clone();
+        document.insert(DELIVERY_ORDER_RELEASED_AT.to_owned(), json!(unix_seconds()));
+        document.insert(DELIVERY_ORDER_RELEASE_REASON.to_owned(), json!(reason));
+        atomic_json(&copy.path, &Value::Object(document))?;
+    }
+    Ok(!copies.is_empty())
+}
+
+/// The acknowledged failure `message_id` in a dated archive, when one
+/// stands there. Archives aren't a phase in [`QueueDirectories::states`],
+/// so a caller deciding whether an identifier already exists has to ask
+/// here too, or an acknowledged filing reads as absent.
+#[must_use]
+pub fn archived_failed(
+    directories: &QueueDirectories,
+    message_id: &str,
+) -> Option<(PathBuf, Map<String, Value>)> {
+    failed_directories(directories)
+        .into_iter()
+        .skip(1)
+        .map(|directory| directory.join(format!("{message_id}.json")))
+        .find(|path| path.is_file())
+        .and_then(|path| load_message(&path).ok().map(|document| (path, document)))
+}
+
+/// Settle the tombstones a contended [`cancel`] left on failed barriers:
+/// the release moves onto the filing, and the tombstone goes, so no
+/// drainer has to refuse the queue for a cancellation that's already
+/// done its work. The caller holds the delivery lock.
+pub fn settle_cancelled_failed_barriers(directories: &QueueDirectories) -> Result<Vec<String>> {
+    let mut settled = Vec::new();
+    for barrier in failed_barrier_copies(directories) {
+        if settled.contains(&barrier.id) {
+            continue;
+        }
+        let tombstone = directories.cancel.join(format!("{}.json", barrier.id));
+        if fs::symlink_metadata(&tombstone).is_err() {
+            continue;
+        }
+        // A pending or inflight copy beside the filing is the tombstone's
+        // real work, and the drain sets that aside itself.
+        let live = [
+            &directories.inbox,
+            &directories.inbox_v2,
+            &directories.inflight,
+        ]
+        .iter()
+        .any(|lane| fs::symlink_metadata(lane.join(format!("{}.json", barrier.id))).is_ok());
+        if live {
+            continue;
+        }
+        let reason = read_json(&tombstone)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        stamp_failed_barrier_release(directories, &barrier.id, &reason)?;
+        if fs::remove_file(&tombstone).is_ok() {
+            sync_directory(&directories.cancel)?;
+        }
+        settled.push(barrier.id);
+    }
+    Ok(settled)
 }
 
 /// [`delivery_order`] for a whole document a writer just built, which the
@@ -156,7 +389,8 @@ fn parse_delivery_order(value: &Value) -> std::result::Result<DeliveryOrder, Str
             Ok(DeliveryOrder::After { id: id.to_owned() })
         }
         Some(other) => Err(format!(
-            "delivery_order kind {other:?} is not barrier or after"
+            "delivery_order kind {} is not barrier or after",
+            serde_json::to_string(other).expect("a string serializes")
         )),
         None => Err("delivery_order kind must be barrier or after".to_owned()),
     }
@@ -628,6 +862,24 @@ pub fn enqueue_into_outcome(
             "queued message {identifier}: {why}"
         )));
     }
+    // The crate holds the lane rule itself, not only its callers: an
+    // ordering item in `inbox.v2/`, or one carrying a deadline, a
+    // supersede key or raw slash provenance, is teaching only one
+    // edition could ever drain.
+    if document.get(DELIVERY_ORDER).is_some()
+        && (matches!(lane, Lane::InboxV2)
+            || document
+                .get(NOT_AFTER)
+                .is_some_and(|value| !value.is_null())
+            || supersede_key.is_some()
+            || document.get("raw_slash").is_some())
+    {
+        return Err(Error::invalid(
+            "a delivery_order item stays in inbox/: it cannot also carry not_after, \
+             a supersede key or raw slash provenance"
+                .to_owned(),
+        ));
+    }
     if document
         .get("text")
         .and_then(Value::as_str)
@@ -732,8 +984,10 @@ pub fn message_state(root: &Path, message_id: &str) -> Result<Option<MessageStat
 }
 
 /// One look for `message_id`, as [`message_state`] describes, keeping the
-/// document that look read.
-fn message_artifact(
+/// document that look read. A caller holding the delivery lock wants this
+/// form rather than [`settled_message`], whose retries exist for a drain
+/// moving items meanwhile.
+pub fn message_artifact(
     root: &Path,
     message_id: &str,
 ) -> Result<Option<(MessageState, Map<String, Value>)>> {
@@ -1427,8 +1681,14 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
             "possibly_submitted",
             "recovered an inflight prompt after process restart; refusing automatic resubmission",
         )?;
-        if ambiguous_cancelled && fs::remove_file(directories.cancel.join(filename)).is_ok() {
-            sync_directory(&directories.cancel)?;
+        if ambiguous_cancelled {
+            // A barrier's tombstone is the operator's release of the queue
+            // it would otherwise keep holding, so it moves onto the filing
+            // instead of just being consumed.
+            settle_cancelled_failed_barriers(directories)?;
+            if fs::remove_file(directories.cancel.join(filename)).is_ok() {
+                sync_directory(&directories.cancel)?;
+            }
         }
         recovered.push(message_id_from_path(&path)?);
     }
@@ -1519,7 +1779,9 @@ pub fn now_millis() -> u64 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelOutcome {
-    /// The item was waiting and is now in `cancelled/`: no drainer, of any version, can type it.
+    /// The item was waiting and is now in `cancelled/`, or it was a failed
+    /// barrier whose filing now carries the operator's release: no drainer
+    /// can type it, and a queue it was holding may proceed.
     SetAside,
     /// The item still waits: a drain holds the queue, or it is a `raw_slash` command typing
     /// may already have reached, which stays even with the lock free. The next drain that
@@ -1553,9 +1815,14 @@ impl Waiter for NoWait {
 /// Ask every drainer not to type item `message_id`, never waiting for a lock: write the tombstone
 /// `cancel/<id>.json` (`id`, `reason`, `cancelled_at`), then, if no drain holds the queue, set a
 /// waiting item aside at once ([`CancelOutcome::SetAside`]), except a `raw_slash` command typing
-/// may already have reached. Otherwise report where the item is: a drain checks for the
-/// tombstone after it moves an item to `inflight/` and before it types, so an item reported
-/// [`CancelOutcome::Pending`] is never typed again by a drainer that honours tombstones.
+/// may already have reached. A failed barrier is the other item a cancel
+/// still reaches: it keeps holding its queue until an operator requeues or
+/// cancels it, so the cancel records the release on the filing (or leaves
+/// the tombstone for the next drain to settle when a drain holds the lock)
+/// rather than answering too late. Otherwise report where the item is: a
+/// drain checks for the tombstone after it moves an item to `inflight/` and
+/// before it types, so an item reported [`CancelOutcome::Pending`] is never
+/// typed again by a drainer that honours tombstones.
 pub fn cancel(root: &Path, message_id: &str, reason: &str) -> Result<CancelOutcome> {
     validate_message_id(message_id)?;
     let directories = prepare(root)?;
@@ -1568,11 +1835,17 @@ pub fn cancel(root: &Path, message_id: &str, reason: &str) -> Result<CancelOutco
             .map(|(_, state)| *state)
             .collect()
     };
+    let failed_barrier = failed_barrier_copies(&directories)
+        .iter()
+        .any(|barrier| barrier.id == message_id);
+    let mut releasing_barrier = false;
     match settled_message_state(root, message_id) {
         Ok(Some(MessageState::Cancelled)) => return Ok(CancelOutcome::AlreadyCancelled),
-        Ok(Some(MessageState::Processed | MessageState::Failed)) => {
+        Ok(Some(MessageState::Processed)) => return Ok(CancelOutcome::TooLate),
+        Ok(Some(MessageState::Failed)) if !failed_barrier => {
             return Ok(CancelOutcome::TooLate);
         }
+        Ok(Some(MessageState::Failed) | None) if failed_barrier => releasing_barrier = true,
         Ok(_) => {}
         Err(_) if present(&directories).len() > 1 => {}
         Err(error) => return Err(error),
@@ -1609,9 +1882,23 @@ pub fn cancel(root: &Path, message_id: &str, reason: &str) -> Result<CancelOutco
                 set_aside_pending = true;
             }
         }
+        if failed_barrier {
+            stamp_failed_barrier_release(&directories, message_id, reason)?;
+            if fs::remove_file(&path).is_ok() {
+                sync_directory(&directories.cancel)?;
+            }
+            if releasing_barrier {
+                return Ok(CancelOutcome::SetAside);
+            }
+        }
         if set_aside_pending && !had_cancelled && present(&directories).len() <= 1 {
             return Ok(CancelOutcome::SetAside);
         }
+    }
+    if releasing_barrier {
+        // A drain holds the lock, so the tombstone stands: the gate already
+        // honours it, and the next drain moves the release onto the filing.
+        return Ok(CancelOutcome::Pending);
     }
     // An id in several phases (#2022 cancel-resurrection): the terminal
     // record wins, a pending copy was retired above (or the tombstone
@@ -3335,5 +3622,68 @@ mod tests {
             delivery_order(&stored),
             Some(Ok(DeliveryOrder::Barrier { sequence: 0 }))
         );
+        // The file name is the identity a dependency names.
+        assert!(matches!(
+            delivery_order_for(
+                json!({"id": "other", "text": "t",
+                       DELIVERY_ORDER: {"kind": "after", "id": "teach-1"}})
+                .as_object()
+                .unwrap(),
+                "teach-1"
+            ),
+            Some(Err(_))
+        ));
+        // The crate holds the lane rule itself, not only its callers.
+        for (lane, extra) in [
+            (Lane::InboxV2, json!({})),
+            (Lane::Inbox, json!({"supersede_key": "k"})),
+            (
+                Lane::Inbox,
+                json!({"raw_slash": {"sender": "a", "proof": "owner-console"}}),
+            ),
+        ] {
+            let refused = enqueue_into(&queue.0, lane, Some("v2-1"), true, &Blocking, |id| {
+                let mut item = plain_item(id, "teaching");
+                item[DELIVERY_ORDER] = json!({"kind": "barrier", "sequence": 0});
+                item.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                item
+            });
+            assert!(refused.is_err(), "{lane:?} {extra}: {refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_barrier_holds_until_a_cancel_releases_the_filing() {
+        let queue = TestQueue::new();
+        let directories = prepare(&queue.0).unwrap();
+        let mut item = plain_item("teach-1", "teaching");
+        item[DELIVERY_ORDER] = json!({"kind": "barrier", "sequence": 0});
+        item["possibly_submitted"] = json!(true);
+        item["delivery_error"] = json!("out_of_attempts: it will not be retried");
+        atomic_json(&directories.failed.join("teach-1.json"), &item).unwrap();
+        // An ordinary failure beside it holds nothing.
+        atomic_json(
+            &directories.failed.join("goal-1.json"),
+            &plain_item("goal-1", "/goal finish it"),
+        )
+        .unwrap();
+        let holding = holding_failed_barriers(&directories);
+        assert_eq!(holding.len(), 1);
+        assert_eq!(holding[0].id, "teach-1");
+        assert_eq!(
+            cancel(&queue.0, "goal-1", "no").unwrap(),
+            CancelOutcome::TooLate
+        );
+        assert_eq!(
+            cancel(&queue.0, "teach-1", "operator said go").unwrap(),
+            CancelOutcome::SetAside
+        );
+        assert!(holding_failed_barriers(&directories).is_empty());
+        let filed = load_message(&directories.failed.join("teach-1.json")).unwrap();
+        assert_eq!(filed["possibly_submitted"], json!(true), "{filed:?}");
+        assert!(filed.contains_key(DELIVERY_ORDER_RELEASED_AT), "{filed:?}");
+        assert!(!directories.cancel.join("teach-1.json").exists());
     }
 }

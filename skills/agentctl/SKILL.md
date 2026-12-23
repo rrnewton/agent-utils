@@ -93,20 +93,27 @@ Use the installed command as the authority:
   blocking send that the harness can move to its background and leave counted as running after it
   has ended (#2045 agentctl-muse-phantom-background-send). Use the blocking form above when you
   need delivery proof in this turn. Its JSON names the recipient (`agent`, `pane`) and the
-  `receipt` command (printed in the old spelling, as printed commands are); `agentctl adv delivery receipt NAME ID` later says delivered, pending, failed (with
-  `reached_pane`: `yes` never resend, `no` resend) or set aside, and the watcher tells you once if
+  `receipt` command (printed in the old spelling, as printed commands are); `agentctl adv delivery receipt NAME ID` later says delivered, pending, held (with the journal or delivery order that holds it), failed (with
+  `reached_pane`: `yes` never resend, `no` resend under the same id, `unproven` resend under
+  the same id only to recheck arrival, since there's no requeue verb and only proven non-arrival
+  requeues, while transcript proof reclassifies a filing delivered) or set aside. A failed
+  teaching barrier keeps holding its queue, archived or not, and `agentctl adv delivery cancel
+  NAME ID` in the Rust edition is the escape; the watcher tells you once if
   it is filed failed (#2874 agentctl-send-pending-no-recipient). Where `watch-agents` runs, send
   no completion message at all (#3014 agentctl-notice-digest): your verdict, reply, and handoff
   are the report, with the idle episode as backstop; still send for a question, or when no
   watcher runs. That verdict is one word, because the watcher reads only its configured
-  markers (`done_markers` in the registry's settings, two by default): `DONE:` when the
-  work is finished and someone can check it, and `BLOCKED:` when you can't go further, waiting
-  on a test run, a review or a decision included, with the wait named in the same line. Don't
-  invent other state words; record, pane, message and trouble states are the system's to
-  report. agentctl teaches this once, above the brief of a fresh start and on the other fresh
-  paths the guide names, so briefs and later messages don't repeat it. A briefless start, `chat
-  launch`, an adoption and a turn-runner `reset` aren't taught; `agentctl orientation` prints
-  the same text again, and only when you ask. Run one watcher, not `watch-agents` and
+  markers (`done_markers` in the registry's settings, 1 to 16 of them and two by default).
+  By default that's `DONE:` when the work is finished and someone can check it, and `BLOCKED:`
+  when you can't go further, waiting on a test run, a review or a decision included, with the
+  wait named in the same line; a registry that renamed them wants its own words instead. Exactly two markers mean finished, then blocked, and only the exact word
+  `BLOCKED:` bypasses the watcher's routine notice interval. Don't invent other state words;
+  record, pane, message and trouble states are the system's to report. agentctl teaches this
+  once, above the brief of a fresh start and on the other fresh paths the guide names, so
+  briefs and later messages don't repeat it. A briefless start, `chat launch`, an adoption,
+  attach-self, a turn-runner `reset`, `anchor --new-conversation` and `herdr-subagents` aren't
+  taught; `agentctl orientation` renders the template from the registry's current settings,
+  and only when you ask. Run one watcher, not `watch-agents` and
   `inbox watch` together.
 - `agentctl send --to-manager --file PROMPT` / `agentctl send --to-children --file PROMPT`
   (relationship addressing: `--to-manager` delivers to the nearest reachable manager in the

@@ -56,9 +56,11 @@ call runs in (check with `ps -o pid,comm -p $PPID`).
    {{HARNESS}} --profile <profile> --slot <slot> --file <brief>`
 3. Brief it with the goal, the slot and branch, how to validate, and the slot protocol below.
    agentctl puts a one-time orientation above a fresh conversation's brief, with the names
-   filled in: `DONE:` and `BLOCKED:` are the only words an agent may claim about its own work,
-   waiting counts as `BLOCKED:` with the wait named in the same line, and messaging goes
-   through `agentctl send`. The brief doesn't repeat any of that, and later messages don't
+   filled in: the registry's configured verdict words (`done_markers` in its settings, `DONE:`
+   and `BLOCKED:` by default) are the only words an agent may claim about its own work, waiting
+   counts as blocked with the wait named in the same line, and messaging goes through
+   `agentctl send`. Only the exact word `BLOCKED:` bypasses the watcher's routine notice
+   interval, so renaming the blocked word slows those verdicts to digest speed. The brief doesn't repeat any of that, and later messages don't
    either. A lane that forgets runs `agentctl orientation`; the `agent-utils-coordinator`
    skill says which conversations get the text and how to read the notice it produces.
    Run one watcher, not `watch-agents` and `inbox watch` together, and give each manager its

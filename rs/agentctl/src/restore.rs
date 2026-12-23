@@ -4192,6 +4192,7 @@ fn recover_agent<A: ManagedApi + ?Sized>(
                         // teaching's actual state and any drain error surface
                         // here rather than hiding in queue counts.
                         "orientation": result.get("orientation").cloned().unwrap_or(Value::Null),
+                        "orientation_gap": result.get("orientation_gap").cloned().unwrap_or(Value::Null),
                         "queued_drain_error": result.get("queued_drain_error").cloned().unwrap_or(Value::Null),
                     });
                     // Finishing a journal is what amends the debt
@@ -4330,21 +4331,29 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
     // An ordinary send, deliberately: the teaching's barrier orders
     // this warning after it, but nothing puts the warning ahead of the
     // carried queue, whose items were queued long before it. The same
-    // holds for the resume briefs and catch-up prompts below.
-    let prompted = manager.send_identified(
-        name,
-        &prompt,
-        DrainOptions {
-            ready_timeout: Duration::from_secs(60),
-            // A fresh lane's prompt is work, beside restore's notices.
-            ..DrainOptions::of_kind(SendKind::Brief)
-        },
-        Some(&format!(
-            "restore-fresh-{}",
-            &session[..8.min(session.len())]
+    // holds for the resume briefs and catch-up prompts below. A paused
+    // lane is the one exception, because an ordinary send refuses it
+    // outright: its warning queues internally for the resume instead
+    // of vanishing, still behind the barrier. Either way
+    // it's the fresh lane's brief, so the kind doesn't
+    // change with whether the lane happened to be paused.
+    let warning_id = format!("restore-fresh-{}", &session[..8.min(session.len())]);
+    let paused_warning =
+        manager.queue_notice_if_paused(name, &prompt, &warning_id, SendKind::Brief);
+    let prompted = match &paused_warning {
+        Ok(true) => None,
+        _ => Some(manager.send_identified(
+            name,
+            &prompt,
+            DrainOptions {
+                ready_timeout: Duration::from_secs(60),
+                // A fresh lane's prompt is work, beside restore's notices.
+                ..DrainOptions::of_kind(SendKind::Brief)
+            },
+            Some(&warning_id),
+            None,
         )),
-        None,
-    );
+    };
     if let Ok(status) = manager.status(name) {
         let token = status["token"].as_str().unwrap_or_default().to_owned();
         let mut entry = serde_json::Map::new();
@@ -4369,38 +4378,82 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
             eprintln!("agentctl: lineage of {name} not recorded: {error}");
         }
     }
-    // Rejudged after the warning's drain, which may have landed it.
+    // Everything queue-shaped is rejudged after the warning's
+    // drain, which may have landed the teaching and the carried
+    // work beside it. The revive's counts, its drain error and an
+    // orientation's stale reason all described the queue before
+    // that drain, so a row could claim a delivered teaching beside
+    // pending work and an error nothing still suffered.
     let mut orientation = result.get("orientation").cloned().unwrap_or(Value::Null);
-    if let Some(id) = orientation["message_id"].as_str().map(str::to_owned) {
-        if let Ok((receipt, _)) = manager.receipt(name, &id) {
-            orientation["state"] = receipt["state"].clone();
-            orientation["delivered"] = json!(receipt["state"] == "delivered");
-            if receipt["state"] != "delivered" && receipt["reason"].is_string() {
-                orientation["reason"] = receipt["reason"].clone();
-            }
-        }
-    }
+    manager.rejudge_reported_orientation(name, &mut orientation);
+    let carried_ids: Vec<String> = result["queued_carried"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let state_of = |id: &str| {
+        manager
+            .receipt(name, id)
+            .ok()
+            .and_then(|(receipt, _)| receipt["state"].as_str().map(str::to_owned))
+    };
+    let queued_delivered = carried_ids
+        .iter()
+        .filter(|id| state_of(id).as_deref() == Some("delivered"))
+        .count();
+    let queued_pending = carried_ids
+        .iter()
+        .filter(|id| {
+            matches!(
+                state_of(id).as_deref(),
+                Some("pending" | "held" | "inflight")
+            )
+        })
+        .count();
+    // A warning send that returned made its drain, so the revive's
+    // drain error no longer describes anything. A refused send and
+    // a paused lane made none, and there the error still stands.
+    let queued_drain_error = match &prompted {
+        Some(Ok(_)) => Value::Null,
+        _ => result
+            .get("queued_drain_error")
+            .cloned()
+            .unwrap_or(Value::Null),
+    };
     let mut row = json!({
         "name": name,
         "action": "revived-fresh",
         "pane_id": result["pane_id"],
         "workspace_id": result["workspace_id"],
-        "queued_delivered": result["queued_delivered"].as_array().map_or(0, Vec::len),
+        "queued_delivered": queued_delivered,
         "queued_archived": result["queued_archived"].as_array().map_or(0, Vec::len),
         "queued_uncertain": result["queued_uncertain"].as_array().map_or(0, Vec::len),
-        "queued_pending": result["queued_pending"].as_array().map_or(0, Vec::len),
+        "queued_pending": queued_pending,
         "session": session,
         "reason": reason,
         "warning": warning,
         "orientation": orientation,
-        "queued_drain_error": result.get("queued_drain_error").cloned().unwrap_or(Value::Null),
+        "queued_drain_error": queued_drain_error,
+        "orientation_gap": result.get("orientation_gap").cloned().unwrap_or(Value::Null),
         "first_prompt": match prompted {
-            Ok(queued) => json!(queued)["outcome"].clone(),
-            Err(error) => {
+            None => match paused_warning {
+                Ok(true) => {
+                    let state = state_of(&warning_id).unwrap_or_else(|| "pending".to_owned());
+                    json!(format!(
+                        "queued and {state}: the agent is paused, so the warning drains behind its teaching whenever the lane resumes"
+                    ))
+                }
+                _ => json!("not queued"),
+            },
+            Some(Ok(queued)) => json!(queued)["outcome"].clone(),
+            Some(Err(error)) => {
                 // Pending behind the barrier isn't unqueued, and the
                 // distinction matters to whoever reads the boot log.
                 let state = manager
-                    .receipt(name, &format!("restore-fresh-{}", &session[..8.min(session.len())]))
+                    .receipt(name, &warning_id)
                     .ok()
                     .and_then(|(receipt, _)| receipt["state"].as_str().map(str::to_owned));
                 json!(match state.as_deref() {

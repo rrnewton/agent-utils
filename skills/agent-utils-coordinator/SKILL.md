@@ -95,13 +95,32 @@ in later messages. Repeated instructions cost tokens on every turn that follows,
 prefix carries the state just as well once the agent knows the words. A fresh start with a brief
 gets the orientation, and so do a fresh revive or restore, a replace, and a turnover successor,
 whose handoff is all it has. A start with no brief isn't taught, though, since agentctl won't
-wake a turn just for that, and neither are `chat launch`, an adopted agent, or a turn-runner
-`reset`; point those at `agentctl orientation` when it matters. A resumed conversation doesn't
-get it either, because it already holds it, and neither do ordinary sends, queued batches, or
-chat requests. agentctl renders the text itself, with
-the names filled in, and one renderer serves both the injected text and `agentctl orientation`,
-so the two can't drift. This skill doesn't copy the wording for the same reason. Run the command
-if you want to read exactly what a lane was taught.
+wake a turn just for that, and neither are `chat launch`, an adopted agent, attach-self, a
+turn-runner `reset`, `anchor --new-conversation`, or `herdr-subagents`; point those at
+`agentctl orientation` when it matters. A resumed conversation doesn't get it either, because
+it already holds it — the harness's own raw resume selector in a profile counts just as
+`--resume` does — and neither do ordinary sends, queued batches, or chat requests. agentctl
+renders the text itself, with the names filled in, and one renderer serves both the injected
+text and `agentctl orientation`, so the template can't drift. The command renders from the
+registry's current settings, though, so it won't reproduce what a lane taught before a settings
+or manager change received. This skill doesn't copy the wording for the same reason.
+
+Ordering is the queue's job rather than yours. A slash brief travels bare with its teaching
+ordered after it by name, ordinary work may pass a held slash, and a filed, cancelled or
+missing brief releases the teaching instead of wedging the lane. A fresh revive queues its
+teaching as a barrier inside its journal, before the carried queue. An in-flight barrier holds
+everything, while pending and failed barriers rank together, so nothing types when a failed
+barrier heads the queue and acknowledging its digest doesn't change that. There's no requeue
+verb: a same-id resend requeues only on proven non-arrival, transcript proof reclassifies the
+filing delivered, and `agentctl adv delivery cancel NAME ID` in the Rust edition is the
+guaranteed escape, filed headless barriers included. Work a barrier holds doesn't expire under
+the pending bound, though its own valid `not_after` still ends it, and writers can't set one on
+an ordering item. Read `agentctl adv delivery receipt NAME ID` before you conclude a lane is
+merely backlogged: it says `held` and names the order, for a headless wrapper lane as well as a
+pane. Don't roll a bridge, watcher or wrapper back over a registry that still holds ordering
+items, either. Drain the queues to completion, or stop the drainers and accept explicitly that
+an older one will type the backlog untaught; cancelling the ordering items first isn't a safe
+shortcut.
 
 What it teaches is short. When an agent stops working on an assignment, its reply opens with one
 word for the state, and progress notes while it's still working need no such line. Other agents
@@ -111,24 +130,30 @@ message, since the verdict, reply and handoff are the report (#3014 agentctl-not
 A successful send still means only that the message arrived; `agentctl adv delivery receipt
 NAME ID` says where it ended.
 
-`DONE:` and `BLOCKED:` are the only words an agent may claim about its own work, because they're
-the only two the watcher reads. Everything else stays the system's to report — whether a record
-is running, whether a pane looks idle, whether a message arrived, whether a tool looks stuck —
-since an agent claiming those words would add a second, less reliable source for the same fact.
-Waiting counts as `BLOCKED:`, and the same line names what's being waited on, because the
-watcher quotes that line and nobody should have to open a pane to learn it. A registry that sets
-`done_markers` in its settings replaces those words rather than adding to them, and the watcher
-and the orientation both read that key, because teaching `DONE:` to a lane whose watcher listens
-for something else would be worse than teaching nothing. A watcher that still pins
-`--done-marker` on its command line is the exception: the flag wins for that watcher and warns,
-while orientations keep rendering the registry's words, so move the words into settings.
+The configured verdict words — `DONE:` and `BLOCKED:` unless the registry says otherwise — are
+the only words an agent may claim about its own work, because they're the ones the watcher reads.
+Everything else stays the system's to report — whether a record is running, whether a pane
+looks idle, whether a message arrived, whether a tool looks stuck — since an agent claiming
+those words would add a second, less reliable source for the same fact. Waiting counts as
+blocked, and the same line names what's being waited on, because the watcher quotes that line
+and nobody should have to open a pane to learn it. A registry that sets `done_markers` in its
+settings replaces those words rather than adding to them: 1 to 16 markers of 1 to 64 bytes, with
+exactly two meaning finished, then blocked, and a present but unusable value falling back to the
+default whole, with a warning. The watcher re-reads that key at the top of every pass, so a
+change needs no restart, while lanes taught earlier keep the older words in their conversations.
+Custom words carry one cost worth deciding deliberately. Only the exact marker `BLOCKED:`
+bypasses the routine notice interval, so a renamed blocked word gets its verdicts at digest
+speed, however urgent the new word sounds. A watcher that still pins `--done-marker` on its
+command line is the other exception: the flag wins for that watcher, warns, and takes the same
+rule as a usage error, while orientations keep rendering the registry's words. Move the words
+into settings.
 Cloud agents aren't watched this way
 at all, so their orientation teaches the reply a person reads, not a notice nobody sends.
 
 Later messages carry no teaching at all. A send keeps its one-line header naming the sender, and
 the header shouldn't grow a help field to serve the rare turn that needs it. A reminder comes
-only on demand: a lane that has forgotten runs `agentctl orientation` and reads the same
-rendered text again, and when a reply shows a lane has forgotten, point it at that command
+only on demand: a lane that has forgotten runs `agentctl orientation` and reads the template
+as the registry renders it now, and when a reply shows a lane has forgotten, point it at that command
 rather than pasting a summary of your own. The brief then keeps only what
 varies — the goal, the slot and branch, how to validate, where findings go, and when to stop.
 
@@ -382,17 +407,19 @@ that adds or removes support for one harness.
   Where `agentctl adv ops watch-agents` runs, finishes, status requests, and the other episodes reach
   each manager as one digest (#3014): the first routine notice after a quiet period goes in
   that pass, later routine digests keep `--min-notice-interval` (default 600 seconds), and a
-  blocked agent, a `BLOCKED:` verdict, a dead agent, or a red alert bypasses it with the
+  blocked agent, an exact `BLOCKED:` verdict, a dead agent, or a red alert bypasses it with the
   pending routine lines. Act on the digest rather than waiting for a sweep, and run one
   watcher, not `watch-agents` and `inbox watch` together. Give each manager its own tick
   config, state directory, and recipient.
 - Read a `child-done` line for exactly what it proves, which isn't much. It means an agent
-  stopped and said why, in one of the two words the watcher reads. The code gives both words
-  the same notice, it can't tell a finished lane from one that was waiting before the
-  orientation taught the difference, and it never treats `DONE:` as permission to retire
-  anyone. So a `child-done` line doesn't mean the work is right, landed, or safe to retire,
-  and `BLOCKED:` now includes ordinary waits on a test run, a review, or a decision. Check
-  the branch, the handoff, and the validation yourself before you land or retire anything.
+  stopped and said why, in one of the configured words the watcher reads. The words don't all
+  travel at the same speed — an exact `BLOCKED:` verdict bypasses the routine interval with the
+  pending lines beside it, while a finish, and any renamed blocked word, rides the digest — but
+  none of them is proof of anything beyond the claim, and the watcher never treats a verdict as
+  permission to retire anyone. So a `child-done` line doesn't mean the work is right, landed, or
+  safe to retire, and the blocked word includes ordinary waits on a test run, a review, or a
+  decision. Check the branch, the handoff, and the validation yourself before you land or retire
+  anything.
 
 ## Slot lifecycle
 

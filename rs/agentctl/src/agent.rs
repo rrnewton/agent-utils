@@ -3404,6 +3404,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // instead of filing it possibly submitted unseen (#884 item 4 (D)).
     let _repended_stranded = repend_stranded_inflight(&directories)?;
     let mut quarantined = recover_inflight(&directories)?;
+    // A cancel that couldn't take the lock left its tombstone on a failed
+    // barrier; this drain records the release on the filing itself.
+    agent_queue::queue::settle_cancelled_failed_barriers(&directories)?;
     let mut cancelled = Vec::new();
     // Prompts that waited past the pending bound without ever being typed end here, set aside
     // and never typed, before this drain types anything (#2874): a blocked head no longer keeps
@@ -3450,8 +3453,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // Resolving a Muse pane costs several Herdr subprocesses, and most
     // probes need neither result: pacing is off outside the watcher, and a
     // queue with no possibly-submitted filing has nothing to reclassify.
-    // Reading the failed lane under the delivery lock decides that exactly,
-    // so skipping the resolve cannot skip a reclassification.
+    // Reading the failed lane and the holding barriers under the delivery
+    // lock decides that exactly, so skipping the resolve cannot skip a
+    // reclassification.
     let needs_prelude = options.pace_messages || has_possibly_submitted(&directories);
     let prelude = if needs_prelude {
         resolve_target(client, target).ok()
@@ -3618,28 +3622,6 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 .get("id")
                 .and_then(Value::as_str)
                 .map_or(filename_id.clone(), str::to_owned);
-            // The delivery orders, judged before any readiness wait. A
-            // held prompt isn't written back, because its hold is a fact
-            // about the queue rather than a pass it failed, and the next
-            // drain derives it again. A malformed head files invalid
-            // here, at its own turn, and the queue behind it proceeds in
-            // this same drain.
-            match delivery_order_gate(&directories, &filename_id, &document) {
-                OrderGate::Eligible => {}
-                OrderGate::Held(detail) => {
-                    held_order.get_or_insert((identifier.clone(), detail));
-                    continue 'message;
-                }
-                OrderGate::Malformed(why) => {
-                    let detail = format!(
-                        "invalid delivery_order: {why}; the prompt was never typed, and \
-                         nothing behind it typed first"
-                    );
-                    file_undelivered(&directories, &path, document, &detail, "invalid_message")?;
-                    quarantined.push(identifier.clone());
-                    continue 'message;
-                }
-            }
             // A raw slash item no drain may type — malformed, or already
             // carrying typing evidence — is filed before expiry or any readiness wait, so a typed
             // command is never set aside as untyped (#2838), and the prompts behind it proceed.
@@ -3660,6 +3642,33 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     &detail,
                 )?);
                 continue 'message;
+            }
+            // The delivery orders, judged before any readiness wait but
+            // after cancellation, as the other edition judges them: an
+            // operator's word about a held orientation settles it whether
+            // or not its slash has typed. The raw slash filing above keeps
+            // its precedence, since a command typing may have reached must
+            // file possibly-submitted rather than be relabelled untyped. A
+            // held prompt isn't written back, because its hold is a fact
+            // about the queue rather than a pass it failed, and the next
+            // drain derives it again. A malformed head files invalid here,
+            // at its own turn, and then keeps holding the queue from
+            // `failed/` until an operator requeues or cancels it.
+            match delivery_order_gate(&directories, &filename_id, &document) {
+                OrderGate::Eligible => {}
+                OrderGate::Held(detail) => {
+                    held_order.get_or_insert((identifier.clone(), detail));
+                    continue 'message;
+                }
+                OrderGate::Malformed(why) => {
+                    let detail = format!(
+                        "invalid delivery_order: {why}; the prompt was never typed, and \
+                         nothing behind it typed first"
+                    );
+                    file_undelivered(&directories, &path, document, &detail, "invalid_message")?;
+                    quarantined.push(identifier.clone());
+                    continue 'message;
+                }
             }
             // A prompt whose stored text can never be typed (blank, or too large once its
             // control characters are shown) is filed in failed/ untyped, and the prompts behind
@@ -3702,7 +3711,10 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     continue 'message;
                 }
                 // At the queue's own attempt bound the prompt is filed, its earlier attempts
-                // possibly submitted, and the prompts behind it go on (#2804). Under a caller's
+                // possibly submitted, and the prompts behind an ordinary one go on (#2804).
+                // Behind a barrier they don't: the gate ranks the filing in `failed/`
+                // beside the pending barriers, in both editions, so the queue stays held
+                // until an operator requeues or cancels the teaching. Under a caller's
                 // smaller per-call budget (a single-prompt drain's re-probe limit) it stays
                 // pending and the drain stops, as before: the next ordinary drain owns it.
                 if options.max_attempts >= DEFAULT_MAX_ATTEMPTS {
@@ -3740,7 +3752,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             // stalled item while the stalled item held the barrier.
             if !document.contains_key("stranded_at")
                 && !matches!(
-                    agent_queue::queue::delivery_order(&document),
+                    agent_queue::queue::delivery_order_for(&document, &filename_id),
                     Some(Ok(agent_queue::queue::DeliveryOrder::Barrier { .. }))
                 )
             {
@@ -5591,11 +5603,18 @@ pub(crate) enum ExistingId {
 /// never held it.
 pub(crate) fn existing_id(root: &Path, message_id: &str) -> AgentResult<Option<ExistingId>> {
     use agent_queue::queue::MessageState;
+    let directories = QueueDirectories::new(root);
     let Some(state) = agent_queue::queue::message_state(root, message_id)? else {
-        return Ok(None);
+        // An acknowledged barrier still holds its queue, so a same-id
+        // resend must answer (and possibly requeue) that filing rather
+        // than queue a second teaching beside it.
+        return Ok(
+            agent_queue::queue::archived_failed(&directories, message_id)
+                .filter(|(_, document)| barrier_rank(document, message_id).is_some())
+                .map(|(_, document)| ExistingId::Failed(document)),
+        );
     };
     let filename = format!("{message_id}.json");
-    let directories = QueueDirectories::new(root);
     let load = |directory: &Path| -> AgentResult<Map<String, Value>> {
         Ok(load_message(&directory.join(&filename))?)
     };
@@ -5808,7 +5827,13 @@ pub(crate) fn requeue_failed_id(
         &waiter,
     )?;
     let filename = format!("{message_id}.json");
-    let failed_path = directories.failed.join(&filename);
+    let failed_path = if directories.failed.join(&filename).is_file() {
+        directories.failed.join(&filename)
+    } else {
+        agent_queue::queue::archived_failed(&directories, message_id)
+            .map(|(path, _)| path)
+            .unwrap_or_else(|| directories.failed.join(&filename))
+    };
     let mut document = load_message(&failed_path)?;
     // #2838, weighed before the stamps below are cleared: a slash command
     // typing may have reached is never requeued, whatever verdict a caller
@@ -5849,9 +5874,14 @@ pub(crate) fn requeue_failed_id(
         "typed_as",
         "inflight_at",
         "transcript_baseline",
+        agent_queue::queue::DELIVERY_ORDER_RELEASED_AT,
+        agent_queue::queue::DELIVERY_ORDER_RELEASE_REASON,
     ] {
         document.remove(field);
     }
+    // A requeue is the operator's later word, so a tombstone a contended
+    // cancel left standing must not set the item aside at the next drain.
+    let _ = fs::remove_file(directories.cancel.join(&filename));
     document.insert("delivery_attempts".to_owned(), json!(0));
     document.insert("tui_delivery_attempts".to_owned(), json!(0));
     document.insert("delivery_state".to_owned(), json!("pending"));
@@ -5876,7 +5906,7 @@ pub(crate) fn requeue_failed_id(
         &directories.inbox
     };
     transition(&failed_path, &lane.join(&filename))?;
-    let _ = fs::remove_file(directories.failed.join(format!("{filename}.error")));
+    let _ = fs::remove_file(failed_path.with_extension("json.error"));
     Ok(())
 }
 
@@ -5908,10 +5938,13 @@ fn reclassify_failed_delivered_locked(
 ) -> AgentResult<bool> {
     let directories = QueueDirectories::new(root);
     let filename = format!("{message_id}.json");
-    let failed_path = directories.failed.join(&filename);
-    if fs::symlink_metadata(&failed_path).is_err() {
+    let failed_path = if directories.failed.join(&filename).is_file() {
+        directories.failed.join(&filename)
+    } else if let Some((path, _)) = agent_queue::queue::archived_failed(&directories, message_id) {
+        path
+    } else {
         return Ok(false);
-    }
+    };
     let mut document = load_message(&failed_path)?;
     if document.contains_key("raw_slash") {
         // #2838: a transcript never reclassifies a slash command.
@@ -5931,7 +5964,7 @@ fn reclassify_failed_delivered_locked(
     strip_paste_stamps(&mut document);
     atomic_json(&failed_path, &Value::Object(document))?;
     transition(&failed_path, &directories.processed.join(&filename))?;
-    let _ = fs::remove_file(directories.failed.join(format!("{filename}.error")));
+    let _ = fs::remove_file(failed_path.with_extension("json.error"));
     Ok(true)
 }
 
@@ -5983,9 +6016,14 @@ fn reclassify_unproven_with<A: AgentApi + ?Sized>(
     reclassify: impl Fn(&Path, &str, &str, &str) -> AgentResult<bool>,
 ) -> Vec<String> {
     let directories = QueueDirectories::new(root);
-    let Ok(paths) = agent_queue::queue::json_paths(&directories.failed) else {
-        return Vec::new();
-    };
+    let mut paths = agent_queue::queue::json_paths(&directories.failed).unwrap_or_default();
+    // An acknowledged barrier keeps holding, so proof it arrived must
+    // still be able to release it; ordinary archives stay acknowledged.
+    for barrier in agent_queue::queue::holding_failed_barriers(&directories) {
+        if !paths.contains(&barrier.path) {
+            paths.push(barrier.path);
+        }
+    }
     let mut reclassified = Vec::new();
     for path in paths {
         let Ok(document) = load_message(&path) else {
@@ -6079,18 +6117,131 @@ pub(crate) struct InternalQueueItem<'a> {
     pub(crate) kind: SendKind,
 }
 
+/// Whether `item` already stands in this queue as itself, for a rerun of
+/// [`queue_internal_items`]. The caller holds the delivery lock, so the
+/// look needs no retries; it already errors on torn JSON, a mismatched
+/// stored id, and an id in two phases.
+fn internal_item_standing(
+    root: &Path,
+    directories: &QueueDirectories,
+    item: &InternalQueueItem<'_>,
+) -> AgentResult<bool> {
+    use agent_queue::queue::MessageState;
+    let found = match agent_queue::queue::message_artifact(root, item.id)? {
+        Some(found) => Some(found),
+        // An acknowledged failure isn't absent: queueing the item again
+        // beside it would leave two teachings, one of them holding.
+        None => agent_queue::queue::archived_failed(directories, item.id)
+            .map(|(_, document)| (MessageState::Failed, document)),
+    };
+    let Some((state, document)) = found else {
+        return Ok(false);
+    };
+    // An operator's cancel counts as done, whether it set a pending
+    // copy aside or released a failed barrier. It never replaces a
+    // copy, which is why the mismatch error below doesn't offer it.
+    if (state == MessageState::Cancelled
+        && document.get("cancel_reason").and_then(Value::as_str) == Some("cancelled"))
+        || (state == MessageState::Failed
+            && barrier_rank(&document, item.id).is_some()
+            && agent_queue::queue::failed_barrier_released(directories, item.id, &document))
+    {
+        return Ok(true);
+    }
+    let phase = match state {
+        MessageState::Pending => "pending",
+        MessageState::Inflight => "inflight",
+        MessageState::Processed => "processed",
+        MessageState::Failed => "failed",
+        MessageState::Cancelled => "cancelled",
+    };
+    let expected_text = item
+        .stamps
+        .raw_slash
+        .as_ref()
+        .and_then(|_| crate::sender_header::validate_raw_slash(item.text).ok());
+    let text_matches = agent_queue::text::original(&document)
+        == Some(expected_text.as_deref().unwrap_or(item.text));
+    let order_matches = match (
+        agent_queue::queue::delivery_order_for(&document, item.id),
+        &item.stamps.delivery_order,
+    ) {
+        (None, None) => true,
+        (Some(Ok(found)), Some(expected)) => &found == expected,
+        _ => false,
+    };
+    let wrong_lane = item.stamps.delivery_order.is_some()
+        && directories
+            .inbox_v2
+            .join(format!("{}.json", item.id))
+            .is_file();
+    if !text_matches || !order_matches || wrong_lane {
+        return Err(AgentError::delivery(format!(
+            "internal queue item {} already stands {phase} with {}, so nothing of this \
+             internal work was queued; restore the standing copy, or remove it if \
+             this build's copy should win, since cancelling it would do without it \
+             rather than replace it",
+            item.id,
+            if wrong_lane {
+                "its delivery order in inbox.v2/, where only one edition can drain it"
+            } else if !text_matches {
+                "different text"
+            } else {
+                "a different delivery order"
+            }
+        )));
+    }
+    match state {
+        MessageState::Pending | MessageState::Inflight | MessageState::Processed => Ok(true),
+        MessageState::Failed => Err(AgentError::delivery(format!(
+            "internal queue item {} is filed failed ({}), so nothing of this internal \
+             work was queued and no queue was carried in behind it; there's no \
+             requeue verb, and a same-id resend requeues only on proven \
+             non-arrival, which an attempt-bound filing never has{}",
+            item.id,
+            document
+                .get("delivery_error")
+                .and_then(Value::as_str)
+                .unwrap_or("no error recorded"),
+            // Only a barrier can be cancelled out of `failed/`; an
+            // ordinary filing answers too late, so don't offer it.
+            if barrier_rank(&document, item.id).is_some() {
+                "; otherwise cancel it with the Rust edition's cancel verb to \
+                 release the queue and do without it"
+            } else {
+                "; otherwise clear the filing by hand"
+            }
+        ))),
+        MessageState::Cancelled => Err(AgentError::delivery(format!(
+            "internal queue item {} was set aside as {}, which wasn't an operator's \
+             cancel, so nothing of this internal work was queued; restore the \
+             standing copy or remove it, since a cancel answers already cancelled",
+            item.id,
+            document
+                .get("cancel_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("cancelled")
+        ))),
+    }
+}
+
 /// Queue agentctl's own items in order, under one delivery-lock
 /// acquisition, and say for each whether this call wrote it.
 ///
 /// This bypasses every managed-send gate on purpose, because the caller
 /// owns the lifecycle lock and the work must land whatever the record
 /// says: a paused lane still gets its teaching queued, and simply
-/// doesn't drain until someone resumes it. An identifier already present
-/// in any phase counts as done rather than erroring, since a rerun after
-/// a crash must finish the journal it found instead of wedging on a
-/// failed or cancelled copy of its own earlier write. A write that fails
-/// stops the rest and names what already stands, so a pair never reads as
-/// wholly queued or wholly absent when it's neither.
+/// doesn't drain until someone resumes it. A rerun after a crash must
+/// finish the journal it found, but an identifier standing in some phase
+/// isn't automatically this item done: every standing copy is checked
+/// before anything is written, and only an exact pending, inflight or
+/// processed copy — or one an operator cancelled — counts. A failed copy
+/// errors, because carrying the old queue in behind a teaching that
+/// didn't land is exactly what the order prevents, and the journal
+/// standing with a clear error beats a queue held with no record of why
+/// the revive didn't finish. A write that fails stops the rest and names
+/// what already stands, so a pair never reads as wholly queued or wholly
+/// absent when it's neither.
 pub(crate) fn queue_internal_items(
     target: &Target,
     root: &Path,
@@ -6104,10 +6255,16 @@ pub(crate) fn queue_internal_items(
         agent_queue::queue::directory_identity(root)?,
         &RuntimeWaiter(&runtime),
     )?;
+    let directories = QueueDirectories::new(root);
+    // Every standing copy first, so a bad rerun never leaves half a pair.
+    let already: Vec<bool> = items
+        .iter()
+        .map(|item| internal_item_standing(root, &directories, item))
+        .collect::<AgentResult<_>>()?;
     let mut written = Vec::new();
     let mut standing: Vec<&str> = Vec::new();
-    for item in items {
-        if message_state(root, item.id)?.is_some() {
+    for (item, already) in items.iter().zip(already) {
+        if already {
             written.push(false);
             standing.push(item.id);
             continue;
@@ -6983,7 +7140,7 @@ fn status_with_binding_mode_resolved<A: AgentApi + ?Sized>(
     // (#3180), in the order a drain would take the queue.
     let head_of_line_block = (info.status == "working")
         .then(|| {
-            let queued: Vec<(String, Map<String, Value>)> =
+            let queued: Vec<(String, String, Map<String, Value>)> =
                 delivery_ordered(drain_order(pending_in_queue_order(&directories).ok()?))
                     .into_iter()
                     .filter_map(|path| {
@@ -6992,21 +7149,29 @@ fn status_with_binding_mode_resolved<A: AgentApi + ?Sized>(
                         let identifier = document
                             .get("id")
                             .and_then(Value::as_str)
-                            .map_or(filename_id, str::to_owned);
-                        Some((identifier, document))
+                            .map_or_else(|| filename_id.clone(), str::to_owned);
+                        Some((filename_id, identifier, document))
                     })
                     .collect();
             queued
                 .iter()
                 .enumerate()
-                .find_map(|(at, (identifier, document))| {
+                .find_map(|(at, (filename_id, identifier, document))| {
                     let command = slash_command(document)?;
                     if raw_prompt(document) && owner_prompt(identifier, document) {
                         return None;
                     }
+                    // A slash a barrier holds isn't the head of anything:
+                    // nothing behind it may pass it, whatever the scan finds.
+                    if !matches!(
+                        delivery_order_gate(&directories, filename_id, document),
+                        OrderGate::Eligible
+                    ) {
+                        return None;
+                    }
                     let ordinary_behind = queued[at + 1..]
                         .iter()
-                        .filter(|(_, later)| ordinary_queued(later))
+                        .filter(|(_, _, later)| ordinary_queued(later))
                         .count();
                     if ordinary_behind == 0 {
                         return None;
@@ -7193,13 +7358,22 @@ fn expire_pending_locked(
                 .filter(|(reason, _)| *reason == "expired");
         let detail = match own {
             Some((_, detail)) => Some(detail),
-            // The pending bound never ends an ordering item. A paused or
-            // long-blocked lane would otherwise lose its teaching after
-            // the bound and then drain its queue untaught, which is the
-            // failure the order exists to prevent. Its own not_after
-            // above still ends it, because that deadline was its
-            // writer's explicit word.
-            None if document.contains_key(agent_queue::queue::DELIVERY_ORDER) => None,
+            // The pending bound never ends an ordering item, or work a
+            // barrier holds. A paused or long-blocked lane would otherwise
+            // lose its teaching after the bound and then drain its queue
+            // untaught, which is the failure the order exists to prevent,
+            // and a failed barrier can hold carried work for as long as an
+            // operator takes to answer it. An item's own not_after above
+            // still ends it, because that deadline was its writer's
+            // explicit word.
+            None if document.contains_key(agent_queue::queue::DELIVERY_ORDER)
+                || matches!(
+                    delivery_order_gate(directories, &identifier, &document),
+                    OrderGate::Held(_)
+                ) =>
+            {
+                None
+            }
             None => document
                 .get("queued_at")
                 .and_then(Value::as_f64)
@@ -7331,9 +7505,11 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
                 .unwrap_or(Value::Null);
             receipt["queued_at"] = document.get("queued_at").cloned().unwrap_or(Value::Null);
             receipt["deadline"] = json!(
-                if document.contains_key(agent_queue::queue::DELIVERY_ORDER) {
-                    // The pending bound never ends an ordering item, so it has
-                    // no deadline to promise unless its writer set one.
+                if document.contains_key(agent_queue::queue::DELIVERY_ORDER) || gate.is_some() {
+                    // The pending bound never ends an ordering item or work
+                    // a barrier holds, so neither has a deadline to promise
+                    // except a valid `not_after` on ordinary held work. Writers can't
+                    // set one on an ordering item, so that shape there is a hand edit.
                     document
                         .get(agent_queue::queue::NOT_AFTER)
                         .and_then(Value::as_u64)
@@ -7343,8 +7519,8 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
                 }
             );
             receipt["resend"] = json!(if gate.is_some() {
-                "no: it is held untyped by a delivery order, and a drain types it once \
-                 that settles"
+                "no: it is held untyped by a delivery order, and a drain types it when \
+                 that order allows; the reason names what has to change first"
             } else {
                 "no: it is still queued and the next drain types it"
             });
@@ -7408,18 +7584,34 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
             receipt["reached_target"] = json!(verdict.map(|v| v.as_str()));
             receipt["reached_other"] = json!(text_field("reached_other"));
             receipt["reached_pane_evidence"] = json!(text_field("reached_pane_evidence"));
-            receipt["resend"] = json!(match verdict {
-                Some(agent_queue::queue::ReachedTarget::Proven) =>
-                    "no: it reached the target pane, so sending it again would duplicate it",
-                Some(agent_queue::queue::ReachedTarget::ProvenNot) =>
-                    "yes: it never reached the target pane; send it again under this same id",
-                Some(agent_queue::queue::ReachedTarget::Unproven) =>
+            let holding = agent_queue::queue::holding_failed_barriers(&directories)
+                .iter()
+                .any(|barrier| barrier.id == message_id);
+            let advice = match verdict {
+                Some(agent_queue::queue::ReachedTarget::Proven) => {
+                    "no: it reached the target pane, so sending it again would duplicate it"
+                }
+                Some(agent_queue::queue::ReachedTarget::ProvenNot) => {
+                    "yes: it never reached the target pane; send it again under this same id"
+                }
+                Some(agent_queue::queue::ReachedTarget::Unproven) => {
                     "not yet: whether it reached the target pane is unproven; send it again \
                      under this same id, which rechecks arrival before requeueing, never under \
-                     a new id",
-                None =>
+                     a new id"
+                }
+                None => {
                     "not yet: this filing records no reach verdict; send it again under this \
-                     same id, which rechecks arrival before requeueing, never under a new id",
+                     same id, which rechecks arrival before requeueing, never under a new id"
+                }
+            };
+            receipt["resend"] = json!(if holding {
+                format!(
+                    "{advice}; this barrier keeps holding its queue until an operator \
+                     answers it; the Rust cancel verb always releases it, and a \
+                     same-id resend rechecks arrival"
+                )
+            } else {
+                advice.to_owned()
             });
             RECEIPT_FAILED
         }
@@ -7730,16 +7922,21 @@ fn refuse_typing_into_blocked_screen<A: AgentApi + ?Sized>(
     Ok(())
 }
 
-/// Whether the failed lane holds a filing reclassification could rescue,
-/// judged by the same field `reclassify_unproven_with` filters on.
+/// Whether this queue holds a filing reclassification could rescue,
+/// judged by the same field `reclassify_unproven_with` filters on and
+/// over the same copies: the failed lane, plus the holding barriers an
+/// archive may have taken out of it.
 fn has_possibly_submitted(directories: &QueueDirectories) -> bool {
+    let possibly = |document: &Map<String, Value>| {
+        document.get("possibly_submitted") == Some(&Value::Bool(true))
+    };
     agent_queue::queue::json_paths(&directories.failed).is_ok_and(|paths| {
-        paths.iter().any(|path| {
-            load_message(path).is_ok_and(|document| {
-                document.get("possibly_submitted") == Some(&Value::Bool(true))
-            })
-        })
-    })
+        paths
+            .iter()
+            .any(|path| load_message(path).is_ok_and(|document| possibly(&document)))
+    }) || agent_queue::queue::holding_failed_barriers(directories)
+        .iter()
+        .any(|barrier| possibly(&barrier.document))
 }
 
 /// Whether `detail` names a composer-unreadable refusal, alone or wrapped
@@ -10473,7 +10670,8 @@ pub(crate) fn pacing_retry_candidate(
         };
         // The retry respects the gate, so it can't spend itself on a
         // prompt the drain it starts would hold. A malformed head still
-        // counts, because that drain files it and frees the queue.
+        // counts, because that drain files it where an operator can
+        // see it, and the filing then keeps holding the queue.
         if matches!(
             delivery_order_gate(&directories, &id, &document),
             OrderGate::Held(_)
@@ -10544,13 +10742,23 @@ enum OrderGate {
     Malformed(String),
 }
 
-/// One item still standing in a queue: pending in either lane, or inflight
-/// under a claim a concurrent drain may be typing right now.
+#[derive(Clone, Copy, PartialEq)]
+enum StandingPhase {
+    Pending,
+    Inflight,
+    /// A barrier filed failed, which keeps holding its queue.
+    Failed,
+}
+
+/// One item still standing in a queue: pending in either lane, inflight
+/// under a claim a concurrent drain may be typing right now, or a barrier
+/// filed failed. Failed items that aren't barriers never stand here, so a
+/// failed slash dependency still releases its teaching.
 struct StandingItem {
     id: String,
     path: PathBuf,
     document: Map<String, Value>,
-    inflight: bool,
+    phase: StandingPhase,
 }
 
 /// The queue-order key of one item, as the queue crate sorts a lane: items
@@ -10558,7 +10766,7 @@ struct StandingItem {
 /// `inbox/` before `inbox.v2/`. Selection needs it because drain and
 /// pacing order have already moved the owner's prompts, and barriers tie
 /// in queue order rather than in whatever order those passes left.
-fn queue_order_key(
+pub(crate) fn queue_order_key(
     path: &Path,
     document: Option<&Map<String, Value>>,
 ) -> (bool, f64, std::ffi::OsString, u8) {
@@ -10578,7 +10786,7 @@ fn queue_order_key(
     )
 }
 
-fn queue_order_cmp(
+pub(crate) fn queue_order_cmp(
     left: &(bool, f64, std::ffi::OsString, u8),
     right: &(bool, f64, std::ffi::OsString, u8),
 ) -> std::cmp::Ordering {
@@ -10589,16 +10797,8 @@ fn queue_order_cmp(
         .then_with(|| left.3.cmp(&right.3))
 }
 
-/// How a barrier ranks among barriers, or `None` when the item isn't one.
-/// A malformed order ranks ahead of every valid barrier, because it counts
-/// as a barrier head for the others and the drain should file it before it
-/// trusts any ordering beside it.
-fn barrier_rank(document: &Map<String, Value>) -> Option<(u8, u32)> {
-    match agent_queue::queue::delivery_order(document) {
-        Some(Err(_)) => Some((0, 0)),
-        Some(Ok(agent_queue::queue::DeliveryOrder::Barrier { sequence })) => Some((1, sequence)),
-        _ => None,
-    }
+fn barrier_rank(document: &Map<String, Value>, identifier: &str) -> Option<(u8, u32)> {
+    agent_queue::queue::delivery_barrier_rank(document, identifier)
 }
 
 /// Every readable item pending or inflight in `directories`, pending ones
@@ -10607,25 +10807,25 @@ fn barrier_rank(document: &Map<String, Value>) -> Option<(u8, u32)> {
 /// out, since the drain quarantines it at its own turn and no order can be
 /// read from it meanwhile.
 fn standing_items(directories: &QueueDirectories) -> Vec<StandingItem> {
-    let readable = |path: PathBuf, inflight: bool| {
+    let readable = |path: PathBuf, phase: StandingPhase| {
         let id = message_id_from_path(&path).ok()?;
         let document = load_message(&path).ok()?;
         Some(StandingItem {
             id,
             path,
             document,
-            inflight,
+            phase,
         })
     };
     let mut standing: Vec<StandingItem> = pending_in_queue_order(directories)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|path| readable(path, false))
+        .filter_map(|path| readable(path, StandingPhase::Pending))
         .collect();
     let mut inflight: Vec<StandingItem> = agent_queue::queue::json_paths(&directories.inflight)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|path| readable(path, true))
+        .filter_map(|path| readable(path, StandingPhase::Inflight))
         .collect();
     inflight.sort_by(|left, right| {
         queue_order_cmp(
@@ -10637,15 +10837,22 @@ fn standing_items(directories: &QueueDirectories) -> Vec<StandingItem> {
     standing
 }
 
-/// The barriers of `standing` in the order they may type.
-fn barriers_in_order(standing: &[StandingItem], inflight: bool) -> Vec<&StandingItem> {
+/// The barriers of `standing` in the given phases, in the order they may
+/// type. Pending and failed barriers rank together, so a pending
+/// sequence 0 still types in front of a failed sequence 1.
+fn barriers_in_order<'a>(
+    standing: &'a [StandingItem],
+    phases: &[StandingPhase],
+) -> Vec<&'a StandingItem> {
     let mut barriers: Vec<&StandingItem> = standing
         .iter()
-        .filter(|item| item.inflight == inflight && barrier_rank(&item.document).is_some())
+        .filter(|item| {
+            phases.contains(&item.phase) && barrier_rank(&item.document, &item.id).is_some()
+        })
         .collect();
     barriers.sort_by(|left, right| {
-        barrier_rank(&left.document)
-            .cmp(&barrier_rank(&right.document))
+        barrier_rank(&left.document, &left.id)
+            .cmp(&barrier_rank(&right.document, &right.id))
             .then_with(|| {
                 queue_order_cmp(
                     &queue_order_key(&left.path, Some(&left.document)),
@@ -10665,11 +10872,20 @@ fn order_hold(identifier: &str, what: &str) -> String {
 }
 
 fn barrier_what(item: &StandingItem) -> String {
-    match agent_queue::queue::delivery_order(&item.document) {
+    let what = match agent_queue::queue::delivery_order_for(&item.document, &item.id) {
         Some(Ok(agent_queue::queue::DeliveryOrder::Barrier { sequence })) => {
             format!("barrier prompt {} (sequence {sequence})", item.id)
         }
         _ => format!("prompt {}, whose delivery_order is malformed", item.id),
+    };
+    if item.phase == StandingPhase::Failed {
+        format!(
+            "{what}, which is filed failed and keeps holding the queue until an operator \
+             answers it; the Rust cancel verb always releases it, and a same-id \
+             resend rechecks arrival"
+        )
+    } else {
+        what
     }
 }
 
@@ -10681,10 +10897,16 @@ fn barrier_what(item: &StandingItem) -> String {
 /// and a barrier can arrive, or settle, while a prompt waits. Inflight
 /// counts throughout: recovery settles dead claims only at the start of a
 /// drain, so a barrier or dependency in flight is a concurrent drain typing
-/// it right now, and nothing pending may pass it. A dependency that's
-/// processed, failed, cancelled, expired, superseded or simply missing
-/// releases its dependent, because teaching a fresh lane beats wedging it
-/// on a crash mid-pair or a processed item a carry didn't bring.
+/// it right now, and nothing pending may pass it. A barrier filed failed
+/// counts too, however it got there — the attempt bound, a proven
+/// non-arrival, crash recovery, a malformed order — because the filing
+/// says the teaching didn't land, and typing the backlog anyway is the
+/// failure the order exists to prevent. It keeps holding until an operator
+/// requeues or cancels it, or transcript proof reclassifies it delivered.
+/// A dependency that's processed, failed, cancelled, expired, superseded
+/// or simply missing still releases its dependent, because teaching a
+/// fresh lane beats wedging it on a crash mid-pair or a processed item a
+/// carry didn't bring; only barriers join from `failed/`, never the rest.
 fn delivery_order_gate(
     directories: &QueueDirectories,
     identifier: &str,
@@ -10695,32 +10917,51 @@ fn delivery_order_gate(
     // file even when an edit landed between the two reads.
     match standing
         .iter_mut()
-        .find(|item| item.id == identifier && !item.inflight)
+        .find(|item| item.id == identifier && item.phase == StandingPhase::Pending)
     {
         Some(item) => item.document = document.clone(),
         None => standing.push(StandingItem {
             id: identifier.to_owned(),
             path: directories.inbox.join(format!("{identifier}.json")),
             document: document.clone(),
-            inflight: false,
+            phase: StandingPhase::Pending,
         }),
     }
-    if let Some(head) = barriers_in_order(&standing, true).first() {
+    standing.extend(
+        agent_queue::queue::holding_failed_barriers(directories)
+            .into_iter()
+            .map(|barrier| StandingItem {
+                id: barrier.id,
+                path: barrier.path,
+                document: barrier.document,
+                phase: StandingPhase::Failed,
+            }),
+    );
+    if let Some(head) = barriers_in_order(&standing, &[StandingPhase::Inflight]).first() {
         return OrderGate::Held(order_hold(identifier, &barrier_what(head)));
     }
-    if let Some(head) = barriers_in_order(&standing, false).first().copied() {
-        if head.id != identifier {
+    if let Some(head) =
+        barriers_in_order(&standing, &[StandingPhase::Pending, StandingPhase::Failed])
+            .first()
+            .copied()
+    {
+        // The phase counts beside the id: a hand-made duplicate could put
+        // the same id pending and failed, and only the pending head may type.
+        if head.id != identifier || head.phase != StandingPhase::Pending {
             return OrderGate::Held(order_hold(identifier, &barrier_what(head)));
         }
-        return match agent_queue::queue::delivery_order(document) {
+        return match agent_queue::queue::delivery_order_for(document, identifier) {
             Some(Err(why)) => OrderGate::Malformed(why),
             _ => OrderGate::Eligible,
         };
     }
     if let Some(Ok(agent_queue::queue::DeliveryOrder::After { id })) =
-        agent_queue::queue::delivery_order(document)
+        agent_queue::queue::delivery_order_for(document, identifier)
     {
-        if standing.iter().any(|item| item.id == id) {
+        if standing
+            .iter()
+            .any(|item| item.id == id && item.phase != StandingPhase::Failed)
+        {
             return OrderGate::Held(order_hold(identifier, &format!("prompt {id}")));
         }
     }
@@ -10740,7 +10981,8 @@ pub(crate) fn delivery_order_hold(
         OrderGate::Held(detail) => Some(detail),
         OrderGate::Malformed(why) => Some(format!(
             "held by delivery order: {identifier} carries a malformed delivery_order \
-             ({why}), so the next drain files it invalid and types nothing behind it first"
+             ({why}), so the next drain files it invalid, and it keeps holding the queue \
+             until an operator cancels it with the Rust edition's cancel verb"
         )),
     }
 }
@@ -10773,13 +11015,18 @@ fn delivery_ordered(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         selected.into_iter().partition(|item| {
             item.document
                 .as_ref()
-                .is_some_and(|document| barrier_rank(document).is_some())
+                .is_some_and(|document| barrier_rank(document, &item.id).is_some())
         });
     barriers.sort_by(|left, right| {
         left.document
             .as_ref()
-            .and_then(barrier_rank)
-            .cmp(&right.document.as_ref().and_then(barrier_rank))
+            .and_then(|document| barrier_rank(document, &left.id))
+            .cmp(
+                &right
+                    .document
+                    .as_ref()
+                    .and_then(|document| barrier_rank(document, &right.id)),
+            )
             .then_with(|| {
                 queue_order_cmp(
                     &queue_order_key(&left.path, left.document.as_ref()),
@@ -10805,7 +11052,7 @@ fn delivery_ordered(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         if let Some(Ok(agent_queue::queue::DeliveryOrder::After { id })) = rest[at]
             .document
             .as_ref()
-            .and_then(agent_queue::queue::delivery_order)
+            .and_then(|document| agent_queue::queue::delivery_order_for(document, &rest[at].id))
         {
             if let Some(dependency) = rest.iter().position(|item| item.id == id) {
                 visit(dependency, rest, done, visiting, ordered);
@@ -10822,14 +11069,16 @@ fn delivery_ordered(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// What a priority drain of `identifier` must take, in order: the pending
-/// barriers by sequence, then the target's dependency when it's pending,
-/// then the target. An urgent send therefore types the teaching first and
+/// barriers by sequence, then the target's pending dependency chain,
+/// oldest dependency first, then the target. A failed barrier isn't in
+/// the closure — nothing here can type it — so the gate simply holds
+/// everything the closure brought. An urgent send therefore types the teaching first and
 /// still skips the carried backlog, rather than refusing outright or
 /// jumping ahead of a conversation that hasn't been taught.
 fn priority_closure(directories: &QueueDirectories, identifier: &str) -> AgentResult<Vec<PathBuf>> {
     let standing: Vec<StandingItem> = standing_items(directories)
         .into_iter()
-        .filter(|item| !item.inflight)
+        .filter(|item| item.phase == StandingPhase::Pending)
         .collect();
     // An unreadable target still belongs to its drain, which quarantines
     // it as before; the readable standing items can't name it.
@@ -10839,18 +11088,32 @@ fn priority_closure(directories: &QueueDirectories, identifier: &str) -> AgentRe
             message_id_from_path(path).is_ok_and(|id| id == identifier)
                 && !standing.iter().any(|item| item.path == *path)
         });
-    let mut closure: Vec<PathBuf> = barriers_in_order(&standing, false)
+    let mut closure: Vec<PathBuf> = barriers_in_order(&standing, &[StandingPhase::Pending])
         .into_iter()
         .map(|item| item.path.clone())
         .collect();
     if let Some(target) = standing.iter().find(|item| item.id == identifier) {
-        if let Some(Ok(agent_queue::queue::DeliveryOrder::After { id })) =
-            agent_queue::queue::delivery_order(&target.document)
+        // The whole chain, not one level: current writers only make one,
+        // but a hand-written chain should type in order rather than stay
+        // held. A cycle stops the walk, and the gate holds its members.
+        let mut chain: Vec<PathBuf> = Vec::new();
+        let mut seen = std::collections::HashSet::from([identifier.to_owned()]);
+        let mut current = target;
+        while let Some(Ok(agent_queue::queue::DeliveryOrder::After { id })) =
+            agent_queue::queue::delivery_order_for(&current.document, &current.id)
         {
-            if let Some(dependency) = standing.iter().find(|item| item.id == id) {
-                if !closure.contains(&dependency.path) {
-                    closure.push(dependency.path.clone());
-                }
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            let Some(dependency) = standing.iter().find(|item| item.id == id) else {
+                break;
+            };
+            chain.push(dependency.path.clone());
+            current = dependency;
+        }
+        for path in chain.into_iter().rev() {
+            if !closure.contains(&path) {
+                closure.push(path);
             }
         }
         if !closure.contains(&target.path) {

@@ -263,7 +263,8 @@ class PairCase:
     rust_root: Path
 
 
-_FAKE_HERDR = r'''import json
+_FAKE_HERDR = r'''import fcntl
+import json
 import os
 import shlex
 import signal
@@ -273,8 +274,30 @@ import time
 
 root = os.path.dirname(os.path.realpath(__file__))
 state_path = os.path.join(root, "state.json")
-with open(state_path, encoding="utf-8") as handle:
-    state = json.load(handle)
+# One agentctl invocation calls Herdr concurrently, so the whole
+# load-modify-save cycle runs under a file lock. Without it two calls
+# read the same state, each dropped the other's mutation, and the
+# shared temporary name let one rename a file the other had already
+# taken or was still writing (owner 358). The lock file is separate
+# because save replaces state.json itself, and a lock on a replaced
+# inode excludes nobody. Two paths wait on something outside this
+# process -- the goal RPC's stdin and the gate's release file -- and
+# both drop the lock around the wait, or the lock would serialize
+# the very concurrency those cases exist to observe.
+state_lock = open(state_path + ".lock", "a+", encoding="utf-8")
+
+def lock_state():
+    fcntl.flock(state_lock, fcntl.LOCK_EX)
+
+def unlock_state():
+    fcntl.flock(state_lock, fcntl.LOCK_UN)
+
+def load_state():
+    with open(state_path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+lock_state()
+state = load_state()
 args = sys.argv[1:]
 state.setdefault("calls", []).append(args)
 current_pane = state.get("pane_id", "w1:p1")
@@ -292,6 +315,10 @@ if (len(args) > 3 and args[2] == "--expect-terminal"
     args = args[:2] + args[4:]
 
 if args == ["goal-rpc"]:
+    # Read-only, and its caller may hold it open beside other calls:
+    # the snapshot above was taken under the lock, as it always was a
+    # snapshot, and nothing here saves one back.
+    unlock_state()
     for line in sys.stdin:
         request = json.loads(line)
         if "id" not in request:
@@ -310,7 +337,7 @@ if args == ["goal-rpc"]:
     raise SystemExit(0)
 
 def save():
-    temporary = state_path + ".tmp"
+    temporary = f"{state_path}.{os.getpid()}.tmp"
     with open(temporary, "w", encoding="utf-8") as handle:
         json.dump(state, handle, sort_keys=True)
     os.replace(temporary, state_path)
@@ -344,6 +371,7 @@ def verified_composer():
     return not state.get("custom_harness") and state.get("harness", "codex") in ("claude", "codex")
 
 def after_write(text):
+    global state  # the gate below reads it again after waiting unlocked
     # A typed goal command opens its replacement picker.
     if state.get("goal_menu") and text.startswith("/goal "):
         state["picker_open"] = True
@@ -352,12 +380,24 @@ def after_write(text):
         save()
         with open(os.path.join(root, "run-entered"), "w", encoding="utf-8") as handle:
             handle.write(text)
-        deadline = time.monotonic() + 20
-        while not os.path.exists(os.path.join(root, "run-release")):
-            if time.monotonic() >= deadline:
-                print("gate timed out", file=sys.stderr)
-                raise SystemExit(1)
-            time.sleep(0.01)
+        # The cross-process case launches a second sender while this
+        # one waits, and whether that sender can reach the pane is the
+        # question. Holding the state lock here would answer it for
+        # the wrong reason, so the wait runs unlocked and the state is
+        # read again under the lock afterwards: whatever the other
+        # sender did stays in the document the final save writes,
+        # which is what lets the case still catch a missing lock.
+        unlock_state()
+        try:
+            deadline = time.monotonic() + 20
+            while not os.path.exists(os.path.join(root, "run-release")):
+                if time.monotonic() >= deadline:
+                    print("gate timed out", file=sys.stderr)
+                    raise SystemExit(1)
+                time.sleep(0.01)
+        finally:
+            lock_state()
+        state = load_state()
     if state.get("run_mode") == "fail":
         print("transport lost after write", file=sys.stderr)
         save()

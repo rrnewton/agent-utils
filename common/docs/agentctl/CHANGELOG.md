@@ -7,6 +7,114 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.51.1] - 2026-12-24
+
+### Fixed
+
+- A failed teaching keeps holding its queue until an operator
+  answers it (owner 358 review). An in-flight barrier holds everything,
+  and both pane gates otherwise rank a failed barrier beside the pending
+  ones, archives included, so a pending sequence 0 still goes before a
+  failed sequence 1 and nothing types behind a failed head, and so
+  acknowledging a digest doesn't quietly end the hold, crash recovery
+  and a malformed order file into the same hold, and the headless
+  wrapper ranks them the same way in its own selection. Only barriers
+  join from `failed/`, which is why a failed slash still releases its
+  teaching. `agentctl adv delivery cancel` in the Rust edition is the
+  guaranteed escape, filed headless barriers included: a failed or
+  archived barrier stays filed with `delivery_order_released_at` and its
+  reason, both editions honour the stamp, and a contended cancel leaves a
+  tombstone the gate honours at once and the next Rust pane drain or
+  wrapper scan settles onto the copies. Python has neither cancel nor the
+  failed acknowledgement and refuses a waiting tombstone, while the ack
+  itself is tidying only and releases nothing. There's no requeue verb,
+  so a same-id resend reaches the archives only to recheck arrival —
+  transcript proof reclassifies a filing delivered, proven non-arrival
+  requeues, and reached or unproven work, attempt-bound filings included,
+  stays failed; a headless lane has no such recheck path at all. Python
+  files at the pane attempt bound in Rust's shape, ordinary prompts
+  included, and work a barrier holds doesn't expire under the pending
+  bound while it waits, though its own valid `not_after` still ends it;
+  writers can't set one on an ordering item. Python's drain also exits
+  in Rust's ranking now (#3091), which the failed barrier finally made
+  visible: an unknown state is 1, a quarantine is 76 even beside the
+  remainder it held, a remainder alone is 75, and a drain that only set
+  prompts aside untyped is 65 rather than a success. A queue carrying
+  `inbox.v2/` work still isn't Python's to drain at all, teaching
+  included. A journal
+  rerun judges what it finds before it writes anything, in both editions
+  for a non-replace fresh pair, so a failed, expired, wrong-lane or
+  mismatched copy errors before any write and names only the escapes
+  that exist — the Rust cancel verb for a failed barrier, since a
+  same-id resend requeues only on proven non-arrival and an
+  attempt-bound filing never qualifies — instead of leaving a half
+  pair or carrying anything.
+- The journal decides a fresh conversation's teaching, whoever
+  finishes it (owner 358 review). A bare revive, a restore or a
+  restart that publishes a replace candidate no longer teaches it a
+  second time under its old name, because the replace brief stands as
+  a barrier of its own and work arriving during the relaunch waits
+  behind it. A handoff rerun judges the queue itself, so a cancelled
+  or failed barrier keeps its journal instead of letting the notice
+  close it over an untaught lane. A brief a watcher delivered clears
+  its own debt without an inspection flag, and cancelling a failed
+  barrier releases the queue without closing an owed brief, which
+  still needs `--brief-inspected`. A legacy replace takes a teaching
+  barrier at sequence 0 in front of its undelivered brief at 1, and a
+  delivered brief carries whole to `processed/` with no late barrier,
+  naming `orientation_gap` in the result and its warnings.
+- Python finishes Rust revive journals inside the journal, teaching
+  included, and a failed carry leaves the journal for a rerun rather
+  than losing the queue. Both editions supersede the old
+  conversation's delivery order in every copied phase, queue paused
+  lanes' notices behind their barriers, bring archived barriers and the
+  replace brief over in their dated directory so an ack and a revive can't
+  drop a hold or requeue a judged brief, and report orientation states
+  rejudged from the queue after the last drain. A taken brief id
+  refuses a fresh replace, and an oversized fresh replace is the
+  caller's usage error again.
+- A headless receipt can finally say `held` (owner 358 review). A
+  pending or in-flight wrapper item takes the queue reader's own
+  document, so a teaching waiting on its slash and everything behind
+  an ambiguous in-flight barrier name the order holding them instead
+  of reading as ordinary backlog, while settled phases keep journal
+  wording rather than claiming a pane proof. An archived held copy
+  drops the live drain's promise in both editions, and a journal hold
+  won't promise the pending bound will end a teaching that bound
+  exempts.
+- Verdict markers refuse the characters a screen rewrites or renders
+  away. An interior U+2028 or U+2029 types as a line feed, so the word
+  would be taught across two lines while the watcher kept the raw
+  bytes; default-ignorable characters go the same way, in both
+  editions and in the same words. A whitespace-only brief also refuses
+  in every start path, on its own bytes.
+- A Rust start whose brief stayed pending names its recipient, as a
+  send always did and as the Python edition's start did all along
+  (owner 358 review). The document stays narrower than that sounds: only
+  a typed undelivered error with a message id and one statically known
+  target names the recipient, through the send's own document builder and
+  record reader. Relationship sends, `revive --all`, `restart --team`,
+  handover, restore, services, the compatibility commands and id-less
+  lock waits keep the sparse form, and a revive or replace usually folds
+  its drains into its report, and an unknown pane is omitted at the
+  top level with
+  `recipient.pane` and the token null. Python's orientation help also
+  stops calling the command a replay of what a lane taught earlier
+  received, and the changelog's rollback warning names the turnover an
+  older binary can't finish.
+- The documentation catches up with delivery order. The guide gains
+  the queue format, its exemptions and the rollback warning, and the
+  matrix, quickstart, skills, setup template and receipt help stop
+  claiming a refused goal teaches nobody outside the cloud, a revive
+  crash window that no longer exists, or verdict words a registry
+  hasn't configured. The rollback warning also stops offering a cancel
+  as the safe route, since an older drainer would then type the backlog
+  untaught and an older cancel or revive can't be trusted with a failed
+  barrier or the old ordering; drain to completion, or stop the drainers
+  and accept that explicitly. The cross differential compares a receipt's
+  deadline as its distance from its queueing time, scoped to receipts,
+  so deadline arithmetic elsewhere still has to agree exactly.
+
 ## [0.51.0] - 2026-12-24
 
 ### Added
@@ -16,33 +124,77 @@ the change that earns it, with every version copy (manifests, runtime constants,
   the text above the brief — interactive in either edition, the Rust
   headless wrapper in the brief's own queue item, a Python turn-runner
   lane, and a cloud session with a paragraph that admits no watcher
-  reads its verdict — while a fresh revive or switch sends it alone
-  before the carried queue, a replace and a turnover successor carry
-  it in their journalled prompts, and restore rides the revive. A
-  slash or goal brief travels bare with the orientation behind it,
-  only after the brief lands, and a refused goal teaches nobody.
-  Resumed conversations, ordinary sends, batches and chat requests
-  get nothing, and neither do briefless starts, `chat launch`,
-  adoption or a turn-runner `reset`, because agentctl won't wake a
-  turn just to teach. `agentctl orientation` prints the same rendered
-  text on request, blanks for an unknown caller, writing nothing.
-  The text teaches the verdict words an agent may claim — waiting is
-  blocked, with the wait named in the same line — beside
-  `agentctl send`, `--queue-only` toward a manager, and no completion
-  message where a watcher runs; the chat silence reminders and
-  failure notices didn't move.
+  reads its verdict — while a fresh revive or switch queues it as a
+  barrier before the carried queue, inside its journal, and a replace
+  and a turnover successor carry it in their journalled prompts, the
+  replace's as a barrier of its own. Restore rides the revive, and a
+  legacy in-flight replace gets a teaching barrier in front of a brief
+  that hasn't been delivered yet. A slash brief travels bare with its
+  teaching ordered after it by name. Ordinary work may pass a held
+  slash, and a filed, cancelled or missing brief releases its
+  teaching, so only the cloud refuses to teach after a goal it
+  withheld or couldn't deliver. Resumed conversations get nothing,
+  the harness's own raw selectors included, and neither do ordinary
+  sends, batches, chat requests, briefless starts, `chat launch`,
+  adoption, attach-self, a turn-runner `reset`,
+  `anchor --new-conversation` or `herdr-subagents`, because agentctl
+  won't wake a turn just to teach. `agentctl orientation` renders the
+  same template from the registry's current settings, blanks for an
+  unknown caller, writing nothing; it isn't a replay of what a lane
+  taught earlier received. The text teaches the verdict words an
+  agent may claim — waiting is blocked, with the wait named in the
+  same line — beside `agentctl send`, `--queue-only` toward a manager,
+  and no completion message where a watcher runs; the chat silence
+  reminders and failure notices didn't move.
+- Queues learn a delivery order, because timestamps can't say "teach
+  this conversation first". An `inbox/` item may carry
+  `delivery_order` as a barrier with a sequence, which holds
+  everything else while it's pending or in flight, or
+  as `after` a named item, which waits only while that item stands.
+  The gate rechecks at claim time in pane drains and the headless
+  wrapper alike, a priority drain brings the barriers with it, and
+  ordering items are exempt from the pending bound and blocked-pass
+  filing, pass pacing, and never join a batch (0.51.1 extends the pending
+  exemption to ordinary work a barrier holds, and ranks failed barriers
+  beside pending ones). A malformed order
+  files invalid at its own turn rather than reading as absent.
+  Rollback is the cost to plan for: a drainer older than the field
+  ignores it, can type a teaching before its slash, and can expire or
+  blocked-file one outright, so drain every queue's ordering items
+  before pointing an older bridge, watcher or wrapper at it. An older
+  binary can't finish a turnover once the oriented prompt stands
+  either, although it leaves the bytes intact for a current one.
 - The registry owns its verdict words. `done_markers` in
-  `settings.json` is what both the orientation and `watch-agents`
-  read, with `DONE:` / `BLOCKED:` where the value is absent or
-  unusable and exactly two meaning finished, then blocked. A watcher
-  that still pins `--done-marker` wins for itself and warns on stderr
-  that orientations render the registry's words.
+  `settings.json` holds 1 to 16 markers of 1 to 64 bytes, with the
+  duplicates, whitespace, control, direction, line-separator,
+  default-ignorable and stripped-first-character refusals the parsers
+  require; both the orientation and `watch-agents` read it, the
+  watcher at the top of every pass, with `DONE:` / `BLOCKED:` where
+  the key is missing and that default whole, with a warning, where a
+  present value is unusable. Exactly two means finished, then blocked.
+  Only the exact marker `BLOCKED:` bypasses the routine notice
+  interval, so a renamed blocked word gets its verdicts at digest
+  speed. A watcher that still pins `--done-marker` wins for itself,
+  warns on stderr that orientations render the registry's words, and
+  takes the same rule as a usage error.
 - The Python edition runs `agentctl adv delivery receipt NAME ID`
   through the same reader as `status --message`, `--json` and exit
   statuses included, so the spelling the orientation teaches is real
-  in both editions. A printed `receipt` field keeps the old
-  `agentctl receipt NAME ID` spelling in both, as printed exact
-  commands do, and the cross differential compares it exactly now.
+  in both editions. It refuses a wrapper or cloud record by name and
+  gives a turn-runner lane its own remedy, and it judges the newest
+  archived generation, held copies included. A printed `receipt` field keeps the
+  old `agentctl receipt NAME ID` spelling in both editions, as printed
+  exact commands do, and the cross differential
+  compares it exactly now.
+- An interactive start sizes the exact text that will queue. Both
+  editions check the composed prompt, orientation and shown control
+  characters included and a resumed brief too, against the 120 KiB
+  typed limit before the record exists. That limit is new in Python,
+  where a start used to queue a prompt a Rust drain later refused,
+  and it's scoped to interactive start briefs, since the turn-runner
+  has no typed limit. A replace checks its whole composed first
+  prompt in the plan and the run alike, and a whitespace-only brief
+  refuses in every start path.
 - The manager an orientation names and the kind its queue item
   carries both follow 0.50.0 rather than the raw records. A recorded
   chain is read through the role-effective tree, with the nearest

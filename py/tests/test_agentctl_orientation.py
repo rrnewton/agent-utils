@@ -9,6 +9,7 @@ turns a slash brief splits across.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -187,6 +188,10 @@ def test_markers_the_parsers_could_never_match_are_refused_with_a_reason() -> No
         ["DONE:", "DONE:"], [" ", "DONE:"], [" DONE:"], ["DONE: "],
         ["\u00a0DONE:"], ["DONE:\u00a0"], ["DO\nNE:"], ["DO\tNE:"],
         ["DONE:\x1b"], ["DONE:\u202e"], ["DONE:\u2066"],
+        # Typed as a line feed, then the default-ignorables a screen
+        # may render away.
+        ["DO\u2028NE:"], ["DO\u2029NE:"], ["DO\u200bNE:"],
+        ["DONE:\ufeff"], ["DONE:\ufe0f"], ["DONE:\u00ad"], ["DONE:\U000e0041"],
         ["*DONE:"], ["_DONE:"], ["#DONE:"],
         ["\u25c6DONE:"], ["\u25cfDONE:"], ["\u23faDONE:"], ["\u2022DONE:"],
     ):
@@ -673,14 +678,23 @@ def test_a_malformed_order_files_invalid_at_its_turn(
     assert manager.receipt("worker", "bad-1")[0]["state"] == "held"
 
     drained = manager.drain("worker")
-    assert drained.quarantined == ("bad-1",) and drained.delivered == ("later-1",)
-    assert fake.submitted == ["work behind it"]
+    # The invalid filing keeps holding the queue: the teaching is still
+    # the teaching however its order was written.
+    assert drained.quarantined == ("bad-1",) and drained.delivered == ()
+    assert fake.submitted == []
+    assert drained.blocked is not None and "filed failed" in drained.blocked
     failed, code = manager.receipt("worker", "bad-1")
     assert code == 76 and failed["state"] == "failed"
     assert "invalid delivery_order" in str(failed["reason"])
     assert failed["reached_target"] == "proven_not"
     # The gate's words classify as other, never as a busy pane.
     assert delivery.classify_blocked(str(held["reason"])) == "other"
+    # The release an operator's cancel records on the filing ends the hold.
+    _edit(_queue_path(manager, "worker", "failed", "bad-1"),
+          delivery_order_released_at=time.time(),
+          delivery_order_release_reason="hand edit, not wanted")
+    assert manager.drain("worker").delivered == ("later-1",)
+    assert fake.submitted == ["work behind it"]
 
 
 def test_delivery_order_shapes_and_releases(tmp_path: Path) -> None:
@@ -717,6 +731,20 @@ def test_delivery_order_shapes_and_releases(tmp_path: Path) -> None:
     hold = delivery._delivery_order_hold(queue, "teach-1", delivery._load(
         str(tmp_path / "q" / "inbox" / "teach-1.json")))
     assert hold is not None and "barrier prompt bar-1" in hold
+    # The cycle itself, and a self-dependency judged by file name.
+    cycle = str(tmp_path / "cycle")
+    delivery.enqueue(cycle, "a", message_id="a-1", delivery_order=delivery.DeliveryAfter("b-1"))
+    delivery.enqueue(cycle, "b", message_id="b-1", delivery_order=delivery.DeliveryAfter("a-1"))
+    delivery.enqueue(cycle, "free", message_id="free-1")
+    for identifier in ("a-1", "b-1"):
+        hold = delivery._delivery_order_hold(cycle, identifier, delivery._load(
+            str(tmp_path / "cycle" / "inbox" / f"{identifier}.json")))
+        assert hold is not None and "held by delivery order" in hold
+    assert delivery._delivery_order_hold(cycle, "free-1", delivery._load(
+        str(tmp_path / "cycle" / "inbox" / "free-1.json"))) is None
+    assert delivery._parsed_delivery_order(
+        {"id": "other", "delivery_order": {"kind": "after", "id": "teach-1"}},
+        "teach-1")[1] is not None
     # Pacing passes ordering work, and owner standing survives framing.
     assert delivery._pacing_due(
         "teach-1", {"delivery_order": {"kind": "barrier", "sequence": 0},
@@ -737,8 +765,10 @@ def test_delivery_order_shapes_and_releases(tmp_path: Path) -> None:
     for identifier in ("old-1", "teach-1", "bounded-1"):
         _edit(aged / "inbox" / f"{identifier}.json", queued_at=0.0)
     _edit(aged / "inbox" / "bounded-1.json", not_after=1000)
-    assert sorted(delivery.expire_pending(str(aged), 3600.0, 100000.0)) == [
-        "bounded-1", "old-1"]
+    # Work a barrier holds doesn't expire either; only a writer's own
+    # not_after ends anything here.
+    assert delivery.expire_pending(str(aged), 3600.0, 100000.0) == ["bounded-1"]
+    assert (aged / "inbox" / "old-1.json").exists()
     assert (aged / "inbox" / "teach-1.json").exists()
     # A requeue copies the whole document into the ordinary lane.
     os.replace(aged / "inbox" / "teach-1.json", aged / "failed" / "teach-1.json")
@@ -897,11 +927,35 @@ def test_receipts_refuse_what_they_cannot_read_and_hold_what_a_journal_holds(
     held, code = manager.receipt("worker", "old-1")
     assert code == 75 and held["state"] == "held"
     assert "rename of 'worker' to 'reviewer' is incomplete" in str(held["reason"])
+    # Ordinary work the barrier holds is exempt from the pending
+    # bound too, so the journal hold must not promise it that ending.
+    assert held["deadline"] is None
     assert held["resend"] == (
-        "no: it is held untyped until that completes, then delivered, "
-        "or set aside at the pending bound and told")
+        "no: it is held untyped until that completes, and the pending bound "
+        "won't set it aside; a drain then delivers it under its delivery order")
+    # The barrier itself gets the same sentence, for the same reason.
+    barrier, _code = manager.receipt("worker", "teach-1")
+    assert barrier["state"] == "held" and barrier["deadline"] is None
+    assert "rename of 'worker' to 'reviewer' is incomplete" in str(barrier["reason"])
+    assert barrier["resend"] == (
+        "no: it is held untyped until that completes, and the pending bound "
+        "won't set it aside; a drain then delivers it under its delivery order")
     (registry / "agents" / "worker" / "agent.json").write_text("{", encoding="utf-8")
     assert manager.receipt("worker", "old-1")[0]["state"] == "held"
+
+    # An archived held copy keeps its reason and drops the live
+    # promise: nothing settles an archived queue.
+    _record(registry, "stopped", created_at=3.0, directory=archive / "stopped-1")
+    queue = str(archive / "stopped-1" / "queue")
+    delivery.enqueue(queue, "/compact", message_id="brief-1")
+    delivery.enqueue(queue, "the teaching", message_id="teach-1",
+                     delivery_order=delivery.DeliveryAfter("brief-1"))
+    archived, code = manager.receipt("stopped", "teach-1")
+    assert code == 75 and archived["state"] == "held" and archived["archived"] is True
+    assert "held by delivery order" in str(archived["reason"])
+    assert archived["resend"] == (
+        "yes, if still wanted: the recipient was archived while a delivery "
+        "order held this copy, so no live drain will settle that order or type it")
 
 
 def test_a_near_limit_brief_refuses_before_the_record_exists(
@@ -923,6 +977,11 @@ def test_a_near_limit_brief_refuses_before_the_record_exists(
         manager.start("again", cwd=str(tmp_path), resume="old-1",
                       brief="\x1b" * 30000)
     assert not (manager.registry / "agents" / "again").exists()
+    # A whitespace-only brief refuses on its own bytes, because an
+    # orientation above it isn't blank.
+    with pytest.raises(AgentDeliveryError, match="empty or blank"):
+        manager.start("blank", cwd=str(tmp_path), brief="  \n\t\u2028 ")
+    assert not (manager.registry / "agents" / "blank").exists()
     assert delivery.enqueue_refusal("  \n\t ") is not None
     assert delivery.enqueue_refusal("\x1c") is None  # shown, so not blank
 
@@ -1018,10 +1077,20 @@ def test_the_attempt_bound_stays_and_an_unusable_key_warns(
     _queue_ordered(manager, "worker", "old-1", "carried work")
     _edit(_queue_path(manager, "worker", "inbox", "teach-1"), delivery_attempts=3)
     drained = manager.drain("worker", max_attempts=3)
-    # Attempts are the item's own accounting, so the bound keeps it
-    # pending and the work behind it held rather than released.
+    # At the queue's own bound the barrier is filed, exactly as in Rust,
+    # and the gate ranks the filing so the work behind it stays held in
+    # the very drain that filed it. A pending item at the bound would
+    # leave the operator no requeue path at all.
+    assert drained.quarantined == ("teach-1",)
     assert drained.delivered == () and fake.submitted == []
-    assert manager.receipt("worker", "old-1")[0]["state"] == "held"
+    assert _queue_path(manager, "worker", "failed", "teach-1").exists()
+    held = manager.receipt("worker", "old-1")[0]
+    assert held["state"] == "held" and held["deadline"] is None
+    assert "filed failed and keeps holding" in str(held["reason"])
+    # Carried work doesn't quietly expire while it waits for an operator.
+    queue = str(_queue_path(manager, "worker", "inbox", "old-1").parent.parent)
+    _edit(_queue_path(manager, "worker", "inbox", "old-1"), queued_at=0.0)
+    assert delivery.expire_pending(queue, 60.0, time.time()) == []
 
     (manager.registry / "settings.json").write_text(
         '{"done_markers": ["*DONE:"]}', encoding="utf-8")
@@ -1031,3 +1100,415 @@ def test_the_attempt_bound_stays_and_an_unusable_key_warns(
     assert capsys.readouterr().err.startswith("agentctl: done_markers in ")
     manager.orientation_text()
     assert "using DONE: and BLOCKED:" in capsys.readouterr().err
+
+
+def test_crash_recovery_and_an_archive_keep_holding_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Python can drain a Rust revive queue whenever nothing sits in
+    # inbox.v2/, and this edition has no stranded flush: a tracked
+    # barrier whose process died files failed here. The backlog still
+    # mustn't type in that same drain.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    _queue_ordered(manager, "worker", "teach-1", "the teaching", delivery.DeliveryBarrier(0))
+    _edit(_queue_path(manager, "worker", "inbox", "teach-1"),
+          paste_tracking=True, paste_started_at=time.time(), inflight_from="inbox",
+          possibly_submitted=True)
+    os.replace(_queue_path(manager, "worker", "inbox", "teach-1"),
+               _queue_path(manager, "worker", "inflight", "teach-1"))
+    drained = manager.drain("worker")
+    assert drained.quarantined == ("teach-1",) and drained.delivered == ()
+    assert fake.submitted == []
+    assert manager.receipt("worker", "old-1")[0]["state"] == "held"
+    # Acknowledging the failure is tidying, not an operator's word.
+    queue = _queue_path(manager, "worker", "inbox", "old-1").parent.parent
+    archive = queue / "failed-archive-2026-12-16"
+    archive.mkdir(mode=0o700)
+    os.replace(queue / "failed" / "teach-1.json", archive / "teach-1.json")
+    assert manager.drain("worker").delivered == ()
+    assert fake.submitted == []
+    # A requeue reaches the archive and the queue goes in order.
+    delivery.requeue_failed_id(str(queue), "teach-1")
+    assert manager.drain("worker").delivered == ("teach-1", "old-1")
+    assert fake.submitted == ["the teaching", "carried work"]
+
+
+def test_a_failed_slash_releases_its_teaching_and_status_names_no_held_slash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "goal-1", "/goal finish it")
+    _queue_ordered(manager, "worker", "teach-1", "the teaching",
+                   delivery.DeliveryAfter("goal-1"))
+    os.replace(_queue_path(manager, "worker", "inbox", "goal-1"),
+               _queue_path(manager, "worker", "failed", "goal-1"))
+    assert manager.drain("worker").delivered == ("teach-1",)
+
+    _queue_ordered(manager, "worker", "goal-2", "/goal again")
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    _queue_ordered(manager, "worker", "bar-1", "the teaching", delivery.DeliveryBarrier(0))
+    _pane(fake, monkeypatch, "working")
+    assert "head_of_line_block" not in manager.status("worker")
+
+
+def test_a_journal_rerun_checks_phase_text_and_order(tmp_path: Path) -> None:
+    from agentctl.agent import InternalQueueItem, Target, queue_internal_items
+
+    target = Target(pane_id="w1:p1", session_agent="codex", session_value="s-1",
+                    expected_agent="codex", expected_workspace="acme", expected_cwd=None)
+    # The kinds production queues this pair with: the teaching carries
+    # no task, while the fresh notice tells the lane to continue one.
+    pair = (InternalQueueItem("teach-1", "the teaching", delivery.DeliveryBarrier(0),
+                              send_kind="orientation"),
+            InternalQueueItem("notice-1", "the notice", delivery.DeliveryBarrier(1),
+                              send_kind="brief"))
+    for label in ("failed", "expired", "order", "text", "cancelled", "processed"):
+        queue = tmp_path / label
+        assert queue_internal_items(str(queue), target, pair) == [True, True]
+        assert queue_internal_items(str(queue), target, pair) == [False, False]
+        teach = queue / "inbox" / "teach-1.json"
+        if label == "failed":
+            os.replace(teach, queue / "failed" / "teach-1.json")
+            (queue / "inbox" / "notice-1.json").unlink()
+        elif label in ("expired", "cancelled"):
+            _edit(teach, cancel_reason=label)
+            (queue / "cancelled").mkdir(mode=0o700, exist_ok=True)
+            os.replace(teach, queue / "cancelled" / "teach-1.json")
+            (queue / "inbox" / "notice-1.json").unlink()
+        elif label == "order":
+            _edit(teach, delivery_order={"kind": "barrier", "sequence": 7})
+            (queue / "inbox" / "notice-1.json").unlink()
+        elif label == "text":
+            _edit(teach, text="another teaching")
+            (queue / "inbox" / "notice-1.json").unlink()
+        else:
+            os.replace(teach, queue / "processed" / "teach-1.json")
+        if label == "cancelled":
+            assert queue_internal_items(str(queue), target, pair) == [False, True]
+        elif label == "processed":
+            assert queue_internal_items(str(queue), target, pair) == [False, False]
+        else:
+            with pytest.raises(AgentDeliveryError, match="teach-1"):
+                queue_internal_items(str(queue), target, pair)
+            assert not (queue / "inbox" / "notice-1.json").exists(), label
+        if label == "failed":
+            _edit(queue / "failed" / "teach-1.json",
+                  delivery_order_released_at=time.time())
+            assert queue_internal_items(str(queue), target, pair) == [False, True]
+
+
+def _published_revive(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fresh: dict[str, object] | None,
+        items: list[tuple[str, str, delivery.DeliveryOrder | None]],
+        processed: list[tuple[str, str]] | None = None,
+        settled: list[tuple[str, str, str, delivery.DeliveryOrder | None]] | None = None,
+) -> tuple[object, FakeManagedClient, AgentRecord]:
+    """A Rust revive that crashed just after publication.
+
+    The candidate is live, the old generation is archived with its
+    queue, and the journal stands at ``published`` carrying the
+    fresh start this edition never plans for itself. Its finish
+    path skips candidate verification for a published candidate,
+    which is exactly where the teaching used to get lost.
+    """
+    from agentctl import revive as recovery
+
+    from .test_agentctl_lifecycle import prepare_revive
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch)
+    queue = manager._directory("worker") / "queue"
+    for identifier, text, order in items:
+        delivery.enqueue(str(queue), text, message_id=identifier, delivery_order=order,
+                         no_derived_sender=order is not None)
+        _edit(queue / "inbox" / f"{identifier}.json", queued_at=time.time() - 3600)
+    for identifier, text in processed or []:
+        lane = queue / "processed"
+        lane.mkdir(mode=0o700, parents=True, exist_ok=True)
+        delivery._atomic_json(str(lane / f"{identifier}.json"),
+                              {"id": identifier, "text": text, "queued_at": 1.0})
+    for lane_name, identifier, text, order in settled or []:
+        lane = queue / lane_name
+        lane.mkdir(mode=0o700, parents=True, exist_ok=True)
+        document: dict[str, object] = {
+            "id": identifier, "text": text, "queued_at": time.time() - 3600,
+            "delivery_attempts": 3,
+            "delivery_error": "the paste may have been submitted"}
+        if order is not None:
+            document[delivery.DELIVERY_ORDER] = delivery._delivery_order_document(
+                order, identifier)
+        delivery._atomic_json(str(lane / f"{identifier}.json"), document)
+        delivery._atomic_json(str(lane / f"{identifier}.json.error"),
+                              {"error": "the paste may have been submitted"})
+    real_write = recovery._write_journal
+    fired = False
+
+    def write(journal_manager: object, journal: dict[str, object]) -> None:
+        nonlocal fired
+        if fresh is not None:
+            journal["fresh"] = fresh
+        real_write(journal_manager, journal)  # type: ignore[arg-type]
+        if journal["phase"] == "published" and not fired:
+            fired = True
+            raise AgentDeliveryError("injected crash after publication")
+
+    monkeypatch.setattr(recovery, "_write_journal", write)
+    with pytest.raises(AgentDeliveryError):
+        manager.revive("worker", expected_token=old.token)
+    monkeypatch.setattr(recovery, "_write_journal", real_write)
+    assert fired and list((manager.registry / ".revives").glob("*.json"))
+    fake.submitted.clear()
+    return manager, fake, old
+
+
+def test_python_finishes_a_published_fresh_journal_before_its_queue(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    notice = "You are worker, restarted fresh after an outage."
+    manager, fake, old = _published_revive(
+        tmp_path, monkeypatch,
+        {"session": "fresh-session", "reason": "Muse conversation was not recorded",
+         "notice": notice},
+        [("m-1", "carried work", None),
+         ("old-teach", "the old conversation's teaching", delivery.DeliveryBarrier(0))])
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    taught = orientation.render("worker", None, ["DONE:", "BLOCKED:"])
+    assert fake.submitted == [taught, notice, "carried work"], result
+    assert cast(dict[str, object], result["orientation"])["delivered"] is True
+    assert cast(dict[str, object], result["orientation"])["notice_delivered"] is True
+    # The old teaching was superseded by name, not carried in to
+    # hold or teach this conversation.
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    aside = json.loads((queue / "cancelled" / "old-teach.json").read_text())
+    assert aside["cancel_reason"] == "superseded" and "superseded_by" in aside
+    assert not list((cast(Sessions, manager).registry / ".revives").glob("*.json"))
+
+
+def test_a_failed_python_carry_keeps_the_journal_for_a_rerun(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The carry used to run after the journal went, with its
+    # OSError caught into a result field, so one write failure lost
+    # a resumed lane's pending barrier and its queue for good.
+    from agentctl import revive as recovery
+
+    manager, fake, old = _published_revive(
+        tmp_path, monkeypatch, None,
+        [("m-1", "carried work", None),
+         ("teach-1", "the teaching", delivery.DeliveryBarrier(0))])
+    real_carry = recovery._carry_over_queue
+
+    def broken(*_args: object, **_kwargs: object) -> dict[str, list[dict[str, object]]]:
+        raise OSError("the disk said no")
+
+    monkeypatch.setattr(recovery, "_carry_over_queue", broken)
+    with pytest.raises(AgentDeliveryError, match="revive state retained"):
+        cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert list((cast(Sessions, manager).registry / ".revives").glob("*.json"))
+    assert fake.submitted == []
+    monkeypatch.setattr(recovery, "_carry_over_queue", real_carry)
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert fake.submitted == ["the teaching", "carried work"], result
+    assert "orientation" not in result
+    assert not list((cast(Sessions, manager).registry / ".revives").glob("*.json"))
+
+
+def test_python_orders_a_replace_brief_and_names_a_legacy_gap(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # This edition has no replace, but it finishes Rust replace
+    # journals. The brief carries the teaching, so no generic
+    # barrier stands beside it, and the brief itself takes the
+    # barrier an older build didn't give it.
+    taught = orientation.render("worker", None, ["DONE:", "BLOCKED:"])
+    brief = (f"[from coordinator via agentctl]\n[agentctl replace] You are worker.\n\n"
+             f"{taught}\n\n## Your task\n\nNew work")
+    manager, fake, old = _published_revive(
+        tmp_path / "ordered", monkeypatch,
+        {"session": "fresh-session", "reason": "replace", "brief_id": "brief-1"},
+        [("m-1", "carried work", None), ("brief-1", brief, None),
+         ("old-teach", "the old teaching", delivery.DeliveryBarrier(0))])
+    restarts = cast(Sessions, manager).registry / ".restarts"
+    restarts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    delivery._atomic_json(str(restarts / f"{old.token}.json"), {
+        "schema": "agentctl-restart/v1", "name": "worker", "token": old.token,
+        "phase": "exited", "harness_switch": {"session": "fresh-session"},
+        "replace": {"brief": brief, "message_id": "brief-1"}})
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert "orientation" not in result, result
+    assert fake.submitted == [brief, "carried work"], result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    stored = json.loads((queue / "processed" / "brief-1.json").read_text())
+    assert stored["delivery_order"] == {"kind": "barrier", "sequence": 0}
+    assert (queue / "cancelled" / "old-teach.json").is_file()
+
+    # An older build's brief, already delivered: no barrier can go
+    # in front of it, so the result names the untaught lane.
+    legacy = ("[from coordinator via agentctl]\n[agentctl replace] You are worker.\n\n"
+              "## Your task\n\nNew work")
+    manager, fake, old = _published_revive(
+        tmp_path / "legacy", monkeypatch,
+        {"session": "fresh-session", "reason": "replace", "brief_id": "brief-1"},
+        [("m-1", "carried work", None)], processed=[("brief-1", legacy)])
+    restarts = cast(Sessions, manager).registry / ".restarts"
+    restarts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    delivery._atomic_json(str(restarts / f"{old.token}.json"), {
+        "schema": "agentctl-restart/v1", "name": "worker", "token": old.token,
+        "phase": "exited", "harness_switch": {"session": "fresh-session"},
+        "replace": {"brief": legacy, "message_id": "brief-1"}})
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert "finished untaught" in cast(str, result["orientation_gap"]), result
+    assert "orientation" not in result and fake.submitted == ["carried work"]
+    # The delivered brief carried over whole, so the switch rerun
+    # this journal still asks for can't queue the task a second time.
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    assert (queue / "processed" / "brief-1.json").is_file(), result
+
+
+_ACKED = "failed-archive-2026-12-16"
+
+
+def _copies(queue: Path, identifier: str) -> list[Path]:
+    return sorted(queue.glob(f"*/{identifier}.json"))
+
+
+def test_python_carry_keeps_an_acknowledged_barrier_and_a_fresh_revive_supersedes_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Acknowledging a failed digest is tidying, not an operator's
+    # word about the teaching. The carry used to read failed/ alone,
+    # so a barrier the ack had moved to a dated archive lost its
+    # hold at the revive and the old queue typed untaught.
+    manager, fake, old = _published_revive(
+        tmp_path / "resumed", monkeypatch, None,
+        [("m-1", "carried work", None)],
+        settled=[(_ACKED, "teach-1", "the teaching", delivery.DeliveryBarrier(0)),
+                 (_ACKED, "old-failed", "an ordinary failure", None),
+                 (_ACKED, "after-1", "a teaching behind a slash",
+                  delivery.DeliveryAfter("m-1"))])
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    # Same-named archive, sidecar and all, and still holding: the
+    # revive's own drain and a second one type nothing behind it.
+    assert (queue / _ACKED / "teach-1.json").is_file(), result
+    assert (queue / _ACKED / "teach-1.json.error").is_file(), result
+    assert fake.submitted == [], result
+    assert cast(Sessions, manager).drain("worker").delivered == ()
+    assert fake.submitted == []
+    held = cast(Sessions, manager).receipt("worker", "m-1")[0]
+    assert held["state"] == "held" and "teach-1" in str(held["reason"]), held
+    # Only the barrier had force left. An ordinary acknowledged
+    # failure, and a failed dependency, stay forensic in the archive.
+    assert _copies(queue, "old-failed") == [] and _copies(queue, "after-1") == []
+    # An operator's requeue is the word that ends the hold, which
+    # also proves this pane would have typed all along.
+    delivery.requeue_failed_id(str(queue), "teach-1")
+    assert cast(Sessions, manager).drain("worker").delivered == ("teach-1", "m-1")
+    assert fake.submitted == ["the teaching", "carried work"]
+
+    # A fresh conversation supersedes the same filing instead: the
+    # old teaching mustn't hold or teach it, wherever the ack put it.
+    notice = "You are worker, restarted fresh after an outage."
+    manager, fake, old = _published_revive(
+        tmp_path / "fresh", monkeypatch,
+        {"session": "fresh-session", "reason": "Muse conversation was not recorded",
+         "notice": notice},
+        [("m-1", "carried work", None)],
+        settled=[(_ACKED, "old-teach", "the old conversation's teaching",
+                  delivery.DeliveryBarrier(0)),
+                 (_ACKED, "old-failed", "an ordinary failure", None)])
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    taught = orientation.render("worker", None, ["DONE:", "BLOCKED:"])
+    assert fake.submitted == [taught, notice, "carried work"], result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    assert _copies(queue, "old-teach") == [queue / "cancelled" / "old-teach.json"]
+    aside = json.loads((queue / "cancelled" / "old-teach.json").read_text())
+    assert aside["cancel_reason"] == "superseded", aside
+    assert aside["superseded_by"] == cast(
+        dict[str, object], result["orientation"])["message_id"], aside
+    assert _copies(queue, "old-failed") == []
+
+
+def test_python_carry_keeps_an_acknowledged_replace_brief_as_its_barrier(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The brief is the one ordering item a fresh carry mustn't
+    # supersede, and it carries even when an older build queued it
+    # as an ordinary prompt and an ack then archived its failure.
+    # Only the archive held it, so dropping it would leave the
+    # switch rerun reading a judged brief as missing and queueing
+    # the task a second time.
+    taught = orientation.render("worker", None, ["DONE:", "BLOCKED:"])
+    brief = (f"[from coordinator via agentctl]\n[agentctl replace] You are worker.\n\n"
+             f"{taught}\n\n## Your task\n\nNew work")
+    manager, fake, old = _published_revive(
+        tmp_path, monkeypatch,
+        {"session": "fresh-session", "reason": "replace", "brief_id": "brief-1"},
+        [("m-1", "carried work", None)],
+        settled=[(_ACKED, "brief-1", brief, None),
+                 (_ACKED, "old-teach", "the old teaching", delivery.DeliveryBarrier(0)),
+                 (_ACKED, "old-failed", "an ordinary failure", None)])
+    restarts = cast(Sessions, manager).registry / ".restarts"
+    restarts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    delivery._atomic_json(str(restarts / f"{old.token}.json"), {
+        "schema": "agentctl-restart/v1", "name": "worker", "token": old.token,
+        "phase": "exited", "harness_switch": {"session": "fresh-session"},
+        "replace": {"brief": brief, "message_id": "brief-1"}})
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert "orientation" not in result, result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    # One copy, in the same-named archive, now carrying the barrier
+    # the older build didn't give it, so nothing types behind it.
+    assert _copies(queue, "brief-1") == [queue / _ACKED / "brief-1.json"], result
+    stored = json.loads((queue / _ACKED / "brief-1.json").read_text())
+    assert stored["delivery_order"] == {"kind": "barrier", "sequence": 0}, stored
+    assert (queue / _ACKED / "brief-1.json.error").is_file(), result
+    assert fake.submitted == [], result
+    held = cast(Sessions, manager).receipt("worker", "m-1")[0]
+    assert held["state"] == "held" and "brief-1" in str(held["reason"]), held
+    # The old conversation's ordering went the fresh way, and the
+    # ordinary acknowledged failure didn't come over at all.
+    aside = json.loads((queue / "cancelled" / "old-teach.json").read_text())
+    assert aside["cancel_reason"] == "superseded", aside
+    assert _copies(queue, "old-failed") == []
+
+
+def test_python_finish_judges_the_teaching_pair_whole(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Rust judges the teaching and its notice before anything
+    # writes. This edition used to check standing first, so a failed
+    # teaching counted as done, the old queue carried in behind it,
+    # and the journal went: the edition decided the outcome.
+    notice = "You are worker, restarted fresh after an outage."
+    manager, fake, old = _published_revive(
+        tmp_path, monkeypatch,
+        {"session": "fresh-session", "reason": "Muse conversation was not recorded",
+         "notice": notice},
+        [("m-1", "carried work", None),
+         ("old-teach", "the old conversation's teaching", delivery.DeliveryBarrier(0))])
+    # An earlier finish queued the teaching and a drain filed it
+    # failed before the crash this journal survived.
+    digest = hashlib.sha256(b"fresh-session").hexdigest()[:16]
+    identifier, notice_id = f"orientation-{digest}", f"fresh-notice-{digest}"
+    taught = orientation.render("worker", None, ["DONE:", "BLOCKED:"])
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    (queue / "failed").mkdir(mode=0o700, parents=True, exist_ok=True)
+    delivery._atomic_json(str(queue / "failed" / f"{identifier}.json"), {
+        "id": identifier, "text": taught, "queued_at": time.time() - 60,
+        "delivery_attempts": 3, "delivery_error": "the paste may have been submitted",
+        "delivery_order": {"kind": "barrier", "sequence": 0}})
+    with pytest.raises(AgentDeliveryError, match="filed failed"):
+        cast(Sessions, manager).revive("worker", expected_token=old.token)
+    # The journal stands, and the refusal wrote nothing: no notice
+    # half of the pair, and no queue carried in behind a teaching
+    # nobody has answered.
+    assert list((cast(Sessions, manager).registry / ".revives").glob("*.json"))
+    assert fake.submitted == []
+    assert _copies(queue, notice_id) == []
+    assert _copies(queue, "m-1") == [] and _copies(queue, "old-teach") == []
+    assert _copies(queue, identifier) == [queue / "failed" / f"{identifier}.json"]
+    # Once an operator requeues the teaching, the same journal
+    # finishes in order, exactly as the Rust rerun would.
+    delivery.requeue_failed_id(str(queue), identifier)
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert fake.submitted == [taught, notice, "carried work"], result
+    assert not list((cast(Sessions, manager).registry / ".revives").glob("*.json"))

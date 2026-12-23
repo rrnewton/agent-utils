@@ -8361,8 +8361,10 @@ class ManagedAgents:
         _req_registry, _req_profile, _req_profiles = required_env_for_launch(root, self.registry, profile)
         check_required_env(harness, effective_environment(environment),
                            registry_required=_req_registry, profile=_req_profile, profiles=_req_profiles)
-        if brief is not None and not brief:
-            raise AgentDeliveryError("brief must not be empty")
+        # The pristine brief, before any orientation can make a
+        # blank one look like work (owner 358 review).
+        if brief is not None and not brief.strip(orientation.RUST_WHITESPACE):
+            raise AgentDeliveryError("brief must not be empty or blank (white space only)")
         if purpose is not None:
             purpose = validated_purpose(purpose)
         # #3015: an unlocked cap preflight before the workspace probe and
@@ -9606,12 +9608,34 @@ class ManagedAgents:
             # A journal hold wins over a delivery-order hold too,
             # because the generation itself is the larger fact, and
             # the resend sentence is the Rust edition's whole.
+            order_held = document.get("state") == "held"
             if hold is not None and document.get("state") in ("pending", "held"):
                 document["state"] = "held"
                 document["reason"] = hold
+                # An ordering item, and ordinary work an order holds,
+                # are exempt from the pending bound on purpose, so the
+                # ordinary sentence would promise an ending they
+                # deliberately don't have. The order stays in the queue
+                # document the receipt names, and a deadline that
+                # survives here is a valid not_after.
+                ordered = order_held
+                record_path = document.get("record")
+                if isinstance(record_path, str):
+                    try:
+                        ordered = ordered or agent.DELIVERY_ORDER in agent._load(record_path)
+                    except Exception:
+                        pass
                 document["resend"] = (
-                    "no: it is held untyped until that completes, then delivered, "
-                    "or set aside at the pending bound and told")
+                    "no: it is held untyped until that completes; the pending "
+                    "bound won't set it aside, though its own not_after may, and a "
+                    "drain then delivers it under its delivery order"
+                    if ordered and isinstance(document.get("deadline"), (int, float))
+                    else "no: it is held untyped until that completes, and the "
+                    "pending bound won't set it aside; a drain then delivers it "
+                    "under its delivery order"
+                    if ordered
+                    else "no: it is held untyped until that completes, then "
+                    "delivered, or set aside at the pending bound and told")
             if record is not None:
                 if document.get("recipient_agent") is None:
                     document["recipient_agent"] = record.name
@@ -9663,10 +9687,19 @@ class ManagedAgents:
         if document.get("pane") is None and record.pane_id:
             document["pane"] = record.pane_id
             document["pane_source"] = "archived agent record"
+        # A held copy keeps its reason, which names the order it
+        # waited on, but not the live promise that a drain types it
+        # once that settles: nothing settles an archived queue.
         if document.get("state") == "pending":
             document["resend"] = (
                 "yes, if still wanted: the recipient was archived and this copy "
                 "was never typed by a live drain"
+            )
+        elif document.get("state") == "held":
+            document["resend"] = (
+                "yes, if still wanted: the recipient was archived while a "
+                "delivery order held this copy, so no live drain will settle "
+                "that order or type it"
             )
         return document, code
 

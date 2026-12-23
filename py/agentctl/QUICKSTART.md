@@ -56,11 +56,13 @@ while keeping their terminals available for direct inspection.
 
    Your brief keeps only the task, because agentctl puts a one-time
    orientation above a fresh conversation's brief: who's who, the
-   `DONE:` and `BLOCKED:` verdict words (waiting counts as blocked),
-   and how to message other agents. A resumed conversation and a start
-   with no brief get nothing, and later sends don't repeat it;
-   `agentctl orientation` prints the same text whenever you want to
-   read it.
+   registry's verdict words (`DONE:` and `BLOCKED:` unless
+   `done_markers` in its settings says otherwise, with waiting counted
+   as blocked), and how to message other agents. A slash brief travels
+   bare with its teaching ordered after it. A resumed conversation,
+   a raw harness resume selector included, and a start with no brief
+   get nothing, and later sends don't repeat it; `agentctl orientation`
+   renders the same template from the registry's current settings.
 
    Those defaults are the JSON scripts have always parsed. When you want a
    versioned document instead, `agentctl list --json`, `status --json`,
@@ -69,8 +71,12 @@ while keeping their terminals available for direct inspection.
    with one error document beside the message on stderr.
 
    If a running record's harness was killed, preview recovery and resume its
-   recorded conversation in a fresh tab. The old queue and quarantine are
-   archived without replaying prompts:
+   recorded conversation in a fresh tab. Waiting prompts carry into the
+   new generation with their ids and order, while an uncertain or failed
+   one stays filed rather than being retyped, archived barriers included,
+   so a failed teaching still holds its queue until an operator cancels
+   it with `agentctl adv delivery cancel NAME ID` — only one edition has
+   that verb, and `agentctl userguide` says which:
 
    ```sh
    agentctl revive reviewer --dry-run

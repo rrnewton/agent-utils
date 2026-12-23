@@ -430,7 +430,17 @@ fn a_malformed_order_files_invalid_at_its_turn_and_types_nothing_first() {
     let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-malformed");
     let result = drain(&fake, "w1:p-order-malformed", root, quick());
     assert_eq!(result.quarantined, ["bad"], "{result:?}");
-    assert_eq!(result.delivered, ["teach", "older"], "{result:?}");
+    // The teaching is still the teaching however its order was written,
+    // so the invalid filing keeps holding the queue from `failed/`.
+    assert!(result.delivered.is_empty(), "{result:?}");
+    assert!(fake.runs().is_empty(), "{:?}", fake.runs());
+    assert!(
+        result
+            .blocked
+            .as_deref()
+            .is_some_and(|why| { why.contains("filed failed and keeps holding the queue") }),
+        "{result:?}"
+    );
     let filed = load_message(&root.join("failed/bad.json")).unwrap();
     assert!(
         filed["delivery_error"]
@@ -439,6 +449,15 @@ fn a_malformed_order_files_invalid_at_its_turn_and_types_nothing_first() {
         "{filed:?}"
     );
     assert_eq!(receipt(root, "bad").unwrap().0["reached_pane"], "no");
+    // An operator's cancel is the escape, and only then does the queue go.
+    assert_eq!(
+        cancel(root, "bad", "hand edit, not wanted").unwrap(),
+        CancelOutcome::SetAside
+    );
+    assert_eq!(
+        drain(&fake, "w1:p-order-malformed", root, quick()).delivered,
+        ["teach", "older"]
+    );
 }
 
 #[test]
@@ -448,9 +467,13 @@ fn the_pending_bound_never_ends_the_teaching() {
     prepare(root).unwrap();
     put(root, "older", 1.0, "older work", None);
     put(root, "teach", 2.0, "the orientation", barrier(0));
+    // Neither the teaching nor the work it holds: a failed barrier can
+    // hold carried work for as long as an operator takes to answer it.
     let expired = expire_pending(root, Duration::from_secs(60), now_millis()).unwrap();
-    assert_eq!(expired, ["older"]);
+    assert!(expired.is_empty(), "{expired:?}");
     assert!(root.join("inbox/teach.json").exists());
+    assert!(root.join("inbox/older.json").exists());
+    assert!(receipt(root, "older").unwrap().0["deadline"].is_null());
     // Its receipt promises no deadline the bound won't keep.
     assert!(receipt(root, "teach").unwrap().0["deadline"].is_null());
 }
@@ -547,15 +570,16 @@ fn internal_stamps_clear_pacing_and_derive_no_sender() {
         !root.join("inbox.v2").exists(),
         "ordinary inbox, both editions"
     );
-    // An existing identifier in any phase is done, never an error a
-    // journal rerun would wedge on.
+    // A rerun of the same item is done, but a different text under the
+    // deterministic id isn't this item, and saying so beats carrying a
+    // queue in behind a teaching nobody checked.
     assert_eq!(
         queue_internal_items(
             &target_for("w1:p-order-stamps"),
             root,
             &[InternalQueueItem {
                 id: "teach",
-                text: "again",
+                text: "[from someone via agentctl]\nthe orientation",
                 stamps: &stamps,
                 kind: SendKind::Orientation,
             }],
@@ -563,6 +587,19 @@ fn internal_stamps_clear_pacing_and_derive_no_sender() {
         .unwrap(),
         [false]
     );
+    let error = queue_internal_items(
+        &target_for("w1:p-order-stamps"),
+        root,
+        &[InternalQueueItem {
+            id: "teach",
+            text: "again",
+            stamps: &stamps,
+            kind: SendKind::Orientation,
+        }],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("different text"), "{error}");
 }
 
 #[test]
@@ -612,4 +649,391 @@ fn the_stamp_restores_a_sender_the_framing_moved_off_the_first_line() {
     .unwrap()
     .clone();
     assert_eq!(audit_sender_of(&document), "lead");
+}
+
+fn put_failed(root: &Path, lane: &str, id: &str, text: &str, order: Option<Value>) {
+    let directory = root.join(lane);
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut document = json!({
+        "id": id, "text": text, "queued_at": 2.0, "delivery_attempts": 3,
+        "delivery_error": "out_of_attempts: it will not be retried",
+        "possibly_submitted": true, "reached_target": "unproven",
+        "reached_pane": "yes", "reached_pane_evidence": "stamps prove neither way",
+    });
+    if let Some(order) = order {
+        document["delivery_order"] = order;
+    }
+    fs::write(directory.join(format!("{id}.json")), document.to_string()).unwrap();
+}
+
+#[test]
+fn a_barrier_filed_at_the_attempt_bound_holds_the_same_drain() {
+    let directory = TestDirectory::new("order-attempt-bound");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older carried work", None);
+    put(root, "notice", 3.0, "the fresh notice", barrier(1));
+    put(root, "teach", 4.0, "the orientation", barrier(0));
+    let path = root.join("inbox/teach.json");
+    let mut document = load_message(&path).unwrap();
+    document.insert("delivery_attempts".to_owned(), json!(3));
+    atomic_json(&path, &Value::Object(document)).unwrap();
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-attempts");
+    let result = drain(&fake, "w1:p-order-attempts", root, quick());
+    // Filed, as an ordinary prompt at the bound is, and nothing behind
+    // it typed in the drain that filed it.
+    assert_eq!(result.quarantined, ["teach"], "{result:?}");
+    assert!(result.delivered.is_empty(), "{result:?}");
+    assert!(fake.runs().is_empty(), "{:?}", fake.runs());
+    assert!(root.join("failed/teach.json").exists());
+    let filed = load_message(&root.join("failed/teach.json")).unwrap();
+    assert!(
+        filed["delivery_error"]
+            .as_str()
+            .is_some_and(|why| why.starts_with("out_of_attempts:")),
+        "{filed:?}"
+    );
+    let held = receipt(root, "older").unwrap().0;
+    assert_eq!(held["state"], "held", "{held}");
+    assert!(held["deadline"].is_null(), "{held}");
+    assert!(
+        held["reason"].as_str().is_some_and(|why| {
+            why.contains("barrier prompt teach (sequence 0), which is filed failed")
+        }),
+        "{held}"
+    );
+    // Carried work doesn't quietly expire while it waits for an operator.
+    assert!(expire_pending(root, Duration::from_secs(60), now_millis())
+        .unwrap()
+        .is_empty());
+    // A requeue is the way back, and the whole queue then goes in order.
+    requeue_failed_id(root, "teach", &SystemRuntime::default()).unwrap();
+    assert_eq!(
+        drain(&fake, "w1:p-order-attempts", root, quick()).delivered,
+        ["teach", "notice", "older"]
+    );
+}
+
+#[test]
+fn every_failed_barrier_holds_and_an_explicit_cancel_releases_it() {
+    // A proven non-arrival filed during this drain, an untracked claim
+    // crash recovery quarantines, and an acknowledged archive: none of
+    // them is a settled teaching.
+    for label in ["proven-not", "recovered", "archived"] {
+        let directory = TestDirectory::new(&format!("order-failed-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        put(root, "older", 1.0, "older carried work", None);
+        match label {
+            "proven-not" => put(root, "teach", 2.0, "   ", barrier(0)),
+            "recovered" => {
+                put_failed(root, "inflight", "teach", "the orientation", barrier(0));
+            }
+            _ => put_failed(
+                root,
+                "failed-archive-2026-12-16",
+                "teach",
+                "the orientation",
+                barrier(0),
+            ),
+        }
+        let pane = format!("w1:p-order-failed-{label}");
+        let fake = FakeAgent::with_pane(&["idle"], &pane);
+        let result = drain(&fake, &pane, root, quick());
+        assert!(result.delivered.is_empty(), "{label}: {result:?}");
+        assert!(fake.runs().is_empty(), "{label}");
+        assert_eq!(result.pending, ["older"], "{label}: {result:?}");
+        if label == "proven-not" {
+            assert_eq!(receipt(root, "teach").unwrap().0["reached_pane"], "no");
+        }
+        assert_eq!(
+            cancel(root, "teach", "operator said go").unwrap(),
+            CancelOutcome::SetAside,
+            "{label}"
+        );
+        // The filing keeps its failure; only the release was added.
+        let lane = if label == "archived" {
+            "failed-archive-2026-12-16"
+        } else {
+            "failed"
+        };
+        let filed = load_message(&root.join(lane).join("teach.json")).unwrap();
+        assert!(
+            filed.contains_key("delivery_order_released_at"),
+            "{filed:?}"
+        );
+        assert!(filed.contains_key("delivery_error"), "{filed:?}");
+        assert_eq!(
+            drain(&fake, &pane, root, quick()).delivered,
+            ["older"],
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_pending_barrier_types_in_front_of_a_failed_later_one() {
+    let directory = TestDirectory::new("order-failed-sequence");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older work", None);
+    put(root, "teach", 2.0, "the orientation", barrier(0));
+    put_failed(root, "failed", "notice", "the fresh notice", barrier(1));
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-failed-seq");
+    let result = drain(&fake, "w1:p-order-failed-seq", root, quick());
+    assert_eq!(result.delivered, ["teach"], "{result:?}");
+    assert_eq!(result.pending, ["older"], "{result:?}");
+}
+
+#[test]
+fn a_cancelled_orientation_behind_its_slash_settles_and_status_names_no_held_slash() {
+    let directory = TestDirectory::new("order-cancel-parity");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "goal-1", 1.0, "/goal finish it", None);
+    put(root, "teach", 2.0, "the orientation", after("goal-1"));
+    put(root, "followup", 3.0, "meanwhile", None);
+    // The tombstone by hand, so no cancel call can set it aside first.
+    let cancel_dir = root.join("cancel");
+    fs::create_dir_all(&cancel_dir).unwrap();
+    fs::set_permissions(&cancel_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        cancel_dir.join("teach.json"),
+        json!({"id": "teach", "reason": "not wanted", "cancelled_at": 1.0}).to_string(),
+    )
+    .unwrap();
+    let fake = FakeAgent::with_pane(&["working"], "w1:p-order-cancel");
+    let _ = drain(&fake, "w1:p-order-cancel", root, quick());
+    assert!(
+        root.join("cancelled/teach.json").exists(),
+        "cancellation wins over the gate"
+    );
+
+    // Status: a slash behind a barrier isn't the head of anything, since
+    // the ordinary work behind it may not pass it either.
+    let directory = TestDirectory::new("order-status-slash");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "goal-1", 1.0, "/goal finish it", None);
+    put(root, "followup", 2.0, "meanwhile", None);
+    put(root, "teach", 3.0, "the orientation", barrier(0));
+    let fake = FakeAgent::with_pane(&["working"], "w1:p-order-status");
+    assert!(status(&fake, &target_for("w1:p-order-status"), root)
+        .unwrap()
+        .head_of_line_block
+        .is_none());
+    put_failed(root, "failed", "gone", "x", barrier(0));
+    fs::remove_file(root.join("inbox/teach.json")).unwrap();
+    assert!(
+        status(&fake, &target_for("w1:p-order-status"), root)
+            .unwrap()
+            .head_of_line_block
+            .is_none(),
+        "a failed barrier holds the slash too"
+    );
+}
+
+#[test]
+fn a_released_teaching_breaks_a_batch_instead_of_joining_it() {
+    // The shape that can actually join one: ordinary notes first, then a
+    // teaching whose slash already settled, then another note.
+    let directory = TestDirectory::new("order-batch-after");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "note-a", 1.0, "[from a via agentctl] note a", None);
+    put(root, "note-b", 2.0, "[from b via agentctl] note b", None);
+    put(root, "teach", 3.0, "the orientation", after("gone-1"));
+    put(root, "note-c", 4.0, "[from c via agentctl] note c", None);
+    let screen = crate::submission::fake::FakeScreen::new("claude", true);
+    let (fake, target) = working_claude(screen);
+    let fake = fake.on_pane("w1:p-order-batch-after");
+    let target = Target {
+        pane_id: Some("w1:p-order-batch-after".to_owned()),
+        ..target
+    };
+    let result = drain_with_runtime(
+        &fake,
+        &target,
+        root,
+        while_working_batched(),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.delivered,
+        ["note-a", "note-b", "teach", "note-c"],
+        "{result:?}"
+    );
+    let pastes = fake.screen.as_ref().unwrap().state().pastes.clone();
+    assert_eq!(pastes.len(), 3, "{pastes:?}");
+    assert!(
+        pastes[0].contains("note a") && pastes[0].contains("note b"),
+        "{pastes:?}"
+    );
+    assert!(!pastes[0].contains("the orientation"), "{pastes:?}");
+    assert_eq!(pastes[1], "the orientation", "{pastes:?}");
+    assert!(pastes[2].contains("note c"), "{pastes:?}");
+}
+
+#[test]
+fn a_self_dependency_is_judged_by_filename_and_a_cycle_holds_every_member() {
+    let directory = TestDirectory::new("order-self-cycle");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older work", None);
+    let mut document = json!({
+        "id": "other", "text": "the orientation", "queued_at": 2.0,
+        "delivery_attempts": 0,
+    });
+    document["delivery_order"] = after("teach").unwrap();
+    fs::write(root.join("inbox/teach.json"), document.to_string()).unwrap();
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-self");
+    let result = drain(&fake, "w1:p-order-self", root, quick());
+    assert_eq!(result.quarantined, ["other"], "{result:?}");
+    assert!(result.delivered.is_empty(), "{result:?}");
+
+    let directory = TestDirectory::new("order-cycle");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "a-1", 1.0, "a", after("b-1"));
+    put(root, "b-1", 2.0, "b", after("a-1"));
+    put(root, "free", 3.0, "free work", None);
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-cycle");
+    let result = drain(&fake, "w1:p-order-cycle", root, quick());
+    assert_eq!(result.delivered, ["free"], "{result:?}");
+    assert_eq!(receipt(root, "a-1").unwrap().0["state"], "held");
+    assert_eq!(receipt(root, "b-1").unwrap().0["state"], "held");
+}
+
+#[test]
+fn a_journal_rerun_checks_phase_text_and_order_before_writing() {
+    let stamps = EnqueueStamps {
+        delivery_order: Some(DeliveryOrder::Barrier { sequence: 0 }),
+        no_derived_sender: true,
+        ..EnqueueStamps::default()
+    };
+    let notice = EnqueueStamps {
+        delivery_order: Some(DeliveryOrder::Barrier { sequence: 1 }),
+        no_derived_sender: true,
+        ..EnqueueStamps::default()
+    };
+    for label in ["failed", "expired", "order", "cancelled", "processed"] {
+        let directory = TestDirectory::new(&format!("order-rerun-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        let pair = [
+            InternalQueueItem {
+                id: "teach",
+                text: "the orientation",
+                stamps: &stamps,
+                kind: SendKind::Orientation,
+            },
+            InternalQueueItem {
+                id: "notice",
+                text: "the fresh notice",
+                stamps: &notice,
+                // The fresh notice tells the lane to continue its
+                // previous task, so production queues it as a brief.
+                kind: SendKind::Brief,
+            },
+        ];
+        assert_eq!(
+            queue_internal_items(&target_for("w1:p-rerun"), root, &pair).unwrap(),
+            [true, true]
+        );
+        // An exact rerun writes nothing.
+        assert_eq!(
+            queue_internal_items(&target_for("w1:p-rerun"), root, &pair).unwrap(),
+            [false, false],
+            "{label}"
+        );
+        match label {
+            "failed" => {
+                fs::rename(
+                    root.join("inbox/teach.json"),
+                    root.join("failed/teach.json"),
+                )
+                .unwrap();
+                fs::remove_file(root.join("inbox/notice.json")).unwrap();
+            }
+            "expired" | "cancelled" => {
+                let cancelled = root.join("cancelled");
+                fs::create_dir_all(&cancelled).unwrap();
+                fs::set_permissions(&cancelled, fs::Permissions::from_mode(0o700)).unwrap();
+                let path = root.join("inbox/teach.json");
+                let mut document = load_message(&path).unwrap();
+                document.insert("cancel_reason".to_owned(), json!(label));
+                atomic_json(&path, &Value::Object(document)).unwrap();
+                fs::rename(&path, cancelled.join("teach.json")).unwrap();
+                fs::remove_file(root.join("inbox/notice.json")).unwrap();
+            }
+            "order" => {
+                let path = root.join("inbox/teach.json");
+                let mut document = load_message(&path).unwrap();
+                document.insert(
+                    "delivery_order".to_owned(),
+                    json!({"kind": "barrier", "sequence": 7}),
+                );
+                atomic_json(&path, &Value::Object(document)).unwrap();
+                fs::remove_file(root.join("inbox/notice.json")).unwrap();
+            }
+            _ => {
+                fs::rename(
+                    root.join("inbox/teach.json"),
+                    root.join("processed/teach.json"),
+                )
+                .unwrap();
+            }
+        }
+        let rerun = queue_internal_items(&target_for("w1:p-rerun"), root, &pair);
+        match label {
+            "cancelled" => assert_eq!(rerun.unwrap(), [false, true], "{label}"),
+            "processed" => assert_eq!(rerun.unwrap(), [false, false], "{label}"),
+            _ => {
+                let error = rerun.unwrap_err().to_string();
+                assert!(error.contains("teach"), "{label}: {error}");
+                assert!(
+                    !root.join("inbox/notice.json").exists(),
+                    "{label}: a bad rerun left half a pair"
+                );
+            }
+        }
+        if label == "failed" {
+            // The operator's cancel is the escape the error names.
+            cancel(root, "teach", "go without it").unwrap();
+            assert_eq!(
+                queue_internal_items(&target_for("w1:p-rerun"), root, &pair).unwrap(),
+                [false, true]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_priority_drain_brings_the_whole_dependency_chain() {
+    let directory = TestDirectory::new("order-priority-chain");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "backlog", 1.0, "carried backlog", None);
+    put(root, "teach", 2.0, "the orientation", after("middle"));
+    put(root, "middle", 3.0, "the middle", after("goal-1"));
+    put(root, "goal-1", 4.0, "/goal finish it", None);
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-chain");
+    let result = drain_with_runtime_binding(
+        &fake,
+        &target_for("w1:p-order-chain"),
+        root,
+        quick(),
+        &FakeRuntime::default(),
+        false,
+        Some("teach".to_owned()),
+    )
+    .unwrap();
+    assert_eq!(
+        result.delivered,
+        ["goal-1", "middle", "teach"],
+        "{result:?}"
+    );
+    assert_eq!(result.pending, ["backlog"], "{result:?}");
 }

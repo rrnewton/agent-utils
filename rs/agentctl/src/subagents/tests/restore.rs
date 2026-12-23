@@ -7008,6 +7008,27 @@ fn a_paused_fresh_restore_queues_the_teaching_and_says_it_hasnt_landed() {
         queue.join(format!("inbox/{id}.json")).exists(),
         "queued as its barrier"
     );
+    // The warning queues behind that barrier too. An ordinary send
+    // refused a paused lane outright, so the lane resumed taught
+    // but never told it had started fresh.
+    assert!(
+        row["first_prompt"]
+            .as_str()
+            .is_some_and(|text| { text.starts_with("queued and held") && text.contains("paused") }),
+        "{row}"
+    );
+    let warning = fs::read_dir(queue.join("inbox"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with("restore-fresh-"))
+        .unwrap_or_else(|| panic!("no fresh warning queued for the resume: {row}"));
+    assert_eq!(
+        agent::receipt(&queue, warning.trim_end_matches(".json"))
+            .unwrap()
+            .0["state"],
+        "held"
+    );
 }
 
 #[test]

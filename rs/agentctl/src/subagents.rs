@@ -16874,8 +16874,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if options.startup_timeout.is_zero() || options.startup_timeout > Duration::from_secs(300) {
             return Err(fail("startup timeout must be between 0 and 300 seconds"));
         }
-        if options.brief.as_deref().is_some_and(str::is_empty) {
-            return Err(fail("brief must not be empty"));
+        // The pristine brief, before any orientation can make a
+        // blank one look like work (owner 358 review): a
+        // whitespace-only brief taught a turn with nothing in it,
+        // because the composed text wasn't blank.
+        if options
+            .brief
+            .as_deref()
+            .is_some_and(|brief| brief.trim().is_empty())
+        {
+            return Err(fail("brief must not be empty or blank (white space only)"));
         }
         if let Some(purpose) = options.purpose.as_deref() {
             control::validated_purpose(purpose)?;
@@ -21446,55 +21454,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         )
     }
 
-    /// Queue one prompt first in line, under the delivery lock (#3137):
-    /// anything pending beside it is cancelled and named, so no send can
-    /// land between the check and the queue.
-    pub(crate) fn queue_first(
-        &self,
-        agent_name: &str,
-        text: &str,
-        message_id: &str,
-    ) -> Result<Vec<String>> {
-        // Only the lock's deadline comes from these controls; the
-        // prompt below is stamped as the brief it is.
-        let (_lock, _) = self.delivery_lock(
-            agent_name,
-            DrainOptions::of_kind(SendKind::Brief),
-            Some(message_id),
-            false,
-        )?;
-        let record = self.load(agent_name)?;
-        let queue = self.queue(&record.name)?;
-        let mut cancelled = Vec::new();
-        for id in agent::queued_prompts(&queue)? {
-            if id != message_id {
-                let _ = agent::cancel_holding_delivery(
-                    &queue,
-                    &id,
-                    "queued while a replace was ending the old session",
-                );
-                cancelled.push(id);
-            }
-        }
-        let stamps = self.enqueue_stamps(&record);
-        let existed = queue_id_existed(&queue, Some(message_id));
-        // A replace's first prompt is a brief, and real work under it
-        // clears a finished stamp the old session left.
-        let result = agent::queue_identified_managed(
-            &self.target(&record)?,
-            &queue,
-            text,
-            None,
-            None,
-            Some(message_id),
-            &stamps,
-            SendKind::Brief,
-        );
-        self.clear_finished_for_work(&record, SendKind::Brief, existed, &result);
-        result?;
-        Ok(cancelled)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn queue_identified_core(
         &self,
@@ -23828,9 +23787,18 @@ its drain would also type, so it was not queued",
     /// `agentctl receipt NAME ID` (#2874 agentctl-send-pending-no-recipient): where the prompt
     /// `message_id` sent to `agent_name` ended, as [`agent::receipt`] reads it from the agent's
     /// queue, naming the agent and the pane (the pane the delivery recorded, else the record's).
-    /// A headless or agentcloud agent reports its state from its own journal. Returns the
+    /// A headless queue answers from its queue directory, held included, and an agentcloud
+    /// agent from its own journal. Returns the
     /// document and the command's exit status. Read-only.
     pub fn receipt(&self, agent_name: &str, message_id: &str) -> Result<(Value, i32)> {
+        // The order the queue item behind a receipt carries, when it
+        // carries one: the receipt names its record, and the field
+        // itself stays in the queue document.
+        let receipt_delivery_order = |document: &Value| {
+            let path = document["record"].as_str()?;
+            let item = agent::read_private_json(Path::new(path)).ok()?;
+            agent_queue::queue::delivery_order(item.as_object()?)
+        };
         let effective = match self.resolve_alias(agent_name)? {
             Some((resolved, alias)) => {
                 self.note_alias(agent_name, &alias);
@@ -23856,11 +23824,106 @@ its drain would also type, so it was not queued",
             Err(_) if hold.is_some() => None,
             Err(error) => return Err(error),
         };
-        let (mut document, code) = if let Some(record) = record
+        // A headless queue is a queue directory, so a pending or
+        // in-flight item takes the queue reader's own document
+        // (owner 358 review): judging it by phase alone could never
+        // say `held`, and a slash teaching waiting on its brief, or
+        // everything behind an ambiguous in-flight barrier, read as
+        // ordinary backlog with no reason, deadline or dependency.
+        // The queue is read directly rather than through
+        // `message_state`, whose load would refuse the very rename
+        // or revive hold a receipt exists to name, and whose
+        // chat-bridge mapping folds in-flight into pending. Settled
+        // phases keep the journal wording below, because the queue
+        // reader's would claim a pane and a typing proof a wrapper
+        // never recorded.
+        let headless_queue = record
+            .as_ref()
+            .filter(|record| record.is_headless())
+            .map(|record| self.queue(&record.name))
+            .transpose()?;
+        let headless_in_transit = match &headless_queue {
+            Some(queue)
+                if matches!(
+                    agent::message_state(queue, message_id)?,
+                    Some(agent::QueueMessageState::Pending | agent::QueueMessageState::Inflight)
+                ) =>
+            {
+                let (mut document, code) = agent::receipt(queue, message_id)?;
+                match document["state"].as_str() {
+                    Some("held") => {
+                        document["resend"] = json!(
+                            "no: it is held by a delivery order, and the wrapper \
+                             delivers it when that order allows; the reason names \
+                             what has to change first, and a failed barrier needs \
+                             an operator"
+                        );
+                    }
+                    Some("pending") => {
+                        document["resend"] = json!("no: it is still queued");
+                    }
+                    Some("inflight") => {
+                        // The wedge itself names itself too: an
+                        // in-flight barrier holds everything pending,
+                        // and one the wrapper couldn't prove stays
+                        // here until wrapper-start recovery
+                        // quarantines it.
+                        if let Some(order) = receipt_delivery_order(&document) {
+                            document["reason"] = json!(match order {
+                                Ok(agent_queue::queue::DeliveryOrder::Barrier { sequence }) =>
+                                    format!(
+                                        "in flight: barrier prompt {message_id} (sequence \
+                                     {sequence}) holds everything pending until it \
+                                     settles; if the wrapper couldn't prove it, \
+                                     wrapper-start recovery quarantines it, and the \
+                                     filing keeps holding the queue until an operator \
+                                     cancels it"
+                                    ),
+                                Ok(agent_queue::queue::DeliveryOrder::After { id }) => {
+                                    format!(
+                                        "in flight: {message_id} followed prompt {id} \
+                                         under a delivery order"
+                                    )
+                                }
+                                Err(why) => format!(
+                                    "in flight: {message_id} carries a malformed \
+                                     delivery_order ({why})"
+                                ),
+                            });
+                        }
+                        document["resend"] = json!("no: it is in flight with the wrapper");
+                    }
+                    _ => {}
+                }
+                Some((document, code))
+            }
+            _ => None,
+        };
+        let (mut document, code) = if let Some(in_transit) = headless_in_transit {
+            in_transit
+        } else if let Some(record) = record
             .as_ref()
             .filter(|record| record.is_headless() || record.is_cloud())
         {
-            let state = self.message_state(&record.name, message_id)?;
+            // Settled headless phases come from the queue directly
+            // for the same reason; only cloud needs its journal.
+            let state = match &headless_queue {
+                Some(queue) => match agent::message_state(queue, message_id)? {
+                    // An acknowledged failure isn't absent: its dated
+                    // archive isn't a phase, and a barrier there still
+                    // holds the wrapper's queue.
+                    None if agent_queue::queue::archived_failed(
+                        &agent_queue::queue::QueueDirectories::new(queue),
+                        message_id,
+                    )
+                    .is_some() =>
+                    {
+                        Some(agent::QueueMessageState::Failed)
+                    }
+                    state => state,
+                },
+                None => self.message_state(&record.name, message_id)?,
+            };
             let (name, code, resend) = match state {
                 Some(agent::QueueMessageState::Processed) => {
                     ("delivered", 0, "no: it was delivered")
@@ -23891,6 +23954,24 @@ its drain would also type, so it was not queued",
                     "unknown: this agent holds no prompt with this id",
                 ),
             };
+            // A filed barrier keeps holding the wrapper's queue, and
+            // there's no headless same-id recheck to offer: the Rust
+            // cancel verb is the escape the receipt can promise.
+            let resend = if name == "failed"
+                && headless_queue.as_ref().is_some_and(|queue| {
+                    agent_queue::queue::holding_failed_barriers(
+                        &agent_queue::queue::QueueDirectories::new(queue),
+                    )
+                    .iter()
+                    .any(|barrier| barrier.id == message_id)
+                }) {
+                format!(
+                    "{resend}; this barrier keeps holding its queue until an operator \
+                     cancels it with the Rust edition's cancel verb"
+                )
+            } else {
+                resend.to_owned()
+            };
             (
                 json!({"message_id": message_id, "state": name, "resend": resend}),
                 code,
@@ -23905,12 +23986,30 @@ its drain would also type, so it was not queued",
         // rename or revive completes (#2874 MUST d).
         // A journal hold wins over a delivery-order hold too: the
         // generation itself is unsure, which is the larger fact.
+        let order_held = document["state"].as_str() == Some("held");
         if let (Some(reason), Some("pending" | "held")) = (&hold, document["state"].as_str()) {
             document["state"] = json!("held");
             document["reason"] = json!(reason);
+            // An ordering item, and ordinary work an order holds, are
+            // exempt from the pending bound on purpose, so the ordinary
+            // sentence would promise an ending they deliberately don't
+            // have. A deadline that survives here is a valid not_after.
             document["resend"] = json!(
-                "no: it is held untyped until that completes, then delivered, or set aside at \
-                 the pending bound and told"
+                if order_held || receipt_delivery_order(&document).is_some() {
+                    let writer_bound = document["deadline"].is_number();
+                    if writer_bound {
+                        "no: it is held untyped until that completes; the pending bound \
+                     won't set it aside, though its own not_after may, and a drain \
+                     then delivers it under its delivery order"
+                    } else {
+                        "no: it is held untyped until that completes, and the pending \
+                     bound won't set it aside; a drain then delivers it under its \
+                     delivery order"
+                    }
+                } else {
+                    "no: it is held untyped until that completes, then delivered, or set \
+                 aside at the pending bound and told"
+                }
             );
         }
         if document["pane"].is_null() {
@@ -23982,10 +24081,19 @@ its drain would also type, so it was not queued",
         }
         // A prompt still pending in an archived queue was set aside by the archive sweep
         // or strands there: either way no drain will type it, and the receipt says so.
+        // A held one keeps its reason, which names the order it waited
+        // on, but not the live promise that a drain types it once that
+        // settles: nothing settles an archived queue.
         if document["state"] == "pending" {
             document["resend"] = json!(
                 "yes, if still wanted: the recipient was archived and this copy was never \
                  typed by a live drain"
+            );
+        } else if document["state"] == "held" {
+            document["resend"] = json!(
+                "yes, if still wanted: the recipient was archived while a delivery \
+                 order held this copy, so no live drain will settle that order or \
+                 type it"
             );
         }
         Ok(Some((document, code)))

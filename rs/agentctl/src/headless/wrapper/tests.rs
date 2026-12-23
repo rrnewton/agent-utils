@@ -3198,9 +3198,11 @@ fn a_barrier_holds_owner_work_and_a_malformed_one_files_invalid() {
     assert_eq!(drive_idle(&mut wrapper), Some(vec!["notice-1".to_owned()]));
     assert_eq!(drive_idle(&mut wrapper), Some(vec!["owner-1".to_owned()]));
 
-    // Malformed counts as the head, files invalid at its own turn,
-    // and only then does the queue behind it proceed. Planted by
-    // hand, since enqueue refuses the shape.
+    // Malformed counts as the head and files invalid at its own
+    // turn, and the filing then keeps holding the queue: the scan
+    // reads the failed barriers afresh, so this same pass offers
+    // selection nothing rather than reselecting held work. Planted
+    // by hand, since enqueue refuses the shape.
     let fixture = Fixture::new("ordered-malformed", "normal");
     plant_ordered(
         &fixture,
@@ -3217,10 +3219,13 @@ fn a_barrier_holds_owner_work_and_a_malformed_one_files_invalid() {
     )
     .unwrap();
     let mut wrapper = bare_wrapper(&fixture);
-    assert_eq!(drive_idle(&mut wrapper), Some(vec!["n1".to_owned()]));
+    assert_eq!(drive_idle(&mut wrapper), None);
+    assert!(wrapper.pending().unwrap().is_empty());
     assert_eq!(fixture.state("bad-1"), Some(queue::MessageState::Failed));
     let sidecar = fs::read_to_string(fixture.queue().join("failed/bad-1.json.error")).unwrap();
     assert!(sidecar.contains("invalid delivery_order"), "{sidecar}");
+    queue::cancel(&fixture.queue(), "bad-1", "hand edit, not wanted").unwrap();
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["n1".to_owned()]));
 
     // The claim is decisive: a barrier that arrives between the
     // scan and the claim refuses the ordinary item and the batch
@@ -3257,6 +3262,86 @@ fn a_barrier_holds_owner_work_and_a_malformed_one_files_invalid() {
         drive_idle(&mut wrapper),
         Some(vec!["orientation-1".to_owned()])
     );
+}
+
+#[test]
+fn a_failed_barrier_ends_the_headless_pass_until_an_operator_answers_it() {
+    // A failed sequence 0 offers selection nothing, owner work
+    // included. Anything else would spin: the claim-time gate
+    // refuses the held item, and the rescan would select it again.
+    let fixture = Fixture::new("ordered-failed", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "owner-1",
+        "owner urgent",
+        json!({"queued_at": 1, "from": "owner", "priority": "urgent", "deliver": "now"}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::Inbox,
+        "orientation-1",
+        "teaching",
+        json!({"queued_at": 2, "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    );
+    let directories = prepare(&fixture.queue()).unwrap();
+    transition(
+        &directories.inbox.join("orientation-1.json"),
+        &directories.failed.join("orientation-1.json"),
+    )
+    .unwrap();
+    let mut wrapper = bare_wrapper(&fixture);
+    assert!(wrapper.pending().unwrap().is_empty());
+    assert_eq!(drive_idle(&mut wrapper), None);
+    // A contended cancel's tombstone, planted by hand: the scan
+    // moves the release onto the filing instead of leaving the
+    // tombstone as the only record.
+    plant_tombstone(&fixture, "orientation-1");
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["owner-1".to_owned()]));
+    assert!(!directories.cancel.join("orientation-1.json").exists());
+    assert!(
+        queue::load_message(&directories.failed.join("orientation-1.json"))
+            .unwrap()
+            .contains_key(queue::DELIVERY_ORDER_RELEASED_AT)
+    );
+
+    // Pending and failed rank together, as the pane gate ranks them:
+    // a pending sequence 0 still goes in front of a failed
+    // sequence 1, and only then does the queue stop.
+    let fixture = Fixture::new("ordered-failed-sequence", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n1",
+        "one",
+        json!({"queued_at": 1}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::Inbox,
+        "orientation-1",
+        "teaching",
+        json!({"queued_at": 2, "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::Inbox,
+        "notice-1",
+        "fresh notice",
+        json!({"queued_at": 3, "delivery_order": {"kind": "barrier", "sequence": 1}}),
+    );
+    let directories = prepare(&fixture.queue()).unwrap();
+    transition(
+        &directories.inbox.join("notice-1.json"),
+        &directories.failed.join("notice-1.json"),
+    )
+    .unwrap();
+    let mut wrapper = bare_wrapper(&fixture);
+    assert_eq!(
+        drive_idle(&mut wrapper),
+        Some(vec!["orientation-1".to_owned()])
+    );
+    assert_eq!(drive_idle(&mut wrapper), None);
 }
 
 #[test]

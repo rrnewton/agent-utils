@@ -136,6 +136,10 @@ class Sessions(ManagedAgents):
                 slot_project=slot_project, slot_checkout_alias=slot_checkout_alias,
                 profile=profile, deliver_while_working=deliver_while_working,
             )
+        # The pristine brief, as the interactive start judges it: an
+        # orientation above blank work isn't blank (owner 358 review).
+        if brief is not None and not brief.strip(orientation.RUST_WHITESPACE):
+            raise AgentDeliveryError("brief must not be empty or blank (white space only)")
         if deliver_while_working:
             raise AgentDeliveryError("--deliver-while-working applies to interactive sessions only")
         if slot is not None:

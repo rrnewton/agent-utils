@@ -30,16 +30,45 @@ pub(crate) fn default_markers() -> Vec<String> {
     vec!["DONE:".to_owned(), "BLOCKED:".to_owned()]
 }
 
+/// Unicode's `Default_Ignorable_Code_Point` set, spelled out
+/// because neither edition's standard library exposes the property
+/// and the rule has to mean the same bytes in both. A screen may
+/// render these away entirely, so a marker holding one would be
+/// taught in one shape and listened for in another.
+fn default_ignorable(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}' | '\u{34f}' | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 /// Why `markers` can't be verdict words, when it can't. The rule
 /// mirrors what the parsers strip, because a marker they strip away
 /// can never match: interactive verdicts strip leading whitespace
 /// and one reply bullet, the headless one also `*`, `_` and `#`, and
-/// the queue's text rule escapes control and direction characters in
-/// the taught text while a watcher would keep the raw bytes. So: 1
-/// to 16 markers, no duplicates, each 1 to 64 bytes with no leading
-/// or trailing whitespace, no control or direction character
-/// anywhere (tabs and newlines included), and a first character that
-/// isn't whitespace, `*`, `_`, `#` or a reply bullet. A marker
+/// the queue's text rule rewrites the taught text while a watcher
+/// would keep the raw bytes — it escapes control and direction
+/// characters, and it types U+2028 and U+2029 as a line feed, so an
+/// interior separator would teach one word across two lines.
+/// Default-ignorable characters go the same way, since a screen may
+/// render them away. So: 1 to 16 markers, no duplicates, each 1 to
+/// 64 bytes with no leading or trailing whitespace, no control,
+/// direction, line-separator or default-ignorable character anywhere
+/// (tabs and newlines included), and a first character that isn't
+/// whitespace, `*`, `_`, `#` or a reply bullet. A marker
 /// that's a prefix of another still matches, so it isn't refused.
 /// The Python edition holds the same rule, and the pinned
 /// `--done-marker` flag takes it too, as a usage error rather than a
@@ -66,9 +95,15 @@ pub(crate) fn validate_markers(markers: &[String]) -> Result<(), String> {
             return Err(format!("{at} has leading or trailing whitespace"));
         }
         if marker.chars().any(|character| {
-            character.is_control() || agent_queue::text::is_direction_control(character)
+            character.is_control()
+                || agent_queue::text::is_direction_control(character)
+                || matches!(character, '\u{2028}' | '\u{2029}')
+                || default_ignorable(character)
         }) {
-            return Err(format!("{at} holds a control or direction character"));
+            return Err(format!(
+                "{at} holds a control, direction, line-separator or \
+                 default-ignorable character"
+            ));
         }
         // The whitespace test is redundant after the trim test above;
         // it stays so this list reads as the whole first-character
@@ -389,6 +424,16 @@ mod tests {
             words(&["DONE:\u{1b}"]),
             words(&["DONE:\u{202e}"]),
             words(&["DONE:\u{2066}"]),
+            // Typed as a line feed, so the word would be taught
+            // across two lines while the watcher kept the raw bytes.
+            words(&["DO\u{2028}NE:"]),
+            words(&["DO\u{2029}NE:"]),
+            // Default-ignorable: a screen may render these away.
+            words(&["DO\u{200b}NE:"]),
+            words(&["DONE:\u{feff}"]),
+            words(&["DONE:\u{fe0f}"]),
+            words(&["DONE:\u{ad}"]),
+            words(&["DONE:\u{e0041}"]),
             words(&["*DONE:"]),
             words(&["_DONE:"]),
             words(&["#DONE:"]),

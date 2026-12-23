@@ -105,6 +105,24 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
     if isinstance(value, list):
         return [_normalize(item, conversations) for item in value]
     if isinstance(value, dict):
+        # A receipt's two clock readings are each root's own, so the
+        # queueing time masks to zero and the deadline compares as
+        # its distance from that time (owner 358 review). Scoping
+        # this to a receipt-shaped document, rather than to the key
+        # names wherever they stand, is what keeps the claim: a
+        # wrong pending bound in one edition still shows here, and a
+        # queued_at or deadline anywhere else still compares exactly.
+        # A null deadline stays null, since an ordering item having
+        # none is the claim and not a clock.
+        queued = value.get("queued_at")
+        clock = (float(queued) if isinstance(queued, (int, float))
+                 and not isinstance(queued, bool) else None)
+        receipt_clock = (
+            isinstance(value.get("message_id"), str)
+            and isinstance(value.get("resend"), str)
+            and value.get("state") in ("pending", "held", "inflight", "delivered",
+                                       "failed", "cancelled", "unknown")
+            and clock is not None)
         # `native_session_duplicates` is a Rust-only doctor key (#2124,
         # owner decision 326: no Python parity cycle); it is excluded
         # from the compared form and pinned per edition in the identity
@@ -123,13 +141,9 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
                           else 0 if key in ("oldest_pending_queued_at_millis",
                                             "oldest_pending_age_seconds")
                           and isinstance(item, int)
-                          # A receipt's two clock readings are each
-                          # root's own, so masking just those lets the
-                          # whole document compare across editions
-                          # instead of a few fields (owner 358). A
-                          # null deadline stays null: an ordering item
-                          # having none is the claim, not a clock.
-                          else 0 if key in ("queued_at", "deadline")
+                          else 0 if key == "queued_at" and receipt_clock
+                          else round(item - (clock or 0.0), 6) if key == "deadline"
+                          and receipt_clock
                           and isinstance(item, (int, float)) and not isinstance(item, bool)
                           else "<ET>" if key == "until_et"
                           else "<PROCESS_IDENTITY>" if key == "custom_process_identity"
@@ -762,6 +776,12 @@ def _agent_orientation(harness: Harness, report: Report) -> None:
                     and cast(dict[str, object], _json(outcome)).get("agent") == "worker"
                     for outcome in receipts),
             f"adv delivery receipt isn't the status --message reader: {receipts!r}")
+        report.require(
+            "primary/orientation/receipt-deadline-bound",
+            all(isinstance(raw := json.loads(outcome.stdout), dict)
+                and abs((raw["deadline"] - raw["queued_at"]) - 6 * 3600) < 1
+                for outcome in receipts),
+            f"a pending receipt's deadline isn't its queueing time plus the bound: {receipts!r}")
         _pair(harness, report, case, "primary/orientation/receipt-never-sent", (
             "adv", "delivery", "receipt", "worker", "never-sent", *_COMMON), 1)
         versioned = _pair(harness, report, case, "primary/orientation/receipt-json-editions", (
@@ -908,6 +928,76 @@ def _agent_orientation(harness: Harness, report: Report) -> None:
                                  _ORIENTATION_WORKER]
             for root in (pending.python_root, pending.rust_root)),
         "the slash didn't type before its own orientation")
+
+    # The barrier half, where the editions actually diverged: a teaching
+    # at the attempt bound beside carried work. Rust filed it and drained
+    # the backlog untaught in the same drain, while Python kept it pending
+    # and held. Now both file it, both keep holding, and an operator's
+    # cancel — the Rust edition's verb, run in both roots as the lanes
+    # case does — is what releases the queue.
+    barrier = harness.case("primary-agent-orientation-barrier", state=quiet)
+    _pair(harness, report, barrier, "primary/orientation/barrier-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--resume", "session-barrier", *_COMMON))
+    _pair(harness, report, barrier, "primary/orientation/barrier-carried", (
+        "send", "worker", "carried work", "--message-id", "old-1",
+        "--queue-only", *_COMMON))
+    for root in (barrier.python_root, barrier.rust_root):
+        inbox = root / "registry/agents/worker/queue/inbox"
+        for identifier, text, sequence, attempts in (
+                ("teach-1", "the teaching", 0, 3), ("notice-1", "the fresh notice", 1, 0)):
+            (inbox / f"{identifier}.json").write_text(json.dumps({
+                "id": identifier, "text": text, "queued_at": 2000000000.0,
+                "delivery_attempts": attempts,
+                "delivery_order": {"kind": "barrier", "sequence": sequence},
+            }), encoding="utf-8")
+            os.chmod(inbox / f"{identifier}.json", 0o600)
+    drained = harness.invoke(barrier, ("drain", "worker", *_COMMON))
+    report.require(
+        "primary/orientation/barrier-filed-and-holding",
+        # 76, not the remainder's 75: a quarantine outranks what it
+        # left held, in both editions (#3091).
+        all(outcome.returncode == 76 for outcome in drained)
+        and all(_submitted(root) == []
+                and (root / "registry/agents/worker/queue/failed/teach-1.json").is_file()
+                and (root / "registry/agents/worker/queue/inbox/old-1.json").is_file()
+                for root in (barrier.python_root, barrier.rust_root)),
+        f"a barrier at the attempt bound didn't file and hold in both: {drained!r}")
+    report.require(
+        "primary/orientation/barrier-queue-identical",
+        _queue_snapshot(barrier.python_root, "registry/agents/worker/queue")
+        == _queue_snapshot(barrier.rust_root, "registry/agents/worker/queue"),
+        "the failed barrier's queue documents diverged across editions")
+    barrier_held = _pair(harness, report, barrier, "primary/orientation/barrier-receipt", (
+        "adv", "delivery", "receipt", "worker", "old-1", *_COMMON), 75)
+    report.require(
+        "primary/orientation/barrier-receipt-held",
+        all(isinstance(_json(outcome), dict)
+            and cast(dict[str, object], _json(outcome)).get("state") == "held"
+            and cast(dict[str, object], _json(outcome)).get("deadline") is None
+            and "filed failed and keeps holding" in str(
+                cast(dict[str, object], _json(outcome)).get("reason"))
+            for outcome in barrier_held),
+        f"the held receipts behind a failed barrier diverged: {barrier_held!r}")
+    _pair(harness, report, barrier, "primary/orientation/barrier-failed-receipt", (
+        "adv", "delivery", "receipt", "worker", "teach-1", *_COMMON), 76)
+    cancels = tuple(
+        harness._invoke_one(harness.rust, root, (
+            "cancel", "worker", "teach-1", "--reason", "operator said go", *_COMMON))
+        for root in (barrier.python_root, barrier.rust_root))
+    report.require(
+        "primary/orientation/barrier-cancel",
+        all(outcome.returncode == 0 and isinstance(_json(outcome), dict)
+            and cast(dict[str, object], _json(outcome)).get("outcome") == "set_aside"
+            for outcome in cancels),
+        f"cancelling a failed barrier didn't release it: {cancels!r}")
+    _pair(harness, report, barrier, "primary/orientation/barrier-drain-after-cancel", (
+        "drain", "worker", *_COMMON))
+    report.require(
+        "primary/orientation/barrier-released-order",
+        all(_submitted(root) == ["the fresh notice", "carried work"]
+            for root in (barrier.python_root, barrier.rust_root)),
+        "the queue didn't go in order once the operator cancelled the barrier")
 
     # A tab after the command is still a command in both editions.
     tabbed = harness.case("primary-agent-orientation-tab", state=quiet)

@@ -2998,13 +2998,34 @@ fn replace_recovers_a_crash_after_the_rename() {
         use sha2::Digest;
         format!("{:x}", sha2::Sha256::digest("Fix the parser\0".as_bytes()))
     };
+    // The brief a crash after the rename leaves is the composed
+    // first prompt, already delivered to the fresh conversation.
+    // A bare "b" beside an absent queue item used to read as clean
+    // because the handoff rerun judged nothing at all.
+    let brief = format!(
+        "[from coordinator via agentctl]\n[agentctl replace] You are mu-parser.\n\n{}\n\n## Your task\n\nFix the parser",
+        crate::orientation::render(
+            Some("mu-parser"),
+            None,
+            &crate::orientation::default_markers(),
+            false,
+        )
+    );
+    let queue = fixture.manager().queue("mu-parser").unwrap();
+    agent::create_private_directory(&queue.join("processed"), "test queue", true, false).unwrap();
+    agent::atomic_json(
+        &queue.join("processed/replace-1.json"),
+        &json!({"id": "replace-1", "text": brief, "queued_at": 1.0,
+                "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    )
+    .unwrap();
     agent::atomic_json(
         &restarts.join("oldtoken.json"),
         &json!({
             "schema": "agentctl-restart/v1", "name": "mu-worker",
             "token": "oldtoken", "phase": "handoff", "session": "fresh",
             "harness_switch": {"from": "muse", "harness": "muse", "profile": null, "session": "fresh"},
-            "replace": {"brief": "b", "digest": digest, "message_id": "replace-1",
+            "replace": {"brief": brief, "digest": digest, "message_id": "replace-1",
                         "keep_bindings": false, "new_name": "mu-parser"},
             "old_record": serde_json::to_value(&record).unwrap(),
         }),
@@ -4857,4 +4878,976 @@ fn a_switch_whose_teaching_hasnt_landed_keeps_its_journal() {
         .map(|entries| entries.filter_map(|e| e.ok()).collect())
         .unwrap_or_default();
     assert_eq!(journals.len(), 1, "the switch journal stands: {result}");
+}
+
+// Owner 358 journal reruns: the journal decides the teaching,
+// whoever finishes it, and a handoff rerun judges the queue.
+
+/// A finished Muse lane with a trusted Claude profile to land on,
+/// whose fake can actually deliver a prompt.
+fn finished_muse_to_claude(name: &str) -> Fixture {
+    let fixture = Fixture::new();
+    write_profiles(
+        &fixture,
+        &[("claude-fast", "claude", &["--dangerously-skip-permissions"])],
+    );
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            name,
+            &fixture.root,
+            StartOptions {
+                harness: "muse".to_owned(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let rule = "─".repeat(40);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "old\n{rule}\n❯\n{rule}\nmodel-a-preview · xhigh · /work · YOLO\n"
+    ));
+    for flag in [
+        &fixture.client.started,
+        &fixture.client.custom_alive,
+        &fixture.client.exit_to_shell,
+    ] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let before = fixture.manager().load(name).unwrap();
+    let config = fixture.root.join("claude-config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join(".claude.json"),
+        json!({"projects": {before.cwd.clone(): {"hasTrustDialogAccepted": true}}}).to_string(),
+    )
+    .unwrap();
+    crate::subagents::revive::CLAUDE_CONFIG_ROOTS.with(|c| *c.borrow_mut() = Some(vec![config]));
+    fixture
+}
+
+fn queue_item(queue: &Path, lane: &str, id: &str, document: Value) {
+    let directory = queue.join(lane);
+    agent::create_private_directory(&directory, "test queue lane", true, false).unwrap();
+    agent::atomic_json(&directory.join(format!("{id}.json")), &document).unwrap();
+}
+
+fn queue_ids(queue: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    for lane in [
+        "inbox",
+        "inbox.v2",
+        "inflight",
+        "processed",
+        "failed",
+        "cancelled",
+    ] {
+        if let Ok(entries) = fs::read_dir(queue.join(lane)) {
+            ids.extend(entries.filter_map(|entry| {
+                entry.ok().and_then(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .strip_suffix(".json")
+                        .map(str::to_owned)
+                })
+            }));
+        }
+    }
+    ids.sort();
+    ids
+}
+
+fn composed_brief(taught: &str, task: &str) -> String {
+    format!(
+        "[from coordinator via agentctl · reply: agentctl send coordinator]\n\
+         [agentctl replace] You are {taught}, starting a fresh session.\n\n{}\n\n## Your task\n\n{task}",
+        crate::orientation::render(
+            Some(taught),
+            None,
+            &crate::orientation::default_markers(),
+            false,
+        )
+    )
+}
+
+fn brief_digest(brief: &str) -> String {
+    use sha2::Digest;
+    format!(
+        "{:x}",
+        sha2::Sha256::digest(format!("{brief}\0").as_bytes())
+    )
+}
+
+/// A standing replace journal for a live record, as a crash leaves it.
+fn standing_replace_journal(
+    fixture: &Fixture,
+    record: &AgentRecord,
+    phase: &str,
+    session: &str,
+    brief: &str,
+    task: &str,
+    id: &str,
+) -> PathBuf {
+    let restarts = fixture.root.join("registry/.restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    let path = restarts.join(format!("{}.json", record.token));
+    agent::atomic_json(
+        &path,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": record.name,
+            "token": record.token, "phase": phase, "session": session,
+            "harness_switch": {"from": record.harness, "harness": record.harness,
+                               "profile": null, "session": session},
+            "replace": {"brief": brief, "digest": brief_digest(task), "message_id": id},
+            "old_record": serde_json::to_value(record).unwrap(),
+        }),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn a_bare_revive_of_a_replace_journal_teaches_nobody_twice() {
+    // The caller used to decide: a bare revive passed
+    // orient_fresh=true, so finishing a published replace queued a
+    // generic barrier under the old name beside the brief that
+    // already taught the lane under its new one. An owner prompt
+    // queued during the relaunch also has to wait behind the
+    // brief's own barrier, which the brief didn't carry at all.
+    let fixture = finished_muse_to_claude("mu-worker");
+    let mut options = replace_options("Fix the parser");
+    options.profile = Some("claude-fast".to_owned());
+    options.new_name = Some("cl-parser".to_owned());
+    super::super::revive::fail_once("published");
+    assert!(fixture.manager().replace("mu-worker", &options).is_err());
+    let queue = fixture.root.join("registry/agents/mu-worker/queue");
+    queue_item(
+        &queue,
+        "inbox",
+        "arrival-1",
+        json!({"id": "arrival-1", "text": "an owner prompt during the relaunch",
+               "queued_at": agent_queue::queue::unix_seconds() - 100.0}),
+    );
+    fixture.client.runs.lock().unwrap().clear();
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert!(
+        result.get("orientation").is_none(),
+        "the journal's brief is the teaching: {result}"
+    );
+    assert!(
+        !queue_ids(&queue)
+            .iter()
+            .any(|id| id.starts_with("orientation-")),
+        "a generic teaching stands beside the brief: {:?}",
+        queue_ids(&queue)
+    );
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    let taught: Vec<_> = runs
+        .iter()
+        .filter(|text| text.contains("Run agentctl orientation to read this again."))
+        .collect();
+    assert_eq!(taught.len(), 1, "{runs:?}");
+    assert!(taught[0].contains("You are cl-parser"), "{}", taught[0]);
+    let brief_at = runs
+        .iter()
+        .position(|text| text.contains("## Your task"))
+        .unwrap_or_else(|| panic!("no brief typed: {runs:?}"));
+    let arrival_at = runs
+        .iter()
+        .position(|text| text.contains("an owner prompt during the relaunch"))
+        .unwrap_or_else(|| panic!("no arrival typed: {runs:?}"));
+    assert!(brief_at < arrival_at, "the arrival typed first: {runs:?}");
+    // The replace rerun then finishes the handoff someone else's
+    // revive left, instead of trying to revive a live lane.
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["name"], "cl-parser", "{result}");
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert_eq!(result["replace"]["brief_delivered"], true, "{result}");
+}
+
+#[test]
+fn a_switch_handoff_rerun_judges_a_cancelled_or_failed_barrier() {
+    // A kept journal asks for exactly this rerun, and it used to
+    // build a bare result with no orientation to judge. A cancelled
+    // or failed barrier let the notice deliver, the notes come back
+    // empty, and the journal go over an untaught conversation.
+    for settle in ["cancelled", "failed"] {
+        let (fixture, _before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+        let queue = fixture.manager().queue("worker").unwrap();
+        let id = queue_ids(&queue)
+            .into_iter()
+            .find(|id| id.starts_with("orientation-"))
+            .unwrap_or_else(|| panic!("{settle}: no teaching queued"));
+        if settle == "cancelled" {
+            fixture
+                .manager()
+                .cancel_message("worker", &id, "the operator set it aside")
+                .unwrap();
+        } else {
+            let mut document =
+                agent::read_private_json(&queue.join(format!("inbox/{id}.json"))).unwrap();
+            document["delivery_error"] = json!("the paste may have been submitted");
+            agent::create_private_directory(&queue.join("failed"), "test queue", true, false)
+                .unwrap();
+            agent::atomic_json(&queue.join(format!("failed/{id}.json")), &document).unwrap();
+            fs::remove_file(queue.join(format!("inbox/{id}.json"))).unwrap();
+        }
+        let mut record = fixture.manager().load("worker").unwrap();
+        record.paused = false;
+        fixture.manager().save(&record).unwrap();
+        let result = fixture
+            .manager()
+            .harness_switch(
+                "worker",
+                "codex-fast",
+                &after.token,
+                false,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(result["orientation"]["state"], settle, "{settle}: {result}");
+        assert_eq!(
+            result["orientation"]["delivered"], false,
+            "{settle}: {result}"
+        );
+        assert!(
+            result["notes"].to_string().contains("not delivered"),
+            "{settle}: {result}"
+        );
+        assert!(
+            fixture
+                .root
+                .join("registry/.restarts")
+                .join(format!("{}.json", after.token))
+                .exists(),
+            "{settle}: the journal stands over an untaught conversation: {result}"
+        );
+    }
+}
+
+#[test]
+fn a_taken_brief_id_refuses_a_fresh_replace_and_a_mismatched_rerun() {
+    // Any existing brief id used to count as the brief. A caller
+    // reusing an id processed yesterday skipped the composed size
+    // check, got the old item answered as delivered, and never
+    // queued the new brief at all.
+    let fixture = finished_muse("mu-worker");
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    queue_item(
+        &queue,
+        "processed",
+        "brief-1",
+        json!({"id": "brief-1", "text": "yesterday's prompt", "queued_at": 1.0}),
+    );
+    let before = fixture.manager().load("mu-worker").unwrap();
+    let mut options = replace_options(&"x".repeat(agent::MAX_TYPED_PROMPT_BYTES));
+    options.message_id = Some("brief-1".to_owned());
+    for error in [
+        fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .unwrap_err(),
+        fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("brief-1")
+                || error.to_string().contains("limit for one typed prompt"),
+            "{error}"
+        );
+    }
+    // The id alone refuses, with a brief that fits.
+    let mut options = replace_options("New work");
+    options.message_id = Some("brief-1".to_owned());
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err();
+    assert!(error.to_string().contains("already stands"), "{error}");
+    assert_eq!(fixture.manager().load("mu-worker").unwrap(), before);
+    assert!(
+        !fixture
+            .root
+            .join("registry/.restarts")
+            .join(format!("{}.json", before.token))
+            .exists(),
+        "a refused replace left a journal"
+    );
+    // A prior journal may find only its own brief standing.
+    let brief = composed_brief("mu-worker", "New work");
+    standing_replace_journal(
+        &fixture,
+        &before,
+        "exited",
+        "11111111-1111-4111-8111-111111111111",
+        &brief,
+        "New work",
+        "brief-1",
+    );
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err();
+    assert!(error.to_string().contains("different prompt"), "{error}");
+    assert_eq!(fixture.manager().load("mu-worker").unwrap(), before);
+}
+
+#[test]
+fn a_cancelled_or_failed_brief_keeps_its_phase_and_its_journal() {
+    // The rerun ignored the queue result entirely, so the carry kept
+    // a settled brief, the drain didn't quarantine it, and the brief
+    // check saw neither a pending id nor a drain error.
+    for settle in ["cancelled", "failed"] {
+        let fixture = finished_muse("mu-worker");
+        let record = fixture.manager().load("mu-worker").unwrap();
+        let brief = composed_brief("mu-worker", "New work");
+        let journal = standing_replace_journal(
+            &fixture,
+            &record,
+            "exited",
+            "11111111-1111-4111-8111-111111111111",
+            &brief,
+            "New work",
+            "brief-1",
+        );
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        queue_item(
+            &queue,
+            settle,
+            "brief-1",
+            json!({"id": "brief-1", "text": brief, "queued_at": 1.0,
+                   "delivery_error": "the paste may have been submitted",
+                   "cancel_reason": "cancelled", "cancel_detail": "set aside by hand"}),
+        );
+        let result = fixture
+            .manager()
+            .replace("mu-worker", &replace_options("New work"))
+            .unwrap();
+        let notes = result["notes"].to_string();
+        assert!(notes.contains("still owed"), "{settle}: {result}");
+        assert!(notes.contains("--brief-inspected"), "{settle}: {result}");
+        assert_eq!(
+            result["replace"]["brief_delivered"], false,
+            "{settle}: {result}"
+        );
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        assert!(
+            queue.join(format!("{settle}/brief-1.json")).exists(),
+            "{settle}: the brief kept its phase: {:?}",
+            queue_ids(&queue)
+        );
+        if settle == "failed" {
+            let document = agent::read_private_json(&queue.join("failed/brief-1.json")).unwrap();
+            assert_eq!(
+                document["delivery_order"],
+                json!({"kind": "barrier", "sequence": 0}),
+                "a failed brief has to keep holding the queue"
+            );
+        }
+        let _ = journal;
+        assert_eq!(
+            fs::read_dir(fixture.root.join("registry/.restarts"))
+                .unwrap()
+                .count(),
+            1,
+            "{settle}: the journal stands: {result}"
+        );
+    }
+}
+
+#[test]
+fn a_handoff_rerun_clears_a_brief_a_watcher_delivered() {
+    // The narrow window beside the switch's: the journal moves to
+    // `handoff` before `brief_owed` is recorded, so a crash between
+    // them left a quarantined brief reading as clean. The queue
+    // decides now, which also means a brief delivered hours ago
+    // doesn't still need `--brief-inspected`.
+    let fixture = finished_muse("mu-worker");
+    let options = replace_options("Fix the parser");
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert!(
+        result["notes"].to_string().contains("still owed"),
+        "{result}"
+    );
+    let id = result["replace"]["brief_message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let restarts = fixture.root.join("registry/.restarts");
+    let journal = fs::read_dir(&restarts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut document = agent::read_private_json(&journal).unwrap();
+    assert_eq!(document["phase"], "handoff", "{document}");
+    document["replace"]
+        .as_object_mut()
+        .unwrap()
+        .remove("brief_owed");
+    agent::atomic_json(&journal, &document).unwrap();
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert!(
+        result["notes"].to_string().contains("still owed"),
+        "absent fields don't read as clean: {result}"
+    );
+    assert!(journal.exists());
+    // A watcher lands it. The next rerun closes the journal on the
+    // queue's word alone, with no inspection flag.
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    let failed = queue.join(format!("failed/{id}.json"));
+    let document = agent::read_private_json(&failed).unwrap();
+    agent::create_private_directory(&queue.join("processed"), "test queue", true, false).unwrap();
+    agent::atomic_json(&queue.join(format!("processed/{id}.json")), &document).unwrap();
+    fs::remove_file(&failed).unwrap();
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert_eq!(result["replace"]["brief_delivered"], true, "{result}");
+    assert!(!journal.exists(), "the delivered brief closed its journal");
+}
+
+#[test]
+fn a_legacy_replace_takes_a_barrier_or_names_its_gap() {
+    // An older build's brief carries no orientation anywhere. One
+    // that hasn't been delivered can still take a teaching barrier
+    // in front of it; one that has can't, and the result says so in
+    // words instead of leaving the gap unnamed.
+    let fixture = finished_muse_to_claude("mu-worker");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let brief = "[from coordinator via agentctl]\n[agentctl replace] You are mu-worker, \
+                 starting a fresh session.\n\n## Your task\n\nNew work"
+        .to_owned();
+    let journal = standing_replace_journal(
+        &fixture,
+        &record,
+        "exited",
+        "11111111-1111-4111-8111-111111111111",
+        &brief,
+        "New work",
+        "brief-1",
+    );
+    let mut document = agent::read_private_json(&journal).unwrap();
+    document["harness_switch"]["profile"] = json!("claude-fast");
+    document["harness_switch"]["harness"] = json!("claude");
+    agent::atomic_json(&journal, &document).unwrap();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    queue_item(
+        &queue,
+        "inbox",
+        "brief-1",
+        json!({"id": "brief-1", "text": brief,
+               "queued_at": agent_queue::queue::unix_seconds() - 100.0}),
+    );
+    let mut options = replace_options("New work");
+    options.profile = Some("claude-fast".to_owned());
+    // The crash fell after the exit, so the old harness is gone
+    // and only its journal and queue stand.
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned());
+    fixture
+        .client
+        .custom_alive
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    fixture.client.runs.lock().unwrap().clear();
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert!(result["replace"]["orientation_gap"].is_null(), "{result}");
+    assert_eq!(result["orientation"]["delivered"], true, "{result}");
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    let teaching = runs
+        .iter()
+        .position(|text| text.contains("Run agentctl orientation to read this again."))
+        .unwrap_or_else(|| panic!("no teaching typed: {runs:?}"));
+    let brief_at = runs
+        .iter()
+        .position(|text| text.contains("## Your task"))
+        .unwrap_or_else(|| panic!("no brief typed: {runs:?}"));
+    assert!(teaching < brief_at, "the barrier didn't lead: {runs:?}");
+    let stored = agent::read_private_json(&queue.join("processed/brief-1.json")).unwrap();
+    assert_eq!(
+        stored["delivery_order"],
+        json!({"kind": "barrier", "sequence": 1})
+    );
+
+    // Delivered already, at the handoff: no barrier can go in front
+    // of it, so the journal closes and the gap is named.
+    let fixture = finished_muse("mu-worker");
+    let options = replace_options("Fix the parser");
+    fixture.manager().replace("mu-worker", &options).unwrap();
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let restarts = fixture.root.join("registry/.restarts");
+    let _ = fs::remove_dir_all(&restarts);
+    let brief = "[from coordinator via agentctl]\n[agentctl replace] You are mu-worker.\n\n\
+                 ## Your task\n\nFix the parser"
+        .to_owned();
+    let journal = standing_replace_journal(
+        &fixture,
+        &record,
+        "handoff",
+        "22222222-2222-4222-8222-222222222222",
+        &brief,
+        "Fix the parser",
+        "brief-legacy",
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    queue_item(
+        &queue,
+        "processed",
+        "brief-legacy",
+        json!({"id": "brief-legacy", "text": brief, "queued_at": 1.0}),
+    );
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        result["orientation_gap"]
+            .as_str()
+            .is_some_and(|gap| gap.contains("finished untaught")),
+        "{result}"
+    );
+    assert!(
+        result["warnings"].to_string().contains("finished untaught"),
+        "{result}"
+    );
+    assert_eq!(
+        result["replace"]["orientation_gap"],
+        result["orientation_gap"]
+    );
+    assert!(
+        !queue_ids(&queue)
+            .iter()
+            .any(|id| id.starts_with("orientation-")),
+        "no late barrier pretends the brief was taught: {:?}",
+        queue_ids(&queue)
+    );
+    assert!(!journal.exists());
+}
+
+#[test]
+fn a_prior_oversized_journal_names_its_phase_honestly() {
+    // `exiting` is written before the exit is typed and a dead lane
+    // never exits at all, so neither phase may claim the harness
+    // hasn't exited. The later phases can say it has.
+    for phase in ["planned", "exiting", "exited", "handoff"] {
+        let fixture = finished_muse("mu-worker");
+        let record = fixture.manager().load("mu-worker").unwrap();
+        let task = "x".repeat(agent::MAX_TYPED_PROMPT_BYTES);
+        let brief = composed_brief("mu-worker", &task);
+        standing_replace_journal(
+            &fixture,
+            &record,
+            phase,
+            "11111111-1111-4111-8111-111111111111",
+            &brief,
+            &task,
+            "brief-1",
+        );
+        let error = fixture
+            .manager()
+            .replace("mu-worker", &replace_options(&task))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("can never be queued"), "{phase}: {error}");
+        if matches!(phase, "planned" | "exiting") {
+            assert!(
+                error.contains("doesn't prove whether the old harness has exited"),
+                "{phase}: {error}"
+            );
+            assert!(!error.contains("session hasn't exited"), "{phase}: {error}");
+        } else {
+            assert!(error.contains("already exited"), "{phase}: {error}");
+        }
+        assert_eq!(
+            fixture.manager().load("mu-worker").unwrap(),
+            record,
+            "{phase}"
+        );
+    }
+    // A fresh oversized replace is the caller's usage error, as an
+    // oversized send's is; a standing journal's brief is state.
+    let fixture = finished_muse("mu-worker");
+    let options = replace_options(&"x".repeat(agent::MAX_TYPED_PROMPT_BYTES));
+    assert!(fixture
+        .manager()
+        .replace_prompt_usage_refusal("mu-worker", &options, false)
+        .is_some_and(|refusal| refusal.contains("limit for one typed prompt")));
+    let record = fixture.manager().load("mu-worker").unwrap();
+    standing_replace_journal(
+        &fixture,
+        &record,
+        "exited",
+        "11111111-1111-4111-8111-111111111111",
+        "brief",
+        &options.brief,
+        "brief-1",
+    );
+    assert_eq!(
+        fixture
+            .manager()
+            .replace_prompt_usage_refusal("mu-worker", &options, false),
+        None
+    );
+}
+
+#[test]
+fn a_handoff_rerun_queues_a_brief_no_queue_holds() {
+    // The journal still has the brief's exact text, so a copy that
+    // never queued or didn't survive the carry queues as a barrier
+    // on the rerun instead of reading as clean.
+    let fixture = finished_muse("mu-worker");
+    let options = replace_options("Fix the parser");
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    let id = result["replace"]["brief_message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::remove_file(queue.join(format!("failed/{id}.json"))).unwrap();
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert!(
+        result["notes"].to_string().contains("still owed"),
+        "{result}"
+    );
+    let document = agent::read_private_json(&queue.join(format!("failed/{id}.json"))).unwrap();
+    assert_eq!(
+        document["delivery_order"],
+        json!({"kind": "barrier", "sequence": 0}),
+        "the rerun queued the brief as its barrier"
+    );
+    assert!(document["text"].as_str().unwrap().contains("## Your task"));
+}
+
+/// Every copy of `id` a queue holds, whatever directory it's in.
+fn queue_copies(queue: &Path, id: &str) -> Vec<PathBuf> {
+    let mut copies: Vec<PathBuf> = fs::read_dir(queue)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .map(|lane| lane.join(format!("{id}.json")))
+                .filter(|path| path.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    copies.sort();
+    copies
+}
+
+/// Nothing carrying any of `needles` reached the pane, by either
+/// transport the fake models.
+fn assert_nothing_typed(fixture: &Fixture, needles: &[&str]) {
+    let mut typed = fixture.client.runs.lock().unwrap().clone();
+    typed.extend(
+        fixture
+            .client
+            .literal_pastes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, text)| text.clone()),
+    );
+    for needle in needles {
+        assert!(
+            !typed.iter().any(|text| text.contains(needle)),
+            "{needle:?} typed past a failed barrier: {typed:?}"
+        );
+    }
+}
+
+fn forget_typed(fixture: &Fixture) {
+    fixture.client.runs.lock().unwrap().clear();
+    fixture.client.literal_pastes.lock().unwrap().clear();
+}
+
+#[test]
+fn a_switch_handoff_rerun_types_nothing_behind_a_failed_barrier() {
+    // The state-and-journal test above can't see the point of the
+    // barrier: this rerun makes a real drain through its handoff
+    // send, with an owner prompt already waiting, and that drain
+    // must not type the prompt, the notice or the teaching.
+    let (fixture, _before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    let queue = fixture.manager().queue("worker").unwrap();
+    let id = queue_ids(&queue)
+        .into_iter()
+        .find(|id| id.starts_with("orientation-"))
+        .expect("no teaching queued");
+    let mut document = agent::read_private_json(&queue.join(format!("inbox/{id}.json"))).unwrap();
+    document["delivery_error"] = json!("the paste may have been submitted");
+    agent::create_private_directory(&queue.join("failed"), "test queue", true, false).unwrap();
+    agent::atomic_json(&queue.join(format!("failed/{id}.json")), &document).unwrap();
+    fs::remove_file(queue.join(format!("inbox/{id}.json"))).unwrap();
+    queue_item(
+        &queue,
+        "inbox",
+        "arrival-1",
+        json!({"id": "arrival-1", "text": "an owner prompt behind the teaching",
+               "queued_at": agent_queue::queue::unix_seconds() - 10.0}),
+    );
+    let mut record = fixture.manager().load("worker").unwrap();
+    record.paused = false;
+    fixture.manager().save(&record).unwrap();
+    forget_typed(&fixture);
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &after.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["orientation"]["state"], "failed", "{result}");
+    assert!(
+        result["notes"]
+            .to_string()
+            .contains("nothing behind its barrier types first"),
+        "{result}"
+    );
+    assert_nothing_typed(
+        &fixture,
+        &[
+            "an owner prompt behind the teaching",
+            "[agentctl harness switch]",
+            "Run agentctl orientation to read this again.",
+        ],
+    );
+    // Both wait in the inbox, held by name, and the journal stands.
+    let notice = queue_ids(&queue)
+        .into_iter()
+        .find(|id| id.starts_with("harness-switch-"))
+        .unwrap_or_else(|| panic!("no handoff notice queued: {result}"));
+    for waiting in ["arrival-1", notice.as_str()] {
+        assert!(
+            queue.join(format!("inbox/{waiting}.json")).exists(),
+            "{result}"
+        );
+        let held = agent::receipt(&queue, waiting).unwrap().0;
+        assert_eq!(held["state"], "held", "{held}");
+        assert!(
+            held["reason"].as_str().unwrap_or_default().contains(&id),
+            "{held}"
+        );
+    }
+    assert!(
+        fixture
+            .root
+            .join("registry/.restarts")
+            .join(format!("{}.json", after.token))
+            .exists(),
+        "the journal stands: {result}"
+    );
+    // An operator's cancel is what releases it, which also proves
+    // this pane would have typed all along.
+    fixture
+        .manager()
+        .cancel_message("worker", &id, "the operator set it aside")
+        .unwrap();
+    fixture
+        .manager()
+        .drain(
+            "worker",
+            agent::DrainOptions {
+                ready_timeout: Duration::from_secs(30),
+                deliver_while_working: true,
+                ..agent::DrainOptions::default()
+            },
+        )
+        .unwrap();
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    assert!(
+        runs.iter()
+            .any(|run| run.contains("an owner prompt behind the teaching")),
+        "the released queue didn't type: {runs:?}"
+    );
+    assert!(
+        runs.iter()
+            .any(|run| run.contains("[agentctl harness switch]")),
+        "the released notice didn't type: {runs:?}"
+    );
+}
+
+#[test]
+fn an_acknowledged_replace_brief_carries_and_the_handoff_rerun_never_requeues_it() {
+    // Only a dated archive held this brief: an older build queued
+    // it as an ordinary prompt, a drain filed it, and an ack tidied
+    // the digest away. A carry that read `failed/` alone dropped a
+    // brief an operator had already judged, so the switch rerun
+    // found it missing and queued the task a second time, with
+    // nothing holding the arrivals behind it either.
+    const ACKED: &str = "failed-archive-2026-12-16";
+    let fixture = finished_muse_to_claude("mu-worker");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let brief = composed_brief("mu-worker", "New work");
+    let journal = standing_replace_journal(
+        &fixture,
+        &record,
+        "exited",
+        "11111111-1111-4111-8111-111111111111",
+        &brief,
+        "New work",
+        "brief-1",
+    );
+    let mut document = agent::read_private_json(&journal).unwrap();
+    document["harness_switch"]["profile"] = json!("claude-fast");
+    document["harness_switch"]["harness"] = json!("claude");
+    agent::atomic_json(&journal, &document).unwrap();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    let failed = |id: &str, text: &str, order: Value| {
+        let mut document = json!({
+            "id": id, "text": text,
+            "queued_at": agent_queue::queue::unix_seconds() - 3600.0,
+            "delivery_attempts": 3,
+            "delivery_error": "the paste may have been submitted",
+        });
+        if !order.is_null() {
+            document["delivery_order"] = order;
+        }
+        queue_item(&queue, ACKED, id, document);
+    };
+    failed("brief-1", &brief, Value::Null);
+    agent::atomic_json(
+        &queue.join(format!("{ACKED}/brief-1.json.error")),
+        &json!({"error": "the paste may have been submitted"}),
+    )
+    .unwrap();
+    failed(
+        "old-teach",
+        "the old teaching",
+        json!({"kind": "barrier", "sequence": 0}),
+    );
+    failed("old-failed", "an ordinary failure", Value::Null);
+    let mut options = replace_options("New work");
+    options.profile = Some("claude-fast".to_owned());
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned());
+    fixture
+        .client
+        .custom_alive
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    // The crash falls just after the carry, so an owner prompt can
+    // arrive in the new queue while both journals still stand.
+    super::super::revive::fail_once("queue-carried");
+    assert!(fixture.manager().replace("mu-worker", &options).is_err());
+    assert!(
+        queue.join(format!("{ACKED}/brief-1.json")).exists(),
+        "the carry dropped the acknowledged brief"
+    );
+    queue_item(
+        &queue,
+        "inbox",
+        "arrival-1",
+        json!({"id": "arrival-1", "text": "an owner prompt during the relaunch",
+               "queued_at": agent_queue::queue::unix_seconds() - 10.0}),
+    );
+    forget_typed(&fixture);
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    let notes = result["notes"].to_string();
+    assert!(notes.contains("still owed"), "{result}");
+    assert!(
+        notes.contains("its failed barrier keeps holding the queue"),
+        "{result}"
+    );
+    assert_eq!(result["replace"]["brief_delivered"], false, "{result}");
+    // One copy, in the same-named archive with its sidecar, now
+    // carrying the barrier the older build didn't give it. The old
+    // conversation's ordering went the fresh way, and the ordinary
+    // acknowledged failure didn't come over at all.
+    assert_eq!(
+        queue_copies(&queue, "brief-1"),
+        [queue.join(format!("{ACKED}/brief-1.json"))],
+        "{result}"
+    );
+    let stored = agent::read_private_json(&queue.join(format!("{ACKED}/brief-1.json"))).unwrap();
+    assert_eq!(
+        stored["delivery_order"],
+        json!({"kind": "barrier", "sequence": 0}),
+        "{stored}"
+    );
+    assert!(queue.join(format!("{ACKED}/brief-1.json.error")).exists());
+    let aside = agent::read_private_json(&queue.join("cancelled/old-teach.json")).unwrap();
+    assert_eq!(aside["cancel_reason"], "superseded", "{aside}");
+    assert!(queue_copies(&queue, "old-failed").is_empty(), "{result}");
+    assert_nothing_typed(
+        &fixture,
+        &["an owner prompt during the relaunch", "## Your task"],
+    );
+    assert_eq!(
+        agent::receipt(&queue, "arrival-1").unwrap().0["state"],
+        "held"
+    );
+    assert_eq!(
+        fs::read_dir(fixture.root.join("registry/.restarts"))
+            .unwrap()
+            .count(),
+        1,
+        "the journal stands: {result}"
+    );
+
+    // The handoff rerun that journal asks for judges the archived
+    // brief where it sits. It queues no second copy, and its drain
+    // types nothing behind the filing.
+    forget_typed(&fixture);
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert!(
+        result["notes"].to_string().contains("still owed"),
+        "{result}"
+    );
+    assert_eq!(
+        queue_copies(&queue, "brief-1"),
+        [queue.join(format!("{ACKED}/brief-1.json"))],
+        "the rerun requeued a judged brief: {result}"
+    );
+    assert_nothing_typed(
+        &fixture,
+        &["an owner prompt during the relaunch", "## Your task"],
+    );
+    assert_eq!(
+        agent::receipt(&queue, "arrival-1").unwrap().0["state"],
+        "held"
+    );
+    // The Rust cancel verb reaches the archived copy and releases
+    // the queue, which proves the pane would have typed all along.
+    fixture
+        .manager()
+        .cancel_message("mu-worker", "brief-1", "the operator set it aside")
+        .unwrap();
+    let drained = fixture
+        .manager()
+        .drain(
+            "mu-worker",
+            agent::DrainOptions {
+                ready_timeout: Duration::from_secs(30),
+                deliver_while_working: true,
+                ..agent::DrainOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(drained.delivered, ["arrival-1"], "{drained:?}");
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        ["an owner prompt during the relaunch"]
+    );
 }

@@ -269,7 +269,7 @@ enum Commands {
     Tabs(TabsArgs),
     /// Watch every registered agent and tell its manager, else the coordinator, when one finished its turn with a verdict or needs a human: at a harness approval or permission prompt, idle without a verdict, stalled, blocked or silent while working, inside a long turn with input queued behind it, without progress on a declared metric, looping, or dead. Idle episodes warn the nearest reachable manager at the configured threshold, 4 hours and 12 hours, with a red alert over 24 hours (#2995; standing is the idle exception, pinned is not); other episodes send one notice, queued durably for its recipient; never answers a prompt and types into another agent only to interrupt a stuck turn with input queued behind it (the auto-interrupt policy, --auto-deliver-after); opt-in --auto-recover retries verified transient capacity/rate-limit stops
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --once --check-only\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --approval-minutes 5 --idle-minutes 5 --stall-minutes 30\n\nEach pass lists the registry, reads every running or starting agent except the coordinator (paused, mid-move, and agentcloud\nagents are skipped; an unreadable record is watched as unreachable), and classifies it. A condition that holds past its\nthreshold is reported once, as one message queued through the same durable path as `agentctl send`, so a busy recipient\nloses nothing; it counts as reported only once queued, and a failed send is retried on its own doubling backoff without\nholding up any other notice. The recipient is the nearest reachable manager up the agent's role-effective parents that can act on\nit (not one itself reported at a prompt, dead, or with a stuck turn, and never a nominal, parked, finished or departing one), else the coordinator (`agentctl tree` shows the\ntree). The designation is read on every pass, so a change under a running watcher takes effect on the next one, and an explicit --coordinator only overrides the sink, with the pass report naming any disagreement. A proved verdict or a due dead episode also stamps the lane finished and rehomes its reports before routing, so a lane that finished this pass doesn't take this pass's notices; --check-only stamps nothing. Routine notices about an unexpired parked lane wait for its review, while a blocked prompt, a blocked verdict and a dead harness never wait. A blocked agent (an approval or permission prompt, or a guardrail refusal) is reported in the pass\nthat sees it, past --min-notice-interval, and between passes a quick look every --blocked-check-seconds reads only visible\nrows for one. Log lines on standard error open with the UTC time. A verdict is a prose line (not tool output) of the agent's last reply (from its first block after the last user turn\non screen) that starts with one of --done-marker once any reply bullet is stripped (done_markers in REGISTRY/settings.json -- 1 to 16 markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control or direction character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet) -- re-read at the top of every pass, so changing the words needs no restart and the pass and its quick checks share one set; absent is DONE:/BLOCKED:, a present but unusable value is the default whole with a warning logged once per change; --done-marker pins the words for this watcher only, with a warning, because orientations render the registry's, and an unusable pinned set is a usage error). An idle agent with a verdict is reported as child-done after --child-done-seconds (default 0: the pass that sees it),\nas one line of its recipient's digest (#3014), once per turn and escalation level between a finish and idle\nwithout a verdict, except a BLOCKED: verdict first read after idle was told, which bypasses at once; when the registry's landing queue (`agentctl hold`) has agents waiting on it, that line\nsays who is next, and the hold is released only once the digest is queued. The first routine notice after a\nquiet period goes in that pass; later routine digests (a DONE: finish, idle below red, the stall family,\nturn-queued, looping, over-expected, no-progress, background-wait, untimed-tool, auto-interrupt, and a\nstatus-file request) are at least --min-notice-interval seconds apart per recipient (default 600; 0 batches\nper pass; a unit that pins 300 keeps 300). A blocked agent, a BLOCKED: verdict, a dead agent, and a red alert\nover 24 hours bypass the interval and the routine unconfirmed-batch cap, carry the pending routine lines\nin the same message (a failed batch proved not to have reached the queue included; one already queued\nkeeps its own ID and is not repeated), and reset it;\nBLOCKED: is urgent by its marker only when that exact marker is in the --done-marker set. Safety side\nnotices (a delivery jam, a held queue, owner requests stuck, a failed filing, team health) stay direct.\nWhere watch-agents runs a lane sends no completion message: its verdict, reply, and handoff are the report,\nwith the idle episode as backstop; it still sends for a question or when no watcher runs. Run one watcher,\nnot watch-agents and inbox watch together. An agent that was never sent\nwork, or still has prompts queued, is never reported idle, and a Claude Code view scrolled up (`N new messages (ctrl+End) ↓`\nabove the input box) is never judged stalled, idle, or finished until it is back at the bottom. Episode memory lives in\n--state-dir (default $XDG_STATE_HOME/agentctl/agent-watch); a digest batch, its notices, and its derived\nqueue ID are persisted before the send, so a restart retries that batch under the same ID, even if another\nnotice became due meanwhile, and the queue recognises it instead of delivering it twice; a state that\ncannot be written sends no digest, and one watcher runs per state directory. With\n--once, exit 0 only when the team could be probed, no episode other than child-done is reported or due, and no view is\nscrolled up, 1 otherwise.\n\n\"Working\" is classified too (#570). The harness's turn timer is masked before screens are compared, and the tool\ncommands and gate steps under the agent's pinned harness process are read from /proc each pass: one that used CPU or moved\nbytes is progressing; one that did not for --stall-minutes is tool-blocked, named with what it waits on (a file lock and\nits holder, terminal input, a network socket, a pipe, an idle child); no tool and no output or token movement is\nstream-silent. The harness's own transcript (#574: Claude Code's session JSONL, Codex's rollout, Muse's journal, found\nby the record's session id or the files the harness holds open) adds the last event, the last model output, an open model\nrequest, and the tool call in flight with its command and timeout: a call no process runs for (an MCP tool, a sub-agent)\nis tool-blocked once nothing moves; untimed-tool: a call with no timeout running past --untimed-tool-minutes. The report's\n`activity` lists what each transcript says. turn-queued: inside one turn past --turn-minutes with input queued behind it.\nauto-interrupt: a stuck turn with input queued is interrupted and the input delivered (--auto-deliver-after). no-progress: a metric declared with `agentctl progress` unchanged for its hours while working.\nover-expected: a gate step past the p95 of --step-history. looping: the same command or error --loop-repeats times, or a\nretry banner, for --loop-minutes. background-wait: idle on background shells that are gone or idle.\n\nDelivery is watched too (#720): an owner (chat-bridge) request waiting undelivered in any agent's queue past\n--owner-stuck-minutes is reported with the reason its last attempt recorded, with a backoff until delivered, one live copy\nat a time, and each prompt quarantined as a PROBABLE MISROUTE is reported once with what to do next, however old its filing (an unproven quarantine says to resend under the same id, which rechecks arrival);\nboth are watcher-rank notices. A notice about an agent's own queue or composer (owner requests, a delivery jam, a held\nqueue, a draft, a misroute) is never queued to that agent or to one whose queue is stuck: it goes to the coordinator, else\na --notice-fallback, else it is logged and one owner alarm is posted through --owner-alarm-bridge (#844).\n\nQueues are drained too (#804): each pass types every interactive agent's queued prompts (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), so a `send --queue-only` prompt is delivered here, never parked; one still pending past --queue-stale-minutes is a queue_drains row naming the agent and the oldest prompt's age, and keeps the pass not ok. A queue holding only inflight items is drained as well (#1434), because recovery runs inside the drain: a dead claimant's item is quarantined as possibly submitted and never retyped, a live claim is left to its owner, and an item provably never typed is typed by the same pass, with the row naming what was found, quarantined, reclassified as delivered, and left in flight, its typed and quarantined figures taken from the drain results themselves. The row carries each remaining claim's age, its ten-minute inflight bound, and why the drain left it there; a young live claim is ordinary concurrent delivery and stays ok, while a claim past the bound, or one the pass couldn't judge (a paused or paneless agent, any other drain error), keeps the pass not ok without counting as stale. --check-only reports without typing or changing anything on disk.\nBridge-down (#3059): every full pass also checks this registry's discovered bridges and reports bridge_alerts under agentctl-agent-watch/v1; --bridge-undelivered-minutes, --bridge-check-budget-seconds and --no-bridge-alerts state the predicate, limits, route, settings switches and one-watcher-per-registry rule. Notify only; unit repair still needs watch.\n\nWithout it the watch runs until stopped; see the sample user unit in `agentctl userguide`."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --once --check-only\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --approval-minutes 5 --idle-minutes 5 --stall-minutes 30\n\nEach pass lists the registry, reads every running or starting agent except the coordinator (paused, mid-move, and agentcloud\nagents are skipped; an unreadable record is watched as unreachable), and classifies it. A condition that holds past its\nthreshold is reported once, as one message queued through the same durable path as `agentctl send`, so a busy recipient\nloses nothing; it counts as reported only once queued, and a failed send is retried on its own doubling backoff without\nholding up any other notice. The recipient is the nearest reachable manager up the agent's role-effective parents that can act on\nit (not one itself reported at a prompt, dead, or with a stuck turn, and never a nominal, parked, finished or departing one), else the coordinator (`agentctl tree` shows the\ntree). The designation is read on every pass, so a change under a running watcher takes effect on the next one, and an explicit --coordinator only overrides the sink, with the pass report naming any disagreement. A proved verdict or a due dead episode also stamps the lane finished and rehomes its reports before routing, so a lane that finished this pass doesn't take this pass's notices; --check-only stamps nothing. Routine notices about an unexpired parked lane wait for its review, while a blocked prompt, a blocked verdict and a dead harness never wait. A blocked agent (an approval or permission prompt, or a guardrail refusal) is reported in the pass\nthat sees it, past --min-notice-interval, and between passes a quick look every --blocked-check-seconds reads only visible\nrows for one. Log lines on standard error open with the UTC time. A verdict is a prose line (not tool output) of the agent's last reply (from its first block after the last user turn\non screen) that starts with one of --done-marker once any reply bullet is stripped (done_markers in REGISTRY/settings.json -- 1 to 16 markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control, direction, line-separator or default-ignorable character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet) -- re-read at the top of every pass, so changing the words needs no restart and the pass and its quick checks share one set; absent is DONE:/BLOCKED:, a present but unusable value is the default whole with a warning logged once per change; --done-marker pins the words for this watcher only, with a warning, because orientations render the registry's, and an unusable pinned set is a usage error). An idle agent with a verdict is reported as child-done after --child-done-seconds (default 0: the pass that sees it),\nas one line of its recipient's digest (#3014), once per turn and escalation level between a finish and idle\nwithout a verdict, except a BLOCKED: verdict first read after idle was told, which bypasses at once; when the registry's landing queue (`agentctl hold`) has agents waiting on it, that line\nsays who is next, and the hold is released only once the digest is queued. The first routine notice after a\nquiet period goes in that pass; later routine digests (a DONE: finish, idle below red, the stall family,\nturn-queued, looping, over-expected, no-progress, background-wait, untimed-tool, auto-interrupt, and a\nstatus-file request) are at least --min-notice-interval seconds apart per recipient (default 600; 0 batches\nper pass; a unit that pins 300 keeps 300). A blocked agent, a BLOCKED: verdict, a dead agent, and a red alert\nover 24 hours bypass the interval and the routine unconfirmed-batch cap, carry the pending routine lines\nin the same message (a failed batch proved not to have reached the queue included; one already queued\nkeeps its own ID and is not repeated), and reset it;\nBLOCKED: is urgent by its marker only when that exact marker is in the --done-marker set. Safety side\nnotices (a delivery jam, a held queue, owner requests stuck, a failed filing, team health) stay direct.\nWhere watch-agents runs a lane sends no completion message: its verdict, reply, and handoff are the report,\nwith the idle episode as backstop; it still sends for a question or when no watcher runs. Run one watcher,\nnot watch-agents and inbox watch together. An agent that was never sent\nwork, or still has prompts queued, is never reported idle, and a Claude Code view scrolled up (`N new messages (ctrl+End) ↓`\nabove the input box) is never judged stalled, idle, or finished until it is back at the bottom. Episode memory lives in\n--state-dir (default $XDG_STATE_HOME/agentctl/agent-watch); a digest batch, its notices, and its derived\nqueue ID are persisted before the send, so a restart retries that batch under the same ID, even if another\nnotice became due meanwhile, and the queue recognises it instead of delivering it twice; a state that\ncannot be written sends no digest, and one watcher runs per state directory. With\n--once, exit 0 only when the team could be probed, no episode other than child-done is reported or due, and no view is\nscrolled up, 1 otherwise.\n\n\"Working\" is classified too (#570). The harness's turn timer is masked before screens are compared, and the tool\ncommands and gate steps under the agent's pinned harness process are read from /proc each pass: one that used CPU or moved\nbytes is progressing; one that did not for --stall-minutes is tool-blocked, named with what it waits on (a file lock and\nits holder, terminal input, a network socket, a pipe, an idle child); no tool and no output or token movement is\nstream-silent. The harness's own transcript (#574: Claude Code's session JSONL, Codex's rollout, Muse's journal, found\nby the record's session id or the files the harness holds open) adds the last event, the last model output, an open model\nrequest, and the tool call in flight with its command and timeout: a call no process runs for (an MCP tool, a sub-agent)\nis tool-blocked once nothing moves; untimed-tool: a call with no timeout running past --untimed-tool-minutes. The report's\n`activity` lists what each transcript says. turn-queued: inside one turn past --turn-minutes with input queued behind it.\nauto-interrupt: a stuck turn with input queued is interrupted and the input delivered (--auto-deliver-after). no-progress: a metric declared with `agentctl progress` unchanged for its hours while working.\nover-expected: a gate step past the p95 of --step-history. looping: the same command or error --loop-repeats times, or a\nretry banner, for --loop-minutes. background-wait: idle on background shells that are gone or idle.\n\nDelivery is watched too (#720): an owner (chat-bridge) request waiting undelivered in any agent's queue past\n--owner-stuck-minutes is reported with the reason its last attempt recorded, with a backoff until delivered, one live copy\nat a time, and each prompt quarantined as a PROBABLE MISROUTE is reported once with what to do next, however old its filing (an unproven quarantine says to resend under the same id, which rechecks arrival);\nboth are watcher-rank notices. A notice about an agent's own queue or composer (owner requests, a delivery jam, a held\nqueue, a draft, a misroute) is never queued to that agent or to one whose queue is stuck: it goes to the coordinator, else\na --notice-fallback, else it is logged and one owner alarm is posted through --owner-alarm-bridge (#844).\n\nQueues are drained too (#804): each pass types every interactive agent's queued prompts (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), so a `send --queue-only` prompt is delivered here, never parked; one still pending past --queue-stale-minutes is a queue_drains row naming the agent and the oldest prompt's age, and keeps the pass not ok. A queue holding only inflight items is drained as well (#1434), because recovery runs inside the drain: a dead claimant's item is quarantined as possibly submitted and never retyped, a live claim is left to its owner, and an item provably never typed is typed by the same pass, with the row naming what was found, quarantined, reclassified as delivered, and left in flight, its typed and quarantined figures taken from the drain results themselves. The row carries each remaining claim's age, its ten-minute inflight bound, and why the drain left it there; a young live claim is ordinary concurrent delivery and stays ok, while a claim past the bound, or one the pass couldn't judge (a paused or paneless agent, any other drain error), keeps the pass not ok without counting as stale. --check-only reports without typing or changing anything on disk.\nBridge-down (#3059): every full pass also checks this registry's discovered bridges and reports bridge_alerts under agentctl-agent-watch/v1; --bridge-undelivered-minutes, --bridge-check-budget-seconds and --no-bridge-alerts state the predicate, limits, route, settings switches and one-watcher-per-registry rule. Notify only; unit repair still needs watch.\n\nWithout it the watch runs until stopped; see the sample user unit in `agentctl userguide`."
     )]
     WatchAgents(WatchAgents),
     /// Check every registered agent once for a health condition and exit: with --blank-working, an agent whose OSC title still reports it working while its terminal grid stays blank. One alert per episode goes to the coordinator; built for a tick or cron caller that runs one pass at a time
@@ -373,7 +373,7 @@ enum Commands {
     Drain(Drain),
     /// Inspect or acknowledge failed queue entries
     #[command(
-        after_help = "Examples:\n  agentctl failed list reviewer\n  agentctl failed ack reviewer --all\n  agentctl failed ack reviewer msg-1 msg-2\n\n`failed list NAME` shows the agent's failed entries. `failed ack` moves the named entries (or every one with --all) to failed-archive-<date>/ beside the queue's failed/ and records them shown, so no digest names them again. NAME must be a registered agent: an unknown name is refused and never creates a queue. Exit 0 when every named entry was archived, 1 when one names no failed entry."
+        after_help = "Examples:\n  agentctl failed list reviewer\n  agentctl failed ack reviewer --all\n  agentctl failed ack reviewer msg-1 msg-2\n\n`failed list NAME` shows the agent's failed entries. `failed ack` moves the named entries (or every one with --all) to failed-archive-<date>/ beside the queue's failed/ and records them shown, so no digest names them again. Acknowledging is tidying, not an operator's word about delivery: a barrier filed failed keeps holding its queue from the archive exactly as it did from failed/, and only `agentctl cancel` releases it for sure. This verb is Rust-only, as cancel is. NAME must be a registered agent: an unknown name is refused and never creates a queue. Exit 0 when every named entry was archived, 1 when one names no failed entry."
     )]
     Failed(Failed),
     /// Retire pending queue entries so they are never typed
@@ -472,12 +472,12 @@ enum Commands {
     Compact(Named),
     /// Ask every drain not to deliver a queued prompt: write its tombstone without waiting for any lock, and report where the prompt is
     #[command(
-        after_help = "Examples:\n  agentctl cancel reviewer review-1\n  agentctl cancel reviewer hold-3 --reason superseded\n\nInteractive and headless queues use the same handle, the queue message ID. The tombstone is\nQUEUE/cancel/MESSAGE_ID.json. A drain or wrapper checks it after taking the prompt and before\ndelivering it, so a prompt reported pending is not delivered again. It is moved to cancelled/,\nunless it is a raw slash command typing may already have reached, which files\npossibly_submitted instead. outcome is set_aside (the delivery lock was free, so the prompt was\nmoved to cancelled/ at once), pending (the lock was held, or that raw slash exception applies\neven with the lock free; the next drain or wrapper scheduling scan files it), unknown (no such\nprompt yet; one that arrives later is set aside too), inflight (it has crossed the delivery\nbarrier: an interactive drain may be typing it, and a headless input may already be written to\nthe wrapper's harness, for which there is no recall; the tombstone still sets it aside if it\nreturns to the queue or its stamps prove no input began, and recovery quarantines an ambiguous\nitem as possibly_submitted), too_late (delivered or quarantined), or already_cancelled. A headless\ncancel needs no live wrapper. Once a queue has a tombstone, the other edition refuses to drain it."
+        after_help = "Examples:\n  agentctl cancel reviewer review-1\n  agentctl cancel reviewer hold-3 --reason superseded\n\nInteractive and headless queues use the same handle, the queue message ID. The tombstone is\nQUEUE/cancel/MESSAGE_ID.json. A drain or wrapper checks it after taking the prompt and before\ndelivering it, so a prompt reported pending is not delivered again. It is moved to cancelled/,\nunless it is a raw slash command typing may already have reached, which files\npossibly_submitted instead. outcome is set_aside (the delivery lock was free, so the prompt was\nmoved to cancelled/ at once), pending (the lock was held, or that raw slash exception applies\neven with the lock free; the next drain or wrapper scheduling scan files it), unknown (no such\nprompt yet; one that arrives later is set aside too), inflight (it has crossed the delivery\nbarrier: an interactive drain may be typing it, and a headless input may already be written to\nthe wrapper's harness, for which there is no recall; the tombstone still sets it aside if it\nreturns to the queue or its stamps prove no input began, and recovery quarantines an ambiguous\nitem as possibly_submitted), too_late (delivered, or an ordinary filing in failed/), or already_cancelled. A barrier filed failed is the exception set_aside covers without moving anything: it stays in failed/ or its dated failed-archive-*/ with delivery_order_released_at recorded on the filing, so the failure and its reach verdict stay honest and its receipt stays failed, while the queue behind it is released. Under contention that cancel returns pending and leaves the tombstone; the gate honours it at once, and the next Rust pane drain or wrapper scan moves the release onto every failed copy and removes the tombstone. Acknowledging a failed barrier (failed ack) doesn't release it. This verb is Rust-only: the Python edition has no cancel or failed ack, honours a release stamp or a cancelled copy, and refuses a queue holding a waiting tombstone. A headless\ncancel needs no live wrapper. Once a queue has a tombstone, the other edition refuses to drain it."
     )]
     Cancel(Cancel),
     /// Say where one sent prompt ended: delivered (to which pane), still in transit, filed failed (and whether it reached the pane), or set aside
     #[command(
-        after_help = "Examples:\n  agentctl receipt reviewer review-1\n  agentctl receipt reviewer 01796601875304671607-3287431\n\nEvery send prints its message_id and, when it did not end delivered, the receipt command for it\n(#2874 agentctl-send-pending-no-recipient). The receipt reads the agent's queue without changing it\nand prints one JSON document: agent, message_id, sender, recipient_agent, recipient_token (a\nsha256:<12 hex> marker of the recipient generation, never the raw token), state, pane, and resend,\nwhich says what the sender should do. `agentctl status NAME --message ID` prints the same\ndocument with the same exit status. A stopped agent's prompts answer from its archive record.\nstate is one of:\n  delivered  confirmed; pane is the pane it reached, delivery_state processed or queued (taken into\n             the queue of a running turn), proof grading what decided it (harness_transcript, native_goal when Codex already held the exact goal, screen, or lifecycle; #3160, #3180),\n             evidence the words behind that proof, and transcript proved only for the first kind,\n             unproven otherwise, which is never a reason to type the prompt again\n  pending    still queued; deadline is when it ends (its --ttl, else queued_at plus the\n             registry's pending bound pending_expiry_seconds, default 6 h), blocked_reason and\n             blocked_passes name a permanent block's counted passes; the next drain types it,\n             a permanent block files it failed at the pass bound, or the deadline sets it aside\n  held       queued but not typed while an incomplete rename or revive leaves the agent's\n             generation unsure; reason names it, and it is delivered once that completes\n  inflight   a drain is typing it now\n  failed     filed in failed/ and never typed again by a drain; reason says why, and reached_pane\n             (yes, no, or unproven, with reached_pane_evidence and reached_other on a misroute)\n             says whether its text reached the target pane: yes means do not resend, no means\n             resend under the same id, unproven means resend under the same id, which rechecks\n             arrival (transcript and composer) before requeueing; acknowledged is true once\n             `agentctl failed ack` archived it. A send naming an existing --message-id answers\n             that id's state and types nothing new.\n  cancelled  set aside untyped (a tombstone, --ttl expiry, --supersede-key, queue retire, or\n             revive); reason and detail say which\n  unknown    the queue never held this id\nExit 0 delivered, 75 pending, held or inflight, 76 failed, 65 cancelled, 1 unknown. The running\n`agentctl watch-agents` also tells a registered sender once about each of its prompts filed\nfailed, with the same reached_pane answer."
+        after_help = "Examples:\n  agentctl receipt reviewer review-1\n  agentctl receipt reviewer 01796601875304671607-3287431\n\nEvery send prints its message_id and, when it did not end delivered, the receipt command for it\n(#2874 agentctl-send-pending-no-recipient), and so does a start whose brief stayed pending and\nthe other commands whose typed undelivered outcome names one agent and a message id (a goal, a delegate's roster brief, a named revive or restart whose outcome bubbles out). Relationship sends, revive --all, restart --team, a handover, restore, the services, the legacy CLIs and an id-less lock wait keep the sparse form, because there's no one prompt for a receipt to follow; a revive or replace usually folds its drain into its report instead. The top-level pane is omitted when none is known, while recipient.pane and recipient.token are null. The receipt reads the agent's queue without changing it\nand prints one JSON document: agent, message_id, sender, recipient_agent, recipient_token (a\nsha256:<12 hex> marker of the recipient generation, never the raw token), state, pane, and resend,\nwhich says what the sender should do. `agentctl status NAME --message ID` prints the same\ndocument with the same exit status. A stopped agent's prompts answer from its newest archive\nrecord, held copies included, with the resend advice saying no live drain will settle them.\nHeadless wrapper queues and cloud journals answer here too: a pending or in-flight headless\nitem takes the queue reader's document, so a teaching waiting on its slash and everything\nbehind an in-flight barrier read held rather than as backlog, while settled phases keep\njournal wording instead of claiming a pane proof.\nstate is one of:\n  delivered  confirmed; pane is the pane it reached, delivery_state processed or queued (taken into\n             the queue of a running turn), proof grading what decided it (harness_transcript, native_goal when Codex already held the exact goal, screen, or lifecycle; #3160, #3180),\n             evidence the words behind that proof, and transcript proved only for the first kind,\n             unproven otherwise, which is never a reason to type the prompt again\n  pending    still queued; deadline is when it ends (its --ttl, else queued_at plus the\n             registry's pending bound pending_expiry_seconds, default 6 h), blocked_reason and\n             blocked_passes name a permanent block's counted passes; the next drain types it,\n             a permanent block files it failed at the pass bound, or the deadline sets it aside.\n             An ordering item is exempt from both bounds and writers can't give it a\n             not_after, so its deadline is null\n  held       queued but not typed, for either of two reasons the reason field names: an\n             incomplete rename or revive leaves the generation unsure, which wins where both\n             apply, or a delivery order holds it behind a barrier (a failed barrier included,\n             an acknowledged archive copy included, until an operator answers it) or behind\n             the brief it follows. Ordinary work an order holds is exempt from the pending\n             bound too, though its own not_after still ends it, and the resend advice\n             never promises that bound will end work it deliberately doesn't reach\n  inflight   a drain is typing it now, or a headless wrapper has it in flight; an in-flight\n             barrier names itself and the wrapper-start recovery that quarantines an unproven\n             one, after which the filing keeps holding the queue until an operator cancels it\n  failed     filed in failed/ and never typed again by a drain on its own (a failed barrier\n             still holds everything behind it, from failed/ or a dated archive, until an\n             operator answers it: the Rust cancel verb always releases it, and there's no\n             requeue verb, so a same-id resend only requeues on proven non-arrival and\n             reclassifies it delivered on transcript proof; a headless barrier has no\n             same-id recheck at all, which leaves cancel); reason says\n             why, and reached_pane\n             (yes, no, or unproven, with reached_pane_evidence and reached_other on a misroute)\n             says whether its text reached the target pane: yes means do not resend, no means\n             resend under the same id, unproven means resend under the same id, which rechecks\n             arrival (transcript and composer) before requeueing; acknowledged is true once\n             `agentctl failed ack` archived it. A send naming an existing --message-id answers\n             that id's state and types nothing new.\n  cancelled  set aside untyped (a tombstone, --ttl expiry, --supersede-key, queue retire, or\n             revive); reason and detail say which\n  unknown    the queue never held this id\nExit 0 delivered, 75 pending, held or inflight, 76 failed, 65 cancelled, 1 unknown. The running\n`agentctl watch-agents` also tells a registered sender once about each of its prompts filed\nfailed, with the same reached_pane answer."
     )]
     Receipt(Receipt),
     /// Inspect blocking questions; reveal collapsed forms without selecting or submitting
@@ -561,7 +561,7 @@ enum Commands {
     Inbox(crate::inbox::InboxArgs),
     /// Print the orientation a fresh conversation gets once: who you are, the verdict words, and how messages work
     #[command(
-        after_help = "Example: agentctl orientation\n\nThe same template a fresh conversation receives above its brief, rendered from the registry's current key for the calling agent when agentctl can tell who that is -- so a coordinator reading it gets its own name and manager, and a lane started before a settings change was taught the older words: the registered agent whose pinned harness is an ancestor of this process, else $AGENTCTL_AGENT when a record answers to it. An unknown caller gets the same text with blanks rather than an error. The verdict words come from done_markers in REGISTRY/settings.json (1 to 16 markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control or direction character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet); with exactly two, the order is finished, then blocked; absent is DONE: and BLOCKED:, and a present but unusable value is the default whole with a warning), and watch-agents re-reads the same key at the top of every pass when --done-marker isn't given, so changing the words needs no watcher restart. Read-only: nothing here writes or migrates the registry, and no later message repeats the text on its own. Exit 0."
+        after_help = "Example: agentctl orientation\n\nThe same template a fresh conversation receives above its brief, rendered from the registry's current key for the calling agent when agentctl can tell who that is -- so a coordinator reading it gets its own name and manager, and a lane started before a settings change was taught the older words: the registered agent whose pinned harness is an ancestor of this process, else $AGENTCTL_AGENT when a record answers to it. An unknown caller gets the same text with blanks rather than an error. The verdict words come from done_markers in REGISTRY/settings.json (1 to 16 markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control, direction, line-separator or default-ignorable character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet); with exactly two, the order is finished, then blocked; absent is DONE: and BLOCKED:, and a present but unusable value is the default whole with a warning), and watch-agents re-reads the same key at the top of every pass when --done-marker isn't given, so changing the words needs no watcher restart. Read-only: nothing here writes or migrates the registry, and no later message repeats the text on its own. Exit 0."
     )]
     Orientation,
     /// Print a short, runnable introduction to starting and controlling a worker
@@ -1955,10 +1955,12 @@ fn queue_stale(registry: &Path, minutes: Option<u16>) -> Duration {
     threshold
 }
 
-/// Name a send's recipient in its JSON (#2874 agentctl-send-pending-no-recipient): the agent
+/// Name a prompt's recipient in its JSON (#2874 agentctl-send-pending-no-recipient): the agent
 /// (`agent`), the pane its record names (`pane`), and, unless the prompt was delivered, the
 /// `agentctl receipt` command that says where it ended. A queue-only send returns before any
-/// drain, so this is how its sender follows it to a definite state.
+/// drain, so this is how its sender follows it to a definite state, and the shared undelivered
+/// printer below gives a start, a goal and every other single-agent command the same fields
+/// rather than a sparse copy of its own.
 fn name_recipient<A: crate::subagents::ManagedApi + ?Sized>(
     manager: &crate::subagents::ManagedAgents<'_, A>,
     target: &str,
@@ -1968,12 +1970,42 @@ fn name_recipient<A: crate::subagents::ManagedApi + ?Sized>(
         return;
     }
     // The recipient is the resolved record agent, never a typed alias (#2874).
-    let resolved = manager.resolved_agent_name(target);
+    let pane = document
+        .get("pane")
+        .is_none()
+        .then(|| manager.recorded_pane(target))
+        .flatten();
+    let token = document
+        .get("recipient")
+        .is_none()
+        .then(|| manager.recorded_token_marker(target))
+        .flatten();
+    name_recipient_fields(
+        document,
+        &manager.resolved_agent_name(target),
+        pane.as_deref(),
+        token.as_deref(),
+    );
+}
+
+/// The fields [`name_recipient`] writes, from parts already read. The
+/// shared printer falls back to the typed name and nulls where no record
+/// answers, as the Python edition's handler does, and it mustn't spell a
+/// second shape to do it.
+fn name_recipient_fields(
+    document: &mut Value,
+    resolved: &str,
+    pane: Option<&str>,
+    token: Option<&str>,
+) {
+    if !document.is_object() {
+        return;
+    }
     if document.get("agent").is_none() {
         document["agent"] = json!(resolved);
     }
     if document.get("pane").is_none() {
-        if let Some(pane) = manager.recorded_pane(target) {
+        if let Some(pane) = pane {
             document["pane"] = json!(pane);
         }
     }
@@ -1981,13 +2013,14 @@ fn name_recipient<A: crate::subagents::ManagedApi + ?Sized>(
         document["recipient"] = json!({
             "agent": resolved,
             "pane": document.get("pane").cloned().unwrap_or(Value::Null),
-            "token": manager.recorded_token_marker(target),
+            "token": token,
         });
     }
     let delivered = document["outcome"] == "delivered";
     if let Some(identifier) = document["message_id"]
         .as_str()
         .filter(|identifier| !delivered && !identifier.is_empty())
+        .map(str::to_owned)
     {
         document["receipt"] = json!(format!("agentctl receipt {resolved} {identifier}"));
     }
@@ -2221,7 +2254,7 @@ struct WatchAgents {
     /// Minutes a running record's harness may be unreachable before it is reported dead, from 1 to 1440 (default: 5)
     #[arg(long, default_value = "5", value_parser = watch_minutes, value_name = "MINUTES")]
     dead_minutes: u64,
-    /// Line prefix that counts as a verdict; repeatable, and pins the words for this watcher only, with a warning, since orientations still render the registry's and a pinned watcher doesn't follow a settings change. The pinned set takes the registry's rule as a usage error, never a fallback: 1 to 16 markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control or direction character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet) (default: done_markers in REGISTRY/settings.json, re-read at the top of every pass, where exactly two means finished, then blocked; absent is DONE: and BLOCKED:, and a present but unusable value is the default whole with a warning logged once per change); a verdict is urgent only when the exact marker BLOCKED: is in the set and opens it, never by free text after another marker
+    /// Line prefix that counts as a verdict; repeatable, and pins the words for this watcher only, with a warning, since orientations still render the registry's and a pinned watcher doesn't follow a settings change. The pinned set takes the registry's rule as a usage error, never a fallback: 1 to 16 markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control, direction, line-separator or default-ignorable character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet) (default: done_markers in REGISTRY/settings.json, re-read at the top of every pass, where exactly two means finished, then blocked; absent is DONE: and BLOCKED:, and a present but unusable value is the default whole with a warning logged once per change); a verdict is urgent only when the exact marker BLOCKED: is in the set and opens it, never by free text after another marker
     #[arg(long = "done-marker", value_name = "PREFIX")]
     done_markers: Vec<String>,
     /// Minimum seconds between two routine digests to one recipient, finishes and status-file requests included, from 0 to 86400 (default: 600; 0 batches per pass, and an existing unit that pins 300 keeps 300); the first routine notice after a quiet period goes in that pass, and a blocked agent, a BLOCKED: verdict, a dead agent, or a red alert bypasses the interval with the pending routine lines and resets it
@@ -2747,7 +2780,7 @@ struct Delivery {
     /// Positive seconds to wait for evidence that a submitted prompt started work
     #[arg(long, default_value = "30", value_parser = positive_seconds)]
     working_timeout: f64,
-    /// Maximum known-safe submission attempts per message
+    /// Maximum known-safe submission attempts per message (default: 3). A pane drain files any prompt whose attempts reach a call bound of at least 3 — ordinary prompts in both editions — and work behind an ordinary filing goes on, while a filed barrier keeps holding its queue; a smaller per-call budget keeps the prompt pending and stops that drain. The headless wrapper has no such attempt rule
     #[arg(long, default_value = "3", value_parser = clap::value_parser!(u64).range(1..=1_000_000))]
     max_attempts: u64,
     /// Also type into a Claude Code pane that is working (native, or behind a root slot relay), and let Claude Code queue the prompt behind its current turn (default: off, which waits for idle or done up to --ready-timeout). The composer must be empty first and the submission verified; a prompt Claude Code never accepts is taken back out and stays pending. Codex and Muse ordinary follow-ups are delivered while working by default (Muse: pasted into its empty editor, where Enter steers the running turn, proved by the new user turn; a prompt Muse never takes is taken back out and stays pending); unsupported harnesses still wait, and a --raw-slash command is always idle-gated (on send the two flags conflict)
@@ -5138,6 +5171,11 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
         .and_then(lineage_action)
         .map(|action| crate::lineage::Observation::before(&args.registry, action));
     let json_command = args.command.as_ref().and_then(json_read_command);
+    // Which agent an undelivered prompt was for, remembered before the
+    // command is taken apart, so the shared printer below can name its
+    // recipient the way a send does. The registry is already resolved
+    // here, and the record is read only if a prompt pends.
+    let undelivered = UndeliveredContext::capture(&args, environment);
     let outcome = run(args, environment);
     if let Some(observation) = lineage {
         for warning in observation.after(matches!(outcome, Ok(0))) {
@@ -5174,12 +5212,14 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
             &error,
             stop_context.as_ref(),
             &RecoveryAction::Doctor,
+            undelivered.as_ref(),
         ),
         Err(Failure::Stop(failure)) => emit_agent_failure(
             service_log,
             &failure.error,
             stop_context.as_ref(),
             &failure.recovery,
+            undelivered.as_ref(),
         ),
         Err(Failure::Usage(error)) => {
             if let Some(context) = &stop_context {
@@ -5409,16 +5449,350 @@ fn print_stop_recovery(context: &StopContext, recovery: &RecoveryAction) {
     eprintln!("Recovery command: {}", context.command(recovery));
 }
 
+/// The one agent `command` acts on, for the shared undelivered printer.
+///
+/// The Python edition's handler keys off `args.name`, so every command it
+/// shares with this one names its recipient in a pending or
+/// possibly-submitted document, a start included. This match says the
+/// same thing for Rust, exhaustively, because a new command shouldn't
+/// inherit the sparse document by silence. Rust-only commands that queue
+/// or type for one agent are in — a replace, a delegate's target, a
+/// manager grant's charter, a headless lane's turnover, compact and
+/// cancel — beside the rest of the single-agent commands, a manager
+/// revoke and a departure cancel included, since which of them can raise
+/// a typed outcome today isn't the contract worth pinning.
+///
+/// `None` is a real answer, not a gap. A relationship send's positional
+/// is prompt text and only its own arm knows who it resolved, and a
+/// manager decline's subject is the proved caller, so neither command
+/// names an agent here; a handover revives one agent and stops another;
+/// revive --all, restart --team, park, unpark, idle, restore and the
+/// services act on many agents or capture their own delivery errors,
+/// even when a batch happens to hold one name, and an org audit reads
+/// the whole registry; a hook's agent is the caller it guards, never a
+/// recipient. Those keep the sparse document, as they do in Python,
+/// where no `args.name` stands for them either.
+fn undelivered_target(command: &Commands) -> Option<&str> {
+    match command {
+        Commands::Start(value) => Some(&value.agent.name),
+        Commands::Adopt(value) => Some(&value.name),
+        Commands::Coordinator(value) => match &value.command {
+            CoordinatorCommand::Set(named) => Some(&named.name),
+            CoordinatorCommand::Show
+            | CoordinatorCommand::Clear
+            | CoordinatorCommand::RepairReports(_)
+            | CoordinatorCommand::PruneIndex(_) => None,
+        },
+        Commands::Manage(value) => Some(&value.agent.name),
+        // The roster brief goes to the target only; the names it moves
+        // get no prompt.
+        Commands::Delegate(value) => Some(&value.to),
+        Commands::Manager(value) => match &value.command {
+            // The charter queues to the granted lane alone.
+            ManagerCommand::Grant(value) => Some(&value.agent.name),
+            ManagerCommand::Revoke(named) => Some(&named.name),
+            // Decline acts on the proved caller and takes no name, so
+            // only its own arm knows who that is.
+            ManagerCommand::Decline | ManagerCommand::List => None,
+        },
+        // A batch of lanes, as idle is: one name in it doesn't make
+        // the command a single-agent one.
+        Commands::Park(_) | Commands::Unpark(_) => None,
+        Commands::Org(value) => match &value.command {
+            OrgCommand::Move(value) => value.name.as_deref(),
+            OrgCommand::Speaker(value) => match &value.command {
+                OrgSpeakerCommand::Grant(named) | OrgSpeakerCommand::Revoke(named) => {
+                    Some(&named.name)
+                }
+                OrgSpeakerCommand::List => None,
+            },
+            OrgCommand::Audit(_) => None,
+            OrgCommand::Departure(value) => match &value.command {
+                OrgDepartureCommand::Cancel(value) => Some(&value.agent.name),
+            },
+        },
+        Commands::Set(value) => Some(&value.agent.name),
+        Commands::Purpose(value) => Some(&value.agent.name),
+        Commands::Move(named)
+        | Commands::Interrupt(named)
+        | Commands::Approvals(named)
+        | Commands::Compact(named)
+        | Commands::Prompts(named)
+        | Commands::RebindSlot(named)
+        | Commands::Attach(named)
+        | Commands::Pause(named)
+        | Commands::Reset(named)
+        | Commands::Repair(named)
+        | Commands::Resume(named) => Some(&named.name),
+        Commands::Rename(value) => Some(&value.agent.name),
+        Commands::Alias(value) => match &value.command {
+            AliasCommand::Rm(named) => Some(&named.name),
+            AliasCommand::List => None,
+        },
+        Commands::Anchor(value) => Some(&value.agent.name),
+        Commands::Promote(value) => Some(&value.name),
+        Commands::Hold(value) => value.name.as_deref(),
+        Commands::Progress(value) => Some(&value.name),
+        Commands::Redact(value) => Some(&value.agent.name),
+        Commands::RetireStaleRegistration(value) => Some(&value.agent.name),
+        Commands::Stop(value) => Some(&value.agent.name),
+        // Clap keeps a name out of --all and --team, so the option alone
+        // says whether one agent stands here.
+        Commands::Revive(value) => value.name.as_deref(),
+        Commands::Restart(value) => value.name.as_deref(),
+        // The brief queues under this name; a --name rename runs after
+        // the revive, once nothing typed can still pend.
+        Commands::Replace(value) => Some(&value.name),
+        Commands::Status(value) => Some(&value.name),
+        Commands::Send(value) => {
+            if value.to_manager || value.to_children {
+                None
+            } else {
+                value.name.as_deref()
+            }
+        }
+        Commands::Drain(value) => Some(&value.agent.name),
+        Commands::Failed(value) => match &value.action {
+            FailedAction::List(named) => Some(&named.name),
+            FailedAction::Ack(value) => Some(&value.agent.name),
+        },
+        Commands::Queue(value) => match &value.action {
+            QueueAction::Retire(value) => Some(&value.agent.name),
+        },
+        Commands::Tail(value) => Some(&value.agent.name),
+        Commands::Console(value) => Some(&value.agent.name),
+        Commands::History(value) => {
+            if value.session.is_some() {
+                None
+            } else {
+                value.name.as_deref()
+            }
+        }
+        Commands::Turnover(value) => Some(&value.agent.name),
+        Commands::RunHeadless(value) => Some(&value.agent.name),
+        Commands::SetEffort(value) => Some(&value.agent.name),
+        Commands::SetModel(value) => Some(&value.agent.name),
+        Commands::Approve(value) | Commands::Deny(value) => Some(&value.agent.name),
+        Commands::Takeover(value) => Some(&value.agent.name),
+        Commands::Handback(value) => Some(&value.agent.name),
+        Commands::TakeoverHold(value) => Some(&value.agent.name),
+        Commands::Cancel(value) => Some(&value.agent.name),
+        Commands::Receipt(value) => Some(&value.agent.name),
+        Commands::Answer(value) => Some(&value.agent.name),
+        Commands::Read(value) => Some(&value.agent.name),
+        Commands::Wait(value) => Some(&value.agent.name),
+        Commands::Goal(value) => Some(&value.agent.name),
+        Commands::BindSession(value) => Some(&value.agent.name),
+        Commands::BindProfile(value) => Some(&value.agent.name),
+        Commands::AttachSelf(value) => Some(&value.agent.name),
+        Commands::Migrate(value) => Some(&value.agent.name),
+        Commands::Capabilities(_)
+        | Commands::Profiles(_)
+        | Commands::Skill(_)
+        | Commands::Tree(_)
+        | Commands::Restore(_)
+        | Commands::RestoreTeams(_)
+        | Commands::Team(_)
+        | Commands::Recovery(_)
+        | Commands::StartRecovery(_)
+        | Commands::InstallUnits(_)
+        | Commands::Services(_)
+        | Commands::Watch(_)
+        | Commands::Tabs(_)
+        | Commands::WatchAgents(_)
+        | Commands::Health(_)
+        | Commands::Requests(_)
+        | Commands::Doctor(_)
+        | Commands::MigrateLayout(_)
+        | Commands::KillPid(_)
+        | Commands::Shutdown(_)
+        | Commands::List(_)
+        | Commands::Idle(_)
+        | Commands::Pacing(_)
+        | Commands::Handover(_)
+        | Commands::HeadlessMuseExecRelay(_)
+        | Commands::HeadlessCodexExecRelay(_)
+        | Commands::LeanHook(_)
+        | Commands::CommandGuardHook(_)
+        | Commands::CodexGoal(_)
+        | Commands::Mcp
+        | Commands::Chat(_)
+        | Commands::Inbox(_)
+        | Commands::Orientation
+        | Commands::Quickstart
+        | Commands::Userguide => None,
+    }
+}
+
+/// Which terminal backend one invocation runs on, and whether an operator
+/// selected it. Lifecycle runs on tmux only when an operator selected it
+/// (flag, environment, or the registry's profile config): when detection
+/// merely found no Herdr, the Herdr client reports its usual not-found
+/// error, exactly as before backends were selectable. A start `--backend`
+/// is also an operator selection for that start. The command and the
+/// shared undelivered printer both ask here, because the printer reads
+/// the record through a manager of its own and a record won't load
+/// through the other backend's client.
+fn selected_backend(
+    term_backend: Option<&str>,
+    environment: &dyn Fn(&str) -> Option<String>,
+    registry: &Path,
+    herdr_bin: &Path,
+    tmux_bin: &Path,
+    start: Option<&str>,
+) -> std::result::Result<(term_backend::BackendKind, bool), AgentError> {
+    let (selected, explicit) =
+        crate::term::select_backend(term_backend, environment, registry, herdr_bin, tmux_bin)
+            .map_err(AgentError::from)?;
+    // The flag's value parser admits only these two spellings.
+    match start {
+        Some(backend) if !explicit => Ok((
+            if backend == "tmux" {
+                term_backend::BackendKind::Tmux
+            } else {
+                term_backend::BackendKind::Herdr
+            },
+            true,
+        )),
+        _ => Ok((selected, explicit)),
+    }
+}
+
+/// The client `tmux` selects, as the command and the shared printer both
+/// want it.
+fn managed_client(
+    tmux: bool,
+    herdr_bin: &Path,
+    tmux_bin: &Path,
+    tmux_socket: Option<&str>,
+) -> std::result::Result<Box<dyn crate::subagents::ManagedApi>, AgentError> {
+    Ok(if tmux {
+        Box::new(term_backend::TmuxBackend::new(
+            tmux_bin.to_path_buf(),
+            tmux_socket.map(str::to_owned),
+        ))
+    } else {
+        Box::new(HerdrClient::with_executable("direct", herdr_bin).map_err(AgentError::from)?)
+    })
+}
+
+/// What the shared undelivered printer needs to name a prompt's
+/// recipient, captured before `run` takes the command apart. The record
+/// itself is read at print time, not here: a start creates it, and a pane
+/// it names at the end is the one a receipt should point at.
+struct UndeliveredContext {
+    target: String,
+    registry: PathBuf,
+    herdr_bin: PathBuf,
+    term_backend: Option<String>,
+    tmux_bin: PathBuf,
+    tmux_socket: Option<String>,
+    start_backend: Option<String>,
+    backend_env: Option<String>,
+}
+
+impl UndeliveredContext {
+    fn capture(args: &Cli, environment: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        let command = args.command.as_ref()?;
+        Some(Self {
+            target: undelivered_target(command)?.to_owned(),
+            registry: args.registry.clone(),
+            herdr_bin: args.herdr_bin.clone(),
+            term_backend: args.term_backend.clone(),
+            tmux_bin: args.tmux_bin.clone(),
+            tmux_socket: args.tmux_socket.clone(),
+            start_backend: match command {
+                Commands::Start(start) => start.backend.clone(),
+                _ => None,
+            },
+            backend_env: environment(crate::term::BACKEND_ENV),
+        })
+    }
+
+    /// Name this context's agent in `document`, through the send's own
+    /// reader where a manager stands and with the typed name and nulls
+    /// where none does. Python catches every failure of its record load
+    /// the same way, so a registry that can't be read still leaves a
+    /// receipt command rather than a document nobody can follow.
+    fn name_recipient(&self, document: &mut Value) {
+        let environment = |name: &str| {
+            (name == crate::term::BACKEND_ENV)
+                .then(|| self.backend_env.clone())
+                .flatten()
+        };
+        let manager = selected_backend(
+            self.term_backend.as_deref(),
+            &environment,
+            &self.registry,
+            &self.herdr_bin,
+            &self.tmux_bin,
+            self.start_backend.as_deref(),
+        )
+        .and_then(|(selected, explicit)| {
+            managed_client(
+                explicit && selected == term_backend::BackendKind::Tmux,
+                &self.herdr_bin,
+                &self.tmux_bin,
+                self.tmux_socket.as_deref(),
+            )
+        });
+        match manager {
+            Ok(client) => match ManagedAgents::new(&*client, &self.registry) {
+                Ok(manager) => name_recipient(&manager, &self.target, document),
+                Err(_) => name_recipient_fields(document, &self.target, None, None),
+            },
+            Err(_) => name_recipient_fields(document, &self.target, None, None),
+        }
+    }
+}
+
+/// The one undelivered-prompt document (#2874), before its recipient is
+/// named. A send and the shared printer both build it here, so a field
+/// can't arrive in one and not the other.
+fn undelivered_document(error: &AgentError) -> Option<Value> {
+    let message = error.undelivered()?;
+    Some(json!({
+        "outcome": error.outcome().map(QueueOutcome::as_str),
+        "message_id": message.message_id,
+        "artifact": message.artifact,
+        "error": error.to_string(),
+        "safe_to_retry": error.safe_to_retry(),
+        "still_queued": error.still_queued(),
+        "resend": error.resend(),
+    }))
+}
+
+/// [`undelivered_document`] with its recipient named where one agent
+/// stands. A start's pending brief therefore names its recipient
+/// exactly as a send's does (owner 358 review), and so does every other
+/// single-agent command that reaches the shared printer. An outcome
+/// with no message id — a drain that waited out another operation's
+/// lock — has no prompt to follow, so it keeps the sparse document, as
+/// Python keeps it.
+fn finished_undelivered(
+    error: &AgentError,
+    undelivered: Option<&UndeliveredContext>,
+) -> Option<Value> {
+    let mut document = undelivered_document(error)?;
+    if let Some(context) = undelivered.filter(|_| {
+        error
+            .undelivered()
+            .is_some_and(|message| !message.message_id.is_empty())
+    }) {
+        context.name_recipient(&mut document);
+    }
+    Some(document)
+}
+
 fn emit_agent_failure(
     service_log: bool,
     error: &AgentError,
     stop_context: Option<&StopContext>,
     recovery: &RecoveryAction,
+    undelivered: Option<&UndeliveredContext>,
 ) -> i32 {
-    if let Some(message) = error.undelivered() {
-        if let Err(output) = write_json(
-            &json!({"outcome": error.outcome().map(QueueOutcome::as_str), "message_id": message.message_id, "artifact": message.artifact, "error": error.to_string(), "safe_to_retry": error.safe_to_retry(), "still_queued": error.still_queued(), "resend": error.resend()}),
-        ) {
+    if let Some(document) = finished_undelivered(error, undelivered) {
+        if let Err(output) = write_json(&document) {
             print_failure(service_log, format_args!("{output}"));
             if let Some(context) = stop_context {
                 print_stop_recovery(context, recovery);
@@ -8897,48 +9271,29 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         }
         _ => {}
     }
-    let (selected_backend, backend_explicit) = crate::term::select_backend(
+    let (selected_backend, backend_explicit) = selected_backend(
         args.term_backend.as_deref(),
         environment,
         &args.registry,
         &args.herdr_bin,
         &args.tmux_bin,
-    )
-    .map_err(AgentError::from)?;
-    // Lifecycle runs on tmux only when an operator selected it (flag,
-    // environment, or the registry's profile config). When detection
-    // merely found no Herdr, fall through so the Herdr client reports its
-    // usual not-found error, exactly as before backends were selectable.
-    // A start `--backend` is also an operator selection for that start.
-    let start_backend = match &command {
-        // The flag's value parser admits only these two spellings.
-        Commands::Start(start) => start.backend.as_deref().map(|backend| {
-            if backend == "tmux" {
-                term_backend::BackendKind::Tmux
-            } else {
-                term_backend::BackendKind::Herdr
-            }
-        }),
-        _ => None,
-    };
-    let (selected_backend, backend_explicit) = match start_backend {
-        Some(kind) if !backend_explicit => (kind, true),
-        _ => (selected_backend, backend_explicit),
-    };
+        match &command {
+            Commands::Start(start) => start.backend.as_deref(),
+            _ => None,
+        },
+    )?;
     let tmux = backend_explicit && selected_backend == term_backend::BackendKind::Tmux;
     // The Herdr socket that moves coordinator/liaison tabs to their canonical index (#2950).
     let tab_socket = (!tmux)
         .then(|| crate::tab_order::socket_for(&args.herdr_bin))
         .flatten();
     let tab_socket = tab_socket.as_deref();
-    let client: Box<dyn crate::subagents::ManagedApi> = if tmux {
-        Box::new(term_backend::TmuxBackend::new(
-            args.tmux_bin.clone(),
-            args.tmux_socket.clone(),
-        ))
-    } else {
-        Box::new(HerdrClient::with_executable("direct", &args.herdr_bin).map_err(AgentError::from)?)
-    };
+    let client: Box<dyn crate::subagents::ManagedApi> = managed_client(
+        tmux,
+        &args.herdr_bin,
+        &args.tmux_bin,
+        args.tmux_socket.as_deref(),
+    )?;
     let client: &dyn crate::subagents::ManagedApi = &*client;
     let from_environment = CloudTools::from_environment(environment);
     let manager = ManagedAgents::new(client, &args.registry)?.with_cloud_tools(CloudTools {
@@ -10035,7 +10390,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     "--handoff-file is empty; omit it to discard the old conversation".to_owned(),
                 ));
             }
-            // No size check here: brief+handoff isn't the text that queues.
+            // No subset size check here: brief+handoff isn't the text that queues.
             // fresh_in_place composes the whole first prompt (header,
             // preamble, orientation, headings, trimmed handoff) and applies
             // the exact enqueue refusal plus the collapsed-paste warning to
@@ -10088,6 +10443,15 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 expected_token: value.expected_token.clone(),
                 message_id: value.message_id.clone(),
             };
+            // The composed bytes live in the manager, but their
+            // size refusal is still the caller's usage error, as an
+            // oversized send's is. A standing journal answers none
+            // there, since its brief is state the rerun must name.
+            if let Some(refusal) =
+                manager.replace_prompt_usage_refusal(&value.name, &options, value.dry_run)
+            {
+                return Err(Failure::Usage(refusal));
+            }
             if value.dry_run {
                 manager.replace_plan(&value.name, &options)?
             } else {
@@ -10579,16 +10943,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         // A send that did not end delivered still names its recipient and how to
                         // follow it (#2874 agentctl-send-pending-no-recipient).
                         Err(Failure::Agent(error)) if error.undelivered().is_some() => {
-                            let message = error.undelivered().expect("checked undelivered");
-                            let mut document = json!({
-                                "outcome": error.outcome().map(QueueOutcome::as_str),
-                                "message_id": message.message_id,
-                                "artifact": message.artifact,
-                                "error": error.to_string(),
-                                "safe_to_retry": error.safe_to_retry(),
-                                "still_queued": error.still_queued(),
-                                "resend": error.resend(),
-                            });
+                            let mut document =
+                                undelivered_document(&error).expect("checked undelivered");
                             name_recipient(&manager, target, &mut document);
                             write_json(&document).map_err(Failure::Output)?;
                             return Ok(error.exit_code());
@@ -13716,6 +14072,227 @@ mod tests {
         assert!(!tail_record_is_headless(&directory));
         std::fs::remove_dir_all(&directory).unwrap();
         assert!(!tail_record_is_headless(&directory));
+    }
+
+    #[test]
+    fn an_undelivered_prompt_names_the_one_agent_its_command_acted_on() {
+        // Owner 358 review: Python's handler keys off `args.name`, so a
+        // pending slash start carried agent, pane, receipt and
+        // recipient there while Rust printed the sparse send outcome.
+        // The match is exhaustive; this pins the answers a reader would
+        // argue about, typing commands and refusals alike.
+        let target = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args.iter().copied()).unwrap();
+            undelivered_target(cli.command.as_ref().unwrap()).map(str::to_owned)
+        };
+        for args in [
+            vec![
+                "agentctl", "start", "worker", "--cwd", ".", "--brief", "/compact",
+            ],
+            vec!["agentctl", "start", "worker", "--mode", "headless"],
+            vec!["agentctl", "send", "worker", "one more thing"],
+            vec!["agentctl", "goal", "worker", "finish it"],
+            vec!["agentctl", "replace", "worker", "the new task"],
+            vec![
+                "agentctl",
+                "replace",
+                "worker",
+                "--name",
+                "renamed",
+                "the new task",
+            ],
+            vec!["agentctl", "revive", "worker"],
+            vec!["agentctl", "restart", "worker"],
+            vec!["agentctl", "drain", "worker"],
+            vec!["agentctl", "compact", "worker"],
+            vec!["agentctl", "turnover", "worker"],
+            vec!["agentctl", "cancel", "worker", "brief-1"],
+            vec!["agentctl", "answer", "worker", "--option", "1"],
+            vec!["agentctl", "stop", "worker"],
+            vec![
+                "agentctl",
+                "delegate",
+                "--to",
+                "worker",
+                "lane-a",
+                "--brief-file",
+                "b.md",
+            ],
+            // The charter's recipient, and the single-agent org verbs.
+            vec!["agentctl", "manager", "grant", "worker"],
+            vec!["agentctl", "manager", "revoke", "worker"],
+            vec!["agentctl", "org", "departure", "cancel", "worker"],
+        ] {
+            assert_eq!(target(&args).as_deref(), Some("worker"), "{args:?}");
+        }
+        for args in [
+            // The positional is prompt text here, and only the send arm
+            // knows who a relationship resolved to.
+            vec!["agentctl", "send", "--to-manager", "the gate is green"],
+            vec!["agentctl", "send", "--to-children", "the gate is green"],
+            vec!["agentctl", "revive", "--all"],
+            vec!["agentctl", "restart", "--team"],
+            vec!["agentctl", "handover", "old-lead", "new-lead"],
+            vec!["agentctl", "restore"],
+            vec!["agentctl", "watch-agents"],
+            vec!["agentctl", "idle", "--agent", "worker", "--agent", "lane-a"],
+            // A batch holding one name is still a batch, decline names
+            // nobody but its proved caller, and the audit reads all of it.
+            vec![
+                "agentctl",
+                "park",
+                "worker",
+                "--reason",
+                "finished",
+                "--review-in",
+                "2",
+            ],
+            vec!["agentctl", "unpark", "worker"],
+            vec!["agentctl", "manager", "decline"],
+            vec!["agentctl", "manager", "list"],
+            vec!["agentctl", "org", "audit"],
+            vec!["agentctl", "lean-hook", "--agent", "lead"],
+        ] {
+            assert_eq!(target(&args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_pending_start_prints_the_recipient_fields_a_send_does() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-undelivered-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = root.join("registry");
+        let private = |path: &Path| {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let write = |path: &Path, document: &Value| {
+            std::fs::write(path, serde_json::to_string(document).unwrap()).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let record = |backend: &str| {
+            json!({
+                "name": "worker", "token": "token-1", "harness": "codex",
+                "cwd": root.display().to_string(), "created_at": 1.0, "schema": 1,
+                "lifecycle": "running", "backend": backend,
+                "workspace_id": "w1", "tab_id": "w1:t1", "pane_id": "w1:p1",
+                "session_agent": null, "session_value": null, "model": null,
+                "resume": null, "arguments": [], "error": null, "goal": null,
+                "goal_delivery": null, "goal_session_id": null,
+                "goal_command": null, "goal_message_id": null,
+            })
+        };
+        private(&registry.join("agents/worker"));
+        private(&registry);
+        private(&registry.join("agents"));
+        let pending = |message_id: &str| {
+            AgentError::Pending(agent::UndeliveredMessage {
+                message: "the pane is working".to_owned(),
+                message_id: message_id.to_owned(),
+                artifact: registry.join("agents/worker/queue/inbox/brief-1.json"),
+                still_queued: true,
+                blocked_id: None,
+            })
+        };
+        let finished = |args: &[&str], error: &AgentError| {
+            let mut line = vec![
+                "agentctl".to_owned(),
+                "--registry".to_owned(),
+                registry.display().to_string(),
+            ];
+            line.extend(args.iter().map(|arg| (*arg).to_owned()));
+            let cli = Cli::try_parse_from(line).unwrap();
+            let context = UndeliveredContext::capture(&cli, &|_| None);
+            finished_undelivered(error, context.as_ref()).unwrap()
+        };
+
+        // The start the cross differential caught, with the record the
+        // start created standing where the printer reads it.
+        write(&registry.join("agents/worker/agent.json"), &record("herdr"));
+        let document = finished(
+            &[
+                "--term-backend",
+                "herdr",
+                "start",
+                "worker",
+                "--cwd",
+                ".",
+                "--brief",
+                "/compact",
+            ],
+            &pending("brief-1"),
+        );
+        assert_eq!(document["agent"], "worker", "{document}");
+        assert_eq!(document["pane"], "w1:p1", "{document}");
+        assert_eq!(
+            document["receipt"], "agentctl receipt worker brief-1",
+            "{document}"
+        );
+        assert_eq!(
+            document["recipient"],
+            json!({"agent": "worker", "pane": "w1:p1",
+                   "token": agent::token_marker("token-1")}),
+            "{document}"
+        );
+        assert_eq!(document["outcome"], "pending");
+        assert_eq!(document["still_queued"], true);
+
+        // A tmux start's record won't load through a Herdr client, so
+        // this only answers where the printer shares the command's
+        // backend selection rather than guessing one of its own.
+        write(&registry.join("agents/worker/agent.json"), &record("tmux"));
+        let document = finished(
+            &[
+                "start",
+                "worker",
+                "--cwd",
+                ".",
+                "--backend",
+                "tmux",
+                "--brief",
+                "/compact",
+            ],
+            &pending("brief-1"),
+        );
+        assert_eq!(document["pane"], "w1:p1", "{document}");
+        assert_eq!(
+            document["recipient"]["token"],
+            agent::token_marker("token-1")
+        );
+
+        // No message id, no prompt to follow: a drain that waited out
+        // another operation's lock keeps the sparse document, exactly
+        // as the Python handler keeps it.
+        let document = finished(&["--term-backend", "tmux", "drain", "worker"], &pending(""));
+        assert!(document.get("agent").is_none(), "{document}");
+        assert!(document.get("receipt").is_none(), "{document}");
+        assert!(document.get("recipient").is_none(), "{document}");
+
+        // A record that won't answer still leaves a receipt command,
+        // with the typed name and nulls where the pane and generation
+        // would stand.
+        std::fs::remove_dir_all(registry.join("agents/worker")).unwrap();
+        let document = finished(
+            &["--term-backend", "herdr", "goal", "worker", "finish it"],
+            &pending("goal-1"),
+        );
+        assert_eq!(document["agent"], "worker", "{document}");
+        assert!(document.get("pane").is_none(), "{document}");
+        assert_eq!(document["receipt"], "agentctl receipt worker goal-1");
+        assert_eq!(
+            document["recipient"],
+            json!({"agent": "worker", "pane": null, "token": null}),
+            "{document}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

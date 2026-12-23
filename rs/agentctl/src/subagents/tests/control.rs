@@ -2851,6 +2851,25 @@ fn a_near_limit_start_refuses_before_the_name_is_taken() {
             "{label}: the name is still free"
         );
     }
+    // A whitespace-only brief refuses on its own bytes, because an
+    // orientation above it isn't blank.
+    let fixture = Fixture::new();
+    let error = fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                brief: Some("  \n\t\u{2028} ".to_owned()),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("empty or blank"), "{error}");
+    assert!(!fixture.root.join("registry/agents/worker").exists());
 }
 
 #[test]

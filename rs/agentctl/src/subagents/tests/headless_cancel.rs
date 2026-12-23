@@ -324,3 +324,188 @@ fn headless_cancel_refuses_cloud_turn_runner_and_unknown_names() {
     );
     assert!(!queue.exists(), "a turn-runner refusal creates no queue");
 }
+
+#[test]
+fn a_headless_receipt_names_the_order_holding_it() {
+    // Owner 358 review: phase alone could never say `held`, so a
+    // teaching waiting on its slash and everything behind an
+    // ambiguous in-flight barrier read as ordinary backlog.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    let queue = manager.queue("lead").unwrap();
+    let item = |directory: &str, id: &str, text: &str, order: Value| {
+        let mut document = json!({
+            "id": id, "text": text, "queued_at": 1_700_000_000.0,
+            "delivery_attempts": 0,
+        });
+        if !order.is_null() {
+            document["delivery_order"] = order;
+        }
+        agent::atomic_json(&queue.join(directory).join(format!("{id}.json")), &document).unwrap();
+    };
+    item("inbox", "brief-1", "/compact", Value::Null);
+    item(
+        "inbox",
+        "teach-1",
+        "the teaching",
+        json!({"kind": "after", "id": "brief-1"}),
+    );
+    let (receipt, code) = manager.receipt("lead", "teach-1").unwrap();
+    assert_eq!(code, agent::RECEIPT_IN_TRANSIT, "{receipt}");
+    assert_eq!(receipt["state"], "held", "{receipt}");
+    assert!(
+        receipt["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("brief-1"),
+        "{receipt}"
+    );
+    assert!(receipt["deadline"].is_null(), "{receipt}");
+    assert!(receipt["queued_at"].is_number(), "{receipt}");
+    assert!(
+        receipt["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("wrapper delivers it"),
+        "{receipt}"
+    );
+    // Ordinary pending work beside it keeps its deadline and wording.
+    let (receipt, _) = manager.receipt("lead", "brief-1").unwrap();
+    assert_eq!(receipt["state"], "pending", "{receipt}");
+    assert!(receipt["deadline"].is_number(), "{receipt}");
+
+    // An in-flight barrier holds everything pending, and its own
+    // receipt names the recovery that quarantines an unproven one.
+    item(
+        "inflight",
+        "barrier-1",
+        "fresh teaching",
+        json!({"kind": "barrier", "sequence": 0}),
+    );
+    let (receipt, _) = manager.receipt("lead", "brief-1").unwrap();
+    assert_eq!(receipt["state"], "held", "{receipt}");
+    assert!(
+        receipt["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("barrier-1"),
+        "{receipt}"
+    );
+    let (receipt, code) = manager.receipt("lead", "barrier-1").unwrap();
+    assert_eq!(code, agent::RECEIPT_IN_TRANSIT, "{receipt}");
+    assert_eq!(receipt["state"], "inflight", "{receipt}");
+    assert!(
+        receipt["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("wrapper-start recovery quarantines it"),
+        "{receipt}"
+    );
+    // A settled item keeps the journal wording, with no pane proof
+    // the wrapper never recorded.
+    item("processed", "done-1", "finished work", Value::Null);
+    let (receipt, code) = manager.receipt("lead", "done-1").unwrap();
+    assert_eq!(code, 0, "{receipt}");
+    assert_eq!(receipt["resend"], "no: it was delivered", "{receipt}");
+    assert!(receipt.get("proof").is_none(), "{receipt}");
+}
+
+#[test]
+fn a_blank_headless_brief_refuses_before_the_record() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let error = manager
+        .start_headless(
+            "blank",
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                brief: Some("  \n\t\u{2028} ".to_owned()),
+                ..HeadlessStart::default()
+            },
+        )
+        .expect_err("a blank brief is no brief");
+    assert!(error.to_string().contains("blank"), "{error}");
+    assert!(!fixture.root.join("registry/agents/blank").exists());
+}
+
+#[test]
+fn a_headless_failed_barrier_receipt_names_the_hold_and_the_cancel() {
+    // The wrapper's queue stays held behind a filed barrier, and
+    // there's no headless same-id recheck to offer, so the receipt
+    // has to name the Rust cancel verb. An ack doesn't change any
+    // of that: its dated archive isn't a phase, and the barrier
+    // there used to read as unknown.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    let queue = manager.queue("lead").unwrap();
+    agent::atomic_json(
+        &queue.join("inbox/old-1.json"),
+        &json!({"id": "old-1", "text": "carried work",
+                "queued_at": agent_queue::queue::unix_seconds() - 10.0,
+                "delivery_attempts": 0}),
+    )
+    .unwrap();
+    agent::create_private_directory(&queue.join("failed"), "test queue", true, false).unwrap();
+    agent::atomic_json(
+        &queue.join("failed/teach-1.json"),
+        &json!({"id": "teach-1", "text": "the teaching",
+                "queued_at": agent_queue::queue::unix_seconds() - 3600.0,
+                "delivery_attempts": 3,
+                "delivery_error": "the wrapper couldn't prove it",
+                "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    )
+    .unwrap();
+    let check = |label: &str| {
+        let (receipt, code) = manager.receipt("lead", "teach-1").unwrap();
+        assert_eq!(code, agent::RECEIPT_FAILED, "{label}: {receipt}");
+        assert_eq!(receipt["state"], "failed", "{label}: {receipt}");
+        let resend = receipt["resend"].as_str().unwrap_or_default();
+        assert!(
+            resend.contains("this barrier keeps holding its queue"),
+            "{label}: {receipt}"
+        );
+        assert!(
+            resend.contains("cancels it with the Rust edition's cancel verb"),
+            "{label}: {receipt}"
+        );
+        let (held, _) = manager.receipt("lead", "old-1").unwrap();
+        assert_eq!(held["state"], "held", "{label}: {held}");
+        assert!(
+            held["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("teach-1"),
+            "{label}: {held}"
+        );
+    };
+    check("failed");
+    // Acknowledging the digest moves the filing and releases nothing.
+    let archive = queue.join("failed-archive-2026-12-16");
+    agent::create_private_directory(&archive, "test queue", true, false).unwrap();
+    fs::rename(
+        queue.join("failed/teach-1.json"),
+        archive.join("teach-1.json"),
+    )
+    .unwrap();
+    check("acknowledged");
+    // The cancel the receipt promised is the one that ends the hold,
+    // and the receipt stops claiming it afterwards.
+    manager
+        .cancel_message("lead", "teach-1", "the operator set it aside")
+        .unwrap();
+    let (receipt, code) = manager.receipt("lead", "teach-1").unwrap();
+    assert_eq!(code, agent::RECEIPT_FAILED, "{receipt}");
+    assert_eq!(receipt["state"], "failed", "{receipt}");
+    assert!(
+        !receipt["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("keeps holding"),
+        "{receipt}"
+    );
+    let (free, _) = manager.receipt("lead", "old-1").unwrap();
+    assert_eq!(free["state"], "pending", "{free}");
+}

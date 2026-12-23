@@ -24,7 +24,8 @@
       "description": "A delivery order a drainer enforces, however the item arrived.\n\nTimestamps cannot express either case. A fresh conversation's teaching\nis queued after the work carried over beside it was, so queue order\ntypes it last, and the carried items name nothing that could hold them.\nA slash brief's teaching names the brief, but ordinary work may pass a\nheld slash, so the teaching needs a dependency of its own rather than a\nplace in line. The gate therefore lives in the drain, rechecked at\nclaim time; this crate only defines and validates the field.",
       "oneOf": [
         {
-          "description": "While any barrier is pending or inflight, only the lowest-sequence\nbarrier may type (ties in queue order) and everything else is held,\nowner and urgent work included.",
+          "additionalProperties": false,
+          "description": "An in-flight barrier holds everything. Otherwise pending and\nfailed barriers rank together by sequence (ties in queue order, a\nmalformed order ahead of every valid one), so only a pending head\nmay type, a pending sequence 0 still goes before a failed\nsequence 1, and nothing types behind a failed head. Everything\nelse is held, owner and urgent work included. A barrier filed\nfailed isn't settled: it keeps holding until transcript proof\nreclassifies it delivered, a same-id resend proves it never\narrived, or an operator cancels it, because a filing that\nreleased the queue would type the backlog into a conversation\nnobody taught.",
           "properties": {
             "kind": {
               "const": "barrier",
@@ -33,6 +34,7 @@
             "sequence": {
               "description": "Barriers type in this order: a revive's orientation is 0 and\nits auto-fresh notice is 1.",
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             }
@@ -44,10 +46,12 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Held only while the named item is pending or inflight. A processed,\nfailed, cancelled, expired, superseded or missing dependency all\nrelease it, because teaching a fresh lane beats wedging it; a\nbarrier holds it like anything else.",
           "properties": {
             "id": {
               "description": "The message identifier that must settle first.",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$",
               "type": "string"
             },
             "kind": {
@@ -231,15 +235,23 @@
       ]
     },
     "delivery_order": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/DeliveryOrder"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "How a drainer must order this item against the rest of its queue:\na barrier only the lowest sequence of which may type, or a\ndependency on one named item. Writers put it on an ordinary\n`inbox/` item; a drainer older than the field ignores it."
+      "$ref": "#/$defs/DeliveryOrder",
+      "description": "How a drainer must order this item against the rest of its queue:\na barrier only the lowest sequence of which may type, or a\ndependency on one named item. Absent is absent, but `null` is a\nmalformed order a drainer files invalid, so the schema doesn't\noffer it. Writers put it on an ordinary `inbox/` item; a drainer\nolder than the field ignores it."
+    },
+    "delivery_order_release_reason": {
+      "description": "Why the operator released a failed barrier.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "delivery_order_released_at": {
+      "description": "Unix seconds when an operator cancelled a failed barrier, releasing\nthe queue it was holding. The failure and its stamps stay as filed.",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
     },
     "delivery_proof": {
       "description": "What kind of proof filed the item processed (#3160\ndelivered-transcript-proof): `harness_transcript` when the harness's\nown record names the prompt, `screen` when the composer was checked\nand the prompt left it, and `lifecycle` when the pane only reported\nworking. Absent on records older drainers wrote.",

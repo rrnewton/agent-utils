@@ -492,10 +492,20 @@ pub struct QueueItem {
     pub superseded_by: Option<String>,
     /// How a drainer must order this item against the rest of its queue:
     /// a barrier only the lowest sequence of which may type, or a
-    /// dependency on one named item. Writers put it on an ordinary
-    /// `inbox/` item; a drainer older than the field ignores it.
+    /// dependency on one named item. Absent is absent, but `null` is a
+    /// malformed order a drainer files invalid, so the schema doesn't
+    /// offer it. Writers put it on an ordinary `inbox/` item; a drainer
+    /// older than the field ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "crate::queue::DeliveryOrder")]
     pub delivery_order: Option<crate::queue::DeliveryOrder>,
+    /// Unix seconds when an operator cancelled a failed barrier, releasing
+    /// the queue it was holding. The failure and its stamps stay as filed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_order_released_at: Option<f64>,
+    /// Why the operator released a failed barrier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_order_release_reason: Option<String>,
     /// Why the item was set aside, when it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<CancelReason>,
@@ -569,6 +579,8 @@ impl QueueItem {
             supersede_key: None,
             superseded_by: None,
             delivery_order: None,
+            delivery_order_released_at: None,
+            delivery_order_release_reason: None,
             cancel_reason: None,
             cancel_detail: None,
             cancelled_at: None,
@@ -689,6 +701,7 @@ mod tests {
     fn every_format_generates_a_schema() {
         assert_eq!(generated_schemas().len(), 3);
     }
+
     #[test]
     fn every_send_kind_round_trips_under_its_kebab_name() {
         let names = [
@@ -919,5 +932,37 @@ mod tests {
             schema["properties"]["send_kind"]["anyOf"][0]["$ref"],
             "#/$defs/SendKind"
         );
+    }
+
+    #[test]
+    fn the_delivery_order_schema_is_as_strict_as_the_runtime() {
+        let schema = generated_schemas()
+            .into_iter()
+            .find(|(stem, _)| *stem == "queue-item")
+            .unwrap()
+            .1;
+        let field = &schema["properties"]["delivery_order"];
+        assert!(
+            field.get("anyOf").is_none(),
+            "null is malformed, not absent: {field}"
+        );
+        assert!(!schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("delivery_order")));
+        for variant in schema["$defs"]["DeliveryOrder"]["oneOf"]
+            .as_array()
+            .unwrap()
+        {
+            assert_eq!(variant["additionalProperties"], serde_json::json!(false));
+        }
+        let order = &schema["$defs"]["DeliveryOrder"]["oneOf"];
+        assert_eq!(
+            order[0]["properties"]["sequence"]["maximum"],
+            4294967295_u64
+        );
+        assert!(order[1]["properties"]["id"]["pattern"]
+            .as_str()
+            .is_some_and(|pattern| pattern.contains("A-Za-z0-9")));
     }
 }

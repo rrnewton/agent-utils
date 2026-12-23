@@ -12,7 +12,8 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -1595,6 +1596,393 @@ def _identity(journal: dict[str, object], prefix: str) -> tuple[int | None, int]
     return None, cast(int, journal[f"{prefix}_directory_inode"])
 
 
+#: What a result says when a replace that began under an older
+#: agentctl can't be given a barrier any more, because its brief --
+#: which carried no orientation -- has already been delivered. The
+#: Rust edition carries the same words, and the harness matrix has
+#: to say the same thing in prose.
+_LEGACY_REPLACE_ORIENTATION_GAP = (
+    "this replace began under an older agentctl whose first prompt carried no orientation, "
+    "and that brief had already been delivered when its journal was finished, so the fresh "
+    "conversation finished untaught; no barrier can be put in front of a delivered prompt, "
+    "and the lane should run `agentctl orientation` itself before its verdicts are relied on")
+
+
+def _fresh_start(journal: dict[str, object], old: AgentRecord) -> dict[str, object] | None:
+    """The fresh conversation this journal starts, when it starts one.
+
+    The journal's own ``fresh`` field decides, since only it knows
+    an auto-fresh attempt and the reason a replace suppressed the
+    generic teaching for. A journal an older build wrote has no
+    such field, and its stopped record's explicit mark answers
+    instead; only an old auto-fresh attempt stays unrecognised.
+    This edition used to keep and ignore the field, so a Rust crash
+    after publication let it delete the journal and drain the old
+    queue into an untaught conversation.
+    """
+    fresh = journal.get("fresh")
+    if isinstance(fresh, dict) and isinstance(fresh.get("session"), str) and fresh["session"]:
+        return cast(dict[str, object], fresh)
+    marker = old._unknown.get("fresh_revive")
+    if (isinstance(marker, dict) and marker.get("schema") == "agentctl-fresh-revive/v1"
+            and isinstance(marker.get("session"), str) and marker["session"]
+            and "\0" not in cast(str, marker["session"])):
+        return {"session": marker["session"], "reason": marker.get("reason") or "",
+                "brief_id": marker.get("brief_id")}
+    return None
+
+
+def _switch_journal(manager: ManagedAgents, name: str) -> dict[str, object] | None:
+    """The standing switch or replace journal for ``name``, wherever it stands."""
+    directory = manager.registry / ".restarts"
+    if not directory.is_dir():
+        return None
+    for path in sorted(directory.glob("*.json")):
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(document, dict) or "harness_switch" not in document:
+            continue
+        replace = document.get("replace")
+        if document.get("name") == name or (
+                isinstance(replace, dict) and replace.get("new_name") == name):
+            return cast(dict[str, object], document)
+    return None
+
+
+def _brief_carries_orientation(prompt: str) -> bool:
+    """Whether a journalled first prompt carries the orientation.
+
+    The composition puts it before the handoff and task headings,
+    and an older build went straight from the preamble to a
+    heading, so the head's closing line decides. The brief's own
+    text sits below a heading and can't fake it.
+    """
+    return prompt.split("\n\n## ", 1)[0].endswith("Run agentctl orientation to read this again.")
+
+
+def _standing_item(queue: Path, identifier: str) -> tuple[str, dict[str, object], Path] | None:
+    """Where one queue id stands, with its document and path.
+
+    An acknowledged failure lives in a dated archive the phase scan
+    doesn't read, but the receipt finds it, and treating it as
+    absent would queue a second copy of a prompt an operator has
+    already judged.
+    """
+    if agent._MESSAGE_ID.fullmatch(identifier) is None:
+        return None
+    found = agent._phase_paths(str(queue), identifier) if queue.is_dir() else []
+    if found:
+        state, path = found[0]
+        try:
+            return state, agent._load(path), Path(path)
+        except Exception:
+            return None
+    try:
+        receipt, _code = agent.receipt_document(str(queue), identifier)
+    except Exception:
+        return None
+    record = receipt.get("record")
+    if receipt.get("state") != "failed" or not isinstance(record, str):
+        return None
+    try:
+        return "failed", agent._load(record), Path(record)
+    except Exception:
+        return None
+
+
+def _item_matches(document: dict[str, object], identifier: str, prompt: str) -> bool:
+    """Whether a standing item is the prompt this journal names."""
+    original = document.get("raw_text") or document.get("text")
+    return original in (prompt, agent._shown_text(prompt, identifier))
+
+
+def _judge_standing_brief(item: tuple[str, dict[str, object], Path], identifier: str,
+                          prompt: str) -> None:
+    state, document, _path = item
+    if not _item_matches(document, identifier, prompt):
+        raise AgentDeliveryError(
+            f"message id {identifier} already holds a different prompt ({state}), not this "
+            "replace's journalled brief; nothing new was queued, and the replace journal "
+            "stands until that id is dealt with by hand")
+    order, problem = agent._parsed_delivery_order(document)
+    if problem is not None or isinstance(order, agent.DeliveryAfter):
+        why = problem or f"it waits after {cast(agent.DeliveryAfter, order).id} instead of carrying a barrier"
+        raise AgentDeliveryError(
+            f"the replace brief ({identifier}) carries a delivery order this journal can't "
+            f"honour: {why}; the replace journal stands until that item is dealt with by hand")
+
+
+@contextmanager
+def _delivery_lock(queue: Path) -> Iterator[None]:
+    """One queue's delivery lock, as the internal queueing takes it."""
+    agent._prepare(str(queue))
+    identity = agent._queue_directory_identity(str(queue))
+    lock_path = str(queue / ".delivery.lock")
+    descriptor = agent._open_private_lock(lock_path, "queue delivery lock")
+    took = False
+    try:
+        took = agent._acquire_flock(descriptor)
+        agent._verify_queue_lock(str(queue), identity, lock_path, descriptor, "queue delivery lock")
+        yield
+    finally:
+        agent._release_flock(descriptor, took)
+        os.close(descriptor)
+
+
+def _ordered_document(document: dict[str, object], sequence: int) -> dict[str, object]:
+    ordered = dict(document)
+    ordered[agent.DELIVERY_ORDER] = {"kind": "barrier", "sequence": sequence}
+    for key in ("not_after", "pacing_tier", "pacing_reason", "pacing_owed_since",
+                "pacing_entry_count"):
+        ordered.pop(key, None)
+    return ordered
+
+
+def _stamp_barrier(queue: Path, identifier: str, sequence: int) -> None:
+    """Put one standing prompt on a barrier in place, under the delivery lock.
+
+    Pending and failed items take the stamp, an acknowledged
+    archive copy included, because a brief an older build queued
+    as an ordinary prompt still has to type first and the gate
+    ranks a failed barrier wherever it sits. A
+    delivered or cancelled prompt keeps its document whole, and an
+    item in ``inbox.v2/`` moves to ``inbox/``, where both editions
+    can see its order.
+    """
+    with _delivery_lock(queue):
+        item = _standing_item(queue, identifier)
+        if item is None:
+            return
+        state, document, path = item
+        if state not in ("pending", "failed"):
+            return
+        ordered = _ordered_document(document, sequence)
+        if path.parent.name == "inbox.v2":
+            agent._atomic_json(str(queue / "inbox" / path.name), ordered)
+            path.unlink()
+        elif ordered != document:
+            agent._atomic_json(str(path), ordered)
+
+
+def _barrier_holds(queue: Path, identifier: str) -> bool:
+    """Whether ``identifier``'s barrier still holds ``queue``.
+
+    Pending or in flight counts, and so does a failed filing
+    without an operator's release. A cancelled or released copy
+    doesn't, whatever a note would like to promise.
+    """
+    item = _standing_item(queue, identifier)
+    if item is None:
+        return False
+    if item[0] in ("pending", "inflight"):
+        return True
+    return item[0] == "failed" and any(
+        barrier.id == identifier for barrier in agent._holding_failed_barriers(str(queue)))
+
+
+def _orientation_text(
+        manager: ManagedAgents, record: AgentRecord, taught_name: str) -> str:
+    from agentctl import orientation
+
+    documents = manager._orientation_documents()
+    return orientation.render(
+        taught_name, manager._orientation_manager(taught_name, documents)
+        if taught_name in documents else manager._orientation_manager(record.name, documents),
+        manager._orientation_markers())
+
+
+def _queue_orientation_barrier(
+        manager: ManagedAgents, record: AgentRecord, queue: Path, session: str,
+        taught_name: str) -> str:
+    """Queue the orientation as the first barrier, or order the standing copy.
+
+    The id comes from the fresh session alone, in the Rust
+    edition's spelling, so every caller that finishes the journal
+    finds the same teaching.
+    """
+    identifier = f"orientation-{hashlib.sha256(session.encode()).hexdigest()[:16]}"
+    if _standing_item(queue, identifier) is None:
+        text = _orientation_text(manager, record, taught_name)
+        agent.queue_internal_items(
+            str(queue), manager._target(record),
+            (agent.InternalQueueItem(identifier, text,
+                                     send_kind="orientation",
+                                     delivery_order=agent.DeliveryBarrier(0),
+                                     no_derived_sender=True),),
+            recipient_agent=record.name, recipient_token=record.token)
+    else:
+        _stamp_barrier(queue, identifier, 0)
+    return identifier
+
+
+def _ensure_replace_brief(
+        manager: ManagedAgents, record: AgentRecord, queue: Path, session: str, prompt: str,
+        identifier: str, taught_name: str) -> tuple[str | None, str | None]:
+    """Make sure one replace brief stands as a barrier in ``queue``.
+
+    A brief an older build composed without an orientation takes a
+    teaching barrier in front of it, unless it's already been
+    delivered, in which case the gap is named instead. A cancelled
+    or failed brief keeps its phase for its caller to judge.
+    """
+    standing = _standing_item(queue, identifier)
+    if standing is not None:
+        _judge_standing_brief(standing, identifier, prompt)
+    legacy = not _brief_carries_orientation(prompt)
+    if legacy and standing is not None and standing[0] == "delivered":
+        return None, _LEGACY_REPLACE_ORIENTATION_GAP
+    teaching = (_queue_orientation_barrier(manager, record, queue, session, taught_name)
+                if legacy else None)
+    sequence = 1 if legacy else 0
+    if standing is None:
+        agent.queue_internal_items(
+            str(queue), manager._target(record),
+            (agent.InternalQueueItem(identifier, prompt, send_kind="brief",
+                                     delivery_order=agent.DeliveryBarrier(sequence)),),
+            recipient_agent=record.name, recipient_token=record.token)
+    else:
+        _stamp_barrier(queue, identifier, sequence)
+    return teaching, None
+
+
+def _rejudge_orientation(queue: Path, orientation: dict[str, object], paused: bool) -> None:
+    """Rejudge a reported orientation from the queue, clearing stale fields."""
+    for id_key, state_key, delivered_key, reason_key in (
+            ("message_id", "state", "delivered", "reason"),
+            ("notice_message_id", "notice_state", "notice_delivered", "notice_reason")):
+        identifier = orientation.get(id_key)
+        if not isinstance(identifier, str):
+            continue
+        orientation.pop(reason_key, None)
+        if id_key == "message_id":
+            orientation.pop("error", None)
+            orientation.pop("detail", None)
+        try:
+            receipt, _code = agent.receipt_document(str(queue), identifier)
+        except Exception:
+            receipt = {}
+        state = receipt.get("state") if isinstance(receipt.get("state"), str) else "unknown"
+        orientation[state_key] = state
+        orientation[delivered_key] = state == "delivered"
+        if state != "delivered":
+            if isinstance(receipt.get("reason"), str):
+                orientation[reason_key] = receipt["reason"]
+            if id_key == "message_id" and paused:
+                orientation["detail"] = (
+                    "queued as a barrier; the agent is paused, so it drains first "
+                    "whenever the lane resumes")
+
+
+def _finish_queue(
+        manager: ManagedAgents, journal: dict[str, object], original: AgentRecord,
+        candidate: AgentRecord, archive: Path,
+) -> tuple[dict[str, object] | None, str | None, dict[str, list[dict[str, object]]]]:
+    """Queue the teaching and carry the old queue, inside the journal.
+
+    The journal decides the teaching, never the caller and never the
+    edition. This edition plans no fresh revive of its own, but it
+    finishes Rust journals, and a published candidate skips candidate
+    verification here -- exactly where a missing-proof lane whose
+    orientation hadn't queued yet used to lose its journal and drain
+    the old queue untaught. A replace's brief carries its
+    orientation under the new name, so no generic barrier stands
+    beside it; an older build's brief takes a teaching barrier in
+    front of it unless it's already been delivered, and then the
+    gap is named. An enqueue or carry failure propagates and leaves
+    the journal standing, where the old order unlinked it first and
+    caught the carry's ``OSError`` into a result field.
+    """
+    name = candidate.name
+    queue = manager._directory(name) / "queue"
+    fresh = _fresh_start(journal, original)
+    orientation: dict[str, object] | None = None
+    gap: str | None = None
+    brief: tuple[str, int] | None = None
+    queued_brief: dict[str, object] | None = None
+    if fresh is not None:
+        session = cast(str, fresh["session"])
+        if fresh.get("reason") == "replace":
+            switch = _switch_journal(manager, name)
+            replace = switch.get("replace") if switch is not None else None
+            replace = cast(dict[str, object], replace) if isinstance(replace, dict) else {}
+            brief_id = fresh.get("brief_id") or replace.get("message_id")
+            prompt = replace.get("brief")
+            taught = replace.get("new_name")
+            taught_name = taught if isinstance(taught, str) and taught else name
+            if isinstance(brief_id, str) and isinstance(prompt, str):
+                in_new = _standing_item(queue, brief_id)
+                in_archive = _standing_item(archive / "queue", brief_id)
+                for item in (in_new, in_archive):
+                    if item is not None:
+                        _judge_standing_brief(item, brief_id, prompt)
+                delivered = any(item is not None and item[0] == "delivered"
+                                for item in (in_new, in_archive))
+                legacy = not _brief_carries_orientation(prompt)
+                if legacy and delivered:
+                    gap = _LEGACY_REPLACE_ORIENTATION_GAP
+                    # The carry still brings the delivered brief over,
+                    # or the switch rerun would queue the task again.
+                    brief = (brief_id, 1)
+                else:
+                    if legacy:
+                        orientation = {"message_id": _queue_orientation_barrier(
+                            manager, candidate, queue, session, taught_name)}
+                    sequence = 1 if legacy else 0
+                    if in_new is None and in_archive is None:
+                        _ensure_replace_brief(manager, candidate, queue, session, prompt,
+                                              brief_id, taught_name)
+                        queued_brief = {
+                            "id": brief_id, "sender": _prompt_sender({}, prompt),
+                            "first_line": _prompt_first_line(prompt), "lane": "inbox"}
+                    brief = (brief_id, sequence)
+            elif isinstance(brief_id, str):
+                brief = (brief_id, 0)
+            else:
+                gap = ("this replace journal names no brief and no switch journal stands "
+                       "beside it, so the fresh conversation's teaching couldn't be proved "
+                       "or ordered; the lane should run `agentctl orientation` itself "
+                       "before its verdicts are relied on")
+        else:
+            # The pair is judged whole before anything writes, as in
+            # Rust: an exact standing copy counts as done, an
+            # operator's cancel too, and a failed or mismatched one
+            # errors with this journal standing, so no queue carries
+            # in behind a teaching nobody has answered. Checking
+            # standing first here carried and completed where Rust
+            # refused, and the edition shouldn't decide the outcome.
+            # The replace brief differs on purpose, because its
+            # switch journal still stands to judge the phase it keeps.
+            identifier = f"orientation-{hashlib.sha256(session.encode()).hexdigest()[:16]}"
+            items = [agent.InternalQueueItem(
+                identifier, _orientation_text(manager, candidate, name),
+                send_kind="orientation",
+                delivery_order=agent.DeliveryBarrier(0), no_derived_sender=True)]
+            orientation = {"message_id": identifier}
+            notice = fresh.get("notice")
+            if isinstance(notice, str) and notice:
+                notice_id = f"fresh-notice-{hashlib.sha256(session.encode()).hexdigest()[:16]}"
+                items.append(agent.InternalQueueItem(
+                    notice_id, notice, send_kind="brief",
+                    delivery_order=agent.DeliveryBarrier(1), no_derived_sender=True))
+                orientation["notice_message_id"] = notice_id
+            agent.queue_internal_items(
+                str(queue), manager._target(candidate), items,
+                recipient_agent=name, recipient_token=candidate.token)
+    carry = _carry_over_queue(
+        manager, name, archive, fresh=fresh is not None,
+        orientation_id=cast(str, orientation["message_id"]) if orientation else None,
+        brief=brief)
+    if queued_brief is not None:
+        carry["carried"].append(queued_brief)
+    if brief is not None:
+        _stamp_barrier(queue, brief[0], brief[1])
+    if orientation is not None:
+        _rejudge_orientation(queue, orientation, candidate.paused)
+    return orientation, gap, carry
+
+
 def _complete(manager: ManagedAgents, journal: dict[str, object]) -> dict[str, object]:
     _operation, _stage, archive = _paths(manager, journal)
     name = cast(str, journal["name"])
@@ -1725,6 +2113,14 @@ def _complete_locked(manager: ManagedAgents, journal: dict[str, object]) -> dict
             raise AgentDeliveryError("stale revive pane closure could not be confirmed")
     _read_record(manager, active, name, identity=new_identity, digest=_digest(ready_bytes))
     _read_record(manager, archive, name, identity=old_identity, digest=cast(str, journal["stopped_record_sha256"]))
+    # The queue work, inside the journal and under the locks the
+    # caller still holds (owner 358). The old order unlinked the
+    # journal first and caught a carry failure into
+    # ``archived_prompts_error``, so a crash or a write failure in
+    # between lost a resumed lane's pending barrier and its queue
+    # with nothing left for a rerun to revisit.
+    orientation, orientation_gap, carry = _finish_queue(
+        manager, journal, original, candidate, archive)
     directory = manager.registry / ".revives"
     with manager._pinned_parent_directory(directory, label="revive journal directory") as parent:
         pinned = _PinnedAgentDirectory(name, directory, parent.descriptor, parent.device, parent.inode)
@@ -1753,22 +2149,16 @@ def _complete_locked(manager: ManagedAgents, journal: dict[str, object]) -> dict
                 result["slot_owner"] = "transferred"
             except Exception as error:
                 result["slot_owner"] = {"owed": str(error)}
-    try:
-        carry = _carry_over_queue(manager, name, archive)
-        result["queued_carried"] = carry["carried"]
-        result["queued_archived"] = carry["archived"]
-        result["archived_prompts"] = carry["archived"]
-        result["queued_uncertain"] = carry["uncertain"]
-        result["queued_delivered"] = []
-        result["queued_pending"] = [cast(str, row["id"]) for row in carry["carried"]]
-    except OSError as exc:
-        result["archived_prompts_error"] = str(exc)
-        result["queued_carried"] = []
-        result["queued_archived"] = []
-        result["archived_prompts"] = []
-        result["queued_uncertain"] = []
-        result["queued_delivered"] = []
-        result["queued_pending"] = []
+    result["queued_carried"] = carry["carried"]
+    result["queued_archived"] = carry["archived"]
+    result["archived_prompts"] = carry["archived"]
+    result["queued_uncertain"] = carry["uncertain"]
+    result["queued_delivered"] = []
+    result["queued_pending"] = [cast(str, row["id"]) for row in carry["carried"]]
+    if orientation is not None:
+        result["orientation"] = orientation
+    if orientation_gap is not None:
+        result["orientation_gap"] = orientation_gap
     return result
 
 
@@ -1800,23 +2190,39 @@ def _prompt_first_line(text: str) -> str:
     return ""
 
 
-def _carry_over_queue(manager: ManagedAgents, name: str, archive: Path) -> dict[str, list[dict[str, object]]]:
+def _carry_over_queue(
+        manager: ManagedAgents, name: str, archive: Path, *, fresh: bool = False,
+        orientation_id: str | None = None, brief: tuple[str, int] | None = None,
+) -> dict[str, list[dict[str, object]]]:
     """Carry the archived queue into the new generation (#1413 revive-keeps-queued-messages).
 
     Pending items move with their ids, oldest first; expired or cancelled items are set
     aside in the new ``cancelled/`` with their reason; in-flight items, whose outcome is
     unknown, are quarantined in the new ``failed/`` and never retyped; already-failed
     items stay failed. Delivery itself happens in :func:`_deliver_carried`, after the
-    revive locks are released.
+    revive locks are released, and the new queue's delivery lock stands for the whole
+    carry so no drain reads a half-copied item.
 
-    Documents copy whole, ``delivery_order`` included, and that's
-    load-bearing now: this edition has no fresh plan and renders no
-    orientation of its own here, but a barrier a Rust revive queued
-    can still stand pending in the queue this carry moves, and the
-    drain that follows has to hold the carried work behind it. Only
-    a writer's own ``not_after`` sets an ordering item aside above,
-    which is the same explicit word the drain's expiry honours.
+    Documents copy whole, ``delivery_order`` included. A fresh
+    conversation supersedes the old one's pending ordering items by
+    name, because that teaching mustn't hold or teach this
+    conversation, while a resumed one keeps them; ``brief`` names
+    this conversation's own replace brief, the one ordering item a
+    fresh carry mustn't supersede, and a copy an older build queued
+    as an ordinary prompt takes its barrier as it carries. A cancel
+    tombstone sets an ordering item aside here too, not only a
+    writer's ``not_after``: both are explicit words the drain would
+    honour as well.
     """
+    new_queue = manager._directory(name) / "queue"
+    with _delivery_lock(new_queue):
+        return _carry_over_queue_locked(manager, name, archive, fresh, orientation_id, brief)
+
+
+def _carry_over_queue_locked(
+        manager: ManagedAgents, name: str, archive: Path, fresh: bool,
+        orientation_id: str | None, brief: tuple[str, int] | None,
+) -> dict[str, list[dict[str, object]]]:
     old_queue = archive / "queue"
     new_queue = manager._directory(name) / "queue"
     carried: list[dict[str, object]] = []
@@ -1829,59 +2235,117 @@ def _carry_over_queue(manager: ManagedAgents, name: str, archive: Path) -> dict[
         return {"id": identifier, "sender": _prompt_sender(document, text if isinstance(text, str) else ""),
                 "first_line": _prompt_first_line(text if isinstance(text, str) else ""), "lane": lane}
 
-    def move(path: Path, lane_directory: Path) -> Path:
+    def ordered(document: dict[str, object], identifier: str) -> dict[str, object]:
+        return (_ordered_document(document, brief[1])
+                if brief is not None and brief[0] == identifier else document)
+
+    def move(path: Path, lane_directory: Path,
+             document: dict[str, object] | None = None) -> Path:
         # A copy, never a move: the archive keeps its complete forensic queue.
         lane_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         target = lane_directory / path.name
         if not os.path.lexists(target):
-            agent._atomic_json(str(target), json.loads(path.read_text(encoding="utf-8")))
+            agent._atomic_json(str(target), document if document is not None
+                               else json.loads(path.read_text(encoding="utf-8")))
         return target
 
-    for path in (sorted((old_queue / "failed").glob("*.json")) if (old_queue / "failed").is_dir() else []):
-        identifier = path.stem
+    def read(path: Path) -> dict[str, object] | None:
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            continue
-        if not isinstance(document, dict) or identifier.startswith("failed-digest-") or document.get("failed_digest") is True:
-            continue
-        target = move(path, new_queue / "failed")
-        sidecar = Path(f"{path}.error")
-        if os.path.lexists(sidecar) and not os.path.lexists(f"{target}.error"):
-            agent._atomic_json(f"{target}.error", json.loads(sidecar.read_text(encoding="utf-8")))
-        archived.append({**row(document, identifier, "failed"), "reason": "failed",
-                         "detail": "already failed before revive; kept failed, never replayed"})
-    for path in (sorted((old_queue / "inflight").glob("*.json")) if (old_queue / "inflight").is_dir() else []):
+            return None
+        return cast(dict[str, object], document) if isinstance(document, dict) else None
+
+    def paths(lane: str) -> list[Path]:
+        directory = old_queue / lane
+        return sorted(directory.glob("*.json")) if directory.is_dir() else []
+
+    def supersedes(document: dict[str, object], identifier: str) -> bool:
+        # Every phase this carry would otherwise copy: a failed
+        # barrier keeps holding its queue, so the old teaching's
+        # failure mustn't hold this conversation either.
+        return (fresh and agent.DELIVERY_ORDER in document
+                and not (brief is not None and brief[0] == identifier))
+
+    def supersede(document: dict[str, object], identifier: str, lane: str) -> dict[str, object]:
+        detail = (f"superseded by {orientation_id}: a fresh conversation gets its own "
+                  "teaching, so the old delivery order doesn't hold it"
+                  if orientation_id else
+                  "superseded by the fresh conversation's own first prompt, so the "
+                  "old delivery order doesn't hold it")
+        aside = dict(document)
+        aside.update({"delivery_state": "cancelled", "cancel_reason": "superseded",
+                      "cancel_detail": detail, "cancelled_at": now, "archived_by_revive": True})
+        if orientation_id:
+            aside["superseded_by"] = orientation_id
+        if _standing_item(new_queue, identifier) is None:
+            target = new_queue / "cancelled" / f"{identifier}.json"
+            (new_queue / "cancelled").mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not os.path.lexists(target):
+                agent._atomic_json(str(target), aside)
+        return {**row(document, identifier, lane), "reason": "superseded", "detail": detail}
+
+    # The dated archives an acknowledgement moves filings to carry
+    # their barriers and this conversation's brief too, in the
+    # same-named directory: acknowledging a digest is tidying, so
+    # it mustn't drop a hold the gate still ranks, and a judged
+    # brief only the archive held would otherwise read as missing
+    # to the switch rerun, which would queue it again. Ordinary
+    # acknowledged failures have no force left and stay forensic.
+    # failed/ wins a duplicated id, and a release stamp rides
+    # inside the document, so a cancel still releases afterwards.
+    failed_seen: set[str] = set()
+    for index, directory in enumerate(agent._failed_directories(str(old_queue))):
+        acknowledged = index > 0
+        lane_paths = sorted(Path(directory).glob("*.json")) if Path(directory).is_dir() else []
+        for path in lane_paths:
+            identifier = path.stem
+            if identifier in failed_seen:
+                continue
+            failed_seen.add(identifier)
+            document = read(path)
+            if document is None or identifier.startswith("failed-digest-") or document.get("failed_digest") is True:
+                continue
+            is_brief = brief is not None and brief[0] == identifier
+            if (acknowledged and not is_brief
+                    and agent._barrier_rank(document, identifier) is None):
+                continue
+            if supersedes(document, identifier):
+                archived.append(supersede(document, identifier, "failed"))
+                continue
+            if _standing_item(new_queue, identifier) is None:
+                target = move(path, new_queue / Path(directory).name,
+                              ordered(document, identifier))
+                sidecar = Path(f"{path}.error")
+                if os.path.lexists(sidecar) and not os.path.lexists(f"{target}.error"):
+                    agent._atomic_json(f"{target}.error", json.loads(sidecar.read_text(encoding="utf-8")))
+            archived.append({**row(document, identifier, "failed"), "reason": "failed",
+                             "detail": "already failed before revive; kept failed, never replayed"})
+    for path in paths("inflight"):
         identifier = path.stem
-        try:
-            document = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        document = read(path)
+        if document is None:
             continue
-        if not isinstance(document, dict):
+        if supersedes(document, identifier):
+            archived.append(supersede(document, identifier, "inflight"))
             continue
-        target = move(path, new_queue / "failed")
-        if not os.path.lexists(f"{target}.error"):
-            agent._atomic_json(f"{target}.error", {
-                "error": ("archived by revive, outcome unknown: the prompt was in flight to the old "
-                          "pane and may have been typed; it is never replayed"),
-                "failed_at": now,
-            })
+        if _standing_item(new_queue, identifier) is None:
+            target = move(path, new_queue / "failed", ordered(document, identifier))
+            if not os.path.lexists(f"{target}.error"):
+                agent._atomic_json(f"{target}.error", {
+                    "error": ("archived by revive, outcome unknown: the prompt was in flight to the old "
+                              "pane and may have been typed; it is never replayed"),
+                    "failed_at": now,
+                })
         entry = {**row(document, identifier, "inflight"), "reason": "uncertain",
                  "detail": "in flight to the old pane; outcome unknown, reported and never replayed"}
         uncertain.append(entry)
         archived.append(entry)
     for lane in ("inbox", "inbox.v2"):
-        directory = old_queue / lane
-        if not directory.is_dir():
-            continue
-        paths = sorted(directory.glob("*.json"), key=lambda item: _carried_order(item))
-        for path in paths:
+        for path in sorted(paths(lane), key=_carried_order):
             identifier = path.stem
-            try:
-                document = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(document, dict):
+            document = read(path)
+            if document is None:
                 continue
             text = document.get("text")
             if not isinstance(text, str) or not text:
@@ -1894,35 +2358,53 @@ def _carry_over_queue(manager: ManagedAgents, name: str, archive: Path) -> dict[
                 reason, detail = "cancelled", "cancelled by a tombstone before revive"
             elif isinstance(not_after, (int, float)) and not isinstance(not_after, bool) and float(not_after) <= time.time() * 1000:
                 reason, detail = "expired", f"not_after {not_after} passed before revive"
+            elif supersedes(document, identifier):
+                archived.append(supersede(document, identifier, lane))
+                continue
             if reason is not None:
                 aside = dict(document)
                 aside.update({"delivery_state": "cancelled", "cancel_reason": reason,
                               "cancel_detail": detail, "cancelled_at": now, "archived_by_revive": True})
-                target = new_queue / "cancelled" / f"{identifier}.json"
-                (new_queue / "cancelled").mkdir(mode=0o700, parents=True, exist_ok=True)
-                if not os.path.lexists(target):
-                    agent._atomic_json(str(target), aside)
+                if reason == "superseded" and orientation_id:
+                    aside["superseded_by"] = orientation_id
+                if _standing_item(new_queue, identifier) is None:
+                    target = new_queue / "cancelled" / f"{identifier}.json"
+                    (new_queue / "cancelled").mkdir(mode=0o700, parents=True, exist_ok=True)
+                    if not os.path.lexists(target):
+                        agent._atomic_json(str(target), aside)
                 archived.append({**row(document, identifier, lane), "reason": reason, "detail": detail})
                 continue
-            move(path, new_queue / lane)
+            standing = _standing_item(new_queue, identifier)
+            if standing is not None and standing[0] in ("failed", "cancelled"):
+                archived.append({**row(document, identifier, lane), "reason": "duplicate",
+                                 "detail": "the new queue already holds this id settled; the "
+                                           "archived copy was not replayed"})
+                continue
+            if standing is None:
+                target_lane = "inbox" if brief is not None and brief[0] == identifier else lane
+                move(path, new_queue / target_lane, ordered(document, identifier))
             carried.append(row(document, identifier, lane))
-    old_cancelled = old_queue / "cancelled"
-    if old_cancelled.is_dir():
-        for path in sorted(old_cancelled.glob("*.json")):
-            try:
-                document = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(document, dict):
-                continue
+    for path in paths("cancelled"):
+        document = read(path)
+        if document is None:
+            continue
+        if _standing_item(new_queue, path.stem) is None:
             move(path, new_queue / "cancelled")
-            archived.append({**row(document, path.stem, "cancelled"),
-                             "reason": str(document.get("cancel_reason") or "cancelled"),
-                             "detail": str(document.get("cancel_detail") or "set aside before revive")})
-    old_cancel = old_queue / "cancel"
-    if old_cancel.is_dir():
-        for path in sorted(old_cancel.glob("*.json")):
-            move(path, new_queue / "cancel")
+        archived.append({**row(document, path.stem, "cancelled"),
+                         "reason": str(document.get("cancel_reason") or "cancelled"),
+                         "detail": str(document.get("cancel_detail") or "set aside before revive")})
+    if brief is not None:
+        # Processed items don't carry, except this conversation's
+        # own replace brief: the switch journal still stands beside
+        # it, and a rerun that couldn't find it in the new queue
+        # would queue a delivered task again. Whole, barrier or not.
+        path = old_queue / "processed" / f"{brief[0]}.json"
+        document = read(path) if path.is_file() else None
+        if document is not None and _standing_item(new_queue, brief[0]) is None:
+            move(path, new_queue / "processed", document)
+            carried.append(row(document, brief[0], "processed"))
+    for path in paths("cancel"):
+        move(path, new_queue / "cancel")
     return {"carried": carried, "archived": archived, "uncertain": uncertain}
 
 
@@ -1939,28 +2421,58 @@ def _carried_order(path: Path) -> tuple[bool, float, str]:
 def _deliver_carried(manager: ManagedAgents, name: str, result: dict[str, object]) -> None:
     """Drain what a revive carried, once its locks are released (#1413).
 
-    This edition does not honour ``inbox.v2`` expiry lanes, so a carried v2 item stays
-    pending for the Rust drainer instead of being typed here.
+    This edition does not honour ``inbox.v2`` expiry lanes, and its
+    drain refuses a queue holding one outright, so a carried v2
+    item leaves the whole queue undrained here -- the teaching and
+    every ordinary carried item included, all pending for the Rust
+    drainer. Otherwise the teaching drains beside the carry even
+    when nothing carried, and
+    every reported state comes from the queue afterwards, so a
+    barrier a watcher landed doesn't keep an earlier drain's reason.
     """
     carried = result.get("queued_carried")
-    if not isinstance(carried, list) or not carried:
-        return
-    rows = [cast(dict[str, object], item) for item in carried if isinstance(item, dict)]
+    rows = ([cast(dict[str, object], item) for item in carried if isinstance(item, dict)]
+            if isinstance(carried, list) else [])
     ids = [cast(str, row["id"]) for row in rows]
-    if any(row.get("lane") == "inbox.v2" for row in rows):
-        result["queued_pending"] = ids
+    orientation = result.get("orientation")
+    orientation = cast(dict[str, object], orientation) if isinstance(orientation, dict) else None
+    if not rows and orientation is None:
         return
+    queue = manager._directory(name) / "queue"
     try:
-        drained = manager.drain(name, ready_timeout=60.0, deliver_while_working=True)
-    except Exception as exc:  # noqa: BLE001 - a failed drain leaves items pending, never archived
-        result["queued_drain_error"] = str(exc)
-        result["queued_pending"] = ids
-        return
-    delivered = [identifier for identifier in drained.delivered if identifier in ids]
-    result["queued_delivered"] = delivered
-    result["queued_pending"] = [identifier for identifier in ids if identifier not in delivered]
-    result["queued_drain"] = {"delivered": delivered, "pending": list(drained.pending),
-                              "quarantined": list(drained.quarantined), "outcome": drained.outcome}
+        paused = manager._load(name).paused
+    except Exception:
+        paused = False
+    drain_error: str | None = None
+    if paused:
+        result["queued_drain"] = {
+            "delivered": [], "pending": sorted(
+                path.stem for lane in ("inbox", "inbox.v2")
+                for path in (queue / lane).glob("*.json")) if queue.is_dir() else [],
+            "outcome": "paused",
+            "detail": "the agent is paused, so nothing drained; the queue waits, "
+                      "ordered, until it resumes"}
+    elif any(row.get("lane") == "inbox.v2" for row in rows):
+        pass
+    else:
+        try:
+            drained = manager.drain(name, ready_timeout=60.0, deliver_while_working=True)
+            result["queued_drain"] = {
+                "delivered": list(drained.delivered), "pending": list(drained.pending),
+                "quarantined": list(drained.quarantined), "outcome": drained.outcome}
+        except Exception as exc:  # noqa: BLE001 - a failed drain leaves items pending, never archived
+            drain_error = str(exc)
+            result["queued_drain_error"] = drain_error
+    def state(identifier: str) -> str | None:
+        item = _standing_item(queue, identifier)
+        return None if item is None else item[0]
+
+    result["queued_delivered"] = [i for i in ids if state(i) == "delivered"]
+    result["queued_pending"] = [i for i in ids if state(i) in ("pending", "inflight")]
+    if orientation is not None:
+        _rejudge_orientation(queue, orientation, paused)
+        if orientation.get("delivered") is not True and not paused and drain_error:
+            orientation["error"] = drain_error
 
 
 def _preserve_unlaunched_setup(
@@ -2379,13 +2891,41 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         f"monitors, internal subagents, and session-only crons did NOT survive: {stopped}. "
         f"Your slot ownership was {'transferred to the new process' if slot == 'transferred' else 'not transferred; check the restart report'}."
     )
+    # A paused lane refuses an ordinary send, so its re-arm notice
+    # queues internally behind whatever barrier orders the queue.
+    notice_id = f"restart-{session[:8]}"
     notified = False
     try:
-        manager._send_kind(name, notice, send_kind="restart-notice",
-                           message_id=f"restart-{session[:8]}")
+        queue = manager._directory(name) / "queue"
+        if new.paused:
+            if _standing_item(queue, notice_id) is None:
+                agent.queue_internal_items(
+                    str(queue), manager._target(new),
+                    (agent.InternalQueueItem(notice_id, notice,
+                                             send_kind="restart-notice"),),
+                    recipient_agent=name, recipient_token=new.token)
+        else:
+            manager._send_kind(name, notice, send_kind="restart-notice",
+                               message_id=notice_id)
         notified = True
     except Exception:
         notified = False
+    orientation = result.get("orientation")
+    notes: list[str] = []
+    if isinstance(orientation, dict):
+        _rejudge_orientation(manager._directory(name) / "queue",
+                             cast(dict[str, object], orientation), new.paused)
+        if orientation.get("delivered") is not True:
+            notes.append(
+                f"the fresh conversation's orientation ({orientation.get('message_id')}) is "
+                f"{orientation.get('state')}, not delivered "
+                f"({orientation.get('reason') or orientation.get('detail') or "the pane wouldn't take it yet"}); "
+                + ("its barrier keeps everything behind it from typing first until a "
+                   "drain lands it or an operator answers it"
+                   if _barrier_holds(manager._directory(name) / "queue",
+                                     str(orientation.get("message_id")))
+                   else "its barrier no longer holds the queue, so work behind it "
+                        "can type"))
     new_identity = new.custom_process_identity or new.harness_identity
     # A plain restart refreshes through its revive (#1928).
     refresh_report = result.get("profile_refresh")
@@ -2398,6 +2938,8 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         "discarded_queued_input": discarded_queued_input,
         "stopped_background_items": stopped_background_items,
         "slot_owner": slot, "notified": notified,
+        "orientation": orientation if isinstance(orientation, dict) else None,
+        "orientation_gap": result.get("orientation_gap"), "notes": notes,
         "profile_refresh": (
             cast(dict[str, object], refresh_report).get("fields")
             if isinstance(refresh_report, dict) else None

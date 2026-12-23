@@ -1945,6 +1945,46 @@ def test_drain_cli_distinguishes_quarantine_from_pending(
     assert agent_cli.main(["drain", "--pane", "w1:p1", "--queue", str(tmp_path)]) == 76
 
 
+def test_primary_drain_exits_in_the_shared_ranking() -> None:
+    # #3091's ranking, which this edition read backwards until a failed
+    # teaching made it visible (owner 358): both editions filed the
+    # barrier and held the same remainder, and only the exit differed.
+    # The compatibility commands above keep their older ranking in both
+    # editions, so they aren't this test's subject.
+    def result(
+        delivered: tuple[str, ...] = (), quarantined: tuple[str, ...] = (),
+        pending: tuple[str, ...] = (), blocked: str | None = None,
+        outcome: str = "delivered", cancelled: tuple[str, ...] = (),
+        unknown: tuple[str, ...] = (),
+    ) -> QueueResult:
+        return QueueResult("", delivered, quarantined, pending, blocked, outcome,
+                           cancelled=cancelled, unknown=unknown)
+
+    assert primary_cli._drain_exit(result(delivered=("a",))) == 0
+    assert primary_cli._drain_exit(result()) == 0
+    assert primary_cli._drain_exit(
+        result(pending=("a",), blocked="still waiting", outcome="pending")) == 75
+    # A quarantine outranks the remainder it left behind.
+    assert primary_cli._drain_exit(result(
+        quarantined=("teach-1",), pending=("notice-1", "old-1"),
+        blocked="held by delivery order", outcome="pending")) == 76
+    assert primary_cli._drain_exit(
+        result(quarantined=("a",), outcome="possibly_submitted")) == 76
+    # An unknown queue state outranks even that. This edition's own
+    # paths never name one, since it runs no wrapper, but the shared
+    # ranking still answers for a result that does.
+    assert primary_cli._drain_exit(result(
+        unknown=("a",), quarantined=("b",), blocked="still waiting")) == 1
+    # Setting prompts aside untyped is a real ending here, an expired
+    # pending prompt included, and it isn't a success on its own.
+    assert primary_cli._drain_exit(result(cancelled=("a",))) == 65
+    assert primary_cli._drain_exit(
+        result(delivered=("a",), cancelled=("b",))) == 0
+    assert primary_cli._drain_exit(result(
+        cancelled=("a",), pending=("b",), blocked="still waiting",
+        outcome="pending")) == 75
+
+
 def test_enqueue_and_delivery_state_transitions_fsync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[int] = []
     real_fsync = os.fsync

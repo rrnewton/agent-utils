@@ -1739,6 +1739,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // Before a slot query, a record, a unit, or a tab. The
         // locked recheck below is the binding one.
         self.refuse_reserved_name(agent_name, "headless start")?;
+        // A whitespace-only brief is no brief at all, and it
+        // refuses before any record exists (owner 358 review). An
+        // empty string still means no brief here, as it always has;
+        // the composed text couldn't say this, because an
+        // orientation above blank work isn't blank.
+        if options
+            .brief
+            .as_deref()
+            .is_some_and(|brief| !brief.is_empty() && brief.trim().is_empty())
+        {
+            return Err(fail("brief must not be blank (white space only)"));
+        }
         // #2590: a brief's sender is refused before any record or queue
         // change, never after the agent is half registered.
         if options

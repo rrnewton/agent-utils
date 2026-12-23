@@ -657,52 +657,110 @@ fn is_batchable(path: &Path, document: &Map<String, Value>) -> bool {
 type MalformedHead = (Vec<selection::PendingItem>, PathBuf, String);
 
 /// The pending items a scan may offer selection, under the queue's
-/// delivery orders (owner 358), plus a malformed head to file first
-/// when one stands. `items` is live and in queue order, dead items
-/// already filed, so a dependency that's processed, failed,
-/// cancelled, expired, superseded or missing simply isn't here and
-/// releases its dependent, exactly as a pane drain reads it.
+/// delivery orders, plus a malformed head to file first when one
+/// stands. `items` is live and in queue order, dead items already
+/// filed, so a dependency that's processed, failed, cancelled,
+/// expired, superseded or missing simply isn't here and releases its
+/// dependent, exactly as a pane drain reads it. `failed` is the one
+/// exception the pane gate also makes: barriers filed failed, archives
+/// included, because a filing isn't a settled teaching.
 ///
-/// A barrier in flight holds everything pending, and a pending
-/// barrier leaves only the lowest-sequence one (ties in queue
-/// order), owner and urgent work included: selection then writes it
-/// alone at a boundary, and writes nothing mid-turn while it waits
-/// for one. An `after` item is held only while its dependency is
-/// pending or in flight, so ordinary work may still pass a held
-/// slash and only its teaching can't. That bound is worth stating
-/// plainly: an owner item that arrives before the wrapper's first
-/// pickup can still run before the brief, as it always could, but
-/// the orientation can never run before the slash it follows, and a
-/// non-slash brief carries no barrier at all. A malformed order
+/// A barrier in flight holds everything pending. Pending and failed
+/// barriers then rank together, by sequence and ties in queue order,
+/// so a pending sequence 0 still goes in front of a failed sequence 1
+/// while a failed head offers selection nothing at all. Offering the
+/// work behind it wouldn't type anything — the claim-time gate refuses
+/// it — but the rescan loop would select and refuse the same item
+/// forever, so the hold has to be visible here. Owner and urgent work
+/// waits like anything else. An `after` item is held only while its
+/// dependency is pending or in flight, so ordinary work may still
+/// pass a held slash and only its teaching can't. That bound is worth
+/// stating plainly: an owner item that arrives before the wrapper's
+/// first pickup can still run before the brief, as it always could,
+/// but the orientation can never run before the slash it follows, and
+/// a non-slash brief carries no barrier at all. A malformed order
 /// counts as a barrier head for the others; the caller files it
-/// invalid at its own turn and asks again, so nothing behind it
-/// types first and it isn't ignored either. An ambiguous in-flight
-/// barrier, held for wrapper-start recovery, therefore holds the
-/// queue until that restart quarantines it, which its receipt names.
+/// invalid at its own turn and asks again with the failed barriers
+/// read afresh, so the filing keeps holding the queue until an
+/// operator cancels it — a headless lane has no same-id recheck. An
+/// ambiguous in-flight barrier,
+/// held for wrapper-start recovery, therefore holds the queue until
+/// that restart quarantines it, and the quarantine holds it after.
 fn ordered_pending(
     items: Vec<selection::PendingItem>,
     inflight: &[(String, Map<String, Value>)],
+    failed: &[queue::FailedBarrier],
 ) -> std::result::Result<Vec<selection::PendingItem>, MalformedHead> {
-    let rank = |document: &Map<String, Value>| match queue::delivery_order(document) {
-        Some(Err(_)) => Some((0u8, 0u32)),
-        Some(Ok(queue::DeliveryOrder::Barrier { sequence })) => Some((1, sequence)),
-        _ => None,
+    // The file name is the identity a dependency names, as the pane
+    // gate reads it; a name no identifier can be read from falls back
+    // to the document's own id, which is all such an item has.
+    let identifier = |path: &Path, document: &Map<String, Value>| {
+        queue::message_id_from_path(path).unwrap_or_else(|_| {
+            document
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
     };
     if inflight
         .iter()
-        .any(|(_, document)| rank(document).is_some())
+        .any(|(id, document)| queue::delivery_barrier_rank(document, id).is_some())
     {
         return Ok(Vec::new());
     }
-    let head = items
+    // One head across pending and failed, ranked exactly as
+    // `barriers_in_order` ranks them. A pending copy wins an exact
+    // tie, because the gate's standing list puts pending first and
+    // its sort is stable.
+    let ranked = |rank: Option<(u8, u32)>, path: &Path, document: &Map<String, Value>| {
+        rank.map(|rank| (rank, crate::agent::queue_order_key(path, Some(document))))
+    };
+    let pending_head = items
         .iter()
         .enumerate()
-        .filter_map(|(index, (_, document))| rank(document).map(|rank| (rank, index)))
-        .min()
-        .map(|(_, index)| index);
-    if let Some(head) = head {
-        if let Some(Err(why)) = queue::delivery_order(&items[head].1) {
-            let path = items[head].0.clone();
+        .filter_map(|(index, (path, document))| {
+            ranked(
+                queue::delivery_barrier_rank(document, &identifier(path, document)),
+                path,
+                document,
+            )
+            .map(|key| (key, index))
+        })
+        .min_by(|(left, _), (right, _)| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| crate::agent::queue_order_cmp(&left.1, &right.1))
+        });
+    let failed_head = failed
+        .iter()
+        .filter_map(|barrier| {
+            ranked(
+                queue::delivery_barrier_rank(&barrier.document, &barrier.id),
+                &barrier.path,
+                &barrier.document,
+            )
+        })
+        .min_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| crate::agent::queue_order_cmp(&left.1, &right.1))
+        });
+    if let Some(failed_key) = &failed_head {
+        let pending_first = pending_head.as_ref().is_some_and(|(key, _)| {
+            key.0
+                .cmp(&failed_key.0)
+                .then_with(|| crate::agent::queue_order_cmp(&key.1, &failed_key.1))
+                != std::cmp::Ordering::Greater
+        });
+        if !pending_first {
+            return Ok(Vec::new());
+        }
+    }
+    if let Some((_, head)) = pending_head {
+        let (path, document) = &items[head];
+        if let Some(Err(why)) = queue::delivery_order_for(document, &identifier(path, document)) {
+            let path = path.clone();
             return Err((items, path, why));
         }
         return Ok(items.into_iter().nth(head).into_iter().collect());
@@ -714,15 +772,14 @@ fn ordered_pending(
         .collect();
     Ok(items
         .into_iter()
-        .filter(|(_, document)| {
+        .filter(|(path, document)| {
             !matches!(
-                queue::delivery_order(document),
+                queue::delivery_order_for(document, &identifier(path, document)),
                 Some(Ok(queue::DeliveryOrder::After { id })) if standing.contains(&id)
             )
         })
         .collect())
 }
-
 /// The text handed to the harness for one item: its stored text under the queue's text rule,
 /// control and direction characters shown as `\u{hex}` with a closing note (#2804), as a pane
 /// drain types it.
@@ -1809,11 +1866,23 @@ impl Wrapper {
                 .entry(identifier)
                 .or_insert(self.boundary);
         }
-        // Delivery orders last, over the live list (owner 358): a
-        // held normal keeps the age remembered above, and a
-        // dependency this scan filed dead releases its dependent in
-        // this same scan. A malformed head files invalid here and
-        // the gate asks again, so the queue behind it proceeds.
+        // Delivery orders last, over the live list: a held normal
+        // keeps the age remembered above, and a dependency this scan
+        // filed dead releases its dependent in this same scan. A
+        // malformed head files invalid here and the gate asks again,
+        // with the failed barriers read afresh each time, so the
+        // filing keeps holding the queue it just joined.
+        if !queue::json_paths(&self.directories.cancel)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            // A cancel that couldn't take the lock left its tombstone
+            // on a failed barrier; the gate honours it either way, and
+            // this scan records the release on the filing itself, as
+            // a pane drain does.
+            let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+            queue::settle_cancelled_failed_barriers(&self.directories)?;
+        }
         let inflight: Vec<(String, Map<String, Value>)> =
             queue::json_paths(&self.directories.inflight)?
                 .into_iter()
@@ -1825,7 +1894,8 @@ impl Wrapper {
                 })
                 .collect();
         loop {
-            match ordered_pending(items, &inflight) {
+            let failed = queue::holding_failed_barriers(&self.directories);
+            match ordered_pending(items, &inflight, &failed) {
                 Ok(eligible) => return Ok(eligible),
                 Err((standing, path, why)) => {
                     items = standing
@@ -1907,8 +1977,8 @@ impl Wrapper {
         // false only when every member settled that way. A claim-time
         // delivery-order hold is the one false that settles nothing
         // itself: the barrier or dependency that arrived during
-        // selection is exactly what the rescan then offers or files,
-        // so the loop still moves. Busy cannot
+        // selection is exactly what the rescan then offers, files,
+        // or holds the whole queue for, so the loop still moves. Busy cannot
         // change inside the loop, because harness lines are read by the
         // same thread between ticks.
         loop {

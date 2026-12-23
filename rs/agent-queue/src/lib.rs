@@ -203,17 +203,29 @@
 //! exactly one of `{"kind": "barrier", "sequence": N}` or
 //! `{"kind": "after", "id": ID}` ([`queue::DeliveryOrder`], read through
 //! [`queue::delivery_order`] so a present-but-malformed value is never taken
-//! for an absent one). While any barrier is pending or inflight, a drainer
-//! types only the lowest-sequence barrier and holds everything else; an
+//! for an absent one). An in-flight barrier holds everything; otherwise
+//! pending and failed barriers rank together by sequence, so only a
+//! pending head may type and nothing types behind a failed one. An
 //! `after` item is held only while its named item is pending or inflight, and
-//! a settled or missing dependency releases it. A malformed order counts as
-//! a barrier head for the others and files invalid at its own turn. The field
-//! stays out of `inbox.v2/` deliberately, because both editions must drain
-//! their own pair; a drainer older than the field ignores it and types in its
-//! own order, which is the rollback cost. Ordering items are exempt from the
-//! pending bound and from blocked-pass filing, pacing passes them, and they
-//! never join a batch, since a lane that is paused or blocked for a while
-//! still needs its teaching when it resumes.
+//! a settled or missing dependency releases it. A barrier filed failed
+//! isn't settled: a drainer ranks [`queue::holding_failed_barriers`] beside
+//! its pending barriers, whether the filing came from the attempt bound,
+//! a proven non-arrival, crash recovery, or a malformed order filing
+//! invalid at its own turn. Acknowledging the failure doesn't end the
+//! hold either. Only a same-id resend that proves non-arrival, an explicit
+//! [`queue::cancel`] (which records the release on the filing rather than
+//! relabelling it untyped), or transcript proof reclassifying it delivered
+//! does, because every other ending would type the backlog into a
+//! conversation nobody taught. The field stays out of `inbox.v2/`
+//! deliberately, because both editions must drain their own pair; a drainer
+//! older than the field ignores it and types in its own order, and it can
+//! also expire or blocked-file the teaching outright, since the exemptions
+//! live in the new code. That's the rollback cost. Ordering items, and work
+//! a barrier holds, are exempt from the pending bound; ordering items are
+//! also exempt from blocked-pass filing, pacing passes them, and they never
+//! join a batch, since a lane that is paused or blocked for a while still
+//! needs its teaching when it resumes. An item no drainer can parse holds
+//! nothing, because no order can be read from it.
 //!
 //! **Timestamps** in items and sidecars are Unix seconds as JSON numbers, except `not_after`.
 
