@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.8 — 2026-12-23
+
+The daily glossary question's idempotency key is one the poster accepts now, so an enabled channel's question posts instead of standing as an intent that fails validation every pass. (#3233 vibe-talk-glossary-calibration)
+
 ## 0.20.7 — 2026-12-23
 
 The generated contract carries the recorded-citation fields, a term the channel already learned isn't extracted again, and a glossary refetch only unlinks terms the standing channel no longer holds. (#3233 vibe-talk-glossary-calibration)
