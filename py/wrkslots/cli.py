@@ -28257,6 +28257,19 @@ def _decode_clean_path(value: str, checkout: Path) -> str:
         ) from exc
 
 
+def _printed_git_path(stdout: str) -> str:
+    """One path Git printed, with only its line ending taken off.
+
+    Stripping the output instead looked for the stripped neighbour
+    of a module directory whose name ends with a space (#3386
+    dead-private-module), so once the populated gate could find the
+    sound clone, discovery still reported its repository as a
+    directory that isn't there, with no bytes in it.
+    """
+
+    return stdout.removesuffix("\n")
+
+
 class _GitVcs:
     """The small Git boundary used by slot operations."""
 
@@ -28559,20 +28572,20 @@ class _GitVcs:
 
     def repository_root(self, repository: Path) -> Path:
         result = self._run(repository, ["rev-parse", "--show-toplevel"])
-        root = Path(result.stdout.strip()).absolute()
+        root = Path(_printed_git_path(result.stdout)).absolute()
         if root.is_symlink() or not root.is_dir():
             raise Refusal(f"Git reported an unsafe repository root: {root}")
         return root
 
     def common_directory(self, repository: Path) -> Path:
         result = self._run(repository, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        common = Path(result.stdout.strip()).absolute()
+        common = Path(_printed_git_path(result.stdout)).absolute()
         if common.is_symlink() or not common.is_dir():
             raise Refusal(f"Git reported an unsafe common directory: {common}")
         return common
 
     def absolute_git_directory(self, path: Path) -> Path:
-        return Path(self._run(path, ["rev-parse", "--absolute-git-dir"]).stdout.strip())
+        return Path(_printed_git_path(self._run(path, ["rev-parse", "--absolute-git-dir"]).stdout))
 
     def durable_ref_tips(self, repository: Path) -> frozenset[str]:
         """Every ref tip of ``repository``, in one Git process (#1794)."""
@@ -33336,11 +33349,15 @@ class _GitVcs:
             value = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise Refusal(f"checkout .git file is not UTF-8: {git_file}") from exc
-        prefix = "gitdir: "
-        line = value.removesuffix("\n")
-        if not line.startswith(prefix) or "\n" in line or "\0" in line:
+        # The judges' gitfile parse behind this bounded read (#3386
+        # dead-private-module). The copy that stood here took one
+        # trailing LF off and nothing else, so a CRLF, blank-lines-
+        # after or lone-CR gitfile Git opens happily, and the judges
+        # call sound, earned "invalid .git file" or an unavailable
+        # directory with a CR still on its name.
+        named = _strict_gitfile_path(value)
+        if named is None:
             raise Refusal(f"checkout has an invalid .git file: {git_file}")
-        named = Path(line.removeprefix(prefix))
         try:
             admin = (named if named.is_absolute() else checkout / named).resolve(strict=True)
         except OSError as exc:
@@ -33356,11 +33373,19 @@ class _GitVcs:
         commondir = admin / "commondir"
         if commondir.exists() or commondir.is_symlink():
             try:
-                named_common = _read_bounded_regular_file(
+                commondir_text = _read_bounded_regular_file(
                     commondir, "linked-worktree commondir", _WORKTREE_GITDIR_BYTES_LIMIT
-                ).decode("utf-8").strip()
+                ).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise Refusal(f"linked-worktree commondir is not UTF-8: {commondir}") from exc
+            # The pointer judge's strict bare-path parse, not a strip
+            # (#3386 dead-private-module): a trailing space here names
+            # a common directory Git can't open, so repairing the
+            # backlink over it would report a repair that didn't happen,
+            # and a NUL crashed resolve() instead of refusing.
+            named_common = _strict_pointer_path(commondir_text)
+            if named_common is None:
+                raise Refusal(f"linked-worktree commondir is malformed: {commondir}")
             if (admin / named_common).resolve() != common:
                 raise Refusal(
                     f"linked-worktree directory {admin} belongs to another repository; "
@@ -33395,10 +33420,19 @@ class _GitVcs:
                 ["config", "--file", str(git_file / "config"), "--get", "core.worktree"],
                 check=False,
             )
-            if pinned.returncode == 0 and pinned.stdout.strip():
+            # The exit code alone is the test, because 0 means the
+            # key stands, whatever it holds (#3386
+            # dead-private-module). A strip read a spaces-only value
+            # as no pin at all, and requiring a non-empty string
+            # beside the code then missed the two shapes Git prints
+            # as a bare LF: an empty value and a valueless key, in
+            # either of which Git exits 128 in the checkout while
+            # this repair answered success over it. Only Git's line
+            # ending comes off the value the refusal names.
+            if pinned.returncode == 0:
                 raise Refusal(
                     f"nested repository {checkout} sets core.worktree "
-                    f"{pinned.stdout.strip()!r}; refusing to move it"
+                    f"{_printed_git_path(pinned.stdout)!r}; refusing to move it"
                 )
             if pinned.returncode not in (0, 1):
                 raise Refusal(
@@ -33408,14 +33442,26 @@ class _GitVcs:
             return
         if git_file.is_symlink() or not git_file.is_file():
             raise Refusal(f"nested repository has no safe .git file: {git_file}")
+        raw_bytes = _read_bounded_regular_file(
+            git_file, "nested repository .git file", _WORKTREE_GITDIR_BYTES_LIMIT
+        )
         try:
-            value = git_file.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeError) as exc:
-            raise Refusal(f"cannot read nested repository identity {git_file}: {exc}") from exc
-        prefix = "gitdir: "
-        if not value.startswith(prefix) or "\n" in value:
+            value = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise Refusal(f"nested repository .git file is not UTF-8: {git_file}") from exc
+        # The judges' gitfile parse, never a strip (#3386
+        # dead-private-module). Stripping here resolved the neighbour
+        # of a module directory whose name ends with a space -- a
+        # layout Git creates itself -- so a fence repair either
+        # refused a sound spaced submodule or, where the stripped
+        # neighbour also stood, wrote this checkout into that
+        # neighbour's core.worktree and reported success, because the
+        # closing check asks Git for this checkout's root and its own
+        # repository was never touched. A NUL also refuses by name
+        # now, where it reached resolve() as a ValueError.
+        raw = _strict_gitfile_path(value)
+        if raw is None:
             raise Refusal(f"nested repository has an invalid .git file: {git_file}")
-        raw = Path(value.removeprefix(prefix))
         admin = raw if raw.is_absolute() else checkout / raw
         try:
             admin = admin.resolve(strict=True)
@@ -33437,14 +33483,22 @@ class _GitVcs:
             # directory". A private clone has no commondir and keeps the
             # write, which lands in its own config.
             try:
-                named_common = _read_bounded_regular_file(
+                commondir_text = _read_bounded_regular_file(
                     commondir, "nested linked-worktree commondir",
                     _WORKTREE_GITDIR_BYTES_LIMIT,
-                ).decode("utf-8").strip()
+                ).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise Refusal(
                     f"nested linked-worktree commondir is not UTF-8: {commondir}"
                 ) from exc
+            # As in repair_worktree: the strict bare-path parse, so a
+            # trailing space isn't repaired over and a NUL refuses
+            # rather than crashing resolve() (#3386 dead-private-module).
+            named_common = _strict_pointer_path(commondir_text)
+            if named_common is None:
+                raise Refusal(
+                    f"nested linked-worktree commondir is malformed: {commondir}"
+                )
             common = (admin / named_common).resolve()
             if admin.parent != common / "worktrees":
                 raise Refusal(
@@ -47955,6 +48009,20 @@ def _submodule_private_history(
     checkout unchanged (#1437).
     """
 
+    broken = _broken_checkout_problem(path)
+    if broken is not None:
+        # Beside the pointer refusal in the uncached scan, and above
+        # the memo fingerprint, because discovery doesn't refuse
+        # every broken shape: it walks past an empty ``.git``
+        # directory to the slot itself and opens a sound symlink as
+        # the source, so either would be salvaged as this slot's
+        # private history. A fenced copy's dead gitfile never reaches
+        # here, since the populated gate still omits it.
+        raise Refusal(
+            f"cannot judge the private history of {path}: {broken}; "
+            "preserve it and restore or rebuild its module repository "
+            "by hand"
+        )
     policy = _PRIVATE_HISTORY_SCAN_POLICY.get()
     allow_unresolvable = policy[0] if allow_unresolvable is None else allow_unresolvable
     discard_rescue_refs = policy[1] if discard_rescue_refs is None else discard_rescue_refs
@@ -58551,28 +58619,90 @@ def _config_key_canonical(key: str) -> str:
     return f"{section.lower()}.{subsection}.{name.lower()}"
 
 
+def _config_z_entries(stdout: bytes) -> list[tuple[str, str | None]]:
+    """One `git config -z --list` listing as (key, value) pairs, in order.
+
+    The one parser every listing of this shape goes through (#3386
+    dead-private-module), and it takes bytes because `-z` alone
+    doesn't protect a carriage return: a text read's universal
+    newlines have already turned one inside a key or a value into an
+    LF, so partitioning an entry on its first LF truncated
+    ``submodule.su<CR>b.path`` at the CR, the option never read as
+    ``path``, and a submodule Git itself created -- `submodule add`
+    accepts a CR in a name or a path without complaint, where it
+    refuses an LF in a key outright -- wasn't in the inventory,
+    earned no doctor finding and wasn't visited by the fence repair
+    at all. A CR in a value fared no better, since the walk then
+    looked for a checkout at the LF spelling. Splitting the bytes
+    on NUL and each entry on its first LF keeps what Git listed,
+    and surrogateescape round-trips a name that isn't UTF-8 the way
+    ``_GitVcs._run`` arranges, rather than crashing a read. A
+    valueless key lists with no LF at all, so its value is None
+    here; callers that read it as the empty string, or skip it, say
+    so themselves.
+    """
+
+    entries: list[tuple[str, str | None]] = []
+    for entry in stdout.split(b"\0"):
+        if not entry:
+            continue
+        key, separator, value = entry.partition(b"\n")
+        entries.append(
+            (
+                key.decode("utf-8", errors="surrogateescape"),
+                value.decode("utf-8", errors="surrogateescape")
+                if separator
+                else None,
+            )
+        )
+    return entries
+
+
+def _declared_submodule_paths(stdout: bytes) -> dict[str, str]:
+    """Name to path for each submodule one `.gitmodules` listing declares.
+
+    In file order, with the last ``path`` of a name winning, as each
+    of the four copies this replaces did. A valueless ``path`` and
+    an empty name declare nothing, which the copies also agreed on.
+    """
+
+    declared: dict[str, str] = {}
+    for key, value in _config_z_entries(stdout):
+        if value is None or not key.startswith("submodule."):
+            continue
+        name, _dot, option = key[len("submodule.") :].rpartition(".")
+        if name and option == "path":
+            declared[name] = value
+    return declared
+
+
 def _config_file_values(
     vcs: _GitVcs, probe: Path, path: Path
 ) -> dict[str, str] | None:
     """Every key of one Git config file, valued as `--get KEY` prints it (#2468).
 
     One `git config --file PATH -z --list` replaces a process per key: the
-    last value of a key wins, a key written without a value reads as the
-    empty string, and surrounding whitespace is stripped, as `--get` and
-    the old `.strip()` of its output did. None when Git cannot read the
-    file (missing or malformed), where every `--get` returned nonzero.
+    last value of a key wins, and a key written without a value reads as
+    the empty string. The value stands as Git listed it, because Git's
+    own parser already took the whitespace an unquoted value carries and
+    what remains can be the last character of a path: stripping here
+    turned ``core.worktree="../../../sub "`` into a checkout that isn't
+    there, so preparation refused a sound spaced submodule by name
+    (#3386 dead-private-module). The listing is read as bytes
+    through the shared parser for the matching reason, since a text
+    read turned the CR in ``core.worktree="../../../su<CR>b"`` into
+    an LF and preparation then refused a sound checkout for naming
+    a directory nobody printed. None when Git cannot read the file
+    (missing or malformed), where every `--get` returned nonzero.
     """
 
-    listed = vcs._run(probe, ["config", "--file", str(path), "-z", "--list"], check=False)
+    listed = vcs._run_bytes(probe, ["config", "--file", str(path), "-z", "--list"])
     if listed.returncode != 0:
         return None
-    values: dict[str, str] = {}
-    for entry in listed.stdout.split("\0"):
-        if not entry:
-            continue
-        key, _separator, value = entry.partition("\n")
-        values[key] = value.strip()
-    return values
+    return {
+        key: "" if value is None else value
+        for key, value in _config_z_entries(listed.stdout)
+    }
 
 
 def _config_bool(
@@ -58678,6 +58808,116 @@ def _resolve_config_worktree(common: Path, value: str) -> Path:
     return resolved.resolve()
 
 
+def _strict_pointer_path(value: str) -> Path | None:
+    """One pointer file's path, verbatim, or None when it isn't one.
+
+    The core the gitfile and the admin links share (#3386
+    dead-private-module). Only trailing CR and LF come off -- Git
+    accepts CRLF, blank lines after the line, no final newline and a
+    lone trailing CR -- and what remains has to name a path and carry
+    no embedded CR, LF or NUL. The path itself stands verbatim, since
+    a directory may start or end with a space or hold a tab, and a
+    trailing space after a sound path therefore names a different
+    directory rather than decorating it. This isn't Git's parse
+    exactly: a NUL is invalid here although Git truncates there,
+    because handing it on would crash the lstat that judges the
+    named path, and a name holding an embedded CR or LF blocks by
+    name where Git would open it.
+    """
+
+    named = value.rstrip("\r\n")
+    if not named or any(char in named for char in "\r\n\x00"):
+        return None
+    return Path(named)
+
+
+def _linked_pointer_problem(checkout: str, common: Path) -> str | None:
+    """Why Git's linked-worktree pointers wouldn't parse back, or None.
+
+    Sharing has to ask this before it writes anything (#3386
+    dead-private-module). Reading a plain-named CR checkout correctly
+    also made it look shareable, and the pass then prepared the primary
+    repository, added a linked worktree Git was perfectly happy with,
+    and only discovered at the pin that the strict parse won't accept
+    the backlink Git wrote, because that backlink carries the CR in the
+    checkout's own path. The rollback didn't know the worktree existed,
+    so every retry refused the checkout as blocked, where the
+    predecessor had left the same layout to a stock private clone that
+    worked. Declining is the smaller direction: supporting the
+    registration would mean the backlink check, the inventory, doctor
+    and the fence root check all learning a second grammar, while a
+    private clone is sound here and only costs the sharing.
+
+    Both absolute paths Git writes are judged, the checkout's ``.git``
+    in the admin's ``gitdir`` link and the admin below ``common`` in
+    the gitfile, with the suffixes attached so a trailing CR counts as
+    the embedded one it becomes. A non-UTF-8 byte counts too, although
+    the review met the CR first: the pointer readers decode UTF-8 by
+    hand, so a checkout or a module repository carrying one stranded
+    in exactly the same place, and a tab or a vertical tab doesn't,
+    since the strict parse keeps both and Git replaces them in the
+    admin's own name. The admin's id needs no judgement of its own.
+    It comes from the checkout's last component with controls and
+    spaces replaced and every other byte kept, so it's representable
+    whenever the checkout is, and ``commondir`` is relative.
+    """
+
+    for label, named, pointer in (
+        ("checkout", checkout, f"{checkout}/.git"),
+        ("module repository", str(common), f"{common}/worktrees"),
+    ):
+        reason = next(
+            (
+                wording
+                for char, wording in (
+                    ("\r", "a carriage return"),
+                    ("\n", "a line feed"),
+                    ("\x00", "a NUL"),
+                )
+                if char in pointer
+            ),
+            None,
+        )
+        if reason is None:
+            try:
+                pointer.encode("utf-8")
+            except UnicodeEncodeError:
+                reason = "a non-UTF-8 byte"
+        if reason is not None:
+            return (
+                f"the {label} path {named!r} carries {reason}, which Git "
+                "would write into the linked worktree's pointers and the "
+                "strict pointer parse won't read back"
+            )
+    return None
+
+
+def _sharing_pointer_problem(checkout: Path, common: Path) -> str | None:
+    """Whether sharing ``checkout`` would strand it, judged as Git writes it.
+
+    Git resolves the destination before it writes the backlink, so a
+    plain link into a CR tree strands and a CR link into a plain tree
+    shares cleanly. Judging the lexical path would get both of those
+    backwards, which is why this resolves and ``common``, already
+    resolved by discovery, doesn't need it again.
+    """
+
+    return _linked_pointer_problem(str(checkout.resolve()), common)
+
+
+def _admin_link_named_path(link: Path) -> Path | None:
+    """The bare path an admin's ``commondir`` or ``gitdir`` link names.
+
+    ``OSError`` and ``UnicodeError`` propagate, as they do from the
+    gitfile parse, so a caller can word an unreadable link apart
+    from a malformed one. The bytes are decoded by hand, since a
+    text read's universal newlines would hide the very CR the parse
+    has to judge.
+    """
+
+    return _strict_pointer_path(link.read_bytes().decode("utf-8"))
+
+
 def _admin_points_back(admin: Path, checkout: Path) -> bool:
     """Whether ``admin``'s ``gitdir`` link names ``checkout``'s ``.git``."""
 
@@ -58685,11 +58925,58 @@ def _admin_points_back(admin: Path, checkout: Path) -> bool:
     if link.is_symlink() or not link.is_file():
         return False
     try:
-        named = Path(link.read_text(encoding="utf-8").strip())
+        named = _admin_link_named_path(link)
     except (OSError, UnicodeError):
+        return False
+    if named is None:
         return False
     resolved = named if named.is_absolute() else admin / named
     return resolved.resolve() == (checkout / ".git").resolve()
+
+
+def _gitfile_named_path(git_path: Path) -> Path | None:
+    """The path a ``.git`` file names, parsed strictly, or None.
+
+    One parse serves the pointer judge, the broken-checkout judge and
+    ``_checkout_git_dir``, because a looser copy in any of them is a
+    checkout Git refuses that some caller still calls sound (#3386
+    dead-private-module): stripping the value accepted a tab after
+    ``gitdir:``, which Git exits 128 on, so a tab-spelled linked
+    admin read as soundly linked and doctor named a tab-spelled
+    component nowhere at all. The ``gitdir: `` prefix is literal,
+    with its one space, and the path after it goes through
+    ``_strict_pointer_path``, the core the admin's ``commondir`` and
+    ``gitdir`` links share, so no pointer file can keep a looser
+    copy of the grammar than the others.
+
+    The bytes are decoded by hand, since a text read's universal
+    newlines would hide the very CR this has to judge. ``OSError``
+    and ``UnicodeError`` propagate, so the broken-checkout judge can
+    word an unreadable or non-UTF-8 file; its other callers treat
+    both as no readable pointer. The fence repairs keep their
+    bounded read and hand the decoded text to
+    ``_strict_gitfile_path`` directly, so no caller carries its own
+    copy of this grammar.
+    """
+
+    return _strict_gitfile_path(git_path.read_bytes().decode("utf-8"))
+
+
+def _strict_gitfile_path(value: str) -> Path | None:
+    """The path one gitfile's decoded text names, or None when it isn't one.
+
+    The literal ``gitdir: `` prefix, with its one space, and then
+    ``_strict_pointer_path`` (#3386 dead-private-module). This is
+    the whole gitfile grammar in one place; a repair that stripped
+    the text first, or took only one trailing LF off it, judged a
+    different file from the one the judges beside it had just
+    called sound.
+    """
+
+    prefix = "gitdir: "
+    if not value.startswith(prefix):
+        return None
+    return _strict_pointer_path(value[len(prefix) :])
 
 
 def _checkout_git_dir(checkout: Path) -> Path | None:
@@ -58710,12 +58997,11 @@ def _checkout_git_dir(checkout: Path) -> Path | None:
     if not git_path.is_file():
         return None
     try:
-        value = git_path.read_text(encoding="utf-8").strip()
+        raw = _gitfile_named_path(git_path)
     except (OSError, UnicodeError):
         return None
-    if not value.startswith("gitdir:") or "\n" in value:
+    if raw is None:
         return None
-    raw = Path(value.removeprefix("gitdir:").strip())
     named = raw if raw.is_absolute() else checkout / raw
     return None if named.is_symlink() else named.resolve()
 
@@ -58730,8 +59016,14 @@ def _linked_worktree_pointers(
     a shared ``core.worktree`` naming a path that no longer exists.
     The ``.git`` file names the admin directory and the admin's
     ``commondir`` names the common directory, which is also how a
-    linked worktree tells itself from a private clone. Both pointers
-    have to agree: the admin's ``gitdir`` link must name this
+    linked worktree tells itself from a private clone. Every pointer
+    file goes through the strict parse the gitfile uses, because a
+    stripping copy here was the same hole one file further in (#3386
+    dead-private-module): a trailing space in ``commondir`` makes
+    Git exit 128 in the submodule and the top checkout while this
+    judge called the registration sound, and a NUL in either link
+    crashed the inventory instead of earning a finding. Both
+    pointers have to agree: the admin's ``gitdir`` link must name this
     checkout's ``.git`` file back, so a registration left behind by a
     removed worktree can't claim whatever unrelated directory later
     took its path.
@@ -58752,13 +59044,13 @@ def _linked_worktree_pointers(
     if git_file.is_symlink() or not git_file.is_file():
         return None, None
     try:
-        value = git_file.read_text(encoding="utf-8").strip()
+        raw = _gitfile_named_path(git_file)
     except (OSError, UnicodeError):
         return None, None
-    if not value.startswith("gitdir:") or "\n" in value:
-        return None, None
-    raw = Path(value.removeprefix("gitdir:").strip())
-    if not str(raw):
+    if raw is None:
+        # A spelling Git won't parse isn't linked-shaped either, so
+        # the broken-checkout judge names it rather than this one
+        # claiming an admin Git can't reach.
         return None, None
     named_admin = raw if raw.is_absolute() else checkout / raw
     admin = named_admin.resolve()
@@ -58790,24 +59082,38 @@ def _linked_worktree_pointers(
         link = admin / "gitdir"
         if link.is_symlink():
             return problem("that admin's gitdir link is a symlink")
+        if not link.is_file():
+            return problem("that admin holds no gitdir link back to this checkout")
         try:
-            named_back = link.read_text(encoding="utf-8").strip()
+            named_back = _admin_link_named_path(link)
         except (OSError, UnicodeError):
-            named_back = ""
-        if named_back:
-            back = Path(named_back)
-            back = back if back.is_absolute() else admin / back
+            return problem("that admin's gitdir link can't be read")
+        if named_back is None:
+            # Git's status doesn't consult this link, so this doesn't
+            # claim Git can't open the checkout; what it breaks is
+            # the registration, which is this judge's whole question.
             return problem(
-                f"that admin's gitdir link names {back.resolve()} instead of "
-                f"{git_file}, so the admin belongs to another worktree "
-                "(a copied or hand-moved checkout, most likely)"
+                f"that admin's gitdir link {link} isn't a valid bare path "
+                "(one path and nothing else), so the registration "
+                "doesn't prove it belongs to this checkout"
             )
-        return problem("that admin holds no gitdir link back to this checkout")
+        back = named_back if named_back.is_absolute() else admin / named_back
+        return problem(
+            f"that admin's gitdir link names {back.resolve()} instead of "
+            f"{git_file}, so the registration doesn't name this "
+            "checkout (a copied or hand-moved checkout, or a "
+            "hand-edited link, most likely)"
+        )
     try:
-        named = commondir.read_text(encoding="utf-8").strip()
+        named = _admin_link_named_path(commondir)
     except (OSError, UnicodeError):
         return problem("that admin's commondir link can't be read")
-    common = (Path(named) if Path(named).is_absolute() else admin / named).resolve()
+    if named is None:
+        return problem(
+            f"that admin's commondir link {commondir} isn't a valid "
+            "bare path (one path and nothing else)"
+        )
+    common = (named if named.is_absolute() else admin / named).resolve()
     if admin.parent != common / "worktrees":
         return problem(
             f"that admin's commondir names {common}, whose worktrees "
@@ -58822,6 +59128,99 @@ def _linked_worktree_admin(checkout: Path) -> tuple[Path, Path] | None:
     return _linked_worktree_pointers(checkout)[0]
 
 
+def _broken_checkout_problem(path: Path) -> str | None:
+    """Why ``path``'s ``.git`` entry is present but no repository, or None.
+
+    The pointer judge answers for linked-shaped checkouts, and the
+    populated gate answers removal's question -- whether authored
+    work can be inspected there -- so neither names a dead private
+    module or a malformed gitfile in a live slot (#3386
+    dead-private-module). This judge fills exactly that gap, and it
+    says so by construction: a checkout the pointer judge claims,
+    sound or disagreeing, gets no answer here, which also keeps a
+    linked admin out of the structural test below, since an admin
+    holds ``HEAD`` and ``refs/`` but no ``objects/``.
+
+    A missing ``.git`` is no checkout rather than a broken one, so a
+    missing, empty or deinited submodule keeps sharing normally.
+    Everything present has to prove itself without Git discovery,
+    because discovery is what these shapes defeat: it walks past an
+    empty ``.git`` directory to the slot's own repository, and it
+    opens a sound symlinked ``.git`` as whatever repository the link
+    happens to name. No Git process runs here, so doctor's per-run
+    process count doesn't move. ``HEAD``'s contents aren't parsed
+    either, since an unborn repository has to stay unblocked and a
+    hand parser would risk refusing layouts Git accepts; a
+    structurally sound directory whose ``HEAD`` is garbage still
+    reaches discovery, where the inventory blocks it generically.
+    """
+
+    if _linked_worktree_pointers(path) != (None, None):
+        return None
+    git_path = path / ".git"
+    structural = "isn't a git directory (no HEAD file beside objects/ and refs/)"
+    try:
+        entry = os.lstat(git_path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        # A declared path that isn't a directory lands here too.
+        return (
+            f"its .git entry {git_path} can't be examined "
+            f"({exc.strerror or exc})"
+        )
+    if stat.S_ISLNK(entry.st_mode):
+        return (
+            f"its .git entry {git_path} is a symlink, which makes the "
+            "checkout unverifiable: Git would open whatever repository "
+            "the link names, not necessarily this checkout's"
+        )
+    if stat.S_ISDIR(entry.st_mode):
+        return None if _is_git_repository_directory(git_path) else (
+            f"its .git directory {git_path} {structural}"
+        )
+    if not stat.S_ISREG(entry.st_mode):
+        return f"its .git entry {git_path} isn't a regular file or a directory"
+    try:
+        raw = _gitfile_named_path(git_path)
+    except UnicodeError:
+        return f"its .git file {git_path} isn't UTF-8"
+    except OSError as exc:
+        return f"its .git file {git_path} can't be read ({exc.strerror or exc})"
+    if raw is None:
+        return (
+            f"its .git file {git_path} isn't a valid gitfile "
+            "(one 'gitdir: <path>' line and nothing else)"
+        )
+    named = raw if raw.is_absolute() else path / raw
+    try:
+        target = os.lstat(named)
+    except FileNotFoundError:
+        return (
+            f"its .git file {git_path} names {named.resolve()}, but "
+            "that git directory doesn't exist"
+        )
+    except OSError as exc:
+        return (
+            f"its .git file {git_path} names {named}, but that git "
+            f"directory can't be examined ({exc.strerror or exc})"
+        )
+    if stat.S_ISLNK(target.st_mode):
+        return (
+            f"its .git file {git_path} names {named}, but that git "
+            "directory is a symlink, which makes the checkout unverifiable"
+        )
+    if not stat.S_ISDIR(target.st_mode):
+        return (
+            f"its .git file {git_path} names {named.resolve()}, but "
+            "that path isn't a directory"
+        )
+    return None if _is_git_repository_directory(named) else (
+        f"its .git file {git_path} names {named.resolve()}, but "
+        f"that directory {structural}"
+    )
+
+
 def _declared_submodule_needs_judging(path: Path) -> bool:
     """Whether a declared submodule is populated or carries a bad pointer.
 
@@ -58829,11 +59228,16 @@ def _declared_submodule_needs_judging(path: Path) -> bool:
     doesn't exist, and the populated gate alone calls that
     unpopulated: removal legitimately treats a fenced copy's dead
     gitdir that way, but the repair command and doctor must name it
-    rather than report a successful repair of nothing.
+    rather than report a successful repair of nothing. A dead
+    private module isn't linked-shaped at all, so the broken-checkout
+    judge is the third way a declared path earns a look (#3386
+    dead-private-module).
     """
 
-    return _submodule_worktree_populated(path) or (
-        _linked_worktree_pointers(path)[1] is not None
+    return (
+        _submodule_worktree_populated(path)
+        or _linked_worktree_pointers(path)[1] is not None
+        or _broken_checkout_problem(path) is not None
     )
 
 
@@ -59035,8 +59439,13 @@ def _linked_worktree_pins(
         if admin.is_symlink() or not admin.is_dir() or not link.is_file():
             continue
         try:
-            named = Path(link.read_text(encoding="utf-8").strip())
+            named = _admin_link_named_path(link)
         except (OSError, UnicodeError):
+            continue
+        if named is None:
+            # A NUL here used to crash the resolve() below; the slot's
+            # own walk names the registration through the pointer
+            # judge, and there's no checkout here to judge a pin for.
             continue
         checkout = (
             named.parent
@@ -59199,11 +59608,8 @@ def _identity_shared_extension_refusal(
 def _owns_common_dir(vcs: _GitVcs, probe: Path, common: Path) -> bool:
     """Whether ``probe`` is the main worktree that owns ``common`` (#2600)."""
 
-    result = vcs._run(probe, ["rev-parse", "--absolute-git-dir"], check=False)
-    return (
-        result.returncode == 0
-        and Path(result.stdout.strip()).resolve() == common.resolve()
-    )
+    lines = _git_dir_lines(vcs, probe)
+    return lines is not None and Path(lines[0]).resolve() == common.resolve()
 
 
 def _identity_worktree_refusal(shared: Path, state: _WorktreeConfigState) -> str:
@@ -59352,7 +59758,7 @@ def _apply_slot_git_identity(
                 f"{identity.name} <{identity.email}>",
                 file=sys.stderr,
             )
-        private_roots = (Path(private.stdout.strip()).resolve(), path.resolve())
+        private_roots = (Path(_printed_git_path(private.stdout)).resolve(), path.resolve())
         for relative, outcome in _set_submodule_git_identity(
             vcs, path, private_roots, settings
         ):
@@ -59382,22 +59788,24 @@ def _set_submodule_git_identity(
         modules = repository / ".gitmodules"
         if modules.is_symlink() or not modules.is_file():
             return
-        listed = vcs._run(
-            repository, ["config", "--file", str(modules), "-z", "--list"], check=False
+        listed = vcs._run_bytes(
+            repository, ["config", "--file", str(modules), "-z", "--list"]
         )
         if listed.returncode != 0:
             outcomes.append(
-                (prefix or ".", "not set: cannot read .gitmodules: " + listed.stderr.strip())
+                (
+                    prefix or ".",
+                    "not set: cannot read .gitmodules: "
+                    + listed.stderr.decode("utf-8", errors="surrogateescape").strip(),
+                )
             )
             return
-        declared: dict[str, str] = {}
-        for entry in listed.stdout.split("\0"):
-            key, separator, value = entry.partition("\n")
-            if not separator or not key.startswith("submodule."):
-                continue
-            name, _dot, option = key[len("submodule.") :].rpartition(".")
-            if name and option == "path":
-                declared[name] = value
+        # Bytes through the shared parser, so a CR in a name reaches
+        # the broken judge below instead of dropping the declaration
+        # here (#3386 dead-private-module). Git answers the
+        # ``submodule.<name>.url`` lookup normally with the CR in
+        # the key, so nothing else in this walk had to move.
+        declared = _declared_submodule_paths(listed.stdout)
         for name, raw in declared.items():
             display = f"{prefix}{raw}"
             relative = Path(raw)
@@ -59410,33 +59818,30 @@ def _set_submodule_git_identity(
             if url.returncode != 0:
                 continue
             nested = repository / relative
-            if nested.is_symlink() or not nested.is_dir():
-                outcomes.append(
-                    (display, "not set: initialised but missing (no checkout at this path)")
-                )
-                continue
-            pointer_problem = _linked_worktree_pointers(nested)[1]
-            if pointer_problem is None and not _submodule_worktree_populated(nested):
-                outcomes.append(
-                    (display, "not set: initialised but missing (no checkout at this path)")
-                )
-                continue
-            if pointer_problem is not None:
-                # Discovery opens the sibling's admin, so a --worktree
-                # identity write here would land in the sibling.
-                outcomes.append((display, f"not set: {pointer_problem}"))
-                continue
-            git_dir = vcs._run(nested, ["rev-parse", "--absolute-git-dir"], check=False)
-            common = vcs._run(
-                nested,
-                ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                check=False,
+            problem = _linked_worktree_pointers(nested)[1] or _broken_checkout_problem(
+                nested
             )
-            if git_dir.returncode != 0 or common.returncode != 0:
+            if problem is not None:
+                # Discovery opens the sibling's admin for a copy, so a
+                # --worktree identity write would land in the sibling;
+                # a dead module is named rather than called missing,
+                # although nothing was being written either way.
+                outcomes.append((display, f"not set: {problem}"))
+                continue
+            if (
+                nested.is_symlink()
+                or not nested.is_dir()
+                or not _submodule_worktree_populated(nested)
+            ):
+                outcomes.append(
+                    (display, "not set: initialised but missing (no checkout at this path)")
+                )
+                continue
+            dirs = _submodule_git_dirs(vcs, nested)
+            if dirs is None:
                 outcomes.append((display, "not set: Git cannot open this submodule"))
                 continue
-            module_dir = Path(git_dir.stdout.strip()).resolve()
-            common_dir = Path(common.stdout.strip()).resolve()
+            module_dir, common_dir = dirs
             if _is_shared_submodule_gitdir(module_dir, common_dir):
                 # #1206: a shared submodule's repository is common to every
                 # slot, so a plain `git config` would leak this slot's
@@ -59512,10 +59917,30 @@ def _git_dir_lines(vcs: _GitVcs, path: Path) -> tuple[str, str] | None:
         ["rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"],
         check=False,
     )
-    lines = completed.stdout.splitlines()
-    if completed.returncode != 0 or len(lines) != 2:
+    # Split on LF alone, with the trailing empty piece accounted
+    # for (#3386 dead-private-module). Stripping reported the
+    # neighbour that isn't there for a module directory ending
+    # with a space, and splitlines also splits on a vertical tab,
+    # a form feed, the file, group and record separators, NEL and
+    # U+2028 and U+2029, every one of which Git accepts in a
+    # submodule's name or path -- such a layout opened in Git and
+    # then read here as a submodule Git cannot open, which its
+    # identity walk had set happily before it moved onto this
+    # helper. An LF inside a name stays ambiguous in a two-line
+    # protocol that offers no -z, and a CR fares no better here,
+    # because the text read has already turned it into an LF;
+    # both keep answering None, so their callers block by name
+    # rather than naming a directory nobody printed. That claim
+    # needs the walks to reach this helper, which is why the
+    # `.gitmodules` listings are read as bytes: while they were
+    # text, a CR declaration vanished upstream and no caller
+    # blocked anything.
+    lines = completed.stdout.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if completed.returncode != 0 or len(lines) != 2 or not all(lines):
         return None
-    return lines[0].strip(), lines[1].strip()
+    return lines[0], lines[1]
 
 
 def _submodule_git_dirs(
@@ -59554,6 +59979,9 @@ class _DoctorGitVcs(_GitVcs):
 
     def __init__(self) -> None:
         self._answers: dict[tuple[str, tuple[str, ...]], subprocess.CompletedProcess[str]] = {}
+        self._byte_answers: dict[
+            tuple[str, tuple[str, ...]], subprocess.CompletedProcess[bytes]
+        ] = {}
 
     @staticmethod
     def _memoizable(args: Sequence[str]) -> bool:
@@ -59606,6 +60034,45 @@ class _DoctorGitVcs(_GitVcs):
             )
         return completed
 
+    def _run_bytes(  # type: ignore[override]
+        self,
+        repository: Path,
+        args: Sequence[str],
+        *,
+        input_bytes: bytes | None = None,
+        env_overrides: Mapping[str, str] | None = None,
+        timeout_seconds: float | None = None,
+        timeout_refusal: str | None = None,
+        config: Sequence[tuple[str, str]] = (),
+    ) -> subprocess.CompletedProcess[bytes]:
+        # The `-z` config listings moved to bytes so a CR in a key
+        # or a value survives (#3386 dead-private-module), and the
+        # memo has to move with them, or doctor asks each config
+        # file again in every walk that reads it.
+        if (
+            input_bytes is not None
+            or env_overrides
+            or timeout_seconds is not None
+            or timeout_refusal is not None
+            or config
+            or not self._memoizable(args)
+        ):
+            return _GitVcs._run_bytes(
+                repository,
+                args,
+                input_bytes=input_bytes,
+                env_overrides=env_overrides,
+                timeout_seconds=timeout_seconds,
+                timeout_refusal=timeout_refusal,
+                config=config,
+            )
+        key = (str(repository), tuple(args))
+        completed = self._byte_answers.get(key)
+        if completed is None:
+            completed = _GitVcs._run_bytes(repository, args)
+            self._byte_answers[key] = completed
+        return completed
+
     def common_directory(self, repository: Path) -> Path:
         # The same `rev-parse` that _submodule_git_dirs asks, so one Git
         # process answers both walks; the checks are _GitVcs's.
@@ -59656,20 +60123,12 @@ def _declared_submodules(vcs: _GitVcs, repository: Path) -> list[tuple[str, str]
     # From outside any repository, like the config reader: Git won't
     # start in one whose common config holds an invalid boolean, and
     # that state must not hide every submodule below it.
-    listed = vcs._run(
-        Path("/"), ["config", "--file", str(modules), "-z", "--list"], check=False
+    listed = vcs._run_bytes(
+        Path("/"), ["config", "--file", str(modules), "-z", "--list"]
     )
     if listed.returncode != 0:
         return []
-    declared: dict[str, str] = {}
-    for entry in listed.stdout.split("\0"):
-        key, separator, value = entry.partition("\n")
-        if not separator or not key.startswith("submodule."):
-            continue
-        name, _dot, option = key[len("submodule.") :].rpartition(".")
-        if name and option == "path":
-            declared[name] = value
-    return list(declared.items())
+    return list(_declared_submodule_paths(listed.stdout).items())
 
 
 def _shared_module_prep_state(
@@ -59687,12 +60146,17 @@ def _shared_module_prep_state(
     caller refuses with that remedy rather than rewriting the repository).
     """
 
-    pointer_problem = _linked_worktree_pointers(source_submodule)[1]
-    if pointer_problem is not None:
+    problem = _linked_worktree_pointers(
+        source_submodule
+    )[1] or _broken_checkout_problem(source_submodule)
+    if problem is not None:
+        # A dead source isn't an absent one: a private slot submodule
+        # blocks with the real detail, while an empty one still
+        # reports not shared and keeps the stock clone.
         return (
             "unexpected",
             f"the source submodule at {source_submodule} can't be shared "
-            f"from: {pointer_problem}",
+            f"from: {problem}",
             None,
         )
     if not _submodule_worktree_populated(source_submodule):
@@ -60097,6 +60561,15 @@ def _prefetch_pinned_submodule_commits(
         state, _detail, common = _shared_module_prep_state(vcs, source_sub)
         if state == "no-module" or common is None:
             continue
+        if _linked_pointer_problem(raw, common) is not None:
+            # Sharing will decline this one and everything below it
+            # (#3386 dead-private-module), so its pinned commit isn't
+            # needed in the shared store and a fetch that can't get it
+            # shouldn't refuse a create the stock clone would serve.
+            # The relative path is what's known here; the slot's own
+            # ancestors aren't, and the locked sharing pass judges the
+            # resolved checkout exactly.
+            continue
         _ensure_pinned_submodule_commit(
             vcs, repository, source_sub, name, fields[2], common
         )
@@ -60116,6 +60589,12 @@ def _source_module_common(vcs: _GitVcs, source_submodule: Path) -> Path | None:
     """
 
     if not _submodule_worktree_populated(source_submodule):
+        return None
+    if _broken_checkout_problem(source_submodule) is not None:
+        # The populated gate calls an empty ``.git`` directory and a
+        # sound symlink populated, and neither proves ownership: one
+        # would name the empty directory itself, the other whatever
+        # repository the link happens to name.
         return None
     git_dir = _checkout_git_dir(source_submodule)
     if git_dir is not None:
@@ -60141,7 +60620,10 @@ def _share_checkout_submodules(
     a linked worktree of it at the slot's submodule path, detached at the
     superproject's recorded gitlink, so a later `git submodule update --init`
     hook is a no-op. Submodules with no source module repository keep the
-    stock hook-clone behaviour and are reported as unshared. A private
+    stock hook-clone behaviour and are reported as unshared, and so does
+    one whose checkout or module repository path Git's linked pointers
+    wouldn't parse back from, which is decided before anything is
+    fetched, prepared or added (#3386 dead-private-module). A private
     clone a hook made is left exactly as it is, while one shared on an
     earlier pass gets its location pin. Recovery and recycle therefore
     pin a slot an older create left vulnerable, as long as it's still
@@ -60173,6 +60655,20 @@ def _share_checkout_submodules(
                 "that admin belongs to, restore or remove the copy "
                 "or hand-moved checkout, and repair the pointers by "
                 "hand, then rerun; nothing here pins or walks it"
+            )
+        broken = _broken_checkout_problem(slot_sub)
+        if broken is not None:
+            # The same gate, for a checkout Git can't open at all:
+            # the populated gate would call a dead module unpopulated
+            # work for ``worktree add`` to refuse over the files
+            # already there, and an empty ``.git`` directory populated
+            # work to leave as-is. Neither may reach the gitlink read.
+            raise Refusal(
+                f"cannot share submodule {raw} at {slot_sub}: {broken}. "
+                "remedy: preserve the checkout's files and restore or "
+                "rebuild its module repository by hand, then rerun; "
+                "don't delete the checkout or clone over it, since "
+                "those files may be the only copy of someone's work"
             )
         if _submodule_worktree_populated(slot_sub):
             source_common = _source_module_common(vcs, source_sub)
@@ -60212,6 +60708,18 @@ def _share_checkout_submodules(
                 "stock per-slot clone"
             )
             continue
+        unshareable = _sharing_pointer_problem(slot_sub, common)
+        if unshareable is not None:
+            # Before the snapshot, the fetch and the preparation, the
+            # way an unexpected source is left to the stock clone. The
+            # checkout is sound and a private clone serves it; what's
+            # missing is a pointer grammar that can name it, and
+            # discovering that at the pin is what stranded the slot.
+            outcomes.append(
+                f"{raw}: not shared: {unshareable}; post-provision "
+                "hooks keep the stock per-slot clone"
+            )
+            continue
         entry: _SharedConfigRollback | None = None
         if snapshots is not None:
             entry = _SharedConfigRollback(
@@ -60225,20 +60733,47 @@ def _share_checkout_submodules(
             vcs, source_repository, source_sub, name, gitlink, common,
             allow_fetch=fetch_pinned,
         )
-        changed = _prepare_shared_submodule_repo(vcs, source_sub)
+        _prepare_shared_submodule_repo(vcs, source_sub)
         if entry is not None:
-            if not changed:
-                assert snapshots is not None
-                snapshots.remove(entry)
-                entry = None
-            else:
-                entry.after = _common_config_snapshot(common)
+            # Kept even where the source was already prepared and the
+            # config didn't move (#3386 dead-private-module): the entry
+            # is what records the worktree below, and dropping it left
+            # a pin refusal with no snapshot at all, which was worse
+            # than the unprepared spelling of the same failure.
+            entry.after = _common_config_snapshot(common)
         if slot_sub.is_dir() and not any(slot_sub.iterdir()):
             slot_sub.rmdir()
         vcs._run(source_sub, ["worktree", "add", "--detach", str(slot_sub), gitlink])
-        _pin_or_refuse(vcs, slot_sub, f"shared submodule {raw}")
         if entry is not None:
+            # Recorded where the worktree starts existing, not where
+            # the pin returns, so the rollback knows about it whatever
+            # the pin does. Recording it before the add would be worse:
+            # a refused add over files already there would have the
+            # rollback trying to remove a directory this attempt never
+            # made, and then skipping the config restore when Git
+            # refused that.
             entry.added_worktree = slot_sub
+        try:
+            _pin_or_refuse(vcs, slot_sub, f"shared submodule {raw}")
+        except BaseException:
+            # The preflight above covers the pointers anybody can
+            # predict, and this is the insurance for the refusal
+            # nobody did. A linked checkout whose pin won't stand is
+            # the state no retry can repair, so the attempt takes its
+            # own worktree back out here rather than leaving the
+            # rollback to do it -- recycle shares without snapshots
+            # at all, and it would have had nobody to leave it to.
+            # A removal that fails keeps the entry recorded, so the
+            # rollback still tries and still says what it left.
+            with contextlib.suppress(Exception):
+                removed = vcs._run(
+                    source_sub,
+                    ["worktree", "remove", "--force", str(slot_sub)],
+                    check=False,
+                )
+                if removed.returncode == 0 and entry is not None:
+                    entry.added_worktree = None
+            raise
         print(
             f"shared-submodule: {slot_checkout}/{raw} is a linked worktree of "
             f"{common} at {gitlink} (objects shared, no per-slot clone)",
@@ -60464,8 +60999,34 @@ def _shared_submodule_doctor_findings(
         record: ActiveRecord, machine: str, slot_sub: Path, source_sub: Path, display: str
     ) -> None:
         try:
+            linked, pointer_problem = _linked_worktree_pointers(slot_sub)
+            if pointer_problem is not None or _broken_checkout_problem(
+                slot_sub
+            ) is not None:
+                # The worktree-config check names a broken slot
+                # checkout, and this walk adds no finding of its
+                # own for it, which is why the check
+                # stands above the preparation state: an unprepared
+                # source used to earn a second finding for a checkout
+                # nobody can open anyway. Discovery would open the
+                # sibling's admin for a copy, or the slot itself for
+                # an empty ``.git`` directory, so this walk neither
+                # judges nor recurses into it.
+                return
             state, detail, common = _shared_module_prep_state(vcs, source_sub)
-            if state in ("unprepared", "unexpected"):
+            # A checkout sharing would decline isn't shareable-but-
+            # unshared, so neither the preparation row nor the private
+            # one belongs here (#3386 dead-private-module): both named
+            # a remedy that strands the slot or deletes its checkout.
+            # An unexpected source keeps its row, since that finding is
+            # about the repository rather than the sharing, and a sound
+            # linked checkout is never judged here at all.
+            unshareable = (
+                linked is None
+                and common is not None
+                and _sharing_pointer_problem(slot_sub, common) is not None
+            )
+            if state == "unexpected" or (state == "unprepared" and not unshareable):
                 findings.append(
                     _operational_finding(
                         "shared-submodule-unprepared",
@@ -60477,14 +61038,11 @@ def _shared_submodule_doctor_findings(
                         "remedy",
                     )
                 )
-            if _linked_worktree_pointers(slot_sub)[1] is not None:
-                # The worktree-config check names the disagreement;
-                # discovery would open the sibling's admin here, so
-                # this walk neither judges nor recurses into it.
-                return
             dirs = _submodule_git_dirs(vcs, slot_sub)
             if dirs is not None and not _is_shared_submodule_gitdir(*dirs):
                 if dirs[0] == dirs[1]:
+                    if unshareable:
+                        return
                     findings.append(
                         _operational_finding(
                             "shared-submodule-private",
@@ -60605,6 +61163,36 @@ def _worktree_config_doctor_findings(
                     "and repair the .git, gitdir and commondir pointers "
                     "by hand before trusting git status there; don't "
                     "reset it. doctor changed nothing",
+                )
+            )
+            return
+        broken = _broken_checkout_problem(probe)
+        if broken is not None:
+            # Beside the pointer finding, under the same dedup and
+            # kind, so a broken checkout adds no JSON vocabulary.
+            # This probe also covers the slot top and the source
+            # repository, and the submodule walk below keeps
+            # recursing, because doctor should name a bad ancestor
+            # and its leaf rather than stop at the first one.
+            if probe.resolve() in seen_problems:
+                return
+            seen_problems.add(probe.resolve())
+            findings.append(
+                _operational_finding(
+                    "worktree-config-core-worktree-in-common",
+                    record.slot,
+                    machine,
+                    f"checkout {probe} ({label}) is broken: {broken}. "
+                    "Plain git there may refuse outright, or resolve "
+                    "another repository altogether, and `wrkslots "
+                    f"share-submodules {record.slot} --apply` blocks it "
+                    "by name rather than reporting a repair of nothing. "
+                    "remedy: preserve the checkout's files and restore "
+                    "or rebuild its module repository by hand, then "
+                    "rerun doctor; don't delete the checkout or clone "
+                    "over it, since wrkslots can't know whether those "
+                    "files are the only copy of someone's work. doctor "
+                    "changed nothing",
                 )
             )
             return
@@ -61052,8 +61640,18 @@ def _run_setup_hook_installers(
                     )
                 )
                 continue
-            pointer_problem = _linked_worktree_pointers(repository)[1]
+            pointer_problem = _linked_worktree_pointers(
+                repository
+            )[1] or _broken_checkout_problem(repository)
             if pointer_problem is not None:
+                # Discovery walks past an empty ``.git`` directory
+                # to the superproject, whose admin then qualifies
+                # as private to this slot, so the installer would
+                # run with its ``git config`` writes landing in the
+                # superproject's common config (#3386
+                # dead-private-module). Ordinary create and recycle
+                # verify status first and can't reach that state;
+                # an external break before the installers can.
                 results.append(
                     SetupHookResult(
                         str(repository), "inspection-failed", detail=pointer_problem
@@ -68413,22 +69011,12 @@ def _declared_submodules_at(
         for mode, _oid, path in vcs.tree_entries(repository, commit)
     ):
         return []
-    listed = vcs._run(
-        repository,
-        ["config", "--blob", f"{commit}:.gitmodules", "-z", "--list"],
-        check=False,
+    listed = vcs._run_bytes(
+        repository, ["config", "--blob", f"{commit}:.gitmodules", "-z", "--list"]
     )
     if listed.returncode != 0:
         return []
-    declared: dict[str, str] = {}
-    for entry in listed.stdout.split("\0"):
-        key, separator, value = entry.partition("\n")
-        if not separator or not key.startswith("submodule."):
-            continue
-        name, _dot, option = key[len("submodule.") :].rpartition(".")
-        if name and option == "path":
-            declared[name] = value
-    return list(declared.items())
+    return list(_declared_submodule_paths(listed.stdout).items())
 
 
 def _assert_recycle_shared_pinned_commits(
@@ -68483,6 +69071,19 @@ def _assert_recycle_shared_pinned_commits(
                     "-- nothing changed. remedy: repair the "
                     "pointers by hand, then rerun recycle"
                 )
+            broken = _broken_checkout_problem(slot_sub)
+            if broken is not None:
+                # Status refuses the ordinary case long before this,
+                # but the preflight exists to predict what sharing
+                # will meet after the clean.
+                raise Refusal(
+                    f"cannot share {checkout.name}/{child} at "
+                    f"{slot_sub}: {broken}. state: REFUSED -- nothing "
+                    "changed. remedy: preserve the checkout's files "
+                    "and restore or rebuild its module repository by "
+                    "hand, then rerun recycle; don't delete the "
+                    "checkout or clone over it"
+                )
             if _submodule_worktree_populated(slot_sub):
                 if dirs is not None:
                     visit(source_sub, slot_sub, child, vcs.head(slot_sub), slot_sub, depth + 1)
@@ -68492,6 +69093,11 @@ def _assert_recycle_shared_pinned_commits(
                 continue
             state, _detail, common = _shared_module_prep_state(vcs, source_sub)
             if state == "no-module" or common is None:
+                continue
+            if _sharing_pointer_problem(slot_sub, common) is not None:
+                # Sharing declines it and everything below it (#3386
+                # dead-private-module), so admission shouldn't refuse a
+                # recycle over a commit the shared store won't need.
                 continue
             if not vcs.commit_present(source_sub, gitlink):
                 raise Refusal(
@@ -82198,7 +82804,10 @@ def _audit_private_history_absent(
     its own refusals, exactly as before.
     """
 
-    if _linked_worktree_pointers(path)[1] is not None:
+    if (
+        _linked_worktree_pointers(path)[1] is not None
+        or _broken_checkout_problem(path) is not None
+    ):
         return False  # The full scan refuses it by name.
     _assert_files_ref_storage(vcs, path)
     common = vcs.common_directory(path)
@@ -82803,9 +83412,18 @@ def _share_submodules_inventory(
 
     def visit(slot_sub: Path, source_sub: Path, display: str) -> None:
         linked, pointer_problem = _linked_worktree_pointers(slot_sub)
-        if pointer_problem is not None:
+        problem = pointer_problem or _broken_checkout_problem(slot_sub)
+        if problem is not None:
+            # A broken component stops the inventory at the blocked
+            # ancestor exactly as a mismatched one does, and the
+            # detail names what was found rather than the generic
+            # refusal discovery would have produced -- where
+            # discovery refuses at all, since it walks past an empty
+            # ``.git`` directory to the slot's own repository. The
+            # apply then needs nothing new: sound pins stand first,
+            # and a blocked entry refuses by name.
             entries.append(
-                {"submodule": display, "state": "blocked", "detail": pointer_problem}
+                {"submodule": display, "state": "blocked", "detail": problem}
             )
             return
         dirs = _submodule_git_dirs(vcs, slot_sub) if linked is None else None
@@ -82898,6 +83516,27 @@ def _share_submodules_inventory(
                     "to share; nothing to convert against"
                 )
                 entry["reclaimable_bytes"] = 0
+            elif (
+                unshareable := _sharing_pointer_problem(slot_sub, shared_common)
+            ) is not None:
+                # Sound, and still not convertible (#3386
+                # dead-private-module). Listing it as private and
+                # reclaimable sent the apply down the destructive road:
+                # it transferred the tips, prepared the source, deleted
+                # the slot checkout, added the linked worktree and only
+                # then refused at the pin, after which no command could
+                # convert, share or recover the slot. Blocked is the
+                # existing answer for a conversion that can't run, and
+                # it has to block the slot rather than merely skip this
+                # entry, because converting a private ancestor deletes
+                # the whole tree below it and then its store.
+                entry["state"] = "blocked"
+                entry["detail"] = (
+                    f"it can't be shared or converted: {unshareable}; "
+                    "it stays a private clone, which is sound, and "
+                    "renaming that path is the only way to share it"
+                )
+                entry["reclaimable_bytes"] = 0
             else:
                 # Tips the shared store must hold before conversion: HEAD
                 # and every ref of the private repository.
@@ -82968,15 +83607,19 @@ def _slot_checkout_pins(
         if not path.is_dir():
             continue
         linked, pointer_problem = _linked_worktree_pointers(path)
-        if pointer_problem is not None:
+        problem = pointer_problem or _broken_checkout_problem(path)
+        if problem is not None:
             # The quieter hole: skipping this checkout let an apply
             # succeed with no pins while the checkout stayed
-            # unreadable, or quietly reading a sibling's index.
+            # unreadable, or quietly reading a sibling's index. A
+            # malformed top ``.git`` was worse still, because the
+            # phantom submodule below it pinned cleanly and the
+            # command reported success without mentioning the top.
             pins.append(
                 {
                     "checkout": checkout.name,
                     "slot_path": str(path),
-                    "pin_problem": pointer_problem,
+                    "pin_problem": problem,
                     "unreadable": True,
                 }
             )
@@ -83214,6 +83857,23 @@ def _cmd_share_submodules(args: argparse.Namespace) -> int:
                     f"cannot share submodule {entry['submodule']}: "
                     f"{entry.get('prep_detail')}. remedy: inspect the primary "
                     f"submodule repository and rerun{pins_stand}"
+                )
+            # Judged again here, where the conversion is about to
+            # transfer, prepare and delete (#3386 dead-private-module):
+            # the inventory blocks the predictable spelling, and a
+            # checkout whose resolved path moved under the command --
+            # a link repointed while the pins stood -- shouldn't get
+            # past the one check that stands before the deletion.
+            _state, _detail, shared_common = _shared_module_prep_state(
+                vcs, Path(str(entry["source_path"]))
+            )
+            if shared_common is not None and (
+                unshareable := _sharing_pointer_problem(slot_sub, shared_common)
+            ) is not None:
+                raise Refusal(
+                    f"cannot convert submodule {entry['submodule']}: "
+                    f"{unshareable}; it stays a private clone, and "
+                    f"nothing was transferred, prepared or deleted{pins_stand}"
                 )
         # Transfer every unreachable tip into the shared store and read back.
         converted: list[dict[str, object]] = []
@@ -88160,13 +88820,35 @@ def _module_declared_worktree(
 
 
 def _worktree_gitdir(worktree: Path) -> Path | None:
-    """The Git directory a populated worktree's `.git` entry resolves to."""
+    """The Git directory a populated worktree's `.git` entry resolves to.
+
+    The strict parse goes first, and the legacy stripping read stands
+    behind it (#3386 dead-private-module). Git creates a module
+    directory whose name ends with a space itself -- ``git submodule
+    add --name "sub "`` -- and the stripping read alone looked for
+    the stripped neighbour, so a sound private clone read as no
+    checkout at all once the judges started parsing verbatim. Taking
+    either read keeps the answer monotone: everything the stripping
+    read found still resolves, a tab gitfile included, a fenced
+    copy's dead git directory exists under neither, and the only
+    layouts added are the sound spaced ones. Where both reads name
+    an existing directory they can differ, and the strict one is
+    where Git looks, so it's the one that wins.
+    """
 
     entry = worktree / ".git"
     if entry.is_dir():
         return entry
     if not entry.is_file():
         return None
+    try:
+        strict = _gitfile_named_path(entry)
+    except (OSError, UnicodeError):
+        strict = None
+    if strict is not None:
+        gitdir = strict if strict.is_absolute() else worktree / strict
+        if gitdir.is_dir():
+            return gitdir
     try:
         text = entry.read_text(encoding="utf-8", errors="strict").strip()
     except (OSError, UnicodeError):
@@ -88186,30 +88868,16 @@ def _submodule_worktree_populated(nested: Path) -> bool:
     """Whether a declared submodule has a worktree whose Git directory resolves.
 
     ``nested/.git`` as a directory is an ordinary repository. As a file it
-    must name a gitdir that exists; a fenced copy can leave such a file
+    must name a gitdir that exists, under the strict parse or the legacy
+    stripping read behind it; a fenced copy can leave such a file
     pointing at a gitdir the copy does not carry, and a missing or empty
     directory likewise holds no worktree. Both are unpopulated: no authored
-    work can be inspected there.
+    work can be inspected there. Sharing ``_worktree_gitdir`` is what
+    keeps a populated answer from standing beside no git directory for
+    the callers that go on to inspect that work.
     """
 
-    git_entry = nested / ".git"
-    if git_entry.is_dir():
-        return True
-    if not git_entry.is_file():
-        return False
-    try:
-        text = git_entry.read_text(encoding="utf-8", errors="strict").strip()
-    except (OSError, UnicodeError):
-        return False
-    if not text.startswith("gitdir:"):
-        return False
-    target = text[len("gitdir:") :].strip()
-    if not target:
-        return False
-    gitdir = Path(target)
-    if not gitdir.is_absolute():
-        gitdir = nested / gitdir
-    return gitdir.is_dir()
+    return _worktree_gitdir(nested) is not None
 
 
 def _declared_initialized_submodules(checkout: Path) -> tuple[Path, ...]:
@@ -88228,8 +88896,11 @@ def _declared_initialized_submodules(checkout: Path) -> tuple[Path, ...]:
         # hand-edited files carry) as that sibling's continuation, so the
         # submodule silently vanishes from this enumeration and its
         # core.worktree is never repaired after a fence rename
-        # (https://github.com/rrnewton/agent-utils/issues/298).
-        declared: dict[str, str] = {}
+        # (https://github.com/rrnewton/agent-utils/issues/298). The
+        # listing is bytes through the shared parser besides, since
+        # a text read did the same vanishing trick for a CR in a
+        # name or a path, and crashed outright on a name that isn't
+        # UTF-8 (#3386 dead-private-module).
         try:
             completed = subprocess.run(
                 [
@@ -88241,7 +88912,6 @@ def _declared_initialized_submodules(checkout: Path) -> tuple[Path, ...]:
                     "-z",
                     "--list",
                 ],
-                text=True,
                 capture_output=True,
                 check=False,
                 env=_local_git_env(
@@ -88264,17 +88934,14 @@ def _declared_initialized_submodules(checkout: Path) -> tuple[Path, ...]:
                 f"cannot read nested repository declarations {modules}: {exc}"
             ) from exc
         if completed.returncode != 0:
-            detail = completed.stderr.strip() or f"git exit {completed.returncode}"
+            detail = (
+                completed.stderr.decode("utf-8", errors="surrogateescape").strip()
+                or f"git exit {completed.returncode}"
+            )
             raise Refusal(
                 f"cannot read nested repository declarations {modules}: {detail}"
             )
-        for entry in completed.stdout.split("\0"):
-            key, separator, value = entry.partition("\n")
-            if not separator or not key.startswith("submodule."):
-                continue
-            name, _dot, option = key[len("submodule.") :].rpartition(".")
-            if name and option == "path":
-                declared[name] = value
+        declared = _declared_submodule_paths(completed.stdout)
         for raw in declared.values():
             relative = Path(raw)
             if relative.is_absolute() or not relative.parts or ".." in relative.parts:
@@ -134117,8 +134784,18 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "(#3384 shared-submodule-worktree-pin); it then transfers every private "
             "tip into the shared repository, prepares it (logged, config only), "
             "re-adds the slot checkout at the same HEAD, and only then deletes the "
-            "private store. The command refuses while a live process uses the slot "
-            "unless --owner-consent is given for this slot."
+            "private store. A checkout Git can't open at all -- a gitfile that "
+            "doesn't parse, one naming a module repository that's gone, a "
+            "symlinked or empty .git -- blocks by name instead of reading as "
+            "healthy (#3386 dead-private-module), and nothing deletes its "
+            "files or clones over them. A sound checkout whose own path "
+            "or whose module repository's path carries a carriage "
+            "return, a line feed or a non-UTF-8 byte blocks as well, "
+            "with no reclaimable bytes, because Git would write that "
+            "path into the linked worktree's pointers and they wouldn't "
+            "parse back; it stays a private clone, and create leaves it "
+            "to the stock clone the same way. The command refuses while a live "
+            "process uses the slot unless --owner-consent is given for this slot."
         ),
     )
     share_submodules.add_argument("slot", help="the active slot to inspect or convert")
