@@ -228,19 +228,41 @@ pub fn render(v: &Value) -> String {
     out
 }
 
-/// Accounts with a state file in `dir`, sorted.
-pub fn accounts(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// Accounts with a state or cooldown file in `dir`, sorted.
+///
+/// A missing directory is an empty, certain answer, because status creates nothing and a host
+/// where nothing has run yet has no accounts. Anything else that stops the listing — a regular
+/// file standing where the directory belongs, permissions gone wrong, an entry that can't be
+/// read — is an error, as it already is for the alias extensions. Answering empty there would
+/// leave `--all` reporting a complete-looking `[]` from the diagnostic somebody runs when the
+/// state directory is exactly what's wrong. A cooldown file alone counts too, since that record
+/// is the one designed to survive a damaged state file, and hiding the account would hide the
+/// pause with it.
+pub fn accounts(dir: &Path) -> Result<Vec<String>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A dangling link lists as NotFound too, and it isn't a host where nothing has run.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !state::is_dangling(dir) => {
+            return Ok(Vec::new())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "cannot list {}: it is a symbolic link whose target is missing",
+                dir.display()
+            ))
+        }
+        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
     };
-    let mut out: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            let account = name.strip_suffix(".json")?.to_string();
-            state::valid_account(&account).then_some(account)
-        })
-        .collect();
-    out.sort();
-    out
+    let mut out = std::collections::BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let account = name
+            .strip_suffix(".json")
+            .or_else(|| name.strip_suffix(".cooldown"));
+        if let Some(account) = account.filter(|a| state::valid_account(a)) {
+            out.insert(account.to_string());
+        }
+    }
+    Ok(out.into_iter().collect())
 }
