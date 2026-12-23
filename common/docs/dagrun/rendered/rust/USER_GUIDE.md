@@ -63,12 +63,23 @@ shim loses the name it dispatches on, because this edition hands the spawn the o
 binary behind the symlink, and a real shim then runs the wrong tool or refuses.
 Keeping an entry's file as spelled fixed that name at the generic spawns
 elsewhere, and nobody should read that fix as covering this edition's sync
-spawns, which still canonicalize. A non-UTF-8 entry survives as bytes here, and a relative
-entry counts from dagrun's own directory rather than from the fresh checkout the
+spawns, which still canonicalize. That spelled answer in the other edition
+isn't byte-for-byte, either: pathlib drops a leading `./` (and any `.`
+component) and collapses repeated slashes, apart from exactly two at the
+front of an absolute entry, and a relative entry anchors to `Path.cwd()`,
+the kernel's physical directory, so a process that arrived through a
+symlinked working directory anchors to its target. A `..` stays in the
+answer for the kernel to walk, and neither the file nor its basename moves.
+A shipped resolver test there pins the yielding and walking halves, since a
+symlink loop in one node, in two or as the entry itself yields to the working
+copy behind it, and `linkdir/../tools`, where `linkdir` points outside the
+working tree, refuses because the kernel walks the symlink before the `..`,
+where folding by hand would have found a planted copy. A non-UTF-8 entry
+survives as bytes here, and a relative entry counts from dagrun's own directory rather than from the fresh checkout the
 child runs in. That last one is a break worth knowing about, since a relative entry
 that used to find `git` beside the checkout now finds whatever stands beside the
 process, or nothing. Choosing the file before the spawn also means the first
-executable regular file wins, so a copy the kernel can't run as spelled shadows a
+executable regular file wins, so a copy the kernel can't run shadows a
 working one behind it rather than letting a search move on, while a directory, a
 non-executable file, a dangling symlink, a loop or a fifo still yields. A backend
 that can't resolve or start its program degrades — a download plans from the local
@@ -81,8 +92,17 @@ first in `PATH`. The URL, branch and subdirectory stay the caller's explicit
 configuration. This edition's version stamps are compiled in, but the git that
 labels a perf row still spawns bare, and dagrun outside sync still spawns bare
 names beside it — `systemctl` and `systemd-run` for its scopes, `bash` for an
-unboxed step, `getconf`, and `b3sum`, `perf` and `wprof` as spelled with `sudo`
-as a bare prefix — while its pid-namespace wrapper is stricter than the resolver
+unboxed step, `getconf` and `b3sum`, with `sudo` as a bare prefix when a
+profiler asks for it. The profilers themselves aren't bare or as spelled,
+though, and they're the exception to the slash sentence above: the preflight
+canonicalizes the requested `perf` or `wprof` in both forms, a slash name
+outright and a bare name after finding the first executable on `PATH`, so a
+shimmed profiler loses the name it dispatches on just as a sync program does.
+That search isn't sync's nonempty-entry one, either, which means an empty
+entry can still find the working directory's copy before canonicalizing it.
+The other edition splits the forms instead — `shutil.which` as spelled for
+a bare name, `Path.resolve()` for a slash one — and its guide says so.
+Dagrun's pid-namespace wrapper is stricter than the resolver
 and searches absolute entries only. Only the first word of a configured command
 is anyone's to resolve, so a step's own shell command searches `PATH` on its own
 terms. A declared wrapper such as

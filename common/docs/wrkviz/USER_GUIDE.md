@@ -1085,7 +1085,13 @@ are bare `codex`, `claude` and `muse` — and only the browser opener isn't wrkv
 to resolve, since the standard library's `webbrowser` picks that program from
 `$BROWSER` or its own search. The generic reading keeps the entry's file as spelled,
 anchoring a relative entry to this process's directory without resolving symlinks or
-folding `..` away. That matters on an ordinary PATH, not only an empty, relative or
+folding `..` away. As spelled isn't byte-for-byte, though: pathlib drops a
+leading `./` (and any `.` component) and collapses repeated slashes, apart
+from exactly two at the front of an absolute entry, and the anchor is
+`Path.cwd()`, the kernel's physical directory, so a process that arrived
+through a symlinked working directory anchors to its target. A `..` stays in
+the answer for the kernel to walk, and neither the file nor its basename
+moves. That matters on an ordinary PATH, not only an empty, relative or
 unset one: `codex`, `git`, `hg` and `zstd` symlinked to one dispatching shim start
 under their own names in `argv[0]`, where the canonical target an earlier release
 handed the spawn started all of them under the shim's name, and a real shim then ran
@@ -1098,17 +1104,27 @@ spawn leaves a limit beside it. The first executable regular file wins whether o
 not the kernel can run it, so a shebangless `codex` answers `ENOEXEC` and one whose
 interpreter is missing answers `ENOENT`, shadowing a working copy behind it where a
 bare `execvp` search moved on; a directory, a non-executable file, a dangling
-symlink, a loop or a fifo still yields to the next entry.
+symlink, a loop or a fifo still yields to the next entry. A shipped resolver
+test pins that loop and the `..` walk rather than leaving them to a probe,
+since a loop in one node, in two or as the entry itself yields to the working
+copy behind it, `..` stays in relative and absolute answers, and
+`linkdir/../tools`, where `linkdir` points outside the working tree, refuses
+because the kernel walks the symlink before the `..`, where folding by hand
+would have found a planted copy.
 
-The other edition didn't move with it, apart from its version string and the guide
-it embeds. Its stamp is compiled in, but it still spawns bare `zstd`, `xdg-open` and
-`kill`, runs its backends and `git init` as spelled, and finds hg or sl with a
+The other edition didn't move with it. Its stamp is compiled in, but it
+still spawns bare `zstd`, `xdg-open` and `kill`, runs its backends and `git init` as spelled, and finds hg or sl with a
 `which` that reads an empty entry as the working directory, so its bare and
 as-spelled spawns keep a shim's name for the opposite reason and keep the
-empty-entry hole beside it. Canonicalizing sync and host resolvers elsewhere in
-the suite still lose a shim's name for their git, gh and unzip, though, which is
-why nobody should say the spelled-file fix covers every spawn. The Python stamp didn't resolve that way until this
-reading reached it, because a planted `./git` behind an empty PATH entry ran for
+empty-entry hole beside it. Canonicalizing resolvers elsewhere in the suite
+still lose a shim's name, though, and the lists aren't the same list: the
+other edition's sync resolver in the DAG tool covers its `git`, `gh` and
+`unzip`, with `unzip` that tool's alone, and its profiler preflight
+canonicalizes `perf` and `wprof` in both the bare and slash forms beside
+them, while the landing planner's host resolver in that edition covers its
+`gh`, `git`, wrapper and `bash`. That's why nobody
+should say the spelled-file fix covers every spawn. The Python stamp
+didn't resolve that way until this reading reached it, because a planted `./git` behind an empty PATH entry ran for
 both of its calls. A stamp no nonempty entry can name prints `commit unknown`, a
 missing workspace git refuses by name while an unresolvable hg or sl stays the
 ordinary Git-only case — `sl` answering when hg is absent is covered by the shipped

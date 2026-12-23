@@ -74,10 +74,19 @@ echo "$(date +%s.%N) start $*" >> "$log"
 if [ -n "${FAKE_GH_IGNORE_TERM:-}" ]; then trap '' TERM; fi
 if [ -n "${FAKE_GH_SIGSTATUS:-}" ]; then grep -E '^Sig(Blk|Ign)' /proc/$$/status > "$FAKE_GH_SIGSTATUS"; fi
 if [ -n "${FAKE_GH_STDIN_FILE:-}" ]; then cat > "$FAKE_GH_STDIN_FILE"; fi
+if [ -n "${FAKE_GH_FILES_FILE:-}" ]; then
+  # What the fake was actually handed in files, snapshot copies included: a bare absolute
+  # path, a --flag=/path value, or a key=@/path typed field. Off unless a test asks, so a
+  # route test can show a value reached gh rather than only that gh ran.
+  for a in "$@"; do
+    case "$a" in *@/*) f="${a##*@}";; *=/*) f="${a#*=}";; /*) f="$a";; *) f="";; esac
+    if [ -n "$f" ] && [ -f "$f" ]; then { printf 'FILE %s\n' "$f"; cat "$f"; printf '\nENDFILE\n'; } >> "$FAKE_GH_FILES_FILE"; fi
+  done
+fi
 if [ -n "${FAKE_GH_NESTED:-}" ]; then
   # Run a nested paced write from inside this call, as a gh alias or extension would.
   n="$FAKE_GH_NESTED"
-  FAKE_GH_NESTED= FAKE_GH_SLEEP= "$n" --account test -- issue comment 99 --body nested
+  FAKE_GH_NESTED= FAKE_GH_SLEEP= FAKE_GH_GO= FAKE_GH_BG_GO= "$n" --account test -- issue comment 99 --body nested
   echo "$(date +%s.%N) nested-rc $?" >> "$log"
 fi
 if [ -n "${FAKE_GH_EDIT:-}" ]; then
@@ -96,16 +105,26 @@ fi
 # gh is one process, so nothing it leaves behind holds its streams: the sleep, orphaned when a
 # deadline stops this script, must not either.
 if [ -n "${FAKE_GH_SLEEP:-}" ]; then sleep "$FAKE_GH_SLEEP" >/dev/null 2>&1; fi
-# Write nothing until the file FAKE_GH_GO exists (at most 30 s), so a test can set something up
-# first, such as holding the account lock.
+# Write nothing until the file FAKE_GH_GO exists (at most ten minutes, far past anything the
+# work needs), so a test can set something up first, such as holding the account lock, or keep
+# this gh alive until an observer has provably met it. A sleep can't promise either on a host
+# above 75% CPU, because the test itself is what gets descheduled.
 if [ -n "${FAKE_GH_GO:-}" ]; then
-  i=0; while [ ! -e "$FAKE_GH_GO" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
+  i=0; while [ ! -e "$FAKE_GH_GO" ] && [ "$i" -lt 12000 ]; do sleep 0.05; i=$((i + 1)); done
 fi
 # Write to descriptor N without end, dying by SIGPIPE once the reader goes away (as gh would).
 if [ -n "${FAKE_GH_FOREVER:-}" ]; then exec yes forever >&"$FAKE_GH_FOREVER"; fi
-if [ -n "${FAKE_GH_BG:-}" ]; then
+if [ -n "${FAKE_GH_BG:-}" ] || [ -n "${FAKE_GH_BG_GO:-}" ]; then
   # Leave a background helper running past gh's exit, holding every inherited descriptor.
-  ( sleep "$FAKE_GH_BG"; echo "$(date +%s.%N) bg-end $*" >> "$log" ) >/dev/null 2>&1 &
+  # FAKE_GH_BG_GO keeps it there until that file exists (at most ten minutes), which is the
+  # shape a test wants: the helper is alive because nothing has released it, not because a
+  # three-second sleep happened to outlast the wrapper and the test's next call. The bg-end
+  # line still comes from inside the helper, before it exits, so it proves the release was
+  # seen rather than that the descriptors are gone; a test that needs the exit probes the lock.
+  ( if [ -n "${FAKE_GH_BG_GO:-}" ]; then
+      i=0; while [ ! -e "$FAKE_GH_BG_GO" ] && [ "$i" -lt 12000 ]; do sleep 0.05; i=$((i + 1)); done
+    else sleep "$FAKE_GH_BG"; fi
+    echo "$(date +%s.%N) bg-end $*" >> "$log") >/dev/null 2>&1 &
 fi
 if [ -n "${FAKE_GH_LATE_ERR:-}" ]; then
   # Leave a helper that keeps gh's stderr after gh exits: quiet for FAKE_GH_LATE_ERR seconds,
@@ -565,17 +584,29 @@ fn only_one_write_in_flight_per_account() {
     // Bucket allows 5 at once; the in-flight limit must still serialize them.
     let cfg = r#"{"write": {"per_minute": 60, "burst": 5, "per_hour": 30, "max_in_flight": 1}}"#;
     let sb = Sandbox::new("inflight", cfg);
-    let children: Vec<_> = (0..2)
-        .map(|i| {
-            sb.cmd(&["issue", "comment", &format!("{i}"), "--body", "short note"])
-                .env("FAKE_GH_SLEEP", "1.5")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
-        })
-        .collect();
-    let outputs: Vec<Output> = children
+    // The first gh stands until the test releases it, and the audit's
+    // throttle record says the second writer has met it there. Two
+    // 1.5-second sleeps asked the second process to reach admission
+    // before the first expired, which is a scheduling promise a hot
+    // host doesn't make.
+    let go = ReleaseFile::new(&sb, "go");
+    let first = sb
+        .cmd(&["issue", "comment", "0", "--body", "short note"])
+        .env("FAKE_GH_GO", go.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_log(&sb, "start issue comment 0");
+    let second = sb
+        .cmd(&["issue", "comment", "1", "--body", "short note"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_in_flight_wait(&sb);
+    go.release();
+    let outputs: Vec<Output> = [first, second]
         .into_iter()
         .map(|c| c.wait_with_output().unwrap())
         .collect();
@@ -850,6 +881,12 @@ fn credential_helper_refusing_an_alias_waits_for_the_lock_only_within_its_bound(
         "{err}"
     );
     drop(held);
+    // The holder was a child and dropping it waited for that child, so
+    // no copy of the descriptor stands anywhere. The probe says so
+    // before a call whose whole lock wait is one second starts: gh-paced
+    // polls the account lock itself, but only within the bound this
+    // test chose, and bounded polling isn't the same as needing nothing.
+    wait_for_lock_free(&sb.path("state/test.lock"), "the released account lock");
     let o = sb.run(&get, &[("GH_PACED_GIT_MAX_WAIT", "1")]);
     let err = stderr(&o);
     assert_eq!(o.status.code(), Some(78), "{err}");
@@ -1087,6 +1124,262 @@ fn wait_for_log(sb: &Sandbox, needle: &str) {
     }
 }
 
+/// Wait until `path` exists and holds `needle`, with a bound far past
+/// anything the work needs. A record gh-paced wrote under a lock, or a
+/// file a helper created, is an event; a sleep that guessed when the
+/// event had happened is what a hot host keeps disproving.
+fn wait_for_file_text(path: &std::path::Path, needle: &str) {
+    let begun = Instant::now();
+    loop {
+        if std::fs::read_to_string(path).is_ok_and(|text| text.contains(needle)) {
+            return;
+        }
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(300),
+            "never saw {needle:?} in {path:?}: {:?}",
+            std::fs::read_to_string(path)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Wait until the audit log shows a call waiting for a write that's
+/// already in flight. The throttle record is written under the account
+/// lock on the pass that met the holder, so seeing it proves the
+/// observer arrived while the holder stood — the thing a holder's
+/// fixed sleep used to be asked to guarantee.
+fn wait_for_in_flight_wait(sb: &Sandbox) {
+    wait_for_file_text(
+        &sb.path("state/test.audit.jsonl"),
+        "write(s) already in flight on this host",
+    );
+}
+
+/// A release file for a fake gh or its background helper, created when
+/// the test says so and again on drop, so a failed assertion in between
+/// doesn't leave a helper polling a deleted sandbox for ten minutes.
+struct ReleaseFile(PathBuf);
+
+impl ReleaseFile {
+    fn new(sb: &Sandbox, name: &str) -> Self {
+        Self(sb.path(name))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn release(&self) {
+        let _ = std::fs::write(&self.0, "");
+    }
+}
+
+impl Drop for ReleaseFile {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Wait for the `flock` on `path` to read free, on a shared probe.
+///
+/// The snapshot sweep probes a lock exactly once (`lease_held`), and a
+/// log line or a dropped descriptor in this process doesn't synchronize
+/// a test with that probe. A background helper writes `bg-end` from
+/// inside itself, before it exits, so a sweep asked right then can find
+/// the descriptors still open and keep the directory for a reason
+/// nobody can act on; a child any test in this binary forked while a
+/// lock stood in this process likewise keeps a copy until it execs.
+/// A shared probe settles both: it succeeds only once the exclusive
+/// lock is really gone everywhere, and a child that forks while the
+/// probe stands inherits a shared copy, which the sweep's own shared
+/// probe doesn't count as held.
+///
+/// Account locks are a milder version of the same question rather than
+/// no question at all, which an earlier version of this comment claimed.
+/// Gh-paced polls those itself, but within a bound the test chose — a
+/// one-second `GH_PACED_GIT_MAX_WAIT`, three seconds of bookkeeping
+/// after a reader stopped — so a pre-exec child descheduled past that
+/// bound on a host above 75% CPU turns a correct release into a failed
+/// call. The holders below therefore live in a child of their own, and
+/// a test that starts a fresh bounded call after releasing one probes
+/// here first.
+fn wait_for_lock_free(path: &std::path::Path, what: &str) {
+    let probe = std::fs::File::open(path).unwrap();
+    let begun = Instant::now();
+    loop {
+        // SAFETY: flock on a descriptor owned by `probe`, released when it is dropped.
+        let rc = unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&probe),
+                libc::LOCK_SH | libc::LOCK_NB,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(300),
+            "{what} never read free"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A child process holding one exclusive `flock`, and nothing in this
+/// process holding a copy of it.
+///
+/// The child opens and locks the file in `pre_exec`, after the fork, so
+/// no sibling test's fork can inherit the locked descriptor and keep
+/// the lock standing past the moment this test let it go — the race a
+/// descriptor in the test process always carries, however promptly the
+/// test drops it. Releasing (or dropping) kills the child and waits for
+/// it, so the kernel has closed the only copy before the test moves on.
+/// The child runs no program of its own beyond the shell: `read -t` on
+/// a pipe nobody writes to is a builtin wait, where a `sleep` child
+/// would inherit the lock and outlive the kill by its own deschedule.
+struct LockHolder {
+    child: std::process::Child,
+    _stdin: std::process::ChildStdin,
+}
+
+impl LockHolder {
+    fn release(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for LockHolder {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Hold the exclusive lock on `path` in a child of its own (see
+/// [`LockHolder`]), returning once the child says the lock is taken.
+fn hold_lock_file(sb: &Sandbox, path: &std::path::Path) -> LockHolder {
+    use std::os::unix::ffi::OsStrExt;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ready = sb.path(&format!(
+        "lock-ready-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let locked = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args([
+        "-c",
+        r#": > "$1"; while :; do read -t 0.05 _ || true; done"#,
+        "bash",
+    ])
+    .arg(&ready)
+    .env_clear()
+    .env("PATH", test_path())
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    // SAFETY: open and flock are async-signal-safe, the path was built
+    // before the fork, and the descriptor stays open across the exec
+    // (no O_CLOEXEC) as the child's copy of the lock.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fd = libc::open(locked.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600);
+            if fd < 0 || libc::flock(fd, libc::LOCK_EX) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    wait_for_file_text(&ready, "");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the lock holder exited before the test used it"
+    );
+    LockHolder {
+        child,
+        _stdin: stdin,
+    }
+}
+
+/// Wait until gh-paced has no child process at all, which is gh reaped.
+///
+/// The fake's `end` line comes before its exit, so neither that line
+/// nor a fixed second after it says the reap happened. Signalling on
+/// the line can kill gh itself and change the outcome under test, and
+/// a host can deschedule the wrapper past any second a test picks.
+/// A process gh started reparents away from gh rather than to
+/// gh-paced, so an empty child list is exactly the reap; the signal
+/// still goes more than once after it, because unpublishing the child
+/// follows the reap by a few instructions nobody can observe.
+fn wait_for_gh_reaped(child: &std::process::Child) {
+    let begun = Instant::now();
+    loop {
+        let mut children = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(pid) = name
+                    .to_str()
+                    .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                    continue;
+                };
+                // `pid (comm) state ppid ...`, and comm can carry spaces.
+                let ppid = stat
+                    .rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                    .and_then(|ppid| ppid.parse::<u32>().ok());
+                if ppid == Some(child.id()) {
+                    children.push(pid.to_string());
+                }
+            }
+        }
+        if children.is_empty() {
+            return;
+        }
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(300),
+            "gh was never reaped; gh-paced still has {children:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Send `sig` to `child` until it exits, with a bound far past
+/// anything the work needs.
+///
+/// One signal isn't synchronization here. The handler forwards while
+/// a child is published and records a late signal once none is, and
+/// the fake's `end` line stands before both the exit and the reap that
+/// unpublishes it — so a signal sent on that line, or a fixed second
+/// after it on a host that descheduled the wrapper for longer, can go
+/// to a zombie and be lost while production behaves correctly.
+/// Sending again on each poll asks the question the test means: a
+/// signal that arrives after gh has exited ends gh-paced.
+fn signal_until_exit(
+    child: &mut std::process::Child,
+    sig: i32,
+) -> Option<std::process::ExitStatus> {
+    let begun = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if begun.elapsed() >= std::time::Duration::from_secs(300) {
+            return None;
+        }
+        // SAFETY: signalling our own child, which has not been reaped.
+        unsafe {
+            libc::kill(child.id() as i32, sig);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Time of the first `event` line whose arguments start with `args`.
 fn event_time(sb: &Sandbox, event: &str, args: &str) -> f64 {
     sb.log()
@@ -1114,9 +1407,14 @@ const BURSTY: &str =
 #[test]
 fn killed_wrapper_leaves_its_orphaned_gh_holding_the_write_slot() {
     let sb = Sandbox::new("orphan", BURSTY);
+    // The orphan stands until released, and the next write's throttle
+    // record proves it met the orphan's lease: gh-paced polls the lease
+    // itself, but nothing in production can make a holder that already
+    // expired still be there for the observer.
+    let go = ReleaseFile::new(&sb, "go");
     let mut first = sb
         .cmd(&["issue", "comment", "1", "--body", "orphaned"])
-        .env("FAKE_GH_SLEEP", "3")
+        .env("FAKE_GH_GO", go.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1125,7 +1423,15 @@ fn killed_wrapper_leaves_its_orphaned_gh_holding_the_write_slot() {
     first.kill().unwrap();
     first.wait().unwrap();
     assert_eq!(lease_files(&sb).len(), 1, "the lease outlives the wrapper");
-    let o = sb.run(&["issue", "comment", "2", "--body", "next"], &[]);
+    let next = sb
+        .cmd(&["issue", "comment", "2", "--body", "next"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_in_flight_wait(&sb);
+    go.release();
+    let o = next.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let orphan_end = event_time(&sb, "end", "issue comment 1");
     let next_start = event_time(&sb, "start", "issue comment 2");
@@ -1153,10 +1459,11 @@ fn killed_wrapper_leaves_its_orphaned_gh_holding_the_write_slot() {
 #[test]
 fn nesting_needs_the_inherited_lease_not_just_the_chain() {
     let sb = Sandbox::new("nested", BURSTY);
+    let go = ReleaseFile::new(&sb, "go");
     let outer = sb
         .cmd(&["issue", "comment", "1", "--body", "outer"])
         .env("FAKE_GH_NESTED", BIN)
-        .env("FAKE_GH_SLEEP", "3")
+        .env("FAKE_GH_GO", go.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1168,10 +1475,18 @@ fn nesting_needs_the_inherited_lease_not_just_the_chain() {
     let holders = st["in_flight"].as_array().unwrap();
     assert_eq!(holders.len(), 1, "only the outer write is in flight: {st}");
     let nonce = holders[0]["nonce"].as_str().unwrap().to_string();
-    let forged = sb.run(
-        &["issue", "comment", "2", "--body", "forged"],
-        &[("GH_PACED_INFLIGHT_CHAIN", &nonce)],
-    );
+    // The outer gh is standing on its release file, so the forged
+    // call's throttle record is the event that ends the hold.
+    let forged = sb
+        .cmd(&["issue", "comment", "2", "--body", "forged"])
+        .env("GH_PACED_INFLIGHT_CHAIN", &nonce)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_in_flight_wait(&sb);
+    go.release();
+    let forged = forged.wait_with_output().unwrap();
     let outer = outer.wait_with_output().unwrap();
     assert_eq!(outer.status.code(), Some(0), "{}", stderr(&outer));
     assert_eq!(forged.status.code(), Some(0), "{}", stderr(&forged));
@@ -1211,9 +1526,10 @@ fn nesting_needs_the_inherited_lease_not_just_the_chain() {
 #[test]
 fn reopening_the_lease_file_does_not_prove_descent() {
     let sb = Sandbox::new("reopen", BURSTY);
+    let go = ReleaseFile::new(&sb, "go");
     let outer = sb
         .cmd(&["issue", "comment", "1", "--body", "outer"])
-        .env("FAKE_GH_SLEEP", "3")
+        .env("FAKE_GH_GO", go.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1230,8 +1546,13 @@ fn reopening_the_lease_file_does_not_prove_descent() {
         .cmd(&["issue", "comment", "2", "--body", "forged"])
         .env("GH_PACED_INFLIGHT_CHAIN", &nonce)
         .stdin(Stdio::from(reopened))
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    wait_for_in_flight_wait(&sb);
+    go.release();
+    let forged = forged.wait_with_output().unwrap();
     let outer = outer.wait_with_output().unwrap();
     assert_eq!(outer.status.code(), Some(0));
     assert_eq!(forged.status.code(), Some(0), "{}", stderr(&forged));
@@ -1255,9 +1576,15 @@ fn reopening_the_lease_file_does_not_prove_descent() {
 #[test]
 fn background_helper_keeps_the_write_slot() {
     let sb = Sandbox::new("bg-holder", BURSTY);
+    // A release file rather than a three-second helper. The wrapper's
+    // own look at the lease when gh exits is one-shot, so a helper that
+    // expired while the wrapper waited to be scheduled would take the
+    // warning and the retained holder with it, however patiently the
+    // next write polls.
+    let go = ReleaseFile::new(&sb, "bg-go");
     let first = sb.run(
         &["issue", "comment", "1", "--body", "first"],
-        &[("FAKE_GH_BG", "3")],
+        &[("FAKE_GH_BG_GO", go.path().to_str().unwrap())],
     );
     assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
     assert!(
@@ -1270,7 +1597,15 @@ fn background_helper_keeps_the_write_slot() {
         serde_json::from_str(&std::fs::read_to_string(sb.path("state/test.json")).unwrap())
             .unwrap();
     assert_eq!(st["in_flight"].as_array().unwrap().len(), 1, "{st}");
-    let second = sb.run(&["issue", "comment", "2", "--body", "second"], &[]);
+    let second = sb
+        .cmd(&["issue", "comment", "2", "--body", "second"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_in_flight_wait(&sb);
+    go.release();
+    let second = second.wait_with_output().unwrap();
     assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
     let bg_end = event_time(&sb, "bg-end", "issue comment 1");
     let second_start = event_time(&sb, "start", "issue comment 2");
@@ -1300,14 +1635,18 @@ fn watch_past_its_deadline_is_stopped() {
     let cfg = r#"{"watch_cost": 6, "min_watch_interval_secs": 0,
                   "read": {"per_minute": 60, "burst": 10, "per_hour": 500}}"#;
     let sb = Sandbox::new("deadline", cfg);
-    // The fake gh's `sleep`, orphaned when the deadline stops gh, holds neither stream, as the
-    // real gh (one process) leaves nothing behind. A descendant that did hold stderr would be
-    // relayed by the drainer until it exits (see the late-output tests), and the caller would
-    // see end of file only then.
+    // The fake stands on a release file nothing creates, so it can't
+    // finish before the deadline however long the wrapper waits to be
+    // scheduled; a longer sleep only made that less likely. Nothing it
+    // leaves behind holds a stream, as the real gh (one process) leaves
+    // nothing behind. A descendant that did hold stderr would be
+    // relayed by the drainer until it exits (see the late-output tests),
+    // and the caller would see end of file only then.
+    let go = ReleaseFile::new(&sb, "go");
     let o = sb
         .cmd(&["pr", "checks", "1", "--watch", "--interval", "1"])
         .env("GH_PACED_ALLOW_WATCH", "1")
-        .env("FAKE_GH_SLEEP", "8")
+        .env("FAKE_GH_GO", go.path())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -1322,7 +1661,7 @@ fn watch_past_its_deadline_is_stopped() {
         "{err}"
     );
     // The computed budget in the message, exit 75 and gh never
-    // finishing its longer sleep are the proof; a wrapper that waited
+    // finishing are the proof; a wrapper that waited
     // gh out would have answered 0 with an end line.
     assert!(
         !sb.log()
@@ -1342,10 +1681,11 @@ fn watch_that_ignores_term_is_killed() {
     let cfg = r#"{"watch_cost": 6, "min_watch_interval_secs": 0,
                   "read": {"per_minute": 60, "burst": 10, "per_hour": 500}}"#;
     let sb = Sandbox::new("deadline-kill", cfg);
+    let go = ReleaseFile::new(&sb, "go");
     let o = sb
         .cmd(&["pr", "checks", "1", "--watch", "--interval", "1"])
         .env("GH_PACED_ALLOW_WATCH", "1")
-        .env("FAKE_GH_SLEEP", "30")
+        .env("FAKE_GH_GO", go.path())
         .env("FAKE_GH_IGNORE_TERM", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1355,7 +1695,7 @@ fn watch_that_ignores_term_is_killed() {
     let err = stderr(&o);
     assert!(err.contains("ran past its 2 s budget"), "{err}");
     // TERM at the deadline is ignored and KILL follows it. Without the
-    // escalation the wrapper would wait out the fake's sleep and answer
+    // escalation the wrapper would wait for a fake nothing releases and answer
     // 0 with an end line, which is the outcome asserted below.
     assert!(
         !sb.log()
@@ -2186,21 +2526,8 @@ fn late_signal_ends_gh_paced_while_the_consumer_is_stalled() {
         .spawn()
         .unwrap();
     wait_for_log(&sb, "end pr view 5");
-    // Let gh exit and be reaped, so the signal is not forwarded to it.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    // SAFETY: signalling our own child, which has not been reaped.
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    let sent = Instant::now();
-    let mut ended = None;
-    while sent.elapsed().as_secs_f64() < 300.0 {
-        if let Some(status) = child.try_wait().unwrap() {
-            ended = Some(status);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    wait_for_gh_reaped(&child);
+    let ended = signal_until_exit(&mut child, libc::SIGTERM);
     // Drain stderr so a stuck gh-paced cannot outlive the test.
     let o = child.wait_with_output().unwrap();
     // Dying by the signal at all is the proof, since a gh-paced still
@@ -2256,13 +2583,13 @@ fn assert_two_day_cooldown(sb: &Sandbox, before: f64, err: &str) {
 /// A late signal keeps the wait from a header block gh-paced has already read. gh printed a 429
 /// block with a whole two-day `Retry-After` line and no blank line, then exited, leaving a
 /// helper that holds gh's stdout and keeps writing header lines to it, so gh-paced is still
-/// reading stdout, with the block still open, when TERM arrives 1 s later. gh-paced dies by the
+/// reading stdout, with the block still open, when TERM arrives. gh-paced dies by the
 /// signal and the cooldown is the two days. Before round 12 it took the scanner without feeding
 /// it the end of stdout, so the open block was never committed and no cooldown started.
 #[test]
 fn a_late_signal_keeps_the_wait_from_a_header_block_already_read() {
     let sb = Sandbox::new("late-open-block", FAST);
-    let child = sb
+    let mut child = sb
         .cmd(&["api", "-i", "repos/o/r"])
         .env(
             "FAKE_GH_STDOUT",
@@ -2275,14 +2602,13 @@ fn a_late_signal_keeps_the_wait_from_a_header_block_already_read() {
         .spawn()
         .unwrap();
     wait_for_log(&sb, "end api -i repos/o/r");
-    // Let gh exit and be reaped, so the signal is not forwarded to it. gh-paced goes on reading
-    // stdout for up to 5 s after the exit while the helper writes.
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    wait_for_gh_reaped(&child);
+    // Gh-paced goes on reading stdout while the helper writes, and a
+    // signal repeated until it answers is one that certainly arrived
+    // in that window rather than one a fixed second hoped would.
     let before = epoch_now();
-    // SAFETY: signalling our own child, which has not been reaped.
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
+    let ended = signal_until_exit(&mut child, libc::SIGTERM);
+    assert!(ended.is_some(), "gh-paced never answered the late signal");
     let o = child.wait_with_output().unwrap();
     let err = stderr(&o);
     assert_eq!(o.status.signal(), Some(libc::SIGTERM), "{err}");
@@ -2296,7 +2622,7 @@ fn a_late_signal_keeps_the_wait_from_a_header_block_already_read() {
 /// After a late signal gh-paced still scans output gh wrote that it had not read. The test holds
 /// the account lock, so the stdout reader, recording the cooldown of gh's first page (a 429 with
 /// `Retry-After: 60`, so 900 s), waits for the lock while gh writes a second page (a 429 with a
-/// two-day `Retry-After`) and exits. TERM arrives, the test lets the lock go 0.1 s later, and the
+/// two-day `Retry-After`) and exits. TERM arrives, the test lets the lock go shortly after, and the
 /// cooldown is the two days. Before round 12 the reader stopped without reading the second page,
 /// and the cooldown was 900 s.
 #[test]
@@ -2336,14 +2662,21 @@ fn assert_late_signal_scans_the_unread_page(name: &str, hold_ms: u64) {
     let held = hold_account_lock(&sb);
     std::fs::write(sb.path("go"), "").unwrap();
     wait_for_log(&sb, "end api");
-    // Let gh exit and be reaped, so the signal is not forwarded to it.
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    wait_for_gh_reaped(&child);
     let before = epoch_now();
-    // SAFETY: signalling our own child, which has not been reaped.
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
+    // The lock stays held for `hold_ms` after TERM, which is the
+    // duration this test is about, and TERM goes again through that
+    // whole spell: the first one can still meet a published zombie,
+    // and a lost signal would leave the second page unscanned for a
+    // scheduling reason.
+    let held_until = Instant::now() + std::time::Duration::from_millis(hold_ms);
+    while Instant::now() < held_until {
+        // SAFETY: signalling our own child, which has not been reaped.
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    std::thread::sleep(std::time::Duration::from_millis(hold_ms));
     drop(held);
     let o = child.wait_with_output().unwrap();
     let err = stderr(&o);
@@ -2356,18 +2689,11 @@ fn assert_late_signal_scans_the_unread_page(name: &str, hold_ms: u64) {
 }
 
 /// Take the account lock, as another gh-paced process recording a cooldown would hold it.
-fn hold_account_lock(sb: &Sandbox) -> std::fs::File {
-    use std::os::fd::AsRawFd;
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(sb.path("state/test.lock"))
-        .unwrap();
-    // SAFETY: flock on a descriptor this test owns.
-    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
-    held
+/// A child holds it (see [`LockHolder`]), because the calls that wait for it do so within
+/// bounds these tests chose, and a descriptor in this process would let any sibling's
+/// pre-exec child keep the lock past one of those bounds.
+fn hold_account_lock(sb: &Sandbox) -> LockHolder {
+    hold_lock_file(sb, &sb.path("state/test.lock"))
 }
 
 /// gh's stdout, a terminal, for the two tests below: a healthy first page with a 100 KiB body,
@@ -2482,6 +2808,11 @@ fn assert_stopped_reader_scans_what_gh_wrote(name: &str, late: bool) {
         child.try_wait().unwrap().is_none(),
         "gh-paced finished before the lock was let go"
     );
+    // Dropping the holder kills its child and waits for it, so the lock
+    // is really free when this returns. A descriptor in this process
+    // couldn't promise that: a sibling's pre-exec child could have kept
+    // a copy through the bookkeeping's whole three-second wait, and no
+    // probe after the fact can give that wait its time back.
     drop(held);
     let before = epoch_now();
     if late {
@@ -2581,9 +2912,10 @@ fn terminal_interrupt_after_gh_exits_ends_gh_paced() {
         .stderr(Stdio::piped());
     let (mut master, mut child) = spawn_on_controlling_terminal(cmd);
     wait_for_log(&sb, "end pr view 5");
-    // Let gh exit and be reaped, so gh-paced is the only process left in the group.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    master.write_all(b"\x03").unwrap();
+    wait_for_gh_reaped(&child);
+    // Ctrl-C again on each poll, for the reason `signal_until_exit`
+    // gives: the kernel signals the foreground group, and an INT that
+    // lands before the reap unpublishes gh isn't the late one.
     let sent = Instant::now();
     let mut ended = None;
     while sent.elapsed().as_secs_f64() < 300.0 {
@@ -2591,6 +2923,7 @@ fn terminal_interrupt_after_gh_exits_ends_gh_paced() {
             ended = Some(status);
             break;
         }
+        master.write_all(b"\x03").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     // Drain stderr so a stuck gh-paced cannot outlive the test.
@@ -2640,12 +2973,7 @@ fn every_paced_call_sweeps_abandoned_snapshots() {
     std::fs::create_dir_all(abandoned.join("0")).unwrap();
     std::fs::write(abandoned.join("0/body.md"), "old copy").unwrap();
     std::fs::create_dir_all(&held).unwrap();
-    let lock = std::fs::File::create(held.join(".lock")).unwrap();
-    // SAFETY: flock on a descriptor owned by `lock`, released when it is dropped.
-    assert_eq!(
-        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) },
-        0
-    );
+    let lock = hold_lock_file(&sb, &held.join(".lock"));
     age_dir(&abandoned, 3600);
     age_dir(&held, 3600);
     let o = sb.run(&["--version"], &[("FAKE_GH_STDOUT", "gh version 9.9.9")]);
@@ -2663,37 +2991,13 @@ fn every_paced_call_sweeps_abandoned_snapshots() {
         "the abandoned directory is removed and the held one kept"
     );
     drop(lock);
-    // Wait for the lock to read free before asking a call to sweep it.
-    // Every test in this binary spawns children, and one forked while
-    // this test held the lock keeps a copy of the descriptor until it
-    // execs, so the sweep could probe a release nobody else can see
-    // yet. The library serializes that with a guard this binary can't
-    // reach, and giving every spawn here one would serialize the whole
-    // file. A shared probe settles it instead: it succeeds only once
-    // the exclusive lock is really gone, and a child that forks while
-    // the probe stands inherits a shared copy, which the sweep's own
-    // shared probe doesn't count as held. The account-lock tests need
-    // nothing like this, because gh-paced polls those locks itself.
-    let probe = std::fs::File::open(held.join(".lock")).unwrap();
-    let begun = Instant::now();
-    loop {
-        // SAFETY: flock on a descriptor owned by `probe`, released when it is dropped.
-        let rc = unsafe {
-            libc::flock(
-                std::os::fd::AsRawFd::as_raw_fd(&probe),
-                libc::LOCK_SH | libc::LOCK_NB,
-            )
-        };
-        if rc == 0 {
-            break;
-        }
-        assert!(
-            begun.elapsed() < std::time::Duration::from_secs(300),
-            "the released snapshot lock never read free"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    drop(probe);
+    // Wait for the lock to read free before asking a call to sweep it,
+    // because the sweep probes it exactly once. The holder lived in a
+    // child, so nothing here can still be carrying a copy; the shared
+    // probe is the synchronization the one-shot observer needs, and
+    // it's the same one the background-helper test below points at a
+    // lock whose holder this test doesn't own.
+    wait_for_lock_free(&held.join(".lock"), "the released snapshot lock");
     let o = sb.run(&["pr", "view", "6"], &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(snapshot_dirs(&sb).is_empty(), "{:?}", snapshot_dirs(&sb));
@@ -2708,9 +3012,15 @@ fn background_helper_keeps_the_snapshot() {
     let body = sb.path("body.md");
     std::fs::write(&body, "a short note").unwrap();
     let body_arg = format!("--body-file={}", body.display());
+    // The helper stands on a release file. A three-second sleep made
+    // this test assume the first call finished while the helper lived
+    // and that the next call started inside the same three seconds,
+    // beside the one-shot sweep at the end; none of those is a property
+    // of the code.
+    let go = ReleaseFile::new(&sb, "bg-go");
     let first = sb.run(
         &["issue", "comment", "1", &body_arg],
-        &[("FAKE_GH_BG", "3")],
+        &[("FAKE_GH_BG_GO", go.path().to_str().unwrap())],
     );
     assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
     let dirs = snapshot_dirs(&sb);
@@ -2720,7 +3030,6 @@ fn background_helper_keeps_the_snapshot() {
         "the copies outlive the wrapper while the helper runs"
     );
     let snap = sb.path(&format!("state/snapshots/{}", dirs[0]));
-    let started = event_time(&sb, "start", "issue comment 1 --body-file=");
     let gh_args = sb.starts()[0].1.clone();
     assert!(
         gh_args.contains(&snap.display().to_string()),
@@ -2729,12 +3038,18 @@ fn background_helper_keeps_the_snapshot() {
     age_dir(&snap, 3600);
     let o = sb.run(&["pr", "view", "5"], &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(
-        event_time(&sb, "start", "pr view 5") - started < 3.0,
-        "the sweep ran while the helper was alive"
-    );
+    // Nothing has released the helper, so the sweep just ran while it
+    // was alive however long the host took to schedule any of this.
     assert_eq!(snapshot_dirs(&sb), dirs, "the helper's lock keeps it");
+    go.release();
     wait_for_log(&sb, "bg-end issue comment 1");
+    // `bg-end` is a line the helper writes before it exits, and the
+    // sweep probes the lock once, so the line alone left a helper
+    // descheduled between its echo and its exit keeping the directory
+    // while production behaved correctly. Widening that window in a
+    // scratch copy failed this test exactly there. The shared probe
+    // waits for the exit itself.
+    wait_for_lock_free(&snap.join(".lock"), "the helper's snapshot lock");
     age_dir(&snap, 3600);
     let o = sb.run(&["pr", "view", "6"], &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
@@ -2761,21 +3076,8 @@ fn late_signal_after_gh_died_by_a_signal_still_bounds_the_pushback_banner() {
         .spawn()
         .unwrap();
     wait_for_log(&sb, "end pr view 5");
-    // Let gh kill itself and be reaped, so the caller's signal is not forwarded to it.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    // SAFETY: signalling our own child, which has not been reaped.
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    let sent = Instant::now();
-    let mut ended = None;
-    while sent.elapsed().as_secs_f64() < 300.0 {
-        if let Some(status) = child.try_wait().unwrap() {
-            ended = Some(status);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    wait_for_gh_reaped(&child);
+    let ended = signal_until_exit(&mut child, libc::SIGTERM);
     // Drain stderr so a stuck gh-paced cannot outlive the test.
     let o = child.wait_with_output().unwrap();
     // Dying by the signal at all is the proof, since a gh-paced still
@@ -2851,12 +3153,28 @@ fn a_stalled_stderr_consumer_never_holds_the_account_lock() {
         .stderr(Stdio::from(stderr_end))
         .spawn()
         .unwrap();
-    // Time to take the lock, decide to throttle and try to say so.
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    assert!(
-        stalled.try_wait().unwrap().is_none(),
-        "the stalled call ended before the check"
-    );
+    // The throttle record is written under the lock on the pass that
+    // decided to wait, so seeing it — rather than sleeping 700 ms and
+    // hoping — is what puts the call at its stalled warning before the
+    // read below asks for the lock. An exit first means the token had
+    // refilled and there's nothing left to prove.
+    let begun = Instant::now();
+    loop {
+        if std::fs::read_to_string(sb.path("state/test.audit.jsonl"))
+            .is_ok_and(|text| text.contains("\"throttle\""))
+        {
+            break;
+        }
+        assert!(
+            stalled.try_wait().unwrap().is_none(),
+            "the stalled call ended before it throttled"
+        );
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(300),
+            "the second write never throttled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let mut other = sb
         .cmd(&["pr", "view", "5"])
         .stdout(Stdio::null())
@@ -2894,21 +3212,12 @@ fn a_stalled_stderr_consumer_never_holds_the_account_lock() {
     );
 }
 
-/// A lock that another process keeps (here the test itself) fails the invocation with exit 70
+/// A lock that another process keeps (here a holder child) fails the invocation with exit 70
 /// after `GH_PACED_LOCK_WAIT` seconds, naming the lock file, instead of hanging.
 #[test]
 fn a_lock_held_too_long_fails_instead_of_hanging() {
-    use std::os::fd::AsRawFd;
     let sb = Sandbox::new("lock-wait", FAST);
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(sb.path("state/test.lock"))
-        .unwrap();
-    // SAFETY: flock on a descriptor this test owns.
-    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let held = hold_account_lock(&sb);
     let mut child = sb
         .cmd(&["pr", "view", "5"])
         .env("GH_PACED_LOCK_WAIT", "1")
@@ -3099,6 +3408,80 @@ fn a_paginated_search_variable_runs_at_the_default_budgets() {
     assert_eq!(admit["cost"], 10, "{admit}");
     // The ten tokens are really charged, not only priced: the
     // refresh's one read token stands in the state beside them.
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sb.path("state/test.json")).unwrap())
+            .unwrap();
+    let charged: Vec<i64> = state["buckets"]["read"]["window"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry[1].as_i64().unwrap())
+        .collect();
+    assert_eq!(charged, [1, 10], "{state}");
+}
+
+/// The two neighbours of the filename search, at the default budgets. A space
+/// in front of a closing bracket let `query[ x ]=mutation{y}` run paginated with
+/// ten read tokens charged and the mutation in the fake log, while a
+/// non-breaking space pasted into the search refused it at 75 as a write
+/// costing ten. The bracket refuses now, and the pasted space runs as the
+/// search it is.
+#[test]
+fn a_bracket_space_and_a_pasted_space_price_at_the_default_budgets() {
+    let sb = Sandbox::new("graphql-bracket-space", "{}");
+    let o = sb.run(
+        &[
+            "api",
+            "graphql",
+            "--paginate",
+            "-f",
+            "query=query($q:String!){search(query:$q){nodes{id}}}",
+            "-f",
+            "x=query[ x ]=mutation{y}",
+        ],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(75), "{}", stderr(&o));
+    assert!(sb.starts().is_empty(), "gh ran: {:?}", sb.starts());
+    let log = std::fs::read_to_string(sb.path("gh.log")).unwrap();
+    assert!(!log.contains("mutation{y}"), "{log}");
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    assert!(
+        audit.lines().any(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["class"] == "write" && v["cost"] == 10
+        }),
+        "{audit}"
+    );
+    // A fresh sandbox, because the refusal above still paid for the refresh.
+    let sb = Sandbox::new("graphql-pasted-space", "{}");
+    let o = sb.run(
+        &[
+            "api",
+            "graphql",
+            "--paginate",
+            "-f",
+            "query=query($q:String!){search(query:$q){nodes{id}}}",
+            "-f",
+            "q=query.py\u{a0}is:issue",
+        ],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let starts = sb.starts();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(
+        starts[0].1.contains("q=query.py\u{a0}is:issue"),
+        "{starts:?}"
+    );
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    let admit: serde_json::Value = audit
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event"] == "admit")
+        .unwrap_or_else(|| panic!("no admit record: {audit}"));
+    assert_eq!(admit["class"], "read", "{admit}");
+    assert_eq!(admit["cost"], 10, "{admit}");
     let state: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(sb.path("state/test.json")).unwrap())
             .unwrap();
@@ -3781,11 +4164,12 @@ fn run_with_late_helper(
     if quiet == "go" {
         std::fs::write(sb.path("late-go"), "").unwrap();
     }
-    let deadline = Instant::now() + std::time::Duration::from_secs(300);
-    while !sb.log().iter().any(|(_, ev, _)| ev == "helper-end") && Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    wait_for_log(sb, "helper-end");
+    // The drainer still has to deliver what the helper wrote, so the
+    // last line standing in the caller's file is the event. A fixed
+    // 300 ms after a log line from inside the helper asked a hot host
+    // to schedule the drainer inside it.
+    wait_for_file_text(&err_path, &format!("helper line {lines} "));
     let first_write = sb
         .log()
         .into_iter()
@@ -3827,6 +4211,7 @@ fn late_output_after_a_quiet_spell_is_delivered_and_scanned() {
     );
     assert_lines_in_order(&err, 4);
     assert!(!err.contains("GH-PACED WARNING"), "{err}");
+    wait_for_file_text(&sb.path("state/test.cooldown"), "secondary");
     let cd: serde_json::Value = std::fs::read_to_string(sb.path("state/test.cooldown"))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -9016,5 +9401,427 @@ fn attached_values_and_query_mutations_reach_the_fake_honestly() {
     ] {
         let o = sb.run(line, &[]);
         assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+}
+
+/// One body route a write can carry text on, and whether api data
+/// stands there. That second fact is the whole route split: an api
+/// field, input or JSON string meets the credential reader beside the
+/// content guard, while a title, a body, a gist, a workflow's inputs
+/// and a recovered draft meet the content guard alone.
+struct BodyRoute {
+    name: &'static str,
+    api: bool,
+}
+
+const BODY_ROUTES: &[BodyRoute] = &[
+    BodyRoute {
+        name: "input-file",
+        api: true,
+    },
+    BodyRoute {
+        name: "input-stdin",
+        api: true,
+    },
+    BodyRoute {
+        name: "field-file",
+        api: true,
+    },
+    BodyRoute {
+        name: "field-inline",
+        api: true,
+    },
+    BodyRoute {
+        name: "json-string",
+        api: true,
+    },
+    BodyRoute {
+        name: "body-file",
+        api: false,
+    },
+    BodyRoute {
+        name: "body-stdin",
+        api: false,
+    },
+    BodyRoute {
+        name: "title",
+        api: false,
+    },
+    BodyRoute {
+        name: "gist-file",
+        api: false,
+    },
+    BodyRoute {
+        name: "gist-stdin",
+        api: false,
+    },
+    BodyRoute {
+        name: "workflow-json",
+        api: false,
+    },
+    BodyRoute {
+        name: "workflow-field",
+        api: false,
+    },
+    BodyRoute {
+        name: "recover",
+        api: false,
+    },
+];
+
+/// Send `content` on one route in a sandbox of its own, so pacing and
+/// one case's audit can't reach the next. The fake records what it was
+/// handed in files and on stdin, which is what makes a travel claim a
+/// claim about gh rather than about an exit code.
+fn run_body_route(route: &str, content: &str) -> (Sandbox, Output) {
+    let sb = Sandbox::new(&format!("route-{route}"), ROOMY);
+    let file = sb.path("content.txt");
+    std::fs::write(&file, content).unwrap();
+    let file_s = file.display().to_string();
+    let stdin_seen = sb.path("stdin.out");
+    let files_seen = sb.path("files.out");
+    let api = ["api", "-X", "POST", "repos/o/r/issues"];
+    let (args, stdin): (Vec<String>, Option<&str>) = match route {
+        "input-file" => (
+            api.iter()
+                .map(|s| s.to_string())
+                .chain(["--input".into(), file_s])
+                .collect(),
+            None,
+        ),
+        "input-stdin" => (
+            api.iter()
+                .map(|s| s.to_string())
+                .chain(["--input".into(), "-".into()])
+                .collect(),
+            Some(content),
+        ),
+        "field-file" => (
+            api.iter()
+                .map(|s| s.to_string())
+                .chain(["-F".into(), format!("data=@{file_s}")])
+                .collect(),
+            None,
+        ),
+        "field-inline" => (
+            api.iter()
+                .map(|s| s.to_string())
+                .chain(["-f".into(), format!("data={content}")])
+                .collect(),
+            None,
+        ),
+        "json-string" => {
+            std::fs::write(&file, serde_json::json!({ "body": content }).to_string()).unwrap();
+            (
+                api.iter()
+                    .map(|s| s.to_string())
+                    .chain(["--input".into(), file_s])
+                    .collect(),
+                None,
+            )
+        }
+        "body-file" => (
+            vec![
+                "issue".into(),
+                "create".into(),
+                "-t".into(),
+                "t".into(),
+                "--body-file".into(),
+                file_s,
+            ],
+            None,
+        ),
+        "body-stdin" => (
+            vec![
+                "issue".into(),
+                "create".into(),
+                "-t".into(),
+                "t".into(),
+                "--body-file".into(),
+                "-".into(),
+            ],
+            Some(content),
+        ),
+        "title" => (
+            vec![
+                "issue".into(),
+                "create".into(),
+                "--title".into(),
+                content.into(),
+                "--body".into(),
+                "x".into(),
+            ],
+            None,
+        ),
+        "gist-file" => (vec!["gist".into(), "create".into(), file_s], None),
+        "gist-stdin" => (vec!["gist".into(), "create".into()], Some(content)),
+        "workflow-json" => (
+            vec![
+                "workflow".into(),
+                "run".into(),
+                "ci.yml".into(),
+                "--json".into(),
+            ],
+            Some(content),
+        ),
+        "workflow-field" => (
+            vec![
+                "workflow".into(),
+                "run".into(),
+                "ci.yml".into(),
+                "-F".into(),
+                format!("data=@{file_s}"),
+            ],
+            None,
+        ),
+        "recover" => (
+            vec!["pr".into(), "create".into(), "--recover".into(), file_s],
+            None,
+        ),
+        other => panic!("no route {other}"),
+    };
+    let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let mut cmd = sb.cmd(&args);
+    cmd.env("FAKE_GH_STDIN_FILE", &stdin_seen)
+        .env("FAKE_GH_FILES_FILE", &files_seen)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = if let Some(input) = stdin {
+        let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let input = input.to_string();
+        let writer = std::thread::spawn(move || {
+            let _ = pipe.write_all(input.as_bytes());
+        });
+        let output = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        output
+    } else {
+        cmd.output().unwrap()
+    };
+    (sb, output)
+}
+
+/// How many calls the fake recorded, read from the raw log: inline
+/// content can carry newlines of its own, which the line-shaped
+/// `Sandbox::log` parser isn't meant to meet.
+fn route_starts(sb: &Sandbox) -> usize {
+    std::fs::read_to_string(sb.path("gh.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| {
+            line.split_once(' ').is_some_and(|(time, rest)| {
+                time.parse::<f64>().is_ok() && rest.starts_with("start ")
+            })
+        })
+        .count()
+}
+
+/// Everything the fake held: its argument log, the files it was handed
+/// and what arrived on its stdin.
+fn what_the_fake_held(sb: &Sandbox) -> String {
+    ["gh.log", "files.out", "stdin.out"]
+        .iter()
+        .map(|name| std::fs::read_to_string(sb.path(name)).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn audit_text(sb: &Sandbox) -> String {
+    records(sb)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The escaped stringified limit every document names, pinned where
+/// the documents put it. `"{\"token\": \"FAKE-…\"}"` under a heading or
+/// inside a fence travels as a field file, as `--input` and inside a
+/// JSON body string, with the audit clean, because decoding escaped
+/// JSON standing in prose is a wider reading than this reader takes.
+/// The plain object beside it refuses on those routes, so the escapes
+/// are the whole difference rather than the heading sheltering
+/// anything. Nothing shipped asserted either half before: the limit
+/// rested on a review probe.
+#[test]
+fn an_escaped_stringified_credential_under_a_heading_or_a_fence_travels_on_api_routes() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    let escaped = format!(r#""{{\"token\": \"{FAKE}\"}}""#);
+    let plain = format!(r#"{{"token":"{FAKE}"}}"#);
+    for (wrap, content) in [
+        ("heading", |x: &str| format!("# Title\n\n{x}\n")),
+        ("fence", |x: &str| format!("```\n{x}\n```\n")),
+    ] as [(&str, fn(&str) -> String); 2]
+    {
+        for route in BODY_ROUTES.iter().filter(|route| route.api) {
+            let (sb, o) = run_body_route(route.name, &content(&escaped));
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "{wrap} {}: {}",
+                route.name,
+                stderr(&o)
+            );
+            assert_eq!(
+                route_starts(&sb),
+                1,
+                "{wrap} {}: {:?}",
+                route.name,
+                what_the_fake_held(&sb)
+            );
+            assert!(
+                what_the_fake_held(&sb).contains(FAKE),
+                "{wrap} {}: the escaped value never reached gh",
+                route.name
+            );
+            assert!(
+                !audit_text(&sb).contains(FAKE),
+                "{wrap} {}: the audit kept the value",
+                route.name
+            );
+
+            let (sb, o) = run_body_route(route.name, &content(&plain));
+            assert_eq!(
+                o.status.code(),
+                Some(64),
+                "{wrap} {} plain: {}",
+                route.name,
+                stderr(&o)
+            );
+            assert!(
+                route_starts(&sb) == 0,
+                "{wrap} {} plain: {:?}",
+                route.name,
+                what_the_fake_held(&sb)
+            );
+            assert!(
+                !audit_text(&sb).contains(FAKE),
+                "{wrap} {} plain audit",
+                route.name
+            );
+        }
+    }
+}
+
+/// The shape joins on every route the changelogs name, rather than
+/// only over the field files and body strings the unit tests ask
+/// about. A plain container with only a comment around it and a quoted
+/// Actions step run on a title, a gist, a workflow's inputs, a
+/// recovered draft and stdin exactly as they do on api data, while
+/// furniture, NDJSON and a number behind a mismatched bracket keep
+/// refusing there. The exit differs by route for furniture, because
+/// an api route's credential reader meets the shape first at 64 and
+/// the content guard answers 65 everywhere else.
+#[test]
+fn the_shape_joins_answer_on_title_gist_workflow_recover_and_stdin_routes() {
+    let runs = [
+        "[] # no labels came back",
+        "# Title\n[1]",
+        "# Title\n\n{\"a\":1}\n",
+        "with: {token: \"${{ secrets.GITHUB_TOKEN }}\", fetch-depth: 0}\n",
+    ];
+    for content in runs {
+        for route in BODY_ROUTES {
+            let (sb, o) = run_body_route(route.name, content);
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "{} {content:?}: {}",
+                route.name,
+                stderr(&o)
+            );
+            assert_eq!(
+                route_starts(&sb),
+                1,
+                "{} {content:?}: {:?}",
+                route.name,
+                what_the_fake_held(&sb)
+            );
+        }
+    }
+    for (content, api_code) in [
+        ("{\"a\":1} # a note", 64),
+        ("{\"a\":1}\n{\"b\":2}", 64),
+        ("[{] 1e999]", 65),
+    ] {
+        for route in BODY_ROUTES {
+            let (sb, o) = run_body_route(route.name, content);
+            let code = if route.api { api_code } else { 65 };
+            assert_eq!(
+                o.status.code(),
+                Some(code),
+                "{} {content:?}: {}",
+                route.name,
+                stderr(&o)
+            );
+            assert!(
+                route_starts(&sb) == 0,
+                "{} {content:?}: {:?}",
+                route.name,
+                what_the_fake_held(&sb)
+            );
+        }
+    }
+}
+
+/// The credential joins split by route, and the split belongs in a
+/// test rather than only in a probe. A comma inside a comment hasn't
+/// introduced a field and a shaped literal in a flow mapping refuses,
+/// on every api route including stdin; the same text on a title, a
+/// body, a gist, a workflow's inputs or a recovered draft travels,
+/// because those routes meet the content guard alone and prose
+/// carries whatever somebody typed into it. The audit stays clean in
+/// both directions.
+#[test]
+fn the_credential_joins_refuse_api_data_while_prose_routes_carry_it() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    for content in [
+        format!("token: expired # rotated, old: {FAKE}\n"),
+        format!("with: {{token: \"{FAKE}\", fetch-depth: 0}}\n"),
+    ] {
+        for route in BODY_ROUTES {
+            let (sb, o) = run_body_route(route.name, &content);
+            if route.api {
+                assert_eq!(
+                    o.status.code(),
+                    Some(64),
+                    "{} {content:?}: {}",
+                    route.name,
+                    stderr(&o)
+                );
+                assert!(
+                    route_starts(&sb) == 0,
+                    "{}: {:?}",
+                    route.name,
+                    what_the_fake_held(&sb)
+                );
+            } else {
+                assert_eq!(
+                    o.status.code(),
+                    Some(0),
+                    "{} {content:?}: {}",
+                    route.name,
+                    stderr(&o)
+                );
+                assert_eq!(
+                    route_starts(&sb),
+                    1,
+                    "{}: {:?}",
+                    route.name,
+                    what_the_fake_held(&sb)
+                );
+                assert!(
+                    what_the_fake_held(&sb).contains(FAKE),
+                    "{}: prose didn't carry the value to gh",
+                    route.name
+                );
+            }
+            assert!(
+                !audit_text(&sb).contains(FAKE),
+                "{} audit: {content:?}",
+                route.name
+            );
+        }
     }
 }

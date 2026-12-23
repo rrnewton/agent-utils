@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "dagrun"
-version = "0.33.0"
+version = "0.33.1"
 dependencies = [
  "build-stamp",
  "dagrun-model",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "gh-paced"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "build-stamp",
  "libc",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "pr-landing-planner"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "build-stamp",
  "regex",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "wrkviz"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "agent-harness",
  "base64",

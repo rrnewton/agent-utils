@@ -85,10 +85,17 @@ that's a symlink to a dispatching shim starts as `git` in `argv[0]`, where the
 canonical target this guide first described started it under the shim's own name and
 the shim ran the wrong tool or refused. A relative entry is anchored to the parent's
 directory before it comes back, without resolving symlinks or folding `..` away, so
-the child's checkout can't choose the program after all. The other edition's sync
+the child's checkout can't choose the program after all. As spelled isn't
+byte-for-byte, though: pathlib drops a leading `./` (and any `.` component)
+and collapses repeated slashes, apart from exactly two at the front of an
+absolute entry, and the anchor is `Path.cwd()`, the kernel's physical
+directory, so a process that arrived through a symlinked working directory
+anchors to its target. A `..` stays in the answer for the kernel to walk, and
+neither the file nor its basename moves. The other edition's sync
 resolver still canonicalizes, so its `gh`, `git` and `unzip` still lose a shim's
-name; the shim fix doesn't cover every spawn. Only the gh-judgment seats in this
-edition ask for the canonical file explicitly — a `GhCommand` at construction and at
+name, and its profiler preflight canonicalizes `perf` and `wprof` in both
+forms beside them; the shim fix doesn't cover every spawn. Only the
+gh-judgment seats in this edition ask for the canonical file explicitly — a `GhCommand` at construction and at
 the spawn, `$AGENT_UTILS_GH`, a configured or discovered real gh, gh-paced, and the
 wrapper or plain gh — because the spawn there has to run the file that was judged.
 
@@ -97,7 +104,8 @@ empty entry from running a `./git` the fetched checkout planted for the add, com
 and push after checkout. A relative entry counts from the parent's directory rather
 than from that checkout, which is a break worth knowing about: an entry that used to
 find git beside the checkout now finds whatever stands beside the process, or
-nothing. A slash name stands as spelled wherever a caller can supply one, which the
+nothing. A slash name stands as spelled at these resolver seats wherever a
+caller can supply one, which the
 git backend isn't: both editions hardcode `"git"` there, so no caller can name
 `./git` or `/opt/tools/git` for a publish, and choosing that file means putting its
 directory before any other nonempty `PATH` entry holding an executable `git`, not
@@ -111,10 +119,22 @@ whether or not the kernel can run it, so a shebangless `git` answers `ENOEXEC` a
 one whose interpreter is missing answers `ENOENT`, shadowing a working copy behind
 it where a bare `execvp` search moved on; a stamp answers `unknown` for that failure
 and the backend degrades on it. A directory, a non-executable file, a dangling
-symlink, a loop or a fifo still yields to the next entry. Dagrun outside sync and
+symlink, a loop or a fifo still yields to the next entry. A shipped resolver
+test pins that loop and the `..` walk rather than leaving them to a probe,
+since a loop in one node, in two or as the entry itself yields to the working
+copy behind it, `..` stays in relative and absolute answers, and
+`linkdir/../tools`, where `linkdir` points outside the working tree, refuses
+because the kernel walks the symlink before the `..`, where folding by hand
+would have found a planted copy. Dagrun outside sync and
 those stamps still spawns bare names. `systemctl`,
-`systemd-run` and `ps` serve its scopes, `bash` runs an unboxed step, and
-`sudo`, `b3sum`, `perf` and `wprof` arrive through `shutil.which` or a bare
-prefix, while its pid-namespace wrapper is stricter than the resolver and
+`systemd-run` and `ps` serve its scopes, `bash` runs an unboxed step, `sudo` is
+a bare prefix, and `b3sum` comes through `shutil.which`, which keeps a shim's
+name. The profilers split by form, and neither form goes through the
+nonempty-entry resolver: a bare `perf` or `wprof` comes back from
+`shutil.which` as spelled, empty entry as the working directory included,
+while a slash name goes through `Path.resolve()` and canonicalizes, so a
+shimmed profiler named by path loses the name it dispatches on. The other
+edition doesn't split them at all, since its preflight canonicalizes both
+forms. Dagrun's pid-namespace wrapper is stricter than the resolver and
 searches absolute entries only. Other tools keep bare-`git` version stamps
 altogether, so the empty-`PATH` claim still isn't tree-wide.

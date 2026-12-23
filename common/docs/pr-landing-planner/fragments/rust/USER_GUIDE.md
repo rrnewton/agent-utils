@@ -23,8 +23,20 @@ the symlink, and a real shim then runs the wrong tool or refuses. Keeping an
 entry's file as spelled fixed that name at the other edition's generic spawns —
 its stamp, its host's wrapper and git, its inner git and its priority wrapper and
 `bash`, with only its gh-judgment seats still canonical — and nobody should read
-that fix as covering this edition. Choosing the file before the spawn also means the first executable regular
-file wins, so a copy the kernel can't run as spelled shadows a working one behind
+that fix as covering this edition. That spelled answer isn't byte-for-byte,
+either: pathlib drops a leading `./` (and any `.` component) and collapses
+repeated slashes, apart from exactly two at the front of an absolute entry,
+and a relative entry anchors to `Path.cwd()`, the kernel's physical
+directory, so a process that arrived through a symlinked working directory
+anchors to its target. A `..` stays in the answer for the kernel to walk, and
+neither the file nor its basename moves. A shipped resolver test in the other
+edition pins the yielding and walking halves, since a symlink loop in one
+node, in two or as the entry itself yields to the working copy behind it, and
+`linkdir/../tools`, where `linkdir` points outside the working tree, refuses
+because the kernel walks the symlink before the `..`, where folding by hand
+would have found a planted copy. Choosing the file before the spawn also
+means the first executable regular file wins, so a copy the kernel can't run
+shadows a working one behind
 it, while a directory, a non-executable file, a dangling symlink, a loop or a fifo
 still yields. Local git never meets the network wrapper. `net()` is the one place
 that knows a host call carries one, resolving the inner program before it
@@ -141,6 +153,19 @@ exit 2 in the other edition, whose subcommands don't recognize those flags or
 spellings in those positions. `-hh` goes the other way: the other edition bundles
 the repeated short flag and prints help at 0, while this one refuses `-hh` as an
 unknown option at 2.
+
+Shipped tests pin these tables in both editions rather than leaving them to
+a probe. They carry every table spelling, the neighbours that follow from
+the same shapes — abbreviations, `--`, extra words, two commands, `-h=foo`,
+`-hh` beside a command, help and the version, and flags before the command —
+and the string flags the table leaves to its rule, in both spellings, with
+help here compared against the real general help text and the other
+edition's five subcommand helps and top-level help asserted different. A
+recorder shows what a live plan here actually sent where a flag-shaped word
+is a value, since `pr list --repo --help` reached the fake, an executable
+literally named `--help` received the `pr list`, and `--version` as a
+`--gh-cmd` value refused by name before anything spawned. Neither edition's
+table pins the version number itself.
 
 A missing `gh` stops collection at exit 2 and names the program; enrichment alone degrades, holding
 the pull request as review-evidence-unavailable, if `gh` stops resolving or vanishes

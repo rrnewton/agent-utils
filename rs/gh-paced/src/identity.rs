@@ -379,6 +379,16 @@ pub fn per_call_child_variable(name: &str) -> bool {
         .filter(|part| !part.is_empty())
         .collect();
     let code_owner = |part: &str| {
+        // What a directory or home can hold that loads or runs,
+        // with the trust anchors beside them. Nine words was
+        // only ever the spellings somebody ran into, so
+        // `SCRIPTS_DIR`, `BIN_DIR`, `RUNTIME_DIR`, `VENDOR_DIR`
+        // and `ANCHOR_DIR` reached the child in either number
+        // while every plural of the nine went — `SCRIPTS_DIR` is
+        // at least as canonical as `HOOKS_DIR`. A project-layout
+        // directory isn't here: source, build, target, data,
+        // cache, config and docs stay, because choosing where a
+        // checkout sits doesn't choose what code runs.
         const OWNERS: &[&str] = &[
             "PLUGIN",
             "MODULE",
@@ -389,16 +399,60 @@ pub fn per_call_child_variable(name: &str) -> bool {
             "TOOLCHAIN",
             "SDK",
             "ADDON",
+            "SCRIPT",
+            "BIN",
+            "BINARY",
+            "CODE",
+            "RUNTIME",
+            "COMPILER",
+            "PACKAGE",
+            "VENDOR",
+            "DEPENDENCY",
+            "INTERPRETER",
+            "EXECUTABLE",
+            "EXEC",
+            "COMMAND",
+            "HANDLER",
+            "LOADER",
+            "GEM",
+            "WHEEL",
+            "DRIVER",
+            "PROVIDER",
+            "BACKEND",
+            "ENGINE",
+            "KERNEL",
+            "NOTEBOOK",
+            "TOOL",
+            "TRANSPILER",
+            "LINKER",
+            "ASSEMBLER",
+            "ANCHOR",
         ];
+        // English words a short owner merely ends: a transcript
+        // isn't a script, however it's joined.
+        if singular(part)
+            .iter()
+            .any(|form| matches!(form.as_str(), "TRANSCRIPT" | "MANUSCRIPT" | "POSTSCRIPT"))
+        {
+            return false;
+        }
         singular(part)
             .iter()
             .any(|form| OWNERS.contains(&form.as_str()))
             || OWNERS.iter().any(|owner| {
-                part.ends_with(owner)
-                    || part
-                        .strip_suffix('S')
-                        .is_some_and(|rest| rest.ends_with(owner))
-                    || (*owner == "LIBRARY" && part.ends_with("LIBRARIES"))
+                // `CABIN_DIR`, `BARCODE_DIR` and `ZIPCODE_DIR`
+                // only cross a short owner, so the new short
+                // words answer whole or not at all; the longer
+                // ones keep the company prefix a glued spelling
+                // actually produces (`ACMESCRIPTS_DIR`).
+                !matches!(*owner, "BIN" | "CODE" | "EXEC" | "GEM" | "TOOL")
+                    && (part.ends_with(owner)
+                        || part
+                            .strip_suffix('S')
+                            .is_some_and(|rest| rest.ends_with(owner))
+                        || (*owner == "LIBRARY" && part.ends_with("LIBRARIES"))
+                        || (*owner == "DEPENDENCY" && part.ends_with("DEPENDENCIES"))
+                        || (*owner == "BINARY" && part.ends_with("BINARIES")))
             })
     };
     // A directory or home of code, in either number and however
@@ -424,7 +478,15 @@ pub fn per_call_child_variable(name: &str) -> bool {
         })
         || matches!(
             upper.as_str(),
-            "PLUGINS" | "HOOKS" | "MODULES" | "EXTENSIONS" | "LIBS" | "ADDONS"
+            "PLUGINS"
+                | "HOOKS"
+                | "MODULES"
+                | "EXTENSIONS"
+                | "LIBS"
+                | "ADDONS"
+                | "SCRIPTS"
+                | "BINARIES"
+                | "EXECUTABLES"
         );
     let code_path = upper.contains("PRELOAD")
         || upper.contains("STARTUP")
@@ -443,6 +505,14 @@ pub fn per_call_child_variable(name: &str) -> bool {
             "_PLUGINS",
             "_EXTENSION",
             "_EXTENSIONS",
+            "_SCRIPT",
+            "_SCRIPTS",
+            "_BIN",
+            "_BINS",
+            "_BINARY",
+            "_BINARIES",
+            "_EXECUTABLE",
+            "_EXECUTABLES",
         ]
         .iter()
         .any(|suffix| upper.ends_with(suffix))
@@ -1450,6 +1520,10 @@ fn nonmaterial_value(s: &str) -> bool {
         return len >= s.len() && (trim_spacing(inner).is_empty() || nonmaterial_value(inner));
     }
     nonmaterial_word(s)
+        // A scheme's name alone holds no value, quoted as
+        // readily as bare; what a concatenation joins to it
+        // answers in the trailing reading.
+        || AUTH_SCHEMES.iter().any(|scheme| s.eq_ignore_ascii_case(scheme))
         || variable_reference_len(s).is_some_and(|n| n >= s.len())
         || (s.starts_with('<')
             && s.ends_with('>')
@@ -2497,6 +2571,60 @@ pub(crate) fn credential_key(key: &str) -> bool {
             || bare == "s"
             || tails.contains(&bare)
             || bare.strip_suffix('s').is_some_and(|r| tails.contains(&r))
+            // A benign tail with metadata behind it, an index
+            // between them included: `code_signing_name` and
+            // `key_error_name` name the thing the tail already
+            // made ordinary, while `code_signing_hex` and
+            // `key_error_data` keep refusing, because hex and
+            // data are material rather than metadata.
+            || tails.iter().any(|tail| {
+                bare.strip_prefix(tail).is_some_and(|meta| {
+                    let meta = meta
+                        .strip_prefix('s')
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or(meta);
+                    let meta = if meta.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                        let digits = meta.bytes().take_while(|b| b.is_ascii_digit()).count();
+                        if digits > 2 {
+                            return false;
+                        }
+                        &meta[digits..]
+                    } else {
+                        meta
+                    };
+                    matches!(
+                        meta,
+                        "name"
+                            | "names"
+                            | "id"
+                            | "ids"
+                            | "status"
+                            | "state"
+                            | "type"
+                            | "types"
+                            | "count"
+                            | "counts"
+                            | "total"
+                            | "version"
+                            | "owner"
+                            | "owners"
+                            | "date"
+                            | "time"
+                            | "label"
+                            | "title"
+                            | "description"
+                            | "note"
+                            | "format"
+                            | "algorithm"
+                            | "policy"
+                            | "method"
+                            | "provider"
+                            | "scope"
+                            | "level"
+                            | "mode"
+                    )
+                })
+            })
     };
     // Plain English a short word merely crosses. The accidental
     // prefix and the exact tail both have to fit, so `design`,
@@ -2747,6 +2875,10 @@ pub(crate) fn credential_key(key: &str) -> bool {
             "namespace",
             "role",
             "group",
+            "department",
+            "division",
+            "team",
+            "unit",
             "list",
             "set",
             "flag",
@@ -3541,6 +3673,56 @@ pub(crate) fn credential_key(key: &str) -> bool {
     if metadata {
         return false;
     }
+    // Where each component stands in the joined name, so a tail
+    // is a slice rather than a copy. Joining the remainder again
+    // for every component made one long bracketed name a square:
+    // `graphql;` with `a[` eight thousand times took over a
+    // second in release, almost all of it copying suffixes the
+    // scrubber had already joined once. Whether a URL owner
+    // stands in front of each component is decided in the same
+    // pass, for the same reason.
+    let mut offsets = Vec::with_capacity(parts.len() + 1);
+    let mut url_owner_before = Vec::with_capacity(parts.len());
+    let mut seen_url_owner = false;
+    let mut at = 0;
+    for part in &parts {
+        offsets.push(at);
+        at += part.len();
+        url_owner_before.push(seen_url_owner);
+        seen_url_owner |= URL_OWNERS.contains(&part.as_str());
+    }
+    offsets.push(at);
+    // An indexed owner with an ordinary tail in the next
+    // component: `vault2_name`, `api2_url` and `acmevault2_name`
+    // name an instance, and neither reading joined the halves —
+    // the separated check wanted a component to equal the owner,
+    // and the component check saw an index standing alone, which
+    // is material when nothing follows it (`vault2`, `api2` keep
+    // refusing, as `vault2_hex` does). Only the component the
+    // index stands in is excused, and only when its prefix names
+    // no credential of its own, so `tokenvault2_name` still
+    // answers for the token.
+    let excused: Vec<bool> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            if i + 1 >= parts.len() {
+                return false;
+            }
+            OWNERS.iter().any(|owner| {
+                let Some(at) = part.rfind(owner) else {
+                    return false;
+                };
+                let (before, after) = (&part[..at], &part[at + owner.len()..]);
+                let digits = after.strip_prefix('s').unwrap_or(after);
+                !digits.is_empty()
+                    && digits.len() <= 2
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && (before.is_empty() || !part_credential(before))
+                    && benign_owner_tail(owner, &joined[offsets[i] + at + owner.len()..], true)
+            })
+        })
+        .collect();
     // The same compounds, separated. A known-benign modifier names
     // its word, not whatever material stands behind it, so
     // `hash_key_material` and `sort_key_data` refuse while the
@@ -3613,19 +3795,16 @@ pub(crate) fn credential_key(key: &str) -> bool {
                         | "pgp"
                 ) || part_credential(p)
             });
-            let tail: String = parts[i + 1..].concat();
+            let tail = &joined[offsets[i + 1]..];
             match before {
                 Some(b) if !benign(b, benign_words) || denied => return true,
                 Some(b) => {
                     if !tail.is_empty()
-                        && !benign_tail(&tail, tails)
-                        && !matches!(tail.as_str(), "value" | "values")
+                        && !benign_tail(tail, tails)
+                        && !matches!(tail, "value" | "values")
                         && !(*word == "key"
                             && b.ends_with("public")
-                            && matches!(
-                                tail.as_str(),
-                                "data" | "material" | "text" | "string" | "bytes"
-                            ))
+                            && matches!(tail, "data" | "material" | "text" | "string" | "bytes"))
                     {
                         return true;
                     }
@@ -3633,7 +3812,7 @@ pub(crate) fn credential_key(key: &str) -> bool {
                 None => {
                     // `keys_value` carries its plural in the word
                     // itself, so the tail answers on its own.
-                    if !tail.is_empty() && !benign_tail(&tail, tails) {
+                    if !tail.is_empty() && !benign_tail(tail, tails) {
                         return true;
                     }
                 }
@@ -3644,9 +3823,7 @@ pub(crate) fn credential_key(key: &str) -> bool {
         {
             return true;
         }
-        if matches!(part.as_str(), "url" | "uri" | "link")
-            && parts[..i].iter().any(|b| URL_OWNERS.contains(&b.as_str()))
-        {
+        if matches!(part.as_str(), "url" | "uri" | "link") && url_owner_before[i] {
             return true;
         }
         // `id_rsa` and its kin, which name the file rather than the
@@ -3681,8 +3858,8 @@ pub(crate) fn credential_key(key: &str) -> bool {
             .copied()
             .or_else(|| matches!(part.as_str(), "ec" | "dh").then_some("crypto"))
         {
-            let tail: String = parts[i + 1..].concat();
-            if !tail.is_empty() && !benign_owner_tail(owner, &tail, true) {
+            let tail = &joined[offsets[i + 1]..];
+            if !tail.is_empty() && !benign_owner_tail(owner, tail, true) {
                 return true;
             }
         }
@@ -3695,7 +3872,6 @@ pub(crate) fn credential_key(key: &str) -> bool {
         // (`acmesigning2_hex`, `acmesignings_hex`), and the short
         // algorithms answer beside the owners.
         if i + 1 < parts.len() {
-            let rest: String = parts[i + 1..].concat();
             for (spelling, owner) in OWNERS
                 .iter()
                 .map(|owner| (*owner, *owner))
@@ -3717,8 +3893,8 @@ pub(crate) fn credential_key(key: &str) -> bool {
                 {
                     continue;
                 }
-                let tail = format!("{after}{rest}");
-                if owner_counts(owner, before, &tail, true) {
+                let tail = &joined[offsets[i] + at + spelling.len()..];
+                if owner_counts(owner, before, tail, true) {
                     return true;
                 }
             }
@@ -3727,11 +3903,23 @@ pub(crate) fn credential_key(key: &str) -> bool {
     // Components and the runs they came from both answer, since
     // camel case takes `2FA` and `SAMLResponse` apart in places no
     // compound stands.
-    parts.iter().any(|part| part_credential(part))
+    let excused_names: std::collections::HashSet<&str> = parts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| excused[*i])
+        .map(|(_, part)| part.as_str())
+        .collect();
+    parts
+        .iter()
+        .enumerate()
+        .any(|(i, part)| !excused[i] && part_credential(part))
         || key
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|r| !r.is_empty())
-            .any(|r| part_credential(&r.to_ascii_lowercase()))
+            .any(|r| {
+                let r = r.to_ascii_lowercase();
+                !excused_names.contains(r.as_str()) && part_credential(&r)
+            })
 }
 
 /// Whether an assignment is the Actions `id-token` permission
@@ -3751,7 +3939,7 @@ pub(crate) fn credential_key(key: &str) -> bool {
 /// introduce either, so only the permission word with at most a
 /// plain comment beside it is the permission there.
 fn workflow_permission_value(key: &str, value: &str) -> bool {
-    workflow_permission_with(key, value, Trailing::Whole, None, true)
+    workflow_permission_with(key, value, Trailing::Whole, None, true, false)
 }
 
 fn workflow_permission_with(
@@ -3760,6 +3948,7 @@ fn workflow_permission_with(
     mode: Trailing,
     index: Option<&LineIndex<'_>>,
     whole: bool,
+    one_value: bool,
 ) -> bool {
     let key = key.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | ' '));
     let key = key
@@ -3770,7 +3959,12 @@ fn workflow_permission_with(
     if !key.eq_ignore_ascii_case("id-token") {
         return false;
     }
-    let rest = if whole {
+    // A complete string and one parameter value both hold their
+    // newlines: `id-token=write%0AFAKE-…` is one value, not a
+    // permission with a sentence underneath it. The parameter
+    // reading still lets a real `&sha=` end the value, which the
+    // whole-string reading has no field to do.
+    let rest = if whole || one_value {
         rest
     } else {
         rest.split(['\n', '\r']).next().unwrap_or("")
@@ -3870,6 +4064,17 @@ fn percent_decoded_round(text: &str) -> String {
 /// which is why the caller doesn't need to know whether it was
 /// reading a query, a matrix parameter, JSON, TOML or a header.
 fn key_before_separator(text: &str, at: usize) -> Option<(usize, &str)> {
+    key_before_separator_work(text, at, &mut 0)
+}
+
+/// [`key_before_separator`], charging `work` for the spacing and
+/// the key it walks back over, so an index build that runs it at
+/// every separator can't hide that walking inside a flat charge.
+fn key_before_separator_work<'a>(
+    text: &'a str,
+    at: usize,
+    work: &mut usize,
+) -> Option<(usize, &'a str)> {
     // Characters rather than bytes, because the spacing that can
     // stand here isn't all ASCII: a decoded newline, vertical tab,
     // NUL, non-breaking space or zero-width space answers exactly
@@ -3899,6 +4104,9 @@ fn key_before_separator(text: &str, at: usize) -> Option<(usize, &str)> {
     {
         start -= 1;
     }
+    // The spacing that came off, the key, and the one character
+    // each walk stopped at.
+    *work += at - start + 2;
     (start < end).then_some((start, &text[start..end]))
 }
 
@@ -3952,18 +4160,31 @@ fn block_scalar_indicator(s: &str) -> bool {
 /// puts one there; what follows on later lines doesn't, or
 /// `Token: expired` would refuse for the sentence underneath it.
 /// The strict value question, with the strict scans' bound
-/// left to the caller. The bound counts from the first byte that
-/// isn't spacing, because the reader trims first: an endpoint's
-/// 1,100 spaces before a value don't spend it, while a shaped
-/// word more than 1,024 bytes behind an empty or status opening
-/// is the strict limit the guide names. The scrubber holds an
-/// index of its text, so it reads the line whole rather than
-/// keeping in the audit what the line reader refused.
+/// left to the caller. The reader trims first and then examines
+/// the first 1,024 bytes, beginning with the first byte that
+/// isn't spacing, so an endpoint's 1,100 spaces before a value
+/// don't spend the bound; material whose first byte is the
+/// 1,025th or later is the strict limit the guide names. The
+/// scrubber holds an index of its text, so it reads the line
+/// whole rather than keeping in the audit what the line reader
+/// refused.
+///
+/// One parameter value isn't a config line, which is what
+/// `one_value` says. Cutting every value at its first newline,
+/// percent escapes already decoded, meant `token=expired%0A…`
+/// travelled however close the shaped word stood, and nobody
+/// should need 1,100 spaces when three bytes do the same work.
+/// An endpoint, a header value or a positional therefore reads
+/// its value through its newlines and carriage returns, inside
+/// the same bound, with a real `&sha=` still ending it. A config
+/// line keeps its first-line bargain, or `Token: expired` would
+/// refuse for the sentence underneath it.
 fn assignment_value_with(
     rest: &str,
     mode: Trailing,
     index: Option<&LineIndex<'_>>,
     bounded: bool,
+    one_value: bool,
 ) -> bool {
     let rest = trim_spacing_start(rest);
     // Bounded before the line is cut, since scanning a long
@@ -3978,7 +4199,15 @@ fn assignment_value_with(
     while !rest.is_char_boundary(end) {
         end -= 1;
     }
-    let line = rest[..end].split(['\n', '\r']).next().unwrap_or("");
+    let line = if one_value {
+        &rest[..end]
+    } else if let Some((index, at)) =
+        index.and_then(|index| index.offset(rest).map(|at| (index, at)))
+    {
+        &rest[..(index.line_end(at) - at).min(end)]
+    } else {
+        rest[..end].split(['\n', '\r']).next().unwrap_or("")
+    };
     value_material_with(line, mode, index)
 }
 
@@ -4090,17 +4319,27 @@ fn named_assignment_with(text: &str, wanted: impl Fn(&str) -> bool, params: bool
         } else {
             Trailing::Config
         };
+        // The key first: it's the cheap question, and asking the
+        // value reader about every separator in a long parameter
+        // list charges its bounded window to names nobody wanted.
         value_at <= text.len()
             && text.is_char_boundary(i)
             && !in_variable(&spans, i)
-            && assignment_value_with(&text[value_at..], mode, Some(&index), true)
             && key_before_separator(text, i).is_some_and(|(_, key)| {
                 // A scheme's colon isn't an assignment, here as in
                 // the line reader: `https://api.github.com:443/…`
                 // is an address with a port.
                 !KNOWN_SCHEMES.contains(&key.to_ascii_lowercase().as_str())
                     && wanted(key)
-                    && !workflow_permission_with(key, &text[value_at..], mode, Some(&index), false)
+                    && assignment_value_with(&text[value_at..], mode, Some(&index), true, params)
+                    && !workflow_permission_with(
+                        key,
+                        &text[value_at..],
+                        mode,
+                        Some(&index),
+                        false,
+                        params,
+                    )
             })
     })
 }
@@ -4548,9 +4787,10 @@ impl<'a> Loose<'a> {
     }
 
     fn line_comment(&mut self) {
-        while self.peek().is_some_and(|b| b != b'\n') {
-            self.i += 1;
-        }
+        self.i += self.b[self.i..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .unwrap_or(self.b.len() - self.i);
     }
 
     /// A `/* … */` or `<!-- … -->` comment at the cursor.
@@ -5110,13 +5350,21 @@ fn key_byte(b: u8) -> bool {
 /// and `# Title\n[1]` refused on every route for the label
 /// somebody put on a pasted result, while adding a sentence after
 /// the comment made the same body run. One complete container
-/// with no furniture, which parses as strict JSON on its own,
-/// with only comments around it in any marker therefore isn't
-/// claimed here. The strict parse is what keeps the price where
-/// it stood, since `{count: 2} # a note`, `['a'] // a note`,
-/// `[NaN] # a note` and `[+1] # a note` aren't JSON anybody can
-/// read and stay documents nobody can inspect, and a second
-/// container or scalar beside the comment is still NDJSON. The
+/// with no furniture, with only comments around it in any
+/// marker, therefore isn't
+/// claimed here, and a loose one isn't claimed either: a label
+/// says no more about `{'a': 1}`, `['bug','ui']`, `{3:2}` or
+/// `[NaN]` than the sentence the same containers already closed
+/// into, so `# the dict it printed` costs what `is the dict it
+/// printed` doesn't. Furniture still refuses wherever the text
+/// goes afterward, a second container or scalar beside the
+/// comment is still NDJSON, and a container nobody labelled or
+/// closed is still a document however loose it is. The strict
+/// parse only decides whether there's a parsed container to
+/// hand back, since nobody can hand back one that didn't parse;
+/// the number walk and the escape and line readers still answer
+/// for what a loose one plainly holds, exactly as they do behind
+/// a prose tail. The
 /// readers can still ask for the parsed container through
 /// [`plain_container`] — closing into prose included, since a
 /// stringified level shouldn't depend on what follows it — so its
@@ -5242,13 +5490,13 @@ fn shape_work(bytes: &[u8], work: &mut usize) -> Shape {
                                     *work += container.len();
                                     match Json::parse_work(container, work) {
                                         Some(json) => Shape::Plain(json),
-                                        // A loose container with a label
-                                        // is still loose, so `{count: 2}
-                                        // # a note` keeps its price,
-                                        // while the same container
-                                        // closing into prose stays prose.
-                                        None if rest == LooseRest::Prose => Shape::Prose,
-                                        None => Shape::Document,
+                                        // A comment label frees a loose
+                                        // container the way a prose tail
+                                        // already did. The parse decides
+                                        // only whether its strings can be
+                                        // handed back, not whether the
+                                        // container is a document.
+                                        None => Shape::Prose,
                                     }
                                 }
                             }
@@ -5359,22 +5607,198 @@ fn number_token(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
     Some((i, out))
 }
 
-/// The byte after a quoted run at `at`, when the quote closes on
-/// the same line (or at all, for a backtick). An apostrophe in
-/// `don't` and a string nobody closed answer `None`, so the caller
-/// can read the rest of the container instead of stopping there.
-fn closed_string_end(bytes: &[u8], at: usize) -> Option<usize> {
-    let quote = *bytes.get(at)?;
-    let mut i = at + 1;
-    while let Some(&b) = bytes.get(i) {
-        match b {
-            b'\\' => i += 2,
-            b'\n' | b'\r' if quote != b'`' => return None,
-            b if b == quote => return Some(i + 1),
-            _ => i += 1,
+/// Structure bytes as text of exactly the same length, with a `?`
+/// standing where invalid UTF-8 stood. The number walk needs
+/// characters rather than bytes, because whether an apostrophe is
+/// a quote turns on the letters beside it and those letters aren't
+/// always ASCII; a lossy reading would move every offset behind a
+/// bad byte, and the offsets are the walk's own.
+fn structure_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.into();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                out.extend_from_slice(text.as_bytes());
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                out.extend_from_slice(&rest[..valid]);
+                let bad = error.error_len().unwrap_or(rest.len() - valid);
+                out.extend(std::iter::repeat_n(b'?', bad));
+                rest = &rest[valid + bad..];
+            }
         }
     }
-    None
+    String::from_utf8(out).unwrap_or_default().into()
+}
+
+/// One character of a word, in any script. An apostrophe with a
+/// word on either side of it is the word's own, which is the whole
+/// distinction the number walk was missing.
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+/// Whether a quote at `at` opens a string. A quote tight against a
+/// word doesn't, because `don't`, `users'`, `O'Brien` and the
+/// inch mark in `6'2"` aren't strings however many of them a
+/// container holds, and pairing them up hid whatever stood
+/// between two contractions. A Python string prefix is the one
+/// exception, since `f'…'` and `rb"…"` are written tight on
+/// purpose, and a backtick needs no boundary at all because a
+/// tagged template stands against its tag.
+fn quote_opens(text: &str, at: usize, quote: char) -> bool {
+    if quote == '`' {
+        return true;
+    }
+    let Some(before) = text[..at].chars().next_back() else {
+        return true;
+    };
+    if !word_char(before) {
+        return true;
+    }
+    // At most two letters, so a long word in front of a quote
+    // doesn't get read to answer for it.
+    let run: Vec<char> = text[..at]
+        .chars()
+        .rev()
+        .take(3)
+        .take_while(|c| word_char(*c))
+        .collect();
+    let run: String = run.iter().rev().collect::<String>().to_ascii_lowercase();
+    matches!(
+        run.as_str(),
+        "f" | "r" | "b" | "u" | "fr" | "rf" | "rb" | "br"
+    )
+}
+
+/// What a quoted run at some offset turned out to be.
+enum Quoted {
+    /// The byte past its closing quote.
+    Closed(usize),
+    /// Nothing closed it. `Some` names where the reading stopped
+    /// when no usable closer stood before there at all, so the
+    /// walk doesn't ask the same question of every later quote on
+    /// the line and pay for the line each time.
+    Open(Option<usize>),
+}
+
+/// The quoted run at `at`, when the quote closes on the same line
+/// (or at all, for a backtick).
+///
+/// A single quote closes only where a string can end. An
+/// apostrophe with letters on both sides is a contraction inside
+/// the string rather than its end, so `'don't'` reads whole, while
+/// a quote with a word behind it and punctuation in front of it
+/// opens something of its own — `'tis, 1e999, 'twas` has two
+/// elisions in it rather than one string, and a reading that
+/// searched past the second one would shelter the number behind
+/// the next quoted word that happened to follow. That leaves a
+/// real price worth stating: a string written tight against
+/// letters (`'1e999'ms`) isn't a string token here, and neither is
+/// one holding an unescaped quoted word of its own. Curly quotes
+/// say which end they are, so they nest instead, with `’` between
+/// letters staying the apostrophe it usually is.
+fn closed_string_end(text: &str, at: usize) -> Quoted {
+    let Some(quote) = text[at..].chars().next() else {
+        return Quoted::Open(None);
+    };
+    let (closer, nested) = match quote {
+        '‘' => ('’', true),
+        '“' => ('”', true),
+        c => (c, false),
+    };
+    let mut i = at + quote.len_utf8();
+    let mut depth = 0usize;
+    let mut saw_closer = false;
+    while let Some(c) = text[i..].chars().next() {
+        match c {
+            '\\' if !nested => {
+                i += 1;
+                if let Some(escaped) = text[i..].chars().next() {
+                    i += escaped.len_utf8();
+                }
+                continue;
+            }
+            '\n' | '\r' if quote != '`' => {
+                return Quoted::Open((!saw_closer).then_some(i));
+            }
+            c if nested && c == quote => depth += 1,
+            c if c == closer => {
+                let before = text[..i].chars().next_back();
+                let after = text[i + c.len_utf8()..].chars().next();
+                if c == '\'' && after.is_some_and(word_char) {
+                    if !before.is_some_and(word_char) {
+                        return Quoted::Open(None);
+                    }
+                } else if c == '’' && before.is_some_and(word_char) && after.is_some_and(word_char)
+                {
+                    // The apostrophe in `‘don’t’`.
+                } else if depth > 0 {
+                    depth -= 1;
+                    saw_closer = true;
+                } else {
+                    return Quoted::Closed(i + c.len_utf8());
+                }
+            }
+            _ => {}
+        }
+        i += c.len_utf8();
+    }
+    Quoted::Open((!saw_closer).then_some(text.len()))
+}
+
+/// Whether `//` opens an address nobody spelled a scheme for,
+/// rather than a comment. The shared reader can't tell the two
+/// apart on boundary alone, since `[//cdn.example.com, 1e999]`
+/// puts the slashes exactly where a comment's would stand, and it
+/// doesn't need to: a comment in the index only decides what
+/// stands beside a credential, while here it would shelter the
+/// rest of the line. A host with a dot, a path, a port or a query
+/// behind it therefore stays an address, which is a price too — a
+/// comment written tight against a domain (`//example.com, …`)
+/// reads as the address it looks like. A plain `//note` and a
+/// spaced `// note` still comment, and a scheme's own slashes
+/// never reach this question.
+fn protocol_relative_address(rest: &str) -> bool {
+    let Some(after) = rest.strip_prefix("//") else {
+        return false;
+    };
+    if let Some(bracketed) = after.strip_prefix('[') {
+        // `//[::1]/x`, where the host is the one thing in
+        // brackets. The search stops where an address would,
+        // because a line of `//[` with no close anywhere
+        // shouldn't cost the line once per marker.
+        return bracketed
+            .char_indices()
+            .take_while(|(at, _)| *at <= 64)
+            .find(|(_, c)| *c == ']')
+            .is_some_and(|(at, _)| bracketed[..at].contains(':'));
+    }
+    let host_end = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~')))
+        .unwrap_or(after.len());
+    let host = &after[..host_end];
+    if !host.bytes().any(|b| b.is_ascii_alphanumeric())
+        || host.starts_with(['-', '.'])
+        || host.ends_with('-')
+    {
+        return false;
+    }
+    let next = after[host_end..].chars().next();
+    host.trim_end_matches('.').contains('.')
+        || host.eq_ignore_ascii_case("localhost")
+        || matches!(next, Some('/' | '?' | '#'))
+        || (next == Some(':')
+            && after[host_end + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit()))
 }
 
 /// Whether an opening container holds a number outside the finite
@@ -5390,6 +5814,33 @@ fn closed_string_end(bytes: &[u8], at: usize) -> Option<usize> {
 /// sentence doesn't count, because the source has to open as a
 /// container, comments and spacing in front of it aside; a fenced
 /// example and `the value 1e999 overflowed` stay prose.
+///
+/// What a string and a comment are isn't punctuation's to decide
+/// alone, which is where the walk used to go wrong. Any `'` opened
+/// a string when another stood on the line, so `[don't, 1e999,
+/// can't]` travelled, and the `//` arm skipped to the newline
+/// whatever the slashes belonged to, so `[https://example.com,
+/// 1e999]` and `[a//b, 1e999]` travelled beside it. Quotes now
+/// need the boundaries a string token is written with, as
+/// [`quote_opens`] and [`closed_string_end`] explain, and comment
+/// boundaries come from [`CommentReader`], the reader the
+/// credential index uses, so an address stays an address in both
+/// and a marker one reader learns is a marker in the other. The
+/// walk drives that reader through the text itself, since part
+/// of the boundary is state a position can't answer alone — an
+/// address that opened a long way back, most of all — and it
+/// tells the reader about the strings it skipped, which the
+/// quote-blind span list couldn't have done for it. The
+/// walk asks that reader only about `//` and `/* … */`, though,
+/// since those are the comments a container can hold: `[1 # 1e999]`
+/// and its `;`, `%`, `--`, `<!-- -->` and `(* *)` spellings keep
+/// refusing, exactly as the shape reader's `skip_inside` has it,
+/// because `[#123] fixed it` opens far too many issues for a `#`
+/// inside a bracket to comment anything out. A number genuinely
+/// inside a string or a real `//` or block comment beside a value
+/// still runs, and a number in an address's own path or query
+/// doesn't, since the walk reads the address rather than skipping
+/// it.
 ///
 /// The bracket stack tells the walk where a clean container ends
 /// and nothing more. It used to end the walk on a mismatched close
@@ -5412,73 +5863,134 @@ pub(crate) fn opening_container_number_out_of_range(bytes: &[u8]) -> bool {
         return false;
     }
     let bytes: &[u8] = &structure;
+    let text = structure_text(bytes);
+    let text: &str = &text;
     let mut i = loose.i;
     let mut stack: Vec<u8> = Vec::new();
     let mut mismatched = false;
-    while let Some(&b) = bytes.get(i) {
-        match b {
-            b'"' | b'\'' | b'`' => {
-                i = closed_string_end(bytes, i).unwrap_or(i + 1);
-            }
-            b'/' if bytes[i..].starts_with(b"//") => {
-                while bytes.get(i).is_some_and(|b| *b != b'\n') {
-                    i += 1;
+    // Quotes with no usable closer before some offset, so a line
+    // of unclosed quotes costs the line once rather than once per
+    // quote. At most one entry per quote character.
+    let mut unclosed: Vec<(char, usize)> = Vec::new();
+    // The shared comment reader, driven from here rather than
+    // asked for a span list. The walk decides strings, brackets
+    // and numbers for itself, and the reader sees everything the
+    // walk consumed, so the address state standing at a marker is
+    // the state the index would have reached where no string
+    // intervened. A fresh reader at the opening bracket loses
+    // nothing: only comments and spacing can stand in front of
+    // it, and the bracket itself ends any address.
+    let mut comments = CommentReader::new();
+    while i < text.len() {
+        let rest = &text[i..];
+        let Some(c) = rest.chars().next() else { break };
+        // Strings first, because the walk reaches a string's
+        // quote before any marker inside it, and the reader
+        // shouldn't learn an address or a program from text
+        // somebody quoted.
+        if matches!(c, '"' | '\'' | '`' | '‘' | '“')
+            && quote_opens(text, i, c)
+            && !unclosed
+                .iter()
+                .any(|(quote, until)| *quote == c && i < *until)
+        {
+            match closed_string_end(text, i) {
+                Quoted::Closed(end) => {
+                    comments.skipped_string(text, i, end);
+                    i = end;
                 }
-            }
-            b'/' if bytes[i..].starts_with(b"/*") => {
-                let mut probe = Loose::new(bytes);
-                probe.i = i;
-                if probe.block_comment(b"/*", b"*/").is_err() {
-                    return false;
-                }
-                i = probe.i;
-            }
-            b'{' | b'[' | b'(' => {
-                stack.push(b);
-                i += 1;
-            }
-            b'}' | b']' | b')' => {
-                let opening = match b {
-                    b'}' => b'{',
-                    b']' => b'[',
-                    _ => b'(',
-                };
-                if stack.last() == Some(&opening) {
-                    stack.pop();
-                } else {
-                    // `[{]`, `[} …]`, `[)] …]`, `[(] …]`: the close
-                    // doesn't pop a container it didn't open, and
-                    // it doesn't end the walk either.
-                    mismatched = true;
-                }
-                i += 1;
-                if stack.is_empty() && !mismatched {
-                    break;
-                }
-            }
-            b'-' | b'+' | b'.' | b'0'..=b'9'
-                if i == 0
-                    || !bytes[i - 1].is_ascii_alphanumeric()
-                        && !matches!(bytes[i - 1], b'_' | b'$' | b'.') =>
-            {
-                match number_token(bytes, i) {
-                    Some((end, true)) => {
-                        // `1e999ms` and `1e999abc` are words with
-                        // digits in them, not numbers standing as
-                        // values.
-                        if !bytes
-                            .get(end)
-                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                        {
-                            return true;
-                        }
-                        i = end;
+                Quoted::Open(until) => {
+                    if let Some(until) = until {
+                        unclosed.retain(|(quote, _)| *quote != c);
+                        unclosed.push((c, until));
                     }
-                    Some((end, false)) => i = end,
-                    None => i += 1,
+                    comments.feed(text, i, i + c.len_utf8());
+                    i += c.len_utf8();
                 }
             }
-            _ => i += 1,
+            continue;
+        }
+        // Brackets next, in front of the reader's address branch:
+        // a bracket ends an address, but the stack still has to
+        // see it, so `[https://[::1]/x, 1e999]` keeps both its
+        // brackets and its number.
+        if matches!(c, '{' | '[' | '(' | '}' | ']' | ')') {
+            comments.feed(text, i, i + 1);
+            i += 1;
+            match c {
+                '{' | '[' | '(' => stack.push(c as u8),
+                _ => {
+                    let opening = match c {
+                        '}' => b'{',
+                        ']' => b'[',
+                        _ => b'(',
+                    };
+                    if stack.last() == Some(&opening) {
+                        stack.pop();
+                    } else {
+                        // `[{]`, `[} …]`, `[)] …]`, `[(] …]`: the
+                        // close doesn't pop a container it didn't
+                        // open, and it doesn't end the walk either.
+                        mismatched = true;
+                    }
+                    if stack.is_empty() && !mismatched {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Numbers in front of the reader's word branch, which
+        // would otherwise swallow one as a word, and in front of
+        // its address branch too: the walk reads an address
+        // rather than skipping it, so a number in a path or a
+        // query refuses.
+        if matches!(c, '-' | '+' | '.' | '0'..='9')
+            && (i == 0
+                || !bytes[i - 1].is_ascii_alphanumeric()
+                    && !matches!(bytes[i - 1], b'_' | b'$' | b'.'))
+        {
+            if let Some((end, out)) = number_token(bytes, i) {
+                // `1e999ms` and `1e999abc` are words with digits
+                // in them, not numbers standing as values.
+                if out
+                    && !bytes
+                        .get(end)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    return true;
+                }
+                comments.feed(text, i, end);
+                i = end;
+                continue;
+            }
+        }
+        // A container's own comments, in the shared reader's
+        // boundaries. Inside an address there's no marker
+        // question at all, which is what keeps
+        // `[https://e.com/*, 1e999]` and a fragment's slashes
+        // from sheltering what follows; the reader takes the
+        // byte as address punctuation below. A marker the reader
+        // declines — `a//b`, a scheme nobody spelled — is
+        // punctuation the walk reads past.
+        if !comments.address && c == '/' && (rest.starts_with("//") || rest.starts_with("/*")) {
+            if protocol_relative_address(rest) {
+                comments.begin_address();
+                i += 2;
+                continue;
+            }
+            if let Some(end) = comments.comment_at(text, i) {
+                i = end;
+                continue;
+            }
+        }
+        match comments.plain_at(text, i) {
+            Some(next) => i = next,
+            // Punctuation no state decides, the config markers
+            // among it: a `#` inside a bracket isn't a comment
+            // here, however the index reads one beside a
+            // credential.
+            None => i += c.len_utf8(),
         }
     }
     false
@@ -5724,11 +6236,30 @@ enum Trailing {
 /// every five-byte `${x:?` opening still paid for a 2,048-byte
 /// segment and an assignments pass over it. An index removes the
 /// bound and the constant together, because a query here is a
-/// binary search and the at most two atoms its ends clip.
+/// binary search and the at most two atoms its ends clip, with
+/// each clipped range answered once however many queries share
+/// it. That last clause carries real weight: thousands of
+/// `${x:?` openings share one close, so a long unbroken atom in
+/// front of that close is the clipped tail of every one of them,
+/// and judging it per query made an 80 KB body cost seven
+/// seconds where the spaced spelling took sixty milliseconds.
 ///
-/// `work` counts the bytes the passes and queries examine, so a
-/// test can hold a sweep to its length with the trailing work
-/// inside the count rather than beside it.
+/// `work` counts what the passes and queries examine, so a test
+/// can hold a sweep to its length with the trailing work inside
+/// the count rather than beside it. A slice one reader question
+/// reads is charged at its width, however many fixed passes
+/// that question makes over it — a shape predicate walks its
+/// atom several times, and `prefix_class` asks several things
+/// of a bounded prefix — while a binary search or a list item
+/// visited is one unit per step or item. The build charges its
+/// real passes rather than a flat multiple of the length, the
+/// variable sweep inside [`line_assignments`] included, because
+/// a fiat charge is exactly where a square can hide inside an
+/// index build. What the counter doesn't see is the readers
+/// around the index: the scheme and spaced-name line readers,
+/// the value questions beside their trailing queries, and
+/// everything a whole call does before and after one line's
+/// index.
 struct LineIndex<'a> {
     text: &'a str,
     assignments: Vec<LineAssignment<'a>>,
@@ -5746,61 +6277,218 @@ struct LineIndex<'a> {
     /// (separator byte, key start, separator, assignment byte,
     /// whether the key stood in quotes)
     cuts: Vec<(usize, usize, u8, u8, bool)>,
+    /// The cuts each mode counts as a field no comment holds, as
+    /// (separator byte, key start), decided once at build time in
+    /// [`Trailing`] order bar `Whole`. A segment query used to
+    /// walk every later cut that wasn't a field for its mode, so
+    /// clean Digest pairs and token fields in front of a comment
+    /// full of cuts each cost their square; with the answer
+    /// pre-decided, the query is one binary search.
+    field_cuts: [Vec<(usize, usize)>; 3],
+    /// Every atom boundary and every word boundary, as (byte,
+    /// width), so a query finds the atoms its ends clip by search
+    /// rather than by scanning to the next boundary — that scan
+    /// alone re-read a shared long atom once per query, before
+    /// the shape question even started.
+    atom_boundaries: Vec<(usize, usize)>,
+    word_boundaries: Vec<(usize, usize)>,
+    /// Clipped answers already given, atoms first and words
+    /// second, keyed by the exact range judged. The shape
+    /// question itself doesn't move: a range meets the same
+    /// predicate it always met, and only the second asking is
+    /// free. Queries that share an end ask about the same tail
+    /// range, so the ranges a real sweep judges are shared, sit
+    /// in atoms no other query clips, or stay bounded by the
+    /// strict readers' 1,024-byte window.
+    clipped: std::cell::RefCell<[std::collections::HashMap<(usize, usize), bool>; 2]>,
+    /// Where the first tight `=` assignment stands, if any.
+    /// `prefix_class` asks whether one stands in front of a
+    /// credential key, and walking every earlier assignment per
+    /// key made repeated token fields cost their square whenever
+    /// no tight `=` had appeared — or whenever the first one
+    /// stood late, behind thousands of colon fields.
+    first_tight: Option<usize>,
     work: std::cell::Cell<usize>,
+}
+
+/// Whether one cut is a field for `mode`, before the comment
+/// question. The mode's own rule stands here alone, so the build
+/// can decide every cut once and a query never re-judges one.
+fn cut_is_field(mode: Trailing, separator: u8, assignment: u8, quoted: bool) -> bool {
+    match mode {
+        Trailing::Config => separator != b'#',
+        // A parameter list: `=` assignments a separator
+        // introduces, and a quoted key, which is JSON standing
+        // in a query rather than a colon in a value.
+        Trailing::Params => {
+            (assignment == b'=' && matches!(separator, b',' | b';' | b'&' | b'|' | b'?' | b'#'))
+                || (quoted && assignment == b':')
+        }
+        // A curl snippet's address and a header's parameters are
+        // real; a comma or a colon behind a scheme's value names
+        // no field.
+        Trailing::Scheme => {
+            (assignment == b'=' && matches!(separator, b'?' | b'&' | b';'))
+                || (quoted && assignment == b':')
+        }
+        Trailing::Whole => false,
+    }
 }
 
 impl<'a> LineIndex<'a> {
     fn new(text: &'a str) -> Self {
         let mut index = Self::atoms_with(text, true);
-        index.assignments = line_assignments(text);
-        index.work.set(index.work.get() + text.len() * 2);
-        index.comments = comment_spans(text);
+        // The build's own passes, charged as they run. This used
+        // to be a flat `text.len() * 2` for the two readers below,
+        // and one of them runs the variable sweep itself, so the
+        // fiat could hide the sweep's whole cost — square and
+        // all, in the round where it had one — inside a build a
+        // test called linear.
+        let mut build_work = 0;
+        index.assignments = line_assignments_work(text, &mut build_work);
+        index.comments = comment_spans_work(text, &mut build_work);
+        index.work.set(index.work.get() + build_work);
+        index.work.set(index.work.get() + index.assignments.len());
+        index.first_tight = index
+            .assignments
+            .iter()
+            .position(|a| a.tight && text.as_bytes()[a.sep_at] == b'=');
         // Both lists stand in order, so one merge names every
-        // shaped atom a comment holds whole.
-        let mut spans = index.comments.iter().peekable();
+        // shaped atom a comment holds. An atom a marker clips
+        // answers as clipped, because a tight marker isn't an
+        // atom boundary in every spelling: `}<!--FAKE-…-->`,
+        // `}(*FAKE-…*)`, `}%FAKE-…` and `}--FAKE-…` all stand in
+        // the atom the flow mapping opened, and wanting the atom
+        // whole inside the comment left exactly those spellings
+        // travelling with the value in the audit. The merge stays
+        // one pass: the comment pointer only moves forward, each
+        // atom looks at the comments that overlap it and the
+        // first that doesn't, and the clipped ranges a shape
+        // question reads don't overlap each other, since comments
+        // don't and atoms don't. The counter charges the two
+        // lists, one for each overlap, and the clipped width
+        // wherever a clipped atom met the shape question.
+        index
+            .work
+            .set(index.work.get() + index.strong.len() + index.comments.len());
+        let mut clipped_work = 0;
+        let mut comment_strong = Vec::new();
+        let mut span_at = 0;
         for (from, to) in &index.strong {
-            while spans.peek().is_some_and(|(_, end)| end <= from) {
-                spans.next();
+            while index
+                .comments
+                .get(span_at)
+                .is_some_and(|(_, end)| end <= from)
+            {
+                span_at += 1;
             }
-            if let Some((comment_from, comment_to)) = spans.peek() {
-                index.work.set(index.work.get() + 1);
-                if comment_from <= from && to <= comment_to {
-                    index
-                        .comment_strong
-                        .push((*from, *to, *comment_from, *comment_to));
+            for (comment_from, comment_to) in &index.comments[span_at..] {
+                if comment_from >= to {
+                    break;
+                }
+                clipped_work += 1;
+                let clipped = (*from.max(comment_from), *to.min(comment_to));
+                if clipped.0 < clipped.1 {
+                    let shaped = if clipped == (*from, *to) {
+                        true
+                    } else {
+                        clipped_work += clipped.1 - clipped.0;
+                        strong_shaped_atom(&text[clipped.0..clipped.1])
+                    };
+                    if shaped {
+                        comment_strong.push((clipped.0, clipped.1, *comment_from, *comment_to));
+                    }
                 }
             }
         }
-        index.cuts = index
-            .assignments
-            .iter()
-            .filter_map(|assignment| {
-                let before = text[..assignment.key_start]
-                    .trim_end_matches(|c: char| spacing_char(c) || matches!(c, '"' | '\'' | '`'));
-                let separator = *before.as_bytes().last()?;
-                matches!(
-                    separator,
-                    b',' | b';'
-                        | b'&'
-                        | b'|'
-                        | b'?'
-                        | b'{'
-                        | b'['
-                        | b'('
-                        | b'}'
-                        | b']'
-                        | b')'
-                        | b'#'
-                )
-                .then_some((
+        index.comment_strong = comment_strong;
+        index.work.set(index.work.get() + clipped_work);
+        // The cuts, with the trim and each comment search charged
+        // as they run. Reading back through ended comments costs
+        // a search per comment skipped rather than the comment
+        // itself, and the chains different keys read back through
+        // don't overlap, because a key's own letters stand
+        // between one chain and the next.
+        let mut cut_work = index.assignments.len();
+        let mut cuts = Vec::new();
+        for assignment in &index.assignments {
+            let trim = |end: usize| {
+                text[..end]
+                    .trim_end_matches(|c: char| spacing_char(c) || matches!(c, '"' | '\'' | '`'))
+                    .len()
+            };
+            let mut end = trim(assignment.key_start);
+            cut_work += assignment.key_start - end;
+            // Whether the key itself stood in quotes, asked before
+            // any comment comes off: a quote inside a comment
+            // between the separator and the key isn't the key's.
+            let quoted = text[end..assignment.key_start].contains(['"', '\'', '`']);
+            // A comment that ended between the separator and the
+            // key hasn't taken the separator with it.
+            // `{token: expired, /* build */ sha: ...}` is the
+            // ordinary JS and JSONC placement, and reading back
+            // through spacing and quotes alone found the closer
+            // where a separator belonged, so the field behind a
+            // closed block refused while the comment before its
+            // comma ran. Read back through every ended comment, a
+            // line comment that ended at its newline included,
+            // however many stand in a row. What a comment holds
+            // still answers, because the segment runs through it
+            // to the key and a shaped word inside it stands in
+            // the segment; a comment that never ended holds the
+            // key itself, and the field cuts below won't take a
+            // field from inside one.
+            loop {
+                cut_work += (index.comments.len() + 1).ilog2() as usize + 1;
+                let upto = index.comments.partition_point(|(_, to)| *to <= end);
+                match upto.checked_sub(1).and_then(|at| index.comments.get(at)) {
+                    Some((from, to)) if *to == end => {
+                        let trimmed = trim(*from);
+                        cut_work += from - trimmed;
+                        end = trimmed;
+                    }
+                    _ => break,
+                }
+            }
+            cut_work += 1;
+            let before = &text[..end];
+            let Some(separator) = before.as_bytes().last().copied() else {
+                continue;
+            };
+            if matches!(
+                separator,
+                b',' | b';' | b'&' | b'|' | b'?' | b'{' | b'[' | b'(' | b'}' | b']' | b')' | b'#'
+            ) {
+                cuts.push((
                     before.len() - 1,
                     assignment.key_start,
                     separator,
                     text.as_bytes()[assignment.sep_at],
-                    text[before.len()..assignment.key_start].contains(['"', '\'', '`']),
-                ))
-            })
-            .collect();
+                    quoted,
+                ));
+            }
+        }
+        index.cuts = cuts;
+        index.work.set(index.work.get() + cut_work);
+        // Which cuts are fields, per mode, with the comment
+        // question asked once per cut rather than once per query
+        // that walks past it. The comment searches charge
+        // themselves through `in_comment`, the way a query's did.
+        for at in 0..index.cuts.len() {
+            let (sep_at, key_start, separator, assignment, quoted) = index.cuts[at];
+            index.work.set(index.work.get() + 1);
+            if index.in_comment(sep_at) || index.in_comment(key_start) {
+                continue;
+            }
+            for (slot, mode) in [Trailing::Config, Trailing::Params, Trailing::Scheme]
+                .into_iter()
+                .enumerate()
+            {
+                if cut_is_field(mode, separator, assignment, quoted) {
+                    index.field_cuts[slot].push((sep_at, key_start));
+                }
+            }
+        }
         index
     }
 
@@ -5817,6 +6505,8 @@ impl<'a> LineIndex<'a> {
         let mut strong = Vec::new();
         let mut shaped = Vec::new();
         let mut breaks = Vec::new();
+        let mut atom_boundaries = Vec::new();
+        let mut word_boundaries = Vec::new();
         let mut atom = None;
         let mut word = None;
         let mut examined = text.len();
@@ -5849,6 +6539,8 @@ impl<'a> LineIndex<'a> {
                 breaks.push(at);
             }
             if spacing_char(c) {
+                atom_boundaries.push((at, c.len_utf8()));
+                word_boundaries.push((at, c.len_utf8()));
                 finish(
                     at,
                     &mut atom,
@@ -5859,6 +6551,7 @@ impl<'a> LineIndex<'a> {
                     true,
                 );
             } else if matches!(c, ',' | ';' | '|' | '&' | '?' | '/' | '@' | '\\' | '#') {
+                atom_boundaries.push((at, c.len_utf8()));
                 finish(
                     at,
                     &mut atom,
@@ -5892,6 +6585,14 @@ impl<'a> LineIndex<'a> {
             comment_strong: Vec::new(),
             breaks,
             cuts: Vec::new(),
+            field_cuts: [Vec::new(), Vec::new(), Vec::new()],
+            atom_boundaries,
+            word_boundaries,
+            clipped: std::cell::RefCell::new([
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+            ]),
+            first_tight: None,
             work: std::cell::Cell::new(examined),
         }
     }
@@ -5899,6 +6600,20 @@ impl<'a> LineIndex<'a> {
     fn offset(&self, slice: &str) -> Option<usize> {
         let start = (slice.as_ptr() as usize).checked_sub(self.text.as_ptr() as usize)?;
         (start <= self.text.len() && start + slice.len() <= self.text.len()).then_some(start)
+    }
+
+    /// The first line break at or after `at`, or the text's end.
+    /// The index recorded every break in its build, so cutting a
+    /// value's line is a search rather than a scan of the suffix
+    /// behind it — that scan, at every separator in a long
+    /// endpoint with no newline in it, was a square the index
+    /// counter couldn't see.
+    fn line_end(&self, at: usize) -> usize {
+        self.note_search(self.breaks.len());
+        self.breaks
+            .get(self.breaks.partition_point(|break_at| *break_at < at))
+            .copied()
+            .unwrap_or(self.text.len())
     }
 
     fn note_search(&self, len: usize) {
@@ -5918,40 +6633,28 @@ impl<'a> LineIndex<'a> {
     /// closer, so `expired /* note */, sha: …` still finds its
     /// field while nothing behind a `#` on the line can be one.
     fn segment_end(&self, start: usize, end: usize, mode: Trailing) -> usize {
-        if mode == Trailing::Whole {
-            return end;
-        }
-        self.note_search(self.cuts.len());
-        let first = self.cuts.partition_point(|(sep, ..)| *sep < start);
-        for (sep_at, key_start, separator, assignment, quoted) in &self.cuts[first..] {
+        let slot = match mode {
+            Trailing::Config => 0,
+            Trailing::Params => 1,
+            Trailing::Scheme => 2,
+            Trailing::Whole => return end,
+        };
+        // The build already decided which cuts are fields for
+        // this mode and which a comment holds, so the query
+        // doesn't walk the ones that aren't. At most one field
+        // cut can straddle `end` with its key past it, because
+        // the next cut's separator stands after that key's
+        // letters, so this loop looks at a cut or two rather
+        // than at the suffix.
+        let cuts = &self.field_cuts[slot];
+        self.note_search(cuts.len());
+        let first = cuts.partition_point(|(sep, _)| *sep < start);
+        for (sep_at, key_start) in &cuts[first..] {
             self.work.set(self.work.get() + 1);
             if *sep_at >= end {
                 break;
             }
-            if *key_start > end {
-                continue;
-            }
-            let field = match mode {
-                Trailing::Config => *separator != b'#',
-                // A parameter list: `=` assignments a separator
-                // introduces, and a quoted key, which is JSON
-                // standing in a query rather than a colon in a
-                // value.
-                Trailing::Params => {
-                    (*assignment == b'='
-                        && matches!(separator, b',' | b';' | b'&' | b'|' | b'?' | b'#'))
-                        || (*quoted && *assignment == b':')
-                }
-                // A curl snippet's address and a header's
-                // parameters are real; a comma or a colon behind a
-                // scheme's value names no field.
-                Trailing::Scheme => {
-                    (*assignment == b'=' && matches!(separator, b'?' | b'&' | b';'))
-                        || (*quoted && *assignment == b':')
-                }
-                Trailing::Whole => false,
-            };
-            if field && !self.in_comment(*sep_at) && !self.in_comment(*key_start) {
+            if *key_start <= end {
                 return *key_start;
             }
         }
@@ -5965,10 +6668,11 @@ impl<'a> LineIndex<'a> {
     fn any_shaped(
         &self,
         spans: &[(usize, usize)],
+        boundaries: &[(usize, usize)],
+        cache: usize,
         start: usize,
         end: usize,
         clipped: fn(&str) -> bool,
-        boundary: fn(char) -> bool,
     ) -> bool {
         if start >= end {
             return false;
@@ -5984,33 +6688,68 @@ impl<'a> LineIndex<'a> {
                 return true;
             }
         }
-        // The clipped ends, read directly: each runs only to the
-        // next boundary, so a clean suffix costs its first atom
-        // rather than itself.
-        let head_end = self.text[start..end]
-            .char_indices()
-            .find(|(_, c)| boundary(*c))
-            .map_or(end, |(at, _)| start + at);
-        let tail_start = self.text[start..end]
-            .char_indices()
-            .rev()
-            .find(|(_, c)| boundary(*c))
-            .map_or(start, |(at, c)| start + at + c.len_utf8());
+        // The clipped ends, found by search and judged once per
+        // exact range. Scanning to the next boundary and then
+        // judging the range, both per query, is what made one
+        // long atom quadratic: it's true that a clean suffix
+        // costs its first atom rather than itself, and that's
+        // exactly the problem when thousands of openings share
+        // one atom. The predicate doesn't change, so a shaped
+        // atom answers the same at its start, its middle and
+        // its end.
+        self.note_search(boundaries.len());
+        self.note_search(boundaries.len());
+        let first = boundaries.partition_point(|(at, _)| *at < start);
+        let upto = boundaries.partition_point(|(at, _)| *at < end);
+        let head_end = boundaries
+            .get(first)
+            .map(|(at, _)| *at)
+            .filter(|at| *at < end)
+            .unwrap_or(end);
+        let tail_start = if upto > first {
+            let (at, width) = boundaries[upto - 1];
+            at + width
+        } else {
+            start
+        };
         for (from, to) in [(start, head_end), (tail_start, end)] {
-            if from < to {
-                self.work.set(self.work.get() + (to - from));
-                if clipped(&self.text[from..to]) {
-                    return true;
+            if from >= to {
+                continue;
+            }
+            self.work.set(self.work.get() + 1);
+            // A short range is cheaper to judge again than to
+            // look up, and judging it per query stays bounded by
+            // that same short width.
+            let held = (to - from > 64)
+                .then(|| self.clipped.borrow()[cache].get(&(from, to)).copied())
+                .flatten();
+            let answer = match held {
+                Some(answer) => answer,
+                None => {
+                    self.work.set(self.work.get() + (to - from));
+                    let answer = clipped(&self.text[from..to]);
+                    if to - from > 64 {
+                        self.clipped.borrow_mut()[cache].insert((from, to), answer);
+                    }
+                    answer
                 }
+            };
+            if answer {
+                return true;
             }
         }
         false
     }
 
     fn strong_in(&self, start: usize, end: usize) -> bool {
-        self.any_shaped(&self.strong, start, end, strong_shaped_atom, |c| {
-            spacing_char(c) || matches!(c, ',' | ';' | '|' | '&' | '?' | '/' | '@' | '\\' | '#')
-        })
+        self.any_shaped(
+            &self.strong,
+            &self.atom_boundaries,
+            0,
+            start,
+            end,
+            strong_shaped_atom,
+        )
     }
 
     /// Whether a comment that opens on the value's own line holds
@@ -6053,72 +6792,444 @@ impl<'a> LineIndex<'a> {
     }
 
     fn shaped_in(&self, start: usize, end: usize) -> bool {
-        self.any_shaped(
-            &self.shaped,
-            start,
-            end,
-            |word| credential_shaped_word(word.trim_matches(['"', '\'', '`'])),
-            spacing_char,
-        )
+        self.any_shaped(&self.shaped, &self.word_boundaries, 1, start, end, |word| {
+            credential_shaped_word(word.trim_matches(['"', '\'', '`']))
+        })
     }
 }
 
 /// The comment spans a text holds, in every marker the readers
-/// know. A marker needs the boundary a comment is written with,
-/// so a URL's `//` and its fragment's `#` stay an address, and a
-/// spaced `;`, `%` or `--` reads as the comment an INI file, a
-/// template or SQL writes rather than as a separator. That last
-/// reading has a price worth stating: `TOKEN=expired ; SHA=…`
-/// with the semicolon spaced answers as a comment holding a
-/// shaped word, while the tight `;SHA=…` is the parameter it
-/// looks like.
+/// know.
+///
+/// The boundary rule is one sentence, and the number walk and both
+/// scrubbers share it with the call: a block marker (`/*`, `<!--`,
+/// `(*`) opens a comment wherever it stands outside an address,
+/// and a line marker (`#`, `//`, `%`, `--`, `;`) opens one unless
+/// the punctuation is plainly doing another job where it stands.
+/// That other job is spelled out rather than guessed at from the
+/// spacing alone, because needing spacing or an opening bracket
+/// in front of a marker is what made `}/* old, x: … */`,
+/// `token: $TOKEN// old, x: …` and `%% old, x: …` travel and land
+/// in the audit, tight being how JS, C and LaTeX actually write
+/// them:
+///
+/// - An address keeps its punctuation. Once a scheme's `://`
+///   stands, nothing is a marker until spacing, a bracket, a
+///   quote or a list delimiter ends the address, so a URL's
+///   `//`, its fragment's `#` and its query stay one address
+///   however they're spelled.
+/// - A line marker glued to a word character — a letter, a digit
+///   or `_` — on both sides belongs to that word: `[a//b, 1e999]`
+///   doesn't hide the number, `${TOKEN#prefix}` and `a#b` aren't
+///   comments, and `$TOKEN//old, x: …` reads the same way, with
+///   the comma introducing a real field whose shaped word keeps
+///   its own-name bargain. One side is enough for a comment, so
+///   `// old`, `}#FAKE-…`, `"%old`, `1# note` and `$/* …` all
+///   count, in any spacing and against any punctuation.
+/// - `--` on a line that names a known program is that program's
+///   long flag or its end of options, so `curl --url …?sha=…`
+///   runs, while `---`, and `--` anywhere else, is the comment.
+///   A program this reader doesn't name pays for its long flags
+///   where a shaped word stands behind one on a credential's
+///   line, and that's stated rather than hidden.
+/// - A tight `;` that introduces an assignment is the separator
+///   it looks like (`token=expired;sha=…`, `}; sha: …`), while a
+///   spaced `;` is an INI comment whatever follows it, and a
+///   tight one in front of anything else (`}; old, x: …`) is a
+///   comment too. The spaced reading keeps its old price:
+///   `TOKEN=expired ; SHA=…` answers as a comment holding a
+///   shaped word.
+///
+/// A block comment ends at its first closer, quotes and nesting
+/// notwithstanding, which is correct C behaviour rather than a
+/// hole: the comma after a genuinely closed comment really does
+/// introduce a field. A line comment ends at its newline or
+/// carriage return. This list knows nothing about quotes, so a
+/// marker inside quotes (`NOTE: "# abc123456"`) is a comment on
+/// the stated price; the number walk, which does know strings,
+/// doesn't ask this list at all. It drives the same
+/// [`CommentReader`] itself and tells the reader when it skipped
+/// a string, which is the only way the two can share the boundary
+/// without the list's quote-blindness coming along.
+#[cfg(test)]
 fn comment_spans(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
+    let mut work = 0;
+    comment_spans_work(text, &mut work)
+}
+
+/// The comment spans, charging `work` for the bytes the reader
+/// consumed, the closer and newline searches it ran, and the
+/// lookback and lookahead a scheme and a tight `;` cost it. A
+/// span one question reads counts at its width however many
+/// fixed passes that question makes over it, so a block's search
+/// for its closer and the check for a newline inside it are one
+/// width between them. Those searches jump the reader to where
+/// they landed, so their bytes don't overlap each other; the
+/// lookback and lookahead can reread bytes the reader then walks
+/// itself, and the charge says so rather than assuming it away.
+fn comment_spans_work(text: &str, work: &mut usize) -> Vec<(usize, usize)> {
+    let mut reader = CommentReader::new();
     let mut spans = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if !text.is_char_boundary(i) {
-            i += 1;
-            continue;
+    while i < text.len() {
+        if let Some(next) = reader.plain_at(text, i) {
+            i = next;
+        } else if let Some(end) = reader.comment_at(text, i) {
+            spans.push((i, end));
+            i = end;
+        } else {
+            let len = text[i..].chars().next().map_or(1, char::len_utf8);
+            reader.work += len;
+            i += len;
         }
+    }
+    *work += reader.work;
+    spans
+}
+
+/// The one comment reader, with the state its boundary rule
+/// needs.
+///
+/// Most of the rule is local to a position: a block marker stands
+/// where it stands, and whether a line marker is glued to a word
+/// on both sides, or a tight `;` introduces an assignment, can be
+/// read off the text around it. Two parts aren't local at all. An
+/// address runs from a scheme's `://` to whatever ends it, which
+/// can be a long way back, and `--` is a flag only where the line
+/// already named a known program. Neither can be derived again
+/// at every marker without costing a long line its square, so the
+/// reader carries both, and a caller that wants the shared
+/// boundary has to let the reader see the text in front of the
+/// marker as well as the marker itself.
+///
+/// That's the whole contract. The span list above hands the
+/// reader everything. The number walk hands it every plain chunk,
+/// bracket and number it consumes, and tells it about the strings
+/// it skipped, because a span list read quote-blind can't answer
+/// a walk that interleaves comments with strings: in
+/// `["/*", /* 1e999 */ 1]` the list's first block opens inside
+/// the string and swallows the real one, and recomputing the list
+/// behind every such string would cost a long source its square.
+/// In exchange, each byte reaches the reader once, apart from the
+/// bounded lookback and lookahead its work charge names, so both
+/// callers stay linear in the text.
+///
+/// The walk asks only about `//` and `/* … */`, so of the two
+/// pieces of state only the address can change its answers. It
+/// still carries the program state as the reader walks, which
+/// costs it nothing and means there isn't a second, smaller
+/// reader to drift away from this one.
+struct CommentReader {
+    /// A scheme's `://` stood and nothing has ended the address
+    /// yet, so no punctuation here is a marker.
+    address: bool,
+    /// The line named a known program, so `--` on it is that
+    /// program's flag rather than a comment.
+    command: bool,
+    work: usize,
+}
+
+impl CommentReader {
+    fn new() -> Self {
+        Self {
+            address: false,
+            command: false,
+            work: 0,
+        }
+    }
+
+    /// The byte past the plain text at `i`, when the reader's
+    /// state decides that text without a marker question: a
+    /// newline, spacing, a whole word, one byte of an address, or
+    /// a scheme's `://`. `None` says punctuation stands there
+    /// outside an address, which is where [`Self::comment_at`]
+    /// gets asked.
+    ///
+    /// The branch order is the boundary rule's, and it matters. A
+    /// word inside an address doesn't name a program, and spacing
+    /// ends an address before the address branch could swallow
+    /// it.
+    fn plain_at(&mut self, text: &str, i: usize) -> Option<usize> {
+        // Programs whose long flags a line may carry. Shell
+        // furniture such as `env`, `run` or `set` isn't here on
+        // purpose: those are YAML keys and English words as often
+        // as commands, and `env: {…}--old` has to stay a comment.
+        const PROGRAMS: &[&str] = &[
+            "curl",
+            "wget",
+            "gh",
+            "git",
+            "docker",
+            "kubectl",
+            "helm",
+            "ssh",
+            "scp",
+            "rsync",
+            "tar",
+            "jq",
+            "make",
+            "cmake",
+            "cargo",
+            "npm",
+            "npx",
+            "node",
+            "deno",
+            "bun",
+            "python",
+            "python3",
+            "pip",
+            "pip3",
+            "go",
+            "java",
+            "aws",
+            "gcloud",
+            "az",
+            "terraform",
+            "ansible",
+            "grep",
+            "rg",
+            "sed",
+            "awk",
+            "find",
+            "xargs",
+            "sudo",
+            "sh",
+            "bash",
+            "zsh",
+            "fish",
+            "openssl",
+            "gpg",
+            "helmfile",
+            "podman",
+            "systemctl",
+            "journalctl",
+            "brew",
+            "apt",
+            "dnf",
+            "yum",
+            "pacman",
+        ];
+        let rest = &text[i..];
+        let c = rest.chars().next()?;
+        let next = if matches!(c, '\n' | '\r') {
+            self.address = false;
+            self.command = false;
+            i + c.len_utf8()
+        } else if spacing_char(c) {
+            self.address = false;
+            i + c.len_utf8()
+        } else if comment_word_char(c) {
+            let end = rest
+                .find(|c: char| !comment_word_char(c))
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            if !self.address
+                && word.len() <= 10
+                && word.is_ascii()
+                && PROGRAMS.iter().any(|p| word.eq_ignore_ascii_case(p))
+            {
+                self.command = true;
+            }
+            i + end
+        } else if self.address {
+            // The address ends at its delimiter, and that byte
+            // isn't a marker either: a matrix parameter's `;`
+            // belongs to the address, while the `/*` behind a
+            // closing brace is a comment again.
+            if matches!(
+                c,
+                ',' | ';'
+                    | '|'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '<'
+                    | '>'
+                    | '\\'
+            ) {
+                self.address = false;
+            }
+            i + c.len_utf8()
+        } else if rest.starts_with("://") && self.scheme_before(text, i) {
+            self.address = true;
+            i + 3
+        } else {
+            return None;
+        };
+        self.work += next - i;
+        Some(next)
+    }
+
+    /// Whether a scheme stands in front of the `://` at `at`: the
+    /// run of scheme characters behind the colon, opening with a
+    /// letter. `1://` and `}://` name no scheme.
+    ///
+    /// The lookback can't run away with the total. A run it reads
+    /// ends at its colon, and behind that colon the reader either
+    /// enters the address or takes the `//` as a line comment, so
+    /// no later colon reads the same run again.
+    fn scheme_before(&mut self, text: &str, at: usize) -> bool {
+        let mut start = at;
+        while start > 0 {
+            let c = text[..start].chars().next_back().unwrap_or(' ');
+            if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') {
+                start -= c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.work += at - start;
+        start < at
+            && text[start..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+    }
+
+    /// The byte past the comment that opens at `i`, when one does.
+    /// Ask this only where [`Self::plain_at`] answered `None`, or
+    /// where the caller knows an address isn't running: inside an
+    /// address, spacing and words have already had their say, and
+    /// a marker question would find comments in a URL's fragment.
+    fn comment_at(&mut self, text: &str, i: usize) -> Option<usize> {
         let rest = &text[i..];
         let before = text[..i].chars().next_back();
-        let boundary = before.is_none_or(|c| {
-            spacing_char(c)
-                || matches!(
-                    c,
-                    '"' | '\'' | '`' | '(' | '[' | '{' | ',' | ';' | '|' | '&' | '=' | ':'
-                )
-        });
-        let spaced = before.is_none_or(spacing_char);
-        let after = |marker: &str| rest[marker.len()..].chars().next().is_none_or(spacing_char);
+        let glued = |marker: &str| {
+            before.is_some_and(comment_word_char)
+                && rest[marker.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(comment_word_char)
+        };
         let block = [("/*", "*/"), ("<!--", "-->"), ("(*", "*)")]
             .iter()
-            .find(|(marker, _)| rest.starts_with(marker) && (boundary || *marker == "<!--"));
+            .find(|(marker, _)| rest.starts_with(marker));
         if let Some((marker, closer)) = block {
             let end = rest[marker.len()..]
                 .find(closer)
                 .map_or(text.len(), |at| i + marker.len() + at + closer.len());
-            spans.push((i, end));
-            i = end;
-            continue;
+            self.work += end - i;
+            if text[i..end].contains(['\n', '\r']) {
+                self.command = false;
+            }
+            return Some(end);
         }
-        // A scheme's slashes aren't a comment, so `//` needs a
-        // boundary that isn't the colon in front of it.
-        let line = (boundary && rest.starts_with('#'))
-            || (boundary && before != Some(':') && rest.starts_with("//"))
-            || (spaced && rest.starts_with("--") && after("--"))
-            || (spaced && rest.starts_with('%') && after("%"))
-            || (spaced && rest.starts_with(';'));
-        if line {
-            let end = rest.find('\n').map_or(text.len(), |at| i + at);
-            spans.push((i, end));
-            i = end;
-            continue;
-        }
-        i += rest.chars().next().map_or(1, char::len_utf8);
+        let line = (rest.starts_with('#') && !glued("#"))
+            || (rest.starts_with("//") && !glued("//"))
+            || (rest.starts_with('%') && !glued("%"))
+            || (rest.starts_with("--")
+                && !glued("--")
+                && !(self.command && !rest.starts_with("---")))
+            || (rest.starts_with(';')
+                && (before.is_none_or(spacing_char)
+                    || (!glued(";") && !self.introduces_assignment(&rest[1..]))));
+        line.then(|| {
+            let end = rest.find(['\n', '\r']).map_or(text.len(), |at| i + at);
+            self.work += end - i + 1;
+            end
+        })
     }
-    spans
+
+    /// Whether what follows a tight `;` is an assignment it could
+    /// introduce: a key, quoted or nested, with `:`, `=` or an
+    /// arrow behind it.
+    ///
+    /// The lookahead stays a fixed number of passes over what it
+    /// reads. Where it says no, the `;` comments out the rest of
+    /// the line, so nothing there gets looked at again; where it
+    /// says yes, the reader walks the same closed blocks and key
+    /// once more itself.
+    fn introduces_assignment(&mut self, rest: &str) -> bool {
+        let whole = rest.len();
+        let mut rest = trim_spacing_start(rest);
+        // A closed block between the separator and its field
+        // hasn't taken the separator with it, here as in the
+        // cuts: `token=expired;/*note*/sha=…` is a parameter
+        // list, not a comment that happens to contain one.
+        while let Some((marker, closer)) = [("/*", "*/"), ("<!--", "-->"), ("(*", "*)")]
+            .iter()
+            .find(|(marker, _)| rest.starts_with(marker))
+        {
+            let Some(at) = rest[marker.len()..].find(closer) else {
+                self.work += whole;
+                return false;
+            };
+            rest = trim_spacing_start(&rest[marker.len() + at + closer.len()..]);
+        }
+        let rest = rest.strip_prefix(['"', '\'', '`']).unwrap_or(rest);
+        let key_end = rest
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | '$' | '+'))
+            })
+            .unwrap_or(rest.len());
+        let after = rest[key_end..].trim_start_matches(|c: char| {
+            spacing_char(c) || matches!(c, '"' | '\'' | '`' | '*' | '~')
+        });
+        self.work += whole - after.len();
+        key_end > 0
+            && rest[..key_end].bytes().any(|b| b.is_ascii_alphabetic())
+            && (after.starts_with([':', '=']) || after.starts_with("->") || after.starts_with("<-"))
+    }
+
+    /// Take in a span the caller consumed for its own reasons — a
+    /// bracket, a number, a quote that opened nothing — so the
+    /// state at whatever follows is the state this reader would
+    /// have reached on its own. No comment can open in such a
+    /// span, which is the caller's to guarantee, so punctuation
+    /// the state doesn't decide just passes through.
+    fn feed(&mut self, text: &str, start: usize, end: usize) {
+        let mut i = start;
+        while i < end {
+            match self.plain_at(text, i) {
+                // A word can run past the span, as the letters
+                // behind `1e999abc` do. The state they decide is
+                // already set, and the caller still owns them.
+                Some(next) => i = next.min(end),
+                None => i += text[i..].chars().next().map_or(1, char::len_utf8),
+            }
+        }
+    }
+
+    /// A string the caller skipped whole. Its opening quote ends
+    /// any address, the way a delimiter would, and nothing inside
+    /// it names a program or opens another address, because the
+    /// caller knows it's a string where the span list can't. A
+    /// backtick can hold newlines, so a program named in front of
+    /// one doesn't reach the line behind it.
+    fn skipped_string(&mut self, text: &str, start: usize, end: usize) {
+        self.address = false;
+        if text[start..end].contains(['\n', '\r']) {
+            self.command = false;
+        }
+    }
+
+    /// An address the caller recognized where this reader
+    /// couldn't: the number walk's protocol-relative
+    /// `//cdn.example.com`, whose slashes stand exactly where a
+    /// comment's would. Telling the reader, rather than just
+    /// declining the comment, is what keeps the address's own
+    /// punctuation out of the marker question — a declined
+    /// comment alone would leave `[//cdn.example.com/*, 1e999]`
+    /// to lose its number to a block that opened in a path.
+    fn begin_address(&mut self) {
+        self.address = true;
+        self.work += 2;
+    }
+}
+
+/// A word character for the comment boundary: a letter, a digit
+/// or `_`. `$` isn't one here, which is why this isn't
+/// [`word_char`]: `$TOKEN// old` and `$/* …` are comments, and
+/// the name in front of the marker shouldn't be able to hide
+/// them.
+fn comment_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// Whether a trimmed line opens with a comment marker in any
@@ -6166,6 +7277,80 @@ fn strong_shaped_with(trailing: &str, mode: Trailing, index: Option<&LineIndex<'
     })
 }
 
+/// What stands behind a `+` concatenation of a reference or a
+/// code expression, when that's what the `+` joins:
+/// `+ os.environ['TOKEN']`, `+ process.env.TOKEN`,
+/// `+ os.getenv("TOKEN")`, `+ token`, `+ $OTHER`. Python and JS
+/// write a header exactly this way, so
+/// `{'Authorization': 'Bearer ' + os.environ['TOKEN']}` refused
+/// while the f-string beside it ran, the quoted scheme reading as
+/// a value and the expression as whatever trailed it. A quoted
+/// literal behind the `+` isn't an expression, and neither is a
+/// call that isn't reading the environment or standing empty, so
+/// `'Bearer ' + "hunter"` and `+ echo("hunter")` stay material.
+fn concatenated_expression(s: &str) -> Option<&str> {
+    let rest = trim_spacing_start(trim_spacing_start(s).strip_prefix('+')?);
+    if let Some(n) = variable_reference_len(rest) {
+        return Some(&rest[n..]);
+    }
+    fn ident(s: &str) -> Option<(&str, &str)> {
+        let end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len());
+        (end > 0
+            && s.bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'))
+        .then_some((&s[..end], &s[end..]))
+    }
+    let (first, mut rest) = ident(rest)?;
+    let mut last = first;
+    let mut environment = false;
+    let note = |name: &str, environment: &mut bool| {
+        *environment = *environment
+            || matches!(
+                name.to_ascii_lowercase().as_str(),
+                "env" | "environ" | "getenv" | "getenvvar" | "config" | "settings" | "secrets"
+            );
+    };
+    note(first, &mut environment);
+    loop {
+        if let Some(after) = rest.strip_prefix('.') {
+            let (name, after) = ident(after)?;
+            last = name;
+            note(name, &mut environment);
+            rest = after;
+        } else if rest.starts_with('[') {
+            let end = rest.find(']')?;
+            let inner = trim_spacing(&rest[1..end]);
+            let quoted = quoted_run(inner).is_some_and(|(_, len, _)| len >= inner.len());
+            if !quoted
+                && ident(inner).is_none_or(|(_, after)| !after.is_empty())
+                && !inner.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            rest = &rest[end + 1..];
+        } else if rest.starts_with('(') {
+            let end = rest.find(')')?;
+            let inner = trim_spacing(&rest[1..end]);
+            if !inner.is_empty()
+                && !(environment
+                    || matches!(
+                        last.to_ascii_lowercase().as_str(),
+                        "getenv" | "fetch" | "get"
+                    ))
+            {
+                return None;
+            }
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    Some(rest)
+}
+
 /// Whether anything counts beside an empty, boolean, status,
 /// reference or redaction value. Furniture used to end the
 /// question, which is what let `token: "" # FAKE-…`,
@@ -6180,6 +7365,12 @@ fn strong_shaped_with(trailing: &str, mode: Trailing, index: Option<&LineIndex<'
 fn trailing_material_with(trailing: &str, mode: Trailing, index: Option<&LineIndex<'_>>) -> bool {
     if strong_shaped_with(trailing, mode, index) {
         return true;
+    }
+    if trim_spacing_start(trailing).starts_with('+') {
+        return match concatenated_expression(trailing) {
+            Some(rest) => trailing_material_with(rest, mode, index),
+            None => trailing.bytes().any(|b| b.is_ascii_alphanumeric()),
+        };
     }
     let Some(first) = trailing.chars().next() else {
         return false;
@@ -6207,8 +7398,25 @@ fn trailing_material_with(trailing: &str, mode: Trailing, index: Option<&LineInd
             .next()
             .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '"' | '\'' | '<'))
             && with_index(trailing, mode, index, |index, start, end| {
+                // Material in the segment is material outside a
+                // comment: `,<!--note-->sha: …` holds only the
+                // comment, and its own text isn't the tight value
+                // the comma was asked about.
                 let segment = index.segment_end(start, end, mode);
-                index.text[start..segment]
+                let mut at = start;
+                let mut seen = false;
+                let first = index.comments.partition_point(|(_, to)| *to <= start);
+                for (from, to) in &index.comments[first..] {
+                    if *from >= segment {
+                        break;
+                    }
+                    seen = seen
+                        || index.text[at..(*from).min(segment)]
+                            .bytes()
+                            .any(|b| b.is_ascii_alphanumeric());
+                    at = at.max((*to).min(segment));
+                }
+                seen || index.text[at..segment]
                     .bytes()
                     .any(|b| b.is_ascii_alphanumeric())
             });
@@ -6224,6 +7432,9 @@ fn trailing_material_with(trailing: &str, mode: Trailing, index: Option<&LineInd
 fn strict_trailing_with(trailing: &str, mode: Trailing, index: Option<&LineIndex<'_>>) -> bool {
     if trailing_material_with(trailing, mode, index) {
         return true;
+    }
+    if let Some(rest) = concatenated_expression(trailing) {
+        return strict_trailing_with(rest, mode, index);
     }
     let t = trim_spacing_start(trailing);
     !t.is_empty()
@@ -6488,6 +7699,14 @@ fn scheme_value_with(rest: &str, strict: bool, index: Option<&LineIndex<'_>>) ->
     if rest.is_empty() {
         return false;
     }
+    // `'Bearer ' + os.environ['TOKEN']`: the closing quote of
+    // the scheme's own string, then the concatenation, which
+    // the trailing reading judges — an expression runs and a
+    // quoted literal doesn't, in the scrubber as in the call.
+    let joined = trim_spacing_start(rest.trim_start_matches(['"', '\'', '`']));
+    if joined.starts_with('+') {
+        return trailing(joined);
+    }
     // Pairs first, since a Digest value is never one opaque run.
     // A challenge's `realm=` and `algorithm=` describe the scheme;
     // anything else with something in it is the credential or the
@@ -6578,12 +7797,42 @@ fn scheme_credential(value: &str) -> bool {
 /// curl reference the guide promises.
 fn scheme_opening(value: &str) -> Option<&str> {
     let value = trim_spacing(value).trim_start_matches(['"', '\'', '`', '(', '[']);
-    let at = value.find(spacing_char)?;
-    let name = value[..at]
-        .trim_end_matches([':', ',', ';'])
-        .to_ascii_lowercase();
-    AUTH_SCHEMES
-        .contains(&name.as_str())
+    // The name decides this from its own bytes, because a scheme
+    // is ASCII letters, digits and hyphens with a colon, comma or
+    // semicolon allowed tight behind it and spacing behind that.
+    // Searching the whole remainder for its spacing instead made
+    // a line with no spacing in it cost its square: every
+    // credential value in `token=expired;/*note*/sha=…` repeated
+    // read the suffix behind it looking for a space that wasn't
+    // there, and the index counter couldn't see it, since this
+    // reader stands outside the index. A name longer than every
+    // scheme, punctuation inside it, or anything but spacing
+    // behind it answers no here exactly as the search did.
+    let bytes = value.as_bytes();
+    let mut at = 0;
+    while bytes
+        .get(at)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        at += 1;
+        if at
+            > AUTH_SCHEMES
+                .iter()
+                .map(|scheme| scheme.len())
+                .max()
+                .unwrap_or(0)
+        {
+            return None;
+        }
+    }
+    let name = value[..at].to_ascii_lowercase();
+    while bytes
+        .get(at)
+        .is_some_and(|b| matches!(b, b':' | b',' | b';'))
+    {
+        at += 1;
+    }
+    (value[at..].chars().next().is_some_and(spacing_char) && AUTH_SCHEMES.contains(&name.as_str()))
         .then_some(&value[at..])
 }
 
@@ -6606,11 +7855,30 @@ struct LineAssignment<'a> {
 /// finds them all and judges each one where it stands instead.
 /// A scheme's colon and a time aren't assignments.
 fn line_assignments(line: &str) -> Vec<LineAssignment<'_>> {
+    line_assignments_work(line, &mut 0)
+}
+
+/// [`line_assignments`], charging `work` for the variable sweep
+/// it runs, the byte walk, and the key behind every separator.
+/// The sweep's spans walk beside the byte pointer rather than
+/// answering a binary search per byte, which is the same answer
+/// [`in_variable`] gives: only the last few spans starting
+/// before a byte can hold it.
+fn line_assignments_work<'a>(line: &'a str, work: &mut usize) -> Vec<LineAssignment<'a>> {
     let bytes = line.as_bytes();
-    let spans = variable_spans(line);
+    let spans = variable_spans_work(line, work);
+    *work += bytes.len() + spans.len();
+    let mut upto = 0;
     let mut out: Vec<LineAssignment<'_>> = Vec::new();
     for i in 0..bytes.len() {
-        if !line.is_char_boundary(i) || in_variable(&spans, i) {
+        while spans.get(upto).is_some_and(|(start, _)| *start < i) {
+            upto += 1;
+        }
+        if !line.is_char_boundary(i)
+            || spans[upto.saturating_sub(4)..upto]
+                .iter()
+                .any(|(_, end)| i < *end)
+        {
             continue;
         }
         let value_at = if matches!(bytes[i], b'=' | b':') {
@@ -6622,9 +7890,12 @@ fn line_assignments(line: &str) -> Vec<LineAssignment<'_>> {
         } else {
             continue;
         };
-        let Some((key_start, key)) = key_before_separator(line, i) else {
+        let Some((key_start, key)) = key_before_separator_work(line, i, work) else {
             continue;
         };
+        // The key's own questions and the gap the tight question
+        // reads, each at its width.
+        *work += key.len() + (i - key_start - key.len());
         if !key.bytes().any(|b| b.is_ascii_alphabetic())
             || KNOWN_SCHEMES.contains(&key.to_ascii_lowercase().as_str())
             // `:=`, `==` and `::` are one assignment, and only the
@@ -6662,12 +7933,8 @@ fn line_assignments(line: &str) -> Vec<LineAssignment<'_>> {
 /// where the value ends, which is what `sudo TOKEN=hunter cmd` and
 /// `{name: x, token: hunter, other: y}` need and a passphrase
 /// doesn't have.
-fn prefix_class(
-    line: &str,
-    at: usize,
-    assignments: &[LineAssignment<'_>],
-    index: usize,
-) -> (bool, bool) {
+fn prefix_class(line: &str, at: usize, line_index: &LineIndex<'_>, index: usize) -> (bool, bool) {
+    let assignments = &line_index.assignments;
     // Only the nearby prefix can say anything, and a long line of
     // parameters shouldn't cost the square of its length.
     let from = at.saturating_sub(512);
@@ -6675,6 +7942,14 @@ fn prefix_class(
         .find(|i| line.is_char_boundary(*i))
         .unwrap_or(at);
     let prefix = &line[from..at];
+    // The bounded prefix at its width, inside the index's
+    // counter: the fixed number of questions below read it, and
+    // the previous-tight answer beside them is one comparison
+    // the build decided, so a line of credential fields costs a
+    // bounded amount per field and the counter says which.
+    line_index
+        .work
+        .set(line_index.work.get() + prefix.len() + 1);
     let trimmed = trim_spacing(prefix);
     let markers_only = trimmed.split_whitespace().all(|token| {
         token.chars().all(|c| !c.is_alphabetic())
@@ -6763,9 +8038,7 @@ fn prefix_class(
         .chars()
         .next_back()
         .is_some_and(|c| matches!(c, '"' | '\'' | '`' | '*'));
-    let previous_tight = assignments[..index]
-        .iter()
-        .any(|a| a.tight && line.as_bytes()[a.sep_at] == b'=')
+    let previous_tight = line_index.first_tight.is_some_and(|first| first < index)
         && assignments[index].tight
         && line.as_bytes()[assignments[index].sep_at] == b'=';
     let anchored = markers_only
@@ -6939,7 +8212,22 @@ fn credential_value_with(
 /// doesn't become prose for having a benign name, while `Link: see
 /// https://u:…@evil.example/ for the details` stays a sentence,
 /// because the value opens with a word of it.
-fn benign_value_credential(rest: &str, at: usize, plain_until: &mut usize) -> bool {
+///
+/// Inside a Markdown fence the document shape alone isn't the
+/// answer, since a fence is how somebody shows an example and
+/// the bare `{"a":1,}` there already ran while `Log: {"a":1,} x`
+/// refused for the name in front of it. Only the shape stands
+/// down: a credential-named key in the container still answers
+/// as its own assignment on the line, a plain container's
+/// strings and a quoted or XML value still answer here, and the
+/// same line outside a fence keeps its stated price.
+fn benign_value_credential(
+    rest: &str,
+    at: usize,
+    plain_until: &mut usize,
+    fenced: bool,
+    index: &LineIndex<'_>,
+) -> bool {
     let mut s = trim_spacing_start(rest);
     if let Some(r) = s.strip_prefix('=') {
         s = trim_spacing_start(r);
@@ -6949,13 +8237,46 @@ fn benign_value_credential(rest: &str, at: usize, plain_until: &mut usize) -> bo
         let inner = trim_spacing(inner);
         return shaped_credential(inner)
             || plain_container_credential(inner.as_bytes())
-            || ((inner.starts_with('<') || looks_like_json(inner.as_bytes()))
+            || ((inner.starts_with('<') || (!fenced && looks_like_json(inner.as_bytes())))
                 && field_value_credential(inner));
     }
-    if s.starts_with('<') || looks_like_json(s.as_bytes()) {
-        return field_value_credential(s);
+    // This reader meets one line, so a line comment in front of
+    // the value leaves no document behind it for the shape
+    // reader to find. Asking anyway made a line of addresses a
+    // square, because every `https:` value opens with the `//`
+    // the loose reader then ate to the end of the line, once per
+    // assignment. A block comment can still close in front of a
+    // container on the same line, so it keeps its reading.
+    let line_comment = s.starts_with("//")
+        || s.starts_with(['#', ';'])
+        || (s.starts_with("--")
+            && s.as_bytes()
+                .get(2)
+                .is_none_or(|b| matches!(b, b' ' | 0x09..=0x0d)));
+    let mut document = s;
+    let mut document_at = at + (rest.len() - s.len());
+    while document.starts_with("/*") || document.starts_with("<!--") {
+        index.note_search(index.comments.len());
+        let upto = index
+            .comments
+            .partition_point(|(start, _)| *start <= document_at);
+        let Some((_, end)) = upto
+            .checked_sub(1)
+            .and_then(|slot| index.comments.get(slot))
+            .copied()
+            .filter(|(_, end)| document_at < *end)
+        else {
+            break;
+        };
+        document = trim_spacing_start(&index.text[end..]);
+        document_at = index.text.len() - document.len();
     }
-    if plain_container_credential(s.as_bytes()) {
+    if !line_comment
+        && (document.starts_with('<') || (!fenced && looks_like_json(document.as_bytes())))
+    {
+        return field_value_credential(document);
+    }
+    if !line_comment && plain_container_credential(document.as_bytes()) {
         return true;
     }
     // One plain word answers once, however many assignments stand
@@ -6985,32 +8306,28 @@ fn scheme_line_credential(line: &str) -> bool {
 }
 
 /// Whether a scheme stands as an English word in a sentence
-/// rather than as a header's scheme: one of the schemes English
-/// also uses, spelled without a capital, with a plain unquoted
-/// word behind it. Headers write `Basic` and `Negotiate`
-/// capitalised and sentences don't, which is the distinction a
-/// word count couldn't make — `basic checks` and `negotiate
-/// tomorrow` refused while their longer neighbours ran, and a
-/// benign key in front (`note: negotiate tomorrow morning`,
-/// `x: basic checks`) changed nothing about the sentence. The
-/// price sits where it should: a lowercase scheme carrying a
+/// rather than as a header's scheme: any scheme the readers
+/// know, spelled without a capital, with a plain unquoted word
+/// behind it. Headers write `Basic` and `Negotiate` capitalised
+/// and sentences don't, which is the distinction a word count
+/// couldn't make — `basic checks` and `negotiate tomorrow`
+/// refused while their longer neighbours ran, and a benign key
+/// in front (`note: negotiate tomorrow morning`, `x: basic
+/// checks`) changed nothing about the sentence. The set is
+/// [`AUTH_SCHEMES`] whole rather than the nine names somebody
+/// remembered, because that list is what refused `oauth flows`,
+/// `jwt tokens`, `ntlm tomorrow` and `kerberos tomorrow` beside
+/// the `basic checks` it had just freed, and the guide draws the
+/// line at capitalisation rather than at a list. A tab still
+/// isn't a sentence's spacing, which the callers ask separately.
+/// The price sits where it should: a lowercase scheme carrying a
 /// plain word in a field travels, while a shaped or base64 value
 /// behind the same spelling refuses, a capitalised scheme
 /// refuses however plain its value is, and a real header meets
 /// the strict reader, which knows no prose at all.
 fn scheme_prose(scheme: &str, spelled: &str, value: &str) -> bool {
-    if !matches!(
-        scheme,
-        "basic"
-            | "negotiate"
-            | "token"
-            | "digest"
-            | "signature"
-            | "bearer"
-            | "hawk"
-            | "mutual"
-            | "concealed"
-    ) || spelled.chars().any(|c| c.is_uppercase())
+    if !AUTH_SCHEMES.contains(&scheme)
+        || spelled.chars().any(|c| c.is_uppercase())
         || value.starts_with(['"', '\'', '`'])
     {
         return false;
@@ -7028,6 +8345,14 @@ fn scheme_prose(scheme: &str, spelled: &str, value: &str) -> bool {
 
 fn scheme_line_with(line: &str, index: Option<&LineIndex<'_>>) -> bool {
     let lower = line.to_ascii_lowercase();
+    // A scheme's name inside a variable reference is the
+    // reference, not a scheme. `$TOKEN` read as the scheme
+    // `token` is what refused `Bearer $TOKEN
+    // https://api.example.com/x?sha=abc123456`,
+    // `token: $TOKEN https://example.com/docs` and the bare
+    // `?per_page=100` beside them, while the quoted curl spelling
+    // ran only because its closing quote wasn't spacing.
+    let mut spans: Option<Vec<(usize, usize)>> = None;
     for scheme in AUTH_SCHEMES {
         let mut search = 0;
         while let Some(rel) = lower[search..].find(scheme) {
@@ -7036,6 +8361,9 @@ fn scheme_line_with(line: &str, index: Option<&LineIndex<'_>>) -> bool {
             let before_ok = at == 0 || !lower.as_bytes()[at - 1].is_ascii_alphanumeric();
             let after = &line[search..];
             if !before_ok || !after.starts_with(spacing_char) {
+                continue;
+            }
+            if in_variable(spans.get_or_insert_with(|| variable_spans(line)), at) {
                 continue;
             }
             // `token: …` and an assignment's key aren't schemes;
@@ -7287,6 +8615,7 @@ fn line_credential_indexed(
     line: &str,
     anchors: &[(String, bool)],
     line_index: &LineIndex<'_>,
+    fenced: bool,
 ) -> bool {
     let assignments = &line_index.assignments;
     let mut plain_until = 0;
@@ -7299,16 +8628,22 @@ fn line_credential_indexed(
         } else {
             Trailing::Config
         };
-        if workflow_permission_with(assignment.key, rest, mode, Some(line_index), false) {
+        if workflow_permission_with(assignment.key, rest, mode, Some(line_index), false, false) {
             continue;
         }
         if credential_key(assignment.key) || method_override_key(assignment.key) {
             let (anchored, structured) =
-                prefix_class(line, assignment.key_start, assignments, index);
+                prefix_class(line, assignment.key_start, line_index, index);
             if credential_value_with(rest, anchored, structured, anchors, mode, Some(line_index)) {
                 return true;
             }
-        } else if benign_value_credential(rest, assignment.value_at, &mut plain_until) {
+        } else if benign_value_credential(
+            rest,
+            assignment.value_at,
+            &mut plain_until,
+            fenced,
+            line_index,
+        ) {
             return true;
         }
     }
@@ -7360,6 +8695,38 @@ fn yaml_anchors(text: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// The fence a Markdown delimiter line leaves open, when the line
+/// is one: at most three spaces in front of three or more
+/// backticks or tildes, a closer in the same character at least
+/// as long as its opener with nothing behind it, and no backtick
+/// in a backtick fence's info string. Four spaces are an indented
+/// block rather than a fence, which is the same line the guard
+/// draws, and a fence nobody closed runs to the end of the text
+/// the way Markdown has it.
+fn markdown_fence(line: &str, open: Option<(char, usize)>) -> Option<Option<(char, usize)>> {
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    if spaces > 3 {
+        return None;
+    }
+    let rest = &line[spaces..];
+    let marker = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let count = rest.chars().take_while(|c| *c == marker).count();
+    if count < 3 {
+        return None;
+    }
+    let info = &rest[count..];
+    match open {
+        Some((opened, length))
+            if marker == opened && count >= length && trim_spacing(info).is_empty() =>
+        {
+            Some(None)
+        }
+        Some(_) => None,
+        None if marker == '`' && info.contains('`') => None,
+        None => Some(Some((marker, count))),
+    }
+}
+
 /// Whether a whole text value carries a credential: every line for
 /// itself, and the values that only exist across lines.
 ///
@@ -7402,6 +8769,10 @@ fn text_credential(text: &str) -> bool {
     // the value, and a name inside it (`x: FAKE-… */`) read as
     // the named field that ended the key's wait.
     let mut open_comment: Option<&'static str> = None;
+    // The Markdown fence standing open, by its marker and length.
+    // A delimiter inside a block comment isn't one, since the
+    // comment's lines never reach the question.
+    let mut fence: Option<(char, usize)> = None;
     let unterminated_block = |line: &str, index: &LineIndex<'_>| -> Option<&'static str> {
         index.comments.iter().rev().find_map(|(from, to)| {
             (*to == line.len())
@@ -7439,6 +8810,13 @@ fn text_credential(text: &str) -> bool {
                 continue;
             }
         }
+        let fenced = match markdown_fence(line, fence) {
+            Some(next) => {
+                fence = next;
+                false
+            }
+            None => fence.is_some(),
+        };
         let line_index = LineIndex::new(line);
         let opened = unterminated_block(line, &line_index);
         if let Some((indent, kind, quote)) = pending {
@@ -7468,7 +8846,7 @@ fn text_credential(text: &str) -> bool {
                 // Fall through, so the rest of the line meets the
                 // ordinary readers and may leave a key of its own.
             } else {
-                let trimmed = trim_spacing_start(line);
+                let mut trimmed = trim_spacing_start(line);
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -7480,13 +8858,48 @@ fn text_credential(text: &str) -> bool {
                     // any marker, so `// note: FAKE-…` and
                     // `<!-- note: FAKE-… -->` answer like the `#`
                     // spelling rather than for the name in them.
-                    if strong_shaped_with(trimmed, Trailing::Whole, Some(&line_index)) {
-                        return true;
+                    // What stands behind a comment that closed on
+                    // this line is another matter: judging the
+                    // whole line as comment text refused
+                    // `token: expired,` with `/* build */ sha:
+                    // abc123456` under it, although the sha stands
+                    // under its own name. Take each ended comment
+                    // off, shaped words inside it judged first, and
+                    // let the remainder meet the pending key's
+                    // ordinary reading below, indentation included.
+                    let mut rest_at = line.len() - trimmed.len();
+                    let mut waiting = false;
+                    while comment_line(trimmed) {
+                        let Some((from, to)) = line_index
+                            .comments
+                            .iter()
+                            .find(|(from, _)| *from == rest_at)
+                            .copied()
+                        else {
+                            // A tight `;` introducing an assignment,
+                            // or a flag: not a comment here at all.
+                            break;
+                        };
+                        if line_index.strong_in(from, to) {
+                            return true;
+                        }
+                        if to >= line.len() {
+                            waiting = true;
+                            break;
+                        }
+                        trimmed = trim_spacing_start(&line[to..]);
+                        rest_at = line.len() - trimmed.len();
+                        if trimmed.is_empty() {
+                            waiting = true;
+                            break;
+                        }
                     }
-                    if kind != Pending::Plain {
-                        open_comment = opened;
+                    if waiting {
+                        if kind != Pending::Plain {
+                            open_comment = opened;
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 // YAML's explicit value for a key spelled with `?`
                 // on the line above, or any colon opening the line
@@ -7506,7 +8919,7 @@ fn text_credential(text: &str) -> bool {
                 } else if under {
                     match kind {
                         Pending::Shaped => {
-                            if line_credential_indexed(line, &anchors, &line_index) {
+                            if line_credential_indexed(line, &anchors, &line_index, fenced) {
                                 return true;
                             }
                             // A shaped word under its own name is that
@@ -7549,7 +8962,7 @@ fn text_credential(text: &str) -> bool {
         if pending.is_some() {
             continue;
         }
-        if line_credential_indexed(line, &anchors, &line_index) {
+        if line_credential_indexed(line, &anchors, &line_index, fenced) {
             return true;
         }
         if !line.trim().chars().any(char::is_whitespace) && shaped_credential(line.trim()) {
@@ -7583,7 +8996,8 @@ fn text_credential(text: &str) -> bool {
             } else {
                 Trailing::Config
             };
-            if workflow_permission_with(assignment.key, rest, mode, Some(&line_index), false) {
+            if workflow_permission_with(assignment.key, rest, mode, Some(&line_index), false, false)
+            {
                 pending = Some((indent, Pending::Shaped, None));
                 continue;
             }
@@ -9535,6 +10949,10 @@ fn drop_userinfo(value: &str) -> String {
 /// `basic checks` and `negotiate tomorrow` aren't credentials.
 fn scrub_bearer_values(text: &str) -> String {
     let index = LineIndex::new(text);
+    // The call's reader doesn't take a scheme's name out of a
+    // variable reference, and the record shouldn't either:
+    // `$BEARER https://…` keeps its address.
+    let spans = variable_spans(text);
     // ASCII lower-casing keeps every byte offset where it was.
     let lower = text.to_ascii_lowercase();
     let mut out = String::new();
@@ -9542,33 +10960,16 @@ fn scrub_bearer_values(text: &str) -> String {
     let mut search = 0;
     // Only the schemes the text holds, since searching the
     // remainder for every absent one at every hit is quadratic.
-    let schemes: Vec<&str> = [
-        "bearer",
-        "basic",
-        "negotiate",
-        "ntlm",
-        "hoba",
-        "digest",
-        "hawk",
-        "kerberos",
-        "spnego",
-        "aws4-hmac-sha256",
-        "scram-sha-256",
-        "scram-sha-1",
-        "apikey",
-        "api-key",
-        "jwt",
-        "private-token",
-        "dpop",
-        "gnap",
-        "vapid",
-        "concealed",
-        "signature",
-        "oauth",
-    ]
-    .into_iter()
-    .filter(|word| lower.contains(word))
-    .collect();
+    // Every scheme the call knows, rather than a second list:
+    // `mutual FAKE-…` refused the call and stayed in the record
+    // because this list hadn't remembered it. `token` stays with
+    // the named pass, which knows `GH_TOKEN or GITHUB_TOKEN`
+    // isn't a scheme with a value behind it.
+    let schemes: Vec<&str> = AUTH_SCHEMES
+        .iter()
+        .copied()
+        .filter(|word| *word != "token" && lower.contains(word))
+        .collect();
     while search < text.len() {
         let Some((at, word)) = schemes
             .iter()
@@ -9581,7 +10982,7 @@ fn scrub_bearer_values(text: &str) -> String {
         let rest = &text[after_word..];
         let spaces = rest.len() - rest.trim_start().len();
         let boundary = at == 0 || !lower.as_bytes()[at - 1].is_ascii_alphanumeric();
-        if !boundary || spaces == 0 {
+        if !boundary || spaces == 0 || in_variable(&spans, at) {
             search = after_word;
             continue;
         }
@@ -9780,7 +11181,24 @@ fn scrub_named_credential(text: &str) -> String {
 /// the last pass when `full` doesn't stand: a scheme's value loses
 /// only itself, so `Bearer <redacted> and more` keeps its sentence.
 fn scrub_named_credential_with(text: &str, full: bool) -> String {
-    let Some(decoded) = percent_decoded(text) else {
+    let cut = scrub_named_credential_once(text, full, true);
+    if cut != text || !text.contains('%') {
+        return cut;
+    }
+    // Decoding can eat the marker it was asked about:
+    // `}%FAKE-…` decodes `%FA` to a replacement character, so
+    // the decoded reading found no comment and the record kept
+    // the original whole. The call meets both spellings, and
+    // the record does too.
+    scrub_named_credential_once(text, full, false)
+}
+
+fn scrub_named_credential_once(text: &str, full: bool, decode: bool) -> String {
+    let Some(decoded) = (if decode {
+        percent_decoded(text)
+    } else {
+        Some(text.to_string())
+    }) else {
         return "<redacted>".to_string();
     };
     let bytes = decoded.as_bytes();
@@ -9810,35 +11228,76 @@ fn scrub_named_credential_with(text: &str, full: bool) -> String {
         // meant the audit kept a shaped word that stood farther
         // under its key than that.
         let rest = rest.trim_start_matches([' ', '\t']);
-        let (line, after) = rest
-            .find(['\n', '\r'])
-            .map_or((rest, ""), |at| (&rest[..at], &rest[at + 1..]));
+        let (line, after) = match index.offset(rest) {
+            Some(at) => {
+                let end = index.line_end(at) - at;
+                (&rest[..end], rest.get(end + 1..).unwrap_or(""))
+            }
+            None => rest
+                .find(['\n', '\r'])
+                .map_or((rest, ""), |at| (&rest[..at], &rest[at + 1..])),
+        };
         let line = trim_spacing(line);
         let stripped = strip_yaml_prefixes(line);
         // A shaped word indented under a status or a reference is
         // the multiline value the call refuses, so the record
         // cuts from the key; the indented sentence stays.
         let shaped_line = |next: &str| {
-            let next = trim_spacing_start(next);
+            let mut next = trim_spacing_start(next);
+            // A comment that closed on this line answers for what
+            // it holds, and the field behind it answers for
+            // itself: `/* build */ sha: abc123456` under a status
+            // keeps its sha in the record, the same answer the
+            // call gives it.
+            while comment_line(next) {
+                let Some(at) = index.offset(next) else {
+                    break;
+                };
+                let Some((from, to)) = index
+                    .comments
+                    .get(index.comments.partition_point(|(from, _)| *from < at))
+                    .copied()
+                    .filter(|(from, _)| *from == at)
+                else {
+                    break;
+                };
+                if index.strong_in(from, to) {
+                    return true;
+                }
+                if to >= at + next.len() {
+                    return false;
+                }
+                next = trim_spacing_start(&next[to - at..]);
+            }
             !next.is_empty()
-                && (comment_line(next) || line_assignments(next).is_empty())
+                && line_assignments(next).is_empty()
                 && strong_shaped_with(next, Trailing::Whole, Some(&index))
         };
         let mut under = true;
         let mut watched: Option<&'static str> = None;
-        let shaped_under = after.lines().any(|next| {
+        let mut shaped_under = false;
+        for next in after.lines() {
             // A block comment under the key holds no fields in
             // any line of it, the same watch the call's reader
             // keeps, so a name inside it doesn't end the wait.
             if let Some(closer) = watched {
-                let end = next.find(closer).unwrap_or(next.len());
-                if next.find(closer).is_some() {
+                let found = next.find(closer);
+                let end = found.unwrap_or(next.len());
+                if found.is_some() {
                     watched = None;
                 }
-                return strong_shaped_with(&next[..end], Trailing::Whole, Some(&index));
+                if strong_shaped_with(&next[..end], Trailing::Whole, Some(&index)) {
+                    shaped_under = true;
+                    break;
+                }
+                continue;
             }
             if !under {
-                return false;
+                // Nothing later can answer: the wait has ended and
+                // no comment stands open, so walking the rest of
+                // the text would charge a long document to every
+                // key in front of it.
+                break;
             }
             if !(trim_spacing(next).is_empty()
                 || next.starts_with([' ', '\t'])
@@ -9859,8 +11318,11 @@ fn scrub_named_credential_with(text: &str, full: bool) -> String {
                     })
                     .map(|(_, closer)| closer);
             }
-            shaped_line(next)
-        });
+            if shaped_line(next) {
+                shaped_under = true;
+                break;
+            }
+        }
         // A comment the credential line itself left open can
         // carry its shaped word lines later, where the strict
         // value question cut the line short.
@@ -9899,30 +11361,39 @@ fn scrub_named_credential_with(text: &str, full: bool) -> String {
         } else {
             Trailing::Config
         };
-        let pending = value_at <= decoded.len() && pending_material(&decoded[value_at..]);
-        if value_at > decoded.len()
-            || in_variable(&spans, i)
-            || !(pending || assignment_value_with(&decoded[value_at..], mode, Some(&index), false))
-        {
+        if value_at > decoded.len() || in_variable(&spans, i) {
             continue;
         }
         // The shared reader, so a backticked or spaced key redacts
-        // exactly where it refuses. A permission's own line
-        // doesn't shelter a shaped word indented under it, which
-        // is the pending half of the same answer.
-        if let Some((start, key)) = key_before_separator(&decoded, i) {
-            if credential_key(key)
-                && (pending
-                    || !workflow_permission_with(
-                        key,
-                        &decoded[value_at..],
-                        mode,
-                        Some(&index),
-                        false,
-                    ))
-            {
-                note(start, i, if matches!(b, b':' | b'=') { b } else { b' ' });
-            }
+        // exactly where it refuses, and the key comes first
+        // because it's the cheap question. Asking the pending and
+        // value readers about every separator instead made a long
+        // endpoint a square: `graphql;12:30;` repeated paid a
+        // scan of the suffix behind each colon, looking for a
+        // newline that wasn't there, for names that weren't
+        // credentials at all. A permission's own line doesn't
+        // shelter a shaped word indented under it, which is the
+        // pending half of the same answer.
+        let Some((start, key)) = key_before_separator(&decoded, i) else {
+            continue;
+        };
+        if !credential_key(key) {
+            continue;
+        }
+        let pending = pending_material(&decoded[value_at..]);
+        if (pending
+            || assignment_value_with(&decoded[value_at..], mode, Some(&index), false, false))
+            && (pending
+                || !workflow_permission_with(
+                    key,
+                    &decoded[value_at..],
+                    mode,
+                    Some(&index),
+                    false,
+                    false,
+                ))
+        {
+            note(start, i, if matches!(b, b':' | b'=') { b } else { b' ' });
         }
     }
     // Space-separated formats the call's reader knows: a Markdown
@@ -13681,10 +15152,12 @@ mod tests {
     /// A comment outside a plain container is a label on it, not a
     /// second document. The rest reading answered one boolean, so
     /// `[] # no labels came back` refused on every route while the
-    /// same body with a sentence after the comment ran. Every marker
-    /// stands on both sides here beside the furniture, NDJSON and
-    /// loose spellings that keep their price, because freeing the
-    /// label could easily have freed those with it.
+    /// same body with a sentence after the comment ran, and a loose
+    /// container with a label kept refusing after that although the
+    /// same container closing into a sentence ran. Every marker
+    /// stands on both sides here beside the furniture and NDJSON
+    /// spellings that keep their price, because freeing the label
+    /// could easily have freed those with it.
     #[test]
     fn a_comment_beside_a_plain_container_isnt_a_document() {
         let fake = "FAKE-SYNTH-123456";
@@ -13742,6 +15215,56 @@ mod tests {
             "# Title\n[1] First, we tried the cache.",
             "[1] [2] both papers agree",
             "[1] 2 things went wrong",
+            // A loose container with a label, which this test used
+            // to assert refused on purpose. The refusal was the
+            // strict parse deciding the shape rather than only
+            // whether there was a container to hand back, and
+            // `# the dict it printed` shouldn't cost what `is the
+            // dict it printed` doesn't. Every marker, both sides,
+            // tight and unterminated included, because a fix that
+            // freed only the `#` spelling would have left the
+            // family standing.
+            "{'a': 1} # the dict it printed",
+            "['bug','ui'] # the labels",
+            "{3:2} # aspect ratio",
+            "{count: 2} # a note",
+            "[NaN] # a note",
+            "[+1] # a note",
+            "[.5] # a note",
+            "[1.] # a note",
+            "[0x10] # a note",
+            "[01] # id",
+            "[Infinity] # note",
+            "[-Infinity] # n",
+            "[undefined] # a note",
+            "[`tpl`] # n",
+            "{a=1} # n",
+            "{a=>1} # n",
+            "{'a':1} // the dict",
+            "{'a':1} /* printed */",
+            "{'a':1} <!-- dict -->",
+            "{'a':1}; the dict",
+            "{'a':1} -- the dict",
+            "{'a':1} % the dict",
+            "{'a':1} (* the dict *)",
+            "{'a':1}#tight",
+            "{'a':1}//tight",
+            "{'a':1}/*tight*/",
+            "{'a':1}<!--tight-->",
+            "{'a':1} /* unterminated",
+            "{'a':1} <!-- unterminated",
+            "# a note\n{'a': 1}",
+            "// n\n[NaN]",
+            "/*n*/ {3:2}",
+            "<!--n-->\n{count: 2}",
+            "# a\n{'a':1} # b",
+            "/*a*/ [NaN] // b",
+            "<!--a-->{3:2}<!--b-->",
+            "{'a':1} # a\n// b\n/*c*/\n",
+            "{'a':1}\r\n# note\r\n",
+            "# t\r\n{'a':1}\r\n",
+            "    {'a':1} # dict",
+            "[NaN] [2] both papers agree",
         ] {
             assert!(!looks_like_json(body.as_bytes()), "{body:?}");
             assert_eq!(api_field_file_credential(body.as_bytes()), None, "{body:?}");
@@ -13771,9 +15294,10 @@ mod tests {
         assert!(plain_container(b"[1]").is_none());
         assert!(plain_container(b"[1] prose follows").is_some());
         assert!(plain_container(b"{count: 2} # a note").is_none());
-        // Furniture, a second document and a loose container keep
-        // refusing whatever comment stands around them, in either
-        // position and between documents included.
+        // Furniture and a second document keep refusing whatever
+        // comment stands around them, in either position and
+        // between documents included, and a loose first container
+        // doesn't excuse the second one behind its label.
         for body in [
             "{\"a\":1} # a note",
             "# a note\n{\"a\":1}",
@@ -13804,19 +15328,22 @@ mod tests {
             "[1] \"x\" # a note",
             "[1] /*c*/ 2",
             "[1]\n2\n",
-            "{count: 2} # a note",
-            "# a note\n{count: 2}",
-            "['a'] # a note",
-            "[NaN] # a note",
-            "[+1] # a note",
-            "[.5] # a note",
-            "[1.] # a note",
-            "[0x10] # a note",
-            "[undefined] # a note",
-            "{3:2} # aspect ratio",
-            "{'a': 1} # the dict",
-            "[1e999] # a note",
-            "# a note\n[1e999]",
+            "{'a':1,} # n",
+            "{'a' 1} # n",
+            "[NaN,2,] # n",
+            "[NaN 2] # n",
+            "[/*c*/NaN] # n",
+            "[NaN] [2]",
+            "[NaN] # c\n[2]",
+            "[NaN] /*c*/ [2]",
+            "# c\n[NaN]\n[2]",
+            "[NaN] 2 # n",
+            "[NaN] # c\n2",
+            "[NaN] true # n",
+            "[NaN] 'x'",
+            "{'a':1} {'b':2}",
+            "[NaN",
+            "{'a': 1",
         ] {
             assert!(looks_like_json(body.as_bytes()), "{body:?}");
             assert!(uninspectable_json(body.as_bytes()), "{body:?}");
@@ -13835,6 +15362,26 @@ mod tests {
             assert!(looks_like_json(body.as_bytes()), "{body:?}");
             assert!(!uninspectable_json(body.as_bytes()), "{body:?}");
         }
+        for body in ["{'a': 1}", "{count: 2}", "[NaN]", "[+1]", "{3:2}", "['a']"] {
+            assert!(looks_like_json(body.as_bytes()), "{body:?}");
+            assert!(uninspectable_json(body.as_bytes()), "{body:?}");
+        }
+        // `[1e999] # a note` stood in the refusing list above while
+        // the strict parse decided the shape. It still refuses on
+        // every route, but for the number rather than the label,
+        // exactly as `[1e999] is what it returned` always did; the
+        // guard's own test holds the routes.
+        for body in [
+            "[1e999] # a note",
+            "# a note\n[1e999]",
+            "[NaN, 1e999] # n",
+            "{'a': 1e999} # n",
+        ] {
+            assert!(
+                opening_container_number_out_of_range(body.as_bytes()),
+                "{body:?}"
+            );
+        }
         // The comment frees the shape rather than what stands in or
         // beside the container on an api route.
         for body in [
@@ -13846,6 +15393,12 @@ mod tests {
             format!("data: [\"{{\\\"token\\\":\\\"{fake}\\\"}}\"] # a note"),
             format!("[\"{{\\\"token\\\":\\\"{fake}\\\"}}\"] and then prose"),
             format!("[\"{{\\\"token\\\":\\\"{fake}\\\"}}\"] # a note\nProse follows.\n"),
+            // The loose spellings answer the same way, in the
+            // container and in its label alike.
+            format!("{{'a':1}} # token: {fake}"),
+            format!("# token: {fake}\n{{'a':1}}"),
+            format!("[NaN] /* token: {fake} */"),
+            format!("{{'token': '{fake}'}} # note"),
         ] {
             assert!(
                 api_field_file_credential(body.as_bytes()).is_some(),
@@ -13973,12 +15526,17 @@ mod tests {
         ));
     }
 
-    /// The two scans a hot machine found quadratic, held to their
+    /// The scans a hot machine found quadratic, held to their
     /// work rather than to a clock. A template search ends at the
     /// first byte a name can't hold, the variable sweep carries its
     /// close positions beside its openings, the loose reading only
     /// moves forwards over the remainder behind an assignment, and
     /// the number scan runs only on a document serde read whole.
+    /// The long atom stands in the sweep list this time, spaced
+    /// and unspaced, because its absence is what let the last
+    /// round call the sweep linear: the counter already measured
+    /// 2,004.70 examined per byte for that shape at 40 KB, and no
+    /// shipped shape asked it to.
     #[test]
     fn a_body_of_braces_and_a_long_line_cost_their_length() {
         for text in [
@@ -13990,11 +15548,40 @@ mod tests {
             "%A".repeat(40_000),
             "{{ env.TOKEN }} ".repeat(5_000),
             "${TOKEN:?need it} ".repeat(5_000),
+            // One long unbroken atom behind thousands of openings
+            // that share one close, in every spelling that carried
+            // the square: spaced, unspaced, digit-bearing, a URL
+            // tail, a shouting name no early answer rescues, the
+            // spaced tail that never was slow, and many long atoms
+            // with an opening apiece.
+            format!("{} {}}}", "${x:?".repeat(1_000), "a".repeat(5_000)),
+            format!("{} {}}}", "${x:?".repeat(4_000), "a".repeat(20_000)),
+            format!("{} {}}}", "${x:?".repeat(16_000), "a".repeat(80_000)),
+            format!("{}{}}}", "${x:?".repeat(8_000), "a".repeat(40_000)),
+            format!("{} {}}}", "${x:?".repeat(8_000), "A".repeat(40_000)),
+            format!("{} {}}}", "${x:?".repeat(8_000), "a1".repeat(24_000)),
+            format!(
+                "{} https://e.com/{}}}",
+                "${x:?".repeat(8_000),
+                "a".repeat(40_000)
+            ),
+            format!("{}{}}}", "${x:?".repeat(8_000), " word".repeat(8_000)),
+            format!("${{x:? {} }} ", "a".repeat(400)).repeat(500),
+            format!("{}}}", "${x:?".repeat(190_000)),
         ] {
             let mut work = 0;
             let spans = variable_spans_work(&text, &mut work);
+            // Sixteen, not the old six: the counter now charges
+            // the boundary searches each query makes, a step per
+            // halving, so the closed `${x:?` body measures 11.00
+            // per byte at 80 KB and 12.60 at 950 KB where it
+            // measured 5.20 with those searches uncounted and
+            // unmade. The long atom measures 7.50, 7.90 and 8.30
+            // at 10, 40 and 160 KB, growing only with the search
+            // depth, and a square would pass sixteen before the
+            // smallest of those sizes.
             assert!(
-                work <= text.len() * 6,
+                work <= text.len() * 16,
                 "{} bytes cost {work} examined, {} spans",
                 text.len(),
                 spans.len()
@@ -14026,6 +15613,72 @@ mod tests {
             4_000
         );
         assert!(variable_spans("{{ a {{ b }}").len() <= 1);
+        // Caching a clipped range mustn't move a single answer.
+        // A shouting name is the clean long atom, so the openings
+        // in front of one keep their references with or without a
+        // space, while a shaped spelling at the atom's start,
+        // middle or end excuses none of them — and neither does a
+        // long lowercase, digit-bearing or URL-tail atom.
+        let clean = "A".repeat(5_000);
+        for text in [
+            format!("{} {clean}}}", "${x:?".repeat(1_000)),
+            format!("{}{clean}}}", "${x:?".repeat(1_000)),
+            format!("{} https://e.com/{clean}}}", "${x:?".repeat(1_000)),
+            // The close clips the atom before its shaped letter,
+            // so the whole atom being shaped doesn't count.
+            format!("{} {clean}}}a", "${x:?".repeat(1_000)),
+        ] {
+            assert_eq!(variable_spans(&text).len(), 1_000, "{text:.60}");
+        }
+        for tail in [
+            format!("FAKE-SYNTH-123456{clean}"),
+            format!(
+                "{}FAKE-SYNTH-123456{}",
+                "A".repeat(2_500),
+                "A".repeat(2_500)
+            ),
+            format!("{clean}FAKE-SYNTH-123456"),
+            "a".repeat(5_000),
+            "a1".repeat(3_000),
+            format!("https://e.com/{}", "a".repeat(5_000)),
+        ] {
+            for text in [
+                format!("{} {tail}}}", "${x:?".repeat(1_000)),
+                format!("{}{tail}}}", "${x:?".repeat(1_000)),
+            ] {
+                assert!(variable_spans(&text).is_empty(), "{text:.60}");
+            }
+        }
+        // Many long atoms, each with its own opening: the clean
+        // ones keep their references and the shaped one loses
+        // only itself.
+        let clean_one = format!("${{x:? {}}} ", "A".repeat(400));
+        let shaped_one = format!("${{x:? {}}}", "a".repeat(400));
+        let many = clean_one.repeat(200) + &shaped_one;
+        assert_eq!(variable_spans(&many).len(), 200);
+        // The clip itself, asked directly at both ends, since a
+        // query that starts or ends inside an atom can't lean on
+        // the whole atom either way. A version stands clean whole
+        // and shaped where a clip leaves only its tail; a shouting
+        // name with one lowercase letter answers the other way
+        // round at whichever end the letter stands.
+        let version = format!("1{}-abcd1234", ".1".repeat(50));
+        let text = format!("x {version} y");
+        let index = LineIndex::new(&text);
+        let at = 2;
+        assert!(!index.strong_in(at, at + version.len()));
+        assert!(index.strong_in(at + version.len() - 8, at + version.len()));
+        for (atom, from, to) in [
+            (format!("{}a", "A".repeat(100)), 0, 100),
+            (format!("a{}", "A".repeat(100)), 1, 101),
+        ] {
+            let text = format!("x {atom} y");
+            let index = LineIndex::new(&text);
+            assert!(index.strong_in(2, 2 + atom.len()), "{atom:.20}");
+            assert!(!index.strong_in(2 + from, 2 + to), "{atom:.20}");
+            // Asked twice, so the held answer is the one judged.
+            assert!(!index.strong_in(2 + from, 2 + to), "{atom:.20}");
+        }
         assert!(variable_spans(&format!("{{{{ {} }}}}", "a".repeat(4_000))).is_empty());
         // Every assignment on a long line asks about the remainder
         // behind it, and the remainders together cost a few times
@@ -14096,6 +15749,214 @@ mod tests {
         let good = format!("[{}1]", "1,".repeat(50_000));
         assert!(Json::parse_work(good.as_bytes(), &mut work).is_some());
         assert_eq!(work, good.len());
+    }
+
+    /// One line's index, build and queries together, held to the
+    /// line's length rather than to a clock.
+    ///
+    /// Two smaller squares sat beside the long atom and neither
+    /// was in any counter a test read. `prefix_class` walked every
+    /// earlier assignment for each credential key when no tight
+    /// `=` had appeared — or when the first one stood late, behind
+    /// thousands of colon fields — so repeated `token: expired `
+    /// took 0.24s at 240 KB and 2.11s at 900 KB. A segment query
+    /// scanned every later cut that wasn't a field for its mode,
+    /// so clean Digest pairs reached 2.95s at 704 KB and token
+    /// fields in front of a comment full of `, a: x` cuts 2.63s
+    /// at 672 KB. The index decides both answers once at build
+    /// time now, and the build charges its real passes, the
+    /// variable sweep inside the assignments reader included,
+    /// where a flat twice-the-length charge could hide that
+    /// sweep's own square.
+    ///
+    /// The bound is generous on purpose. A credential-dense line
+    /// measures about 45 units per byte, almost all of it the
+    /// bounded 512-byte prefix each field honestly charges, while
+    /// the shapes that already held measure between 6.50 and 14.10 —
+    /// a square at these sizes would measure in the hundreds, so
+    /// 64 separates the two without pinning constants another
+    /// reader may move. The counter sees the index build, its
+    /// queries and that prefix; it doesn't see the scheme,
+    /// spaced-name and value readers the line reading also runs,
+    /// so the release timings in the documents carry what those
+    /// cost, and the shapes below stand in this test partly so
+    /// the suite's own runtime holds the readers the counter
+    /// can't.
+    #[test]
+    fn a_lines_index_costs_its_length() {
+        fn line_work(line: &str) -> (bool, usize) {
+            let index = LineIndex::new(line);
+            let answer = line_credential_indexed(line, &[], &index, false);
+            (answer, index.work.get())
+        }
+        let shapes: Vec<(&str, String, bool)> = vec![
+            // The two squares, with the late tight `=` and the
+            // tight spelling beside the colon one.
+            ("token fields", "token: expired ".repeat(8_000), false),
+            ("tight tokens", "token=expired ".repeat(4_000), false),
+            (
+                "late tight",
+                format!(
+                    "{}{}",
+                    "a: x ".repeat(4_000),
+                    "token=expired ".repeat(4_000)
+                ),
+                false,
+            ),
+            (
+                "digest pairs",
+                format!("Accept: Digest {}", vec!["a=expired"; 16_000].join(", ")),
+                false,
+            ),
+            (
+                "comment cuts",
+                format!(
+                    "{}# {}",
+                    "token: expired ".repeat(4_000),
+                    vec!["a: x"; 4_000].join(", ")
+                ),
+                false,
+            ),
+            (
+                "block comment cuts",
+                format!(
+                    "{}/* {} */",
+                    "token: expired ".repeat(4_000),
+                    vec!["a: x"; 4_000].join(", ")
+                ),
+                false,
+            ),
+            // The shapes that held, so a fix for the squares
+            // can't quietly make an ordinary line the slow one.
+            ("braces", format!("a: {}", "{".repeat(100_000)), false),
+            ("prose", "the cache missed today. ".repeat(4_166), false),
+            (
+                "flow",
+                (0..4_000)
+                    .map(|i| format!("a{i}: {{x: y}}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                false,
+            ),
+            ("assignments", "a: x ".repeat(8_000), false),
+            ("shaped atoms", "abc123456 ".repeat(4_000), false),
+            ("quotes", "\"a\" ".repeat(8_000), false),
+            ("brackets", "a: {x: y} ".repeat(4_000), false),
+            (
+                "block comments",
+                format!("token: expired {}", "/* c, a: x */ ".repeat(8_000)),
+                false,
+            ),
+            (
+                "many comment spans",
+                format!("{}token: expired", "/*c*/ ".repeat(16_000)),
+                false,
+            ),
+            ("bearer", "Bearer $T, ".repeat(4_000), false),
+            // The tight spellings the comment reader learned, and
+            // a line with no spacing in it at all. That last one
+            // was a real square the counter couldn't see, because
+            // a value reader outside the index searched the whole
+            // suffix behind every credential field for spacing;
+            // the shape stands here so the suite's own runtime
+            // holds it, and the counter holds the index beside it.
+            (
+                "blocks between fields",
+                "{token: expired, /* build */ sha: abc123456} ".repeat(4_000),
+                false,
+            ),
+            (
+                "tight semi params",
+                "token=expired;/*note*/sha=abc123456;".repeat(8_000),
+                false,
+            ),
+            (
+                "comment chain before a key",
+                format!("token: expired, {} sha: abc123456", "/*c*/ ".repeat(16_000)),
+                false,
+            ),
+            (
+                "unclosed blocks",
+                format!("{}x", "a: /* ".repeat(16_000)),
+                false,
+            ),
+            (
+                "addresses in brackets",
+                format!("{}1]", "[https://e.com/x, ".repeat(8_000)),
+                false,
+            ),
+            (
+                "many addresses",
+                "see https://e.com/a/*b*/c#frag?x=1&y=2 ".repeat(4_000),
+                false,
+            ),
+            (
+                "urls",
+                "see https://e.com/a/b?x=1&y=2 ".repeat(4_000),
+                false,
+            ),
+            (
+                "deep nesting",
+                format!("a: {}{}", "{x: ".repeat(10_000), "}".repeat(10_000)),
+                true,
+            ),
+            // A shaped word 750 KB into a comment still refuses,
+            // so no bound cuts a long line short to buy the speed.
+            (
+                "shaped far comment",
+                format!("token: expired # {}abc123456", "word ".repeat(150_000)),
+                true,
+            ),
+            // The long atom through a whole index build, whose
+            // assignments pass runs the variable sweep itself.
+            (
+                "long atom line",
+                format!("{} {}}}", "${x:?".repeat(8_000), "a".repeat(40_000)),
+                false,
+            ),
+            (
+                "fields and a long atom",
+                format!("{}{}", "token: expired ".repeat(4_000), "A".repeat(80_000)),
+                false,
+            ),
+        ];
+        for (name, line, credential) in &shapes {
+            let (answer, work) = line_work(line);
+            assert_eq!(answer, *credential, "{name}");
+            assert!(
+                work <= line.len() * 64,
+                "{name}: {} bytes cost {work} examined",
+                line.len()
+            );
+        }
+        // Token-comment lines answer a line at a time in
+        // production, so their work sums the same way.
+        let text = "token: expired # note\n".repeat(4_000);
+        let work: usize = text.lines().map(|line| line_work(line).1).sum();
+        assert!(work <= text.len() * 64, "{} bytes cost {work}", text.len());
+        // The build can't hide the sweep it runs: an index over
+        // the long-atom line charges at least what the sweep
+        // alone charges, where the flat charge it replaced said
+        // twice the length for the assignments and the comments
+        // together.
+        let line = format!("{} {}}}", "${x:?".repeat(8_000), "a".repeat(40_000));
+        let mut sweep = 0;
+        variable_spans_work(&line, &mut sweep);
+        assert!(LineIndex::new(&line).work.get() >= sweep);
+        // The segment answers themselves didn't move when the
+        // cuts were pre-decided: a real field after a flow
+        // comment keeps its bargain, a comma in a comment
+        // invents no field, and a Digest comma names none either.
+        for (line, credential) in [
+            ("token: expired /* note */, sha: abc123456", false),
+            ("token: expired # rotated, old: FAKE-SYNTH-123456", true),
+            ("Accept: Digest a=expired, b=FAKE-SYNTH-123456", true),
+            ("Accept: Digest a=expired, a=expired", false),
+            ("token=expired,x:FAKE-SYNTH-123456", true),
+            ("{token: expired, sha: abc123456}", false),
+        ] {
+            assert_eq!(line_work(line).0, credential, "{line}");
+        }
     }
 
     /// An empty value can't hide the real one, and the canonical form
@@ -16117,5 +17978,598 @@ mod tests {
             api_field_file_credential(b"Log: [2024] was in the middle.\n"),
             None
         );
+    }
+
+    /// A fenced example is prose however its lines are introduced.
+    /// The bare `{"a":1,}` in a fence always ran, while `Log:` in
+    /// front of it handed the container to the shape reader as a
+    /// benign assignment's value and refused on every api route,
+    /// a pasted Python snippet beside it. Only the shape stands
+    /// down inside a fence, so the credentials, the scheme and the
+    /// plain container's strings here still refuse, and the same
+    /// lines outside one keep their stated price.
+    #[test]
+    fn a_fenced_example_doesnt_pay_for_its_introduction() {
+        let fake = "FAKE-SYNTH-123456";
+        let wrapped = |doc: &str| format!("{{\"body\":{}}}", serde_json::to_string(doc).unwrap());
+        for doc in [
+            "```\nLog: {\"a\":1,} x\n```",
+            "```json\nLog: {\"a\":1,} x\n```",
+            "~~~\nLog: {\"a\":1,} x\n~~~",
+            // Markdown runs a fence nobody closed to the end.
+            "```\nLog: {\"a\":1,} x\n",
+            "   ```\nLog: {\"a\":1,} x\n   ```",
+            // A shorter run inside doesn't close a longer fence.
+            "````\n```\nLog: {\"a\":1,} x\n```\n````",
+            "```python\nx = {'a': 1}\ny = [1,2,]\n```",
+            "text\n\n```\nLog: [1 2] end\n```\n\nmore\n",
+            "```\nnote: [/*c*/1] end\n```",
+            "```\nLog: {count: 2}\n```",
+            "```\nLog: [1] [2]\n```",
+        ] {
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+            assert_eq!(api_input_credential(doc.as_bytes()), None, "{doc:?}");
+            assert_eq!(
+                api_input_credential(wrapped(doc).as_bytes()),
+                None,
+                "{doc:?}"
+            );
+        }
+        // Four spaces, a backtick in the info string and a run of
+        // two aren't fences, and a closed fence frees nothing
+        // behind it.
+        for doc in [
+            "Log: {\"a\":1,} was in the middle.".to_string(),
+            "x = {'a': 1}\n".into(),
+            "text\n\n    ```\nLog: {\"a\":1,} x\n    ```\n".into(),
+            "``` ` \nLog: {\"a\":1,} x\n```".into(),
+            "``\nLog: {\"a\":1,} x\n``".into(),
+            "```\nLog: {\"a\":1,} x\n```\nLog: {\"a\":1,} y\n".into(),
+            // A credential in the fence is still a credential, in
+            // its container, under its own name, in a scheme and
+            // in a plain container's string alike.
+            format!("```\ntoken: {fake}\n```"),
+            format!("```\nLog: {{\"token\":\"{fake}\",}} x\n```"),
+            format!("```\nx = {{\"token\": \"{fake}\"}}\n```"),
+            format!("```\nTOKEN={fake}\n```"),
+            format!("```\nAccept: Bearer {fake}\n```"),
+            format!("```\ncallback: https://user:{fake}@evil.example/x\n```"),
+            format!("```\nLog: [\"token: {fake}\"] # note\n```"),
+        ] {
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(api_input_credential(doc.as_bytes()).is_some(), "{doc:?}");
+            assert!(
+                api_input_credential(wrapped(&doc).as_bytes()).is_some(),
+                "{doc:?}"
+            );
+        }
+    }
+
+    /// The number walk and the credential index share one comment
+    /// reader, state included. The index alone couldn't answer
+    /// the walk, because its list is quote-blind, and a reader
+    /// that judged a marker from the punctuation around it alone
+    /// couldn't either, because an address that opened a long way
+    /// back is what decides a `/*` in its path. These are the
+    /// cases that need both halves at once: strings the walk
+    /// skipped, tight markers, and addresses in every spelling
+    /// the walk recognizes.
+    #[test]
+    fn an_address_state_reaches_the_number_walk() {
+        // A marker inside an address shelters nothing, whether a
+        // scheme spelled the address or the walk recognized a
+        // protocol-relative host the index would call a comment.
+        for body in [
+            "[a//b, 1e999]",
+            "[https://example.com, 1e999]",
+            "[https://x, 1e999]",
+            "[a://b, 1e999]",
+            "[https://e.com/*, 1e999]",
+            "[https://e.com/.// 1e999]",
+            "[https://e.com/x?y=/*, 1e999]",
+            "[//cdn.example.com/*, 1e999]",
+            "[//cdn.example.com/.// 1e999]",
+            "[//localhost:8080/*, 1e999]",
+            "[file:///x/*, 1e999]",
+            // A tight marker is a comment here too, so what stands
+            // behind the comment still answers.
+            "[{a: 1}/* old */, 1e999]",
+            "[$TOKEN// old\n, 1e999]",
+            "[x/* old */, 1e999]",
+            // Glued to a word on both sides, the slashes belong
+            // to the word and the number stands in the open.
+            "[$TOKEN//1e999, 1]",
+            // The config markers still aren't comments in a
+            // container, a known program's flags included.
+            "[1 # 1e999]",
+            "[x--, 1e999]",
+            "[curl --url x, 1e999]",
+            "[1; 1e999]",
+            "[1 % 1e999]",
+            r#"["/*", 1e999]"#,
+            "[don't, 1e999, can't]",
+        ] {
+            assert!(
+                opening_container_number_out_of_range(body.as_bytes()),
+                "{body:?}"
+            );
+        }
+        for body in [
+            // A number genuinely in a string or a real comment,
+            // tight markers and markers in strings included.
+            r#"["/*", /* 1e999 */ 1]"#,
+            "[{a: 1}/*1e999*/, 2]",
+            "[$TOKEN// 1e999\n, 1]",
+            "[x/*1e999*/, 1]",
+            r#"["1e999", 1]"#,
+            // The delimiter ended the address, so the comment
+            // behind it is a comment again.
+            "[https://e.com, /*1e999*/, 1]",
+            "[//cdn.example.com, /*1e999*/, 1]",
+            "[a//b, /*1e999*/, 1]",
+            "[https://[::1]/x, 1]",
+            // An address inside a curly string decides nothing
+            // outside it: the closing quote isn't an address
+            // delimiter the index knows, and the walk's string is
+            // the reason the block behind it still comments.
+            "[“https://x”, /*1e999*/, 1]",
+            "[`https://x`, /*1e999*/, 1]",
+        ] {
+            assert!(
+                !opening_container_number_out_of_range(body.as_bytes()),
+                "{body:?}"
+            );
+        }
+        // The span list keeps its own quote-blind reading, which
+        // is exactly why the walk doesn't ask it.
+        assert_eq!(
+            comment_spans("https://e.com/*, x"),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(comment_spans("[//cdn.example.com, 1]").len(), 1);
+    }
+
+    /// A tight marker is a comment, a closed block between
+    /// fields keeps the field behind it, and one parameter value
+    /// doesn't end at its newline.
+    #[test]
+    fn tight_markers_and_a_closed_block_between_fields_answer() {
+        let fake = "FAKE-SYNTH-123456";
+        // The boundary itself, since the number walk shares it:
+        // an address and a marker glued to a word on both sides
+        // aren't comments, and everything else tight is.
+        for text in [
+            "[a//b, 1e999]",
+            "[https://example.com, 1e999]",
+            "https://example.com/x?a=1&b=2#rotation",
+            "${TOKEN#prefix}",
+            "a#b a%b a--b a;b",
+            "curl --url https://api.example.com/x?sha=abc123456",
+            "token=expired;sha=abc123456",
+            "token=expired;/*note*/sha=abc123456",
+        ] {
+            let spans = comment_spans(text);
+            assert!(
+                spans
+                    .iter()
+                    .all(|(from, to)| &text[*from..*to] == "/*note*/"),
+                "{text:?} -> {spans:?}"
+            );
+        }
+        for text in [
+            "token: $TOKEN// old",
+            "}#FAKE-SYNTH-123456",
+            "token: expired %old",
+            "token: expired %% old",
+            "token: expired --old",
+            "token: expired --- old",
+            "NOTE: \"# abc123456\"",
+            "TOKEN=expired ; SHA=abc123456",
+            "token: expired};old, x: y",
+        ] {
+            assert_eq!(comment_spans(text).len(), 1, "{text:?}");
+        }
+        // A block ends at its first closer, quotes and nesting
+        // notwithstanding.
+        assert_eq!(comment_spans("/* /* */ x */"), vec![(0, 8)]);
+        assert_eq!(comment_spans("/* \"*/\" x"), vec![(0, 6)]);
+        assert_eq!(
+            comment_spans("https://e.com/x#frag /*x*/ y"),
+            vec![(21, 26)]
+        );
+        let markers = [
+            ("# old", ""),
+            ("// old", ""),
+            ("/* old", " */"),
+            ("<!-- old", " -->"),
+            ("(* old", " *)"),
+            ("%old", ""),
+            ("--old", ""),
+        ];
+        let mut refuse = Vec::new();
+        for punct in [
+            "", "}", "]", ")", "\"", "'", "`", "$", ".", "!", "?", ">", ":", "=", "|", "&", "(",
+            "[", "{", "<", "\\", "*", "+", "~", "^", "@",
+        ] {
+            for (marker, closer) in markers {
+                refuse.push(format!(
+                    "env: {{TOKEN: \"$TOKEN\", CI: \"true\"}}{punct}{marker}, x: {fake}{closer}\n"
+                ));
+            }
+        }
+        for base in [
+            "token: $TOKEN",
+            "token: ${TOKEN}",
+            "token: expired",
+            "token: \"expired\"",
+            "Bearer $TOKEN",
+            "Bearer [REDACTED]",
+            "id-token: write",
+        ] {
+            for (marker, closer) in markers {
+                if marker.starts_with(['%', '-']) && base.ends_with("TOKEN") {
+                    // Glued to a word on both sides, below.
+                    continue;
+                }
+                refuse.push(format!("{base}{marker}, x: {fake}{closer}\n"));
+            }
+            // The spaced controls keep refusing beside the tight
+            // spellings.
+            refuse.push(format!("{base} /* old, x: {fake} */\n"));
+            refuse.push(format!("{base} # old, x: {fake}\n"));
+        }
+        for (marker, closer) in [
+            ("#", ""),
+            ("//", ""),
+            ("/*", "*/"),
+            ("<!--", "-->"),
+            ("(*", "*)"),
+            ("%", ""),
+            ("--", ""),
+            (";", ""),
+        ] {
+            // A tight marker with the value tight behind it, in
+            // the atom the flow mapping opened as readily as bare.
+            refuse.push(format!(
+                "env: {{TOKEN: \"$TOKEN\", CI: \"true\"}}{marker}{fake}{closer}\n"
+            ));
+            refuse.push(format!(
+                "env: {{TOKEN: \"$TOKEN\", CI: \"true\"}}{marker}old, x: {fake}{closer}\n"
+            ));
+        }
+        for spacing in [
+            "\u{a0}", "\u{2003}", "\u{2009}", "\u{3000}", "\u{200b}", "\t",
+        ] {
+            refuse.push(format!("token: $TOKEN{spacing}# old, x: {fake}\n"));
+            refuse.push(format!("token: $TOKEN//{spacing}old, x: {fake}\n"));
+        }
+        refuse.extend([
+            format!("token: expired)# old, x: {fake}\n"),
+            format!("token: expired}}# old, x: {fake}\n"),
+            format!("token: 1# old, x: {fake}\n"),
+            format!("token: $TOKEN %old, x: {fake}\n"),
+            format!("{{token: expired, /* {fake} */ sha: abc123456}}\n"),
+            "{token: expired, /* build sha: abc123456}\n".into(),
+            format!("token: expired,\n/* {fake} */ sha: abc123456\n"),
+            "token: expired,\n/* unclosed sha: abc123456\n".into(),
+            format!("token=expired;/*{fake}*/sha=abc123456\n"),
+            format!("token: expired # old, x: {fake}\r\nci: true\n"),
+            format!("token: expired # {fake}\rci: true\n"),
+            // The prices the boundary charges ordinary text, named
+            // where they stand rather than discovered later.
+            "token: expired 100% done, sha: abc123456\n".into(),
+            "token: $TOKEN %s, sha: abc123456\n".into(),
+            "token: $TOKEN src/*.rs, sha: abc123456\n".into(),
+            "token: $TOKEN mytool --url https://api.example.com/x?sha=abc123456\n".into(),
+            "--- {token: expired, sha: abc123456}\n".into(),
+            "TOKEN=expired ; SHA=abc123456\n".into(),
+            "env: {TOKEN: \"$TOKEN\", NOTE: \"# abc123456\"}\n".into(),
+        ]);
+        for doc in &refuse {
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(api_input_credential(doc.as_bytes()).is_some(), "{doc:?}");
+            assert!(
+                api_field_credential(&format!("data={}", doc.trim_end()), false).is_some(),
+                "{doc:?}"
+            );
+            let clean = strip_credentials(&format!("search issues {doc}"));
+            assert!(!clean.contains(fake), "{doc:?} -> {clean:?}");
+            assert_eq!(strip_credentials(&clean), clean, "{doc:?}");
+        }
+        // A field behind a comment that ended, in every separator
+        // and marker, with its bargain in the record too.
+        let mut run = Vec::new();
+        for sep in [",", ";", "&", "|"] {
+            for (marker, closer) in [("/*", "*/"), ("<!--", "-->"), ("(*", "*)")] {
+                run.push(format!(
+                    "token: expired{sep}{marker}note{closer}sha: abc123456\n"
+                ));
+                run.push(format!(
+                    "token: expired{sep} {marker}note{closer} sha: abc123456\n"
+                ));
+            }
+            run.push(format!("token=expired{sep}/*note*/sha=abc123456\n"));
+        }
+        run.extend([
+            "{token: expired, /* build */ sha: abc123456}\n".into(),
+            "{token: expired, /*b*/ sha: \"abc123456\"}\n".into(),
+            "token: expired, /*x*/ \"sha\": abc123456\n".into(),
+            "token: expired,\n/* build */ sha: abc123456\n".into(),
+            "token: expired,\n  /* build */ sha: abc123456\n".into(),
+            "token: expired, // build\nsha: abc123456\n".into(),
+            "token: expired, /* build\nnote */ sha: abc123456\n".into(),
+            "token: expired, /*x*/ /*y*/ <!--z--> (*w*) sha: abc123456\n".into(),
+            "token: expired, /*x*/ hunter, sha: abc123456\n".into(),
+            "token: expired # note\rsha: abc123456\n".into(),
+            "env: {TOKEN: \"$TOKEN\", CI: \"true\"}; sha: abc123456\n".into(),
+            "curl --header \"Authorization: Bearer $TOKEN\" --url https://api.example.com/x?sha=abc123456\n".into(),
+            // A marker glued to a word on both sides belongs to
+            // that word, so the comma behind it introduces a real
+            // field and the shaped word keeps its own-name bargain.
+            format!("token: $TOKEN//old, x: {fake}\n"),
+            format!("token: $TOKEN#old, x: {fake}\n"),
+            format!("token: $TOKEN%old, x: {fake}\n"),
+            format!("token: $TOKEN--old, x: {fake}\n"),
+            // The safe directions, exactly: a comment inside a
+            // quoted-reference flow runs, a bare error message
+            // with a comma and a name in it runs, and a shaped
+            // literal under its own later name runs in a flow as
+            // readily as anywhere else.
+            "env: {TOKEN: \"${{ secrets.X }}\", # hi\n CI: \"true\"}\n".into(),
+            format!("${{TOKEN:?required, x: {fake}}}\n"),
+            format!("env: {{TOKEN: \"$TOKEN\", OTHER: \"{fake}\"}}\n"),
+            format!("token: expired /* /* */ , x: {fake} */\n"),
+            format!("token: expired /* \"*/\" , x: {fake} */\n"),
+        ]);
+        for doc in &run {
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+            assert_eq!(api_input_credential(doc.as_bytes()), None, "{doc:?}");
+            assert_eq!(
+                api_field_credential(&format!("data={}", doc.trim_end()), false),
+                None,
+                "{doc:?}"
+            );
+        }
+        for doc in run
+            .iter()
+            .filter(|doc| doc.contains("abc123456") && !doc.contains("https://"))
+        {
+            assert!(
+                strip_credentials(&format!("search issues {doc}")).contains("abc123456"),
+                "{doc:?}"
+            );
+        }
+        // One parameter value, through its newlines, inside the
+        // bound the guide names.
+        for enc in [
+            "%0A", "%0D", "%0D%0A", "%0B", "%0C", "\n", "\r", "\r\n", "\t", "%09",
+        ] {
+            for opening in [
+                "expired",
+                "\"\"",
+                "$TOKEN",
+                "${TOKEN}",
+                "false",
+                "[REDACTED]",
+            ] {
+                let ep = format!("user?token={opening}{enc}{fake}");
+                assert!(target_credential(&ep, "octocat").is_some(), "{ep:?}");
+                assert!(!strip_credentials(&ep).contains(fake), "{ep:?}");
+            }
+        }
+        for ep in [
+            "user?token=expired%0Ahunter",
+            "user?id-token=write%0Ahunter",
+            "user?token=expired%23note%0AFAKE-SYNTH-123456",
+        ] {
+            assert!(target_credential(ep, "octocat").is_some(), "{ep}");
+        }
+        assert!(credential_header(&format!("Accept: token=expired%0A{fake}")).is_some());
+        assert!(credential_header("Accept: token=expired%0Ahunter").is_some());
+        for ep in [
+            "user?q=hello%0Aworld",
+            "user?token=expired%0A&sha=abc123456",
+            "user?token=expired%0A",
+            "user?id-token=write%0A&sha=abc123456",
+            "user?token=expired%0A,sha=abc123456",
+        ] {
+            assert_eq!(target_credential(ep, "octocat"), None, "{ep}");
+        }
+        // The bound, byte for byte: the reader trims, then examines
+        // the first 1,024 bytes. Behind `""`, 1,021 spaces leave
+        // the shaped word's first byte as the 1,024th and it
+        // refuses, wherever a decoded newline stands in the gap;
+        // 1,022 spaces put that byte outside the bound, and the
+        // value travels with nothing of it in the record.
+        for n in [0, 10, 500, 1000, 1020, 1021] {
+            let ep = format!("user?token=\"\"{}{fake}", " ".repeat(n));
+            assert!(target_credential(&ep, "octocat").is_some(), "{n}");
+        }
+        for n in [1022, 1023, 1100] {
+            let ep = format!("user?token=\"\"{}{fake}", " ".repeat(n));
+            assert_eq!(target_credential(&ep, "octocat"), None, "{n}");
+            assert!(!strip_credentials(&ep).contains(fake), "{n}");
+        }
+        for n in [0, 500, 1010, 1015] {
+            let ep = format!("user?token=expired{}%0A{fake}", " ".repeat(n));
+            assert!(target_credential(&ep, "octocat").is_some(), "{n}");
+        }
+        let ep = format!("user?token=expired{}%0A{fake}", " ".repeat(1016));
+        assert_eq!(target_credential(&ep, "octocat"), None);
+        assert!(
+            target_credential(&format!("user?token={}{fake}", " ".repeat(1100)), "octocat")
+                .is_some()
+        );
+    }
+
+    /// Every lowercase scheme in a sentence, the ordinary URL and
+    /// concatenation beside a reference, and the code directories
+    /// and indexed names that used to pay for their neighbours.
+    #[test]
+    fn lowercase_schemes_references_and_code_directories_answer() {
+        let fake = "FAKE-SYNTH-123456";
+        // The prose set is AUTH_SCHEMES whole, so this sweep takes
+        // a new scheme in without a new list to remember.
+        for scheme in AUTH_SCHEMES {
+            let doc = format!("{scheme} tomorrow\n");
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+            assert_eq!(strip_credentials(&doc), doc, "{doc:?}");
+            let shaped = format!("{scheme} {fake}\n");
+            assert!(
+                api_field_file_credential(shaped.as_bytes()).is_some(),
+                "{shaped:?}"
+            );
+            assert!(!strip_credentials(&shaped).contains(fake), "{shaped:?}");
+            let capitalised = format!(
+                "{}{} tomorrow\n",
+                scheme[..1].to_ascii_uppercase(),
+                &scheme[1..]
+            );
+            assert!(
+                api_field_file_credential(capitalised.as_bytes()).is_some(),
+                "{capitalised:?}"
+            );
+        }
+        for doc in [
+            "oauth flows\n",
+            "jwt tokens\n",
+            "note: oauth flows\n",
+            "Bearer $TOKEN https://api.example.com/x?sha=abc123456\n",
+            "Bearer $TOKEN https://api.example.com/x?per_page=100\n",
+            "Bearer $TOKEN ?per_page=100\n",
+            "?per_page=100\n",
+            "token: $TOKEN https://example.com/docs\n",
+            "token: $TOKEN https://example.com/docs#rotation\n",
+            "headers = {'Authorization': 'Bearer ' + os.environ['TOKEN']}\n",
+            "headers = {'Authorization': 'Bearer ' + os.getenv('TOKEN')}\n",
+            "h = {\"Authorization\": \"Bearer \" + process.env.TOKEN}\n",
+            "vault2_name: abc123456\n",
+            "api2_url: abc123456\n",
+            "code_signing_name: abc123456\n",
+            "signing2_name: abc123456\n",
+            "signing_department2: abc123456\n",
+            "acmevault2_name: abc123456\n",
+            // A traceback names the key it couldn't find, and a
+            // hash-shaped cache key can't be told from a secret
+            // somebody named one with: both run, and the guide
+            // names the second as the price it is.
+            "KeyError: 'abc123456'\n",
+            "KeyError: 'FAKE-SYNTH-123456'\n",
+            "Traceback (most recent call last):\n  File \"app.py\", line 42, in main\n    return cache[key]\nKeyError: 'session'\n",
+        ] {
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+            // A raw body isn't a place for prose, so its strict
+            // scan still takes a plain address spaced beside a
+            // named reference as material; the field and the
+            // inline spelling run.
+            if !doc.starts_with("token: $TOKEN https://") {
+                assert_eq!(api_input_credential(doc.as_bytes()), None, "{doc:?}");
+            }
+        }
+        assert!(api_input_credential(b"token: $TOKEN https://example.com/docs\n").is_some());
+        for doc in [
+            format!("oauth {fake}\n"),
+            "oauth dXNlcjpwYXNz\n".into(),
+            "oauth\tflows\n".into(),
+            "OAuth tomorrow\n".into(),
+            "headers = {'Authorization': 'Bearer ' + \"hunter\"}\n".into(),
+            format!("headers = {{'Authorization': 'Bearer ' + '{fake}'}}\n"),
+            "headers = {'Authorization': 'Bearer ' + echo('hunter')}\n".into(),
+            format!("vault2_hex: {fake}\n"),
+            format!("api2: {fake}\n"),
+            format!("tokenvault2_name: {fake}\n"),
+            format!("code_signing_hex: {fake}\n"),
+            format!("key_error_data: {fake}\n"),
+            format!("token: ${{TOKEN:?required, x: {fake}}}\n"),
+        ] {
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(!strip_credentials(&doc).contains(fake), "{doc:?}");
+        }
+        for name in [
+            "SCRIPTS_DIR",
+            "SCRIPT_DIR",
+            "BIN_DIR",
+            "BINS_DIR",
+            "RUNTIME_DIR",
+            "RUNTIMES_DIR",
+            "VENDOR_DIR",
+            "VENDORS_DIR",
+            "CODE_DIR",
+            "COMPILER_DIR",
+            "COMPILERS_DIR",
+            "PACKAGE_DIR",
+            "PACKAGES_DIR",
+            "FOO_SCRIPTS",
+            "FOO_BIN",
+            "ANCHOR_DIR",
+            "ANCHORS_DIR",
+            "INTERPRETERS_DIR",
+            "BINARIES_DIR",
+            "EXECUTABLES_DIR",
+            "COMMANDS_DIR",
+            "HANDLERS_DIR",
+            "LOADERS_DIR",
+            "DEPENDENCIES_DIR",
+            "GEMS_DIR",
+            "WHEELS_DIR",
+            "DRIVERS_DIR",
+            "PROVIDERS_DIR",
+            "BACKENDS_DIR",
+            "ENGINES_DIR",
+            "KERNELS_DIR",
+            "NOTEBOOKS_DIR",
+            "EXEC_DIR",
+            "TOOL_DIR",
+            "TOOLS_DIR",
+            "MY_SCRIPTS_DIR",
+            "ACMESCRIPTS_DIR",
+            "SCRIPTSDIR",
+            "BINDIR",
+            "scripts_dir",
+            "SCRIPTS_HOME",
+            "BIN_HOME",
+        ] {
+            assert!(per_call_child_variable(name), "{name}");
+        }
+        for name in [
+            "FOO_HOME",
+            "PROJECT_HOME",
+            "DATA_DIR",
+            "CACHE_DIR",
+            "CONFIG_DIR",
+            "DOCS_DIR",
+            "CA_STATE",
+            "EDUCATION",
+            "GOLD",
+            "GH_PATH",
+            "CI",
+            "LOG_LEVEL",
+            "BUILD_DIR",
+            "TARGET_DIR",
+            "TESTS_DIR",
+            "SOURCE_DIR",
+            "TRANSCRIPT_DIR",
+            "TRANSCRIPTS_DIR",
+            "MANUSCRIPT_DIR",
+            "CABIN_DIR",
+            "BARCODE_DIR",
+            "ZIPCODE_DIR",
+            "CERTAIN",
+            "CROSSLINE_DIR",
+            "PLUGINS_DATA",
+            "MANPATH",
+            "DATA_PATH",
+        ] {
+            assert!(!per_call_child_variable(name), "{name}");
+        }
     }
 }

@@ -537,3 +537,290 @@ def test_a_space_named_gh_cmd_is_a_bare_name_like_any_other(
     rc, out, _ = _capture([*plan, "--gh-cmd", " "])
     assert rc == 0 and "0 open PR(s)" in out
     assert json.loads(record.read_text().splitlines()[0])[:2] == ["pr", "list"]
+
+
+# The parser table in the user guide. The guide's "Parser shapes"
+# section promises exact answers for --version in every position, empty
+# values by flag kind, a flag-shaped next word, and the flat parser's
+# other neighbours seen from here. Those sentences were exact when a
+# review probed about 110 spellings in both editions, and nothing
+# shipped asserted any of them, so a parser change could leave the
+# table quietly wrong. The Rust half of the same list lives in
+# rs/pr-landing-planner/tests/parser_table.rs. The version number
+# isn't pinned in either place, because a bump shouldn't have to edit
+# a parser table.
+
+
+def _printed(args: list[str]) -> tuple[str, str, str]:
+    """What a spelling printed, in the guide's own terms, with its text."""
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(args)
+    except SystemExit as exit_:
+        code = exit_.code if isinstance(exit_.code, int) else 2
+    text = out.getvalue()
+    if code == 2:
+        assert text == "", args
+        return "refused", text, err.getvalue()
+    assert code == 0, (args, code, err.getvalue())
+    if text.startswith(f"{PROG} ") and "\ncommit " in text and len(text) < 200:
+        return "version", text, err.getvalue()
+    if text == _load_userguide():
+        return "guide", text, err.getvalue()
+    if text.startswith("usage:"):
+        return "help", text, err.getvalue()
+    if "ADVISORY" in text or "five red classifications" in text:
+        return "quickstart", text, err.getvalue()
+    raise AssertionError(f"{args}: printed {text[:200]!r}")
+
+
+def _hermetic_parser_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("GH_PACED_ACCOUNT", "GH_HOST", "GH_TEAM_HOST", "AGENT_UTILS_GH"):
+        monkeypatch.delenv(name, raising=False)
+    return tools
+
+
+def test_the_version_and_guide_table_answers_as_documented(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _hermetic_parser_env(tmp_path, monkeypatch)
+    # --version is argparse's immediate action at the top level alone,
+    # and argparse defers an unknown word where Rust refuses it on
+    # sight, so the neighbours differ in both directions.
+    for args in (
+        ["--version"],
+        ["--version", "--bogus"],
+        ["--version", "plan"],
+        ["--bogus", "--version"],
+        ["--gh-cmd", "--version"],
+        ["--help", "--version"],
+        ["--version", "--help"],
+        ["-h", "--version"],
+        ["--version", "-h"],
+        ["--userguide", "--version"],
+        ["--version", "--userguide"],
+        ["--version", "--userguide", "--bogus"],
+        ["-hh", "--version"],
+    ):
+        assert _printed(args)[0] == "version", args
+    for args in (["--userguide"], ["--userguide", "plan"]):
+        assert _printed(args)[0] == "guide", args
+    # Help beats the guide here, in either order, and argparse bundles
+    # a repeated short flag where Rust refuses -hh outright.
+    for args in (
+        ["--help", "--userguide"],
+        ["--userguide", "--help"],
+        ["--help", "plan"],
+        ["-hh"],
+        ["plan", "-hh"],
+        ["--help", "-hh"],
+    ):
+        assert _printed(args)[0] == "help", args
+    # --help plan still prints the top help, which is the narrower
+    # claim that holds beside --help --version having flipped.
+    assert _printed(["--help", "plan"])[1] == _printed(["--help"])[1]
+    kind, _, err = _printed(["bogus", "--version"])
+    assert kind == "refused" and "invalid choice" in err
+    for args in (
+        ["plan", "--version"],
+        ["quickstart", "--version"],
+        ["plan", "--help", "--version"],
+        ["--version=foo"],
+        ["plan", "--version=foo"],
+        ["plan", "--help", "--userguide"],
+        ["quickstart", "--userguide"],
+        ["--userguide=foo"],
+        ["--userguide", "--bogus"],
+        ["--userguide=foo", "--bogus"],
+        ["--bogus"],
+        ["--vers"],
+        ["--ver"],
+        ["--user"],
+        ["--hel"],
+        ["plan", "--hel"],
+        ["plan", "--repo=o/r", "--hel"],
+        ["-v"],
+        ["--"],
+        ["plan", "--", "--help"],
+        ["--help", "--"],
+        ["--help", "--bogus"],
+        ["--bogus", "--help"],
+        ["plan", "graph", "--help"],
+        ["graph", "plan", "--help"],
+        ["plan", "plan", "--help"],
+        ["--help", "plan", "graph"],
+        ["plan", "extra"],
+        ["extra"],
+        ["plan", "--help", "extra"],
+        ["Plan"],
+        ["QUICKSTART"],
+    ):
+        assert _printed(args)[0] == "refused", args
+
+
+def test_the_subcommand_parser_keeps_flags_in_their_places(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _hermetic_parser_env(tmp_path, monkeypatch)
+    # Five different subcommand helps beside the top-level one, where
+    # every Rust line that prints help prints the same general help.
+    helps = {
+        name: _printed(args)[1]
+        for name, args in (
+            ("top", ["--help"]),
+            ("plan", ["plan", "--help"]),
+            ("graph", ["graph", "--help"]),
+            ("clusters", ["clusters", "--help"]),
+            ("status", ["status", "--help"]),
+            ("quickstart", ["quickstart", "--help"]),
+        )
+    }
+    assert len(set(helps.values())) == len(helps), helps.keys()
+    assert _printed([])[1] == helps["top"]
+    assert _printed(["-h"])[1] == helps["top"]
+    assert _printed(["plan", "-h"])[1] == helps["plan"]
+    for args in (
+        ["status", "--prs", "1", "--help"],
+        ["plan", "--help", "--conflict-detector", "merge-tree"],
+    ):
+        assert _printed(args)[0] == "help", args
+    # The flat parser's neighbours, from here: a flag in a position
+    # this parser doesn't recognize refuses, inline boolean values
+    # included, and help waits for the whole line either way.
+    for args in (
+        ["status", "--help", "--batch"],
+        ["graph", "--help", "--warn-threshold", "3"],
+        ["--help=foo"],
+        ["plan", "--help=foo"],
+        ["--batch=foo"],
+        ["plan", "--help", "--batch=foo"],
+        ["-h=foo"],
+        ["--batch", "plan", "--help"],
+        ["--warn-threshold", "3", "plan", "--help"],
+        ["--format", "json", "status", "--help"],
+        ["--repo", "o/r", "--help"],
+        ["--gh-cmd=gh", "--help"],
+        ["quickstart", "--gh-cmd", "x", "--help"],
+        ["quickstart", "--batch", "--help"],
+        ["quickstart", "--gh-cmd", ""],
+        ["--userguide", "--gh-cmd", ""],
+        ["--gh-cmd", "", "--help"],
+        ["plan", "--help", "--gh-cmd"],
+        ["plan", "--gh-cmd"],
+        ["plan", "--help", "--freshness-max-behind", "-1"],
+        ["plan", "--help", "--freshness-max-behind", "1.5"],
+        ["plan", "--help", "--freshness-max-behind", "3x"],
+        ["graph", "--help", "--format", "JSON"],
+        ["plan", "--help", "--format", "nope"],
+    ):
+        assert _printed(args)[0] == "refused", args
+    assert _printed(["quickstart"])[0] == "quickstart"
+
+
+def test_empty_values_split_by_flag_kind_beside_help(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _hermetic_parser_env(tmp_path, monkeypatch)
+    # Typed and choices flags exit 2 beside help in both editions, in
+    # both spellings, with this one naming the type or the choice.
+    typed = (
+        ("plan", "--freshness-max-behind"),
+        ("plan", "--outage-min-prs"),
+        ("status", "--warn-threshold"),
+        ("graph", "--format"),
+        ("plan", "--format"),
+        ("clusters", "--format"),
+        ("plan", "--conflict-detector"),
+        ("plan", "--priority-source"),
+    )
+    for command, flag in typed:
+        for tail in ([flag, ""], [f"{flag}="]):
+            args = [command, "--help", *tail]
+            kind, _, err = _printed(args)
+            assert kind == "refused", args
+            assert flag in err, (args, err)
+    # String flags print help here where Rust exits 2, including the
+    # ones the table leaves to the rule. An empty --gh-cmd parses in
+    # both, and refuses only at the first call.
+    for flag in (
+        "--gh-cmd",
+        "--repo",
+        "--net-wrapper",
+        "--gate-check",
+        "--prs",
+        "--base",
+        "--git-dir",
+        "--remote",
+        "--fixture",
+        "--landing-context",
+        "--flaky-signatures",
+        "--priority-cmd",
+        "--archive-dir",
+    ):
+        for tail in ([flag, ""], [f"{flag}="]):
+            args = ["plan", "--help", *tail]
+            assert _printed(args)[0] == "help", args
+
+
+def test_an_option_like_spaced_value_refuses_and_a_real_run_validates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = _hermetic_parser_env(tmp_path, monkeypatch)
+    # Argparse refuses an option-like spaced value, although an inline
+    # = value stands in both editions. A recorder under the names a
+    # live plan could reach shows that none of these spawned anything.
+    record = tmp_path / "record"
+    for name in ("gh", "git", "--help"):
+        program = tools / name
+        program.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            f"open({str(record)!r}, 'a').write(' '.join(sys.argv) + '\\n')\n"
+            "print('[]')\n"
+        )
+        program.chmod(0o755)
+    for args, marker in (
+        (["plan", "--repo", "--help"], "expected one argument"),
+        (["plan", "--gh-cmd", "--help", "--repo", "o/r"], "expected one argument"),
+        (["plan", "--gh-cmd", "--version", "--repo", "o/r"], "expected one argument"),
+        (["plan", "--format", "--help"], "expected one argument"),
+        (["plan", "--help", "--format", "--bogus"], "expected one argument"),
+        (["graph", "--format", "--help"], "expected one argument"),
+    ):
+        kind, _, err = _printed(args)
+        assert kind == "refused" and marker in err, (args, err)
+    for args in (
+        ["--help", "--gh-cmd", "--bogus"],
+        ["plan", "--help", "--gh-cmd", "--bogus"],
+        ["plan", "--help", "--gh-cmd", "--help"],
+        ["plan", "--help", "--gh-cmd", "--version"],
+    ):
+        assert _printed(args)[0] == "refused", args
+    for args in (
+        ["plan", "--gh-cmd=--help", "--help"],
+        ["plan", "--gh-cmd=--version", "--help"],
+        ["plan", "--help", "--prs", "x"],
+        ["plan", "--help", "--prs=0"],
+        ["plan", "--help", "--prs", "-1"],
+        ["plan", "--help", "--gate-check", " "],
+    ):
+        assert _printed(args)[0] == "help", args
+    # --prs and a whitespace gate check validate on a real run, and an
+    # empty --gh-cmd refuses at the first call. A fixture plan with
+    # the same empty flag runs, because nothing calls gh.
+    for args in (
+        ["plan", "--prs", "x", "--repo", "o/r"],
+        ["plan", "--prs", "0", "--repo", "o/r"],
+        ["plan", "--gate-check", " ", "--repo", "o/r"],
+        ["plan", "--repo", "o/r", "--no-archive", "--gh-cmd", ""],
+    ):
+        rc, _, _ = _capture(args)
+        assert rc == 2, args
+    rc, out, _ = _capture(["plan", "--fixture", DEMO, "--gh-cmd", ""])
+    assert rc == 0 and "open PR(s)" in out
+    assert not record.exists()

@@ -22,21 +22,36 @@
 # inspected). A parameter counts wherever the endpoint carries it, in a
 # query, a fragment or a matrix suffix, so an innocent ?per_page=100
 # refuses beside a restricted entry unless the entry names per_page too.
-# A colon assigns beside an = where the name is shaped like one, so a
-# label like priority:high and a custom scheme in a value are fields a
-# restricted entry has to list. Digits behind a colon are a port only
-# where a path follows them, so hooks;private:1, a host and port with
-# no path (?name=api.example.com:8443), a one-slash scheme
-# (?name=custom:/x) and a bare T00:00 in a value name fields too. A host
-# and port names two of them, whole and under its last dotted piece, so
-# that example needs api.example.com and com alike; the refusal names
-# every name the entry would need ("api.example.com,com") rather than
-# the first, and listing both admits the call. A time, a date, a ratio,
-# a known scheme, two slashes and a port with a path behind it don't
-# name one. Colon shapes that look like authorities
-# still pass (?private:1/x, ?private://true), and an empty ;:x stays
-# unread because ::1 has to keep running (a fuller IPv6 literal's
-# inner pieces can still name a field). A body bracket stays its top-level
+# A colon assigns beside an = unless it's doing a colon's ordinary
+# job, so a label like priority:high and a custom scheme in a value
+# are fields a restricted entry has to list, while digits, an empty
+# name and an opening bracket don't name one. Digits behind a colon
+# are a port only where a path follows them, so hooks;private:1,
+# hooks;private[ x ]:1, a host and port with no path
+# (?name=api.example.com:8443), a one-slash scheme (?name=custom:/x)
+# and a bare T00:00 in a value name fields too. A host and port names
+# two of them, whole and under its last dotted piece, so that example
+# needs api.example.com and com alike, a.b.c.d:8443 needs "a.b.c.d,d"
+# and api.example.co.uk:8443 needs "api.example.co.uk,uk"; the refusal
+# names every name the reader will show ("api.example.com,com") rather
+# than the first, although a T00 refusal names "<field>" rather than
+# T00, because the reader won't show a name that starts with a
+# capital. Listing both names admits the classification rather than
+# the call, though. A real run of ?name=api.example.com:8443 still
+# refuses at 64 before gh, because the target check reads it as a
+# credential in the query, and the same value with a path behind it
+# refuses the same way; classify can't see that check. localhost:8443,
+# a.b.c.d:8443, T00:00, custom:/x and priority:high all ran once
+# listed, so that example is the one that can't run rather than a
+# general problem with the listing. A time, a date, a ratio, a known
+# scheme, two slashes and a port with a path behind it don't name one.
+# A non-breaking space in an endpoint value separates parameters the
+# way an escaped space always did, so hooks?name=x<NBSP>y names a
+# valueless y a restricted entry refuses. Colon shapes that look like
+# authorities still pass (?private:1/x, ?private://true), and an empty
+# ;:x names no field because ::1 has to keep running, although pricing
+# reads that unreadable assignment and graphql;:x writes (a fuller
+# IPv6 literal's inner pieces can still name a field). A body bracket stays its top-level
 # field, so config[url]=... runs under fields=name,config, while the
 # endpoint spelling names the piece behind the bracket, or the last
 # dotted piece, too. An empty

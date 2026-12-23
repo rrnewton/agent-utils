@@ -1624,3 +1624,84 @@ def test_a_bare_configured_real_gh_is_the_judged_file(
     with pytest.raises(GhResolveError, match="GH_PACED_REAL_GH names"):
         resolve_gh({**env, "PATH": f"{tmp_path / 'paced'}:{tmp_path / 'wrap'}"},
                    use_source_root=False)
+
+
+def test_a_symlink_loop_yields_and_dot_dot_isnt_folded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every guide names a loop among the shapes that yield and promises
+    # that .. isn't folded away, and a review probe checked both while
+    # nothing shipped did. The yielding shapes beside them — a
+    # non-executable file, a directory, a dangling symlink, a fifo —
+    # are in the shim test above.
+    work = tmp_path / "work"
+    tools = work / "tools"
+    git = _program(
+        tools / "git",
+        "import os, sys\nprint(os.path.basename(sys.argv[0]))\n",
+    )
+    monkeypatch.chdir(work)
+    here = Path.cwd()
+
+    # A loop in one node or two, and a loop as the entry itself: none
+    # of them is an executable regular file, so the working copy
+    # behind each one answers. The canonical reading a GitHub command
+    # gets yields the same way, since it's one search with two answers.
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "git").symlink_to(single / "git")
+    pair = tmp_path / "pair"
+    pair.mkdir()
+    (pair / "git").symlink_to(pair / "other")
+    (pair / "other").symlink_to(pair / "git")
+    entry_loop = tmp_path / "entry-loop"
+    entry_loop.symlink_to(entry_loop, target_is_directory=True)
+    for entry in (single, pair, entry_loop):
+        assert program_on_path("git", {"PATH": f"{entry}:{tools}"}) == str(git), entry
+        with pytest.raises(GhResolveError, match="nonempty PATH"):
+            program_on_path("git", {"PATH": str(entry)})
+    team = _program(tmp_path / "team" / "gh-team", "print('gh-team')\n")
+    (tools / "gh").symlink_to(team)
+    (single / "gh").symlink_to(single / "gh")
+    monkeypatch.setenv("PATH", f"{single}:{tools}")
+    assert GhCommand(["gh"]).argv == [str(team.resolve())]
+
+    # .. stays in the answer, relative and absolute alike, and the
+    # kernel walks it. Anchoring a relative entry names the same file
+    # the entry named without resolving a symlink or folding anything
+    # by hand.
+    assert program_on_path("git", {"PATH": "tools/../tools"}) == str(
+        here / "tools" / ".." / "tools" / "git"
+    )
+    assert program_on_path("git", {"PATH": "../work/tools"}) == str(
+        here / ".." / "work" / "tools" / "git"
+    )
+    assert program_on_path("git", {"PATH": f"{tools}/../tools"}) == (
+        f"{tools}/../tools/git"
+    )
+    ran = subprocess.run(
+        [program_on_path("git", {"PATH": "tools/../tools"})],
+        cwd=tmp_path, capture_output=True, text=True, env={},
+    )
+    assert ran.stdout.strip() == "git", ran.stderr
+
+    # The case that proves it rather than illustrating it. linkdir
+    # points outside work/, so the kernel walks the symlink before the
+    # .. and linkdir/../tools isn't work/tools at all; folding by hand
+    # would have found the planted copy and run it.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (work / "linkdir").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(GhResolveError, match="nonempty PATH"):
+        program_on_path("git", {"PATH": "linkdir/../tools"})
+    # A symlinked directory without the .. still answers under its own
+    # name, so the refusal above is the kernel's walk and not a
+    # suspicion of symlinks.
+    outside_git = _program(outside / "git", "print('outside')\n")
+    assert outside_git.exists()
+    assert program_on_path("git", {"PATH": "linkdir"}) == str(here / "linkdir" / "git")
+    ran = subprocess.run(
+        [program_on_path("git", {"PATH": "linkdir"})],
+        cwd=tmp_path, capture_output=True, text=True, env={},
+    )
+    assert ran.stdout.strip() == "outside", ran.stderr

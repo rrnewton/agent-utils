@@ -5694,6 +5694,132 @@ mod tests {
         }
     }
 
+    /// Two apostrophes, or one address, don't hide the number. The
+    /// walk decided what a string and a comment were by
+    /// punctuation alone, so any `'` paired with the next one on
+    /// the line and `//` skipped to the newline whatever the
+    /// slashes belonged to, while the credential index beside it
+    /// already knew a URL's slashes stay an address. Quoted words
+    /// and brackets, escapes, unclosed strings, backticks across
+    /// lines and a number genuinely inside a string or a real
+    /// comment keep the answers they had.
+    #[test]
+    fn an_apostrophe_or_an_address_doesnt_hide_the_number() {
+        let cfg = Config::default();
+        for text in [
+            "[don't, 1e999, can't]".to_string(),
+            "[it's 1e999 isn't]".into(),
+            "{a: don't, b: 1e999, c: can't}".into(),
+            "[https://example.com, 1e999]".into(),
+            "{a: https://e.com, b: 1e999}".into(),
+            "[a//b, 1e999]".into(),
+            // Apostrophes wherever English puts them: possessives,
+            // elisions, names, another language, curly spellings
+            // and the inch mark beside them.
+            "[users', 1e999, owners']".into(),
+            "['tis, 1e999, 'twas]".into(),
+            "['90s, 1e999, '80s]".into(),
+            "[O'Brien, 1e999, D'Angelo]".into(),
+            "[l'amour, 1e999, d'accord]".into(),
+            "[it’s, 1e999, can’t]".into(),
+            "[users’, 1e999, owners’]".into(),
+            "[won't, 1e999]".into(),
+            "[1e999, don't, can't]".into(),
+            "[6'2\", 1e999, 5'11\"]".into(),
+            // Quoted single words are strings, so the number
+            // beside one stands on its own.
+            "['bug', 1e999]".into(),
+            "['bug','ui', 1e999]".into(),
+            "['don't', 1e999]".into(),
+            "['n't', 1e999]".into(),
+            "[‘bug’, 1e999]".into(),
+            "[“bug”, 1e999]".into(),
+            "['a 'b' 1e999 'c']".into(),
+            // Addresses in their schemes, a protocol-relative one
+            // included, since its slashes stand where a comment's
+            // would.
+            "[ftp://h.example/x, 1e999]".into(),
+            "[file:///etc/hosts, 1e999]".into(),
+            "[a:b//c, 1e999]".into(),
+            "[//cdn.example.com, 1e999]".into(),
+            "[//cdn.example.com/path, 1e999]".into(),
+            "[//localhost:8080/x, 1e999]".into(),
+            "[//127.0.0.1/x, 1e999]".into(),
+            "[see https://e.com/x?y=1#z today, 1e999]".into(),
+            // The walk reads an address rather than skipping it,
+            // so a number in its own path refuses too.
+            "[https://e.com/1e999]".into(),
+            // The controls: quoted brackets in every quote,
+            // escapes, strings nobody closed, a backtick across
+            // lines, and markers and quotes inside each other.
+            "[\" ] \", 1e999]".into(),
+            "[' ] ', 1e999]".into(),
+            "[` ] `, 1e999]".into(),
+            "[\"\\\"\", 1e999]".into(),
+            "['a\\'b', 1e999]".into(),
+            "[\"abc, 1e999]".into(),
+            "['abc, 1e999]".into(),
+            "[`a\nb`, 1e999]".into(),
+            "[/* \" */ 1e999]".into(),
+            "[// \"\n1e999]".into(),
+            "[\"/*\", 1e999]".into(),
+            "[\"//\", 1e999]".into(),
+            "[\"/*\", /*c*/ 1e999]".into(),
+            "[1, # note\n1e999]".into(),
+            // A `#` inside a bracket isn't a comment, and neither
+            // are the other config markers, exactly as the shape
+            // reader has it.
+            "[1 # 1e999\n]".into(),
+            "[1 ; 1e999]".into(),
+            "[1 % 1e999]".into(),
+            "[1 -- 1e999]".into(),
+            "[<!-- 1e999 --> 1]".into(),
+            "[(* 1e999 *) 1]".into(),
+            serde_json::json!({ "body": "[don't, 1e999, can't]" }).to_string(),
+            serde_json::json!({ "body": "[https://example.com, 1e999]" }).to_string(),
+            serde_json::json!({ "body": "[a//b, 1e999]" }).to_string(),
+        ] {
+            for json in [true, false] {
+                let sources = vec![src("-b", inline(&text), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(_)),
+                    "{text:.80} json={json}"
+                );
+            }
+        }
+        // A prose container, since a whole loose one and a comment
+        // inside a container keep their shape price either way:
+        // what's judged here is the walk itself.
+        for text in [
+            "[x, '1e999']",
+            "[x, \"1e999\"]",
+            "[x, `1e999`]",
+            "[x, /* 1e999 */ 1]",
+            "[x, // 1e999\n1]",
+            "[x, ‘1e999’]",
+            "[x, “1e999”]",
+            "[x, ‘a ‘1e999’ b’]",
+            "[x, '1e999 don't']",
+            "[x, 'a, 1e999, b']",
+            "[x, `a\n1e999\nb`, 1]",
+            // A marker inside a string doesn't swallow the real
+            // comment behind it.
+            "[x, \"/*\", /* 1e999 */ 1]",
+            "[x, '//', /* 1e999 */ 1]",
+            "[x, /* unterminated 1e999",
+            "[1] the cache returned 1e999 today",
+            "don't can't it's — a sentence about 1e999 and [brackets].",
+        ] {
+            for json in [true, false] {
+                let sources = vec![src("-b", inline(text), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                    "{text:?} json={json}"
+                );
+            }
+        }
+    }
+
     /// The parser's sliver doesn't depend on the route into the
     /// number. Rust's `f64` parse accepts integers and exponents
     /// serde rejects, so the same value refused inside an object

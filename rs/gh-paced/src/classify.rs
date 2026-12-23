@@ -1789,6 +1789,16 @@ thread_local! {
     static CLASSIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+pub(crate) fn classify_calls() -> usize {
+    CLASSIFY_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_classify_calls() {
+    CLASSIFY_CALLS.with(|calls| calls.set(0));
+}
+
 /// Whether a line is a git credential call, without classifying a
 /// line that can't be one.
 ///
@@ -3201,6 +3211,94 @@ fn read_small(path: &str) -> Option<String> {
     Some(buf)
 }
 
+/// Spacing Unicode doesn't call whitespace, but pasted text carries
+/// anyway: zero-width and bidi format characters, a byte-order
+/// mark, a soft hyphen, variation selectors, tag characters and the
+/// blanks that render as nothing. `char::is_whitespace` is the
+/// Unicode White_Space property beside them — a non-breaking space,
+/// the em, thin, ideographic, narrow non-breaking, ogham and medium
+/// mathematical spaces, a next-line, and the line and paragraph
+/// separators included — and controls answer the way they already
+/// did in ASCII.
+fn unicode_spacing(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061c}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{13438}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d182}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
+        )
+}
+
+/// One text with its non-ASCII marks read the way ASCII ones are,
+/// for every parameter and name reader below.
+///
+/// The readers used to know ASCII bytes alone, so a non-breaking
+/// space pasted into `query.py is:issue` wasn't a word break at all:
+/// the narrow key ran back over it, the qualifier glued itself to
+/// the filename, and pagination refused the search at 75 again, down
+/// to the charge. A non-ASCII mark isn't a letter just because its
+/// bytes are high, either, which is how `query` and `x` with an em
+/// dash or an emoji between them spelled one piece nobody recognised
+/// where `query!x` carries the document. So spacing becomes a space,
+/// a letter or a digit stays itself (`café` and `query.é` don't
+/// move), and every other non-ASCII mark — punctuation, symbols,
+/// combining marks, a replacement character — becomes a quote, the
+/// soft ASCII punctuation that divides pieces without separating
+/// parameters or introducing a valueless name. ASCII text, and text
+/// whose non-ASCII is all letters, comes back borrowed.
+fn normalized_marks(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii()
+        || text
+            .chars()
+            .all(|c| c.is_ascii() || (c.is_alphanumeric() && !unicode_spacing(c)))
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(
+        text.chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    c
+                } else if unicode_spacing(c) {
+                    ' '
+                } else if c.is_alphanumeric() {
+                    c
+                } else {
+                    '"'
+                }
+            })
+            .collect(),
+    )
+}
+
 /// One parameter the decoded superset reading found in an endpoint
 /// or another body value, as ranges into the decoded text rather
 /// than copies of it.
@@ -3234,6 +3332,15 @@ struct EndpointParameter {
     wide_key: std::ops::Range<usize>,
     value: std::ops::Range<usize>,
     rest: Option<std::ops::Range<usize>>,
+    /// Whether this parameter names a field an admin entry or the
+    /// override check should answer for. A colon behind a name
+    /// nobody can read — `query[ x ]:mutation{y}`, and beside it a
+    /// time, an empty name or an IPv6 piece — still assigns for the
+    /// GraphQL reader, because the wide segment is the name that
+    /// matters there. Digits and an empty name don't name a field,
+    /// though, which is what keeps `12:30`, `::1` and `hooks;:x` the
+    /// ordinary calls they are.
+    field: bool,
 }
 
 /// The decoded superset reading of one text: the text itself, kept
@@ -3259,7 +3366,7 @@ impl DecodedParameters {
     /// linear in the endpoint however many there are.
     pub(crate) fn field_names(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for parameter in &self.parameters {
+        for parameter in self.parameters.iter().filter(|parameter| parameter.field) {
             let key = self.key(parameter);
             out.push(key.to_string());
             if let Some(suffix) = key
@@ -3278,15 +3385,19 @@ impl DecodedParameters {
     /// belongs.
     fn has_override(&self) -> bool {
         self.parameters.iter().any(|parameter| {
-            !parameter.value.is_empty() && crate::identity::method_override_key(self.key(parameter))
+            parameter.field
+                && !parameter.value.is_empty()
+                && crate::identity::method_override_key(self.key(parameter))
         })
     }
 }
 
 /// The bytes a parameter key is made of. A dot and brackets stay in,
 /// so `nested[private]` and `a.b` keep the name their caller
-/// spelled, and a non-ASCII byte stays in too: `privateé` and a bare
-/// `é` used to read back as `private` and nothing at all, which
+/// spelled, and a non-ASCII byte stays in too — the text has met
+/// [`normalized_marks`] by then, so only a letter or a digit carries
+/// one. `privateé` and a bare `é` used to read back as `private`
+/// and nothing at all, which
 /// admitted both beside a restricted entry, and an unreadable name
 /// has to stay visible so the readers can fail closed on it.
 /// Every other punctuation mark, a control character and a space
@@ -3344,12 +3455,19 @@ fn key_trailing_junk(b: u8) -> bool {
 /// with a colon, which makes this hygiene rather than a blocker,
 /// but a superset that silently drops a parameter isn't quite a
 /// superset, and failing closed is cheap where the name is shaped
-/// like one. What's shaped like one is the careful part, because an
-/// ordinary endpoint is full of colons that must stay ordinary:
+/// like one. The careful part is the colons an ordinary endpoint is
+/// full of, and two questions keep them ordinary rather than one.
+/// Whether a colon assigns at all is answered here, because a space
+/// before a closing bracket leaves the narrow key as `]` alone and
+/// `query[ x ]:mutation{y}` wasn't an assignment anyone read, where
+/// the `=` spelling at least reached a guard that discarded it.
+/// Whether the parameter names a field is [`colon_field`]'s question
+/// beside it, which is what keeps a time, a date, a ratio, an empty
+/// name and an IPv6 piece (`12:30`, `2020-01-01T00:00:00Z`, `16:9`,
+/// `hooks;:x`, `::1`) from charging an admin entry for a field
+/// nobody sent. A colon still doesn't assign where it's doing a
+/// colon's ordinary job:
 ///
-/// - a key whose components all begin with a digit names no
-///   parameter, which is what keeps a time, a date and a ratio out
-///   (`12:30`, `2020-01-01T00:00:00Z`, `16:9`);
 /// - a colon with two slashes behind it is a scheme's
 ///   (`https://api.github.com/repos/o/r/hooks` and `custom://x` have
 ///   to stay the admitted calls they are), and a known scheme keeps
@@ -3365,8 +3483,8 @@ fn key_trailing_junk(b: u8) -> bool {
 ///   assign, however host-shaped the dotted name looks.
 ///
 /// What's left charges a little. A search qualifier, a label like
-/// `priority:high`, a GraphQL argument like `a(b:1)`, an IPv6
-/// literal's inner pieces, a host and port with no path in a value
+/// `priority:high`, a GraphQL argument like `a(b:1)`, the named
+/// pieces of an IPv6 literal, a host and port with no path in a value
 /// (`name=api.example.com:8443`), a one-slash scheme
 /// (`name=custom:/x`) and a URL inside a value
 /// (`callback=a,custom:tenant/x`) all name fields here, so a
@@ -3377,16 +3495,6 @@ fn key_trailing_junk(b: u8) -> bool {
 /// document, and a colon behind a name that isn't one of those
 /// changes no class.
 fn colon_assignment(text: &str, key: &str, at: usize) -> bool {
-    let named = key.split(['.', '[', ']']).any(|component| {
-        component
-            .trim_start_matches('-')
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80)
-    });
-    if !named {
-        return false;
-    }
     if ["https", "http", "ssh", "git", "ftp", "file", "ws", "wss"]
         .iter()
         .any(|scheme| key.eq_ignore_ascii_case(scheme))
@@ -3399,6 +3507,26 @@ fn colon_assignment(text: &str, key: &str, at: usize) -> bool {
     }
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     !(digits > 0 && rest[digits..].starts_with(['/', '\\']))
+}
+
+/// Whether a colon's parameter names a field. A component that
+/// begins with a letter, an underscore or a non-ASCII letter does,
+/// and so does a closing bracket or a dot standing alone, since
+/// `hooks;private[ x ]:1` sends something nobody can name exactly
+/// as its `=` spelling does. Digits, an empty name and an opening
+/// bracket don't: a time's `12`, a ratio, `hooks;:x` and the `[` of
+/// `https://[::1]/repos/o/r/hooks` aren't fields an admin entry
+/// could list, and `::1` has to keep running.
+fn colon_field(key: &str) -> bool {
+    (!key.bytes().any(|b| b.is_ascii_alphanumeric())
+        && key.bytes().any(|b| matches!(b, b']' | b'.')))
+        || key.split(['.', '[', ']']).any(|component| {
+            component
+                .trim_start_matches('-')
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80)
+        })
 }
 
 /// Every parameter in the whole text, decoded to a fixed point first
@@ -3419,8 +3547,9 @@ fn colon_assignment(text: &str, key: &str, at: usize) -> bool {
 /// `private%20=true`, `query%0B=` and `(query)=` are the same
 /// parameter, and a `=` with no name at all stands as an empty one
 /// rather than vanishing, because `hooks;=x` and `graphql;!!!=x`
-/// send something nobody can name. A colon assigns too where the
-/// name is shaped like one, as [`colon_assignment`] spells out. A
+/// send something nobody can name. A colon assigns too unless it's
+/// doing a colon's ordinary job, as [`colon_assignment`] spells
+/// out, although digits and an empty name name no field. A
 /// valueless name behind a separator counts beside them
 /// (`hooks;private`, `?query&x=1`), and so does one behind the
 /// other punctuation a suffix can hang off a segment with
@@ -3446,7 +3575,10 @@ fn colon_assignment(text: &str, key: &str, at: usize) -> bool {
 /// encoding chain (the identity reader bounds that one at its own
 /// rounds, each of them linear).
 pub(crate) fn decoded_endpoint_parameters(endpoint: &str) -> Option<DecodedParameters> {
-    let text = crate::identity::percent_decoded(endpoint)?.replace('+', " ");
+    // Escapes come off first, so a percent-escaped non-breaking
+    // space meets the same normalization a pasted one does.
+    let text = normalized_marks(&crate::identity::percent_decoded(endpoint)?.replace('+', " "))
+        .into_owned();
     let bytes = text.as_bytes();
     let separators: Vec<usize> = bytes
         .iter()
@@ -3480,10 +3612,10 @@ pub(crate) fn decoded_endpoint_parameters(endpoint: &str) -> Option<DecodedParam
         while start > 0 && parameter_key_byte(bytes[start - 1]) {
             start -= 1;
         }
-        if b == b':' && (start == end || !colon_assignment(&text, &text[start..end], i)) {
+        if b == b':' && !colon_assignment(&text, &text[start..end], i) {
             continue;
         }
-        if b == b'=' && start == end && i > 0 && matches!(bytes[i - 1], b'=' | b':') {
+        if start == end && i > 0 && matches!(bytes[i - 1], b'=' | b':') {
             // The assignment before it already carries everything
             // behind this one in its own tail, so an empty name here
             // would only charge for `name==x` twice.
@@ -3508,6 +3640,7 @@ pub(crate) fn decoded_endpoint_parameters(endpoint: &str) -> Option<DecodedParam
             wide_key: wide_starts[i]..end,
             value: value_start..value_end.max(value_start),
             rest: Some(i + 1..bytes.len()),
+            field: b == b'=' || colon_field(&text[start..end]),
         });
     }
     // What can introduce a valueless name, and what can end one. A
@@ -3571,6 +3704,7 @@ pub(crate) fn decoded_endpoint_parameters(endpoint: &str) -> Option<DecodedParam
             wide_key: wide_starts[start]..end,
             value: end..end,
             rest: None,
+            field: true,
         });
     }
     Some(DecodedParameters { text, parameters })
@@ -3620,7 +3754,8 @@ enum QueryKey {
     /// and an ordinary argument list in a URL query has to keep
     /// reading.
     Nested,
-    /// No letters or digits at all, an empty name included. A
+    /// No ASCII letters or digits at all, an empty name and a bare
+    /// `é` included. A
     /// parameter nobody can name might be the document, so the
     /// readers that price a request fail closed on it, while an
     /// ordinary unreadable piece of a longer name (`café`) doesn't
@@ -3638,11 +3773,13 @@ fn component_is_query(component: &str) -> bool {
     letters.by_ref().eq(b"query".iter().copied()) && letters.next().is_none()
 }
 
-/// Whether a component has a name in it at all.
+/// Whether a component has a name in it at all: a letter or a
+/// digit in any alphabet, since spacing and the marks beside it
+/// have already become ASCII in the text these readers meet.
 fn component_material(component: &str) -> bool {
     component
-        .bytes()
-        .any(|b| b.is_ascii_alphanumeric() || b >= 0x80)
+        .chars()
+        .any(|c| c.is_alphanumeric() && !unicode_spacing(c))
 }
 
 fn query_key_from(
@@ -3663,15 +3800,15 @@ fn query_key_from(
 }
 
 /// Whether neighbouring pieces of one component spell `query`
-/// between them. A piece is letters, digits, `-`, `_` and non-ASCII
-/// together, so `x-query` and `123query` stay one piece saying
+/// between them. A piece is letters and digits in any alphabet,
+/// with `-` and `_`, so `x-query` and `123query` stay one piece saying
 /// something else while the marks around `qu ery` divide it in two.
 /// Pieces with no letters go first, and each piece left carries at
 /// least one, so the window that can spell a five-letter word never
 /// holds more than five pieces and a long name stays linear.
 fn component_pieces(component: &str) -> Vec<Vec<u8>> {
     component
-        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()))
+        .split(|c: char| !((c.is_alphanumeric() && !unicode_spacing(c)) || matches!(c, '-' | '_')))
         .map(|piece| {
             piece
                 .bytes()
@@ -3695,6 +3832,11 @@ fn component_carries_query(component: &str) -> bool {
 }
 
 fn query_key(key: &str) -> QueryKey {
+    // A real key meets the same marks a segment does, whether the
+    // caller pasted a non-breaking space into a field name or a
+    // JSON escape carried one into an input key.
+    let normalized = normalized_marks(key);
+    let key = &*normalized;
     let components: Vec<&str> = key
         .split([
             '.', '[', ']', '/', '\\', '@', ':', ';', ',', '|', '&', '?', '#', '=',
@@ -3756,8 +3898,9 @@ fn name_ends_in_query(name: &str) -> bool {
 fn wide_query_key(wide: &str, valued: bool) -> QueryKey {
     let name = wide.split('{').next().unwrap_or("");
     let kind = match query_key(name) {
-        // The narrow key already answered for an unreadable name;
-        // an empty wide name is only a brace opening the segment.
+        // The caller answers for an unreadable assignment itself,
+        // glued value included; an empty name here may be only a
+        // brace opening the segment, as in `{x=mutation`.
         QueryKey::Unreadable => QueryKey::Other,
         kind => kind,
     };
@@ -3771,8 +3914,9 @@ fn wide_query_key(wide: &str, valued: bool) -> QueryKey {
     }
 }
 
-/// Whether whitespace or a control separates two words here. The
-/// hard separators can't stand in a wide segment at all, since the
+/// Whether whitespace or a control separates two words here.
+/// Unicode spacing has become a plain space by then, and the hard
+/// separators can't stand in a wide segment at all, since the
 /// segment ends at each of them, so these are the only bytes that
 /// can divide its text into the words a body string holds.
 fn soft_separator(b: u8) -> bool {
@@ -3864,7 +4008,30 @@ fn split_query_boundary(before: &str, after: &str) -> bool {
 /// last pair is a real price of the distinction, stated rather than
 /// hidden: a space after the joining punctuation disconnects the
 /// name where a space in front of it doesn't, because only the
-/// first spelling is also ordinary prose.
+/// first spelling is also ordinary prose. An opening bracket joins
+/// just as unconditionally in the other direction, so the malformed
+/// `query[ is:issue` writes where `query[0] is:issue`,
+/// `query[] is:issue` and `query[ key] is:issue` read; a bracket
+/// that hasn't closed is still a bracketed name, and loosening it
+/// would let `nested[ query:1` read beside it.
+///
+/// A word with no letters or digits in it isn't a word that can
+/// disconnect a name, either. That's the piece the first version
+/// missed beside the guard that discarded these assignments whole:
+/// `query _=`, `query -=`, `query (=` and a space in front of the
+/// closing bracket in `query[ x ]=` all end in punctuation, and
+/// `query _ .x=` and `qu - ery=` carry it in the middle. Unreadable
+/// words therefore stand transparent between the readable ones,
+/// while the boundary itself still has to join on its own terms —
+/// an opening bracket among them counts, a component separator
+/// stops the word crossing, and `query.py - is:issue` and
+/// `query . x=1` stay ordinary, since a dash or a dot with spacing
+/// around it is prose a search really spells. A closing bracket
+/// in the name carries its opening one beside it, however many
+/// words stand between them, so `query[ a x]=1` and
+/// `nested[ a query]=1` don't read where `query[ x]=1` writes; a
+/// qualifier behind a closed tag has no closing bracket of its
+/// own, so `query [perf] is:issue` stays ordinary.
 ///
 /// The scan walks the segment's words once and then answers each
 /// boundary it crosses once, so a segment of many words costs its
@@ -3884,24 +4051,66 @@ fn body_assignment_name(wide: &str) -> &str {
         }
         words.push(start..at);
     }
-    let Some(mut first) = words.len().checked_sub(1) else {
+    // The readable words, with the punctuation between them left
+    // where it stands in the segment. An assignment whose segment
+    // holds none at all keeps the segment, so the caller can answer
+    // for a name nobody can read.
+    let readable: Vec<std::ops::Range<usize>> = words
+        .into_iter()
+        .filter(|word| component_material(&wide[word.clone()]))
+        .collect();
+    let Some(mut first) = readable.len().checked_sub(1) else {
         return wide;
     };
+    // Closing brackets in the name so far that no opening one in
+    // it answers for, beside where the segment's first opening
+    // bracket stands. Each word the walk joins answers for its own
+    // brackets once, so the balance costs the joined length.
+    let unmatched = |text: &str| {
+        let (mut closes, mut opens) = (0usize, 0usize);
+        for b in text.bytes() {
+            match b {
+                b'[' => opens += 1,
+                b']' if opens > 0 => opens -= 1,
+                b']' => closes += 1,
+                _ => {}
+            }
+        }
+        (closes, opens)
+    };
+    let mut closes = unmatched(&wide[readable[first].start..]).0;
+    let first_open = wide.find('[');
     while first > 0 {
-        let before = &wide[words[first - 1].clone()];
-        let after = &wide[words[first].start..];
-        let joins = after
-            .bytes()
-            .next()
-            .is_some_and(segment_component_separator)
+        let before = &wide[readable[first - 1].clone()];
+        let after = &wide[readable[first].clone()];
+        let middle = &wide[readable[first - 1].end..readable[first].start];
+        let joins = (closes > 0 && first_open.is_some_and(|at| at < readable[first].start))
+            || after
+                .bytes()
+                .next()
+                .is_some_and(segment_component_separator)
             || before.ends_with('[')
-            || split_query_boundary(before, after);
+            || middle.contains('[')
+            || (!middle.bytes().any(segment_component_separator)
+                && split_query_boundary(before, &wide[readable[first].start..]));
         if !joins {
             break;
         }
+        let (chunk_closes, chunk_opens) =
+            unmatched(&wide[readable[first - 1].start..readable[first].start]);
+        closes = chunk_closes + closes.saturating_sub(chunk_opens);
         first -= 1;
     }
-    &wide[words[first].start..]
+    // Unreadable marks in front of the first readable word belong
+    // to the name when no readable word stands before them
+    // (`[ query]=`), and the marks behind the word that didn't join
+    // stay with it either way.
+    let start = if first == 0 {
+        0
+    } else {
+        readable[first - 1].end
+    };
+    &wide[start..]
 }
 
 /// What an assignment in a body string holds when the assignment
@@ -4220,7 +4429,9 @@ fn standard_graphql_documents(endpoint: &str, docs: &mut GraphqlDocs) -> Option<
         for pair in points.windows(2) {
             landed.insert(pair[0], decoded.len());
             let piece = &endpoint[pair[0]..pair[1]];
-            decoded.push_str(&crate::identity::percent_decoded(&piece.replace('+', " "))?);
+            decoded.push_str(&normalized_marks(&crate::identity::percent_decoded(
+                &piece.replace('+', " "),
+            )?));
         }
         landed.insert(segment_end, decoded.len());
         let at = |point: usize| landed[&point];
@@ -4320,9 +4531,32 @@ enum SupersetRoute {
 /// doesn't vouch and doesn't sink a benign query beside it, since
 /// no real key stands empty; its whole tail still answers for a
 /// mutation, because that word may start behind the separator a
-/// front end wouldn't stop at. An empty real key — a field, an
-/// input key at any depth, or a query on the endpoint — stays
-/// uninspectable wherever it stands.
+/// front end wouldn't stop at. An empty or unreadable real key — a
+/// field, a key at the top of an input, or a name on the endpoint —
+/// stays uninspectable, while one inside the variables stays data,
+/// since a request's own keys are the ones whose meaning the
+/// wrapper has to know.
+///
+/// The narrow key doesn't get to discard that segment on its own,
+/// which is the part the filename round missed. A space in front of
+/// a closing bracket leaves the narrow key as `]` alone, so
+/// `query[ x ]=mutation{y}` never reached the name reader at all
+/// while `query[ x]=mutation{y}` wrote, and `query _=`, `query (=`
+/// and their colon spellings read beside it on every body route. A
+/// narrow key that says `query]` was discarding just as much in the
+/// other direction, since `nested[ query]=1` counted as a document
+/// for want of the bracket in front of the space. The segment's own
+/// name therefore answers wherever the narrow key isn't already
+/// nested: a nested name wins over a document one, and an unreadable
+/// narrow key takes the name it actually carries. Where no readable
+/// name stands at all — `!!!=mutation{y}`, a bare `=mutation{y}` or
+/// `:mutation{y}`, `..:mutation{y}` — the
+/// glued value answers for the mutation, because an assignment
+/// nobody can name might be the document. One whose value says
+/// nothing of the kind stays data in a body string (`!!!=1`, `=1`,
+/// `_=1`, a divider of `=` signs, `count -= 1`), which is the price
+/// of not charging ordinary code and prose for a key only a
+/// parameter list could really carry.
 ///
 /// The second is that charging for a wide name isn't vouching for
 /// one. [`wide_query_key`] ends a name at its first brace so an
@@ -4377,7 +4611,15 @@ fn superset_graphql_documents(
             continue;
         }
         let narrow = query_key(parameters.key(parameter));
-        let (kind, vouches) = if narrow == QueryKey::Other && last.contains(&at) {
+        // A nested narrow key has already settled it, and an
+        // unreadable one on the endpoint fails closed below. Every
+        // other last parameter of a segment asks the segment, since
+        // the narrow key stops at the first space and what stands in
+        // front of that space is exactly what it can't see.
+        let consult = last.contains(&at)
+            && (matches!(narrow, QueryKey::Other | QueryKey::Document)
+                || (route == SupersetRoute::BodyString && narrow == QueryKey::Unreadable));
+        let (kind, vouches) = if consult {
             let wide = &parameters.text[parameter.wide_key.clone()];
             let valued = parameter.rest.is_some();
             // On an endpoint the segment is the name, because the
@@ -4391,19 +4633,36 @@ fn superset_graphql_documents(
                 SupersetRoute::BodyString => body_assignment_name(wide),
             };
             let kind = wide_query_key(name, valued);
-            if kind == QueryKey::Other
-                && route == SupersetRoute::BodyString
-                && wide_query_key(wide, valued) != QueryKey::Other
-            {
-                // Each glued value ends at the whitespace the next
-                // such assignment needs in front of it, so scanning
-                // them one by one stays linear where keeping a tail
-                // behind each occurrence wouldn't.
-                docs.mutation |= contains_word(body_glued_value(parameters, parameter), "mutation");
+            if narrow == QueryKey::Document {
+                // The narrow key really is the word, so it vouches
+                // the way `z={query:1}` does unless the name in front
+                // of its space makes it the nested form.
+                if kind == QueryKey::Nested {
+                    (QueryKey::Nested, true)
+                } else {
+                    (QueryKey::Document, true)
+                }
+            } else {
+                if kind == QueryKey::Other
+                    && route == SupersetRoute::BodyString
+                    && (wide_query_key(wide, valued) != QueryKey::Other
+                        || (narrow == QueryKey::Unreadable
+                            && !name.bytes().any(|b| b.is_ascii_alphanumeric())))
+                {
+                    // The word in the words before an unrelated
+                    // assignment, or no readable name at all: either
+                    // way the glued value is what can answer. Each
+                    // one ends at the whitespace the next such
+                    // assignment needs in front of it, so scanning
+                    // them one by one stays linear where keeping a
+                    // tail behind each occurrence wouldn't.
+                    docs.mutation |=
+                        contains_word(body_glued_value(parameters, parameter), "mutation");
+                }
+                // Only a document can vouch, so a long ordinary
+                // segment doesn't pay for its pieces twice.
+                (kind, kind == QueryKey::Document && name_ends_in_query(name))
             }
-            // Only a document can vouch, so a long ordinary segment
-            // doesn't pay for its pieces twice.
-            (kind, kind == QueryKey::Document && name_ends_in_query(name))
         } else {
             (narrow, true)
         };
@@ -4426,9 +4685,9 @@ fn superset_graphql_documents(
             }
             QueryKey::Nested => return None,
             // An unreadable name on the endpoint itself might be
-            // the document, while one inside a variable's string is
-            // data below the top of the request, as an unreadable
-            // JSON key there is.
+            // the document. One in a body string has already answered
+            // through the name its segment carries, or through its
+            // glued value where no such name stands.
             QueryKey::Unreadable if route == SupersetRoute::Endpoint => return None,
             QueryKey::Unreadable | QueryKey::Other => {}
         }
@@ -9048,6 +9307,664 @@ mod tests {
         );
     }
 
+    /// A space in front of a closing bracket used to hide a nested
+    /// mutation on every body route, because the narrow key stopped
+    /// at that space and the guard in front of the name reader
+    /// discarded an unreadable `]` as data. The same name as a real
+    /// key or on an endpoint wrote every time. The segment answers
+    /// now, a nested name wins over a narrow document one, and a
+    /// colon assigns even where its key is punctuation alone.
+    #[test]
+    fn an_unreadable_narrow_key_doesnt_discard_the_segment() {
+        let priced = |args: &[&str], class: Class, cost: u32| {
+            let c = cls_argv(args);
+            assert_eq!(
+                (c.class, c.cost, c.refusal.is_none()),
+                (class, cost, true),
+                "{args:?}: {c:?}"
+            );
+        };
+        let search = "query=query($q:String!){search(query:$q){nodes{id}}}";
+        let writes = [
+            "query[ x ]=mutation{y}",
+            "query[x ]=mutation{y}",
+            "query [x ]=1",
+            "query [ x ]=mutation{y}",
+            "nested[query ]=mutation{y}",
+            "nested[ query ]=1",
+            // A narrow `query]` discarded just as much: this one
+            // counted as a document rather than a nested name.
+            "nested[ query]=1",
+            "query[ 0 ]=1",
+            "query[0 ]=1",
+            "query[ ]=mutation{y}",
+            "query[ ]=1",
+            "query[ x ]:mutation{y}",
+            "query[x ]:mutation{y}",
+            "nested[ query ]:1",
+            "query _=mutation{y}",
+            "query -=mutation{y}",
+            "query ..=mutation{y}",
+            "query .x .=mutation{y}",
+            "query .x .=1",
+            "query (=mutation{y}",
+            "query(=mutation{y}",
+            "query{=mutation{y}",
+            "query<=mutation{y}",
+            "!!!=mutation{y}",
+            "=mutation{y}",
+            "query _ :mutation{y}",
+            "query -:mutation{y}",
+            "query ..:mutation{y}",
+            "query (:mutation{y}",
+            "!!!:mutation{y}",
+            ":mutation{y}",
+            "..:mutation{y}",
+            // Every position, and every spacing ASCII knows.
+            "a=1 query[ x ]=mutation{y}",
+            "is:issue query[ x ]=mutation{y}",
+            "query[ x ]=mutation{y} a=1",
+            "query[ x ]=1 is:issue",
+            "query[x\t]=mutation{y}",
+            "query[x\n]=mutation{y}",
+            "query[x\u{b}]=mutation{y}",
+            "query[x\u{c}]=mutation{y}",
+            "query[x\r\n]=mutation{y}",
+            "query[x\u{7f}]=mutation{y}",
+            "query[x%00]=mutation{y}",
+            "query%5B%20x%20%5D=mutation{y}",
+            // The neighbours one character away: punctuation in the
+            // middle of a name, a bracket standing alone, and an
+            // unreadable tail behind a nested name.
+            "query.x _=1",
+            "query[x] _=1",
+            "query _ .x=1",
+            "query - [x]=1",
+            "qu - ery.x=1",
+            "qu _ ery=mutation{y}",
+            "[ query]=1",
+            "a [ query]=1",
+            "query[ - x ]=1",
+            "nested[ - query - ]=1",
+            "query _ _ .x=1",
+            "query[ a x]=1",
+            "nested[ a query]=1",
+            "query[[ a ] x]=1",
+            "é=mutation{y}",
+            "ｑｕｅｒｙ=mutation{y}",
+            "...=mutation{y}",
+            "!!!=1,mutation",
+            "!!!=;mutation",
+            "!!!= mutation",
+            "=;mutation{y}",
+            "query is _=mutation{y}",
+            // An opening bracket joins unconditionally, which is a
+            // stated price rather than an accident.
+            "query[ is:issue",
+            "query [ is:issue",
+            "nested[ query:1",
+        ];
+        for text in writes {
+            for field in [
+                format!("x={text}"),
+                format!("variables={}", serde_json::json!({ "s": text })),
+            ] {
+                priced(
+                    &["api", "graphql", "-f", search, "-f", &field],
+                    Class::Write,
+                    1,
+                );
+            }
+        }
+        // Representative strings through every route a body string
+        // travels, typed files, stringified levels and deep inputs
+        // included, since the guard discarded the segment on all of
+        // them alike.
+        let dir = std::env::temp_dir().join(format!("gh-paced-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (at, (text, class)) in [
+            ("query[ x ]=mutation{y}", Class::Write),
+            ("nested[ query]=1", Class::Write),
+            ("query _=mutation{y}", Class::Write),
+            ("!!!=mutation{y}", Class::Write),
+            ("query[ x ]:mutation{y}", Class::Write),
+            ("!!!=1", Class::Read),
+            ("query. x=1", Class::Read),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let field = format!("q={text}");
+            let variables = format!("variables={}", serde_json::json!({ "q": text }));
+            let array = format!(
+                "variables={}",
+                serde_json::json!({ "a": [1, [text], { "b": text }] })
+            );
+            let mut stringified = text.to_string();
+            for _ in 0..2 {
+                stringified = serde_json::json!({ "s": stringified }).to_string();
+            }
+            let stringified = format!("x={stringified}");
+            let typed = dir.join(format!("typed{at}.txt"));
+            std::fs::write(&typed, text).unwrap();
+            let typed = format!("q=@{}", typed.display());
+            let typed_json = dir.join(format!("typed{at}.json"));
+            std::fs::write(&typed_json, serde_json::json!({ "q": text }).to_string()).unwrap();
+            let typed_json = format!("variables=@{}", typed_json.display());
+            let input = dir.join(format!("input{at}.json"));
+            std::fs::write(
+                &input,
+                serde_json::json!({
+                    "query": "query($q:String!){search(query:$q){nodes{id}}}",
+                    "variables": { "a": [[[{ "q": text }]]] },
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let input = input.display().to_string();
+            for args in [
+                vec!["api", "graphql", "-f", search, "-f", &field],
+                vec!["api", "graphql", "-f", search, "-F", &field],
+                vec!["api", "graphql", "-f", search, "-f", &variables],
+                vec!["api", "graphql", "-f", search, "-f", &array],
+                vec!["api", "graphql", "-f", search, "-f", &stringified],
+                vec!["api", "graphql", "-f", search, "-F", &typed],
+                vec!["api", "graphql", "-f", search, "-F", &typed_json],
+                vec!["api", "graphql", "--input", &input],
+            ] {
+                priced(&args, *class, 1);
+            }
+            for flags in [&["--paginate"][..], &["--paginate", "--slurp"][..]] {
+                let mut args = vec!["api", "graphql"];
+                args.extend(flags);
+                args.extend(["-f", search, "-f", &field]);
+                priced(&args, *class, 10);
+            }
+            priced(
+                &["api", "graphql", "--paginate", "--input", &input],
+                *class,
+                10,
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Route agreement where the routes owe the same answer. A
+        // nested name writes whatever its value says, in a body
+        // string with either assignment character, as a real field
+        // key, as a JSON key in the variables or at the top of an
+        // input, and on an endpoint behind `;` or `?`.
+        let dir = std::env::temp_dir().join(format!("gh-paced-agreement-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (at, key) in [
+            "query[ x ]",
+            "query[x ]",
+            "nested[ query]",
+            "nested[query ]",
+            "query .x .",
+            "query[ ]",
+            "query[ 0 ]",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for value in ["mutation{y}", "1"] {
+                let field = format!("{key}={value}");
+                let body = format!("x={key}={value}");
+                let colon = format!("x={key}:{value}");
+                let vars = dir.join(format!("vars{at}.json"));
+                std::fs::write(
+                    &vars,
+                    serde_json::json!({"query": "query{x}", "variables": {*key: value}})
+                        .to_string(),
+                )
+                .unwrap();
+                let vars = vars.display().to_string();
+                let top = dir.join(format!("top{at}.json"));
+                std::fs::write(
+                    &top,
+                    serde_json::json!({"query": "query{x}", *key: value}).to_string(),
+                )
+                .unwrap();
+                let top = top.display().to_string();
+                for args in [
+                    vec!["api", "graphql", "-f", search, "-f", &field],
+                    vec!["api", "graphql", "-f", search, "-f", &body],
+                    vec!["api", "graphql", "-f", search, "-f", &colon],
+                    vec!["api", "graphql", "--input", &vars],
+                    vec!["api", "graphql", "--input", &top],
+                ] {
+                    priced(&args, Class::Write, 1);
+                }
+                for endpoint in [
+                    format!("graphql;{key}={value}"),
+                    format!("graphql?{key}={value}"),
+                    format!("graphql;{key}:{value}"),
+                ] {
+                    priced(
+                        &["api", "-X", "GET", &endpoint, "-f", "query=query{x}"],
+                        Class::Write,
+                        1,
+                    );
+                }
+            }
+        }
+        // The disagreements that stay, stated exactly. A name with
+        // punctuation hanging off the word is a document in a field
+        // and in a body string, so `query _=1` reads in both and its
+        // mutation writes, while an endpoint's unreadable narrow key
+        // and a non-string JSON value fail closed either way. An
+        // unreadable assignment whose value says nothing is data in
+        // a body string and in the variables, where a real field key
+        // and a top-level input key write. A brace inside the word
+        // still reads in a body string and behind `;`.
+        for key in [
+            "query _", "query -", "query ..", "query (", "query{", "query<",
+        ] {
+            for (value, class) in [("mutation{y}", Class::Write), ("1", Class::Read)] {
+                let field = format!("{key}={value}");
+                let body = format!("x={key}={value}");
+                priced(&["api", "graphql", "-f", search, "-f", &field], class, 1);
+                priced(&["api", "graphql", "-f", search, "-f", &body], class, 1);
+            }
+            let endpoint = format!("graphql;{key}=1");
+            priced(
+                &["api", "-X", "GET", &endpoint, "-f", "query=query{x}"],
+                Class::Write,
+                1,
+            );
+        }
+        for (at, key) in ["!!!", "", "é"].iter().enumerate() {
+            let field = format!("{key}=1");
+            priced(
+                &["api", "graphql", "-f", search, "-f", &field],
+                Class::Write,
+                1,
+            );
+            let body = format!("x={key}=1");
+            priced(
+                &["api", "graphql", "-f", search, "-f", &body],
+                Class::Read,
+                1,
+            );
+            let vars = dir.join(format!("data{at}.json"));
+            std::fs::write(
+                &vars,
+                serde_json::json!({"query": "query{x}", "variables": {*key: 1}}).to_string(),
+            )
+            .unwrap();
+            priced(
+                &["api", "graphql", "--input", &vars.display().to_string()],
+                Class::Read,
+                1,
+            );
+            let top = dir.join(format!("own{at}.json"));
+            std::fs::write(
+                &top,
+                serde_json::json!({"query": "query{x}", *key: 1}).to_string(),
+            )
+            .unwrap();
+            priced(
+                &["api", "graphql", "--input", &top.display().to_string()],
+                Class::Write,
+                1,
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        for text in ["x=qu{ery}=mutation{y}", "qu{ery}=mutation{y}"] {
+            let field = format!("q={text}");
+            priced(
+                &["api", "graphql", "-f", search, "-f", &field],
+                Class::Read,
+                1,
+            );
+        }
+        priced(
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "qu{ery}=mutation{y}",
+                "-f",
+                "query=query{x}",
+            ],
+            Class::Write,
+            1,
+        );
+        // Ordinary code, times and the hard-segment boundary of the
+        // glued value don't move. The glued value answers only for
+        // the first unrelated assignment in the same hard segment,
+        // so an intervening qualifier, a comma or another hard
+        // separator, a time, a URL or whitespace in front of the
+        // mutation all leave it another search term.
+        for text in [
+            "query[0] is:issue",
+            "query[] is:issue",
+            "query[ key] is:issue",
+            "query[perf is:issue",
+            "query.py - is:issue",
+            "query - is:issue",
+            "query . x=1",
+            "count -= 1",
+            "count -=mutation",
+            "a <= b",
+            "===",
+            "_=1",
+            "12:30 is:issue",
+            "query 12:30 is:issue",
+            "::1 is:issue",
+            "{x=mutation",
+            "12:mutation",
+            "query is:issue a=mutation{y}",
+            "query.py is:issue timeout=mutation{y}",
+            "query, a=mutation{y}",
+            "query; a=mutation{y}",
+            "query & a=mutation{y}",
+            "query | a=mutation{y}",
+            "query ? a=mutation{y}",
+            "query # a=mutation{y}",
+            "query 12:30 a=mutation{y}",
+            "query T00:00 a=mutation{y}",
+            "query https://example.com a=mutation{y}",
+            "query. x=; mutation{y}",
+            "query. x=, mutation{y}",
+            "query a=1 mutation{y}",
+            // A colon's ordinary jobs stay ordinary in either
+            // spelling, bracketed name included.
+            "query[x]://mutation{y}",
+            "query[ x ]://mutation{y}",
+            "query[x]:8443/x",
+            "query.py:8443/x",
+            "query https:mutation",
+        ] {
+            let field = format!("q={text}");
+            priced(
+                &["api", "graphql", "-f", search, "-f", &field],
+                Class::Read,
+                1,
+            );
+        }
+        for text in ["query. x=mutation{y}", "query. x=;mutation", "query.py:12"] {
+            let field = format!("q={text}");
+            priced(
+                &["api", "graphql", "-f", search, "-f", &field],
+                Class::Write,
+                1,
+            );
+        }
+        // A benign spaced name still vouches, and the shapes the
+        // reader adds cost their length: many punctuation words,
+        // many colons and many unreadable assignments answer at the
+        // class their short spellings get.
+        priced(
+            &["api", "graphql", "-f", "x=query _=query{y}"],
+            Class::Read,
+            1,
+        );
+        for (text, class) in [
+            (
+                format!("query {}.x=1", "- _ ( . ] ".repeat(10_000)),
+                Class::Write,
+            ),
+            (
+                format!("{}=mutation{{y}}", "- _ ( ".repeat(20_000)),
+                Class::Write,
+            ),
+            (
+                format!("{}query.py is:issue", "12:30 ".repeat(10_000)),
+                Class::Read,
+            ),
+            ("_ =x ".repeat(10_000), Class::Read),
+            (
+                format!("query {}x ]=mutation{{y}}", "[ ".repeat(20_000)),
+                Class::Write,
+            ),
+            (format!("query{} ]=1", "[a".repeat(20_000)), Class::Write),
+        ] {
+            let field = format!("q={text}");
+            priced(&["api", "graphql", "-f", search, "-f", &field], class, 1);
+        }
+        // The colon's new parameters don't charge an admin entry
+        // for a time, while punctuation alone still sends something
+        // nobody can name.
+        let cfg = cfg_allow("POST repos/o/r/hooks fields=name\n");
+        for (endpoint, admitted) in [
+            ("repos/o/r/hooks?name=12:30", true),
+            ("repos/o/r/hooks?name=2020-01-01T00:00:00Z", true),
+            ("repos/o/r/hooks;:x", true),
+            ("https://[::1]:8443/repos/o/r/hooks", true),
+            ("repos/o/r/hooks;private[ x ]:1", false),
+            ("repos/o/r/hooks;private[ x ]=1", false),
+            ("repos/o/r/hooks;private\u{a0}=1", false),
+        ] {
+            let c = classify(
+                &[
+                    "api".into(),
+                    "-X".into(),
+                    "POST".into(),
+                    endpoint.into(),
+                    "-f".into(),
+                    "name=x".into(),
+                ],
+                &cfg,
+            );
+            assert_eq!(c.refusal.is_none(), admitted, "{endpoint:?}: {c:?}");
+        }
+    }
+
+    /// A non-breaking space pasted into a filename search brought
+    /// the refusal back exactly, because the word splitter knew
+    /// ASCII bytes alone and the narrow key ran back over the space.
+    /// Unicode spacing becomes a space for every parameter and name
+    /// reader now, so the ordinary case reads and the joins keep
+    /// writing.
+    #[test]
+    fn unicode_spacing_separates_words_without_loosening_joins() {
+        let priced = |args: &[&str], class: Class, cost: u32| {
+            let c = cls_argv(args);
+            assert_eq!(
+                (c.class, c.cost, c.refusal.is_none()),
+                (class, cost, true),
+                "{args:?}: {c:?}"
+            );
+        };
+        let search = "query=query($q:String!){search(query:$q){nodes{id}}}";
+        // The Unicode White_Space property, and beside it the
+        // zero-width, bidi and blank characters pasted text carries
+        // although Unicode won't call them whitespace.
+        let spaces = [
+            '\u{a0}',
+            '\u{1680}',
+            '\u{2000}',
+            '\u{2003}',
+            '\u{2009}',
+            '\u{200a}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202f}',
+            '\u{205f}',
+            '\u{3000}',
+            '\u{85}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{34f}',
+            '\u{200e}',
+            '\u{202b}',
+            '\u{2069}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{e0020}',
+            '\u{80}',
+            '\u{2063}',
+        ];
+        for u in spaces {
+            for (text, class, cost) in [
+                (format!("query.py{u}is:issue"), Class::Read, 1),
+                (format!("Fix the query.{u}status: open"), Class::Read, 1),
+                (format!("query{u}is:issue{u}mutation"), Class::Read, 1),
+                // A space after the joining punctuation keeps its
+                // stated price in every spelling of the space.
+                (format!("query.{u}x=1"), Class::Read, 1),
+                (format!("qu{u}ery=mutation{{y}}"), Class::Write, 1),
+                (format!("query.{u}x=mutation{{y}}"), Class::Write, 1),
+                (format!("query[{u}x{u}]=mutation{{y}}"), Class::Write, 1),
+                (format!("query[ x{u}]=1"), Class::Write, 1),
+                (format!("query{u}.x=1"), Class::Write, 1),
+                (format!("query{u}_=mutation{{y}}"), Class::Write, 1),
+                (format!("query[ x{u}]:mutation{{y}}"), Class::Write, 1),
+            ] {
+                let field = format!("q={text}");
+                priced(&["api", "graphql", "-f", search, "-f", &field], class, cost);
+            }
+            let field = format!("q=query.py{u}is:issue");
+            priced(
+                &["api", "graphql", "--paginate", "-f", search, "-f", &field],
+                Class::Read,
+                10,
+            );
+        }
+        // Mixed spacing, CRLF, percent escapes at two depths and
+        // the marks that aren't letters: an em dash or an emoji
+        // divides pieces the way ASCII punctuation does, while a
+        // letter in any alphabet stays one.
+        for (text, class) in [
+            ("query.py \u{a0}\tis:issue", Class::Read),
+            ("query.py\r\nis:issue", Class::Read),
+            ("query.py\u{a0}\r\n\u{2003}is:issue", Class::Read),
+            ("qu\u{a0}e\u{2003}ry=mutation{y}", Class::Write),
+            ("query[\u{a0}x ]=1", Class::Write),
+            ("query.py%C2%A0is:issue", Class::Read),
+            ("query.py%25C2%25A0is:issue", Class::Read),
+            ("qu%C2%A0ery=mutation{y}", Class::Write),
+            ("query.py%E2%80%8Bis:issue", Class::Read),
+            ("query.py\u{a0}is:issue\u{a0}mutation", Class::Read),
+            ("slow\u{a0}query\u{a0}a=mutation", Class::Write),
+            ("query\u{a0}a=1\u{a0}mutation", Class::Read),
+            ("query[ \u{a0}]=1", Class::Write),
+            ("query[\u{200b}]=1", Class::Write),
+            ("_\u{a0}=mutation{y}", Class::Write),
+            ("\u{a0}=1", Class::Read),
+            ("query\u{2014}x=mutation{y}", Class::Write),
+            ("query\u{1f600}x=mutation{y}", Class::Write),
+            ("qu\u{2019}ery=mutation{y}", Class::Write),
+            ("query.py \u{2014} is:issue", Class::Read),
+            ("query\u{2011}x=mutation{y}", Class::Write),
+            ("café is:issue", Class::Read),
+            ("query.é=1", Class::Write),
+            ("QUéRY=mutation{y}", Class::Read),
+            // Compatibility and lookalike spellings aren't folded:
+            // a fullwidth dot is soft punctuation, so its mutation
+            // writes and its `=1` reads, and a Cyrillic letter in
+            // the word says something else.
+            ("query\u{ff0e}x=mutation{y}", Class::Write),
+            ("query\u{ff0e}x=1", Class::Read),
+            ("qu\u{435}ry=mutation{y}", Class::Read),
+        ] {
+            let field = format!("q={text}");
+            priced(&["api", "graphql", "-f", search, "-f", &field], class, 1);
+        }
+        // Real keys and endpoints meet the same marks, which is
+        // what keeps a pasted space in a field name from answering
+        // differently from one in a string. The endpoint didn't
+        // loosen: the same search text there still writes.
+        for key in [
+            "qu\u{a0}ery",
+            "query\u{a0}x",
+            "x\u{a0}query",
+            "query.\u{a0}x",
+            "query[\u{a0}x\u{a0}]",
+            "query\u{2014}x",
+        ] {
+            let field = format!("{key}=mutation{{y}}");
+            priced(
+                &["api", "graphql", "-f", search, "-f", &field],
+                Class::Write,
+                1,
+            );
+            let endpoint = format!("graphql;{key}=mutation{{y}}");
+            priced(
+                &["api", "-X", "GET", &endpoint, "-f", "query=query{x}"],
+                Class::Write,
+                1,
+            );
+        }
+        for endpoint in [
+            "graphql;query.py\u{a0}is:issue",
+            "graphql?qu\u{a0}ery=mutation{x}",
+            "graphql\u{a0};query=mutation{x}",
+            "graphql;12:30",
+        ] {
+            let class = if endpoint.contains("12:30") {
+                Class::Read
+            } else {
+                Class::Write
+            };
+            priced(
+                &["api", "-X", "GET", endpoint, "-f", "query=query{x}"],
+                class,
+                1,
+            );
+        }
+        // A JSON escape carries the same character as a pasted one,
+        // in a string and in a key alike, and many unicode words
+        // still cost their length.
+        let dir = std::env::temp_dir().join(format!("gh-paced-unicode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (at, (raw, class)) in [
+            (
+                r#"{"query":"query{x}","variables":{"q":"query.py\u00a0is:issue"}}"#,
+                Class::Read,
+            ),
+            (
+                r#"{"query":"query{x}","variables":{"q":"query.py\u200bis:issue"}}"#,
+                Class::Read,
+            ),
+            (
+                r#"{"query":"query{x}","variables":{"q":"qu\u00a0ery=mutation{y}"}}"#,
+                Class::Write,
+            ),
+            (
+                r#"{"query":"query{x}","variables":{"qu\u00a0ery":"mutation{y}"}}"#,
+                Class::Write,
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let input = dir.join(format!("in{at}.json"));
+            std::fs::write(&input, raw).unwrap();
+            priced(
+                &["api", "graphql", "--input", &input.display().to_string()],
+                *class,
+                1,
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        priced(
+            &["api", "graphql", "-f", "x=qu\u{a0}ery=query{y}"],
+            Class::Read,
+            1,
+        );
+        for (text, class) in [
+            (
+                format!("{}query.py\u{a0}is:issue", "a\u{a0}".repeat(30_000)),
+                Class::Read,
+            ),
+            (
+                format!("query {}is:issue", "\u{1f600} ".repeat(10_000)),
+                Class::Read,
+            ),
+        ] {
+            let field = format!("q={text}");
+            priced(&["api", "graphql", "-f", search, "-f", &field], class, 1);
+        }
+    }
+
     /// A wide segment charges for its tail without supplying the
     /// query a request was missing. Truncating a name at its first
     /// brace protects an ordinary directive, but that same
@@ -9226,10 +10143,14 @@ mod tests {
             assert!(c.refusal.is_some(), "{endpoint:?}: {c:?}");
             assert!(c.admin_allow.is_none(), "{endpoint:?}: {c:?}");
         }
-        // The refusal names every name the entry would need. A host
-        // and port stands whole and under its last dotted piece, so
-        // listing only `api.example.com` meets a second refusal for
-        // `com`, and listing both admits the call.
+        // The refusal names every name the entry would need, where a
+        // name is one the reader will show. A host and port stands
+        // whole and under its last dotted piece, so listing only
+        // `api.example.com` meets a second refusal for `com`, and
+        // listing both admits the classification. A real run of that
+        // exact example still refuses before gh, because the target
+        // check reads `?name=api.example.com:8443` as a credential
+        // in the query; `classify` can't see that check.
         let refusal = hooks("repos/o/r/hooks?name=api.example.com:8443", false)
             .refusal
             .unwrap();
@@ -9475,6 +10396,25 @@ mod tests {
                 Class::Write,
             ),
             (format!("graphql;{}", "a ".repeat(30_000)), Class::Write),
+            // Many assignments and one long bracketed name, at the
+            // classes their short spellings get. Both were squares
+            // in the scrubber the scan runs beside this one: a scan
+            // of the suffix behind every colon, and a copy of the
+            // remainder behind every component of the name. The
+            // suite's own runtime holds them, since a clock on a
+            // hot machine can't.
+            (
+                format!("graphql;{}query=query{{x}}", "12:30;".repeat(8_000)),
+                Class::Read,
+            ),
+            (
+                format!("graphql;{}query=query{{x}}", "token=expired;".repeat(4_000)),
+                Class::Read,
+            ),
+            (
+                format!("graphql;{}query]=mutation{{x}}", "a[".repeat(8_000)),
+                Class::Write,
+            ),
             (
                 format!("graphql;query{}", "\"".repeat(60_000)),
                 Class::Write,

@@ -36,7 +36,13 @@ resolve from a nonempty `PATH` entry before the spawn, so an empty entry can't r
 the working directory's `./git`, `./gh`, wrapper or `bash`, and the version stamp
 prints `unknown` rather than running a planted `./git`. The generic resolver keeps
 the entry's file as spelled, anchoring a relative entry to this process's directory
-without resolving symlinks or folding `..` away. The stamp's git, the wrapper and
+without resolving symlinks or folding `..` away. As spelled isn't
+byte-for-byte, though: pathlib drops a leading `./` (and any `.` component)
+and collapses repeated slashes, apart from exactly two at the front of an
+absolute entry, and the anchor is `Path.cwd()`, the kernel's physical
+directory, so a process that arrived through a symlinked working directory
+anchors to its target. A `..` stays in the answer for the kernel to walk, and
+neither the file nor its basename moves. The stamp's git, the wrapper and
 git the host spawns in `_run`, the git `_net` resolves inside the network wrapper,
 and the priority wrapper and its `bash` therefore start a dispatching shim under the
 tool's own name in `argv[0]`, on an ordinary `PATH` as readily as an empty, relative
@@ -52,7 +58,13 @@ spawn leaves a limit beside it: the first executable regular file wins whether o
 not the kernel can run it, so a shebangless `git` answers `ENOEXEC` and one whose
 interpreter is missing answers `ENOENT`, shadowing a working copy behind it where a
 bare `execvp` search moved on, while a directory, a non-executable file, a dangling
-symlink, a loop or a fifo still yields. Only the first word of an explicit command
+symlink, a loop or a fifo still yields. A shipped resolver test pins that
+loop and the `..` walk rather than leaving them to a probe, since a loop in
+one node, in two or as the entry itself yields to the working copy behind
+it, `..` stays in relative and absolute answers, and `linkdir/../tools`,
+where `linkdir` points outside the working tree, refuses because the kernel
+walks the symlink before the `..`, where folding by hand would have found a
+planted copy. Only the first word of an explicit command
 is the program, and a name carrying a slash stands as spelled, so a `gh` inside `env
 FOO=1 gh`, the priority shell command or a caller's own wrapper still searches
 `PATH` on its own terms. A relative entry counts from this process's directory
@@ -156,6 +168,19 @@ all print help in the other edition — a boolean flag ignores its inline value 
 those positions. `-hh` goes the other way: argparse bundles the repeated short flag
 and this edition prints help at 0, while the other refuses `-hh` as an unknown
 option at 2.
+
+Shipped tests pin these tables in both editions rather than leaving them to
+a probe. They carry every table spelling, the neighbours that follow from
+the same shapes — abbreviations, `--`, extra words, two commands, `-h=foo`,
+`-hh` beside a command, help and the version, and flags before the command —
+and the string flags the table leaves to its rule, in both spellings, with
+the five subcommand helps and the top-level help here asserted different and
+help in the other edition compared against its real general help text. A
+recorder shows what a live plan in the other edition actually sent where a
+flag-shaped word is a value, since `pr list --repo --help` reached the fake,
+an executable literally named `--help` received the `pr list`, and
+`--version` as a `--gh-cmd` value refused by name before anything spawned.
+Neither edition's table pins the version number itself.
 
 Every Python *GitHub* transport that shares this resolver judges its
 `GhCommand` again at the spawn seat, this planner's host included, so every host spawn here judges the cached command again before gh's own

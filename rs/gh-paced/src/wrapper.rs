@@ -3208,3 +3208,146 @@ impl Wrapper<'_> {
         state::save(&self.paths, &st)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classify::{classify_calls, reset_classify_calls};
+    use crate::clock::FakeClock;
+    use crate::runner::{Captured, RunError};
+
+    /// A fake gh that answers the identity and rate-limit captures
+    /// and runs everything else, so a call's classifications are
+    /// the wrapper's own rather than a probe's reconstruction.
+    struct FakeGh;
+
+    impl Runner for FakeGh {
+        fn run(&self, _inv: Invocation<'_>, _scanner: &mut Scanner) -> Result<Ran, RunError> {
+            Ok(Ran {
+                exit: Exit::Code(0),
+                deadline_hit: false,
+                late_signal: None,
+                cut_off: false,
+            })
+        }
+
+        fn capture(&self, inv: Invocation<'_>, _timeout: f64) -> Result<Captured, String> {
+            let stdout = if inv.args.first().map(String::as_str) == Some("auth") {
+                b"stored-token-test\n".to_vec()
+            } else {
+                let reset = 1_791_126_252u64 + 3_600;
+                format!(
+                    "{{\"resources\":{{\"core\":{{\"limit\":5000,\"used\":0,\"remaining\":5000,\"reset\":{reset}}},\"graphql\":{{\"limit\":5000,\"used\":0,\"remaining\":5000,\"reset\":{reset}}},\"search\":{{\"limit\":30,\"used\":0,\"remaining\":30,\"reset\":{reset}}}}}}}"
+                )
+                .into_bytes()
+            };
+            Ok(Captured {
+                exit: Exit::Code(0),
+                stdout,
+                stderr: Vec::new(),
+                timed_out: false,
+                stdout_cut: false,
+                stderr_cut: false,
+                interrupted: None,
+            })
+        }
+    }
+
+    /// The classifications the wrapper itself pays for, counted
+    /// rather than traced. The cli's early credential check stands
+    /// in front of these — nothing for an ordinary line, one where
+    /// `git-credential` stands as its own argument, which
+    /// `an_ordinary_line_is_not_classified_to_rule_out_a_credential`
+    /// pins — so a whole call costs two with a snapshot, one local
+    /// or refused first, four for a credential `get` and three for
+    /// a store. What no shipped test can see is that composition in
+    /// one process: the cli entry builds its wrapper from the
+    /// environment and a real runner, so pinning the sum outright
+    /// would take production instrumentation nobody should ship
+    /// for a count. The refusal before the wrapper exists is the
+    /// exception, and the cli's own test pins it whole.
+    #[test]
+    fn the_wrapper_classifies_a_call_the_times_it_must() {
+        let dir =
+            std::env::temp_dir().join(format!("gh-paced-classify-counts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clock = FakeClock::new(1_791_126_252.0);
+        let fake = FakeGh;
+        let alive = |_: &Holder| true;
+        let run = |name: &str, args: &[&str]| {
+            let state = dir.join(name);
+            std::fs::create_dir_all(&state).unwrap();
+            let mut w = Wrapper {
+                clock: &clock,
+                runner: &fake,
+                cfg: Config::default(),
+                paths: Paths::new(state, "testacct"),
+                host: "testhost".into(),
+                real_gh: PathBuf::from("/fake/gh"),
+                github_host: "github.com".into(),
+                ambient_repo: None,
+                ambient_repo_unreadable: false,
+                identity_token: None,
+                echo: false,
+                messages: Vec::new(),
+                printed: 0,
+                stdin_is_tty: false,
+                stdin_reader: Box::new(|_, _| Ok(b"protocol=https\nhost=github.com\n\n".to_vec())),
+                chain: Vec::new(),
+                depth: 0,
+                alive: &alive,
+                inherited_leases: Vec::new(),
+                pid: 4242,
+                start_ticks: 1,
+                nonce: format!("{name:0>16}"),
+                gh_aliases: crate::alias::GhAliases::default(),
+                alias_note: None,
+                editor_guard_env: Vec::new(),
+                body_bytes_used: 0,
+                self_exe: None,
+                stderr_deadline: None,
+                gh_started: false,
+                credential_started: None,
+                on_lock_contended: None,
+            };
+            reset_classify_calls();
+            let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            (w.run(&args), classify_calls())
+        };
+        // A snapshot: the pre-snapshot reading and the reading of
+        // the copy gh will run, and no credential check, because
+        // the word isn't on the line.
+        assert_eq!(
+            run("snapshot", &["api", "repos/o/r"]),
+            (Outcome::Exit(0), 2)
+        );
+        // A local call and a call the first reading refuses pay
+        // for that reading alone.
+        assert_eq!(run("local", &["--version"]), (Outcome::Exit(0), 1));
+        assert_eq!(
+            run("refused", &["api", "repos/o/r", "--bogus-flag-xyz"]),
+            (Outcome::Exit(EXIT_USAGE), 1)
+        );
+        // Where the word stands, the wrapper's early check joins
+        // the readings: a `get` reaches its snapshot and a store
+        // answers local.
+        assert_eq!(
+            run("get", &["auth", "git-credential", "get"]),
+            (Outcome::Exit(0), 3)
+        );
+        assert_eq!(
+            run("store", &["auth", "git-credential", "store"]),
+            (Outcome::Exit(0), 2)
+        );
+        assert_eq!(
+            run("erase", &["auth", "git-credential", "erase"]),
+            (Outcome::Exit(0), 2)
+        );
+        // A name that merely holds the word costs no check here
+        // either.
+        assert_eq!(
+            run("holds", &["api", "repos/o/git-credential"]),
+            (Outcome::Exit(0), 2)
+        );
+    }
+}

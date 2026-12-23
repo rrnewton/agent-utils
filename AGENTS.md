@@ -94,18 +94,32 @@ comment or under a status, a shaped XML `id=`, a bare comment with no key beside
 — a bare shaped comment also remains in a searched audit in full — and a plain value
 after an unlisted wrapper. `_method=expired DELETE` travels only in data, and its
 empty-quoted comment spelling in data, raw input and a note header, since `DELETE`
-isn't shaped like a credential. The strict scans read an endpoint value's first line
-only 1,024 bytes from its first byte that isn't spacing, so a shaped word farther
-behind an empty or status opening still travels in an endpoint; config lines and the
-scrubber read the line whole, and that bound belongs to endpoints only. A lowercase
-scheme carrying a plain word in a field travels too, although a shaped or base64
-value behind it and a capitalised scheme however plain refuse. An escaped
-stringified credential under a heading or inside a fence travels in its escaped
-spelling, where the plain object there refuses, and a comment on a later line after
+isn't shaped like a credential, where a direct field, an endpoint or a direct JSON,
+TOML or XML key refuses either spelling. An endpoint, header or positional value
+reads through decoded newlines, since one parameter value isn't a config line, and
+the strict scans trim its opening spacing and then examine its first 1,024 bytes,
+beginning with the first byte that isn't spacing; spaces before the value don't spend
+the bound, a decoded newline inside it doesn't end the value, and material whose
+first byte is the 1,025th or later travels in an endpoint. Config lines keep their
+first line, the scrubber reads the line whole, and that bound belongs to the strict
+scans only. `KeyError: 'FAKE-…'` travels and remains in a searched audit beside
+those, because a hash-shaped cache key can't be told from a secret somebody named
+one with, and a comment marker glued to a word on both sides belongs to that word,
+so `$TOKEN//old, x: FAKE-…` runs under its own later name where a tight `}/*`,
+`$TOKEN//` or `}#` refuses with the audit clean. A lowercase
+scheme carrying a plain word in a field travels too, for every scheme the reader
+knows rather than nine of them, although a shaped or base64 value behind it and a
+capitalised scheme however plain refuse. An escaped stringified credential under a
+heading or inside a fence travels in its escaped spelling, where the plain object
+there refuses on an api route — clean JSON under a heading is prose on a body,
+title, gist, workflow or recover route, and a heading also shelters numbers and
+strings — and a comment on a later line after
 a named field ended the credential key's wait isn't that key's comment, so its
 shaped word travels. A Digest realm alone still doesn't answer, however it's
-spelled. A search never refuses a credential, either: the query travels, and what
-the audit keeps is the separate question the bare-comment limit above answers. Don't
+spelled. Gh's own search commands never refuse a credential, either: the query travels,
+and what the audit keeps is the separate question the bare-comment limit above
+answers, where the API search routes in the same SEARCH class refuse a named
+credential at 64 and scrub the bare comment. Don't
 put a secret in any of those places and expect the pacer to have stopped it.
 
 Outside those named places, the honest claim is narrower than this paragraph first
@@ -118,27 +132,42 @@ the content guard beside that check, so a token in an otherwise clean body file
 isn't refused for being a token. Ordinary prose doesn't pay for the JSON check in
 the way it briefly did, either: punctuation inside a bracket isn't document
 furniture, so a log date opening an issue body runs, and a plain container with only
-a comment around it runs too, `[] # no labels came back` and a title comment over
-`[1]` included, while `{"a":1} is what came back`, furniture a document really
-carries, and an escaped run wherever it stands still pay their stated prices. Quoted
+a comment around it runs too however loose it is, `[] # no labels came back`,
+`{'a': 1} # the dict it printed` and a title comment over `[1]` included, although
+a loose container's strings aren't inspected as strings, while `{"a":1} is what came
+back`, furniture a document really carries, and an escaped run wherever it stands
+still pay their stated prices. A fenced example is prose however its lines are
+introduced, so a fenced `Log:` line runs with a credential in the fence still
+refusing on the api routes; unfenced, `Log:` and a pasted Python snippet pay api
+prices an issue doesn't. Quoted
 YAML flow isn't all readable as config, though. A quoted variable reference standing
 whole as a mapping value reads as config, canonical Actions steps included, while
 clean flow without a reference, a reference in an array, a complex expression and
 one nested under a credential-named container keep refusing on api routes. A search
 string belongs in a field or an input, since a body string isn't a parameter list:
-free text before a qualifier is ordinary data, so `q=query.py is:issue` reads
-paginated and slurped at the default budgets, although `query.py:12` still writes
-and a valueless `query` on the endpoint writes beside it. A tool an agent invokes
+free text before a qualifier is ordinary data in Unicode whitespace as well as
+ASCII, so `q=query.py is:issue` reads paginated and slurped at the default budgets
+with a pasted non-breaking space in it, although compatibility and lookalike
+spellings aren't folded, a space before `]` doesn't hide a nested mutation,
+`{"!!!":1}` in the variables stays data, `query.py:12` still writes and a valueless
+`query` on the endpoint writes beside it. The child environment takes directories
+of scripts, binaries, runtimes, compilers, packages, vendors, code, tools and trust
+anchors in either number beside that, where `SOURCE_DIR`, `BUILD_DIR` and
+`TARGET_DIR` stay, because choosing where a checkout sits doesn't choose what code
+runs. A tool an agent invokes
 can still get there another way, though. Rust dagrun's sync backends and the Rust
 planner's host still resolve the bare programs on those routes to the canonical
 first executable in a nonempty `PATH`
 entry or refuse by name, reading no account or host of their own, because neither
-uses the resolver: their `gh`, `git` and `unzip` get the nonempty-entry resolution
-without the identity judgment, and a symlink to a dispatching shim there still loses
-the name it dispatches on, since canonicalizing turns `git` into the one binary
+uses the resolver: dagrun's `git`, `gh` and `unzip` and the planner's `gh`, `git`,
+wrapper and `bash` get the nonempty-entry resolution without the identity judgment,
+`unzip` belonging to dagrun alone, and a symlink to a dispatching shim there still
+loses the name it dispatches on, since canonicalizing turns `git` into the one binary
 behind it. Python's generic resolver doesn't do that any more. It keeps the entry's
 file as spelled, anchoring a relative entry to the parent's directory without
-resolving symlinks or folding `..` away, so dagrun's stamps, `_git_sha` and sync
+resolving symlinks or folding `..` away — pathlib drops a leading `./` and duplicate
+slashes, and the parent's directory is the kernel's physical one, although the file
+and its basename don't move — so dagrun's stamps, `_git_sha` and sync
 git, the planner's stamp, the wrapper and git its host spawns, the git inside its
 network wrapper and its priority wrapper and `bash`, and wrkviz's stamp,
 initializers, zstd decoder and backends all start a shim under the tool's own name.
@@ -195,9 +224,11 @@ split beside that, so an
 executable literally named a space runs in both planner editions. Dagrun outside
 sync and Python's stamps still spawns bare names — Python's `systemctl`,
 `systemd-run` and `ps`, `bash` for an unboxed step, and `sudo`, `b3sum`, `perf`
-and `wprof` through `shutil.which` or a bare prefix, and Rust's `systemctl` and
-`systemd-run`, `bash`, `getconf`, and `b3sum`, `perf` and `wprof` as spelled
-with `sudo` as a bare prefix — while the pid-namespace wrapper searches absolute
+and `wprof`, where Python returns `shutil.which` as spelled for a bare name and a
+resolved path for a slash one; Rust's `systemctl` and `systemd-run`, `bash` and
+`getconf` spawn bare beside a bare `b3sum`, while Rust `perf` and `wprof` are
+canonicalized in both the slash and `PATH` forms before their preflights, with
+`sudo` as a bare prefix — and the pid-namespace wrapper searches absolute
 entries only in either edition. Other tools keep bare-`git` version stamps
 altogether: agent-scratch, tick-hub, herdr-run, local-ci-hub, run-agent-prompt,
 parallel-experiment-runner and wrkslots, so an empty entry can still let a
