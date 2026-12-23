@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.17.2 — 2026-12-23
+
+A read that ends in a prepare or a recovery wait still clears its document, so the navigator and the light don't outlive a voice that isn't coming back. (#3397 frontier-top-row)
+
 ## 0.17.1 — 2026-12-23
 
 A jump hasn't stopped, so the reader keeps its navigator and its block light through the rebuild instead of forgetting the whole row on every Next. (#3397 frontier-top-row)
