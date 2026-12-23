@@ -2663,6 +2663,37 @@ fn every_paced_call_sweeps_abandoned_snapshots() {
         "the abandoned directory is removed and the held one kept"
     );
     drop(lock);
+    // Wait for the lock to read free before asking a call to sweep it.
+    // Every test in this binary spawns children, and one forked while
+    // this test held the lock keeps a copy of the descriptor until it
+    // execs, so the sweep could probe a release nobody else can see
+    // yet. The library serializes that with a guard this binary can't
+    // reach, and giving every spawn here one would serialize the whole
+    // file. A shared probe settles it instead: it succeeds only once
+    // the exclusive lock is really gone, and a child that forks while
+    // the probe stands inherits a shared copy, which the sweep's own
+    // shared probe doesn't count as held. The account-lock tests need
+    // nothing like this, because gh-paced polls those locks itself.
+    let probe = std::fs::File::open(held.join(".lock")).unwrap();
+    let begun = Instant::now();
+    loop {
+        // SAFETY: flock on a descriptor owned by `probe`, released when it is dropped.
+        let rc = unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&probe),
+                libc::LOCK_SH | libc::LOCK_NB,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(300),
+            "the released snapshot lock never read free"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(probe);
     let o = sb.run(&["pr", "view", "6"], &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(snapshot_dirs(&sb).is_empty(), "{:?}", snapshot_dirs(&sb));
@@ -3034,6 +3065,50 @@ fn a_paginated_search_variable_runs_at_the_default_budgets() {
         .unwrap_or_else(|| panic!("no admit record: {audit}"));
     assert_eq!(admit["class"], "read", "{admit}");
     assert_eq!(admit["cost"], 10, "{admit}");
+    // A filename in front of a qualifier is the same search. The
+    // qualifier's assignment used to inherit the whole string as its
+    // name, so `query.py` wrote as a nested query and pagination
+    // refused it at 75 at these budgets, with nothing past the
+    // identity read and `rate_limit` reaching the fake. A fresh
+    // sandbox, because the call above spent the read burst.
+    let sb = Sandbox::new("graphql-search-filename", "{}");
+    let o = sb.run(
+        &[
+            "api",
+            "graphql",
+            "--paginate",
+            "--slurp",
+            "-f",
+            "query=query($q:String!){search(query:$q){nodes{id}}}",
+            "-f",
+            "q=query.py is:issue",
+        ],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let starts = sb.starts();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(starts[0].1.contains("q=query.py is:issue"), "{starts:?}");
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    let admit: serde_json::Value = audit
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event"] == "admit")
+        .unwrap_or_else(|| panic!("no admit record: {audit}"));
+    assert_eq!(admit["class"], "read", "{admit}");
+    assert_eq!(admit["cost"], 10, "{admit}");
+    // The ten tokens are really charged, not only priced: the
+    // refresh's one read token stands in the state beside them.
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sb.path("state/test.json")).unwrap())
+            .unwrap();
+    let charged: Vec<i64> = state["buckets"]["read"]["window"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry[1].as_i64().unwrap())
+        .collect();
+    assert_eq!(charged, [1, 10], "{state}");
 }
 
 /// A watch is refused (exit 64) before gh runs unless `GH_PACED_ALLOW_WATCH=1` is set, and the

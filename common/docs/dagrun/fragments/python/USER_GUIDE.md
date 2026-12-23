@@ -77,23 +77,42 @@ plain `gh` still answers for a tool installed alone, neither paced nor
 identity-proved. A resolver refusal degrades the backend rather than failing
 the run, so dagrun's run exit doesn't move. The `git:` backend is networked git
 rather than a GitHub command, so it authenticates however git's configuration
-says, and it carries no `GhCommand`. It resolves git in this parent process to
-the canonical first executable in a nonempty `PATH` entry, refusing by name when
-no such entry holds one, the same reading the other edition's backend already used. The child runs in the
-fresh checkout, so that reading is what stops an empty entry from running a
-`./git` the fetched checkout planted for the add, commit and push after
-checkout. A relative entry counts from the parent's directory rather than from
-that checkout, which is a break worth knowing about: an entry that used to find
-git beside the checkout now finds whatever stands beside the process, or nothing.
-A slash name stands as spelled wherever a caller can supply one, which the git
-backend isn't: both editions hardcode `"git"` there, so no caller can name
-`./git` or `/opt/tools/git` for a publish, and the only way to choose that file
-is to put its directory first in a nonempty `PATH` entry. The URL, branch and
-subdirectory stay the caller's explicit configuration. The old bare-git limit is
-retired. Dagrun's git stamps resolve the same way its git backend does — both
-version stamps and `_git_sha`, which labels a perf row from the caller's own
-directory and answers `unknown` when no nonempty entry holds git — and dagrun
-outside sync and those stamps still spawns bare names. `systemctl`,
+says, and it carries no `GhCommand`. It resolves git in this parent process to the
+first executable in a nonempty `PATH` entry, under the name that entry spells it by,
+and it refuses by name when no such entry holds one. Keeping the file as spelled
+matters on an ordinary `PATH`, not only an empty, relative or unset one: a `git`
+that's a symlink to a dispatching shim starts as `git` in `argv[0]`, where the
+canonical target this guide first described started it under the shim's own name and
+the shim ran the wrong tool or refused. A relative entry is anchored to the parent's
+directory before it comes back, without resolving symlinks or folding `..` away, so
+the child's checkout can't choose the program after all. The other edition's sync
+resolver still canonicalizes, so its `gh`, `git` and `unzip` still lose a shim's
+name; the shim fix doesn't cover every spawn. Only the gh-judgment seats in this
+edition ask for the canonical file explicitly — a `GhCommand` at construction and at
+the spawn, `$AGENT_UTILS_GH`, a configured or discovered real gh, gh-paced, and the
+wrapper or plain gh — because the spawn there has to run the file that was judged.
+
+The child runs in the fresh checkout, so resolving in the parent is what stops an
+empty entry from running a `./git` the fetched checkout planted for the add, commit
+and push after checkout. A relative entry counts from the parent's directory rather
+than from that checkout, which is a break worth knowing about: an entry that used to
+find git beside the checkout now finds whatever stands beside the process, or
+nothing. A slash name stands as spelled wherever a caller can supply one, which the
+git backend isn't: both editions hardcode `"git"` there, so no caller can name
+`./git` or `/opt/tools/git` for a publish, and choosing that file means putting its
+directory before any other nonempty `PATH` entry holding an executable `git`, not
+necessarily first in `PATH`. The URL, branch and subdirectory stay the caller's
+explicit configuration. The old bare-git limit is retired. Dagrun's git stamps
+resolve the same spelled way its git backend does — both version stamps and
+`_git_sha`, which labels a perf row from the caller's own directory and answers
+`unknown` when no nonempty entry holds git. One limit comes with choosing the file
+before the spawn, stamps and sync git alike. The first executable regular file wins
+whether or not the kernel can run it, so a shebangless `git` answers `ENOEXEC` and
+one whose interpreter is missing answers `ENOENT`, shadowing a working copy behind
+it where a bare `execvp` search moved on; a stamp answers `unknown` for that failure
+and the backend degrades on it. A directory, a non-executable file, a dangling
+symlink, a loop or a fifo still yields to the next entry. Dagrun outside sync and
+those stamps still spawns bare names. `systemctl`,
 `systemd-run` and `ps` serve its scopes, `bash` runs an unboxed step, and
 `sudo`, `b3sum`, `perf` and `wprof` arrive through `shutil.which` or a bare
 prefix, while its pid-namespace wrapper is stricter than the resolver and

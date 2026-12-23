@@ -681,7 +681,8 @@ def test_the_wrapper_wraps_networked_calls_and_local_git_keeps_its_subcommand(
     assert host._run_gh(["pr", "list"]).stdout.strip() == "[]"
 
     calls = [json.loads(line) for line in record.read_text().splitlines()]
-    git, gh = str((tools / "git").resolve()), str((tools / "gh").resolve())
+    # Git keeps the entry's own name and gh the canonical file it was judged as.
+    git, gh = str(tools / "git"), str((tools / "gh").resolve())
     # The wrapper's own "git" argument stands verbatim in front of the
     # resolved program it wraps, for the fetch and for gh alike.
     assert calls[0] == ["net", str(clone.resolve()), "git", git, "fetch", "--quiet",
@@ -754,7 +755,7 @@ def test_priority_and_the_version_stamp_spawn_no_bare_name(
     assert source.priority(3, []) == 7
     calls = [json.loads(line) for line in record.read_text().splitlines()]
     assert calls[0] == ["net", str(tmp_path.resolve()), "bash",
-                        str((tools / "bash").resolve()), "-c", "gh pr list 3"]
+                        str(tools / "bash"), "-c", "gh pr list 3"]
     assert calls[1] == ["bash", str(tmp_path.resolve()), "-c", "gh pr list 3"]
 
     monkeypatch.setattr(sys, "argv", ["planner", "--version"])
@@ -766,6 +767,58 @@ def test_priority_and_the_version_stamp_spawn_no_bare_name(
     assert source.priority(3, []) == source._default
     assert "nonempty PATH" in (source.last_error or "")
     assert not stray.exists()
+
+
+def test_the_planners_ordinary_spawns_keep_a_shims_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Local git, git behind the network wrapper, the priority wrapper
+    # and its shell, and the version stamp, all symlinked to one
+    # dispatching binary. Bash is the seat where the name matters most
+    # here, since a shell reads its own argv[0] to decide what it is.
+    from pr_landing_planner import cli
+    from pr_landing_planner.priority import CommandPriority
+
+    record = tmp_path / "record"
+    shim = tmp_path / "shimbin" / "mise-like"
+    _recording_fake(
+        shim, record, "shim",
+        "name = os.path.basename(sys.argv[0])\n"
+        f"open({str(record)!r}, 'a').write(json.dumps(['argv0', sys.argv[0]]) + '\\n')\n"
+        "if name == 'net':\n    os.execv(sys.argv[1], sys.argv[1:])\n"
+        "elif name == 'bash':\n    print(7)\n"
+        "elif 'rev-parse' in sys.argv:\n    print('b' * 40)\n"
+        "else:\n    print(name)\n",
+    )
+    tools, clone = tmp_path / "tools", tmp_path / "clone"
+    tools.mkdir()
+    clone.mkdir()
+    for name in ("git", "bash", "net"):
+        (tools / name).symlink_to(shim)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tools))
+
+    assert githubhost._run(["git", "status"], cwd=str(clone)).stdout.strip() == "git"
+    host = GitHubHost(git_dir=str(clone), net_wrapper=["net"])
+    wrapped = host._net(["git", "fetch"])
+    assert wrapped == ["net", str(tools / "git"), "fetch"]
+    assert githubhost._run(wrapped, cwd=str(clone)).stdout.strip() == "git"
+    assert CommandPriority("printf 7", wrapper=["net"]).priority(3, []) == 7
+    monkeypatch.setattr(sys, "argv", ["planner", "--version"])
+    monkeypatch.delenv("PLANNER_TEST_COMMIT", raising=False)
+    assert cli._build_commit("PLANNER_TEST_COMMIT") == "b" * 40
+
+    argv0 = [
+        json.loads(line)[1]
+        for line in record.read_text().splitlines()
+        if json.loads(line)[0] == "argv0"
+    ]
+    assert argv0 == [
+        str(tools / "git"),
+        str(tools / "net"), str(tools / "git"),
+        str(tools / "net"), str(tools / "bash"),
+        str(tools / "git"), str(tools / "git"),
+    ]
 
 
 def test_a_gh_deleted_after_the_list_degrades_enrichment(

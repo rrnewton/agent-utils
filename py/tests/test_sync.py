@@ -242,3 +242,42 @@ def test_dagruns_stamps_never_run_a_planted_git(
     assert cpuset_allocator._build_commit("DAGRUN_TEST_COMMIT") == "unknown"
     assert cli._git_sha() == "unknown"
     assert not stray.exists()
+
+
+def test_dagruns_git_keeps_a_shims_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sync backend and both stamps, with git symlinked to a binary
+    # that dispatches on argv[0]. Only a GitHub command was ever judged
+    # by its contents, so only a GitHub command pays for a canonical
+    # target.
+    import json
+    import sys
+
+    from dagrun import cli, cpuset_allocator
+
+    record = tmp_path / "record"
+    shim = tmp_path / "shimbin" / "mise-like"
+    shim.parent.mkdir(parents=True)
+    shim.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        f"open({str(record)!r}, 'a').write(json.dumps(sys.argv[0]) + '\\n')\n"
+        "print('d' * 40) if 'rev-parse' in sys.argv else print(os.path.basename(sys.argv[0]))\n"
+    )
+    shim.chmod(0o755)
+    tools, checkout = tmp_path / "tools", tmp_path / "checkout"
+    tools.mkdir()
+    checkout.mkdir()
+    (tools / "git").symlink_to(shim)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setattr(sys, "argv", ["dagrun", "--version"])
+    monkeypatch.delenv("DAGRUN_TEST_COMMIT", raising=False)
+
+    ran = sync._run_git(["status"], checkout, timeout=10, check=True)
+    assert ran.stdout.strip() == "git"
+    assert cli._build_commit("DAGRUN_TEST_COMMIT") == "d" * 40
+    assert cpuset_allocator._build_commit("DAGRUN_TEST_COMMIT") == "d" * 40
+    assert cli._git_sha() == "d" * 40
+    argv0 = [json.loads(line) for line in record.read_text().splitlines()]
+    assert argv0 == [str(tools / "git")] * 6

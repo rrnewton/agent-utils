@@ -986,6 +986,10 @@ mod tests {
     /// right after recovery cannot make the next caller start fresh.
     #[test]
     fn corrupt_state_is_quarantined_conservatively() {
+        // Recovery probes every lease, the dead one this test dropped
+        // included, so a neighbour's child still between fork and exec
+        // would restore it as a second running write.
+        let _children = child_guard();
         let dir = tmpdir("corrupt");
         let paths = Paths::new(dir.clone(), "acct");
         let live = create_lease(&paths, "00000000000000aa").expect("lease");
@@ -1165,6 +1169,10 @@ mod tests {
     /// lease is held; a duplicate of the locked descriptor (what a child inherits) does.
     #[test]
     fn only_the_locked_open_file_proves_descent() {
+        // It releases a lease and then observes the release, which is
+        // the guard's contract whether or not this particular probe
+        // reads only this process's own descriptors.
+        let _children = child_guard();
         let dir = tmpdir("ids");
         let paths = Paths::new(dir.clone(), "acct");
         let lease = create_lease(&paths, "00000000000000cc").expect("lease");

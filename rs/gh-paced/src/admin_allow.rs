@@ -549,19 +549,34 @@ pub(crate) fn check_segments(
                 candidate.display(),
                 shown_allowed.join(",")
             )),
-            FieldSet::Known(sent) => match sent.iter().find(|f| !allowed.contains(f)) {
-                Some(f) => refusals.push(format!(
-                    "field {:?} is not in the allowlisted fields={} for {} {}",
-                    shown_field_name(f),
-                    shown_allowed.join(","),
-                    method_up,
-                    display
-                )),
-                None => {
+            FieldSet::Known(sent) => {
+                // Every name the entry would need, rather than the
+                // first one standing there. An endpoint name stands
+                // whole and under its last dotted piece, so
+                // `?name=api.example.com:8443` needs `api.example.com`
+                // and `com` alike, and naming only the first sent the
+                // reader to widen the entry and meet a second refusal
+                // for a name nobody had mentioned.
+                let allowed: std::collections::HashSet<&str> =
+                    allowed.iter().map(String::as_str).collect();
+                let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                let missing: Vec<String> = sent
+                    .iter()
+                    .filter(|f| !allowed.contains(f.as_str()) && seen.insert(f.as_str()))
+                    .map(|f| shown_field_name(f))
+                    .collect();
+                if missing.is_empty() {
                     entry = Some(candidate);
                     break;
                 }
-            },
+                refusals.push(format!(
+                    "the call sends fields {:?}, which the allowlisted fields={} for {} {} don't list",
+                    missing.join(","),
+                    shown_allowed.join(","),
+                    method_up,
+                    display
+                ));
+            }
         }
     }
     let Some(entry) = entry else {

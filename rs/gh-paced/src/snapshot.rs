@@ -342,6 +342,12 @@ mod tests {
 
     #[test]
     fn missing_and_oversized_files_are_errors() {
+        // The failed snapshot's drop probes the lock it just released,
+        // and both cases name the same directory: a neighbour's child
+        // still between fork and exec would keep the first one, and the
+        // second would then report a directory it couldn't create
+        // instead of the oversized file.
+        let _children = state::child_guard();
         let dir = tmpdir("err");
         let line: Vec<String> = ["issue", "comment", "1", "-F", "/nonexistent/gh-paced-body"]
             .iter()

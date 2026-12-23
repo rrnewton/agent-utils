@@ -1079,20 +1079,42 @@ spawn here judges the command again before `api` joins the line, as the other
 edition's spawn seat does. An empty command refuses there, and a bare rewrite
 resolves from a nonempty entry or refuses, which is why the claim names GitHub
 transports rather than every spawn. Every Python spawn wrkviz makes itself now
-resolves its first word through the same nonempty-entry reading — the version
-stamp, the workspace initializers, the zstd decoder and the model backends,
-whose defaults are bare `codex`, `claude` and `muse` — and only the browser
-opener isn't wrkviz's to resolve, since the standard library's `webbrowser`
-picks that program from `$BROWSER` or its own search. The other edition didn't
-move with it: its stamp is compiled in, but it still spawns bare `zstd`,
-`xdg-open` and `kill`, runs its backends and `git init` as spelled, and finds hg
-or sl with a `which` that reads an empty entry as the working directory. The Python
-stamp didn't resolve that way until this reading reached it, because a planted
-`./git` behind an empty PATH entry ran for both of its calls. A stamp no
-nonempty entry can name prints `commit unknown`, a missing workspace git refuses
-by name while an unresolvable hg or sl stays the ordinary Git-only case, no zstd
-in a nonempty entry is simply no decoder, and a backend's slash name stands as
-spelled wherever a caller can supply one. That route
+resolves its first word through the same nonempty-entry reading — the version stamp,
+the workspace initializers, the zstd decoder and the model backends, whose defaults
+are bare `codex`, `claude` and `muse` — and only the browser opener isn't wrkviz's
+to resolve, since the standard library's `webbrowser` picks that program from
+`$BROWSER` or its own search. The generic reading keeps the entry's file as spelled,
+anchoring a relative entry to this process's directory without resolving symlinks or
+folding `..` away. That matters on an ordinary PATH, not only an empty, relative or
+unset one: `codex`, `git`, `hg` and `zstd` symlinked to one dispatching shim start
+under their own names in `argv[0]`, where the canonical target an earlier release
+handed the spawn started all of them under the shim's name, and a real shim then ran
+the wrong tool or refused. Only the gh-judgment seats ask for the canonical file
+explicitly — a `GhCommand` at construction and at the spawn, the override, a
+configured or discovered real gh, gh-paced, and the wrapper or plain gh — because
+the spawn there has to run the file that was judged, so a dispatching explicit
+wrapper still pays the `argv[0]` price on that route. Choosing the file before the
+spawn leaves a limit beside it. The first executable regular file wins whether or
+not the kernel can run it, so a shebangless `codex` answers `ENOEXEC` and one whose
+interpreter is missing answers `ENOENT`, shadowing a working copy behind it where a
+bare `execvp` search moved on; a directory, a non-executable file, a dangling
+symlink, a loop or a fifo still yields to the next entry.
+
+The other edition didn't move with it, apart from its version string and the guide
+it embeds. Its stamp is compiled in, but it still spawns bare `zstd`, `xdg-open` and
+`kill`, runs its backends and `git init` as spelled, and finds hg or sl with a
+`which` that reads an empty entry as the working directory, so its bare and
+as-spelled spawns keep a shim's name for the opposite reason and keep the
+empty-entry hole beside it. Canonicalizing sync and host resolvers elsewhere in
+the suite still lose a shim's name for their git, gh and unzip, though, which is
+why nobody should say the spelled-file fix covers every spawn. The Python stamp didn't resolve that way until this
+reading reached it, because a planted `./git` behind an empty PATH entry ran for
+both of its calls. A stamp no nonempty entry can name prints `commit unknown`, a
+missing workspace git refuses by name while an unresolvable hg or sl stays the
+ordinary Git-only case — `sl` answering when hg is absent is covered by the shipped
+initializer tests now, shim name included — no zstd in a nonempty entry is simply no
+decoder, and a backend's slash name stands as spelled wherever a caller can supply
+one. That route
 reads no host, although the ambient host variables still travel, so a wrapper
 named there can refuse an invalid one before the pin matters. A resolver
 refusal on the default route records a fetch failure for that pull and keeps the

@@ -921,7 +921,9 @@ the kernel answers `ENOEXEC`, gh-paced's pre-exec spawn retries the file through
 the hostile-configuration limits beside a pacer copy and a symlink alias, not
 with the accidental wrappers the scan stops, and tests pin it because the
 reading itself didn't get stronger. Python dagrun's git backend resolves git in
-the parent to the canonical first executable in a nonempty entry and refuses by
+the parent to the first executable in a nonempty entry — the canonical file in
+that round, and the file as spelled since 0.11.0, so a dispatching shim keeps
+its name — and refuses by
 name, so a checkout-planted `./git` can't answer and a relative entry counts
 from the parent's directory. Rust dagrun and the Rust planner don't use the
 resolver, so their programs get nonempty-entry resolution without the identity
@@ -1033,7 +1035,12 @@ closed. An integer's edge is the parser's range rather than the mathematical one
 `f64::MAX` written out as an integer refuse — and an unmarked wide spelling
 whose first unit isn't ASCII or a non-breaking space isn't recognised as a
 document, although the guard still decodes escapes where the units behind the
-first carry the pattern.
+first carry the pattern. The review of this round showed several of those
+sentences describing what it meant to do: `[] # no labels came back` and
+`# Title\n[1]` refused although no furniture stood in them, a quoted Actions
+flow step refused, `[{] 1e999]` travelled, a bracketed number in a JSON string
+refused, the integer sliver depended on the route into the number, and two wide
+units hid a payload in all four encodings, marked included.
 
 Mapping furniture is structure rather than characters now. A bare brace meets
 GraphQL's own grammar, so an email address, a nested `labels:` mapping, a
@@ -1068,7 +1075,16 @@ an endpoint with 1,100 spaces before the value run, `_method=expired DELETE` and
 `_method="" # DELETE` travel because `DELETE` isn't shaped, and a shaped XML
 `id=`, a plain value after an unlisted wrapper, a bare comment with no key, a
 token alone in an array, a GraphQL comment, a plain-words passphrase on one line
-and a token in a body file stay named limits.
+and a token in a body file stay named limits. Much of this paragraph overshot
+in the same review. A comma inside a comment invented the next field and leaked
+the shaped value into the audit, the trailing reader stopped at 2,048 bytes and
+the scrubber at 8,192, a fragment use matched every operation, the alias price
+was wider than its exact sentence, a JSON `id-token` stopped at its newline, a
+status in an unclosed quote cancelled the pending key, glued owners and indexes
+and a Digest descriptive pair sheltered values, plural `PLUGINS_DIR` and
+`CA_BUNDLES` stayed in the child, and `basic checks` refused in a field;
+`_method` needed its route, the 1,100-spaces wording wasn't exact, and a bare
+shaped comment remained in a searched audit unnamed.
 
 A body string isn't a parameter list, so valueless names there are skipped in
 every shape while assignments still contribute their tails. The paginated search
@@ -1096,7 +1112,14 @@ now rather than three times, and an expanded alias does too, because the
 pre-snapshot and snapshot readings both stay and guard and audit scrubbing sit
 beside them; a line carrying `git-credential` as its own argument still pays the
 early checks. So "read once" describes one classification, and a 118 KB `a[`
-endpoint is still linear with a large constant in the scrubber.
+endpoint is still linear with a large constant in the scrubber. The route split
+was narrower than this paragraph said, since `q=query.py is:issue` wrote on all
+twelve routes tried and exited 75 paginated at the default budgets, an empty
+override header refused, an admin entry listing `api.example.com` also needed
+`com`, and the work counter didn't count the trailing check that took 20.712s at
+950 KB. Twice describes a call that reaches its snapshot rather than every call,
+too, because a local call classified once and a `git-credential` argument made
+it four.
 
 Every Python spawn wrkviz makes itself now resolves its first word through the
 same nonempty-entry reading — the version stamp, the workspace initializers, the
@@ -1125,7 +1148,14 @@ designed. Help waits for the whole line in both editions now, so `plan --help
 and a refused value answer the same way in either order. Python still accepts an
 explicitly empty value for every flag and its subcommands don't recognise a
 top-level `--gh-cmd`, Rust's flat parser does, and `--version` is immediate in
-both.
+both. Those planner absolutes and the resolver scope above them weren't true as
+written: canonicalizing a generic spawn broke a shim-style symlink on an
+ordinary absolute `PATH`, a shebangless first candidate shadowed a working
+backend, Python didn't accept an explicitly empty value for every flag, a
+refused value only answers beside help where its type or choices govern it,
+`--version` is immediate only where a parser recognizes it, a flag-shaped value
+isn't missing in Rust, ordinary top-level help moved by its version line, and
+Python's `--help --version` flipped.
 
 This round takes gh-paced 0.10.0, dagrun 0.32.0, the planner 0.9.0 and wrkviz
 0.8.0, all minors below 1.0 because user-visible behaviour changes and refusals
@@ -1133,7 +1163,9 @@ break callers. Wrkviz isn't a patch on the old reasoning, since an empty,
 relative or unset `PATH` now names a different program, or none, for its stamp,
 initializers, zstd decoder and backends, and dagrun's stamps and the planner's
 help exits changed the same way. Nothing else about wrkviz moved, apart from the
-version string itself. The issue stays open, because full
+version string itself, was the overshoot in that reasoning, because Python
+wrkviz was the behaviour change and every Rust binary's rewritten `--userguide`
+moved beside its version string. The issue stays open, because full
 validate and the farm aren't claimed here.
 
 Verification on the integrated tree was hermetic and fake-only: recorder fakes
@@ -1144,10 +1176,17 @@ The combined `cargo test --locked --offline -p gh-paced -p pr-landing-planner
 `cargo test -p gh-paced --tests` passed 246 library, 129 cli, 9 conformance, 11
 gh-team and 32 replay, and dagrun's 6 sync tests passed with 546 filtered out.
 The eight named Python files passed 226 tests under a hostile ambient account,
-which isn't the Python suite. One snapshot test,
+which isn't the Python suite, and the eight didn't include
+`test_timeline_codex_workspace.py`, the file carrying the new wrkviz spawn tests
+(226 stays as this round's count, and that file passed its 8 tests when the
+review ran it). One snapshot test,
 `copies_replace_the_paths_and_vanish_on_drop`, failed in the first combined run
-and passed in both library runs after it, so it reads as load beside the
-pricing lane's snapshot lock failure rather than as a clean single run. The
+and passed in both library runs after it, and this paragraph first called that
+load beside the pricing lane's snapshot lock failure. It wasn't load, and it
+wasn't one test: the review also failed
+`sweep_removes_only_abandoned_snapshot_directories`, and the mechanism and its
+fix are recorded with the next round below rather than as a clean single run
+this round didn't have. The
 combined run also exposed one real integration break in a test expectation: the
 linearity test wanted `{{ a… }}` with 4,000 a's to read as a reference, while
 the credential reader refuses one segment past a name's length so a template
@@ -1157,15 +1196,168 @@ four packages, formatting, strict mypy on the 13 touched Python files, and the
 embedded-guide, editions, documented-defaults, site, confidential-name,
 client-name, issue-number, issue-parse (the pinned minibeads is present here),
 tool-version and standalone Rust crate spot checks for dagrun and the planner
-were clean. The standalone Python package check couldn't run, since the
-hermetic interpreter has no pip, and the full standalone subset didn't run
+were clean, although this paragraph didn't name the check base, which is a
+reproducibility hole the next round closes by stating its own. The standalone
+Python package check couldn't run as this round recorded it, since the hermetic
+interpreter has no pip — true of a bare `env -i` python3, although pip was
+present in the site-packages that supplied pytest and mypy, so the check was
+probably reachable with `--no-index` — and the full standalone subset didn't run
 either. The review's decisive cases reran against the integrated binary with no
 mismatches and no synthetic value in any audit, wrkviz's planted `./git`
-included. The host load ran about 54 to 114 through the run. Full validate and
+included, which was true of the cases reran and not of their neighbours. The host load ran about 54 to 114 through the run. Full validate and
 the farm haven't run. Front-end acceptance stays inference: whether GitHub or
 a front end would honour a matrix parameter, JSON5, UTF-16 bytes or a colon
 assignment isn't something a fake can confirm, and what the observations cover
 is what the fake received, the exit, the cost, the timing and the audit record.
+
+A CHANGES review of 0.10.0 reran every exact case from the round before it and
+watched them all answer the safe way. The core moves held — escapes decoded
+wherever they stood, both quadratics were gone, the spawn audit was clean, and
+no hostile pricing neighbour read cheap — but the neighbours still didn't
+cooperate, and ordinary work paid in four separate readers. A plain container
+with only a comment after it refused, `q=query.py is:issue` refused at 75
+paginated, a quoted Actions flow step refused, and the guide's own
+`basic checks` wouldn't run in a field. Beside those, a comma inside a comment
+invented the next field and leaked the shaped value into the audit, several
+readers decided from the first line or component they saw, a shim-style symlink
+broke on an ordinary `PATH`, and the snapshot flake turned out to be a measured
+race rather than load. The corrections above sit in the paragraphs that made the
+claims, and this round fixes the joins.
+
+A comment doesn't turn a plain container into a document any more, whichever
+side it stands on and whatever marker spells it. `[] # no labels came back`,
+`[1,2,3] # the shard ids`, `[1] /* unterminated`, `# Title\n[1]` and
+`<!-- t -->\n[ ]` run on the body, input, field, stdin, title, gist, workflow,
+recover and JSON-string routes alike, while furniture, NDJSON and a scalar
+second document refuse in either position and escapes, numbers and stringified
+levels inside a plain container answer through their own guards. One loose price
+moves with that, and it's narrow: a loose container with no furniture and a
+quoted reference standing whole as a mapping value reads as config through the
+credential check's own reference reader, so the quoted flow step runs beside
+`env: {TOKEN: "$TOKEN", CI: "true"}`. A reference in an array, a complex
+expression, a credential-named container, furniture beside the reference and
+clean flow without one keep refusing on api routes, and
+`Log: {"a":1,} was in the middle.` keeps paying the furniture price wherever it
+stands. A Python traceback runs again, an indented code block refuses where a
+fence runs, and numbers answer the same everywhere, mismatched brackets and the
+integer sliver included. Two refusals get wider than the tip made them — an
+out-of-range number behind a mismatched container, and the strings of a plain
+container closing into prose — beside a bracketed number in a JSON string
+refusing, marked wide text decoding whole, and two nonfitting unmarked units
+still hiding a payload. An escaped stringified credential under a heading or
+inside a fence still travels, although the plain object there refuses.
+
+One per-line index reads each text once for its shaped atoms, comment spans and
+the assignments a separator introduces, so a comment hasn't introduced a field
+in any marker and no bound cuts a config line short. The 2,048-byte trailing
+caps and the scrubber's 8,192-byte pending cap are gone, the comment comma
+refuses in the call and the audit alike, and integration fixed the join neither
+slice could see on its own: a trailing comment after a flow mapping belonged to
+nobody, because a real later field rightly ends the token's segment. Every
+trailing question now asks what a comment opening on the value's own line holds,
+and a pending key or a clean scheme value watches across a block comment it left
+open. The prices stay named. `NOTE: "# abc123456"` beside a token in a flow
+refuses because the comment reader doesn't know quotes, a comment after a named
+field ended the wait still travels, a spaced `;` reads as an INI comment, a
+shaped word under its own later name outside a comment runs with the audit
+keeping it, and the strict endpoint bound is the one bound left, counting its
+1,024 bytes from the first byte that isn't spacing. A search never refuses a
+credential, and a bare shaped comment remains in a searched audit. A JSON
+`id-token` reads its whole string, an unclosed quote stays open whatever it
+opened with, glued owners and indexes answer with `code_signing2` and
+`signing_department` as the word list's prices, and plural code directories and
+CA bundles leave the child. A fragment belongs only to the operations that
+spread it, the invalid two-hop default is fixed rather than named,
+capitalisation draws the scheme line so a lowercase scheme's plain word travels
+as the price, and a Digest descriptive pair answers in any order although the
+realm alone still doesn't.
+
+An assignment in a body string doesn't inherit the sentence in front of it as
+its name. Free text before a qualifier — a filename, a version, a bracket tag,
+an `@` mention, `Fix the query. status: open` — reads, and `q=query.py is:issue`
+runs paginated and slurped at the default budgets with ten read tokens really
+charged. The assignment carries its contiguous name, extended across whitespace
+only inside a name, so `qu ery=`, `query [x]=` and `query .x=1` still write where
+`query. x=1` reads, the glued value answers where the word stands before an
+unrelated assignment, and `query.py:12` and a 200-deep input keep writing beside
+an endpoint that didn't loosen. An empty override header asks for nothing,
+`_method` gets its route matrix rather than a sentence, and an admin refusal
+names `api.example.com,com` together. The work counter includes the index build
+and its queries inside a bound nobody raised, at 5.20 examined bytes per byte,
+so the `${x:?` body that took 20.712s at 950 KB takes about half a second. An
+ordinary call that reaches its snapshot classifies twice, a local call once, and
+a line carrying `git-credential` as its own argument pays two early checks more:
+four with a snapshot and three without one, store and erase included. Python's
+generic resolver keeps the entry's file as spelled, anchoring a relative entry
+to the parent's directory without resolving symlinks, while the gh judgment asks
+for the canonical file explicitly. Rust dagrun's sync resolver and the Rust
+planner's host resolver still canonicalize, though, and a shebangless first
+candidate still shadows a working copy. The planner's parser didn't change at
+all, and only the wording did: `--version` is immediate only where a parser
+recognizes it, typed empty values exit 2 in both editions, a flag-shaped value
+isn't missing in Rust, ordinary help moved by its version line,
+`--help --version` flipped in Python, and the flat parser, `--userguide` against
+help and ungoverned values are named by their shape.
+
+The snapshot race deserves its mechanism here, because the earlier paragraph
+called it load. Tests are threads of one process, and a child another test
+spawns holds a copy of every descriptor from fork until exec, close-on-exec ones
+included, so a lock one test just released can still read as held.
+`state::child_guard` serializes spawners against observers, but its inventory
+missed the runner tests that arrived beside it: the descendant and drainer tests
+spawning `/bin/sh` children never took it. Snapshot, state and those runner tests
+together at 16 threads failed `copies_replace_the_paths_and_vanish_on_drop` 2
+times in 15, the snapshot tests alone passed 15 of 15, and a full run also
+failed `sweep_removes_only_abandoned_snapshot_directories`, which is the same
+mechanism wearing two assertions. The wider audit found more than the two named
+tests, in both directions. The descendant, drainer and capture-that-claims-not-
+to-spawn hold the guard throughout now, as do the failed snapshot's drop probes,
+state recovery probing a dead lease, and the descent test under the contract's
+literal wording; nothing else in the library reaches a spawn. In the integration
+suites the cli sweep was the one one-shot observer, so it waits for the released
+lock to read free under a shared probe, while replay forks nothing and
+conformance and gh-team hold no lock in the test process and need nothing.
+Snapshot, state and runner together passed 30 of 30 at 16 threads, and the
+integrated run repeated the sweep beside the filename search 15 times at 16
+threads without a failure. The mutex is the proof rather than the repetitions.
+Production isn't affected, because a later sweep takes the directory.
+
+This round takes gh-paced 0.11.0, dagrun 0.33.0, the planner 0.10.0 and wrkviz
+0.9.0, all minors below 1.0. Gh-paced's is plain, because refusals moved both
+ways, and the other three earn theirs because Python's spelled resolver changes
+which tool a dispatching shim runs, although the planner's parser didn't change
+and its parser sentences are wording only. Rust production behaviour didn't move
+apart from the version strings and the embedded guides, so `--userguide` changes
+in each. The issue stays open, because full validate and the farm aren't claimed
+here.
+
+Verification on the integrated tree was hermetic and fake-only: recorder fakes
+with synthetic values, a clean environment, a fake HOME, no gh on `PATH`, no gh
+configuration or credentials, and no network, with Cargo locked and offline.
+Gh-paced passed 257 library, 129 cli, 9 conformance, 11 gh-team and 32 replay
+tests, the planner and wrkviz libraries passed 71 and 48, and dagrun's `sync::`
+filter passed 6 with 546 filtered out. Nine Python files passed 238 tests under
+a hostile ambient account, `test_timeline_codex_workspace.py` included this
+time, which still isn't the Python suite. Formatting, clippy with denied warnings across the four packages and all
+targets, and strict mypy on the eleven touched Python files were clean. The
+document checks were clean too, with 4c1bbc66, the commit this round sits on,
+as their check base: embedded guides, editions, documented defaults, site,
+confidential and client names, issue numbers, issue parse against the pinned
+minibeads, and tool versions, self-tests included where a check has one, and
+rerunning the renderer refreshed 0 files. The standalone spot checks ran
+offline this time. The Rust dagrun job and planner job passed, and the Python
+package check passed for dagrun, the planner and wrkviz, since pip 25.0.1 is
+present in the site-packages that supply pytest and mypy and the script
+disables the index itself; the full standalone subset still didn't run. The review's decisive cases reran against the combined
+binary and answered the safe way, with the two search lines in one probe turning
+out to be the probe's expectations rather than the code, since a search never
+refuses a credential and the audit was clean in both; the content slice's 216-case
+probe had exactly one mismatch, the `$TOKEN` flow it had left for the credential
+slice, which now runs. Full validate and the farm haven't run. Front-end
+acceptance stays inference: whether GitHub or a front end would honour a matrix
+parameter, JSON5, wide bytes or a colon assignment isn't something a fake can
+confirm, and the observations cover what the fake received, the exit, the cost,
+the timing and the audit record.
 
 ## Terms
 

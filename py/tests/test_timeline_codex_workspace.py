@@ -319,3 +319,82 @@ def test_every_other_wrkviz_spawn_resolves_its_first_word(
     explicit = BackendProcesses().run(("./codex",), input_text="", cwd=child)
     assert explicit.returncode == 0
     assert json.loads(stray.read_text().splitlines()[-1])[0] == "planted-codex"
+
+
+def test_a_dispatching_shim_sees_each_tools_own_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # How a version manager's shim directory normally looks, on an
+    # ordinary absolute PATH entry: codex, git, hg and zstd are all
+    # symlinks to one binary that dispatches on argv[0]. Canonicalizing
+    # them ran every one under the shim's own name, which a real shim
+    # answers by running the wrong tool or refusing.
+    import json
+    import sys
+
+    from wrkviz import cli, compressed_sources
+    from wrkviz.backend_process import BackendProcesses
+
+    record = tmp_path / "record"
+    shim = tmp_path / "shimbin" / "mise-like"
+    _recording_program(
+        shim, record, "shim",
+        "name = os.path.basename(sys.argv[0])\n"
+        "open({record!r}, 'a').write(json.dumps(['argv0', sys.argv[0]]) + '\\n')\n"
+        "if name == 'zstd':\n    sys.stdout.buffer.write(b'decoded\\nrest')\n"
+        "elif name == 'git' and 'rev-parse' in sys.argv:\n    print('b' * 40)\n"
+        "else:\n    print(name)\n".format(record=str(record)),
+    )
+    work, child = tmp_path / "work", tmp_path / "child"
+    tools = work / "tools"
+    tools.mkdir(parents=True)
+    child.mkdir()
+    for name in ("git", "hg", "zstd", "codex"):
+        (tools / name).symlink_to(shim)
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setattr(sys, "argv", ["wrkviz", "--version"])
+    monkeypatch.delenv("WRKVIZ_TEST_COMMIT", raising=False)
+
+    assert cli._build_commit("WRKVIZ_TEST_COMMIT") == "b" * 40
+    initialize_codex_workspace(child)
+    monkeypatch.setattr(compressed_sources, "_stdlib_zstd", lambda: None)
+    monkeypatch.setattr(compressed_sources, "_zstandard", lambda: None)
+    # Both decoder routes, since only one of them streams.
+    assert compressed_sources.decode_bytes(child / "x.zst", b"frame") == b"decoded\nrest"
+    (child / "x.zst").write_bytes(b"frame")
+    assert compressed_sources.read_first_line(child / "x.zst") == b"decoded\n"
+    ran = BackendProcesses().run(("codex", "exec"), input_text="", cwd=child)
+    assert ran.stdout.strip() == "codex"
+    # A relative entry anchors to this process without losing the name,
+    # even though the child runs somewhere else entirely.
+    monkeypatch.setenv("PATH", "tools")
+    assert BackendProcesses().run(("codex",), input_text="", cwd=child).stdout.strip() == (
+        "codex"
+    )
+    argv0 = [
+        json.loads(line)[1]
+        for line in record.read_text().splitlines()
+        if json.loads(line)[0] == "argv0"
+    ]
+    assert [Path(name).name for name in argv0] == [
+        "git", "git", "git", "hg", "zstd", "zstd", "codex", "codex",
+    ]
+    assert argv0[2] == str(tools / "git")
+    assert argv0[-1] == str(Path.cwd() / "tools" / "codex")
+
+    # sl answers when hg is absent, which no shipped test said before,
+    # and it answers under its own name rather than the shim's.
+    record.unlink()
+    sl_tools = tmp_path / "sl-tools"
+    sl_tools.mkdir()
+    for name in ("git", "sl"):
+        (sl_tools / name).symlink_to(shim)
+    monkeypatch.setenv("PATH", str(sl_tools))
+    initialize_codex_workspace(child)
+    argv0 = [
+        json.loads(line)[1]
+        for line in record.read_text().splitlines()
+        if json.loads(line)[0] == "argv0"
+    ]
+    assert argv0 == [str(sl_tools / "git"), str(sl_tools / "sl")]

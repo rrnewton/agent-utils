@@ -80,17 +80,24 @@ strips one host variable still leaves the other, while one that strips
 everything loses the account and gets ``gh-team``'s refusal rather than a
 guess. The explicit and no-account routes add nothing.
 
-The resolver executes the file it judged. Candidates found on ``PATH`` or in
-a checkout come back as canonical absolute paths, resolved at resolution
-time, so a relative entry or a later directory change can't redirect the
-child. Empty ``PATH`` entries are skipped rather than treated as the current
-directory the way ``execvp`` treats them, which is why this isn't plain
-``PATH`` order: it's the first match in a nonempty entry. A relative entry
-resolves from this process's directory, never from a directory some caller
-later gives the child as its working directory, so one ``PATH`` names one set
-of programs for every call. A canonical target
+The resolver executes the file it judged. GitHub candidates found on
+``PATH`` or in a checkout come back as canonical absolute paths, resolved at
+resolution time, so a relative entry or a later directory change can't
+redirect the child. Empty ``PATH`` entries are skipped rather than treated
+as the current directory the way ``execvp`` treats them, which is why this
+isn't plain ``PATH`` order: it's the first match in a nonempty entry. A
+relative entry resolves from this process's directory, never from a
+directory some caller later gives the child as its working directory, so one
+``PATH`` names one set of programs for every call. A canonical target
 does change ``argv[0]`` from ``gh`` to, say, ``gh-team``, so the wrapper
-contract says a wrapper mustn't dispatch on its own name. A non-UTF-8
+contract says a wrapper mustn't dispatch on its own name. Only the GitHub
+judgement pays that price, though: :func:`program_on_path`, which the
+ordinary spawns beside this resolver use for ``git``, a shell, a decoder or
+a model backend, keeps the nonempty entry's file under the name that entry
+spells it by, because a version manager's ``codex`` or ``git`` is routinely
+a symlink to one dispatching binary and the name is the whole instruction.
+The search itself doesn't loosen with the answer, since an empty, relative
+or unset ``PATH`` names exactly what it named before. A non-UTF-8
 ``PATH`` entry or file name survives as the judged path, while a non-UTF-8
 account, host or override refuses rather than dropping the identity. A file
 swapped between the read and the exec remains possible; nothing here pins
@@ -219,7 +226,7 @@ class GhCommand:
                 "a GitHub command names no program, so nothing here can say what to "
                 "run; name an executable instead of an empty command"
             )
-        return [program_on_path(self.argv[0]), *self.argv[1:]]
+        return [_program_on_path(self.argv[0], canonical=True), *self.argv[1:]]
 
     def environment(self, base: Mapping[str, str] | None = None) -> dict[str, str]:
         """*base* (the process environment by default) with this command's pairs over it."""
@@ -803,6 +810,47 @@ def _on_path(program: str, env: Mapping[str, str]) -> Path | None:
     return None
 
 
+def _spelled_on_path(program: str, env: Mapping[str, str]) -> Path | None:
+    """The first executable *program* in a nonempty PATH entry, under its own name.
+
+    The search is :func:`_on_path`'s — empty entries skipped, a regular
+    file this user can execute, the first one winning — and only the
+    answer differs. A symlink stays a symlink, so a dispatching shim
+    still sees ``codex`` or ``git`` in ``argv[0]`` rather than the name
+    of the one binary every tool points at. Nothing is judged about the
+    file's contents here, which is why this reading can keep the name
+    where the GitHub judgement can't.
+
+    A relative entry is anchored to this process's directory before it
+    comes back, without resolving any symlink or folding a ``..`` away
+    by hand. Returning ``tools/git`` as it stands would let the child's
+    working directory choose the program after all, which is the hole
+    resolving in this process closed; the kernel still walks the
+    symlinks and the ``..`` itself, so anchoring names the same file the
+    entry named. An explicit ``.`` anchors the same way, because
+    somebody who wrote it chose this directory. The anchor is read only
+    once a relative candidate has been found, so a working directory
+    that went away still leaves an absolute entry free to answer.
+    """
+
+    for directory in env.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = Path(directory) / program
+        if not _executable(candidate):
+            continue
+        if candidate.is_absolute():
+            return candidate
+        try:
+            return Path.cwd() / candidate
+        except OSError:
+            # The directory this relative entry counted from is gone, so
+            # nothing here can name its file. A later entry may still
+            # answer, exactly as one holding no executable would.
+            continue
+    return None
+
+
 def _same_file(left: Path, right: Path) -> bool:
     """Whether two paths name one file, by device and inode.
 
@@ -822,19 +870,63 @@ def program_on_path(program: str, env: Mapping[str, str] | None = None) -> str:
     """*program* as a file to execute, never through an empty ``PATH`` entry.
 
     A name carrying a slash stands as spelled, since a spawn doesn't
-    search for it. A bare name resolves to the canonical first
-    executable in a nonempty entry, and a name no nonempty entry holds
-    refuses: handing the bare name to a spawn would let an empty entry
-    (or an unset ``PATH``'s system default) run the working
-    directory's file, which is how a planner ran ``./gh`` and ``./git``
-    while the resolver beside it refused to. Callers that spawn ``gh``,
-    ``git`` or a shell next to this resolver use the same reading.
+    search for it. A bare name resolves to the first executable in a
+    nonempty entry, under the name that entry spells it by, and a name
+    no nonempty entry holds refuses: handing the bare name to a spawn
+    would let an empty entry (or an unset ``PATH``'s system default)
+    run the working directory's file, which is how a planner ran
+    ``./gh`` and ``./git`` while the resolver beside it refused to.
+    The ordinary spawns next to this resolver — ``git`` stamps,
+    fetches and backends, workspace initializers, the ``zstd`` decoder,
+    model backends, and the planner's wrappers and shell — all use this
+    reading, and a program that one of them has already resolved to a
+    slash-carrying name passes through it unchanged.
+
+    Keeping the entry's name is what makes those spawns ordinary again.
+    A canonical target turned every symlink in a version manager's shim
+    directory into the one binary behind them, so ``codex``, ``git``,
+    ``hg`` and ``zstd`` all started under the shim's own name and a
+    dispatching shim ran the wrong tool or refused, on a ``PATH`` with
+    nothing empty, relative or unset about it. Only a GitHub command
+    still comes back canonical, because only there was a file judged
+    that the spawn then has to run.
 
     Resolution happens in this process, so a relative entry counts from
     this process's directory even when the child later runs somewhere
     else. The alternative would let ``PATH=tools`` name one ``gh`` and a
     different ``git`` inside whichever clone ``--git-dir`` happened to
     point at.
+
+    One limit comes with choosing the file before the spawn. The first
+    executable regular file wins whether or not the kernel can run it,
+    so a shebangless ``codex`` or one whose interpreter is missing
+    shadows a working ``codex`` behind it and the spawn answers with an
+    exec-format or missing-file error, where a bare ``execvp`` search
+    moved on to the next entry. Reading the head of the file wouldn't
+    close that honestly — an execute-only binary can't be read, a
+    ``binfmt_misc`` handler runs formats no header here would vouch for,
+    and a foreign ELF passes every field a cheap check asks about — and
+    retrying would mean every spawn seat learning to ask for the next
+    candidate after a failure that may equally have been a vanished
+    working directory. A directory, a non-executable file, a dangling
+    symlink or a fifo still yields to the next entry, as it always did.
+    """
+
+    return _program_on_path(program, env, canonical=False)
+
+
+def _program_on_path(
+    program: str, env: Mapping[str, str] | None = None, *, canonical: bool
+) -> str:
+    """*program* from a nonempty entry, canonical only for a GitHub command.
+
+    The GitHub seats in this module ask for the canonical target,
+    because the resolver judges that file — a wrapper's shape, a
+    hardlink to gh-paced, a script that might wrap it — and then has to
+    run the file it judged rather than a name that could be pointed
+    somewhere else in between. Everything else about the two readings
+    is one search, so an empty entry can't mean one thing for ``gh``
+    and another for the ``git`` beside it.
     """
 
     if not program:
@@ -844,7 +936,11 @@ def program_on_path(program: str, env: Mapping[str, str] | None = None) -> str:
     if "/" in program:
         return program
     environment = os.environ if env is None else env
-    resolved = _on_path(program, environment)
+    resolved = (
+        _on_path(program, environment)
+        if canonical
+        else _spelled_on_path(program, environment)
+    )
     if resolved is None:
         raise GhResolveError(
             f"{program} isn't in a nonempty PATH entry, so nothing here can name the "
@@ -865,7 +961,7 @@ def _real_gh(env: Mapping[str, str], paced: Path) -> str | None:
         # slash stands as spelled, missing included, so gh-paced's own
         # missing-gh refusal still answers for that one.
         try:
-            configured = program_on_path(configured, env)
+            configured = _program_on_path(configured, env, canonical=True)
         except GhResolveError as error:
             raise GhResolveError(f"{REAL_GH_VARIABLE}: {error}") from error
         # A configured file meets the same judgement a PATH candidate
@@ -931,7 +1027,7 @@ def resolve_gh(
         # search PATH again on their own terms, exactly as a wrapper
         # script's insides do.
         try:
-            command[0] = program_on_path(command[0], environment)
+            command[0] = _program_on_path(command[0], environment, canonical=True)
         except GhResolveError as error:
             raise GhResolveError(f"{OVERRIDE_VARIABLE}: {error}") from error
         return GhCommand(command)

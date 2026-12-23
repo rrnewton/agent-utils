@@ -15,15 +15,25 @@ Rust 1.85 or newer is required. Live collection also requires `git`, and it
 runs `gh` by default: this edition resolves no identity, reads no account or
 host at all, doesn't use the resolver and doesn't resolve gh-paced, so its `gh`
 and `git` get the nonempty-entry resolution below without the resolver's
-identity judgment, and a declared wrapper such as
-`gh-team` first in a nonempty `PATH` entry is what covers it, unless `--gh-cmd`
-names something else. The ambient variables still travel, which is how that
-wrapper validates the host itself. The bare programs this edition spawns
-resolve to the canonical first executable in a nonempty entry before the
-spawn, the gh or git behind a `--net-wrapper` and a bare `bash` included, so an
-empty entry can't run the working directory's `./gh` or `./git`; a name no
-nonempty entry holds refuses by name instead, an unset `PATH` counting as an
-empty one. Local git never meets the network wrapper. `net()` is the one place
+identity judgment, and a declared wrapper such as `gh-team` in a nonempty `PATH`
+entry before any other entry holding `gh` is what covers it, unless `--gh-cmd` names
+something else. The ambient variables still travel, which is how that wrapper
+validates the host itself. The bare programs this edition spawns still resolve to
+the canonical first executable in a nonempty entry before the spawn, the gh or git
+behind a `--net-wrapper`, a wrapper itself and a bare `bash` included, so an empty
+entry can't run the working directory's `./gh` or `./git`; a name no nonempty entry
+holds refuses by name instead, an unset `PATH` counting as an empty one.
+Canonicalizing has a price on an ordinary `PATH`, not only an empty, relative or
+unset one. A `gh`, `git`, wrapper or `bash` that's a symlink to a dispatching shim
+loses the name it dispatches on here, because the spawn gets the one binary behind
+the symlink, and a real shim then runs the wrong tool or refuses. Keeping an
+entry's file as spelled fixed that name at the other edition's generic spawns —
+its stamp, its host's wrapper and git, its inner git and its priority wrapper and
+`bash`, with only its gh-judgment seats still canonical — and nobody should read
+that fix as covering this edition. Choosing the file before the spawn also means the first executable regular
+file wins, so a copy the kernel can't run as spelled shadows a working one behind
+it, while a directory, a non-executable file, a dangling symlink, a loop or a fifo
+still yields. Local git never meets the network wrapper. `net()` is the one place
 that knows a host call carries one, resolving the inner program before it
 prepends the wrapper, while the spawn below it resolves only the first word it
 was handed and leaves subcommands, wrapper arguments and everything after them
@@ -50,21 +60,96 @@ list before any git fetch, and a fixture plan with an empty flag exits 0 because
 nothing calls gh. Whitespace isn't trimmed or split, so `" "` prints quickstart
 and refuses a live plan as a bare name only while no nonempty entry holds it; an
 executable literally named a space runs in both editions, because that's the
-bare-name reading working as designed rather than a hole in it. Help waits for
-the whole line in both editions now, so `plan --help --gh-cmd` refuses the
-missing value at exit 2 instead of printing help, and an unknown flag, an extra
-word and a value its type or choices refuse answer the same way in either order.
-The shapes still differ where they always did. The other edition accepts an
-explicitly empty value for every flag, so `plan --help --net-wrapper ""` prints
-help there where this edition refuses it while parsing, and this flat parser
-takes `--gh-cmd` at the top level or after `quickstart`, where the other
-edition's subcommands don't recognise it at all in those positions: it prints
-help for `plan --help --gh-cmd ""` and refuses `quickstart --gh-cmd ""` as an
-unrecognized flag whatever its value. `--version` is immediate in both, which
-means it answers before anything behind it is even read. A slash name stands as
-spelled wherever a caller can supply one, which this tool's own git isn't: both
-editions hardcode `"git"` for it. A missing `gh`
-stops collection at exit 2 and names the program; enrichment alone degrades, holding
+bare-name reading working as designed rather than a hole in it. A slash name
+stands as spelled wherever a caller can supply one, which this tool's own git
+isn't: both editions hardcode `"git"` for it.
+
+### Parser shapes
+
+This edition's parser is flat — every flag stands anywhere on the line, before or
+after any command, unrelated subcommand flags included — and every line here that
+prints help prints the same general help. The other edition's parser is
+subcommand-shaped and its help is per-subcommand, with a top-level help beside five
+different subcommand helps. Help waits for the whole line in both editions, and
+that's the shared part: a flag missing its value at the end of the line, an unknown
+flag nobody consumed as a value, an extra word and a value its type or choices
+refuse all exit 2 beside `--help` in either order. The examples below are where the
+shapes part company, and "help" means different text in the two editions throughout.
+
+`--version` answers before anything behind it is read only where the parser
+recognizes it at that position. This edition's flat parser meets it anywhere, while
+the other edition carries it at the top level alone, and this parser refuses an
+unknown word on sight where the other defers it, so the neighbours differ in both
+directions:
+
+| Spelling | This edition | The other edition |
+|---|---|---|
+| `--version`, `--version --bogus`, `--version plan` | version, 0 | version, 0 |
+| `--bogus --version` | unknown option, 2 | version, 0 |
+| `bogus --version` | unknown command, 2 | invalid choice, 2 |
+| `plan --version`, `quickstart --version`, `plan --help --version` | version, 0 | unrecognized, 2 |
+| `--version=foo` | version, 0 | 2 |
+| `--gh-cmd --version` | help, 0; `--version` is the value and no command stands there | version, 0 |
+| `plan --gh-cmd --version --repo o/r` | 2, because no nonempty `PATH` entry held an executable named `--version` | expected one argument, 2 |
+| `--help --version`, `--version --help` | version, 0 | version, 0 |
+| `--userguide --version`, either order | version, 0 | version, 0 |
+| `--help --userguide`, either order | guide, 0 | help, 0 |
+| `plan --help --userguide`, `quickstart --userguide`, `--userguide=foo` | guide, 0 | 2 |
+| `--userguide --bogus` | unknown option, 2 | unrecognized, 2 |
+| `--userguide plan` | guide, 0 | guide, 0 |
+
+The other edition's `--help --version` printed help before help learned to wait, so
+version winning there is a real flip from its earlier parser rather than old
+precedence surviving; its `--help plan` still prints the top help, which is the
+narrower claim that holds. `--userguide` against help splits the other way, since
+this edition's guide beats help in either order where help wins there, and a
+subcommand or an inline value keeps the other edition refusing `--userguide`
+outright.
+
+An explicitly empty value doesn't behave the same for every flag in either edition.
+Typed and choices flags exit 2 beside help in both, in both spellings where the flag
+takes them — `plan --freshness-max-behind ""` and `plan --freshness-max-behind=`,
+`plan --outage-min-prs ""`, `status --warn-threshold ""`, `graph --format ""` and
+`graph --format=`, `plan --conflict-detector ""` and `plan --priority-source ""`,
+each beside help — with this edition saying the flag requires a value and the other
+naming the type or choice. String flags split instead. `plan --help --gh-cmd ""`
+prints help in both editions, and an empty `--gh-cmd` refuses only at the first gh
+call, while `plan --help --repo ""`, `plan --help --net-wrapper ""` and `plan --help
+--gate-check ""` exit 2 here, whose parser lets `--gh-cmd` alone keep an empty
+value, and print help in the other edition.
+
+A flag-shaped next word isn't a missing value here, because this parser takes the
+next word as the value whatever it looks like. The other edition refuses an
+option-like spaced value, although an inline `=` value stands in both.
+
+| Spelling | This edition | The other edition |
+|---|---|---|
+| `plan --repo --help`, with a gh available | a live plan whose repo is `--help` | expected one argument, 2 |
+| `--help --gh-cmd --bogus`, `plan --help --gh-cmd --bogus` | help, 0; `--bogus` is the value | 2 |
+| `plan --gh-cmd --help --repo o/r` | a live plan; an executable literally named `--help` received the `pr list` line | 2 |
+| `plan --help --gh-cmd --help` | help, 0 | 2 |
+| `plan --gh-cmd=--help --help` | help, 0 | help, 0 |
+| `plan --format --help`, `plan --help --format --bogus` | unsupported format, 2 | expected one argument, 2 |
+| `plan --help --prs x`, `plan --help --prs=0` | help, 0 | help, 0 |
+| `plan --help --gate-check " "` | 2; the gate check must be non-empty | help, 0 |
+| `plan --help --gh-cmd` at the end of the line | 2 | 2 |
+
+The `--prs` and gate-check rows are hygiene worth knowing rather than a promise
+broken, since help only promises what a type or choices govern. `--prs` validates on
+a real run, where `x` and `0` exit 2 in both editions, and a whitespace gate check
+exits 2 on a real run in both too; this edition's validator just meets that one
+while parsing.
+
+This flat parser's other neighbours follow from the same shape, and `--gh-cmd` at
+the top level or after `quickstart` is only one example of it. `status --help
+--batch`, `graph --help --warn-threshold 3`, `--help=foo`, `plan --help=foo` and
+`--batch=foo` all print help here — a boolean flag ignores its inline value — and
+exit 2 in the other edition, whose subcommands don't recognize those flags or
+spellings in those positions. `-hh` goes the other way: the other edition bundles
+the repeated short flag and prints help at 0, while this one refuses `-hh` as an
+unknown option at 2.
+
+A missing `gh` stops collection at exit 2 and names the program; enrichment alone degrades, holding
 the pull request as review-evidence-unavailable, if `gh` stops resolving or vanishes
 after the list, which isn't the same claim. Its git spawns drop the four GitHub token
 variables all the same, so an ambient token can't reach a credential helper,
@@ -73,7 +158,7 @@ while the account and host stay ambient and a wrapper helper keeps working. For 
 
 ```toml
 [dependencies]
-pr-landing-planner = "0.9"
+pr-landing-planner = "0.10"
 ```
 
 The crate exports `FakeHost`, `GitHubHost`, the `VcsHost` trait, collection
@@ -133,7 +218,7 @@ Common collection flags include:
 | `--conflict-detector merge-tree` | Exact merge conflict detection; the default. |
 | `--conflict-detector file-overlap` | Faster conservative fallback. |
 | `--net-wrapper PREFIX` | Optional command prefix for gh, the git fetch and the priority command. Local git never meets it, and the wrapper's own arguments stay verbatim. |
-| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. The whole value is one program name and isn't split, a bare one still has to resolve in a nonempty `PATH` entry, and an explicitly empty value refuses at the first gh call rather than selecting another command, so help and a fixture plan still answer where the parser accepts the flag, while help waits for the whole line, so a missing value refuses at exit 2 even beside `--help`, in either order, as an unknown flag, an extra word and a value its type or choices refuse do. Whitespace isn't trimmed or split, so an executable literally named a space runs while a nonempty entry holds it. `--version` is immediate in both editions. The edition section above gives the parser-shape differences that remain. It bypasses the default GitHub command selection and identity, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment, although the ambient variables still travel. |
+| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. The whole value is one program name and isn't split, a bare one still has to resolve in a nonempty `PATH` entry, and an explicitly empty value refuses at the first gh call rather than selecting another command, so help and a fixture plan still answer where the parser accepts the flag, while help waits for the whole line, so a value missing at the end of the line refuses at exit 2 even beside `--help`, as an unknown flag nobody consumed as a value, an extra word and a value its type or choices refuse do. Whether a flag-shaped next word counts as a value depends on the edition's parser shape, though. Whitespace isn't trimmed or split, so an executable literally named a space runs while a nonempty entry holds it. `--version` is immediate only where a parser recognizes it, and "Parser shapes" in the installation section gives the exact spellings and exits. It bypasses the default GitHub command selection and identity, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment, although the ambient variables still travel. |
 
 Content-identity checks fail closed if the fetched head differs from host
 metadata or caller evidence names a different fetched head. A recorded base
@@ -380,8 +465,15 @@ go to standard error so standard output remains pure.
 | `status` | Show per-PR CI and label health. |
 | `quickstart` | Print an introduction or emit a demo fixture. |
 
-All commands support `--help`; the top level supports `--version` and
-`--userguide`.
+All commands support `--help`, and help waits for the whole line in both editions: a
+flag missing its value at the end of the line, an unknown flag nobody consumed as a
+value, an extra word and a value its type or choices refuse all exit 2 beside
+`--help` in either order. What help prints, and where `--version` and `--userguide`
+stand, depends on the edition's parser shape. `--version` is immediate only where a
+parser recognizes it, an explicitly empty value doesn't behave the same for every
+flag, and a flag-shaped next word isn't a missing value in every parser, so "Parser
+shapes" in the installation section gives the exact spellings and exits for this
+edition beside the other one rather than smoothing them into one claim.
 
 ## Safety model
 

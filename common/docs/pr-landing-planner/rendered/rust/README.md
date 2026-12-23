@@ -22,14 +22,15 @@ cargo install pr-landing-planner
 
 Rust 1.85 or newer is required. Live collection runs `gh` by default, resolved
 from a nonempty `PATH` entry or refused by name, since this edition resolves no
-identity and reads no account or host; a wrapper first in a nonempty entry is
-what covers it.
+identity and reads no account or host; a wrapper in a nonempty entry before
+any other entry holding `gh` is what covers it. Its host resolver still
+canonicalizes, so a dispatching shim there loses the name it dispatches on.
 
 Add the crate as a dependency when planning belongs inside an application:
 
 ```toml
 [dependencies]
-pr-landing-planner = "0.9"
+pr-landing-planner = "0.10"
 ```
 
 ## Rust API

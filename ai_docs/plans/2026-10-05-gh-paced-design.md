@@ -129,7 +129,7 @@ nonempty entry or refuses by name. Only the first word is anyone's to resolve,
 so `env FOO=1 gh`, a `bash -c` command and a caller's own wrapper still search
 `PATH` on their own terms. Python dagrun's git backend still spawned bare git
 in that round, and a `./git` the fetched checkout planted ran for the add, commit
-and push behind an empty entry; it resolves git in the parent process now, as Python dagrun's stamps and every Python spawn wrkviz makes itself do in 0.10.0, while Rust dagrun's perf-row git, other tools' bare spawns and dagrun outside sync and those stamps mean the empty-entry claim still isn't tree-wide, as the resolver paragraphs below spell out. The real gh meets one judgment in gh-paced itself, since `gh-team`
+and push behind an empty entry; it resolves git in the parent process now, as Python dagrun's stamps and every Python spawn wrkviz makes itself do in 0.10.0 — canonically in that round, so a dispatching shim on an ordinary `PATH` lost its name until 0.11.0 kept Python's generic file as spelled — while Rust dagrun's perf-row git, other tools' bare spawns and dagrun outside sync and those stamps mean the empty-entry claim still isn't tree-wide, as the resolver paragraphs below spell out. The real gh meets one judgment in gh-paced itself, since `gh-team`
 and the printed wrappers exec it with `--real-gh` and a direct caller arrives
 there too; the scripts needed no second copy, and a fake that merely mentions
 gh-paced in a comment now refuses as the real gh. That round scanned only a readable
@@ -160,8 +160,8 @@ tabs and quotes off first. Bytes that start like JSON and don't parse refuse as
 uninspectable in the credential check and the content guard alike, since depth, NDJSON,
 trailing text, a mark, invalid UTF-8 and `1e999` had all read as clean text beside the
 token or the escaped string they carried; `{owner}/{repo}` stays prose. A long
-integer didn't run, whatever this plan first said: every number is judged against the finite `f64` range, so most integers inside that range stand exactly as written and an out-of-range one refuses beside `1e999`, and the shipped test asserted exactly that. The edge is the parser's range rather than the mathematical one — `17976931348623156 * 10^292` runs, while `17976931348623157 * 10^292` and `f64::MAX` written out as an integer refuse — and a lone `1e999` still ran until 0.10.0. What stands in a field value decides the reading, so each line answers for
-the assignment it opens with, XML counts however it's printed, and a GraphQL document reads as code with its aliases, variable uses, comments and body sentences intact, although a variable default feeding a credential argument through a short name still ran until 0.10.0 tracked which variables feed one. The
+integer didn't run, whatever this plan first said: every number is judged against the finite `f64` range, so most integers inside that range stand exactly as written and an out-of-range one refuses beside `1e999`, and the shipped test asserted exactly that. The edge is the parser's range rather than the mathematical one — `17976931348623156 * 10^292` runs, while `17976931348623157 * 10^292` and `f64::MAX` written out as an integer refuse where serde read them, although a new reader in 0.10.0 quietly let that sliver run alone, in `[…] tail` and in `[x,…]` until 0.11.0 made it answer the same everywhere — and a lone `1e999` still ran until 0.10.0. What stands in a field value decides the reading, so each line answers for
+the assignment it opens with, XML counts however it's printed, and a GraphQL document reads as code with its aliases, variable uses, comments and body sentences intact, although a variable default feeding a credential argument through a short name still ran until 0.10.0 tracked which variables feed one, and that tracker still matched a fragment use against every operation and let the invalid two-hop `$y:String=$x` travel until 0.11.0 scoped fragments to the operations that spread them. The
 prose exemption covers sentences alone, which leaves an unquoted passphrase of plain
 words and a secret in a comment as stated limits, and a Markdown code block's `TOKEN=…`
 refuses. The key grammar spells out only the benign side: a `key`, `code`, `phrase` or
@@ -212,7 +212,9 @@ the kernel answers `ENOEXEC`, gh-paced's pre-exec spawn retries the file through
 `/bin/sh`, and the script runs under whatever account it names. It belongs with
 the hostile-configuration limits beside a pacer copy and a symlink alias, not
 with the accidental wrappers the scan stops. Python dagrun's git backend resolves
-git in the parent to the canonical first executable in a nonempty entry and
+git in the parent to the first executable in a nonempty entry — the canonical
+file in that round, and the file as spelled since 0.11.0, so a dispatching
+shim keeps the name it dispatches on — and
 refuses by name, a relative entry counting from the parent's directory, while
 Rust dagrun and the Rust planner don't use the resolver and get nonempty-entry
 resolution without the identity judgment. An empty `--gh-cmd` refuses at the
@@ -250,7 +252,16 @@ at nine levels (4,173 bytes) and refuses for its size at ten (8,276), and the
 smallest chain there is, `[]` in arrays, runs at eleven (4,118) and is too big
 at twelve (8,216). An unmarked wide spelling whose first unit isn't ASCII or a
 non-breaking space isn't recognised as a document, although the guard still
-decodes escapes where the units behind the first carry the pattern.
+decodes escapes where the units behind the first carry the pattern. The review
+of that round showed the furniture sentence wasn't true as written, though:
+`[] # no labels came back` and `# Title\n[1]` refused although no furniture
+stood in them, a quoted Actions flow step refused because the shape reader
+claimed values that were all quoted or numeric, `[{] 1e999]` travelled, a
+bracketed number in a JSON string refused, the integer sliver depended on the
+route, and two wide units hid a payload in all four encodings, marked
+included. The next round below changes those readers and names the indented
+code block, the unmarked pattern and the escaped stringified credential under
+a heading or a fence.
 
 Mapping furniture is structure rather than characters in the same round. A bare
 brace meets GraphQL's own grammar, so an email, a nested `labels:` mapping, an
@@ -274,7 +285,17 @@ benign. Shaped placeholders and a value behind a pending quote don't excuse a
 literal, the environment sweep takes paths and hooks in either number, and the
 strict scans' 1,024-byte bound, `_method=expired DELETE`, a shaped XML `id=`, a
 token alone in an array, a GraphQL comment and a token in a body file stay named
-limits rather than implied away.
+limits rather than implied away. Much of that paragraph described what the
+round meant to do. A comma inside a comment invented the next field and leaked
+the shaped value into the audit, the trailing reader stopped at 2,048 bytes
+and the scrubber at 8,192, a fragment use matched every operation, the alias
+price was wider than its exact sentence (`{a: b c}`), a JSON `id-token`
+stopped at its newline, a status in an unclosed quote cancelled the pending
+key, glued owners and indexes and a Digest descriptive pair sheltered values,
+plural `PLUGINS_DIR` and `CA_BUNDLES` stayed in the child, and the guide's own
+`basic checks` refused in a field; `_method` also needed its route, and a bare
+shaped comment remained in a searched audit unnamed. The next round fixes the
+joins rather than lengthening a list again.
 
 Every Python spawn wrkviz makes itself resolves its first word through the same
 nonempty-entry reading now — the version stamp, the workspace initializers, the
@@ -305,7 +326,131 @@ takes gh-paced 0.10.0, dagrun 0.32.0, the planner 0.9.0 and wrkviz 0.8.0, all
 minors below 1.0, because wrkviz's production behaviour changes — an empty,
 relative or unset `PATH` names a different program, or none, for its stamp,
 initializers, zstd and backends — and nothing else about wrkviz moved apart from
-the version string itself.
+the version string itself. The last two sentences overshot in particular.
+Canonicalizing a generic spawn broke a shim-style symlink on an ordinary
+absolute `PATH`, so the break wasn't the empty, relative or unset shapes, a
+shebangless first candidate shadowed a working backend unnamed, Python didn't
+accept an explicitly empty value for every flag, `--version` was immediate
+only where a parser recognizes it, a flag-shaped value wasn't missing in Rust,
+ordinary top-level help moved by its version line, and “nothing else about
+wrkviz moved” excepted both Python's behaviour change and every Rust binary's
+rewritten `--userguide`.
+
+The review of 0.10.0 reran every exact case from the round before it and
+watched them all answer the safe way, and the core moves were real: escapes
+decoded wherever they stood, both quadratics were gone, the spawn audit was
+clean, and no hostile pricing neighbour read cheap. Several readers still
+decided from the first segment, line, component or operation they saw, though,
+and two of them let punctuation do work that meaning should do. A comma in a
+comment isn't a field, and a qualifier in a search string doesn't carry the
+filename in front of it. The 0.11.0 round therefore fixes joins rather than
+lists, and refusals move both ways in it. A comment doesn't turn a plain
+container into a document in any marker or position, so `[] # no labels came
+back`, `[1] /* unterminated` and `# Title\n[1]` run, while furniture, NDJSON
+and a scalar second document refuse either way round and escapes, numbers and
+stringified levels inside a plain container answer through their own guards;
+credential entry points ask for the parsed container beside that, since an
+escaped key inside a string leaves the assignment reader nothing to find. A
+loose container with no furniture and a quoted reference standing whole as a
+mapping value reads as config through the credential check's own reference
+reader, which is the whole of the loosening. An array, a complex expression, a
+credential-named container, furniture beside the reference and clean flow
+without one keep refusing on api routes, `Log: {"a":1,} was in the middle.`
+keeps paying the furniture price wherever it stands, and a Python traceback
+runs again. An indented code block refuses where a fence runs, because four
+spaces are JSON spacing on every route. Numbers answer the same everywhere,
+mismatched brackets and the integer sliver included, with an out-of-range
+number behind a mismatched container and the strings of a plain container
+closing into prose as wider refusals than the tip made. A bracketed number in a
+JSON string refuses, marked wide text decodes whole while unmarked bytes keep
+their pattern and two nonfitting units still hide a payload, and an escaped
+stringified credential under a heading or inside a fence still travels although
+the plain object there refuses.
+
+One per-line index carries the credential joins. It reads each text once for
+its shaped atoms, its comment spans and the assignments a separator introduces,
+so the 2,048-byte trailing caps and the scrubber's 8,192-byte pending cap are
+gone and a comment hasn't introduced a field in any marker, in the call and in
+the audit alike. Integration found the join neither slice could see on its own:
+a trailing comment after a flow mapping belonged to nobody, because a real
+later field rightly ends the token's segment, so every trailing question also
+asks what a comment opening on the value's own line holds and a pending key or
+a clean scheme value watches across a block comment it left open. Line breaks
+are indexed too, since scanning the suffix behind each value would have brought
+back the square the index exists to remove. The prices stay named beside the
+fix. `NOTE: "# abc123456"` beside a token in a flow refuses because the comment
+reader doesn't know quotes, a comment after a named field ended the wait isn't
+the credential line's comment and still travels, a spaced `;` reads as an INI
+comment, and a shaped word under its own later name outside a comment runs with
+the audit keeping it. The strict endpoint bound is the one bound left and counts
+its 1,024 bytes from the first byte that isn't spacing; a search never refuses
+a credential, and a bare shaped comment remains in a searched audit. A JSON
+`id-token` reads its whole string, an unclosed quote stays open whatever it
+opened with, glued owners and indexes answer, and plural code directories and
+CA bundles leave the child. `code_signing2` refuses with its kin, and
+`signing_department` shows that whole ordinary words means the reader's word
+list. A fragment belongs only to the operations that spread it, transitive
+spreads and cycles included, the invalid two-hop default is fixed rather than
+named, and the alias price covers `{a: b c}`. Capitalisation draws the scheme
+line, so `basic checks` runs while a lowercase scheme's plain word travels as
+the price, and a Digest descriptive pair answers for a shaped value in any
+order although the realm alone still doesn't.
+
+Pricing and performance are recorded with the classification paragraphs below,
+since that's where their readers belong, and the short version is that an
+assignment in a body string carries its contiguous name rather than the
+sentence in front of it. The filename search runs paginated and slurped at the
+default budgets, `query. x=1` reads where `query .x=1` writes, `query.py:12`
+and a 200-deep input keep writing, the endpoint didn't loosen, an empty
+override header asks for nothing, `_method` needs its route matrix, and an
+admin refusal names `api.example.com,com` together. The work counter includes
+the index build and its queries inside a bound nobody raised, and a
+`git-credential` argument costs four classifications with a snapshot and three
+without one where a local call costs one. Python's generic resolver keeps the
+entry's file as spelled in the same round, anchoring a relative entry to the
+parent's directory without resolving symlinks or folding `..`, while the gh
+judgment asks for the canonical file explicitly and still runs what it judged.
+Rust dagrun's sync resolver and the Rust planner's host resolver still
+canonicalize, so their git, gh and unzip still lose a shim's name, and a
+shebangless first candidate still shadows a working copy because the first
+executable regular file wins whether the kernel can run it. The planner's
+parser didn't change: only its wording did, and `--version` is immediate only
+where a parser recognizes it, typed empty values exit 2 in both editions, a
+flag-shaped value isn't missing in Rust, ordinary help moved by its version
+line, `--help --version` flipped in Python, and the flat parser, `--userguide`
+against help and ungoverned values are named by their shape. This round takes
+gh-paced 0.11.0, dagrun 0.33.0, the planner 0.10.0 and wrkviz 0.9.0, all minors
+below 1.0. Gh-paced's is plain, because refusals moved both ways; the other
+three earn theirs because Python's spelled resolver changes which tool a
+dispatching shim runs. Rust production behaviour didn't move apart from the
+version strings and the embedded guides, so `--userguide` changes in each.
+
+Verification of that round was hermetic and fake-only, with recorder fakes,
+synthetic values, a fake HOME, no gh on `PATH`, no gh configuration or
+credentials and no network, and Cargo locked and offline. Gh-paced passed 257
+library, 129 cli, 9 conformance, 11 gh-team and 32 replay tests, the planner
+and wrkviz libraries passed 71 and 48, and dagrun's `sync::` filter passed 6
+with 546 filtered out. Nine Python files passed 238 tests under a hostile
+ambient account, `test_timeline_codex_workspace.py` included this time, since
+the earlier eight-file count left out the file carrying the wrkviz spawn tests.
+Formatting, clippy with denied warnings across the four packages and all
+targets, and strict mypy on the eleven touched Python files were clean. The
+document checks were clean too, with 4c1bbc66, the commit this round sits on,
+as their check base: embedded guides, editions, documented defaults, site,
+confidential and client names, issue numbers, issue parse against the pinned
+minibeads, and tool versions, self-tests included where a check has one, and
+rerunning the renderer refreshed 0 files. The standalone spot checks ran
+offline this time. The Rust dagrun job and planner job passed, and the Python
+package check passed for dagrun, the planner and wrkviz, since pip 25.0.1 is
+present in the site-packages that supply pytest and mypy and the script
+disables the index itself; the full standalone subset still didn't run. Snapshot, state and runner together passed 30 of 30 at 16 threads
+and the sweep repeated 15 times beside the filename search, although the mutex
+is the proof rather than the repetitions, as the guard inventory in round 3
+says. Full validate and the farm haven't run. Front-end acceptance stays
+inference: whether GitHub or a front end would honour JSON5, wide bytes, a
+matrix parameter or a colon assignment isn't something a fake can confirm, and
+the observations cover what the fake received, the exit, the cost, the timing
+and the audit record.
 
 The endpoint's two readings and the priced scan's per-command inventory are
 below, since they belong to classification rather than identity. The identity rounds were checked
@@ -400,16 +545,16 @@ now — endpoint parameters, fields and typed files, and a key at any depth of a
 input — because gh moves fields into the URL for a read and `Query=mutation{y}`
 had written in a URL while reading in a field. Neighbouring pieces spell the word
 between them, so quoted, spaced, dotted and bracketed spellings are one question
-rather than a list, while ordinary directives such as `query{x@include(if:true)}` still read at cost one. A body string isn't a parameter list, which that round hadn't yet said: valueless names there are skipped in every shape while assignments still contribute their tails, so a search variable ending in the word "query" reads in either word order and the paginated spelling runs at the default budgets instead of exiting 75. Assignments in a body string still price — `x=query=mutation{y}`, its spaced and percent-escaped spellings, `q=query: mutation mentioned`, `q=slow query a=mutation`, and nested `query.x=1` or `nested[query]=1` all write — and an empty real key stays uninspectable. The endpoint didn't loosen beside it, since `graphql?query=query{x}&q=slow+query` and a URL document holding `search(query:"slow query")` still write for their valueless query while JSON variables in the URL read; the documented spelling is the field or the input. A wide segment that doesn't end in the word can't vouch either, so benign `graphql;query{x}=query{y}` and `graphql;query x=query{y}` write where their field spellings read, a narrow query assignment in the text does vouch (`z={query:1}`), a mutation in front of a snippet's colon reads as data beside a benign query while one behind it writes, and `z=query.x{a:b}` writes either way. That
+rather than a list, while ordinary directives such as `query{x@include(if:true)}` still read at cost one. A body string isn't a parameter list, which that round hadn't yet said: valueless names there are skipped in every shape while assignments still contribute their tails, so a search variable ending in the word "query" reads in either word order and the paginated spelling runs at the default budgets instead of exiting 75. Assignments in a body string still price — `x=query=mutation{y}`, its spaced and percent-escaped spellings, `q=query: mutation mentioned`, `q=slow query a=mutation`, and nested `query.x=1` or `nested[query]=1` all write — and an empty real key stays uninspectable. The endpoint didn't loosen beside it, since `graphql?query=query{x}&q=slow+query` and a URL document holding `search(query:"slow query")` still write for their valueless query while JSON variables in the URL read; the documented spelling is the field or the input. A wide segment that doesn't end in the word can't vouch either, so benign `graphql;query{x}=query{y}` and `graphql;query x=query{y}` write where their field spellings read, a narrow query assignment in the text does vouch (`z={query:1}`), a mutation in front of a snippet's colon reads as data beside a benign query while one behind it writes, and `z=query.x{a:b}` writes either way. That route split was narrower than this paragraph first said, since anything with an assignment behind it still went through the endpoint's wide reading: `q=query.py is:issue` wrote on all twelve routes tried and exited 75 paginated at the default budgets, and `q=query is:issue mutation` wrote as a mutation. Since 0.11.0 an assignment in a body string carries only its contiguous name, extended across whitespace only inside a name (`qu ery=`, `query [x]=`, `query .x=1`), while a space after the joining punctuation is a sentence (`query. x=1` reads), the glued value answers where the word stands before an unrelated assignment (`slow query a=mutation` writes, `query is:issue mutation` reads), and `query.py:12` and a 200-deep input keep writing beside an endpoint that didn't loosen at all. An empty override header asks for nothing in that round too, and `_method` gets its route matrix: the expired spelling travels only in data, while the empty-string comment spelling also travels in raw input and a note header and refuses only where a real key carries it. That
 agreement isn't total, and the exceptions are named: `graphql;qu{ery}=mutation`
 reads while the field writes, because a brace ends the wide name so directives
 keep reading, and a valueless `graphql;query x;` reads because the segment
 doesn't end in the word. A query-shaped key in the variables writes, the raw
 `--input` text isn't a document of its own any more, and an unreadable name at the
 top of an input writes while `{"é":1}` inside the variables stays data. Colon
-assignments and control characters behind a slash joined the superset, charging a label like `priority:high` as a field a restricted entry lists. Digits count as a port only where a path follows them, so `hooks;private:1` assigns where digits ending the text used to admit it under an entry naming `name` alone. Colon shapes that look like authorities still pass — `?private:1/x`, `?private://true`, `query:1/mutation{x}` and `query://mutation{x}`, with an empty `;:x` unread because `::1` has to keep running — while a host and port with no path, a one-slash scheme and a bare `T00:00` now name fields a restricted entry must list, and a fuller IPv6 literal's inner pieces can still name a field. A valueless
+assignments and control characters behind a slash joined the superset, charging a label like `priority:high` as a field a restricted entry lists. Digits count as a port only where a path follows them, so `hooks;private:1` assigns where digits ending the text used to admit it under an entry naming `name` alone. Colon shapes that look like authorities still pass — `?private:1/x`, `?private://true`, `query:1/mutation{x}` and `query://mutation{x}`, with an empty `;:x` unread because `::1` has to keep running — while a host and port with no path, a one-slash scheme and a bare `T00:00` now name fields a restricted entry must list, and a fuller IPv6 literal's inner pieces can still name a field. The host example needed its second name joined to it, because each endpoint name stands whole and under its last dotted piece, so `?name=api.example.com:8443` needs `api.example.com` and `com` alike; the refusal now names every name the entry would need rather than the first. A valueless
 `query` in the middle of a URL document prices an uninspectable write, in a string
-as much as in the selection set, while the same name at the end reads and the field document spelling reads anywhere. The scan stores ranges into text that stands once rather than copying everything behind every `=`, reads each endpoint once in one classification, and judges overlapping suffixes together. An ordinary call classifies twice rather than three times, and an expanded alias does too, because the pre-snapshot and snapshot readings both stay and guard and audit scrubbing sit beside them, while a line carrying `git-credential` as its own argument still pays the early checks; so "read once" describes one classification, and a 118 KB `a[` endpoint is still linear with a large constant in the scrubber. The two body scans beside the endpoint scan weren't linear at first either — 160k braces took 15.2s and a 289 KB long line 4.81s in release — and they're linear now beside a third square the neighbours exposed, with the shipped work test asserting examined bytes rather than a clock. The named 120 KB case went from about 11
+as much as in the selection set, while the same name at the end reads and the field document spelling reads anywhere. The scan stores ranges into text that stands once rather than copying everything behind every `=`, reads each endpoint once in one classification, and judges overlapping suffixes together. An ordinary call classifies twice rather than three times, and an expanded alias does too, because the pre-snapshot and snapshot readings both stay and guard and audit scrubbing sit beside them, while a line carrying `git-credential` as its own argument still pays the early checks; so "read once" describes one classification, and a 118 KB `a[` endpoint is still linear with a large constant in the scrubber. The two body scans beside the endpoint scan weren't linear at first either — 160k braces took 15.2s and a 289 KB long line 4.81s in release — and they're linear now beside a third square the neighbours exposed, with the shipped work test asserting examined bytes rather than a clock. The counter didn't count the trailing check in that round, though, so each five-byte `${x:?` opening paid for a 2,048-byte segment and the body took 2.245s at 100 KB and 20.712s at 950 KB; 0.11.0's per-line index stands inside the counter at 5.20 examined bytes per byte, inside the shipped six-times bound nobody raised. Classification also gets its exact count there: twice only where a call reaches its snapshot, once for a local call or a refused alias, and two early checks more where `git-credential` stands as its own argument, which makes four with a snapshot and three without one, store and erase included. The named 120 KB case went from about 11
 seconds and 6,874 MB in release to 13 ms at 8 MB on a hot machine, and doubling
 the input doubles the time. Matrix cases are linear rather than fast, since a
 long path costs the scrubber about half a second where the same text behind a `?`
@@ -1032,6 +1177,40 @@ reaped and by the three tests that observe a release: the sweep test,
 `snapshot::copies_replace_the_paths_and_vanish_on_drop`. No assertion changed.
 With the fix: 0 failures in 30 parallel runs. Production needs no change: a
 directory kept because of such a transient holder is removed by a later sweep.
+
+That inventory was accurate when it landed, and the runner tests arrived
+beside it without joining it, which is why the same mechanism came back as a
+measured race rather than load. A mutex only serializes the tests that hold
+it, so the guard protected the snapshot tests against each other and against
+state, and not against the descendant and drainer tests spawning `/bin/sh`
+children, which are the spawns most likely to be mid-fork. Snapshot, state and
+those runner tests together at 16 threads failed
+`copies_replace_the_paths_and_vanish_on_drop` 2 times in 15, while the snapshot
+tests alone passed 15 of 15; a full run also failed
+`sweep_removes_only_abandoned_snapshot_directories`, because both assertions
+are one fork descriptor copy wearing two shapes and neither release probe
+waits on the condition. The wider audit in 0.11.0 found more than the two named
+runner spawners, in both directions. The descendant and drainer tests hold
+`child_guard` throughout now, as does the capture that claims not to spawn,
+since its marker should report a regression rather than a lock test flaking
+first. Two observers weren't covered either: a failed snapshot's drop probes
+the lock it just released, with both error cases naming one directory, and
+state recovery probes the dead lease the corrupt-state test dropped and could
+restore it as a second running write. The descent test takes it too under the
+contract's literal wording, and nothing else in the library reaches a spawn,
+because the editor guard, the wrapper and the interactive runner have no
+library tests. Integration threads matter in the same way, but only one test
+needed work there. Replay forks nothing and conformance and gh-team hold no
+lock in the test process, while the cli sweep was the one one-shot observer, so
+it waits for the released lock to read free under a shared probe before asking
+a call to sweep, since the guard isn't reachable there and guarding every spawn
+would serialize the file; account-lock tests need nothing, because gh-paced
+polls those itself. Snapshot, state and runner together at 16 threads passed
+30 of 30 after the fix, and the integrated run repeated the sweep beside the
+filename search 15 times at 16 threads without a failure. The mutex is the
+proof rather than the repetitions, though, since a race that failed 2 in 15
+can't be proved gone by counting clean runs. Production still isn't affected,
+because a later sweep takes the directory.
 
 Known gaps from round 3, not fixed, all listed in the user guide's
 Limitations. Line numbers refer to `670eed40`.
@@ -2009,7 +2188,9 @@ The follow-up commit after round 3 removes or loosens no assertion. It adds
 assertions to five existing tests (help detection, grouped shorthands,
 pagination and limit costs, watch loops, alias inspection), adds one test
 (`limit_values_are_read_as_gh_reads_them`), and makes five tests take
-`state::child_guard` (see round 3).
+`state::child_guard` (see round 3, where the inventory now also carries the
+runner spawners and observers that arrived beside those five and joined the
+guard in 0.11.0).
 
 ## Open items
 

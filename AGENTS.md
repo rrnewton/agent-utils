@@ -86,62 +86,112 @@ included where gh honours a pre-set value, and the environment sweep keeps
 `FOO_PATH` goes; local calls need no login, so `--version` and help still answer
 on a machine where nothing is signed in, with the caller's token variables
 dropped all the same, although a credential request still gets judged whole, so
-storing a password through git can't run there, and neither can a credential
-standing where data stands on an api route — a field, a field file or input, a
-config line, canonical YAML flow, a GraphQL argument or a default feeding one,
-or a shaped word in a trailing comment beside a credential key. Issue and
-pull-request body files meet only the content guard beside that check, and plain
-words in prose still carry what somebody typed into a sentence, since a shaped
-word beside a key and an escaped run are separate questions. A credential in a
-GraphQL comment travels too, in both spellings, since the bytes go to the server
-whatever the pricing says, and so does an unquoted passphrase of plain words on
-one line, a token alone in an array and a plain word in a comment or under a
-status; don't put a secret in any of those places and expect the pacer to have
-stopped it. Ordinary prose doesn't pay for the JSON check in the way it briefly
-did, either: punctuation inside a bracket isn't document furniture, so a log
-date opening an issue body runs, while `{"a":1} is what came back` still pays
-the stated price and an escaped run decodes wherever it stands. A search string
-belongs in a field or an input, since a body string isn't a parameter list and
-the paginated variable reads in either word order, where a valueless `query` on
-the endpoint still writes. A tool an agent invokes can still get there another
-way, though. Rust dagrun's sync backends and the Rust planner's default resolve
-the bare programs on those routes to the canonical first executable in a
-nonempty `PATH` entry or refuse by name, reading no account or host of their
-own, because neither uses the resolver: their `gh`, `git` and `unzip` get the
-nonempty-entry resolution without the identity judgment. Python dagrun's git
-backend resolves git in the parent process the same way now, so a `./git` the
-fetched checkout planted can't answer behind an empty entry and a relative entry
-counts from the parent's directory, while every Python *GitHub* transport —
-dagrun's artifacts backend, the planner's host and wrkviz's metadata transport —
-judges its `GhCommand` again at the spawn seat. The other Python spawns in this
-area carry no `GhCommand`, although carrying none no longer means spawning bare.
-Every Python spawn wrkviz makes itself resolves its first word through the same
-nonempty-entry reading — the version stamp, the workspace initializers, the zstd
-decoder and the model backends, whose defaults are bare `codex`, `claude` and
-`muse` — and only the browser opener isn't wrkviz's to resolve, since the
-standard library's `webbrowser` picks that program from `$BROWSER` or its own
-search. Rust wrkviz didn't move with it: its stamp is compiled in, but it still
-spawns bare `zstd`, `xdg-open` and `kill`, runs its backends and `git init` as
-spelled, and finds hg or sl with a `which` that reads an empty entry as the
-working directory. Python dagrun's git stamps resolve the same way its git
-backend does. Rust dagrun didn't move with that either, since its version stamps
-are compiled in while the git that labels a perf row still spawns bare. Python
+storing a password through git can't run there. What api data can still carry
+belongs before the credential claim, because some of it stands in fields too. A
+credential in a GraphQL comment travels, in both spellings, and so do an unquoted
+passphrase of plain words on one line, a token alone in an array, a plain word in a
+comment or under a status, a shaped XML `id=`, a bare comment with no key beside it
+— a bare shaped comment also remains in a searched audit in full — and a plain value
+after an unlisted wrapper. `_method=expired DELETE` travels only in data, and its
+empty-quoted comment spelling in data, raw input and a note header, since `DELETE`
+isn't shaped like a credential. The strict scans read an endpoint value's first line
+only 1,024 bytes from its first byte that isn't spacing, so a shaped word farther
+behind an empty or status opening still travels in an endpoint; config lines and the
+scrubber read the line whole, and that bound belongs to endpoints only. A lowercase
+scheme carrying a plain word in a field travels too, although a shaped or base64
+value behind it and a capitalised scheme however plain refuse. An escaped
+stringified credential under a heading or inside a fence travels in its escaped
+spelling, where the plain object there refuses, and a comment on a later line after
+a named field ended the credential key's wait isn't that key's comment, so its
+shaped word travels. A Digest realm alone still doesn't answer, however it's
+spelled. A search never refuses a credential, either: the query travels, and what
+the audit keeps is the separate question the bare-comment limit above answers. Don't
+put a secret in any of those places and expect the pacer to have stopped it.
+
+Outside those named places, the honest claim is narrower than this paragraph first
+made it. A credential standing where api data stands in a place the reader knows — a
+field, a field file or input, a JSON key, a config line, an XML element, a GraphQL
+argument or a default that actually feeds one, or a shaped word in a trailing
+comment beside a credential key — refuses, while prose stays prose and carries
+whatever somebody typed into a sentence. Issue and pull-request body files meet only
+the content guard beside that check, so a token in an otherwise clean body file
+isn't refused for being a token. Ordinary prose doesn't pay for the JSON check in
+the way it briefly did, either: punctuation inside a bracket isn't document
+furniture, so a log date opening an issue body runs, and a plain container with only
+a comment around it runs too, `[] # no labels came back` and a title comment over
+`[1]` included, while `{"a":1} is what came back`, furniture a document really
+carries, and an escaped run wherever it stands still pay their stated prices. Quoted
+YAML flow isn't all readable as config, though. A quoted variable reference standing
+whole as a mapping value reads as config, canonical Actions steps included, while
+clean flow without a reference, a reference in an array, a complex expression and
+one nested under a credential-named container keep refusing on api routes. A search
+string belongs in a field or an input, since a body string isn't a parameter list:
+free text before a qualifier is ordinary data, so `q=query.py is:issue` reads
+paginated and slurped at the default budgets, although `query.py:12` still writes
+and a valueless `query` on the endpoint writes beside it. A tool an agent invokes
+can still get there another way, though. Rust dagrun's sync backends and the Rust
+planner's host still resolve the bare programs on those routes to the canonical
+first executable in a nonempty `PATH`
+entry or refuse by name, reading no account or host of their own, because neither
+uses the resolver: their `gh`, `git` and `unzip` get the nonempty-entry resolution
+without the identity judgment, and a symlink to a dispatching shim there still loses
+the name it dispatches on, since canonicalizing turns `git` into the one binary
+behind it. Python's generic resolver doesn't do that any more. It keeps the entry's
+file as spelled, anchoring a relative entry to the parent's directory without
+resolving symlinks or folding `..` away, so dagrun's stamps, `_git_sha` and sync
+git, the planner's stamp, the wrapper and git its host spawns, the git inside its
+network wrapper and its priority wrapper and `bash`, and wrkviz's stamp,
+initializers, zstd decoder and backends all start a shim under the tool's own name.
+The planner's gh prefix reaches those seats already slashed, so it doesn't move.
+The gh-judgment seats are the deliberate exception:
+a `GhCommand` at construction and at the spawn, the override, a configured or
+discovered real gh, gh-paced, and the wrapper or plain gh all ask for the canonical
+file explicitly, because the spawn has to run the file that was judged, and an
+explicit wrapper that dispatches on its own name pays that price there. Choosing
+the file before the spawn leaves one limit beside it in Python. The first executable regular file
+wins whether or not the kernel can run it, so a shebangless copy answers `ENOEXEC`
+and one whose interpreter is missing answers `ENOENT`, shadowing a working copy
+behind it where a bare `execvp` search moved on, while a directory, a non-executable
+file, a dangling symlink, a loop or a fifo still yields.
+
+Python dagrun's git backend resolves git in the parent process that spelled way, so
+a `./git` the fetched checkout planted can't answer behind an empty entry and a
+relative entry counts from the parent's directory, while every Python *GitHub*
+transport — dagrun's artifacts backend, the planner's host and wrkviz's metadata
+transport — judges its `GhCommand` again at the spawn seat. The other Python spawns
+in this area carry no `GhCommand`, although carrying none no longer means spawning
+bare. Every Python spawn wrkviz makes itself resolves its first word through the
+same nonempty-entry reading — the version stamp, the workspace initializers, the
+zstd decoder and the model backends, whose defaults are bare `codex`, `claude` and
+`muse` — and only the browser opener isn't wrkviz's to resolve, since the standard
+library's `webbrowser` picks that program from `$BROWSER` or its own search. Rust
+wrkviz didn't move with it apart from its version string and the guide it embeds:
+its stamp is compiled in, but it still spawns bare `zstd`, `xdg-open` and `kill`,
+runs its backends and `git init` as spelled, and finds hg or sl with a `which` that
+reads an empty entry as the working directory. Python dagrun's git stamps resolve
+the same spelled way its git backend does. Rust dagrun's production behaviour didn't
+move with that apart from its version string and embedded guide either, since its
+version stamps are compiled in while the git that labels a perf row still spawns
+bare and its sync resolver still canonicalizes, as above. Python
 local-ci-hub's remote provider (which dispatches workflows, so it writes) and
 the minibeads submodule still run bare `gh` from `PATH`. The wrapper therefore
-covers Rust dagrun and the Rust planner where it stands first in a nonempty
-entry, and the rest only where a host actually put it first — and minibeads'
+covers Rust dagrun and the Rust planner where its directory stands before
+any other nonempty entry holding `gh`, and the rest only where a host put it
+there — and minibeads'
 `--token` loses its meaning there, since the wrapper drops it and a
 bot-attributed call goes out as the configured account, a reading that comes
 from the pinned submodule and can't be checked from an archive where
 `ext/minibeads` is an empty gitlink. The Python planner's `--gh-cmd` bypasses
-the resolver's choice and identity, although a bare program still has to resolve
-in a nonempty entry. Only the first word of an explicit command is anyone's to
+the resolver's choice and identity, although a bare program still becomes
+the canonical `GhCommand` file in a nonempty entry or refuses, shim name
+included. Only the first word of an explicit command is anyone's to
 resolve, so the `gh` inside `env FOO=1 gh`, a `bash -c` command or a caller's
 own wrapper searches `PATH` on its own terms. A slash name stands as spelled
 wherever a caller can supply one, which the git backend isn't: both editions
 hardcode `"git"` there, so no caller can name `./git` or `/opt/tools/git` for a
-publish, and the only way to choose that file is to put its directory first in a
-nonempty `PATH` entry. Whitespace isn't trimmed or split beside that, so an
+publish; choosing that file means putting its directory before any other
+nonempty `PATH` entry holding an executable `git`. Whitespace isn't trimmed or
+split beside that, so an
 executable literally named a space runs in both planner editions. Dagrun outside
 sync and Python's stamps still spawns bare names — Python's `systemctl`,
 `systemd-run` and `ps`, `bash` for an unboxed step, and `sudo`, `b3sum`, `perf`

@@ -59,7 +59,7 @@ Common collection flags include:
 | `--conflict-detector merge-tree` | Exact merge conflict detection; the default. |
 | `--conflict-detector file-overlap` | Faster conservative fallback. |
 | `--net-wrapper PREFIX` | Optional command prefix for gh, the git fetch and the priority command. Local git never meets it, and the wrapper's own arguments stay verbatim. |
-| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. The whole value is one program name and isn't split, a bare one still has to resolve in a nonempty `PATH` entry, and an explicitly empty value refuses at the first gh call rather than selecting another command, so help and a fixture plan still answer where the parser accepts the flag, while help waits for the whole line, so a missing value refuses at exit 2 even beside `--help`, in either order, as an unknown flag, an extra word and a value its type or choices refuse do. Whitespace isn't trimmed or split, so an executable literally named a space runs while a nonempty entry holds it. `--version` is immediate in both editions. The edition section above gives the parser-shape differences that remain. It bypasses the default GitHub command selection and identity, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment, although the ambient variables still travel. |
+| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. The whole value is one program name and isn't split, a bare one still has to resolve in a nonempty `PATH` entry, and an explicitly empty value refuses at the first gh call rather than selecting another command, so help and a fixture plan still answer where the parser accepts the flag, while help waits for the whole line, so a value missing at the end of the line refuses at exit 2 even beside `--help`, as an unknown flag nobody consumed as a value, an extra word and a value its type or choices refuse do. Whether a flag-shaped next word counts as a value depends on the edition's parser shape, though. Whitespace isn't trimmed or split, so an executable literally named a space runs while a nonempty entry holds it. `--version` is immediate only where a parser recognizes it, and "Parser shapes" in the installation section gives the exact spellings and exits. It bypasses the default GitHub command selection and identity, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment, although the ambient variables still travel. |
 
 Content-identity checks fail closed if the fetched head differs from host
 metadata or caller evidence names a different fetched head. A recorded base
@@ -306,8 +306,15 @@ go to standard error so standard output remains pure.
 | `status` | Show per-PR CI and label health. |
 | `quickstart` | Print an introduction or emit a demo fixture. |
 
-All commands support `--help`; the top level supports `--version` and
-`--userguide`.
+All commands support `--help`, and help waits for the whole line in both editions: a
+flag missing its value at the end of the line, an unknown flag nobody consumed as a
+value, an extra word and a value its type or choices refuse all exit 2 beside
+`--help` in either order. What help prints, and where `--version` and `--userguide`
+stand, depends on the edition's parser shape. `--version` is immediate only where a
+parser recognizes it, an explicitly empty value doesn't behave the same for every
+flag, and a flag-shaped next word isn't a missing value in every parser, so "Parser
+shapes" in the installation section gives the exact spellings and exits for this
+edition beside the other one rather than smoothing them into one claim.
 
 ## Safety model
 

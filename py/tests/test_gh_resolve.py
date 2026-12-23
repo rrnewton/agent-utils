@@ -1322,9 +1322,111 @@ def test_a_bare_program_never_resolves_through_an_empty_path_entry(tmp_path: Pat
             program_on_path("git", {"PATH": path})
     # The empty entry is skipped, not read as the working directory,
     # and a name with a slash stands as spelled.
-    assert program_on_path("git", {"PATH": f":{tools}"}) == str(git.resolve())
+    assert program_on_path("git", {"PATH": f":{tools}"}) == str(git)
     assert program_on_path("./git", {"PATH": ""}) == "./git"
     assert program_on_path("/opt/tools/git", {"PATH": ""}) == "/opt/tools/git"
+
+
+def test_an_ordinary_program_keeps_its_shim_name_while_gh_stays_canonical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A version manager exposes codex, git, hg and zstd as symlinks to
+    # one dispatching binary, and canonicalizing every program ran all
+    # of them under the shim's own name on a perfectly ordinary PATH.
+    # The search didn't loosen with the answer: these are the same
+    # nonempty entries, and only the file's name came back.
+    shim = _program(
+        tmp_path / "shimbin" / "mise-like",
+        "import os, sys\nprint(os.path.basename(sys.argv[0]))\n",
+    )
+    work = tmp_path / "work"
+    tools = work / "tools"
+    tools.mkdir(parents=True)
+    for name in ("git", "codex", " "):
+        (tools / name).symlink_to(shim)
+    _program(work / "git", "print('planted')\n")
+    monkeypatch.chdir(work)
+    here = Path.cwd()
+
+    # Absolute, beside an empty entry, relative, and an explicit dot:
+    # the entry's own file every time, anchored where it counted from
+    # so a child's directory can't choose a different one later.
+    assert program_on_path("git", {"PATH": str(tools)}) == str(tools / "git")
+    assert program_on_path("git", {"PATH": f":{tools}:"}) == str(tools / "git")
+    assert program_on_path("git", {"PATH": "tools"}) == str(here / "tools" / "git")
+    assert program_on_path("git", {"PATH": "./tools"}) == str(here / "tools" / "git")
+    assert program_on_path("git", {"PATH": "."}) == str(here / "git")
+    assert program_on_path(" ", {"PATH": str(tools)}) == str(tools / " ")
+    ran = subprocess.run(
+        [program_on_path("codex", {"PATH": "tools"})],
+        cwd=tmp_path, capture_output=True, text=True, env={},
+    )
+    assert ran.stdout.strip() == "codex", ran.stderr
+    # Nothing about an empty, colon-only, missing or unset PATH moved.
+    for env in ({"PATH": ""}, {"PATH": ":"}, {"PATH": ":/nope"}, {"PATH": "~/tools"}, {}):
+        with pytest.raises(GhResolveError, match="nonempty PATH"):
+            program_on_path("git", env)
+
+    # The first executable regular file wins, and the shapes that were
+    # never one yield to the next entry.
+    other = tmp_path / "other"
+    _program(other / "git", "print('other')\n")
+    assert program_on_path("git", {"PATH": f"{other}:{tools}"}) == str(other / "git")
+    (tmp_path / "skip").mkdir()
+    for setup in ("non-executable", "directory", "dangling", "fifo"):
+        entry = tmp_path / "skip" / setup
+        entry.mkdir()
+        if setup == "non-executable":
+            _program(entry / "git", "").chmod(0o644)
+        elif setup == "directory":
+            (entry / "git").mkdir()
+        elif setup == "dangling":
+            (entry / "git").symlink_to(tmp_path / "nope")
+        else:
+            os.mkfifo(entry / "git")
+        assert program_on_path("git", {"PATH": f"{entry}:{tools}"}) == str(
+            tools / "git"
+        ), setup
+
+    # The named limit beside them: choosing the file before the spawn
+    # means a shebangless first candidate, or one whose interpreter is
+    # missing, shadows a working one where execvp moved on. Reading a
+    # header wouldn't vouch for an execute-only binary or a binfmt_misc
+    # format, so the spawn's own error is the answer.
+    for name, text in (
+        ("shebangless", "echo first\n"),
+        ("missing-interp", "#!/no-such-interpreter-xyz\necho first\n"),
+    ):
+        broken = _script(tmp_path / name / "codex", text)
+        chosen = program_on_path("codex", {"PATH": f"{tmp_path / name}:{tools}"})
+        assert chosen == str(broken), name
+        with pytest.raises(OSError):
+            subprocess.run([chosen], capture_output=True, env={})
+
+    # GitHub keeps the canonical target through every seat that judges
+    # one: an explicit command, the override, and the plain gh a
+    # no-account route answers with. A wrapper mustn't dispatch on its
+    # name, which is the contract that price buys.
+    team = _program(tmp_path / "team" / "gh-team", "print('gh-team')\n")
+    (tools / "gh").symlink_to(team)
+    canonical = str(team.resolve())
+    monkeypatch.setenv("PATH", str(tools))
+    assert GhCommand(["gh"]).argv == [canonical]
+    assert GhCommand(["gh"]).spawn_argv() == [canonical]
+    assert resolve_gh(
+        {"PATH": str(tools), "AGENT_UTILS_GH": "gh"}, use_source_root=False
+    ).argv == [canonical]
+    assert resolve_gh({"PATH": str(tools)}, use_source_root=False).argv == [canonical]
+    paced = _program(tmp_path / "paced" / "gh-paced", "")
+    configured = resolve_gh(
+        {"PATH": f"{tmp_path / 'paced'}:{tools}", "GH_PACED_ACCOUNT": "example-user",
+         "GH_PACED_REAL_GH": "gh"},
+        use_source_root=False,
+    )
+    assert configured.argv[0] == str(paced.resolve())
+    assert configured.argv[-3:] == ["--real-gh", canonical, "--"]
+    # The same directory's git still answers by its own name.
+    assert program_on_path("git", {"PATH": str(tools)}) == str(tools / "git")
 
 
 def test_a_configured_real_gh_meets_the_path_judgement(tmp_path: Path) -> None:

@@ -27,14 +27,19 @@
 # restricted entry has to list. Digits behind a colon are a port only
 # where a path follows them, so hooks;private:1, a host and port with
 # no path (?name=api.example.com:8443), a one-slash scheme
-# (?name=custom:/x) and a bare T00:00 in a value name fields too, while
-# a time, a date, a ratio, a known scheme, two slashes and a port with
-# a path behind it don't. Colon shapes that look like authorities
+# (?name=custom:/x) and a bare T00:00 in a value name fields too. A host
+# and port names two of them, whole and under its last dotted piece, so
+# that example needs api.example.com and com alike; the refusal names
+# every name the entry would need ("api.example.com,com") rather than
+# the first, and listing both admits the call. A time, a date, a ratio,
+# a known scheme, two slashes and a port with a path behind it don't
+# name one. Colon shapes that look like authorities
 # still pass (?private:1/x, ?private://true), and an empty ;:x stays
 # unread because ::1 has to keep running (a fuller IPv6 literal's
 # inner pieces can still name a field). A body bracket stays its top-level
 # field, so config[url]=... runs under fields=name,config, while the
-# endpoint spelling names the piece behind the bracket too. An empty
+# endpoint spelling names the piece behind the bracket, or the last
+# dotted piece, too. An empty
 # parameter name makes the field set unknown rather than dropping it,
 # although an unrestricted entry still admits the call.
 # A branch's = is a field called feat for branches/feat=x/protection, so

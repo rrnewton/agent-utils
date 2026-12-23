@@ -50,8 +50,11 @@ first `gh` in a nonempty entry that might not itself wrap gh-paced, with the
 account configured outright in `$GH_PACED_ACCOUNT`; else `gh` in a nonempty
 entry, on terms that depend on whether an account is configured. Empty
 `PATH` entries are skipped rather than treated as the current directory the
-way `execvp` treats them, so this isn't plain `PATH` order, and a candidate
-comes back as the canonical absolute file the resolver judged. An explicit
+way `execvp` treats them, so this isn't plain `PATH` order, and a gh candidate
+comes back as the canonical absolute file the resolver judged. That's a claim
+about the gh seats, where the file that was judged is the file that has to run;
+Python's generic spawns keep the name as spelled instead, as the inventory
+below states beside the Rust seats that still canonicalize. An explicit
 command gets the same treatment for its first word, since naming a program
 outright isn't a reason to let a spawn search for it again: a bare
 `$AGENT_UTILS_GH=gh`, a bare `--gh-cmd`, Python wrkviz's
@@ -189,8 +192,8 @@ whoever does that already chooses the code that runs.
 
 | Route | What it runs | A `PATH` wrapper covers it? |
 |---|---|---|
-| Rust dagrun sync backends | `gh api` to list and download artifacts, `unzip` when a download needs it, and `git` for the `git:` backend; each bare name resolves to the canonical first executable in a nonempty `PATH` entry or refuses by name, and the backend degrades without moving the run exit | Yes, where a wrapper stands first in a nonempty entry |
-| Rust pr-landing-planner | `gh` by default, for live collection, resolved from a nonempty `PATH` entry on each call; it reads no account or host of its own | Yes, unless `--gh-cmd` names something else |
+| Rust dagrun sync backends | `gh api` to list and download artifacts, `unzip` when a download needs it, and `git` for the `git:` backend; each bare name resolves to the canonical first executable in a nonempty `PATH` entry or refuses by name, and the backend degrades without moving the run exit | Yes, where a wrapper's directory comes before any other nonempty entry holding one |
+| Rust pr-landing-planner | `gh` by default, for live collection, resolved to the canonical first executable in a nonempty `PATH` entry on each call, so a shim's name is lost there; it reads no account or host of its own | Yes, unless `--gh-cmd` names something else |
 | Python planner `--gh-cmd` | That command as the whole gh prefix, its bare program still resolving from a nonempty entry and its value never split | Only if you name the wrapper; the flag bypasses the resolver's choice and identity alike |
 | Planner `--net-wrapper`, both editions | A command prefix in front of every live `gh`, `git fetch` and priority command, never in front of local git | It wraps whatever those resolve to, and it can substitute anything; empty by default |
 | Python wrkviz `GhApiTransport(gh=...)` | That command instead of the resolver's choice, a bare first word resolving at construction and an empty command raising there, then judged again at the spawn, with the github.com pin still in the line | Only if you name the wrapper |
@@ -287,15 +290,35 @@ A relative entry counts from the resolving process's directory, never from
 the directory the child runs in, so both planners read one from where they
 were started rather than from `--git-dir`, and dagrun's git backend in
 either edition reads one from its process rather than from the fresh
-checkout. Python's backend resolves git in the parent process to the
-canonical first executable in a nonempty entry and refuses by name when no
-such entry holds one, exactly as the Rust backend does, so the old bare-git
-limit is retired rather than merely disclosed: a `./git` the fetched
-checkout planted can't answer behind an empty entry. A slash name stands as
-spelled wherever a caller can supply one, which the git backend isn't: both
-editions hardcode `"git"` there, so no caller can name `./git` or
-`/opt/tools/git` for a publish, and the only way to choose that file is to
-put its directory first in a nonempty `PATH` entry. The URL, branch and
+checkout. Python's backend resolves git in the parent process to the first
+executable in a nonempty entry, as spelled, and refuses by name when no such
+entry holds one, so the old bare-git limit is retired rather than merely
+disclosed: a `./git` the fetched checkout planted can't answer behind an
+empty entry. As spelled needs its own care, because a relative entry is
+anchored to the parent's directory without resolving symlinks or folding
+`..`; returning `tools/git` raw would have let the child's directory choose
+again. Keeping the spelled name is what lets a dispatching shim keep working
+in Python's generic seats, since `codex`, `git`, `hg` and `zstd` symlinked to
+one binary in an ordinary absolute entry run under their own names rather than
+the shim's, and an earlier version of this guide scoped that break to an
+empty, relative or unset `PATH`, which such an entry isn't. The fix doesn't
+cover every spawn, though. The seats inside the gh resolver ask for the
+canonical file explicitly — a `GhCommand` at construction and at spawn, the
+override, a configured or discovered real gh, gh-paced, and the wrapper or
+plain gh — because only the gh judgment needs the target it judged. Rust
+dagrun's sync resolver and the Rust planner's host resolver still
+canonicalize beside them, so their `git`, `gh` and `unzip` still lose a shim's
+name. A first candidate also wins in the Python resolver whether the kernel
+can run it or not: a shebangless first executable gives `ENOEXEC` and a
+missing interpreter gives `ENOENT`, where bare `execvp` moved on to the
+working copy behind it, although a directory, a non-executable file, a
+dangling symlink, a loop or a fifo still yields. Reading a header wouldn't
+vouch for an execute-only binary, so that's a named limit rather than a
+promise the resolver finds a runnable copy. A slash name stands as spelled
+wherever a caller can supply one, which the git backend isn't: both editions
+hardcode `"git"` there, so no caller can name `./git` or `/opt/tools/git` for
+a publish, and choosing that file means putting its directory before any
+other nonempty `PATH` entry holding an executable `git`. The URL, branch and
 subdirectory stay the caller's explicit configuration. Every Python spawn
 wrkviz makes itself now resolves its first word through the same
 nonempty-entry reading — the version stamp, the workspace initializers,
@@ -305,10 +328,14 @@ resolve, since the standard library's `webbrowser` picks that program from
 `$BROWSER` or its own search. Rust wrkviz didn't move with it: its stamp is
 compiled in, but it still spawns bare `zstd`, `xdg-open` and `kill`, runs
 its backends and `git init` as spelled, and finds hg or sl with a `which`
-that reads an empty entry as the working directory. Nothing else about
-Rust wrkviz moved, apart from the version string itself: `--version` prints
-the new number, and saying the behaviour didn't change at all would except
-the one line every caller can see. Python dagrun's git stamps resolve the
+that reads an empty entry as the working directory. Nothing else about Rust
+wrkviz moved, apart from the version string and the embedded guide it prints:
+`--version` prints the new number and `--userguide` carries the rewritten
+guide, so saying the behaviour didn't change at all would except both lines
+a caller can see. Rust dagrun and the Rust planner didn't move apart from
+their version strings and embedded guides either, which is why their
+canonicalizing resolvers above are still the ones they run. Python dagrun's git
+stamps resolve the
 same way its git backend does, its perf-row `_git_sha` included, while Rust
 dagrun's version stamps are compiled in and its perf-row `git_sha()` still
 spawns bare `"git"` in the caller's directory to label a row. Dagrun
@@ -341,7 +368,7 @@ nonempty entry or refuses by name. The other Python spawns that resolve
 don't carry a `GhCommand` at all — dagrun's git backend and stamps, the
 planner's host, priority `bash` and wrapper and stamp, and wrkviz's stamp,
 initializers, zstd decoder and backends each resolve their program through
-the same nonempty-entry reading, while `webbrowser.open` and dagrun
+the same nonempty-entry reading, as spelled, while `webbrowser.open` and dagrun
 outside sync and its stamps stay the bare seats named above. Rust dagrun
 and the Rust planner don't use the resolver, so their sync or live `gh`,
 `git` and `unzip` get that resolution without the identity judgment, which
@@ -380,16 +407,60 @@ any git fetch — and a fixture plan exits 0 in both, because nothing calls
 gh. Whitespace isn't trimmed or split, so `" "` refuses a live plan as a
 bare name only while no nonempty entry holds it; an executable literally
 named a space runs in both editions, because that's the bare-name reading
-working as designed rather than a hole in it. Help waits for the whole
-line in both editions now, so `plan --help --gh-cmd` refuses the missing
-value at exit 2 instead of printing help, and an unknown flag, an extra
-word and a value its type or choices refuse answer the same way in either
-order. The shapes still differ where they always did. Python accepts an
-explicitly empty value for every flag, so `plan --help --net-wrapper ""`
-prints help where Rust refuses it while parsing, and Rust's flat parser
-takes `--gh-cmd` at the top level or after `quickstart`, where Python's
-subcommands don't recognise it at all. `--version` is immediate in both,
-which means it answers before anything behind it is even read. Minibeads' `--token` is worse than
+working as designed rather than a hole in it. Help waits for the whole line in
+both editions now, so `plan --help --gh-cmd`
+refuses the missing value at the end of the line at exit 2 instead of printing
+help, and an unknown flag, an extra word and a value its type or choices
+refuse answer the same way in either order. The shapes still differ where
+they always did, and they differ in both directions, which is why one example
+can't stand for a shape. An explicitly empty typed flag exits 2 beside help
+in both editions, in both spellings — `--freshness-max-behind ""`,
+`--outage-min-prs ""`, `status --warn-threshold ""`, `graph --format ""`,
+`--conflict-detector ""` and `--priority-source ""`, with Rust saying it
+requires a value and Python naming the type or choice. String flags split
+instead: `--gh-cmd ""` prints help in both, while `--repo ""`,
+`--net-wrapper ""` and `--gate-check ""` print help in Python and exit 2 in
+Rust, so `plan --help --net-wrapper ""` still tells the editions apart.
+Rust's flat parser takes every flag anywhere rather than `--gh-cmd` alone, so
+`status --help --batch`, `graph --help --warn-threshold 3`, `--help=foo`,
+`plan --help=foo` and `--batch=foo` print help there and exit 2 in Python,
+while `-hh` goes the other way; Python's subcommands don't recognise
+`--gh-cmd` at the top level or after `quickstart` at all. A flag-shaped value
+isn't a missing one in Rust either, since its parser takes the next word
+whatever it looks like. `plan --help --gh-cmd --bogus` prints help because
+`--bogus` is the value, `plan --repo --help` runs a live plan with repo
+`--help` where gh resolves, and `plan --gh-cmd --help --repo o/r` can run an
+executable literally named `--help`, while Python refuses an option-like value in each
+case and a choice still judges what it was handed, so `plan --format --help`
+exits 2 in both. Values no type or choices govern still wait beside that:
+`plan --help --prs x` prints help in both, because `--prs` is validated only
+on a real run, and `plan --help --gate-check " "` prints help in Python where
+Rust's validator refuses it, although a real run exits 2 in both.
+`--version` is immediate only where a parser recognizes it. `--version`,
+`--version --bogus` and `--version plan` print the version in both, and
+`bogus --version` exits 2 in both, but `plan --version`,
+`quickstart --version`, `plan --help --version` and `--version=foo` exit 2 in
+Python, whose subcommands don't carry the flag, while Rust's flat parser
+prints the version. The neighbours go the other way too: `--bogus --version`
+prints the version in Python, where argparse defers the unknown word, and
+exits 2 in Rust, while `--gh-cmd --version` prints the version in Python and
+becomes the flag's value in Rust, which then prints help for want of a
+command. Help beside it settles the same way in both, since `--help --version`
+and `--version --help` print the version in either edition — Python's spelling
+flipped from help when help learned to wait — and `--userguide` beside
+`--version` prints the version in either order. `--userguide` against help
+doesn't settle alike: Python's help wins in either order, Rust's guide wins,
+`plan --help --userguide`, `quickstart --userguide` and `--userguide=foo`
+exit 2 in Python and print the guide in Rust, while `--userguide --bogus`
+exits 2 in both and `--userguide plan` prints the guide in both. Help itself
+isn't the same text, either. Rust always prints the same general help,
+subcommands included, while Python's is per-subcommand, and the version line
+means ordinary help isn't byte-stable across a release: in the comparison that
+caught this, Python's top-level help differed in exactly that one line and its
+five subcommand helps were byte-identical, while every Rust help carried the
+same one-line difference and Rust's embedded guide grew with the rewrite. The
+Rust planner's own behaviour didn't move apart from that version string and
+embedded guide. Minibeads' `--token` is worse than
 unpaced under a wrapper, because the wrapper drops it. The flag documents
 itself for bot-attributed calls and sets `GH_TOKEN` for the `gh` it runs from
 `PATH`, while `gh-team` unsets that variable, so a call meant for the bot
@@ -704,14 +775,23 @@ said invented tails were included. A known owner — signing, vault,
 identity, crypto, cert, cipher, encrypted, recovery, private, sensitive,
 capability, access, refresh, master, root, ssh, login, wallet, api,
 client and their listed kin, the short algorithms beside them — counts
-with an invented tail joined or separated, and only the benign side is
-spelled out, as whole ordinary words rather than a familiar first word.
-`signing_hex`, `signingzqx`, `vault_hex`, `recovery_words`,
-`capability_url`, `share_link`, `magiclinkfoo`, `brokerurlfoo`,
-`encrypted_public_key` and `hash_key_material` therefore refuse in a
-field, a config line, a GraphQL argument and a header alike, since links
-count with a tail behind them and `magiclinkfoo` answers like
-`rsakeyfoo`. A benign tail has to read whole, so `identity_provider_url`,
+with an invented tail joined or separated, behind a glued, separated,
+camel-cased or indexed prefix, and only the benign side is spelled out, as
+whole ordinary words rather than a familiar first word. `signing_hex`,
+`signingzqx`, `vault_hex`, `recovery_words`, `capability_url`, `share_link`,
+`magiclinkfoo`, `brokerurlfoo`, `encrypted_public_key` and
+`hash_key_material` therefore refuse in a field, a config line, a GraphQL
+argument and a header alike, since links count with a tail behind them and
+`magiclinkfoo` answers like `rsakeyfoo`. A company prefix gets the same
+answer the tested separated spelling always did, so `acmesigning_hex`,
+`frobvaultzqx`, `acmeCertHex` and `acmesigning2_hex` refuse inline, as config
+and in the audit, while `concert_hall`, `capital`, `rapid`, `uprooted` and
+`grasshopper` stay English. An index or a fragment on its own names an
+instance of the material beside that, so `signing2`, `signing_12`,
+`vault_on`, `signing_ing` and `api2` refuse where `identity_provider2`,
+`encryption_at_rest`, `accessibility` and `vaulting` keep running. The price
+is plain: `code_signing2` and its kin refuse with the rest, although
+`code_signing` itself runs. A benign tail has to read whole, so `identity_provider_url`,
 `access_control_list`, `private_repo`, `root_cause_analysis`,
 `vault_name`, `certificate_status` and `code_signing` run, while a benign
 first word can't shelter the data behind it. Ordinary names outside the
@@ -771,14 +851,19 @@ The stems and owners are still a vocabulary, and an unlisted benign compound
 beside one — `login_redirect_url`, `key_text` — refuses until somebody can
 say why it's benign. That price is real, since `login_redirect_url` is an
 ordinary name in plenty of configuration and the login owner can't tell a
-redirect from a link that is itself the credential.
+redirect from a link that is itself the credential. Whole ordinary words
+means the reader's list rather than English generally, too:
+`signing_department` is an ordinary name nobody listed, and it refuses beside
+`identity_team` and `certificate_renewal` until somebody can say why each is
+benign.
 The limit sits on the other side and shouldn't be smoothed over: the stems,
 short words, URL owners and identity owners are still a vocabulary, so a
 wholly new word for a credential that shares none of them, and carries no
 `key`, `code`, `phrase` or `seed` either, isn't caught by its name. What the
-construction closes is the unknown modifier, the unknown material tail and
-the unknown glued tail around a word it does know, which were the neighbours
-every longer list kept missing. Raw fullwidth keys and a literal
+construction closes is the unknown modifier, the unknown material tail, the
+unknown glued tail and the glued prefix or index around a word it does know,
+which were the neighbours every longer list kept missing. Raw fullwidth keys and a
+literal
 `\u0074oken=` in plain text still run beside that limit, although JSON and
 GraphQL string escapes decode.
 
@@ -806,12 +891,20 @@ canonical rather than contrived, and it refuses beside `token=[] FAKE-…` and
 audit scrubber alike, where stopping at the first quote used to land the
 value in the record in full. A colon doing ordinary work — `https:`, a time, a
 search qualifier like `author:` — names no credential. The strict scans'
-1,024-byte bound on a value's opening is a limit of the call itself, not
-only of a scan taken alone, and an earlier version of this guide said the
-safer thing: an endpoint with 1,100 spaces before the value still runs,
-because the bound is what keeps a long line cheap and nobody has paid for
-widening it. The line reader isn't bounded that way, so the same value in a
-config line it reads whole isn't the same bargain.
+1,024-byte bound is a limit of the call itself, not only of a scan taken
+alone, and it belongs to endpoints only. It counts from the first byte that
+isn't spacing, on the value's first line, because the reader trims first, so
+1,100 spaces before a value don't spend it and an earlier version of this
+guide described that probe backwards. What does spend it is something in
+front of the spaces: a shaped word more than 1,024 bytes behind an empty or
+status opening, on that first line, still travels in an endpoint. Config
+lines and the scrubber aren't bounded that way any more. The trailing
+reader's 2,048-byte cap, the second one behind a plain word and the
+scrubber's 8,192-byte pending cap are gone, so a shaped word after thousands
+of spaces or words of comment refuses in a config line, and so does one far
+down an indented block, in the call and in the audit alike. Nobody should
+read that as trailing text without a bound anywhere, though, since the
+endpoint's strict bound is exactly the one that stayed.
 Named credentials in free text get the same over-approximate scrubbing in
 records — `apikey=`, `pwd=`, `key_string=`, `sid=`, `id_rsa=`, `magic_link=`,
 `nonpublic_key=`, every auth scheme the call knows with Digest pairs, arrows,
@@ -1003,27 +1096,34 @@ line answers for every assignment standing on it, wherever each one stands.
   outside the finite `f64` range all land there, clean contents included, since
   nobody can say what's inside them. Comments in front of a document count in
   every marker the readers know: `#`, `;`, `--` and `<!-- -->` comments count
-  in front of a document beside `//` and `/* */`. A `#` line or an HTML
-  comment with a blank line behind it is a Markdown heading or an issue
-  template rather than a comment on what follows, so clean JSON under a
-  heading runs. An integer the parser can hold stands exactly as written
+  in front of a document beside `//` and `/* */`. A comment on its own
+  doesn't turn a plain container into a document, though, so `# Title` with
+  `[1]` on the next line and `<!-- t -->` with `[ ]` behind it run without a
+  blank line anywhere. A `#` line or an HTML comment with a blank line behind
+  it is a Markdown heading or an issue template rather than a comment on what
+  follows, so clean JSON under a heading runs beside them. An integer the parser
+  can hold stands exactly as written
   and runs, 30 digits and `1e308` included, while `2e308`, four hundred
   nines, their negative and their `.0` spelling refuse beside `1e999`; an
   earlier version of this guide promised an integer however long, which the
   code and its test never did. An integer's edge is the parser's range rather
   than the mathematical one: `17976931348623156 * 10^292` runs,
-  `17976931348623157 * 10^292` and `f64::MAX` written out as an integer refuse,
-  because serde rejects what the byte scan's `f64` parse accepts. Nobody
-  changed that sliver, since failing closed earlier is the safe direction.
-  A string's contents aren't numbers however they're spelled. UTF-16 and
-  UTF-32 answer in both endiannesses, marked or not, provided an unmarked
-  spelling's first unit is ASCII or a non-breaking space, which a document's
-  opening spacing, comment or bracket is; whether a front end would decode
-  those bytes is inference, but they travel either way. An unmarked wide
-  spelling whose first unit isn't ASCII or a non-breaking space isn't
-  recognised as a document, although the guard still decodes the escapes in
-  such bytes where the units behind the first carry the pattern, so a
-  zero-width space or a letter in front of a wide payload doesn't hide it.
+  `17976931348623157 * 10^292` and `f64::MAX` written out as an integer refuse.
+  An earlier version of this guide said nobody had changed that sliver, and a
+  new reader had: it trusted Rust's `f64` parse where serde didn't read the
+  number, so the answer depended on the route into it. The reader matches
+  serde now, which makes the sliver route-independent — alone, in `{"a":…}`,
+  in `[x,…]`, behind a tail or a comment, behind a mismatched bracket and
+  bracketed inside a JSON string, it refuses the same way. A string's contents
+  aren't numbers on their own, so `{"body":"1e999"}` runs, but a string that
+  opens as a container answers for the numbers in it the way a direct body
+  does, so `{"body":"[1e999] is what it returned"}` refuses. A byte-order mark
+  names the encoding, so marked UTF-16 and UTF-32 in both endiannesses decode
+  whole however many units don't fit the ASCII pattern; whether a front end
+  would decode those bytes is inference, but they travel either way.
+  Unmarked bytes keep their pattern instead: one unit that doesn't fit doesn't
+  hide a payload, and two with the first among them still do, since nothing in
+  such bytes says they're text rather than binary.
   Shape turns on furniture and on where the container ends, because one character
   behind a bracket wasn't enough in either direction, and punctuation inside a
   bracket isn't furniture either. There's no "malformed" answer any more:
@@ -1041,25 +1141,67 @@ line answers for every assignment standing on it, wherever each one stands.
   `["quoted"] and then…`, `[[1]] nested…`, `{"key": ...} is the shape we send`,
   `{'a': 1} is the dict it printed`, `{3:2} aspect ratio…` and `[1;2]` stay the
   Markdown they are, beside `{owner}/{repo}`, `{ viewer { login } }` and a
-  Markdown link. Ordinary prose doesn't pay a shape price beyond the furniture
-  sentence that follows, and this guide shouldn't widen that into a promise
-  that prose never pays for the JSON check at all. The price is paid only where
-  a double-quoted key and its separator, a comment inside the container, a
-  trailing comma, a missing comma, or a quoted key with its separator or value
-  missing say somebody meant JSON. `{"a":1} is what came back`,
-  `[{"a":1}] is what came back`, `[1,2,] in the docs` and `[1 2] is what the parser
-  accepted` all pay it, clean contents included. A whole input that's one
-  container is a document however its keys are joined, so `{count: 2}`,
-  `{data-x: 1}`, `{'a': 1}` and `{3:2}` refuse, while the same containers
-  closing into prose run. A whole input of documents, NDJSON with scalar or
-  bool lines included, and an unclosed container (`[NaN]`, `[1`) count in the
-  same way. A bare word where a value belongs is prose or a YAML flow mapping
-  in either order, so `{name: x, count: 2}` and `{count: 2, name: x}` read as
-  config where the whole numeric `{count: 2}` refuses as uninspectable JSON5;
-  ordinary YAML flow isn't always readable as config. A prose answer doesn't
+  Markdown link. Only a comment around a plain container doesn't change that
+  answer, on either side or both: `[] # no labels came back`,
+  `{} # empty result from the API`, `[1,2,3] # the shard ids`,
+  `["bug","ui"] # the labels`, `[1] /* unterminated` and their `//`, `;`, `--`,
+  `/* */` and `<!-- -->` spellings run, as an issue body, through `--input`, a
+  field file, `-f`, stdin and a JSON body string alike. Ordinary prose doesn't
+  pay a shape price beyond the furniture sentence that follows, and this guide
+  shouldn't widen that into a promise that prose never pays for the JSON check
+  at all. The price is paid only where a double-quoted key and its separator, a
+  comment inside the container, a trailing comma, a missing comma, or a quoted
+  key with its separator or value missing say somebody meant JSON.
+  `{"a":1} is what came back`, `[{"a":1}] is what came back`, `[1,2,] in the docs`
+  and `[1 2] is what the parser accepted` all pay it, clean contents included,
+  and `Log: {"a":1,} was in the middle.` still refuses beside them. That last
+  one isn't a bug worth smoothing over, because a double-quoted key, its
+  separator and a trailing comma say somebody meant JSON wherever the
+  container stands, so ordinary prose about a broken document pays the same
+  stated price as one opening the body. A fenced example is prose, but an
+  indented one isn't: four spaces and a tab are JSON spacing on every route,
+  so `    {"a":1,}` and a tab-indented spelling refuse where the fenced
+  spelling runs, and this guard can't tell Markdown from an api body somebody
+  indented. A whole input that's one container is a document however its keys
+  are joined, so `{count: 2}`, `{data-x: 1}`, `{'a': 1}` and `{3:2}` refuse,
+  while the same containers closing into prose run. A whole input of documents,
+  NDJSON with scalar or bool lines included, `[1] # c` with `[2]` behind it and
+  an unclosed container (`[NaN]`, `[1`) count in the same way; comments alone
+  around one plain container aren't documents in that sense. A bare word where
+  a value belongs is prose or a YAML flow mapping in either order, so
+  `{name: x, count: 2}` and `{count: 2, name: x}` read as config where the whole
+  numeric `{count: 2}` refuses as uninspectable JSON5. A quoted variable
+  reference standing whole as a mapping value reads as config beside that,
+  whether the loose container is the whole input or only comments stand around
+  it, which is what gives the canonical Actions step back:
+  `with: {token: "${{ secrets.GITHUB_TOKEN }}", fetch-depth: 0}`,
+  `env: {NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}", CI: "true"}` and
+  `env: {TOKEN: "$TOKEN", CI: "true"}` run as a field file, `--input`, `-f`,
+  `-F`, a body string and an issue, while a shaped literal in that flow
+  refuses on every api route with or without a reference elsewhere. The
+  reference reader is the credential check's own, so a literal default like
+  `${TOKEN:-hunter}`, a shaped word inside the braces and material
+  concatenated beside a reference don't free anything. The reference also has
+  to be a mapping value, whole: one inside an array
+  (`with: {labels: ["${{ vars.LABEL }}"], count: 2}`), a complex expression
+  like `${{ secrets.X || secrets.Y }}` and one nested under a
+  credential-named container all still refuse on api routes, as a reference
+  beside a quoted key, a trailing comma, a comment inside or a missing comma
+  does. Clean flow without a reference keeps its price there too, so
+  `{name: "build", count: 2}`, `with: {fetch-depth: 0, path: "src"}` and
+  `env: {CI: "true", NODE_ENV: "production"}` refuse on api routes although
+  the `with:` example runs as an issue body, because a body that doesn't open
+  as a container meets only the content guard. Ordinary YAML flow therefore
+  still isn't always readable as config, and nobody should read the quoted
+  workflow as a promise that all quoted flow runs. A prose answer doesn't
   stop the guard inspecting, though, which is the other half of loosening the
   shape safely, and its section states what the escapes and an opening
-  container's numbers answer for wherever they stand. The credential check
+  container's numbers answer for wherever they stand. Two refusals get wider
+  there rather than narrower, and the guide should say so plainly: a plain
+  container closing into prose has its strings inspected, so `["[1e999]"] tail`
+  and a stringified token behind a trailing word refuse where they travelled
+  before, and an out-of-range number behind a mismatched container refuses
+  because nobody can name where that container ends. The credential check
   recurses through JSON-shaped strings at any depth, valid, commented or
   double-nested included. Sixteen stringified levels aren't reachable through
   any route, because the 8,192-byte size limit answers first: a clean
@@ -1080,7 +1222,8 @@ line answers for every assignment standing on it, wherever each one stands.
   spacing, a second shell assignment (`DEBUG=1 TOKEN=… curl …`), `sudo`, `env`
   and `declare -x -r` with their flags, command lines (`curl -u user:…`, a clone
   URL with userinfo), fish's `set -x TOKEN …`, `os.environ["TOKEN"] = "…"`, a
-  YAML flow mapping with bare words, anchors and tags (an anchor defined on the
+  YAML flow mapping with bare words or a quoted reference standing whole as a
+  mapping value, anchors and tags (an anchor defined on the
   next line included; a material or undefined alias is the credential by
   reference, an empty or boolean one runs), block scalars, a plain multiline
   value or a list under the key, a TOML multiline string, `//`, `/* */`,
@@ -1088,7 +1231,9 @@ line answers for every assignment standing on it, wherever each one stands.
   already counted), `<?php … ?>`, Markdown bold, a table row and a checkbox, a
   `.netrc` line, Dockerfile `ENV` in both spellings, `token -> "…"`, a header
   line, `export TOKEN=…`, a nested `data: token: …`, and a Markdown code block's
-  `TOKEN=…`. Material indented under a credential key counts, a nested mapping
+  `TOKEN=…`, fenced or indented, since an assignment line doesn't need the
+  fence the shape reader does. Material indented under a credential key counts, a
+  nested mapping
   and a shaped word under a status included, while an indented sentence under a
   status stays a sentence and an empty `Authorization:` with `Accept:` under it at the same
   indentation holds nothing. That list is the honest shape of the claim: these are
@@ -1097,7 +1242,8 @@ line answers for every assignment standing on it, wherever each one stands.
   can still see in it.
   References and reports aren't supplied credentials, and the GraphQL reader
   always knew that while the config lines didn't. A canonical Actions snippet —
-  `token: ${{ secrets.GITHUB_TOKEN }}` — runs now, beside `$TOKEN`, `${TOKEN}`,
+  `token: ${{ secrets.GITHUB_TOKEN }}` — runs now, in the quoted flow spelling
+  above as readily as the block form, beside `$TOKEN`, `${TOKEN}`,
   `$(NAME)`, `%TOKEN%`, templates whose names a template could actually look up,
   plain angle placeholders, YAML booleans in any case (`False`, `no`, `off`)
   and status reports (`Token: expired`, `Authorization: failed with 401`), in
@@ -1107,9 +1253,17 @@ line answers for every assignment standing on it, wherever each one stands.
   `read` and `none`, quoted or nested in flow, run in a field file, a raw body,
   a JSON mapping and a JSON string, while `id-token: hunter`, a shaped word in
   a comment or behind a comma beside `write`, and `id_token`, which is an OIDC
-  token's own name, all refuse. A workflow granting `id-token: write` for OIDC
-  is therefore ordinary data again, and an earlier version of this guide listed
-  that line as a permission while the reader refused it. The scheme reader
+  token's own name, all refuse. A JSON permission reads its whole string rather
+  than its first line, so `{"permissions":{"id-token":"write\nFAKE-…"}}`
+  refuses through `--input`, stdin and a field, indented, `\r`, comment,
+  comma and body-string spellings included, while every ordinary permission
+  scope keeps running. Only the permission word with at most a plain comment
+  beside it counts as the permission in a complete value, since a string holds
+  no next permission for a comma to introduce; a config line keeps the flow
+  bargain below. A workflow granting `id-token: write` for OIDC is therefore
+  ordinary data again, quoted flow step included, and an earlier version of
+  this guide listed that line as a permission while the reader refused it. The
+  scheme reader
   finishes the curl question in either direction. `curl -H "Authorization:
   Bearer $TOKEN" …` runs the way it should, single or double quotes, `${TOKEN}`,
   `${{ secrets.GITHUB_TOKEN }}`, a template and an f-string included, and so do
@@ -1126,37 +1280,78 @@ line answers for every assignment standing on it, wherever each one stands.
   material concatenated beside a reference refuse for the same reason, because
   the literal is exactly what would travel. The price is plain: a password
   that's really `expired`, `false`, `<hunter>` or `<your-token>` travels.
-  Furniture doesn't end the value question any more. One shared trailing
-  reader catches a shaped word in a comment in any marker, behind a comma or
-  its kin when no assignment follows, tight against a reference, and indented
-  under a status, while `Authorization: failed with 401`, a date, a runbook URL
-  and an indented sentence stay reports. `token: "" # FAKE-SYNTH-123456`, the
-  `//`, `/* */`, `<!-- -->`, `--`, `%` and `;` spellings, a `$TOKEN`, an Actions
-  reference or `false` in front of the comment, `user?token=expired,FAKE-…`,
-  where a comma isn't a query separator, and `token: expired` with the shaped
-  value indented under it therefore refuse, and the audit answers with the call
-  rather than recording the value in full. A shaped word under its own later
-  name stays that field's data, though: `{token: expired, sha: abc123456}`
-  runs, as a shaped word under an `other:` beside it does, since a separator
-  that introduces an assignment really has introduced one. Only a word shaped
-  like the credential counts in a comment or under a status, so a plain word
-  there travels, and a commit hash typed beside a credential key refuses
-  because it can't be told from one. A closing quote's line answers for itself
-  beside those cases: `TOKEN="` with the value tight behind the closing quote
-  on the next line, or a shaped word in that line's comment, refuses instead of
-  clearing the pending quote unread, while a closing quote with ordinary work
-  or a plain comment behind it runs.
+  Furniture doesn't end the value question any more. A per-line index reads
+  each text once for its shaped atoms, its comment spans and the assignments a
+  separator introduces, and every value then asks that index what stands behind
+  it, so a comment hasn't introduced a field in any marker the readers know.
+  `token: expired # rotated, old: FAKE-…`, its `; old=` spelling,
+  `token: "" # TODO, value: FAKE-…`, `id-token: write # old, x: FAKE-…`,
+  `Bearer $TOKEN # old, x: FAKE-…`, `Bearer [REDACTED], x: FAKE-…`, indented
+  `// note:` and `<!-- note: -->` continuations, the endpoint
+  `user?token=expired,x:FAKE-…` and `${TOKEN:?required, x: FAKE-…}` all
+  refuse, and their searched spellings leave nothing in the audit. A trailing
+  comment after a flow mapping answers the same way, which is the join the two
+  readers couldn't see apart: `env: {TOKEN: "$TOKEN", CI: "true"} # old,
+  x: FAKE-…` refuses although `CI` really is a field a separator introduced,
+  because the comment opening on the value's own line still belongs to the
+  question, and a block comment closing lines later doesn't lose the key that
+  left it open. `Authorization: failed with 401`, a date, a runbook URL and an
+  indented sentence stay reports beside those. A shaped word under its own
+  later name outside a comment stays that field's data, though:
+  `{token: expired, sha: abc123456}`, `token: expired, other: FAKE-…`, a field
+  behind a block comment that closed, `token=expired&sha=abc123456` and a JSON
+  `"sha"` beside an expired token all run, since a separator that introduces
+  an assignment really has introduced one. What may introduce the next field
+  depends on the place: a colon names no field in a query or behind a scheme,
+  while a curl snippet's `?per_page=100` and a header's `; charset=utf-8` stay
+  real. Three prices are worth naming plainly rather than leaving them to be
+  found. A spaced `;` reads as the comment an INI file writes, so
+  `TOKEN=expired ; SHA=abc123456` refuses where the tight `;SHA=…` runs. A
+  shaped word behind a comma and a colon in a header refuses however the name
+  reads, since a scheme's value isn't a field list. And the comment reader
+  doesn't know quotes, so `NOTE: "# abc123456"` beside a token in a flow
+  refuses where a clean note runs. Only a word shaped like the credential
+  counts in a comment or under a status, so a plain word there travels, and a
+  commit hash typed beside a credential key refuses because it can't be told
+  from one. A comment on a later line, after a named field ended the key's
+  wait, isn't the credential line's comment either, so a shaped word there
+  still travels. An unclosed quote stays open whatever it opened with, beside
+  those cases: `TOKEN="expired` with the shaped value on the closing line
+  refuses, as `$TOKEN`, `false`, `<your-token>`, `null` and `Bearer $TOKEN` in
+  front of anything that follows do, in single, double and triple quotes and
+  indented YAML alike, because a quoted value that continues isn't the status
+  it opened as. Ordinary multiline strings run, and so does a status that
+  closes on spacing. A bare or commented shaped line the pending key was still
+  waiting on counts without indentation too, since a named field in between is
+  what ends the wait rather than the margin. A Python traceback runs again in
+  the same spirit, because `KeyError: 'a'` reports a missing key in either
+  joining, while `key_error_data` still refuses.
   A key naming no credential still answers for a value standing alone under it,
   so `callback: //…@evil.example/x` and a scheme under `Accept` don't become
   prose for having a benign name. The schemes aren't Bearer, Basic and Token
   alone: Negotiate, NTLM, HOBA, Digest with its `response=` pair, OAuth, Hawk,
   Signature and the rest of the named list refuse through `-H` and a field alike,
-  extra words after the value included, while “basic checks”, “negotiate
-  tomorrow” and a Digest realm with no response stay prose. Headers read a
-  Digest whole, so parameter order can't decide: `Accept: Digest realm="r",
-  qop=auth, response="FAKE-…"` refuses exactly as the `username=`-first
-  spelling does, through `-H` as readily as a field file, since HTTP doesn't
-  fix Digest parameter order. A redaction marker doesn't shelter what follows
+  extra words after the value included, while `basic checks`,
+  `negotiate tomorrow`, `note: negotiate tomorrow morning` and
+  `x: basic checks` run in a field and read the same in the audit, with
+  `digest`, `bearer` and `token` in the same sentences beside them. The line
+  the reader draws is capitalisation, since headers write `Basic` and
+  sentences don't. A lowercase scheme carrying a plain word in a field
+  therefore travels, and that's the price of the prose running; a shaped or
+  base64 value behind the same spelling refuses, a capitalised scheme refuses
+  however plain its value is, `token\thunter` keeps refusing because a tab is
+  a format's furniture, and a real header meets the strict reader, which knows
+  no prose at all. Headers read a Digest whole, so parameter order can't
+  decide: `Accept: Digest realm="r", qop=auth, response="FAKE-…"` refuses
+  exactly as the `username=`-first spelling does, through `-H` as readily as a
+  field file, since HTTP doesn't fix Digest parameter order. A descriptive
+  pair answers for a shaped value beside the response, so `qop=FAKE-…`,
+  `scope=`, `algorithm=`, `type=` and `charset=` refuse in any order and in
+  the audit, while the challenge's own spellings keep running — `qop=auth` and
+  `"auth,auth-int"`, `algorithm=SHA-256`, `MD5-sess` and `SHA-512-256`,
+  `charset=UTF-8`, `scope=read:org`. The realm alone still doesn't answer,
+  however it's spelled, and a shipped test enshrines that bargain rather than
+  implying the reader reached it. A redaction marker doesn't shelter what follows
   it in the audit either, so `Bearer [REDACTED] extra FAKE-…` refuses and the
   record doesn't keep the value at rest, while `Bearer [REDACTED]` on its own
   is the report it looks like. A URL with userinfo counts however
@@ -1191,11 +1386,23 @@ line answers for every assignment standing on it, wherever each one stands.
   GraphQL is normally written: `query Q($x: String = "FAKE-SYNTH-123456")
   { y(token: $x) }` refuses, through lists, input objects, directives and
   fragments, in either definition order, and the scrubber cuts from the
-  definition because no named assignment stands beside that value. Benign
-  defaults keep running beside it — a search string, a page size, an order, a
-  status feeding the credential argument, an empty list, and a second
-  operation reusing the name for ordinary data — because only a default that
-  actually feeds a credential argument answers. Reading the
+  definition because no named assignment stands beside that value. A fragment
+  belongs only to the operations that spread it, through fragments those
+  fragments spread, with a cycle visiting each scope once. That's what lets a
+  valid two-operation document run where operation A's ordinary default never
+  feeds the credential argument only operation B reaches through `...F`, and
+  its unspread and differently-spread neighbours run beside it, while direct,
+  list, object, directive, inline, renamed, mixed and transitive defaults that
+  actually feed one still refuse. The invalid two-hop default isn't a limit
+  any more either: `$y: String = $x` carries the value in the text whatever
+  GraphQL allows, chains included, and the scrubber cuts from the first
+  definition so the value doesn't stay standing, although a default naming an
+  undefined or nonmaterial variable still runs and a fragment name defined
+  twice reaches both definitions. Benign defaults keep running beside those —
+  a search string, a page size, an order, a status feeding the credential
+  argument, an empty list, and a second operation reusing the name for ordinary
+  data — because only a default that actually feeds a credential argument
+  answers. Reading the
   syntax is what keeps the ordinary document running beside it: an alias
   (`token: viewer`), a variable used rather than supplied (`token: $token`), a
   status (`token: "expired"`) and a sentence inside a `body:` string all stay
@@ -1222,9 +1429,13 @@ line answers for every assignment standing on it, wherever each one stands.
   furniture their values carry. `query: {token: …}` and `mutation: {token: …}`
   are config keys in the same way, not operations, since an operation's name,
   variables, directives or selection set follow the word. The price needs its
-  exact sentence: an anonymous alias-only document written with commas, or with
-  no furniture at all, meets the config reading under a key that doesn't say
-  `query`; the code reading still gets it wherever the key does say it. A
+  exact sentence, and it's wider than alias-only: a bare set meets the config
+  reading under a key that doesn't say `query` when commas separate selections
+  that are all aliases, or when it has no furniture at all and any alias, so
+  `{a: b c}` isn't alias-only and still meets config. A bare selection beside
+  aliases and furniture still gets the GraphQL reading, since that text is
+  valid GraphQL rather than canonical YAML flow, and the code reading still
+  gets any of it wherever the key does say `query`. A
   `query` key says a document belongs there, so its value meets the code reading
   however it opens, inline, in a file and inside a `--input` query string alike,
   with JSON or XML standing there read as itself.
@@ -1239,7 +1450,7 @@ wider refusal than the old line reader made and the price of reading a second
 assignment at all: `a token=FAKE-SYNTH-123456 in prose`, a quoted string, a
 scheme with material after it or a single value refuse in the places the reader
 judges, which isn't a claim about a bare comment, an array with no key or a
-value past the strict bound below. That
+value past an endpoint's strict bound. That
 bargain leaves stated limits worth finding here. An unquoted passphrase of plain
 words on one line, `password: correct horse battery staple`, can't be told from
 a sentence and travels, although the quoted spelling refuses and the same value
@@ -1249,11 +1460,25 @@ sentence-shaped XML comment, a plain word in a trailing comment or under a
 status, a shaped XML `id=`, a plain value after an unlisted wrapper and a
 bare comment with no key beside it travel in the same spirit, and a token
 standing alone in an array or a top-level string travels too, since no key
-names it. So the honest claim isn't that
+names it. A lowercase scheme carrying a plain word, a Digest realm on its own
+and a shaped word in a comment on a later line, after a named field ended the
+wait, travel beside them. An escaped stringified credential under a heading
+or inside a fence does too, and it's narrower than it sounds: a plain
+`{"token":"FAKE-…"}` there refuses, while `"{\"token\": \"FAKE-…\"}"`
+under a heading or inside a fence travels as a field file, as `--input` and
+inside a JSON body string, with the audit clean in each case, because decoding
+escaped JSON standing in prose would be a wider reading than this reader
+takes. A search never refuses a credential at all, which is a different
+question: the query travels, and the audit is what's at stake there. A named
+credential or a comment comma in a searched spelling runs scrubbed, while a
+bare shaped comment with nothing naming it remains in the searched audit in
+full, since the scrubber can't tell a commit hash in a search from a token.
+So the honest claim isn't that
 a token can't be sent as data in any spelling somebody can devise. It's that a
 credential standing where api data stands — a field, a typed field file, an
 `--input` body, a JSON key, a config line the reader knows, an XML element, a
-GraphQL argument — refuses, while prose stays prose and carries whatever
+GraphQL argument — refuses outside the named limits above, while prose stays prose
+and carries whatever
 somebody typed into it. Issue and pull-request body files aren't in that scope
 at all: they still meet only the write content guard, so its size, base64 and
 uninspectable-JSON checks apply and a token standing in an otherwise clean body
@@ -1275,11 +1500,16 @@ being read half-decoded. A header answers by its name beside that, so `X-Api-Key
 doesn't excuse the value either: any named auth scheme in any whitespace, a
 tab included — `Accept: Negotiate …`, NTLM and a Digest read whole in any
 parameter order, `Digest realm="r", qop=auth, response="…"` as readily as
-`username=` first, among them — a named credential or userinfo under `Accept` is still a second
+`username=` first, and a shaped descriptive pair such as `qop=FAKE-…` among
+them — a named credential or userinfo under `Accept` is still a second
 credential on the wire. A reference or a status under a benign name holds
 nothing, while a nonempty `Authorization:` refuses by name even when it says
 `failed`. An empty header carries nothing however it's named, though, so
-`Authorization:` and `Host:` run. An unrecognised
+`Authorization:`, `Host:` and an empty `X-HTTP-Method-Override:` run, in every
+case spelling and with spacing, tabs or an `=` beside the override; a quoted
+`""`, a comment or a method behind a space holds something and keeps refusing.
+A real header also meets the strict scheme reader, so the lowercase prose a
+field lets travel doesn't become prose here. An unrecognised
 `gh api` flag refuses too, because it may take the endpoint as its value
 and the target then can't be proved. What stands after `--` on a clone is
 git's, and several of its flags undo the rest of this section, so gh-paced
@@ -1386,9 +1616,11 @@ since each chooses a credential file. A CA or trust store also answers by its
 components, bare or owned, rather than by a suffix list alone: `CA_FILE`,
 `MY_CA_FILE`, `CERT_FILE`, `TRUSTSTORE`, `FOO_TRUST_STORE`, `FOO_KEYSTORE`,
 `KEYSTORE_PASSWORD`, `MY_CA_PEM`, `CA_PEM`, `CERT_PEM` and a trust anchor go,
-and the glued compounds go by their halves in the same way, so `CABUNDLE`,
+in either number, so `CA_BUNDLES`, `MY_CA_BUNDLES`, `TRUST_ANCHORS`,
+`CA_CERTIFICATES`, `CA_PEMS` and `KEYSTORES` go with their singulars. The
+glued compounds go by their halves in the same way, so `CABUNDLE`,
 `CACERTS`, `CERTBUNDLE`, `TRUSTANCHOR` and `MYCAPEM` choose who the child
-trusts however they're joined. `CA_STATE`, `EDUCATION` and `CERTAIN`, which
+trusts however they're joined, in any case. `CA_STATE`, `EDUCATION` and `CERTAIN`, which
 name no file, store or bundle, stay.
 
 Code loading answers by family, for the same reason a prefix list wasn't enough.
@@ -1415,13 +1647,17 @@ say. A listed-owner shape only ever covered the stacks somebody remembered, so
 `AWKPATH`, `AWKLIBPATH`, `NIX_PATH`, `CRYSTAL_PATH`, `GCONV_PATH`, `GTK_PATH`,
 `FPATH`, `C_PATH` and an unlisted `FOO_PATH` or `ACME_FROB_PATH` go with
 `CLASSPATH` now, in either number, so `FOO_PATHS`, `MODULE_PATHS` and
-`PLUGIN_PATHS` load the same code their singulars do. Hooks and their kin
-answer in either number beside them — `FOO_HOOK` and `FOO_HOOKS`, `FOO_LIB`,
-`FOO_MODULES`, a plugin, module, extension, toolchain or SDK directory or
-`_HOME` — with preload and startup shapes, `SHELL` and `COMSPEC`, and the
-shell startup files. A home on its own isn't a code directory, though:
-`FOO_HOME` and `PROJECT_HOME` stay, since nothing in the name says code
-loads from there. The last component says what the path holds, so the paths
+`PLUGIN_PATHS` load the same code their singulars do. Hooks, code directories
+and trust stores answer in either number beside them, glued as readily as
+separated and in any case — `FOO_HOOK` and `FOO_HOOKS`, `FOO_LIB`,
+`FOO_MODULES`, `PLUGINS_DIR`, `MODULES_DIR`, `HOOKS_DIR`, `LIBS_DIR`,
+`EXTENSIONS_DIR`, `MODULES_HOME`, `PLUGINS_HOME`, `PLUGIN_CACHE_DIR` and
+`PLUGINSDIR`, since a code owner anywhere in the name makes its directory a
+code directory — with preload and startup shapes, `SHELL` and `COMSPEC`, and
+the shell startup files. A home on its own isn't a code directory, though:
+`FOO_HOME`, `PROJECT_HOME`, `DATA_DIR` and `CACHE_DIR` stay, since nothing in
+the name says code loads from there. The last component says what the path holds,
+so the paths
 that load nothing are spelled out instead: `PATH`, `MANPATH`, `DATA_PATH`,
 `DATA_PATHS`, `MY_OUTPUT_PATH`, `MY_OUTPUT_PATHS`, `TEST_DATA_PATH`,
 `CONFIG_PATH` and `REPORT_PATH` stay, as their listed kin do. The stated
@@ -1926,22 +2162,41 @@ document standing in its value, so `variables={"query":"mutation{y}"}` and
 `x=query=mutation{y}` write the way the endpoint always charged for them. A body
 string isn't a parameter list, though, and that's the route distinction an
 earlier version of this guide missed while it promised ordinary data didn't
-pay. Valueless names inside a body string are skipped in every shape, at any
-depth and behind any separator its prose uses, so the documented search
-variable is ordinary data in both directions: `q=repo:o/r slow query` and
-`q=the query is slow` read whichever field stands first, `fix query, then
+pay, and an assignment in one doesn't inherit the sentence in front of it as
+its name. Valueless names inside a body string are skipped in every shape, at
+any depth the input itself reaches and behind any separator its prose uses, while
+free text before a
+qualifier is ordinary data: `q=query.py is:issue`, `q=repo:o/r slow query` and
+`q=the query is slow` read whichever field stands first, and a version
+(`query 1.2.3 label:bug`), a bracket tag, an `@` mention, `filename:query.py`,
+`is:issue query.py label:bug`, `Fix the query. status: open`, `fix query, then
 ship`, `title=My query`, a variables array or a typed file holding `slow
-query`, and a mention of `query.x` or `nested[query]` all read beside them.
-Pagination doesn't change that answer. A paginated or slurped search variable
-reads at cost 10 and runs at the default budgets, where pricing it as a write
-used to refuse it at 75 with nothing past auth and `rate_limit` reaching the
-server. Assignments in a body string still price, and the examples are worth
-naming because only assignments speak for a string. `x=query=mutation{y}`, its
-spaced (`x=a qu ery=mutation{y}`) and percent-escaped spellings,
-`q=query: mutation mentioned`, `q=slow query a=mutation`, and nested
-`query.x=1` or `nested[query]=1` all write, and an empty assignment there
-(`q=query=;mutation{y}`) answers for a mutation behind its separator without
-vouching on its own or sinking a benign query beside it. An empty real key —
+query`, and a mention of `query.x is:issue` or `nested[query] is:issue` all
+read beside them. Pagination doesn't change that answer. The filename search
+paginated and slurped reads at cost 10 and runs at the default budgets with
+ten read tokens really charged, where pricing it as a write used to refuse it
+at 75 with nothing past auth and `rate_limit` reaching the server; the REST
+spelling still costs one search token. Assignments in a body string still
+price, because the assignment carries its contiguous name, extended across
+whitespace only inside a name — inside the word itself, in front of component
+punctuation, or behind an opening bracket. `x=query=mutation{y}`,
+`x=a qu ery=mutation{y}`, `qu ery.x=1`, `query [x]=1`, `query .x=1`,
+`nested[qu ery]=1`, percent and control spellings, nested `query.x=1` or
+`nested[query]=1`, and an empty assignment there (`q=query=;mutation{y}`),
+which answers for a mutation behind its separator without vouching on its own
+or sinking a benign query beside it, therefore all write. A space after the
+joining punctuation disconnects the name where a space in front of it doesn't,
+because only the first spelling is also ordinary prose, so `query. x=1` and
+`query/ x=1` read beside a benign query while `query .x=1` writes. Where the
+word stands before an unrelated assignment, the value glued to that assignment
+answers instead: `q=slow query a=mutation` writes because the mutation is the
+assignment's value, as `a=1,mutation` and `query.py timeout=mutation` do, while
+`query is:issue mutation` reads because the mutation is another search term.
+`query is:issue,mutation` writes again for want of a word boundary,
+`q=query: mutation mentioned` writes through its narrow key, and
+`query.py:12` still writes, since a nested assignment spelled outright carries
+the nested name itself. On an endpoint the wide segment is still the name,
+untouched, so the same search text there writes. An empty real key —
 a field, an input key at any depth, or a query on the endpoint — stays
 uninspectable wherever it stands. Every `--input FILE` has to
 be a JSON object with a document at the top of it — a duplicate key's first copy
@@ -1953,8 +2208,11 @@ although nobody here has confirmed that GitHub reads a document out of the
 variables. An unreadable or empty name at the top of an input (`{"é":1}`, `{"":1}`,
 `{"!!!":1}`) writes as well, because a request's own keys are the ones whose
 meaning the wrapper has to know, while `{"é":1}` inside the variables stays data
-and `{"café":1}` and `{"123":1}` read. What doesn't pay is ordinary data in the
-sense just stated: valueless words in a body string, not assignments standing
+and `{"café":1}` and `{"123":1}` read. A 200-deep clean input still writes
+for depth beside those, since nobody inspected what the parser couldn't reach.
+What doesn't pay is ordinary data in the
+sense just stated: valueless words and free text before an unrelated qualifier in
+a body string, not assignments standing
 in one and not a valueless name on an endpoint, which really is a parameter
 list. The raw
 `--input` text isn't a document of its own any more: the duplicate-aware parser
@@ -2075,13 +2333,17 @@ decoded text instead of a copy of the tail behind each `=`, and each endpoint is
 read once for pricing, overrides and admin fields together within one
 classification. "Read once" describes one classification rather than a call,
 though, and an earlier version of this guide let a reader take it the wider way.
-An ordinary call classifies twice now rather than three times, and an expanded
-alias does too, since the expansion's reading is reused as the pre-snapshot one;
-the pre-snapshot and snapshot readings both stay because the snapshot has to
-decide, and guard and audit scrubbing still sit beside them. A line carrying
-`git-credential` as its own argument still pays the early checks, because the
-command word standing there is what gates them, while a name that merely holds
-the word (`repos/o/git-credential`) doesn't. The first superset stored that tail
+An ordinary call that reaches its snapshot classifies twice now rather than
+three times, and an expanded alias does too, since the expansion's reading is
+reused as the pre-snapshot one; the pre-snapshot and snapshot readings both
+stay because the snapshot has to decide, and guard and audit scrubbing still
+sit beside them. A local call, a refused alias and a call refused before its
+snapshot classify once. A line carrying `git-credential` as its own argument
+pays two early checks beside those — four classifications where it reaches a
+snapshot, three where it's local or refused first, credential store and erase
+included — because the command word standing there is what gates them, while a
+name that merely holds the word (`repos/o/git-credential`) doesn't. The first
+superset stored that tail
 for every assignment, so a legal 120 KB endpoint spelling `a=` sixty thousand
 times took a release build 11 seconds and nearly 7 GB; measured on a hot machine,
 with load around 80, the same case now answers in 13 ms at 8 MB, scaling 4 ms at
@@ -2095,19 +2357,30 @@ on legal bodies inside the 1 MiB inspection bound: a template search that looked
 for `}}` in the whole tail behind every `{`, and a long line that asked the shape
 reader and a number scan about the remainder behind every assignment in it. Both
 are linear now, with a third square beside them — a plain word with no spacing in
-it, re-read behind every assignment in it — answering once. On a release build at
-load 65–102, 160,000 braces took 0.019 s where the review measured 15.2 s, the
-289 KB one-line config took 0.35 s beside 0.28 s for its plain version, and an
-unclosed-error-message neighbour went from 14.1 s to 0.12 s at 160 KB. Those are
-hot-machine numbers with a large constant in places, not a promise that a pasted
-minified config is free. Nobody's ordinary call is 120 KB, but a wrapper agents
-invoke shouldn't be one pasted URL away from gigabytes either. The shipped tests
-don't touch a clock, since a wall clock on a hot machine can't gate this; they
-assert examined bytes and ranges — braces, template openings, `${x:?` with and
-without a close, five long-line shapes where every remainder together costs at
-most four times the line, the `a[`, `a.` and `a-` endpoint shapes, and a
-classification count — and that every shape that used to grow a copy per
-occurrence still answers at the class its short spelling gets.
+it, re-read behind every assignment in it — answering once. The error-message
+sweep was linear only to its counter beside those, which this guide shouldn't
+smooth over: the shipped case didn't count the trailing work each five-byte
+opening paid for, so a 950 KB `${x:?` body took 20.7 s inside the inspection
+bound. The per-line index answers that work once now, and the counter includes
+building the index and querying it. On a release build at load 65–102, 160,000
+braces took 0.019 s where the review measured 15.2 s and the 289 KB one-line
+config took 0.35 s beside 0.28 s for its plain version; on a hot host at load
+about 70, the `${x:?` body took 0.055 s at 100 KB, 0.104 s at 200 KB, 0.199 s
+at 400 KB and about 0.48 s at 950 KB, refusing for size at 65 in each case.
+Repeated token fields with block comments, flow mappings with clean comments,
+multiline comments, workflows and prose each roughly doubled when the body
+doubled beside it. Those are hot-machine numbers with a large constant in
+places, not a promise that a pasted minified config is free, and linear still
+shouldn't be read as fast. Nobody's ordinary call is 120 KB, but a wrapper
+agents invoke shouldn't be one pasted URL away from gigabytes either. The
+shipped tests don't touch a clock, since a wall clock on a hot machine can't
+gate this; they assert examined bytes and ranges — braces, template openings,
+`${x:?` with and without a close at 5.20 bytes examined per byte at every size
+measured, within the shipped bound of six times the length, five long-line
+shapes where every remainder together costs at most four times the line, the
+`a[`, `a.` and `a-` endpoint shapes, and a classification count — and that
+every shape that used to grow a copy per occurrence still answers at the class
+its short spelling gets.
 
 Documents pool across every endpoint on the line, on purpose, and that isn't the admin
 fields' rule. Fields answer per endpoint because the readings are alternatives and one
@@ -2136,13 +2409,23 @@ field, a parameter anywhere on an endpoint and a body file alike, a JSON
 assigning beside an `=` (`user;_method:DELETE`, `user/_method%0B=DELETE`,
 `a._method=DELETE` in a field) and an empty concatenation looked past
 (`_method=""DELETE`). A plain `Method` header isn't an override, since nothing reads
-it as one, an override with nothing where its value belongs asks for nothing, and
-`_me thod=DELETE` is the named gap above. Two smaller leftovers travel beside
-that gap because `DELETE` isn't shaped like a credential: `_method=expired DELETE`
-and `_method="" # DELETE` run, since only a shaped word counts in a comment or
-beside a status and a method name is a plain word there. Nobody fixed those this
-round, so the honest claim is the spellings above rather than every place the
-word can stand. A matrix suffix doesn't keep an exemption,
+it as one, and an override with nothing where its value belongs asks for
+nothing: an empty `X-HTTP-Method-Override:` runs now, in every case spelling
+and with spacing, tabs or an `=`, as `_method=` always did, while a quoted
+`""`, a comment, `expired DELETE`, a bare `GET` and a method behind a space
+hold something and keep refusing at 64. `_me thod=DELETE` is the named gap
+above. Two smaller leftovers need their routes rather than a sentence, because
+`DELETE` isn't shaped like a credential and only a shaped word counts in a
+comment or beside a status. `_method=expired DELETE` travels only in data — a
+field's value (`-f x=…`), a field file, a JSON body string, a search term —
+since a direct `-f` or `-F`, an endpoint query or colon, an `X-Note:` header
+carrying the text, raw `--input` and a direct JSON, TOML or XML key all refuse
+at 64. `_method="" # DELETE` is wider: it travels in those data routes, raw
+`--input` and a note header, and refuses only where a real key carries it, a
+direct field, an endpoint or a direct JSON key. Nobody fixed those this round,
+so the honest claim is the spellings and routes above rather than every place
+the word can stand, and a reader checking the limit with a direct field
+shouldn't think it's gone. A matrix suffix doesn't keep an exemption,
 either, so `graphql;_method=DELETE` refuses where it used to run, and neither a branch rename
 nor a collaborator delete survives one.
 
@@ -2769,7 +3052,11 @@ DELETE repos/OWNER/REPO/rulesets/{id}
   (`?name=api.example.com:8443`, `localhost:8443`), a one-slash scheme
   (`?name=custom:/x`, `private:/true`, since one slash doesn't make a scheme here)
   and a bare `T00:00` in a value now name fields a restricted entry must list, as a
-  search qualifier and an IPv6 literal's inner pieces already did. A colon's
+  search qualifier and an IPv6 literal's inner pieces already did. A host and
+  port names two fields rather than one, whole and under its last dotted piece,
+  so `?name=api.example.com:8443` needs `api.example.com` and `com` alike;
+  the refusal names every name the entry would need (`"api.example.com,com"`)
+  rather than the first, and listing both admits the call. A colon's
   ordinary jobs don't name one in the shapes gh spells them: a time, a date and a
   ratio (`12:30`, `2020-01-01T00:00:00Z`, `16:9`), a known scheme even half-spelled,
   two slashes behind a colon, digits that end at a slash as a port does
@@ -2990,17 +3277,28 @@ order and a payload behind a heading refuse for what they decode to, while an
 unknown escape stays exactly as written and `\d` in a regex doesn't join the
 runs around it. A number outside the finite range refuses when it stands alone
 as the whole source or inside the container a source opens with, whatever else
-that container holds. A number mentioned in a sentence or in a fenced example is
-prose, and a string's contents aren't numbers, so `[1e999] is what it returned`,
-a lone `1e999`, `[x, 1e999]` and a log date beside one refuse while `the value
-1e999 overflowed`, a fenced `[1e999]` and `{"a":"1e999"}` run. UTF-16 or UTF-32 in
-either endianness, with a mark or without one, goes back through the same shape
-questions rather than getting a third. An unmarked wide spelling whose first
-unit isn't ASCII or a non-breaking space isn't recognised as a document,
-although the guard still decodes the escapes in such bytes where the units
-behind the first carry the pattern, so a zero-width space or a letter in front
-of a wide payload doesn't hide it; recognised wide JSON refuses clean or not, and
-wide prose stays whatever the shared reader calls the same prose in UTF-8.
+that container holds, and a mismatched bracket doesn't end the walk before it:
+`[{] 1e999]`, `[(] 1e999]` and `[x,<integer sliver>]` refuse on every write
+route. That's a wider refusal in one place, since an out-of-range number in a
+sentence behind a mismatched opening container refuses now, because nobody can
+name where that container ends, while the same sentence behind a clean close
+runs. A plain container closing into prose has its strings inspected beside
+that, so `["[1e999]"] tail` refuses where it travelled before. A number
+mentioned in a sentence or in a fenced example is prose, and a string's
+contents aren't numbers on their own, so `[1e999] is what it returned`, a lone
+`1e999`, `[x, 1e999]`, a log date beside one and
+`{"body":"[1e999] is what it returned"}` refuse while `the value 1e999
+overflowed`, a fenced `[1e999]` and `{"a":"1e999"}` run. An indented code
+block isn't a fence here, because four spaces and a tab are JSON spacing on
+every route, so an indented `{"a":1,}` refuses where the fenced spelling runs.
+UTF-16 or UTF-32 in either endianness goes back through the same shape
+questions rather than getting a third. A byte-order mark names the encoding,
+so marked text decodes whole however many units don't fit the ASCII pattern,
+clean prose and a plain comment in all four encodings included. Unmarked bytes
+keep their pattern: one unit that doesn't fit doesn't hide a payload, and two
+with the first among them still do, since nothing in such bytes says they're
+text rather than binary. Recognised wide JSON refuses clean or not, and wide
+prose stays whatever the shared reader calls the same prose in UTF-8.
 The guard also follows JSON inside a string the way the credential check already did,
 arrays, mixed nesting and duplicates included, because decoding one level let
 `{"data":"{\"body\":\"<escaped>\"}"}` run through an input, a field file and an issue
@@ -3019,9 +3317,12 @@ inspection either, since only a decoded run past the limit counts: a log date or
 a version bracket (`[2024-01-01] ERROR…`, `[10:30] …`, `[1.2.3] …`, `[::1] …`), a
 plain container closing into prose (`[1] First…`, `[true story]`, `[2024]`,
 `{} is what the API returned`, a checkbox, `[[1]] nested…`, `{3:2} aspect ratio`),
-`{owner}/{repo}`, `{ viewer { login } }`, a GraphQL alias, clean JSON under a
-Markdown heading and a Markdown link all run, while `{"a":1} is what came back`,
-`[1,2,] in the docs` and a whole `{count: 2}` don't. An api source meets the
+a plain container with only a comment around it (`[] # no labels came back`,
+`# Title` with `[1]` behind it), `{owner}/{repo}`, `{ viewer { login } }`, a
+GraphQL alias, clean JSON under a Markdown heading and a Markdown link all run,
+while `{"a":1} is what came back`, `[1,2,] in the docs`,
+`Log: {"a":1,} was in the middle.` and a whole `{count: 2}` don't. An api source
+meets the
 credential check before this guard, so a shape the shared reader claims refuses
 there at 64 rather than here; this guard is what a non-api write body and the
 size, escape and opening-number questions meet, and it belongs to writes alone.
@@ -3422,7 +3723,7 @@ Environment variables:
 | `SSH_AUTH_SOCK` | stays, so an SSH clone authenticates through a key rather than the proved token; see Limitations |
 | `GH_PACED_CALLER` | a short tag naming who asked, for git-credential audit records; free text isn't accepted as one, and a tag inside the charset is recorded as spelled, so don't put a credential there |
 | `GIT_*`, `SSH_ASKPASS` | dropped for every spawn except the exact allowlist in the identity section, traces included |
-| `SSL` or `TLS` governing a name, `OPENSSL_*`, `CURL_*`, `GNUTLS_*`, `X509_*`, keylog variables and a CA or trust store by its components, glued or separated (`CA_FILE`, `MY_CA_PEM`, `TRUSTSTORE`, `CABUNDLE`, `TRUSTANCHOR`), `NETRC`, `WGETRC`, `GODEBUG`, each named interpreter and build-tool family whole (`PYTHON*`, `PERL*`, `RUBY*`, `NODE_*`, `JAVA*`, `CARGO_*`, `RUSTUP_*`, `NIX_*`, …), Go as `GO_`, a digit, `CGO` or a known Go word (`GOPROXY`, `GOROOT`, `GOPATH`, `GOAUTH`, `GOTELEMETRY`), code paths and hooks in either number, startup and preload shapes, the whole `LD_`/`DYLD_` family, `SHELL`, `BASH_ENV`, `ENV`, `ZDOTDIR` | dropped for every spawn; the identity section states the families and shapes rather than promising every stack, and a Go variable built from a stem nobody has used yet would still stay. `LD_LIBRARY_PATH`, `PYTHONPATH`, `PYTHONIOENCODING`, a named TLS version, `FOO_PATH`, `FOO_PATHS` and `FOO_HOOK` go with them, while `PATH`, `MANPATH`, `DATA_PATH`, `MY_OUTPUT_PATH`, `FOO_HOME`, `CROSSLINE_DIR`, `GOLD` and deliberately `GH_PATH` stay |
+| `SSL` or `TLS` governing a name, `OPENSSL_*`, `CURL_*`, `GNUTLS_*`, `X509_*`, keylog variables and a CA or trust store by its components, glued or separated and in either number (`CA_FILE`, `MY_CA_PEM`, `TRUSTSTORE`, `CABUNDLE`, `TRUSTANCHOR`, `CA_BUNDLES`, `TRUST_ANCHORS`), `NETRC`, `WGETRC`, `GODEBUG`, each named interpreter and build-tool family whole (`PYTHON*`, `PERL*`, `RUBY*`, `NODE_*`, `JAVA*`, `CARGO_*`, `RUSTUP_*`, `NIX_*`, …), Go as `GO_`, a digit, `CGO` or a known Go word (`GOPROXY`, `GOROOT`, `GOPATH`, `GOAUTH`, `GOTELEMETRY`), code paths, hooks and code directories in either number (`PLUGINS_DIR`, `MODULES_HOME`, `PLUGIN_CACHE_DIR`), startup and preload shapes, the whole `LD_`/`DYLD_` family, `SHELL`, `BASH_ENV`, `ENV`, `ZDOTDIR` | dropped for every spawn; the identity section states the families and shapes rather than promising every stack, and a Go variable built from a stem nobody has used yet would still stay. `LD_LIBRARY_PATH`, `PYTHONPATH`, `PYTHONIOENCODING`, a named TLS version, `FOO_PATH`, `FOO_PATHS`, `FOO_HOOK`, `PLUGINS_DIR` and `CA_BUNDLES` go with them, while `PATH`, `MANPATH`, `DATA_PATH`, `MY_OUTPUT_PATH`, `FOO_HOME`, `DATA_DIR`, `CROSSLINE_DIR`, `GOLD` and deliberately `GH_PATH` stay |
 | GitHub token aliases (`GITHUB_PAT`, `GHCR_TOKEN`, `ACTIONSTOKEN`, `MY_GHTOKEN`, `githubtoken`, `GH_KEY`, …) | dropped for every spawn when a GitHub word stands anywhere in any run, in any case, beside a credential under the key grammar; `RIGHT_TOKEN` goes with them, `GHOST`, `GITHUB_ACTIONS` and `ACTIONS_CACHE_URL` stay, and there's no generic `*_TOKEN` sweep, so `SSH_AUTH_SOCK` and the session bus stay too |
 | `GH_DEBUG`, `GH_BROWSER`, `BROWSER`, `GH_PAGER`, `PAGER`, `LESSOPEN`, `LESSCLOSE`, `SUDO_ASKPASS` | dropped for every spawn; gh keeps its own defaults and doesn't log headers |
 | `GH_REPO` | gh's own variable, read only so a value naming another host, or carrying a credential of its own, refuses before the call |
@@ -3535,13 +3836,21 @@ are the call's named list rather than Bearer and Basic alone, so Negotiate, NTLM
 and a Digest with its pairs in any parameter order don't land in the log for
 being spellings the call now refuses; an opaque scheme loses the word after it,
 a prose noun in between included in the looking rather than the losing, while a
-paired scheme loses the rest of its line. A shaped word beside a credential key
-counts here wherever it stands in the call — a trailing comment in any marker,
-what follows a comma when no assignment follows, an indented continuation, and
-what stands behind a redaction marker, since `Bearer [REDACTED] extra FAKE-…`
-doesn't keep the value at rest — and a GraphQL variable default that feeds a
-credential argument is cut from its definition, because no named assignment
-stands beside that value. The shared value reader looks past empty concatenations, and a
+paired scheme loses the rest of its line, and a shaped descriptive Digest pair
+(`qop=`, `scope=`, `algorithm=`, `type=`, `charset=`) goes with the response
+in any order. A shaped word beside a credential key counts here where the call
+counts it — a trailing comment in any marker, a comma inside that comment
+(`token: expired # rotated, old: FAKE-…`), a comment after a flow mapping or
+closing lines later, thousands of words of comment in front of it, an indented
+continuation, and what stands behind a redaction marker, since
+`Bearer [REDACTED] extra FAKE-…` doesn't keep the value at rest. The scrubber's
+old 8,192-byte pending cap is gone beside the trailing reader's bounds, so it
+reads the line whole where an endpoint's strict bound still limits the call. A
+GraphQL variable default that feeds a credential argument is cut from its
+definition, the two-hop spelling from its first definition, because no named
+assignment stands beside that value; a fragment only the other operation
+spreads doesn't cost an ordinary default its words. The shared value reader looks
+past empty concatenations, and a
 block scalar, a table row, a `.netrc` line, Dockerfile `ENV`, a fish line, a YAML
 anchor and command flags count in the shape the call's reader refused, with XML
 elements cut before the token pass can mangle a declaration into a leak. A space
@@ -3582,13 +3891,18 @@ What that doesn't add up to is "the log holds no secrets," and it shouldn't be
 read that way. The log holds no request bodies, no token gh-paced itself read
 and no environment variables, while free text you typed as free text — a
 search query, a label name, a branch, a path, the caller tag above — is still
-recorded as you spelled it, because a redactor can't tell a label that happens
-to be a token from a label. Raw fullwidth keys and a literal `\u0074oken=` in plain
-text, a plain passphrase spelled as a sentence, a plain word in a trailing
-comment, a shaped XML `id=`, a bare comment with no key, and a value past the
-strict scans' 1,024-byte bound on a value's opening — an endpoint with 1,100
-spaces before the value still runs — aren't promises the scrubber can make
-either. Don't
+recorded as you spelled it where nothing names a credential in it, because a
+redactor can't tell a label that happens to be a token from a label. A search
+never refuses a credential, so the query travels either way and this record is
+the question: a named credential or a comment comma runs scrubbed, while a
+bare shaped comment with no key beside it remains in a searched audit in full.
+Raw fullwidth keys and a literal `\u0074oken=` in plain text, a plain
+passphrase spelled as a sentence, a plain word in a trailing comment, a shaped
+XML `id=` and that bare comment aren't promises the scrubber can make either.
+An endpoint's strict 1,024-byte bound isn't one of them any more, since it
+limits the call from the first byte that isn't spacing while the scrubber reads
+whole; an escaped stringified credential under a heading or a fence travels
+with the audit clean, which is a travelling limit rather than a leak. Don't
 put secrets in those places. LOCAL calls are not audited,
 and neither is the editor guard (a refusal there shows in the audit only as
 gh's non-zero exit) or pushback read by a `gh-paced --drain` process after
@@ -3657,7 +3971,7 @@ of its own.
 | --- | --- |
 | gh's own | the call ran; gh-paced returns gh's status, or dies by gh's signal |
 | 75 | refused: the wait would exceed `GH_PACED_MAX_WAIT` (`GH_PACED_GIT_MAX_WAIT` for GIT_CREDENTIAL, which then also prints `quit=1` on stdout, as it does when the call became admissible only after that bound), a GIT_CREDENTIAL call arrived during a cooldown, the cost is above the class's burst (not for a watch) or can never fit under the hourly cap, a watch ran past the deadline its cost paid for, or gh-paced is nested too deep |
-| 65 | refused by the write content guard: body too large (duplicate api copies measured by the largest under each key, and stringified JSON reaches this size limit at nine to twelve levels long before the sixteen-level defence-in-depth bound), base64-looking content raw or after the escapes decode wherever they stand (in an argument, a file, stdin, one of gh's alias expansions, a prose container, a table or behind a heading), a source that reads as a JSON document and doesn't parse as it — JSON5 and a recognised wide encoding included, a log date or a plain container closing into prose not — JSON inside a string that a level of which doesn't parse, a number outside the finite range standing alone or in an opening container, a body gh would compose itself, or a body file that cannot be copied for inspection. Text refused by the editor guard makes the editor fail instead, so gh exits with its own status (usually 1) and sends nothing |
+| 65 | refused by the write content guard: body too large (duplicate api copies measured by the largest under each key, and a clean stringified nest runs at nine levels (4,173 bytes) and refuses at ten (8,276), the smallest chain runs at eleven (4,118) and is too big at twelve (8,216), and a nest with more text reaches 8,192 bytes much earlier, long before the sixteen-level defence-in-depth bound), base64-looking content raw or after the escapes decode wherever they stand (in an argument, a file, stdin, one of gh's alias expansions, a prose container, a table or behind a heading), a source that reads as a JSON document and doesn't parse as it — JSON5, marked wide text decoded whole and unmarked wide text its pattern recognises included, a log date, a plain container closing into prose or one with only a comment around it not — JSON inside a string that a level of which doesn't parse, a number outside the finite range standing alone, in an opening or mismatched container or bracketed in a JSON string, a body gh would compose itself, or a body file that cannot be copied for inspection. Text refused by the editor guard makes the editor fail instead, so gh exits with its own status (usually 1) and sends nothing |
 | 64 | usage error, or a refused command shape (a watch without `GH_PACED_ALLOW_WATCH=1`, a watch interval under 30 s or not a plain positive whole number, a missing one included, a `--limit` nobody can price (zero, negative, non-numeric, empty, missing or past Go's 64-bit int, beside a valid one too; the largest readable limit prices instead and admission answers 75), a method override in a header, a field, a parameter anywhere on an endpoint or a body file, a `--preview` or `-p` value that isn't a short hyphenated name or a comma list of them, one of gh's aliases gh-paced cannot resolve for certain (see [gh's own aliases](#ghs-own-aliases)), a `gh api` call to an [endpoint that needs admin rights](#endpoints-that-need-admin-rights) with neither `GH_PACED_ALLOW_ADMIN_API=1` nor an exact admin-allowlist match, a shared-state `auth` or identity `config` command, an unknown flag on a modelled command or standing before the command words, an empty or `-` lead token, a bare `--version` below the root, a flag standing where a `codespace ports` child is in reach, the documented `-c name forward` included, cobra's `__complete` or `__completeNoDesc`, a `config get` or `config set` carrying an extra word past its key and a set's value, an invalid `--hostname` or host variable on a direct call, or a target naming another host or account than the configured one, carrying a credential of its own in userinfo, a parameter, an api field, a typed field file or `--input` body — either of those past 1 MiB included, and api content the shared reader claims as JSON that couldn't be inspected — the credential check runs before the write guard, so that shape is 64 here and 65 in a non-api body — a header, a clone flag's value or a credential request that isn't clean, or standing in an extra, empty or dash positional that answers in both readings) |
 | 70 | internal error: the pacing state cannot be read or written, or its lock was not obtained within `GH_PACED_LOCK_WAIT` (within what is left of `GH_PACED_GIT_MAX_WAIT` for a GIT_CREDENTIAL call, which then also prints `quit=1` on stdout), or a GIT_CREDENTIAL call could not set the timer for its sleep |
 | 78 | configuration error, `$GH_HOST` and `$GH_TEAM_HOST` naming different hosts, a non-UTF-8 identity variable, or a non-UTF-8 real-gh, config, state, allowlist, depth or in-flight-chain variable, `$XDG_STATE_HOME` included when the default state directory is built from it (read as unset, each would quietly fall back to a default nobody chose; an explicit state directory still answers beside a broken XDG home), no usable stored login for the configured account on the configured host (a GIT_CREDENTIAL call then also prints `quit=1`), the real gh on any route is gh-paced itself by device and inode or a readable file that isn't a plausible ELF binary and might wrap it, a comment naming gh-paced, a missing shebang and a read that fails included, or gh's `config.yml` cannot be read and the command line names a command. `gh-team` also answers 78 for an invalid or disagreeing host, a relative program path, a wrapper it can't resolve with `readlink -f`, and a hardlink to itself |
@@ -3732,28 +4046,49 @@ and none of it is fixed by configuration.
   already was.
 - **Api data refuses in the spellings the readers know, prose still can travel,
   and a large api body can't travel at all.** The key grammar fails closed on an
-  unknown modifier, material tail or glued tail around a word it knows, so checking
+  unknown modifier, material tail, glued tail, glued prefix or index around a word
+  it knows (`acmesigning_hex`, `signing2`, and `code_signing2` as the price), so
+  checking
   or revoking a token, setting a webhook's secret, a `token_type` beside a token,
   `tokens=1`, a raw `-f token=expired` refused by name, a public `deploy_key`
-  field, an unlisted `promo_code`, `key_thing`, `login_redirect_url` or
-  `key_text`, a commit hash typed beside a credential key, a Markdown code
+  field, an unlisted `promo_code`, `key_thing`, `login_redirect_url`,
+  `signing_department` or `key_text`, a commit hash typed beside a credential key,
+  a Markdown code
   block's `TOKEN=…` and storing a password through git's credential helper all
   refuse through the pacer, however legitimate each one is, and putting the data
   in a `-F data=@file` doesn't change that. References, statuses, a value-aware
-  `id-token: write`, a curl `Bearer $TOKEN`, `Designer`, `sessions_per_day`,
+  `id-token: write`, a quoted Actions flow step whose reference stands whole as a
+  mapping value, `basic checks`, a Python `KeyError:` traceback, a curl `Bearer
+  $TOKEN`, `Designer`, `sessions_per_day`,
   `keyframe`, `oauth_provider` and exact metadata in the width the identity
   section states run, and a password that's really `expired`, `false`,
   `<hunter>` or `<your-token>` travels with them. The other side shouldn't be
   read away either. A shaped or quoted credential doesn't travel for standing in
-  a sentence, a trailing comment, behind a comma or indented under a status, but
-  an unquoted passphrase of plain words on one line (not indented onto the next),
-  a plain word in a comment or under a status, a secret in a GraphQL comment, a
-  sentence-shaped XML comment, a shaped XML `id=`, a plain value after an
-  unlisted wrapper, a bare comment with no key, a token alone in an array and a
-  URL with userinfo mentioned in a body sentence all travel. The strict scans'
-  1,024-byte bound still lets an endpoint with 1,100 spaces before the value run,
-  and `_method=expired DELETE` and `_method="" # DELETE` travel because
-  `DELETE` isn't shaped. The stems and owners are still a vocabulary, the config
+  a sentence, a trailing comment, behind a comma inside that comment, after a
+  flow mapping or indented under a status, but an unquoted passphrase of plain
+  words on one line (not indented onto the next), a plain word in a comment or
+  under a status, a lowercase scheme carrying a plain word, a Digest realm on
+  its own, a secret in a GraphQL comment, a sentence-shaped XML comment, a
+  shaped XML `id=`, a plain value after an unlisted wrapper, a bare comment
+  with no key, a shaped word in a comment on a later line after a named field
+  ended the wait, an escaped stringified credential under a heading or a fence
+  (the plain object there refuses, and the audit stays clean), a token alone in
+  an array and a URL with userinfo mentioned in a body sentence all travel. A
+  search never refuses a credential either: the query travels, a named one runs
+  scrubbed, and a bare shaped comment remains in the searched audit. An
+  endpoint's strict 1,024-byte bound, counted from the first byte that isn't
+  spacing on the value's first line, still lets a shaped word more than that far
+  behind an empty or status opening travel there, although config lines and
+  the scrubber have no such bound any more. `_method=expired DELETE` travels
+  only in data and `_method="" # DELETE` in data, raw `--input` and a note
+  header, because `DELETE` isn't shaped; a real key carrying either refuses.
+  The reader's prices run the other way beside those: a spaced `;` is a comment
+  where the tight spelling runs, a shaped word behind a comma and a colon in a
+  header refuses, `NOTE: "# abc123456"` beside a token in a flow refuses
+  because the comment reader doesn't know quotes, and clean flow without a
+  reference, a reference in an array or a complex expression and one under a
+  credential-named container keep refusing on api routes. The stems and owners are
+  still a vocabulary, the config
   spellings are still the ones one reader knows rather than every format, and raw
   fullwidth keys, a literal `\u0074oken=` in plain text and `_me thod=DELETE` run. Issue and pull-request body files meet only the content
   guard, so a token in an otherwise clean one isn't refused for being a token. An
@@ -3761,12 +4096,18 @@ and none of it is fixed by configuration.
   nobody inspected it whole, which takes a large binary upload with it, and content
   that reads as a JSON document and doesn't parse refuses as uninspectable even when
   it's clean (`{"a":1} is what came back`, `[1,2,] in the docs`, a whole
-  `{count: 2}`), while a log date, a version bracket and a plain container
-  closing into prose are ordinary Markdown and the escapes inside one still
-  answer for what they decode to. A run split across two strings or joined with
-  a `+` isn't one run, an unmarked wide spelling whose first unit isn't ASCII or
-  a non-breaking space isn't recognised as a document, and sixteen stringified
-  levels aren't reachable because the size limit answers at nine to twelve.
+  `{count: 2}`, `Log: {"a":1,} was in the middle.`, an indented code block where
+  a fence would run), while a log date, a version bracket, a plain container
+  closing into prose and `[] # no labels came back` are ordinary Markdown and
+  the escapes and strings inside one still answer for what they hold, which
+  makes `["[1e999]"] tail` and a number behind a mismatched container wider
+  refusals than they were. A run split across two strings or joined with a `+`
+  isn't one run. Marked wide text decodes whole, while unmarked bytes keep
+  their pattern, so two units that don't fit with the first among them still
+  hide a payload. Sixteen stringified levels aren't reachable because a clean
+  nest runs at nine (4,173 bytes) and refuses at ten (8,276), the smallest
+  chain runs at eleven (4,118) and is too big at twelve (8,216), and more text
+  reaches 8,192 bytes much earlier.
   Raw `--input` text is stricter than a field value on purpose, so prose mentioning
   `token=example` refuses as a request and runs inside `{"body":"…"}`. Run the
   legitimate credential calls by hand with the real gh, deliberately, rather than
@@ -3793,7 +4134,13 @@ and none of it is fixed by configuration.
   step or a caller's own wrapper searches `PATH` on its own terms, empty entry
   included. Dagrun's git backend resolves git in the parent process in both
   editions now, so a checkout-planted `./git` doesn't answer there, and every
-  Python spawn wrkviz makes itself resolves its first word. Rust wrkviz still
+  Python spawn wrkviz makes itself resolves its first word. Python's generic
+  seats keep that file as spelled, so a dispatching shim keeps its name there,
+  but the gh seats stay canonical and Rust dagrun's sync resolver and the Rust
+  planner's host resolver still canonicalize, so their `git`, `gh` and `unzip`
+  lose a shim's name; a shebangless first Python candidate also shadows a
+  working copy with `ENOEXEC`, and a missing interpreter gives `ENOENT`. Rust
+  wrkviz still
   spawns bare `zstd`, `xdg-open` and `kill` and runs its backends and `git init`
   as spelled, dagrun outside sync still spawns bare names in either edition —
   Python's `ps` and Rust's `getconf` and perf-row `git` among the differences —
@@ -3810,7 +4157,8 @@ and none of it is fixed by configuration.
   it, each named interpreter family goes whole, so `PYTHONPATH` and a harmless
   `PYTHONIOENCODING` go together, an `SSL` or `TLS` governing a name goes wherever
   it stands, a named TLS version included, `SHELL`, `MY_CA_PEM`, `CABUNDLE`, an
-  unlisted `FOO_PATH` or `FOO_PATHS` and `FOO_HOOK` go beside them, and
+  unlisted `FOO_PATH` or `FOO_PATHS`, `FOO_HOOK`, `PLUGINS_DIR`, `MODULES_HOME`
+  and `CA_BUNDLES` go beside them, and
   `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `RIGHT_TOKEN` go with the GitHub aliases.
   `CROSSLINE_DIR` survives, since its letters govern nothing, as do
   `MY_OUTPUT_PATH`, `FOO_HOME`, `GOLD` and deliberately `GH_PATH`. The families
@@ -3909,17 +4257,25 @@ and none of it is fixed by configuration.
   way: the word `mutation` in the variables or operation name behind a benign URL
   query prices a write where the same word before it or in a field reads, a
   valueless `query` mid-document or in `q=slow+query` on a URL writes where the
-  field spelling reads in both word orders, paginated included, assignments in a
-  body string and a query-shaped key in the variables write, a typed `@-` under any
-  name writes, a wide segment that doesn't end in the word can't vouch, a `=`
-  inside a branch name, a `priority:high` label, a host and port with no path, a
+  field spelling reads in both word orders, `q=query.py is:issue` paginated and
+  slurped at the defaults included. Assignments in a body string still write
+  where the assignment carries the name — `query .x=1` and `query.py:12` do,
+  `query. x=1` and `query is:issue mutation` read, and
+  `query is:issue,mutation` writes for want of a word boundary — as a
+  query-shaped key in the variables, a 200-deep clean input and a typed `@-`
+  under any name do. A wide segment that doesn't end in the word can't vouch, a
+  `=` inside a branch name, a `priority:high` label, a host and port with no
+  path (two fields, `api.example.com` and `com`, both named in the refusal), a
   one-slash scheme and a bare `T00:00` are fields to a restricted admin entry, and
   documents pool across endpoints while admin parameters answer per endpoint.
   Colon shapes that look like authorities (`?private:1/x`, `query://mutation{x}`)
   and an empty `;:x` still pass. Two exotic spellings read where the field writes
   (`graphql;qu{ery}=mutation`, a valueless `graphql;query x;`), a short hyphenated
   secret fits the preview shape, and a long endpoint or body is linear rather than
-  fast in every shape, with an ordinary call classifying twice. Whether a front end honours a matrix parameter, a colon assignment or a URL document is inference
+  fast in every shape, the index counted in the work test now. An ordinary call
+  that reaches its snapshot classifies twice, a local or early-refused one once,
+  and a `git-credential` argument makes those four and three. Whether a front end
+  honours a matrix parameter, a colon assignment or a URL document is inference
   nobody here has confirmed, and the safe side of that doubt is the one that
   charges or refuses.
 - **A separate flag value can look like a cost flag, and a later flag can't cancel an

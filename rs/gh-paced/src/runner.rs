@@ -1662,6 +1662,12 @@ mod tests {
     /// so the setsid one doesn't outlive the test it was started for.
     #[test]
     fn a_descendant_holding_the_pipes_cant_outlast_the_timeout() {
+        // This test spawns shells, so it holds the guard the snapshot
+        // and state tests observe lock releases under. Without it a
+        // child here could still be between fork and exec, holding a
+        // copy of a lock one of them had just released, and their sweep
+        // or drop would keep a directory they expected to be gone.
+        let _children = crate::state::child_guard();
         fn descendant(name: &str, script: &str, child_exits: bool) -> (Captured, Option<i32>) {
             let pidfile = std::env::temp_dir()
                 .join(format!("gh-paced-capture-{name}-{}", std::process::id()));
@@ -1746,6 +1752,10 @@ mod tests {
     /// test wrote, standing where gh-paced itself would stand.
     #[test]
     fn a_drainer_sees_the_settled_identity_and_no_token() {
+        // A writer child and then a drainer, so the same guard: the
+        // body runs past the drainer's own writing, by which point it
+        // has execed and closed what the fork handed it.
+        let _children = crate::state::child_guard();
         let dir = std::env::temp_dir().join(format!("gh-paced-drainer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1855,6 +1865,10 @@ mod tests {
     /// didn't ask for.
     #[test]
     fn a_capture_with_no_time_left_does_not_spawn() {
+        // The claim is that no child starts, and the guard costs
+        // nothing if that's true. If it stops being true the marker
+        // says so, rather than a lock test elsewhere flaking first.
+        let _children = crate::state::child_guard();
         let marker =
             std::env::temp_dir().join(format!("gh-paced-capture-no-spawn-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);

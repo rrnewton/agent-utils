@@ -2954,26 +2954,60 @@ const MAX_JSON_STRING_DEPTH: usize = 16;
 /// prose handed back a clean answer for an escaped run it never
 /// saw.
 ///
-/// At least half the units have to carry the pattern — a nonzero
-/// byte where the character belongs and zeroes elsewhere — so
-/// ordinary binary with a stray zero near the front doesn't become
-/// text. The first unit may miss it when every other unit keeps it,
+/// A byte-order mark names the width and the endianness outright,
+/// so marked bytes decode whole however many units don't fit the
+/// ASCII pattern. Stripping the mark and asking the unmarked
+/// question again was the bug here: two CJK characters, two
+/// zero-width spaces, or a CJK prefix beside a CJK character
+/// inside the body hid an escaped payload in all four encodings,
+/// because the unmarked reading allows only the first unit to
+/// miss. A mark isn't a guess, and the units behind one don't
+/// have to spell anything for the encoding to be the one it
+/// names. Non-ASCII units become `?` and Unicode spacing stays
+/// spacing, the way the shape reader's wide spelling already
+/// reads them.
+///
+/// Unmarked bytes keep their pattern, and its limit stays stated.
+/// At least half the units have to carry it — a nonzero byte where
+/// the character belongs and zeroes elsewhere — so ordinary
+/// binary with a stray zero near the front doesn't become text.
+/// The first unit may miss it when every other unit keeps it,
 /// because a zero-width space or a letter in front of a wide
-/// payload shouldn't hide the units behind it; that unit becomes
-/// `?`, as any unit that doesn't fit does, which keeps a non-ASCII
-/// character inside the body from hiding the shape around it.
+/// payload shouldn't hide the units behind it; two units that
+/// don't fit, with the first among them, still hide an unmarked
+/// payload, since nothing in such bytes says they're text rather
+/// than binary.
 fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
-    // A mark names the encoding outright; the units behind it
-    // still have to spell the shape.
-    for mark in [
-        &[0xff, 0xfe, 0, 0][..],
-        &[0, 0, 0xfe, 0xff],
-        &[0xff, 0xfe],
-        &[0xfe, 0xff],
+    for (mark, width, little) in [
+        (&[0xff, 0xfe, 0, 0][..], 4usize, true),
+        (&[0, 0, 0xfe, 0xff], 4, false),
+        (&[0xff, 0xfe], 2, true),
+        (&[0xfe, 0xff], 2, false),
     ] {
-        if let Some(rest) = bytes.strip_prefix(mark) {
-            return wide_text(rest);
-        }
+        let Some(rest) = bytes.strip_prefix(mark) else {
+            continue;
+        };
+        return Some(
+            rest.chunks(width)
+                .map(|unit| {
+                    if unit.len() < width {
+                        return b'?';
+                    }
+                    let mut scalar = 0u32;
+                    for (i, b) in unit.iter().enumerate() {
+                        let shift = if little { i } else { width - 1 - i } * 8;
+                        scalar |= u32::from(*b) << shift;
+                    }
+                    match scalar {
+                        1..=0x7f => scalar as u8,
+                        0xfeff | 0x00a0 | 0x1680 | 0x2000..=0x200b | 0x202f | 0x205f | 0x3000 => {
+                            b' '
+                        }
+                        _ => b'?',
+                    }
+                })
+                .collect(),
+        );
     }
     // Four first: UTF-32 also fits a two-byte reading with a
     // filler between every character, and that reading would
@@ -3289,7 +3323,11 @@ fn source_base64_run(bytes: &[u8]) -> usize {
 /// [`uninspectable_content`] decides that on the string's own
 /// bytes, which is also what lets a comment, an unquoted key or a
 /// wide encoding inside a string answer the way it answers at the
-/// top of a source. Each level's strings are disjoint pieces of
+/// top of a source. A plain container with comments or prose around
+/// it takes the walk too, since freeing `[] # no labels` shouldn't
+/// shelter the stringified level in `[\"[1e999]\"] # a note` or
+/// the same container closing into a sentence. Each level's
+/// strings are disjoint pieces of
 /// the level above and the depth is bounded, so the walk stays
 /// linear in the source however the nesting branches.
 fn json_string_run(value: &crate::identity::Json, depth: usize) -> Option<usize> {
@@ -3302,7 +3340,9 @@ fn json_string_run(value: &crate::identity::Json, depth: usize) -> Option<usize>
         if uninspectable_content(text.as_bytes()) {
             return None;
         }
-        if let Some(inner) = Json::parse(text.as_bytes()) {
+        if let Some(inner) = Json::parse(text.as_bytes())
+            .or_else(|| crate::identity::plain_container(text.as_bytes()))
+        {
             if matches!(inner, Json::Object(_) | Json::Array(_)) {
                 if depth >= MAX_JSON_STRING_DEPTH {
                     return None;
@@ -3434,17 +3474,26 @@ fn evaluate_after(
                  inspect the text inside it; send valid JSON, or plain text that \
                  doesn't open as a JSON object or array"
             ));
-        } else if *json
-            || crate::identity::looks_like_json(bytes)
-            || bytes.iter().find(|b| !matches!(b, b' ' | 0x09..=0x0d)) == Some(&b'"')
-        {
+        } else {
             // A top-level string takes this walk too, so the JSON
-            // inside it answers the way it would one level up.
-            // The duplicate-aware reader, since an escaped first
-            // `body` beside a small second one is still data gh
-            // sends, and its strings answer at any depth of
-            // JSON inside a string, as `json_string_run` explains.
-            if let Some(value) = crate::identity::Json::parse(bytes) {
+            // inside it answers the way it would one level up, and
+            // a plain container with comments or prose around
+            // it takes it as well, because freeing the shape
+            // shouldn't free the strings with it. The duplicate-aware reader,
+            // since an escaped first `body` beside a small second
+            // one is still data gh sends, and its strings answer at
+            // any depth of JSON inside a string, as
+            // `json_string_run` explains.
+            let parsed = if *json
+                || crate::identity::looks_like_json(bytes)
+                || bytes.iter().find(|b| !matches!(b, b' ' | 0x09..=0x0d)) == Some(&b'"')
+            {
+                crate::identity::Json::parse(bytes)
+                    .or_else(|| crate::identity::plain_container(bytes))
+            } else {
+                crate::identity::plain_container(bytes)
+            };
+            if let Some(value) = parsed {
                 match json_string_run(&value, 0) {
                     Some(inner) => run = run.max(inner),
                     None if !*truncated => reasons.push(format!(
@@ -5544,6 +5593,263 @@ mod tests {
                 matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
                 "{text:?}"
             );
+        }
+    }
+
+    /// The bracket stack says where a clean container ends, and a
+    /// mismatch doesn't stop the number walk. Escapes in these
+    /// spellings already refused, so the stack was the one place
+    /// still deciding whether a guard looked at all. Sentences,
+    /// fences, strings, comments and word-shaped numbers keep the
+    /// answers they had beside the mismatched family.
+    #[test]
+    fn a_mismatched_bracket_doesnt_end_the_number_walk() {
+        let cfg = Config::default();
+        let e = format!("{}{}", "A".repeat(9), r"\u0041").repeat(120);
+        for text in [
+            "[{] 1e999]".to_string(),
+            "[} 1e999]".into(),
+            "[1} 1e999]".into(),
+            "[{]} 1e999]".into(),
+            "[)] 1e999]".into(),
+            "[(] 1e999]".into(),
+            "{] 1e999}".into(),
+            "[[}] 1e999]".into(),
+            "[x} 1e999]".into(),
+            "[\"x\"} 1e999]".into(),
+            "[}] -1e999]".into(),
+            "[}] 1.8e308]".into(),
+            "# a comment\n[{] 1e999]".into(),
+            "[}] /*c*/ 1e999]".into(),
+            "[}] // c\n1e999]".into(),
+            // Nobody can name where this container ends, so the
+            // sentence behind it pays the same price an unclosed
+            // container already charged.
+            "[}] done, 1e999 overflowed".into(),
+            "[0, 1) is half open, so 1e999 is out".into(),
+            serde_json::json!({ "body": "[{] 1e999]" }).to_string(),
+            serde_json::json!({ "body": "[(] 1e999]" }).to_string(),
+            serde_json::json!({ "body": "[1e999] is what it returned" }).to_string(),
+            serde_json::json!({ "a": "[1e999]" }).to_string(),
+            // The comment that freed a plain container doesn't
+            // shelter its escapes, its numbers or a stringified
+            // level its strings hold.
+            "[1e999] # a note".into(),
+            "# a note\n[1e999]".into(),
+            format!("[\"{e}\"] # a note"),
+            format!("# a note\n[\"{e}\"]"),
+            format!("[\"{e}\"] /* unterminated"),
+            "[\"[1e999]\"] # a note".into(),
+            "[\"[1e999]\"] tail".into(),
+            "[\"[1e999]\"] # a note\nProse follows.\n".into(),
+            "[\"{\\\"a\\\":1,}\"] # a note".into(),
+            serde_json::json!({ "body": "[\"[1e999]\"] # a note" }).to_string(),
+            // An indented code block isn't a fence here: four spaces
+            // and a tab are JSON spacing on every route, so this
+            // guard can't tell Markdown from an api body somebody
+            // indented.
+            "    {\"a\":1,} indented code block\n    [1 2] too\n".into(),
+            "\t{\"a\":1,}\n".into(),
+            format!("{{token: \"${{{{ secrets.X }}}}\", body: \"{e}\"}}"),
+            "{token: \"${{ secrets.X }}\", n: 1e999}".into(),
+        ] {
+            for json in [true, false] {
+                let sources = vec![src("-b", inline(&text), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(_)),
+                    "{text:.80} json={json}"
+                );
+            }
+        }
+        for text in [
+            "the value 1e999 overflowed",
+            "```json\n[{] 1e999]\n```\nthe example\n",
+            "```json\n{\"a\":1,}\n```\nTrailing comma, as sent.\n",
+            "[1] the value 1e999 overflowed",
+            "[(cache)] the value 1e999 overflowed",
+            "[[1]] the value 1e999 overflowed",
+            "[1e999ms] duration",
+            "[}] 1e999ms]",
+            "[}] \"1e999\"]",
+            "[}] // 1e999\n]",
+            "[}] /* 1e999 */]",
+            "[\"1e999\"] tail",
+            "{\"a\":\"1e999\"}",
+            "{\"body\":\"1e999\"}",
+            "[] # no labels came back",
+            "{} # empty result from the API",
+            "# Title\n[1]",
+            "[\"bug\",\"ui\"] # the labels",
+            "[1] /* unterminated",
+            "with: {token: \"${{ secrets.GITHUB_TOKEN }}\", fetch-depth: 0}",
+            "env: {NODE_AUTH_TOKEN: \"${{ secrets.NPM_TOKEN }}\", CI: \"true\"}",
+        ] {
+            for json in [true, false] {
+                let sources = vec![src("-b", inline(text), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                    "{text:?} json={json}"
+                );
+            }
+        }
+    }
+
+    /// The parser's sliver doesn't depend on the route into the
+    /// number. Rust's `f64` parse accepts integers and exponents
+    /// serde rejects, so the same value refused inside an object
+    /// and ran alone or behind a tail; a token near the edge meets
+    /// serde itself now, respelled strict where its spelling wasn't.
+    #[test]
+    fn the_integer_sliver_answers_the_same_everywhere() {
+        let cfg = Config::default();
+        let sliver = format!("17976931348623157{}", "0".repeat(292));
+        let below = format!("17976931348623156{}", "0".repeat(292));
+        let max = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+        for text in [
+            sliver.clone(),
+            format!("-{sliver}"),
+            format!("+{sliver}"),
+            format!("# a comment\n{sliver}"),
+            format!("{sliver} // a note"),
+            format!("{{\"a\":{sliver}}}"),
+            format!("[{sliver}]"),
+            format!("[x,{sliver}]"),
+            format!("[{sliver}] tail"),
+            format!("[{sliver}] # a note"),
+            format!("[x,+{sliver}]"),
+            format!("[x,000{sliver}]"),
+            format!("[x,{sliver}.0]"),
+            format!("[x,{sliver}.]"),
+            format!("[{{] {sliver}]"),
+            max.to_string(),
+            format!("[x,{max}]"),
+            format!("{max}.0"),
+            "1.7976931348623158e308".into(),
+            "-1.7976931348623158e308".into(),
+            "[x,1.7976931348623158e308]".into(),
+            "[1.7976931348623158e308] tail".into(),
+            serde_json::json!({ "body": format!("[x,{sliver}]") }).to_string(),
+        ] {
+            for json in [true, false] {
+                let sources = vec![src("-b", inline(&text), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(_)),
+                    "{text:.80} json={json}"
+                );
+            }
+        }
+        for text in [
+            below.clone(),
+            format!("{{\"a\":{below}}}"),
+            format!("[x,{below}]"),
+            format!("[{below}] tail"),
+            format!("[{below}] # a note"),
+            "1.7976931348623157e308".into(),
+            "[x,1.7976931348623157e308]".into(),
+            "[1.7976931348623157e308] tail".into(),
+            "17976931348623157e292".into(),
+            "[x,17976931348623157e292]".into(),
+            "1e308".into(),
+            format!("[{}] is big", "9".repeat(308)),
+        ] {
+            let sources = vec![src("-b", inline(&text), false)];
+            assert!(
+                matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                "{text:.80}"
+            );
+        }
+    }
+
+    /// A byte-order mark names the encoding, so marked wide text
+    /// decodes however many units don't fit the ASCII pattern. Two
+    /// CJK characters in front of an escaped payload hid it in all
+    /// four encodings while the mark stood right there; the unmarked
+    /// pattern keeps its stated limit beside the marked cases.
+    #[test]
+    fn a_mark_decodes_wide_text_whole() {
+        let cfg = Config::default();
+        let body = vec![src("-b", SourceKind::Stdin, false)];
+        let input = vec![src("--input", SourceKind::Stdin, true)];
+        let e = format!("{}{}", "A".repeat(9), r"\u0041").repeat(120);
+        let esc = format!("{{\"body\":\"{e}\"}}");
+        let encode = |text: &str, width: usize, little: bool, mark: bool| {
+            let mut units: Vec<u32> = Vec::new();
+            if mark {
+                units.push(0xfeff);
+            }
+            if width == 2 {
+                units.extend(text.encode_utf16().map(u32::from));
+            } else {
+                units.extend(text.chars().map(|c| c as u32));
+            }
+            let mut out = Vec::new();
+            for unit in units {
+                let bytes = if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                };
+                out.extend_from_slice(if little {
+                    &bytes[..width]
+                } else {
+                    &bytes[4 - width..]
+                });
+            }
+            out
+        };
+        let payloads = [
+            format!("缓存{esc}"),
+            format!("\u{200b}\u{200b}{esc}"),
+            format!("缓{{\"a\":\"存\",\"b\":\"{e}\"}}"),
+            format!("缓存失效{esc}"),
+            format!("éé{esc}"),
+            format!("🔑🔑{esc}"),
+            format!("缓存失效了 \"{e}\""),
+            format!("\u{200b}{esc}"),
+            format!("缓{esc}"),
+            esc.clone(),
+        ];
+        for width in [2, 4] {
+            for little in [true, false] {
+                for text in &payloads {
+                    let bytes = encode(text, width, little, true);
+                    assert!(bytes.len() <= cfg.max_body_bytes, "{}", bytes.len());
+                    for sources in [&body, &input] {
+                        assert!(
+                            matches!(evaluate(sources, &cfg, Some(&bytes)), Verdict::Refuse(_)),
+                            "marked {width} little={little} {text:.50}"
+                        );
+                    }
+                }
+                // Ordinary marked prose and a commented plain
+                // container stay what UTF-8 calls them.
+                for text in [
+                    "缓存失效了, sadly.",
+                    "🔑🔑 the keys rotated",
+                    "[1] # a note",
+                    "[] # no labels came back",
+                    "缓存 [1] First, we tried the cache.",
+                ] {
+                    let bytes = encode(text, width, little, true);
+                    assert!(
+                        matches!(evaluate(&body, &cfg, Some(&bytes)), Verdict::Allow { .. }),
+                        "marked {width} little={little} {text:?}"
+                    );
+                }
+                // The unmarked limit, pinned rather than implied: one
+                // unit that doesn't fit doesn't hide a payload, and
+                // two with the first among them still do.
+                let one = encode(&format!("缓{esc}"), width, little, false);
+                assert!(matches!(
+                    evaluate(&body, &cfg, Some(&one)),
+                    Verdict::Refuse(_)
+                ));
+                let two = encode(&format!("缓存{esc}"), width, little, false);
+                assert!(
+                    matches!(evaluate(&body, &cfg, Some(&two)), Verdict::Allow { .. }),
+                    "unmarked {width} little={little}"
+                );
+            }
         }
     }
 

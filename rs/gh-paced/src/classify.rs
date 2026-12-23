@@ -3771,6 +3771,168 @@ fn wide_query_key(wide: &str, valued: bool) -> QueryKey {
     }
 }
 
+/// Whether whitespace or a control separates two words here. The
+/// hard separators can't stand in a wide segment at all, since the
+/// segment ends at each of them, so these are the only bytes that
+/// can divide its text into the words a body string holds.
+fn soft_separator(b: u8) -> bool {
+    b <= b' ' || b == 0x7f
+}
+
+/// The punctuation that separates one component of a name from the
+/// next, in the spellings a wide segment can still hold. A colon, an
+/// `=` and the hard separators end the segment, so they don't stand
+/// here.
+fn segment_component_separator(b: u8) -> bool {
+    matches!(b, b'.' | b'[' | b']' | b'/' | b'\\' | b'@')
+}
+
+/// Whether the word a caller scattered whitespace through crosses
+/// the boundary between `before` and `after`.
+///
+/// The pieces adjoining the boundary have to spell a stretch of
+/// `query` between them, which is what `qu ery` and each boundary of
+/// `q u e r y` do and what `query.py is` doesn't: the pieces there
+/// are `py` and `is`. A stretch rather than the whole word matters,
+/// since `r y` on its own says only `ry` and the reader walking
+/// backwards doesn't know yet whether a `q u e` stands in front of
+/// it. Crossing a boundary that turns out to spell nothing is
+/// harmless, because the name it builds still isn't a query.
+fn split_query_boundary(before: &str, after: &str) -> bool {
+    // The word can't cross a component separator, so only the
+    // fragment of each side beside the boundary can carry it.
+    let last = before
+        .rsplit(|c: char| c.is_ascii() && segment_component_separator(c as u8))
+        .next()
+        .unwrap_or("");
+    let first = after
+        .split(|c: char| c.is_ascii() && segment_component_separator(c as u8))
+        .next()
+        .unwrap_or("");
+    let before = component_pieces(last);
+    let after = component_pieces(first);
+    if before.is_empty()
+        || after.is_empty()
+        || before.last().is_some_and(|piece| piece.len() > 5)
+        || after.first().is_some_and(|piece| piece.len() > 5)
+    {
+        return false;
+    }
+    (1..=5.min(before.len())).any(|back| {
+        (1..=5.min(after.len())).any(|forward| {
+            let spelled: Vec<u8> = before[before.len() - back..]
+                .iter()
+                .chain(&after[..forward])
+                .flatten()
+                .copied()
+                .collect();
+            spelled.len() <= b"query".len()
+                && b"query"
+                    .windows(spelled.len())
+                    .any(|stretch| stretch == spelled)
+        })
+    })
+}
+
+/// The name an assignment in a body string actually carries, out of
+/// the wide segment behind it.
+///
+/// The segment runs from the last hard separator, and on an endpoint
+/// that's the right reach, because the text really is a parameter
+/// list. A body string isn't one. In `q=query.py is:issue` the only
+/// assignment is `is:` and its segment is the whole search string in
+/// front of it, so charging the segment called a filename a nested
+/// query and pagination then refused the call at 75. Free text
+/// before qualifiers is how search is normally written, and the
+/// qualifier's own name never mattered: a version, a bracket tag, an
+/// `@` mention or plain prose like `Fix the query. status: open`
+/// wrote the same way, while a comma rescued some of them only
+/// because it reset the segment. Punctuation was deciding rather
+/// than meaning.
+///
+/// So the name here is the contiguous word ending at the assignment,
+/// extended across whitespace only where that whitespace stands
+/// inside a name rather than between words: inside the word itself
+/// (`qu ery=`, `a qu ery.x=`, `nested[qu ery]=`, `q u e r y=`),
+/// in front of the punctuation that joins one component to the next
+/// (`query [x]=`, `query .x=`, `query /x=`), or behind an opening
+/// bracket (`query[ x]=`). A dot or a slash hanging off the end of
+/// the word before it doesn't extend anything, because
+/// `Fix the query. status: open` and `docs/query/ is:issue` are a
+/// sentence and a path rather than a name, and `query. x=1` and
+/// `query/ x=1` read beside a benign query for the same reason. That
+/// last pair is a real price of the distinction, stated rather than
+/// hidden: a space after the joining punctuation disconnects the
+/// name where a space in front of it doesn't, because only the
+/// first spelling is also ordinary prose.
+///
+/// The scan walks the segment's words once and then answers each
+/// boundary it crosses once, so a segment of many words costs its
+/// length rather than its square.
+fn body_assignment_name(wide: &str) -> &str {
+    let bytes = wide.as_bytes();
+    let mut words: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if soft_separator(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && !soft_separator(bytes[at]) {
+            at += 1;
+        }
+        words.push(start..at);
+    }
+    let Some(mut first) = words.len().checked_sub(1) else {
+        return wide;
+    };
+    while first > 0 {
+        let before = &wide[words[first - 1].clone()];
+        let after = &wide[words[first].start..];
+        let joins = after
+            .bytes()
+            .next()
+            .is_some_and(segment_component_separator)
+            || before.ends_with('[')
+            || split_query_boundary(before, after);
+        if !joins {
+            break;
+        }
+        first -= 1;
+    }
+    &wide[words[first].start..]
+}
+
+/// What an assignment in a body string holds when the assignment
+/// isn't itself a document: everything glued to it, up to the
+/// whitespace that starts the next word.
+///
+/// Hard separators don't end it, since `slow query a=1,mutation` has
+/// no word boundary in it and nobody here knows which separator a
+/// front end would have stopped at. Whitespace does, because in a
+/// search string it starts another term: `query is:issue mutation`
+/// searches for three things, while `slow query a=mutation` puts
+/// the word where the assignment's value belongs and keeps the
+/// price the guide names for it. Spacing and controls in front of
+/// the value don't make it empty, exactly as the cut value beside
+/// this already says.
+fn body_glued_value<'a>(
+    parameters: &'a DecodedParameters,
+    parameter: &EndpointParameter,
+) -> &'a str {
+    let bytes = parameters.text.as_bytes();
+    let mut start = parameter.value.start;
+    while start < bytes.len() && soft_separator(bytes[start]) {
+        start += 1;
+    }
+    let mut end = start;
+    while end < bytes.len() && !soft_separator(bytes[end]) {
+        end += 1;
+    }
+    &parameters.text[start..end]
+}
+
 /// A field or input key through [`query_key`], with its percent
 /// escapes off first the way the credential check reads a key, so
 /// `%71uery` doesn't answer differently in a field and in the URL
@@ -4142,7 +4304,18 @@ enum SupersetRoute {
 /// variables array holding `slow query` carry no parameter at all,
 /// while `graphql?query=query{a,query,b}` keeps its endpoint answer.
 /// Only assignments speak for a body string, which leaves
-/// `x=query=mutation{y}` writing. An assignment there with nothing
+/// `x=query=mutation{y}` writing, and an assignment there doesn't
+/// inherit the sentence in front of it as its name either.
+/// [`body_assignment_name`] reads the contiguous name the assignment
+/// actually carries, so a filename, a version or a bracket tag in
+/// front of an unrelated qualifier isn't a nested query, while an
+/// assignment whose own name is query-shaped keeps its whole tail.
+/// Where the word stands only in the words before an unrelated
+/// assignment, what answers is [`body_glued_value`]: `slow query
+/// a=mutation` writes because the word is the assignment's value,
+/// and `query is:issue mutation` reads because there it's another
+/// search term, with `query is:issue,mutation` writing again for
+/// want of a word boundary. An assignment there with nothing
 /// before its first separator (`title=My query:`, `x=query=;y`)
 /// doesn't vouch and doesn't sink a benign query beside it, since
 /// no real key stands empty; its whole tail still answers for a
@@ -4158,10 +4331,12 @@ enum SupersetRoute {
 /// request's query: `graphql;z=query{a(b:1)}` and a lone
 /// `-f 'x=query{mutation a(b:1)}'` read, because the tail the reader
 /// scanned started behind the colon. A wide name now vouches for a
-/// read only when the whole segment ends in the word, as `qu ery=`
-/// and `a.qu ery=` do. One that doesn't — a brace, an argument, or
-/// plain extra pieces behind the word, in `z=query x=1` as much as
-/// in `z=query{a(b:1)}` — still contributes its tail, and on an
+/// read only when the name the route reads ends in the word, as
+/// `qu ery=` and `a.qu ery=` do — the whole segment on an endpoint,
+/// the assignment's own name in a body string. One that doesn't — a
+/// brace, an argument, or plain extra pieces behind the word, in an
+/// endpoint's `z=query x=1` as much as in `z=query{a(b:1)}` — still
+/// contributes its tail, and on an
 /// endpoint still fails closed with nothing before its first
 /// separator, so `query{x}=mutation{y}` writes
 /// and a mutation behind the colon isn't lost; it just can't be the
@@ -4204,10 +4379,31 @@ fn superset_graphql_documents(
         let narrow = query_key(parameters.key(parameter));
         let (kind, vouches) = if narrow == QueryKey::Other && last.contains(&at) {
             let wide = &parameters.text[parameter.wide_key.clone()];
-            let kind = wide_query_key(wide, parameter.rest.is_some());
+            let valued = parameter.rest.is_some();
+            // On an endpoint the segment is the name, because the
+            // text is a parameter list. In a body string the
+            // assignment carries only its contiguous name, and a
+            // word standing in the words before it answers through
+            // the value glued to the assignment rather than through
+            // a tail that would swallow the next search term.
+            let name = match route {
+                SupersetRoute::Endpoint => wide,
+                SupersetRoute::BodyString => body_assignment_name(wide),
+            };
+            let kind = wide_query_key(name, valued);
+            if kind == QueryKey::Other
+                && route == SupersetRoute::BodyString
+                && wide_query_key(wide, valued) != QueryKey::Other
+            {
+                // Each glued value ends at the whitespace the next
+                // such assignment needs in front of it, so scanning
+                // them one by one stays linear where keeping a tail
+                // behind each occurrence wouldn't.
+                docs.mutation |= contains_word(body_glued_value(parameters, parameter), "mutation");
+            }
             // Only a document can vouch, so a long ordinary segment
             // doesn't pay for its pieces twice.
-            (kind, kind == QueryKey::Document && name_ends_in_query(wide))
+            (kind, kind == QueryKey::Document && name_ends_in_query(name))
         } else {
             (narrow, true)
         };
@@ -4807,15 +5003,23 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
     // stand there, while a short hyphenated secret such as
     // `abcd1234-efgh5678` can't be told from a preview name and
     // runs, so no document should promise more than the shape.
-    let header_name = |header: &str| {
+    // An override with nothing where its value belongs asks for
+    // nothing, in a header as in a field or an endpoint parameter:
+    // `X-HTTP-Method-Override:` refused here while `_method=` ran,
+    // and the credential header reader already says an empty header
+    // carries nothing however it's named. The value is what stands
+    // behind the first separator with separators and spacing off,
+    // so a quoted empty string, a comment and a method behind a
+    // space or an `=` all still hold something and refuse.
+    let header_override = |header: &str| {
         let header = header.trim();
         let cut = header.find([':', '=', ' ', '\t']).unwrap_or(header.len());
-        header[..cut].trim().to_string()
+        let value = header[cut..]
+            .trim_start_matches([':', '=', ' ', '\t'])
+            .trim();
+        !value.is_empty() && crate::identity::method_override_header(header[..cut].trim())
     };
-    let override_on_line = a
-        .headers
-        .iter()
-        .any(|h| crate::identity::method_override_header(&header_name(h)))
+    let override_on_line = a.headers.iter().any(|h| header_override(h))
         || a.raw_fields
             .iter()
             .chain(a.typed_fields.iter())
@@ -7597,6 +7801,45 @@ mod tests {
         ] {
             assert!(cls_argv(args).refusal.is_none(), "{args:?}");
         }
+        // An override with nothing where its value belongs asks for
+        // nothing, in a header as in a field: the header spelling
+        // refused while `_method=` ran. A quoted empty string, a
+        // comment and a stale method all hold something, so the
+        // direct routes keep refusing at the same line.
+        for header in [
+            "X-HTTP-Method-Override:",
+            "X-HTTP-Method-Override: ",
+            "x-http-method-override:\t",
+            "X-Method-Override:",
+            "X-HTTP-Method:",
+            "X-HTTP-Method-Override=",
+            "Method: DELETE",
+        ] {
+            assert!(
+                cls_argv(&["api", "user", "-H", header]).refusal.is_none(),
+                "{header:?}"
+            );
+        }
+        for header in [
+            "X-HTTP-Method-Override: DELETE",
+            "X-HTTP-Method-Override: expired DELETE",
+            "X-HTTP-Method-Override: \"\"",
+            "X-HTTP-Method-Override: # DELETE",
+            "X-HTTP-Method-Override=DELETE",
+            "X-HTTP-Method-Override DELETE",
+        ] {
+            assert!(
+                cls_argv(&["api", "user", "-H", header]).refusal.is_some(),
+                "{header:?}"
+            );
+        }
+        for args in [
+            &["api", "user", "-f", "_method=expired DELETE"][..],
+            &["api", "user", "-F", "_method=expired DELETE"][..],
+            &["api", "-X", "GET", "user?_method=expired%20DELETE"][..],
+        ] {
+            assert!(cls_argv(args).refusal.is_some(), "{args:?}");
+        }
         // The collaborator exemption names exactly one segment.
         for line in [
             "api -X DELETE repos/o/r/collaborators/u/permission",
@@ -8576,6 +8819,235 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Free text before a qualifier isn't that qualifier's name.
+    /// Skipping valueless names in a body string left anything with
+    /// an assignment behind it going through the endpoint's wide
+    /// reading, so the only assignment in `q=query.py is:issue`
+    /// inherited the whole search string and wrote as a nested
+    /// query, refusing at 75 once it was paginated. The qualifiers
+    /// in the test above all stand before the word, which is why
+    /// none of this showed.
+    #[test]
+    fn a_filename_before_a_qualifier_is_ordinary_data() {
+        let priced = |args: &[&str], class: Class, cost: u32| {
+            let c = cls_argv(args);
+            assert_eq!(
+                (c.class, c.cost, c.refusal.is_none()),
+                (class, cost, true),
+                "{args:?}: {c:?}"
+            );
+        };
+        let search = "query=query($q:String!){search(query:$q){nodes{id}}}";
+        let ordinary = [
+            "query.py is:issue",
+            "query.js is:open",
+            "query.rs language:Rust",
+            "query.sql is:issue label:bug",
+            "filename:query.py is:issue",
+            "repo:o/r query.py is:issue",
+            "is:issue query.py label:bug",
+            "query 3.5s is:issue",
+            "query v1.2 is:issue",
+            "query 1.2.3 label:bug",
+            "query example.com is:issue",
+            "query/results is:issue",
+            "query [perf] is:issue",
+            "query @octocat is:issue",
+            "query. is:issue",
+            "query.py timeout=30",
+            "Fix the query. status: open",
+            "Slow query. priority: high",
+            "query is:issue mutation",
+            "query label:bug mutation slow",
+            "slow query is:issue, mutation",
+            "query.x is:issue",
+            "nested[query] is:issue",
+            "docs/query/ is:issue",
+            "query took 3.5s timeout: 30",
+        ];
+        for text in ordinary {
+            for field in [format!("q={text}"), format!("title={text}")] {
+                priced(
+                    &["api", "graphql", "-f", search, "-f", &field],
+                    Class::Read,
+                    1,
+                );
+            }
+        }
+        // Representative strings through every route a body string
+        // travels, typed files and deep inputs included, since each
+        // level is a body string again rather than a parameter list.
+        let dir = std::env::temp_dir().join(format!("gh-paced-filename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (at, text) in [
+            "query.py is:issue",
+            "query 3.5s is:issue",
+            "query [perf] is:issue",
+            "Fix the query. status: open",
+            "query is:issue mutation",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let field = format!("q={text}");
+            let variables = format!("variables={}", serde_json::json!({ "q": text }));
+            let array = format!(
+                "variables={}",
+                serde_json::json!({ "a": [1, [text], { "b": text }] })
+            );
+            let mut stringified = text.to_string();
+            for _ in 0..2 {
+                stringified = serde_json::json!({ "s": stringified }).to_string();
+            }
+            let stringified = format!("x={stringified}");
+            let typed = dir.join(format!("typed{at}.txt"));
+            std::fs::write(&typed, text).unwrap();
+            let typed = format!("q=@{}", typed.display());
+            let typed_json = dir.join(format!("typed{at}.json"));
+            std::fs::write(&typed_json, serde_json::json!({ "q": text }).to_string()).unwrap();
+            let typed_json = format!("variables=@{}", typed_json.display());
+            let input = dir.join(format!("input{at}.json"));
+            std::fs::write(
+                &input,
+                serde_json::json!({
+                    "query": "query($q:String!){search(query:$q){nodes{id}}}",
+                    "variables": { "a": [[[{ "q": text }]]] },
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let input = input.display().to_string();
+            for args in [
+                vec!["api", "graphql", "-f", search, "-f", &field],
+                vec!["api", "graphql", "-f", search, "-F", &field],
+                vec!["api", "graphql", "-f", search, "-f", &variables],
+                vec!["api", "graphql", "-f", search, "-f", &array],
+                vec!["api", "graphql", "-f", search, "-f", &stringified],
+                vec!["api", "graphql", "-f", search, "-F", &typed],
+                vec!["api", "graphql", "-f", search, "-F", &typed_json],
+                vec!["api", "graphql", "--input", &input],
+            ] {
+                priced(&args, Class::Read, 1);
+            }
+            for flags in [&["--paginate"][..], &["--paginate", "--slurp"][..]] {
+                let mut args = vec!["api", "graphql"];
+                args.extend(flags);
+                args.extend(["-f", search, "-f", &field]);
+                priced(&args, Class::Read, 10);
+            }
+            priced(
+                &["api", "graphql", "--paginate", "--input", &input],
+                Class::Read,
+                10,
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The assignments the guide names keep their prices. A word
+        // behind an unrelated assignment answers through the value
+        // glued to it, so the mutation that's a value writes where
+        // the one that's another search term above reads, and a
+        // comma with no word boundary writes again. Spaced and
+        // nested names are the assignment's own, in every spelling
+        // whitespace can stand inside one.
+        for text in [
+            "slow query a=mutation",
+            "slow query a= mutation",
+            "slow query a=1,mutation",
+            "query: mutation mentioned",
+            "query is:issue,mutation",
+            "query.py timeout=mutation",
+            "a qu ery=mutation{y}",
+            "qu ery.x=1",
+            "a qu ery.x=1",
+            "qu ery[x]=1",
+            "nested[qu ery]=1",
+            "q u e r y=mutation{y}",
+            "query [x]=1",
+            "query .x=1",
+            "query /x=1",
+            "query[ x]=1",
+            "qu ery .x=1",
+            "query.x=1",
+            "nested[query]=1",
+            "query/x=1",
+            "query.py:12",
+            "query=;mutation{y}",
+            "a qu ery=;mutation{y}",
+            "query{a(b:1)} mutation",
+            "qu%20ery.x=1",
+            "qu ery%3Dmutation",
+        ] {
+            let field = format!("x={text}");
+            let variables = format!("variables={}", serde_json::json!({ "s": text }));
+            priced(
+                &["api", "graphql", "-f", "query=query{x}", "-f", &field],
+                Class::Write,
+                1,
+            );
+            priced(
+                &["api", "graphql", "-f", "query=query{x}", "-f", &variables],
+                Class::Write,
+                1,
+            );
+        }
+        // A space after the joining punctuation is a sentence or a
+        // path rather than a name, which is the stated price of the
+        // distinction, and a benign spaced name still vouches.
+        for text in ["query. x=1", "query/ x=1", "query a .x=1"] {
+            let field = format!("x={text}");
+            priced(
+                &["api", "graphql", "-f", "query=query{x}", "-f", &field],
+                Class::Read,
+                1,
+            );
+        }
+        priced(
+            &["api", "graphql", "-f", "x=a qu ery=query{y}"],
+            Class::Read,
+            1,
+        );
+        priced(
+            &["api", "graphql", "-f", "q=query.py is:issue"],
+            Class::Write,
+            1,
+        );
+        // The endpoint didn't loosen at all, because it really is a
+        // parameter list: the same search text in a segment, a
+        // valueless name and the bracket shapes keep their answers.
+        for endpoint in [
+            "graphql;z=query.py is:issue",
+            "graphql;z=query [perf] is:issue",
+            "graphql;z=query is:issue mutation",
+            "graphql;query. x=1",
+            "graphql;query.x;",
+            "graphql;nested[query];",
+            "graphql?query=query{x}&q=slow+query",
+        ] {
+            priced(
+                &["api", "-X", "GET", endpoint, "-f", "query=query{x}"],
+                Class::Write,
+                1,
+            );
+        }
+        priced(
+            &[
+                "api",
+                "-X",
+                "GET",
+                "graphql;a[ perf=1",
+                "-f",
+                "query=query{x}",
+            ],
+            Class::Read,
+            1,
+        );
+        priced(
+            &["api", "search/issues?q=query.py+is:issue"],
+            Class::Search,
+            1,
+        );
+    }
+
     /// A wide segment charges for its tail without supplying the
     /// query a request was missing. Truncating a name at its first
     /// brace protects an ordinary directive, but that same
@@ -8753,6 +9225,31 @@ mod tests {
             let c = hooks(endpoint, !endpoint.contains("?name="));
             assert!(c.refusal.is_some(), "{endpoint:?}: {c:?}");
             assert!(c.admin_allow.is_none(), "{endpoint:?}: {c:?}");
+        }
+        // The refusal names every name the entry would need. A host
+        // and port stands whole and under its last dotted piece, so
+        // listing only `api.example.com` meets a second refusal for
+        // `com`, and listing both admits the call.
+        let refusal = hooks("repos/o/r/hooks?name=api.example.com:8443", false)
+            .refusal
+            .unwrap();
+        assert!(refusal.contains("\"api.example.com,com\""), "{refusal}");
+        for (fields, admitted) in [
+            ("name,api.example.com", false),
+            ("name,api.example.com,com", true),
+        ] {
+            let cfg = cfg_allow(&format!("POST repos/o/r/hooks fields={fields}\n"));
+            let c = classify(
+                &[
+                    "api".into(),
+                    "-X".into(),
+                    "POST".into(),
+                    "repos/o/r/hooks?name=api.example.com:8443".into(),
+                ],
+                &cfg,
+            );
+            assert_eq!(c.refusal.is_none(), admitted, "{fields}: {c:?}");
+            assert_eq!(c.admin_allow.is_some(), admitted, "{fields}: {c:?}");
         }
         // An override spelled with digits refuses for its own
         // reason, and listing the field admits the assignment.
@@ -8995,6 +9492,32 @@ mod tests {
         args.push("-f".into());
         args.push("query=query{x}".into());
         assert_eq!(classify(&args, &Config::default()).class, Class::Read);
+        // A body string's words are the same question. The name
+        // reader walks a segment's words once and each glued value
+        // ends at the whitespace the next such assignment needs, so
+        // many words, many qualifiers and many bracket tags answer
+        // at the class their short spellings get.
+        for (text, class) in [
+            (
+                format!("{}query.py is:issue", "a ".repeat(30_000)),
+                Class::Read,
+            ),
+            ("query is:issue ".repeat(8_000), Class::Read),
+            ("query a=1 ".repeat(8_000), Class::Read),
+            (
+                format!("query {}is:issue", "[a] ".repeat(20_000)),
+                Class::Read,
+            ),
+            (format!("query {}=1", ".a ".repeat(20_000)), Class::Write),
+            (
+                format!("{}qu ery=mutation{{y}}", "a ".repeat(30_000)),
+                Class::Write,
+            ),
+        ] {
+            let field = format!("q={text}");
+            let c = cls_argv(&["api", "graphql", "-f", "query=query{x}", "-f", &field]);
+            assert_eq!(c.class, class, "{} bytes: {c:?}", text.len());
+        }
     }
 
     /// A long endpoint is linear with a large constant, and the
