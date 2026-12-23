@@ -939,7 +939,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_frozen_validate_batch_closes_operation_owned_fds_before_censuses",
         "test_frozen_validate_batch_accepts_exact_validation_removal_proof",
         "test_frozen_validate_batch_fresh_census_does_not_ignore_current_process",
-        "test_frozen_validate_detects_pre_exclusion_same_uid_holder_and_rolls_back",
         "test_frozen_validate_excludes_late_same_uid_checkout_entry",
         "test_frozen_validate_sealed_guard_fd_cannot_open_late_payload",
         "test_frozen_validate_checkout_binds_terminal_record_fields",
@@ -949,7 +948,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_frozen_validate_recovery_refuses_absent_prepared_path_twice",
         "test_frozen_validate_recovery_refuses_changed_identity_binding",
         "test_frozen_validate_recovery_refuses_changed_terminal_record_digest",
-        "test_frozen_validate_rebinds_external_proof_after_exclusion_census",
         "test_frozen_validate_refuses_disappearance_after_final_check",
         "test_frozen_validate_refuses_cross_device_exclusion_root",
         "test_frozen_validate_refuses_fenced_replacement_after_final_check",
@@ -974,7 +972,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_ownerless_apply_with_remote_proof_needs_no_egress",
         "test_ownerless_proof_apply_refuses_a_dirty_tree",
         "test_ownerless_remote_proof_refusals_preserve_the_worktree",
-        "test_ownerless_validate_batch_removes_terminal_frozen_checkout",
         "test_process_entering_after_final_scan_before_path_move_is_not_deleted",
         "test_process_path_census_reports_a_live_user_while_unrelated_processes_exit_during_it",
         "test_recover_finishes_an_image_slot_removal_interrupted_at_its_fence",
@@ -1033,6 +1030,36 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The terminal removal, the proof rebinds and the pre-exclusion
+    # holder run their journaled exclusion as mapped namespace root, so
+    # they don't reach real sudo (#2685). Pin the four cases by equality,
+    # since the rebind's two mutations sit at different proof layers and
+    # losing one shouldn't pass quietly.
+    batch_prefix = "wrkslots/tests/test_lifecycle.py::"
+    batch_tests = {
+        batch_prefix + "test_ownerless_validate_batch_removes_terminal_frozen_checkout",
+        batch_prefix
+        + "test_frozen_validate_rebinds_external_proof_after_exclusion_census"
+        + "[external-bytes-service-result changed bytes]",
+        batch_prefix
+        + "test_frozen_validate_rebinds_external_proof_after_exclusion_census"
+        + "[external-inode-scorecard-handoff regular-file identity changed]",
+        batch_prefix
+        + "test_frozen_validate_detects_pre_exclusion_same_uid_holder_and_rolls_back",
+    }
+    batch_names = (
+        "test_ownerless_validate_batch_removes_terminal_frozen_checkout",
+        "test_frozen_validate_rebinds_external_proof_after_exclusion_census",
+        "test_frozen_validate_detects_pre_exclusion_same_uid_holder_and_rolls_back",
+    )
+    assert {
+        name
+        for name in mapped
+        if name.removeprefix(batch_prefix).split("[", 1)[0] in batch_names
+    } == batch_tests
+    assert not batch_tests & ordinary
+    assert not batch_tests & mapped_root
 
     makefile = re.sub(
         r"\s+",

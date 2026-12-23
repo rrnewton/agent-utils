@@ -2419,6 +2419,140 @@ def stub_validate_batch_censuses(
     )
 
 
+def trust_frozen_parser_executables_in_mapped_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> bool:
+    """Let the pinned parser run where mapped root can't see host root.
+
+    The gate maps only the operator, so /usr/bin/git and /usr/bin/python3
+    look like nobody's and the product refuses them by design. A case whose
+    subject sits past the parser therefore trusts exactly those two system
+    paths, under exactly their parser labels, and only in that namespace;
+    every other path or label still goes through the real check, and an
+    identity namespace installs nothing. Resolving the parser path does
+    accept a symlinked /usr/bin/git where the real check refuses
+    resolved != path, which is test-only trust in a namespace that can't
+    prove host root anyway. The check itself keeps its own coverage in
+    test_root_owned_executable_accepts_host_root_helper, its mapped-root
+    negative, and the ordinary frozen-parser family.
+    """
+
+    if os.geteuid() != 0 or wrkslots._has_identity_user_namespace():
+        return False
+    real = wrkslots._root_owned_executable
+    parser_paths = {
+        "Git": Path("/usr/bin/git"),
+        "Python": Path("/usr/bin/python3").resolve(strict=True),
+    }
+
+    def trusted(path: Path, label: str) -> wrkslots._TrustedExecutablePath:
+        if parser_paths.get(label) != path:
+            return real(path, label)
+        resolved = path.resolve(strict=True)
+        # The real chain, so _recheck_trusted_executable still compares
+        # identities before execution rather than only re-resolving.
+        return wrkslots._TrustedExecutablePath(
+            resolved,
+            tuple(
+                wrkslots._trusted_path_identity(candidate)
+                for candidate in (resolved, *resolved.parents)
+            ),
+        )
+
+    monkeypatch.setattr(wrkslots, "_root_owned_executable", trusted)
+    return True
+
+
+def test_mapped_root_parser_trust_covers_only_the_system_parser_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A recording sentinel stands in for the real check before the trust
+    # installs, so delegation is observable whatever binaries a runner has
+    # and whatever the real check would say about this namespace. Anything
+    # the helper trusts itself never reaches the sentinel.
+    delegated: list[tuple[Path, str]] = []
+
+    def sentinel(path: Path, label: str) -> NoReturn:
+        delegated.append((path, label))
+        raise wrkslots.Refusal(f"recording sentinel: {label} {path}")
+
+    monkeypatch.setattr(wrkslots, "_root_owned_executable", sentinel)
+    # Non-root in a non-identity namespace: the identity check can't explain
+    # this refusal, so dropping the euid check turns it red even where the
+    # pin runs bare rather than as mapped root.
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(wrkslots, "_has_identity_user_namespace", lambda: False)
+    assert not trust_frozen_parser_executables_in_mapped_root(monkeypatch)
+    assert wrkslots._root_owned_executable is sentinel
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(wrkslots, "_has_identity_user_namespace", lambda: True)
+    assert not trust_frozen_parser_executables_in_mapped_root(monkeypatch)
+    assert wrkslots._root_owned_executable is sentinel
+
+    monkeypatch.setattr(wrkslots, "_has_identity_user_namespace", lambda: False)
+    assert trust_frozen_parser_executables_in_mapped_root(monkeypatch)
+    git = Path("/usr/bin/git")
+    python = Path("/usr/bin/python3").resolve(strict=True)
+    assert wrkslots._root_owned_executable(git, "Git").path == (
+        git.resolve(strict=True)
+    )
+    assert wrkslots._root_owned_executable(python, "Python").path == python
+    for path, label in ((git, "Git"), (python, "Python")):
+        trusted = wrkslots._root_owned_executable(path, label)
+        assert [identity[0] for identity in trusted.identities] == [
+            trusted.path,
+            *trusted.path.parents,
+        ]
+        wrkslots._recheck_trusted_executable(trusted)
+    assert delegated == []
+
+    # Every other program cli.py names under /usr/bin, each under its own
+    # label -- sudo and busctl explicitly, the census and exclusion
+    # programs as program.name in the root-owned and same-uid runners, and
+    # names like env and unshare that don't reach the real check yet.
+    # Deriving the set from the source keeps a new runner program from
+    # slipping past a hand-written list, which had already missed those
+    # two, and widening the trust map instead of stubbing a census goes red
+    # here. The sentinel needs no existence filter, since delegation
+    # doesn't need the binary to exist. The parser paths under wrong or
+    # swapped labels, a parser label on another path, and the parser paths
+    # in the spelling the call sites don't use (Git unresolved, Python
+    # resolved) delegate too.
+    others = sorted(
+        set(
+            re.findall(
+                r"/usr/bin/([A-Za-z0-9][A-Za-z0-9_+-]*)",
+                Path(wrkslots.__file__).read_text(encoding="utf-8"),
+            )
+        )
+        - {"git", "python3"}
+    )
+    assert {"sudo", "find", "busctl"} <= set(others)
+    cases: list[tuple[Path, str]] = [
+        (Path(f"/usr/bin/{name}"), name) for name in others
+    ]
+    cases += [
+        (python, "find"),
+        (python, "sudo"),
+        (python, python.name),
+        (git, "find"),
+        (git, "git"),
+        (git, "Python"),
+        (python, "Git"),
+        (Path("/usr/bin/find"), "Git"),
+        (Path("/usr/bin/find"), "Python"),
+    ]
+    if Path("/usr/bin/python3") != python:
+        cases.append((Path("/usr/bin/python3"), "Python"))
+    if git.resolve(strict=True) != git:
+        cases.append((git.resolve(strict=True), "Git"))
+    for path, label in cases:
+        with pytest.raises(wrkslots.Refusal, match="recording sentinel"):
+            wrkslots._root_owned_executable(path, label)
+    assert delegated == cases
+
+
 def validation_exclusion_guard(project: Path) -> Path:
     journal = wrkslots._journal_path(wrkslots._load_config(str(project), "testhost"))
     value = json.loads(journal.read_text(encoding="utf-8"))
@@ -4813,17 +4947,24 @@ def test_ownerless_batch_classification_is_read_only_beside_live_dirty_create(
     assert legacy.stat(follow_symlinks=False).st_ino == inode
 
 
-@pytest.mark.ordinary_environment
 def test_ownerless_validate_batch_removes_terminal_frozen_checkout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
 ) -> None:
+    # The censuses and owner cgroup are stubbed and the coordinator is this
+    # process, so the only privilege left is the root-owned exclusion
+    # guard. Mapped namespace root owns that guard for real, and the
+    # scoped parser trust covers the one check mapped root can't make,
+    # so no sudo runs (#2685).
     require_host_temp_exclusion_view(tmp_path)
     project, repository, _remote = make_project(tmp_path)
     checkout, record, target_sha = prepare_frozen_validation_checkout(
         project, repository, monkeypatch=monkeypatch
     )
+    install_validation_exclusion_fixture(project, monkeypatch, request)
+    trust_frozen_parser_executables_in_mapped_root(monkeypatch)
     stub_validate_batch_censuses(monkeypatch)
 
     rc = wrkslots.main(
@@ -6181,7 +6322,6 @@ def test_frozen_validate_batch_accepts_exact_validation_removal_proof(
     assert not checkout.exists()
 
 
-@pytest.mark.ordinary_environment
 @pytest.mark.parametrize(
     ("mutation", "message"),
     (
@@ -6193,9 +6333,15 @@ def test_frozen_validate_rebinds_external_proof_after_exclusion_census(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
     mutation: str,
     message: str,
 ) -> None:
+    # The censuses are stubbed apart from the mutation the exclusion
+    # census itself makes, and the coordinator is this process, so the
+    # proof rebind past the real guard needs mapped namespace root
+    # rather than the host (#2685).
+    require_host_temp_exclusion_view(tmp_path)
     project, repository, _remote = make_project(tmp_path)
     commit_validation_removal_schema(repository, schema_version=3)
     checkout, record, _target_sha = prepare_frozen_validation_checkout(
@@ -6210,6 +6356,8 @@ def test_frozen_validate_rebinds_external_proof_after_exclusion_census(
         checkout_path=checkout,
         run_record=record,
     )
+    install_validation_exclusion_fixture(project, monkeypatch, request)
+    trust_frozen_parser_executables_in_mapped_root(monkeypatch)
     stub_validate_batch_censuses(monkeypatch)
     observed_guards: list[Path] = []
 
@@ -7539,16 +7687,24 @@ def test_validation_exclusion_fixture_preserves_host_root_boundary(
         )
 
 
-@pytest.mark.ordinary_environment
 def test_frozen_validate_detects_pre_exclusion_same_uid_holder_and_rolls_back(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
 ) -> None:
+    # The holder is a real child of this process and the fresh census
+    # reads its real /proc cwd, but it enters before the exclusion move,
+    # so there's no kernel boundary between uids here: mapped namespace
+    # root owns the guard, and the holder shares the coordinator's uid
+    # in that namespace just as it did on the host (#2685).
+    require_host_temp_exclusion_view(tmp_path)
     project, repository, _remote = make_project(tmp_path)
     checkout, record, _target_sha = prepare_frozen_validation_checkout(
         project, repository, monkeypatch=monkeypatch, name="pre-exclusion-holder"
     )
+    install_validation_exclusion_fixture(project, monkeypatch, request)
+    trust_frozen_parser_executables_in_mapped_root(monkeypatch)
     stub_validate_batch_censuses(monkeypatch)
     holder: subprocess.Popen[str] | None = None
     guards: list[Path] = []
