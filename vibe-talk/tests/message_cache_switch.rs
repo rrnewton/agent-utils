@@ -47,6 +47,21 @@ fn inode(path: &Path) -> u64 {
     std::fs::metadata(path).expect("metadata").ino()
 }
 
+/// The file's inode, with the file itself held open so the number stays
+/// that file's for as long as the caller keeps the handle. A bare number
+/// can't tell a replacement from the original, because ext4 hands a
+/// freed inode straight to the next file made in its place — an erased
+/// cache came back under exactly the number the test had recorded, and
+/// the case read a correct erase as one that never ran. The kernel
+/// doesn't free an inode while a descriptor holds it, so the fresh file
+/// has to take another number, and a file that stands untouched keeps
+/// its own. A plain open takes no lock, so the erase under test isn't
+/// impeded by the handle that watches it.
+fn pinned_inode(path: &Path) -> (u64, std::fs::File) {
+    let file = std::fs::File::open(path).expect("pin the cache file");
+    (file.metadata().expect("metadata").ino(), file)
+}
+
 /// The test server's configuration, with `table` as its `[message_cache]` body, or none.
 fn config_text(dir: &Path, table: Option<&str>) -> String {
     let mut text = format!(
@@ -283,7 +298,7 @@ async fn a_pending_erase_recorded_beside_the_store_erases_at_the_next_start_and_
     let scratch = TempDir::new("cache-always-pending");
     let dir = scratch.path();
     let (state, clock) = filled_server(dir, 5).await;
-    let before = inode(&default_cache(dir));
+    let (before, _pin) = pinned_inode(&default_cache(dir));
     stop(state);
     // The pending record written, and the process gone before it erased.
     marker::write_pending(&sidecar(dir), &default_cache(dir), T0).expect("pending");
@@ -311,7 +326,7 @@ async fn the_legacy_off_marker_erases_at_the_next_start() {
     let scratch = TempDir::new("cache-always-legacy-off");
     let dir = scratch.path();
     let (state, clock) = filled_server(dir, 3).await;
-    let before = inode(&default_cache(dir));
+    let (before, _pin) = pinned_inode(&default_cache(dir));
     stop(state);
     let mut legacy = marker::Sidecar {
         off: true,
@@ -393,7 +408,7 @@ async fn put_false_erases_and_opens_fresh_and_put_true_is_a_noop() {
     let scratch = TempDir::new("cache-always-erase");
     let dir = scratch.path();
     let (state, _clock) = filled_server(dir, 5).await;
-    let before = inode(&default_cache(dir));
+    let (before, _pin) = pinned_inode(&default_cache(dir));
 
     let (status, body) = switch(&state, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");

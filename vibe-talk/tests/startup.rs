@@ -742,7 +742,12 @@ fn the_binary_always_opens_the_message_cache_honours_a_pending_erase_and_refuses
             .paths,
         vec![cache.clone()]
     );
-    let held_inode = std::fs::metadata(&cache).expect("cache metadata").ino();
+    // Held open, not just numbered: the kernel doesn't free an inode while a descriptor
+    // holds it, so the fresh cache can't come back under the erased one's number the way
+    // it did on the hosted runner's ext4, where a correct erase read as one that never ran.
+    // A plain open takes no lock, so the next start's erase isn't impeded by the handle.
+    let _pin = std::fs::File::open(&cache).expect("pin the cache file");
+    let held_inode = _pin.metadata().expect("cache metadata").ino();
 
     // An erase recorded pending (as a crash mid-erase leaves it) is honoured
     // at the next start: the file is erased and a fresh one opened.

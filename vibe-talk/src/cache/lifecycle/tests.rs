@@ -40,6 +40,21 @@ fn inode(path: &Path) -> u64 {
     std::fs::metadata(path).expect("metadata").ino()
 }
 
+/// The file's inode, with the file itself held open so the number stays
+/// that file's for as long as the caller keeps the handle. A bare number
+/// can't tell a replacement from the original, because ext4 hands a
+/// freed inode straight to the next file made in its place — an erased
+/// cache came back under exactly the number the test had recorded, and
+/// the case read a correct erase as one that never ran. The kernel
+/// doesn't free an inode while a descriptor holds it, so the fresh file
+/// has to take another number, and a file that stands untouched keeps
+/// its own. A plain open takes no lock, so the erase under test isn't
+/// impeded by the handle that watches it.
+fn pinned_inode(path: &Path) -> (u64, std::fs::File) {
+    let file = std::fs::File::open(path).expect("pin the cache file");
+    (file.metadata().expect("metadata").ino(), file)
+}
+
 fn registered_cache_path(config: &Config) -> PathBuf {
     let store = config.storage.path.clone().expect("store");
     let sidecar = marker::load(&marker::sidecar_path(&store)).expect("sidecar loads");
@@ -109,7 +124,7 @@ async fn a_pending_erase_survives_a_crash_and_erases_at_the_next_start() {
         marker::write_pending(&marker::sidecar_path(&store), &cache_path, 7).expect("pending");
         cache_path
     };
-    let before = inode(&cache_path);
+    let (before, _pin) = pinned_inode(&cache_path);
     let sink = Sink::off();
     let (started, lifecycle) = Lifecycle::start(&config, &sink);
     assert_eq!(started, Started::Opened);
@@ -138,7 +153,7 @@ async fn the_legacy_off_switch_is_honoured_as_an_erase() {
         marker::store(&marker::sidecar_path(&store), &sidecar).expect("legacy sidecar");
         cache_path
     };
-    let before = inode(&cache_path);
+    let (before, _pin) = pinned_inode(&cache_path);
     let sink = Sink::off();
     let (started, lifecycle) = Lifecycle::start(&config, &sink);
     assert_eq!(started, Started::Opened);
@@ -163,7 +178,7 @@ async fn a_damaged_sidecar_erases_preserves_aside_and_writes_fresh() {
     };
     let store = config.storage.path.clone().expect("store");
     std::fs::write(marker::sidecar_path(&store), b"{damaged").expect("damage sidecar");
-    let before = inode(&cache_path);
+    let (before, _pin) = pinned_inode(&cache_path);
     let sink = Sink::off();
     let (started, lifecycle) = Lifecycle::start(&config, &sink);
     assert_eq!(started, Started::Opened);
@@ -217,7 +232,7 @@ async fn an_erase_while_locked_records_pending_touches_nothing_and_is_honoured_o
         registered_cache_path(&config)
     };
     let holder = MessageCache::open(CacheOptions::new(&cache_path)).expect("holder opens");
-    let held_inode = inode(&cache_path);
+    let (held_inode, _pin) = pinned_inode(&cache_path);
     let sink = Sink::off();
     let (_started, lifecycle) = Lifecycle::start(&config, &sink);
     let status = lifecycle.erase_now(&sink).await.expect("erase answers");
@@ -371,7 +386,7 @@ async fn discovery_never_claims_a_live_neighbours_sidecar() {
     let path_b = dir.join("b.sqlite3");
     let sink_a = Sink::off();
     let (_started, _lifecycle_a) = Lifecycle::start(&config_explicit(&path_a), &sink_a);
-    let a_inode = inode(&path_a);
+    let (a_inode, _pin) = pinned_inode(&path_a);
     let sink_b = Sink::off();
     let (started, _lifecycle_b) = Lifecycle::start(&config_explicit(&path_b), &sink_b);
     assert_eq!(started, Started::Opened);
@@ -421,7 +436,7 @@ async fn discovery_ignores_a_store_anchored_sidecar() {
         marker::write_pending(&marker::sidecar_path(&store), &cache, 13).expect("store pending");
         cache
     };
-    let store_inode = inode(&store_cache);
+    let (store_inode, _pin) = pinned_inode(&store_cache);
     let path_b = dir.join("b.sqlite3");
     let sink = Sink::off();
     let (started, _lifecycle) = Lifecycle::start(&config_explicit(&path_b), &sink);
@@ -440,7 +455,7 @@ async fn purge_erases_and_reopens_fresh() {
     let sink = Sink::off();
     let (_started, lifecycle) = Lifecycle::start(&config, &sink);
     let cache_path = registered_cache_path(&config);
-    let before = inode(&cache_path);
+    let (before, _pin) = pinned_inode(&cache_path);
     let erased = lifecycle.purge(&sink).await;
     assert!(erased > 0);
     assert_ne!(inode(&cache_path), before);
