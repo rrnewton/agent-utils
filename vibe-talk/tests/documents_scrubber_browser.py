@@ -280,15 +280,27 @@ def resume_read(page: Page, touch: bool) -> None:
     page.wait_for_function("() => readAloudOwner().nowPlaying?.paused === false", timeout=20_000)
 
 
-def centre_off_by(page: Page) -> float:
-    """How far the current section stands from the top row's centre."""
-    return float(page.evaluate("""() => {
+def check_centred(page: Page, what: str) -> None:
+    """The row stands where centring should put it, clamped as designed.
+
+    Near either end the product centres only as far as the row allows,
+    so this compares the scroll against the centring formula clamped
+    to what the painted row can hold, within rounding. A caller that
+    needs the check to distinguish centring from a plain restore
+    scrolls the row away before its step.
+    """
+    placed = page.evaluate("""() => {
       const row = document.querySelector('#doc-nav .doc-nav-sections');
       const cell = row.querySelector('[aria-current="true"]');
       const r = row.getBoundingClientRect();
       const c = cell.getBoundingClientRect();
-      return Math.abs((c.left + c.right) / 2 - (r.left + r.right) / 2);
-    }"""))
+      const wanted = row.scrollLeft + (c.left + c.right) / 2 - (r.left + r.right) / 2;
+      return { left: row.scrollLeft,
+               wanted: Math.min(Math.max(Math.round(wanted), 0),
+                                Math.max(0, row.scrollWidth - row.clientWidth)) };
+    }""")
+    check(abs(placed["left"] - placed["wanted"]) <= 2,
+          f"{what}: the row stands at {placed['left']}, centring wants {placed['wanted']}")
 
 
 TABLE_DOC = """# Table notes
@@ -542,8 +554,7 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
     hold_read(page, touch)
     # However far the playing read got before the hold landed, its
     # section stands centred; the exact slice comes once held.
-    check(centre_off_by(page) <= 2,
-          f"a read opening deep didn't centre its section: off by {centre_off_by(page)}px")
+    check_centred(page, "a read opening deep didn't centre its section")
     lit_at = lit_marker(page)
     press(page.locator('#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 13.3.4"]').first)
     wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "tapping the 13.3.4 chunk")
@@ -554,8 +565,7 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
     }""")
     check(overflow["scroll"] > overflow["client"],
           f"sixteen top-level sections don't scroll off the row: {overflow}")
-    check(centre_off_by(page) <= 2,
-          f"a read opening deep didn't centre its section: off by {centre_off_by(page)}px")
+    check_centred(page, "a read opening deep didn't centre its section")
     # The context fits, measured rather than trusted to centring: both
     # neighbours' § numbers stand wholly clear of the row's 1.2rem
     # clipped-edge fade, and the nearest ellipsis on each side stands
@@ -593,13 +603,8 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
         # covering it. The steps go through the Next control's own
         # click, which leaves focus where the reader put it.
         page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.3 "]').first.focus()
-        # A scroll the reader chose, well inside what either slice can
-        # hold: the next slice is shorter, so a place at the row's very
-        # end would be clamped by the browser rather than moved by us.
-        page.evaluate("() => { document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = 200; }")
         deliberate_left = page.evaluate(
             "() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
-        check(deliberate_left == 200, f"the premise: the row wouldn't take the scroll: {deliberate_left}")
         for words in (f"Part 13.3.4 opening words of {label}", f"Part 13.3.5 of {label}"):
             lit_at = lit_marker(page)
             page.evaluate("() => document.getElementById('read-next').click()")
@@ -607,6 +612,14 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
         active = page.evaluate("() => document.activeElement?.getAttribute('aria-label') || ''")
         check(str(active).startswith("3 hidden sections: read from section 13.3.3"),
               f"focus didn't land on the covering ellipsis: {active!r}")
+        # The painted row can hold the chosen place, or this would be
+        # a font change rather than a product red.
+        holdable = page.evaluate("""() => {
+          const row = document.querySelector('#doc-nav .doc-nav-sections');
+          return row.scrollWidth - row.clientWidth;
+        }""")
+        check(holdable >= deliberate_left,
+              f"the premise: the painted row holds {holdable}, not {deliberate_left}")
         left = page.evaluate("() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
         check(left == deliberate_left,
               f"a deliberate place lost its scroll: {deliberate_left} -> {left}")
@@ -669,13 +682,15 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
     press(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.1 "]').first)
     wait_first_lit(page, lit_at, f"Part 13.3.1 of {label}", "pressing section 13.3.1")
     for number in (2, 3, 4, 5, 6):
+        # Scrolled away first, as a reader may be: near the end a plain
+        # restore clamps to the same place centring chooses, so only a
+        # row standing elsewhere can tell the two apart.
+        page.evaluate("() => { document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = 0; }")
         for words in (f"Part 13.3.{number - 1} opening words of {label}", f"Part 13.3.{number} of {label}"):
             lit_at = lit_marker(page)
             page.evaluate("() => document.getElementById('read-next').click()")
             wait_first_lit(page, lit_at, words, f"stepping to {words!r}")
-        check(centre_off_by(page) <= 2,
-              f"a pressed sibling behind an ellipsis switched centring off at §13.3.{number}: "
-              f"off by {centre_off_by(page)}px")
+        check_centred(page, f"a pressed sibling behind an ellipsis switched centring off at §13.3.{number}")
     lit_at = lit_marker(page)
     press(page.locator('#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 13.3.4"]').first)
     wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "returning to 13.3.4")
@@ -726,8 +741,7 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
             f'#doc-nav .doc-nav-section[aria-label^="Read from section {number} "]').first)
         wait_first_lit(page, lit_at, f"Part {number} of {label}", f"pressing section {number}")
         check(row_words(page) == ROOTS_15, f"the slice at §{number} is {row_words(page)!r}")
-        check(centre_off_by(page) <= 2,
-              f"§{number} isn't centred inside its unchanged slice: off by {centre_off_by(page)}px")
+        check_centred(page, f"§{number} isn't centred inside its unchanged slice")
 
     # Focus left on §11 by that press is leftovers, not a place, and
     # it stays leftovers however many boundaries follow: §11.1 centres,
@@ -735,12 +749,13 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
     # control's own click, so nothing moves focus for us.
     for words in (f"Part 11 opening words of {label}", f"Part 11.1 of {label}",
                   f"Part 11.1 opening words of {label}", f"Part 11.2 of {label}"):
+        if "opening" in words:
+            page.evaluate("() => { document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = 0; }")
         lit_at = lit_marker(page)
         page.evaluate("() => document.getElementById('read-next').click()")
         wait_first_lit(page, lit_at, words, f"stepping to {words!r}")
         if "opening" not in words:
-            check(centre_off_by(page) <= 2,
-                  f"stale focus switched centring off at {words!r}: off by {centre_off_by(page)}px")
+            check_centred(page, f"stale focus switched centring off at {words!r}")
 
     # And a reader who scrolls ahead keeps the row: the next block's
     # report, inside the same section, doesn't drag it back.

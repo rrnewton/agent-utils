@@ -1202,12 +1202,15 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    * Refill the top row in place when the slice changes (`#3397`), and
    * say whether the row was there to refill. The row element itself
    * stays, so a drag in flight keeps its row and the chunk row below
-   * isn't touched at all; the scroll carries over until the caller
-   * centres the new current cell, and focus lands on the same
-   * section's cell, on the ellipsis that now covers it, or on the
-   * current cell where neither stands.
+   * isn't touched at all, and focus lands on the same section's cell,
+   * on the ellipsis that now covers it, or on the current cell where
+   * neither stands. The saved scroll goes back to the caller rather
+   * than onto the row here: no cell carries the current title yet, so
+   * the row stands a title narrower than the paint will make it, and
+   * restoring now would clamp a deliberate place near the end against
+   * a width that only exists in between.
    */
-  function refillSectionRow(nav: HTMLElement, built: ScrubberNavModel): boolean {
+  function refillSectionRow(nav: HTMLElement, built: ScrubberNavModel): number | null | false {
     const line = nav.querySelectorAll(".doc-nav-sections")[0] as HTMLElement | undefined;
     if (line === undefined) return false;
     let focusSection: number | null = null;
@@ -1221,7 +1224,6 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     const left = typeof line.scrollLeft === "number" ? line.scrollLeft : null;
     clearNav(line);
     fillSectionRow(line, built);
-    if (left !== null) line.scrollLeft = left;
     if (focusSection !== null) {
       let at = built.sections.findIndex((cell) => (cell.kind === "ellipsis"
         ? cell.hidden.includes(focusSection as number)
@@ -1230,7 +1232,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       const button = line.querySelectorAll(".doc-nav-section")[Math.max(0, at)] as HTMLElement | undefined;
       if (button !== undefined) focusNav(button);
     }
-    return true;
+    return left;
   }
 
   /**
@@ -1416,12 +1418,15 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     // inside one slice still only moves the markings.
     const key = `${readKey}`;
     const sectionKey = sectionRowKey(built);
+    let savedScroll: number | null = null;
     if (key !== navBuiltKey) {
       buildNavigatorDom(nav, built);
       navBuiltKey = key;
       navCurrentSection = null;
-    } else if (sectionKey !== navSectionKey && !refillSectionRow(nav, built)) {
-      buildNavigatorDom(nav, built);
+    } else if (sectionKey !== navSectionKey) {
+      const refilled = refillSectionRow(nav, built);
+      if (refilled === false) buildNavigatorDom(nav, built);
+      else savedScroll = refilled;
     }
     navSectionKey = sectionKey;
     // Centring follows the section rather than the slice: a flat
@@ -1432,6 +1437,15 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       navCentreOwed = true;
     }
     paintNavigator(nav, built);
+    // The saved scroll lands now that the row has its painted width,
+    // with its clip attributes refreshed against the real place.
+    if (savedScroll !== null) {
+      const line = nav.querySelectorAll(".doc-nav-sections")[0] as HTMLElement | undefined;
+      if (line !== undefined) {
+        line.scrollLeft = savedScroll;
+        updateRowClip(line);
+      }
+    }
     // After the paint, because the current cell's title only stands
     // once it's marked current, and the centring needs its real width.
     // A row with no width yet — a read starting deep while the strip
