@@ -106,10 +106,11 @@ async fn settled_event(state: &AppState) {
     }
 }
 
-/// A decoupled fill finished (`#3204`): its behind reads ended and
-/// the writer caught up, and neither a landed page nor a spent refresh
-/// schedule is left behind, as an in-band fill left neither.
-async fn filled(state: &AppState) {
+/// Every behind read ended and the writer caught up. [`settled`] alone
+/// doesn't say this: it waits only for the shadow's counts and the
+/// writer's queue, so a listing a served answer set off can still be
+/// in flight behind it (`#2598`).
+async fn behind_reads_ended(state: &AppState) {
     tokio::time::timeout(WAIT, async {
         while state.message_cache.any_refresh_running() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -118,6 +119,13 @@ async fn filled(state: &AppState) {
     .await
     .expect("the behind reads finished");
     settled(state).await;
+}
+
+/// A decoupled fill finished (`#3204`): its behind reads ended and
+/// the writer caught up, and neither a landed page nor a spent refresh
+/// schedule is left behind, as an in-band fill left neither.
+async fn filled(state: &AppState) {
+    behind_reads_ended(state).await;
     state.landed.age(Duration::from_secs(3600));
     state.refresh_schedule.age(Duration::from_secs(3600));
 }
@@ -6095,6 +6103,13 @@ async fn dropped_after_full_history(
     .await;
     assert_eq!(texts(&newest), ["message 4", "message 5"], "{newest}");
     let cursor = served_cursor(&newest);
+    // The poll's own listing runs behind its answer, and the mark has
+    // to be the last thing that happened to the copy (`#2598`). Left
+    // in flight, that read either takes the one history hold a caller
+    // installs for the walk — so the walk lands unheld and a repeat
+    // the caller expects pending carries rows — or begins after the
+    // mark on a busy host and re-lists the stretch itself.
+    behind_reads_ended(&state).await;
     clock.advance(SECOND);
     state
         .message_cache
@@ -6481,7 +6496,7 @@ writable = true
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    behind_reads_ended(&state).await;
     clock.advance(11 * MINUTE);
     ok(
         &state,
@@ -6489,7 +6504,9 @@ writable = true
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    // As in [`dropped_after_full_history`] (`#2598`): no listing the
+    // reads above set off may still be in flight when the drop lands.
+    behind_reads_ended(&state).await;
     clock.advance(SECOND);
     state
         .message_cache
