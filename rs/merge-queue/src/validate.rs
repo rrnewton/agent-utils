@@ -561,8 +561,8 @@ pub struct Ran {
     /// signal killed the runner (see [`crate::interrupt`]). Always also `cancelled`; the caller
     /// must stop with no verdict rather than read it as red.
     pub interrupted: Option<String>,
-    /// Opaque handle the runner wrote to `$MQ_HANDLE_FILE`, if any; passed back as
-    /// `$MQ_RERUN_FROM` to a later validation of the same commit.
+    /// Opaque handle the runner wrote to `$MQ_HANDLE_FILE`, if any; a red run's handle is
+    /// passed back as `$MQ_RERUN_FROM` to a probe rerunning its failures at the same commit.
     pub handle: Option<String>,
     /// Admission refused to run validation at all (exit 75 or `COULD_NOT_RUN`), or the
     /// validator could not execute: validation did not run, so this is neither green nor red.

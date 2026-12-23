@@ -1396,10 +1396,17 @@ step from its output.
 **Same-commit reruns.** Only with same-commit confirmation on (`validator.confirm_reruns`): off,
 the queue never validates a commit again to rerun its failures and never sets `$MQ_RERUN_FROM`.
 A runner may write an opaque handle for its run (a run ID, a log path)
-to `$MQ_HANDLE_FILE`. When the queue later validates the same commit again, to rerun failed tests
-in a culprit search, it passes the latest handle as `$MQ_RERUN_FROM` and that run's directory
-as `$MQ_RERUN_OF`. A runner that can rerun only the failed parts of an earlier run at the same
-commit uses them for a cheap targeted rerun. If that rerun is green, the failure was flaky: the
+to `$MQ_HANDLE_FILE`, and the queue keeps the latest red run's handle for each commit. When a
+culprit-search probe at that commit reruns tests the red run failed, the queue passes the handle
+as `$MQ_RERUN_FROM` and that run's directory as `$MQ_RERUN_OF`; a red run that attributed no
+failure serves only a probe of the exact selection it was asked for. A runner that can rerun only
+the failed parts of an earlier run at the same commit uses them for a cheap targeted rerun.
+Nothing else at that commit gets a handle. A rebuild can reproduce a commit the queue already
+validated — a change validating speculatively on top of a red batch's singles does, when the
+rebuild lands in the same second — and a batch, a remainder or a widening run still owes the
+whole selection it was asked for, so the queue never invites it to run only an earlier run's
+failures. A green, refused or cancelled run leaves no handle either, since it has no failures to
+rerun. If that rerun is green, the failure was flaky: the
 batch lands with the test recorded under `flaky`, and the exact-commit rule counts the same-commit
 rerun as coverage. For example:
 
