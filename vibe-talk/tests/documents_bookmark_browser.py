@@ -745,7 +745,12 @@ def strip_leg(page: Page, shape: Shape, label: str, blocks: list[str],
     the band, so an earlier chunk starts on the screen as well whatever
     height the window leaves the reader. That's the whole point of the
     leg — a press that read the screen would line that earlier start, and
-    only the reader's own position report can name the lit one."""
+    only the reader's own position report can name the lit one. The held
+    half leaves the read first and judges Next where the reader went,
+    because following paused by that move mustn't drag them back
+    (`#3398`); the walk, not the product, returns the lit chunk to the
+    band before the held press, since the strip covering its X under the
+    fold is an old premise rather than a fault to weaken the hold for."""
     what = f"{label} strip"
     # The picked source is decided asynchronously, so wait for the
     # shipped default to land on the toggle before flipping it, as the
@@ -812,20 +817,68 @@ def strip_leg(page: Page, shape: Shape, label: str, blocks: list[str],
     # Held, the press moves the one line rather than adding another. A
     # pause keeps the read's report, so the lit chunk still names the
     # place; nothing here reads the screen back to decide.
+    #
+    # Next isn't entitled to bring that chunk to the reader, though. The
+    # playing placement was itself a cancelling move the hold reads as
+    # the reader leaving (`#3398`), so following stands paused, and on
+    # the phone the next chunk happened to stand under the strip while a
+    # desk could still see it — where following would legitimately
+    # resume and lift it clear. The reader therefore leaves properly in
+    # both windows, next chunk included, so the no-drag judgement below
+    # doesn't depend on which window the walk is in. The paragraph-hold
+    # walk covers the real wheel and touch drag; a scripted move has the
+    # same cancelling shape, as the playing placement just proved.
+    found = place(page, LIT_HELD + 3, "band.top + 40")
+    check([at for at, one in enumerate(found["blocks"]) if one["lit"]] == [LIT_PLAYING],
+          f"{what}: the premise, the reader left a light that isn't on {LIT_PLAYING}: "
+          f"{brief(found)}")
+    check(found["blocks"][LIT_HELD]["bottom"] <= found["band"]["top"] + 0.5,
+          f"{what}: the premise, the reader hasn't left paragraph {LIT_HELD} wholly "
+          f"above the band, so Next can't tell a drag from a resume: {brief(found)}")
+    before_next = found["band"]["scroll_top"]
     press(page, shape, "#read-next", "the strip's Next")
     harness.wait_count(page, f"{LIT_HELD + 1} of {PARAGRAPHS}")
     harness.wait_lit(page, blocks[LIT_HELD])
+    harness.settle_reader(page)
+    found = measure(page)
+    moved = found["band"]["scroll_top"] - before_next
+    check([at for at, one in enumerate(found["blocks"]) if one["lit"]] == [LIT_HELD],
+          f"{what}: Next didn't light {LIT_HELD} where it stood: {brief(found)}")
+    check(abs(moved) <= 1.0,
+          f"{what}: Next dragged the reader {moved:+.1f}px back to a read they'd left: "
+          f"{brief(found)}")
+    check(found["blocks"][LIT_HELD]["bottom"] <= found["band"]["top"] + 0.5,
+          f"{what}: Next brought paragraph {LIT_HELD} into the band of a reader who'd "
+          f"left it: {brief(found)}")
+    notes.append(f"{label}: Next lit paragraph {LIT_HELD} where it stood, "
+                 f"the scroller moved {moved:+.2f}px")
     act(page, shape, "#read-aloud")
     browser_waits.wait_until(
         page,
         "() => readAloudOwner().nowPlaying && readAloudOwner().nowPlaying.paused === true",
         f"{what}: the read to be held")
     harness.settle_reader(page)
-    found = measure(page)
+    # The walk returns the lit chunk, since the product rightly won't.
+    # The paragraph above it goes just inside the band, in the playing
+    # half's own placement, so an earlier chunk still starts on the
+    # screen: returning the lit chunk alone would make it the first
+    # start, and a press that had lost the held report and fallen back
+    # to reading the screen would line it anyway. The line's X gets the
+    # same honesty — the premise below wants its 48px inside the band,
+    # and `check_blue_line` still wants its centre hittable after the
+    # press, React and all.
+    found = place(page, LIT_HELD - 1, "band.top + 40")
     check([at for at, one in enumerate(found["blocks"]) if one["lit"]] == [LIT_HELD],
           f"{what}: the premise, the held light isn't on {LIT_HELD}: {brief(found)}")
     check([one["before"] for one in found["lines"]] == [LIT_PLAYING],
           f"{what}: the premise, the line isn't where the playing press left it: {brief(found)}")
+    starts = starts_on_screen(found)
+    check(bool(starts) and starts[0] < LIT_HELD,
+          f"{what}: the premise, starts on screen are {starts}, so the held chunk is the "
+          f"first one and this press can't tell the two rules apart: {brief(found)}")
+    check(found["band"]["top"] + 48 <= found["blocks"][LIT_HELD]["top"] < found["band"]["foot"],
+          f"{what}: the premise, the held chunk and the room its line's X needs aren't "
+          f"in the band: {brief(found)}")
     check_strip_bookmark(found, what)
     if shape.touch:
         check(found["controls"]["control-bar"]["box"] is None,
