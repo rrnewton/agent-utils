@@ -1582,6 +1582,7 @@ fn chat_send_outcome(
         message_id: id.to_owned(),
         artifact: queue_root.to_path_buf(),
         still_queued,
+        blocked_id: result.blocked_id.clone(),
     };
     match result.outcome {
         agent::QueueOutcome::Delivered if result.delivered.iter().any(|done| done == id) => {

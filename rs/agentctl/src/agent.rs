@@ -312,6 +312,14 @@ pub struct UndeliveredMessage {
     /// deliver it twice. False when this send provably queued nothing, and
     /// for a prompt set aside or vanished, which no drain types.
     pub still_queued: bool,
+    /// The prompt the drain that produced this outcome stopped on, when
+    /// it named one, as [`QueueResult::blocked_id`] does. A send's own
+    /// prompt may wait behind that one, and the probe loop's
+    /// composer-unreadable backoff belongs to the blocked prompt rather
+    /// than to the loop, so the loop needs to know when it changes
+    /// (#3412 agentctl-muse-settings-notice). Internal, like
+    /// `blocked_id`: the command's JSON doesn't carry it.
+    pub blocked_id: Option<String>,
 }
 
 /// Typed failure outcomes for interactive-agent delivery.
@@ -1068,6 +1076,15 @@ pub struct DrainOptions {
     /// applies [`COMPOSER_RETRY_DELAYS`] with the same attempt and deadline
     /// bounds this drain would have used.
     pub(crate) defer_composer_backoff: bool,
+    /// This zero-timeout probe serves a managed loop's real readiness
+    /// budget, so a staged foreign draft earns #1775's composer-occupied
+    /// ending instead of probe wording. Without it the loop classified
+    /// the draft as busyness and waited out its whole budget, locks free
+    /// but the serial watcher pass held (#3412
+    /// agentctl-muse-settings-notice). A genuine zero budget, a slash
+    /// with ordinary work behind it, and the recheck after a yield keep
+    /// probe wording, because none of those is a wait.
+    pub(crate) probe_occupied_ending: bool,
 }
 
 impl DrainOptions {
@@ -1098,6 +1115,7 @@ impl DrainOptions {
             pacing_recipient_idle: false,
             send_kind: kind,
             defer_composer_backoff: false,
+            probe_occupied_ending: false,
         }
     }
 
@@ -3193,6 +3211,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     message_id: String::new(),
                     artifact: root.to_path_buf(),
                     still_queued: false,
+                    blocked_id: None,
                 });
             }
             return error;
@@ -3225,6 +3244,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 message_id: String::new(),
                 artifact: root.to_path_buf(),
                 still_queued: true,
+                blocked_id: None,
             });
         }
         match lock_bound {
@@ -3246,6 +3266,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     message_id: String::new(),
                     artifact: root.to_path_buf(),
                     still_queued: true,
+                    blocked_id: None,
                 })
             }
             _ => error,
@@ -3710,7 +3731,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             let readiness_wait = |target_lock: &mut Option<TargetLock>,
                                   locked_pane_id: &mut Option<String>,
                                   initial_info: &mut Option<AgentPaneInfo>,
-                                  remaining: Duration|
+                                  remaining: Duration,
+                                  occupied_ending: bool|
              -> (AgentResult<AgentPaneInfo>, Duration) {
                 if target_lock.is_none() {
                     match lock_resolved_target_with_runtime(client, target, lock_runtime)
@@ -3753,6 +3775,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         .then(|| typed_text(&document).ok())
                         .flatten()
                         .as_deref(),
+                        occupied_ending,
                     ),
                 );
                 (outcome, runtime.monotonic().saturating_sub(started))
@@ -3763,6 +3786,10 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     &mut locked_pane_id,
                     &mut initial_info,
                     ready_remaining,
+                    // Only this primary look may name a foreign draft
+                    // occupied on a probe's behalf, and only where the
+                    // slash rule didn't already cut the wait to a probe.
+                    options.probe_occupied_ending && !ordinary_behind,
                 );
                 ready_remaining = ready_remaining.saturating_sub(spent);
                 let (lock, released) =
@@ -3782,6 +3809,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     &mut locked_pane_id,
                     &mut initial_info,
                     Duration::ZERO,
+                    false,
                 );
                 ready_remaining = ready_remaining.saturating_sub(spent);
                 match rechecked {
@@ -5906,6 +5934,7 @@ fn answer_existing_queue_only(
             message_id: message_id.to_owned(),
             artifact: root.join("inflight").join(format!("{message_id}.json")),
             still_queued: true,
+            blocked_id: None,
         })),
         ExistingId::Failed(document) => {
             Err(failed_existing_error(root, message_id, &document, None))
@@ -5993,6 +6022,7 @@ pub(crate) fn failed_existing_error(
         message_id: message_id.to_owned(),
         artifact: root.join("failed").join(format!("{message_id}.json")),
         still_queued: false,
+        blocked_id: None,
     })
 }
 
@@ -6035,6 +6065,7 @@ fn answer_existing_id<A: AgentApi + ?Sized>(
             message_id: message_id.to_owned(),
             artifact: root.join("inflight").join(format!("{message_id}.json")),
             still_queued: true,
+            blocked_id: None,
         })),
         ExistingId::Cancelled(document) => {
             Err(cancelled_existing_error(root, message_id, &document))
@@ -6223,6 +6254,7 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
                 message_id: identifier.to_owned(),
                 artifact: root.to_path_buf(),
                 still_queued: id_still_queued(root, identifier),
+                blocked_id: None,
             }));
         }
         Err(error) => {
@@ -6488,6 +6520,7 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
             message_id: identifier,
             artifact: failed_path,
             still_queued: false,
+            blocked_id: result.blocked_id.clone(),
         }));
     }
     let inflight_path = root.join("inflight").join(&filename);
@@ -6499,6 +6532,7 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
             message_id: identifier,
             artifact: inflight_path,
             still_queued: false,
+            blocked_id: result.blocked_id.clone(),
         }));
     }
     let inbox_path = [root.join("inbox"), root.join(agent_queue::queue::INBOX_V2)]
@@ -6518,6 +6552,7 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
             message_id: identifier.clone(),
             artifact: inbox_path,
             still_queued: true,
+            blocked_id: result.blocked_id.clone(),
         }));
     }
     let processed_path = root.join("processed").join(&filename);
@@ -7521,10 +7556,18 @@ fn wait_ready<A: AgentApi + ?Sized>(
     locked_pane_id: &str,
     mut initial_info: Option<AgentPaneInfo>,
     // `delivering`: the prompt this drain types, so a staged editor holding it, pasted by an
-    // earlier attempt, counts as ready (#2399).
-    (allow_followups, allow_working_claude, delivering): (bool, bool, Option<&str>),
+    // earlier attempt, counts as ready (#2399). `occupied_ending`: this look serves a real
+    // readiness budget even when its own timeout is zero, so a foreign draft stops it with
+    // #1775's clear outcome rather than probe wording (#3412).
+    (allow_followups, allow_working_claude, delivering, occupied_ending): (
+        bool,
+        bool,
+        Option<&str>,
+        bool,
+    ),
 ) -> AgentResult<AgentPaneInfo> {
     let deadline = runtime.monotonic().saturating_add(timeout);
+    let occupied_ending = occupied_ending || timeout > Duration::ZERO;
     // Why a `staged` pane's draft was left alone, once a recovery refused it (#720
     // agentctl-muse-stale-draft).
     let mut draft_refused: Option<String> = None;
@@ -7642,7 +7685,7 @@ fn wait_ready<A: AgentApi + ?Sized>(
                     Ok(true) => return Ok(info),
                     Ok(false) => {}
                     Err(error) => {
-                        if timeout > Duration::ZERO {
+                        if occupied_ending {
                             return Err(composer_occupied_error(
                                 client,
                                 &info,
@@ -7671,14 +7714,14 @@ fn wait_ready<A: AgentApi + ?Sized>(
                     // composer is occupied, and waiting out a real readiness
                     // timeout (behind the caller's lifecycle lock) cannot
                     // clear it (#1775 (a)). Name it and stop at once; the
-                    // prompt stays pending for a later drain. A zero timeout
-                    // is a probe, not a wait: it keeps the probe's wording.
-                    if info.status == "staged" && timeout > Duration::ZERO {
+                    // prompt stays pending for a later drain. A probe with
+                    // no real budget behind it keeps the probe's wording.
+                    if info.status == "staged" && occupied_ending {
                         return Err(composer_occupied_error(client, &info, runtime, None));
                     }
                 }
                 Err(error) => {
-                    if info.status == "staged" && timeout > Duration::ZERO {
+                    if info.status == "staged" && occupied_ending {
                         return Err(composer_occupied_error(
                             client,
                             &info,

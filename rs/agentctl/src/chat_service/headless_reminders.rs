@@ -511,6 +511,7 @@ mod tests {
             message_id: "reminder-1".to_owned(),
             artifact: std::path::PathBuf::from("/queue"),
             still_queued: false,
+            blocked_id: None,
         };
         assert!(matches!(
             reminder_outcome(Err(AgentError::Unknown(why("vanished")))),

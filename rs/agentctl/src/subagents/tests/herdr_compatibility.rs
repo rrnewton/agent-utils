@@ -90,6 +90,13 @@ pub(super) struct MuseEditor {
     pub(super) model_extra_answer: Option<String>,
     /// The footer model after a switch, when canonicalised.
     pub(super) model_footer: Option<String>,
+    /// Muse printed its settings notice at the empty editor's cursor, over
+    /// the bottom rule of a 152-column frame (#3412
+    /// agentctl-muse-settings-notice). A redraw clears the damage unless
+    /// `notice_survives_redraw`, which models a real draft that happens to
+    /// be the notice text.
+    pub(super) settings_notice: bool,
+    pub(super) notice_survives_redraw: bool,
 }
 
 /// Input a stalled Muse has not read yet.
@@ -138,6 +145,8 @@ impl Default for MuseEditor {
             model_picker: false,
             model_extra_answer: None,
             model_footer: None,
+            settings_notice: false,
+            notice_survives_redraw: false,
         }
     }
 }
@@ -191,6 +200,24 @@ impl MuseEditor {
     }
 
     pub(super) fn screen(&self) -> String {
+        if self.settings_notice && self.staged.is_none() {
+            let notice = "tbh: cannot read /home/user/.config/muse/settings.json: \
+                          Permission denied (os error 13); continuing with optional \
+                          network features and plugins disabled; settings changes \
+                          will not be saved";
+            let top = format!("── ctrl+o to expand {}", "─".repeat(132));
+            let joined = format!("❯ {notice}{}", "─".repeat(115));
+            let progress = if self.busy {
+                "\n◇ Calling tools (3s · esc to interrupt)"
+            } else {
+                ""
+            };
+            return format!(
+                "{}{progress}\n{top}\n{joined}\n  model · xhigh · /work/project · \
+                 Launch overrides\n",
+                self.history.join("\n")
+            );
+        }
         // Muse counts code points, CRLF as one, a tab as four (rs/agentctl/testdata/muse-frames.json,
         // #1085 muse-send-staged-unsubmitted).
         let length = crate::client::muse_paste_length;

@@ -299,6 +299,112 @@ fn staged_editor_holds_input_until_idle_and_a_paused_goal_does_not() {
     );
 }
 
+// #3412 agentctl-muse-settings-notice: Muse repaints only changed cells,
+// so a paste into the damaged frame left notice remnants beside it and
+// quarantined the prompt as possibly submitted. Both typing baselines
+// force a redraw and paste only into the clean re-read; a notice that
+// survives the redraw may be a real draft, and a redraw that fails proves
+// nothing either, so both refusals keep the prompt pending.
+#[test]
+fn a_repaired_muse_frame_redraws_before_anything_pastes_into_it() {
+    for (case, busy, survives, fails) in [
+        ("idle", false, false, false),
+        ("followup", true, false, false),
+        ("survives", false, true, false),
+        ("redraw-fails", false, false, true),
+    ] {
+        let fixture = Fixture::new();
+        fixture.use_pane(&format!("settings-notice-{case}"));
+        let manager = start_muse(&fixture);
+        *fixture.client.status.lock().unwrap() =
+            Some(if busy { "working" } else { "done" }.to_owned());
+        let mut editor = MuseEditor::new("Launch overrides", true, None);
+        editor.busy = busy;
+        editor.settings_notice = true;
+        editor.notice_survives_redraw = survives;
+        *fixture.client.muse_editor.lock().unwrap() = Some(editor);
+        fixture
+            .client
+            .fail_redraw
+            .store(fails, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            manager.status("worker").unwrap()["agent_status"],
+            if busy { "working" } else { "idle" },
+            "{case}"
+        );
+        let outcome = manager.send("worker", "hello disposable", held());
+        if survives || fails {
+            let error = outcome.unwrap_err();
+            assert!(matches!(error, AgentError::Pending(_)), "{case}: {error}");
+            assert_eq!(error.exit_code(), 75, "{case}");
+            no_input(&fixture);
+            let queue = manager.queue("worker").unwrap();
+            assert!(
+                std::fs::read_dir(queue.join("inbox"))
+                    .unwrap()
+                    .next()
+                    .is_some(),
+                "{case}: the prompt stays pending"
+            );
+            assert!(
+                std::fs::read_dir(queue.join("failed"))
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or(true),
+                "{case}: nothing quarantined"
+            );
+        } else {
+            let result = outcome.unwrap();
+            assert_eq!(result.delivered.len(), 1, "{case}: {result:?}");
+            assert_eq!(
+                fixture
+                    .client
+                    .literal_pastes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, text)| text.clone())
+                    .collect::<Vec<_>>(),
+                [format!(
+                    "{BRACKETED_PASTE_START}hello disposable{BRACKETED_PASTE_END}"
+                )],
+                "{case}"
+            );
+        }
+        assert_eq!(fixture.client.redraws.lock().unwrap().len(), 1, "{case}");
+    }
+}
+
+// #3412: at 116 columns the visible wrap lands exactly after a space,
+// which the row join loses, so that read holds no composer at all. The
+// status screen's unwrapped fallback is what reads the pane idle.
+#[test]
+fn a_visible_wrap_after_a_space_falls_back_to_the_unwrapped_frame() {
+    let fixture = Fixture::new();
+    fixture.use_pane("settings-notice-wrap");
+    let manager = start_muse(&fixture);
+    let notice = "tbh: cannot read /home/user/.config/muse/settings.json: \
+                  Permission denied (os error 13); continuing with optional \
+                  network features and plugins disabled; settings changes \
+                  will not be saved";
+    let top = format!("── ctrl+o to expand {}", "─".repeat(96));
+    let joined = format!("❯ {notice}{}", "─".repeat(43));
+    assert_eq!(joined.chars().count(), 232);
+    assert_eq!(joined.chars().nth(115), Some(' '));
+    let unwrapped = format!(
+        "◆ prior answer\n\n{top}\n{joined}\n  model · xhigh · /work/project · \
+         Launch overrides\n"
+    );
+    let split: String = joined.chars().take(116).collect();
+    let rest: String = joined.chars().skip(116).collect();
+    show(
+        &fixture,
+        "working",
+        &unwrapped.replace(&joined, &format!("{split}\n{rest}")),
+    );
+    *fixture.client.bottom_screen.lock().unwrap() = Some(unwrapped);
+    assert_eq!(manager.status("worker").unwrap()["agent_status"], "idle");
+}
+
 // #734 chat-status-disagreement (coordinator-directed): a Muse pane whose footer shows
 // `Goal (paused · 1d 17h 40m)` with an empty editor takes an owner request at once. A
 // paused goal is a Muse planning state, not `agentctl pause NAME`.

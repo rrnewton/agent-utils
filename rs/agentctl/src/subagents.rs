@@ -1882,6 +1882,27 @@ pub trait ManagedApi: AgentApi {
     fn muse_journal_path(&self, _pane: &str) -> Option<PathBuf> {
         None
     }
+    /// Force the pinned harness process to repaint its whole frame, and
+    /// give it a moment to do so: SIGWINCH works with no resize at all,
+    /// as `ManagedAgents::redraw_pane` proved. A typing baseline asks for
+    /// this when the frame repair set a settings notice aside, because
+    /// Muse repaints only changed cells and a paste into the damaged
+    /// frame would leave notice remnants beside it (#3412
+    /// agentctl-muse-settings-notice). Test doubles repaint their own
+    /// model instead of signalling a pid that isn't theirs.
+    fn redraw_harness_process(&self, identity: &CustomProcessIdentity) -> crate::error::Result<()> {
+        // SAFETY: kill(2) with SIGWINCH has no memory-safety preconditions;
+        // the pid is the record's pinned harness process, verified by the
+        // caller immediately before this.
+        if unsafe { libc::kill(identity.pid as i32, libc::SIGWINCH) } != 0 {
+            return Err(AdapterError::unavailable(format!(
+                "SIGWINCH to harness pid {} failed",
+                identity.pid
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    }
     /// The native Codex goal `session` holds, read through `command`
     /// with a ten-second bound, or `None` when it's absent or the
     /// transport can't answer (#3180 codex-goal-pending-retype). A
@@ -4170,6 +4191,62 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         }
     }
 
+    /// `screen` as a frame something may type into: itself, unless the
+    /// frame repair set a settings notice aside to read it. Muse repaints
+    /// only changed cells, so a paste into that damaged frame leaves notice
+    /// remnants beside the paste, the composer unreadable, and the prompt
+    /// quarantined as possibly submitted (#3412
+    /// agentctl-muse-settings-notice, proved on a disposable pane). The
+    /// baseline forces a redraw of the pinned process instead, re-verifies
+    /// it around every re-read, and types only into a frame that no longer
+    /// needs repair. A real draft that happens to be the notice text
+    /// survives the redraw, so the re-read separates it from damage and the
+    /// refusal leaves the prompt pending, exactly as a redraw or a re-read
+    /// that fails does. Status keeps reading the repair; nothing types on
+    /// the repair alone.
+    fn muse_screen_ready_to_type(
+        &self,
+        pane_id: &str,
+        screen: String,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> crate::error::Result<String> {
+        if !crate::client::muse_frame_needs_repair(&screen) {
+            return Ok(screen);
+        }
+        // The process the verification just proved, by the same pin the
+        // verification read: a custom pane's identity, else the anchor.
+        self.verify_muse_process_with_runtime(pane_id, runtime)?;
+        let identity = if self.record.adapter == "herdr-pane" {
+            self.record.custom_process_identity.as_ref()
+        } else {
+            self.record.harness_anchor()
+        }
+        .ok_or_else(|| {
+            AdapterError::unavailable(format!(
+                "pane {pane_id} holds Muse's settings notice over its editor rule and \
+                 pins no harness process to redraw"
+            ))
+        })?;
+        self.client.redraw_harness_process(identity)?;
+        // The redraw usually lands within the settle the signal already
+        // waited out; a hot host can starve the repaint past it, so the
+        // re-read polls briefly rather than judging one early look.
+        let deadline = runtime.monotonic() + Duration::from_secs(2);
+        loop {
+            let clean = self.verified_muse_screen(pane_id, runtime)?;
+            if !crate::client::muse_frame_needs_repair(&clean) {
+                return Ok(clean);
+            }
+            if runtime.cancelled() || runtime.monotonic() >= deadline {
+                return Err(AdapterError::unavailable(format!(
+                    "pane {pane_id} still holds Muse's settings notice over its editor \
+                     rule after a redraw, so it may be a draft rather than damage"
+                )));
+            }
+            runtime.sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Prove that a pinned Muse pane may take a literal paste now, and return the screen that
     /// the paste must change.
     ///
@@ -4225,6 +4302,9 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             self.verify_muse_process_with_runtime(pane_id, runtime)?;
             let before = self.muse_status_screen_with_runtime(pane_id, runtime)?;
             self.verify_muse_process_with_runtime(pane_id, runtime)?;
+            // A repaired frame redraws first, and only the clean re-read
+            // may prove the empty editor this paste needs (#3412).
+            let before = self.muse_screen_ready_to_type(pane_id, before, runtime)?;
             if !muse_verified_process_idle_composer(&before) {
                 return Err(AdapterError::unavailable(format!(
                     "pane {pane_id} does not show an empty Muse editor with one status footer"
@@ -4305,7 +4385,11 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                     info.status
                 )));
             }
-            let mut before = self.verified_muse_screen(pane_id, runtime)?;
+            let before = self.verified_muse_screen(pane_id, runtime)?;
+            // A repaired frame redraws before anything judges its editor,
+            // because the repair reads empty where damage or a draft may
+            // stand, and only a clean re-read may take a paste (#3412).
+            let mut before = self.muse_screen_ready_to_type(pane_id, before, runtime)?;
             // This very prompt, pasted by an earlier attempt that left no record of typing
             // it, is submitted where it is, never typed again (#2399
             // agentctl-muse-delivery-unrecorded-paste).
@@ -4317,7 +4401,8 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             if !crate::harness_tui::muse::MuseTui::editor_empty(&before)
                 && self.recover_muse_draft(pane_id, runtime)?.is_some()
             {
-                before = self.verified_muse_screen(pane_id, runtime)?;
+                let recovered = self.verified_muse_screen(pane_id, runtime)?;
+                before = self.muse_screen_ready_to_type(pane_id, recovered, runtime)?;
             }
             if !crate::harness_tui::muse::MuseTui::editor_empty(&before) {
                 return Err(AdapterError::unavailable(format!(
@@ -8848,9 +8933,14 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
 }
 
 /// How often a send or drain that found the pane not ready looks at it
-/// again, holding no lock (#703 send-lock-free-wait). The look is only a
-/// gate: a real transition costs at most this much delivery latency, and
-/// an unchanged pane costs no locked attempt at all.
+/// again, holding no lock (#703 send-lock-free-wait), and the least
+/// lock-free gap between locked attempts. The look is only a gate, so a
+/// ready-looking transition costs about this much delivery latency. The
+/// gate can't see every change a locked attempt would act on — a staged
+/// pane recovering our own draft, a Codex draft appearing later, or a
+/// prompt arriving in the queue — and housekeeping bounds those at
+/// [`PROBE_HOUSEKEEPING_INTERVAL`] instead (#3412
+/// agentctl-muse-settings-notice).
 const READINESS_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How long a probe loop may go without a locked attempt while the pane's
@@ -8864,28 +8954,41 @@ const PROBE_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The state one managed probe loop carries between locked attempts: the
 /// readiness signature the last attempt (or the first gate look after it)
-/// answered for, whether the final attempt near the budget's end has run,
-/// and how many composer-unreadable backoffs the loop has spent.
+/// answered for, the record identity that look saw, whether the final
+/// attempt near the budget's end has run, and how many
+/// composer-unreadable backoffs the blocked prompt has spent.
 #[derive(Default)]
 struct ProbeLoop {
     signature: Option<String>,
+    record_identity: Option<String>,
     final_attempt: bool,
     composer_retries: usize,
+    composer_blocked_id: Option<String>,
 }
 
 impl ProbeLoop {
     /// The composer-unreadable backoff `detail` earns, when it earns one:
     /// the same delays, attempt bound, and deadline fit the drain core
-    /// applied when it slept through the backoff itself.
+    /// applied when it slept through the backoff itself. The core counted
+    /// retries per prompt, so a drain that spends its delays on one prompt
+    /// and delivers it gives the next unreadable prompt its own: the count
+    /// resets when the blocked id changes (#3412).
     fn composer_delay(
-        &self,
+        &mut self,
         detail: &str,
+        blocked_id: Option<&str>,
         options: &DrainOptions,
         started: Instant,
         deadline: Duration,
     ) -> Option<Duration> {
-        if !agent::composer_unreadable_detail(detail)
-            || self.composer_retries >= agent::COMPOSER_RETRY_DELAYS.len()
+        if !agent::composer_unreadable_detail(detail) {
+            return None;
+        }
+        if self.composer_blocked_id.as_deref() != blocked_id {
+            self.composer_blocked_id = blocked_id.map(str::to_owned);
+            self.composer_retries = 0;
+        }
+        if self.composer_retries >= agent::COMPOSER_RETRY_DELAYS.len()
             || u64::try_from(self.composer_retries + 1).unwrap_or(u64::MAX) >= options.max_attempts
             || agent::AgentRuntime::cancelled(&agent::SystemRuntime::default())
         {
@@ -11413,6 +11516,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         message_id: message_id.unwrap_or_default().to_owned(),
                         artifact: self.registry.clone(),
                         still_queued: queued,
+                        blocked_id: None,
                     })
                 } else {
                     error
@@ -11448,24 +11552,45 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
     }
 
-    /// One lock-free readiness look for a probe loop. The record's token
-    /// and pane ride in the signature, so a replacement or a move earns a
-    /// locked attempt (which reloads and judges it properly) instead of
-    /// being polled against a stale target. A record that can't be loaded
-    /// or a headless or cloud record looks ready for the same reason: the
-    /// locked attempt owns those answers.
-    fn readiness_gate_sample(&self, agent_name: &str, options: &DrainOptions) -> (String, bool) {
+    /// One lock-free readiness look for a probe loop: the record's
+    /// identity, a readiness signature carrying that identity, and whether
+    /// the pane looks ready. The identity rides separately because a
+    /// replacement or a move earns a locked attempt even when the new pane
+    /// isn't ready — the attempt reloads and judges it properly, and an
+    /// expected-token send refuses the replacement instead of polling a
+    /// stale target until housekeeping (#3412). A record that can't be
+    /// loaded or a headless or cloud record looks ready for the same
+    /// reason: the locked attempt owns those answers.
+    fn readiness_gate_sample(
+        &self,
+        agent_name: &str,
+        options: &DrainOptions,
+    ) -> (String, String, bool) {
         let Ok(record) = self.load(agent_name) else {
-            return ("record:unreadable".to_owned(), true);
+            return (
+                "unreadable".to_owned(),
+                "record:unreadable".to_owned(),
+                true,
+            );
         };
+        let identity = format!(
+            "{}:{}:{}",
+            record.token,
+            record.pane_id.as_deref().unwrap_or_default(),
+            record.adapter
+        );
         if record.is_headless() || record.is_cloud() {
-            return (format!("record:{}:{}", record.token, record.adapter), true);
+            return (
+                identity,
+                format!("record:{}:{}", record.token, record.adapter),
+                true,
+            );
         }
         let Ok(target) = self.target(&record) else {
-            return (format!("record:{}:no-target", record.token), true);
+            return (identity, format!("record:{}:no-target", record.token), true);
         };
         let Ok(queue) = self.queue(&record.name) else {
-            return (format!("record:{}:no-queue", record.token), true);
+            return (identity, format!("record:{}:no-queue", record.token), true);
         };
         let client = WorkspaceClient {
             client: self.client,
@@ -11480,6 +11605,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         };
         let (signature, ready) = agent::readiness_signature(&client, &target, options);
         (
+            identity,
             format!(
                 "record:{}:{}:{signature}",
                 record.token,
@@ -11496,13 +11622,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// types nothing, so repeating one at poll frequency held the
     /// lifecycle lock for nearly a whole drain on a hot host. The loop
     /// polls a coarse readiness signature instead and retakes the locks
-    /// only when a new ready-looking signature appears, at
-    /// housekeeping cadence, or for one final attempt near the budget's
-    /// end. The signature is never trusted for typing: the locked attempt
-    /// rechecks the recipient and screen under the target lock.
+    /// only when a new ready-looking signature or a replaced record
+    /// appears, at housekeeping cadence, or for one final attempt near
+    /// the budget's end. The signature is never trusted for typing: the
+    /// locked attempt rechecks the recipient and screen under the target
+    /// lock.
     /// `composer` is a composer-unreadable backoff the caller already
     /// bounded; it outranks the budget exactly as it did inside the core,
     /// because the pane was ready and only its composer wasn't.
+    #[allow(clippy::too_many_arguments)]
     fn await_next_probe(
         &self,
         probe: &mut ProbeLoop,
@@ -11542,6 +11670,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             return true;
         }
         let attempt_ended = Instant::now();
+        let mut first_look = true;
         loop {
             if agent::AgentRuntime::cancelled(&agent::SystemRuntime::default()) {
                 return true;
@@ -11551,10 +11680,36 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 probe.final_attempt = true;
                 return true;
             }
+            if first_look {
+                // The probe interval is also the least lock-free gap
+                // between locked attempts. Sampling first would let a
+                // ready-looking signature that changes on every read — a
+                // working Claude composer flickering under
+                // `deliver_while_working`, say — run attempts back to back
+                // with no gap at all (#3412).
+                first_look = false;
+                std::thread::sleep(READINESS_PROBE_INTERVAL);
+                continue;
+            }
             if attempt_ended.elapsed() >= PROBE_HOUSEKEEPING_INTERVAL {
                 return true;
             }
-            let (signature, ready) = self.readiness_gate_sample(agent_name, options);
+            let (identity, signature, ready) = self.readiness_gate_sample(agent_name, options);
+            // A replaced or moved record earns an attempt whatever the
+            // new pane looks like: only the locked attempt may judge it,
+            // and polling the old target until housekeeping would waste
+            // up to 30 s. The new identity is remembered either way, so
+            // one replacement earns exactly one such attempt.
+            if probe
+                .record_identity
+                .as_deref()
+                .is_some_and(|seen| seen != identity)
+            {
+                probe.record_identity = Some(identity);
+                probe.signature = ready.then_some(signature);
+                return true;
+            }
+            probe.record_identity = Some(identity);
             // Only a ready-looking signature earns an attempt, and each
             // one earns exactly one: a slash behind a typeable composer
             // looks ready to the gate and isn't, while an unknown screen
@@ -11722,7 +11877,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let mut probe_loop = ProbeLoop::default();
         loop {
             let queue = self.queue(agent_name)?;
-            let composer = probe_loop.composer_delay(&pending.message, &options, started, deadline);
+            let composer = probe_loop.composer_delay(
+                &pending.message,
+                pending.blocked_id.as_deref(),
+                &options,
+                started,
+                deadline,
+            );
             if (!agent::pending_retryable(&pending.message) && composer.is_none())
                 || agent::pending_out_of_attempts(&queue, &identifier, options.max_attempts)
             {
@@ -20821,12 +20982,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .unwrap_or(pending.len());
                 // A working Muse or Claude Code pane's typeable frame can fall
                 // between the probes above (#804 live finding): retry the oldest
-                // prompt the way an urgent send does, waiting inside the call
-                // for the boundary instead of sampling it. The wait inside each
-                // call is bounded (#2683: at most 10 s under one lock hold,
-                // released and re-checked between holds, yielding to a ranked
-                // waiter) — the #804 in-call wait is kept, the unbounded hold
-                // is not.
+                // prompt the way an urgent send does. The retry polls readiness
+                // lock-free (#3412), yielding to a ranked waiter between holds,
+                // and a foreign draft still ends it at once as composer
+                // occupied rather than holding this serial pass.
                 let harness = row["harness"].as_str().unwrap_or_default();
                 if remaining > 0 && (harness == "muse" || harness.starts_with("claude")) {
                     let retry_options = DrainOptions {
@@ -22803,6 +22962,7 @@ its drain would also type, so it was not queued",
                         message_id: identifier.to_owned(),
                         artifact: queue.to_path_buf(),
                         still_queued: agent::id_still_queued(queue, identifier),
+                        blocked_id: None,
                     },
                 )));
             }
@@ -22833,6 +22993,7 @@ its drain would also type, so it was not queued",
                     message_id: identifier.to_owned(),
                     artifact: queue.join("failed").join(format!("{identifier}.json")),
                     still_queued: agent::id_still_queued(queue, identifier),
+                    blocked_id: None,
                 },
             ))),
             Some(agent::QueueMessageState::Inflight) => Some(Err(AgentError::PossiblySubmitted(
@@ -22846,6 +23007,7 @@ its drain would also type, so it was not queued",
                     message_id: identifier.to_owned(),
                     artifact: queue.join("inflight").join(format!("{identifier}.json")),
                     still_queued: agent::id_still_queued(queue, identifier),
+                    blocked_id: None,
                 },
             ))),
             Some(agent::QueueMessageState::Cancelled) => {
@@ -22887,6 +23049,7 @@ its drain would also type, so it was not queued",
                     message_id: identifier.to_owned(),
                     artifact: queue.to_path_buf(),
                     still_queued: agent::id_still_queued(queue, identifier),
+                    blocked_id: None,
                 },
             ))),
         }
@@ -22955,6 +23118,7 @@ its drain would also type, so it was not queued",
                 message_id: identifier.clone(),
                 artifact: artifact.clone(),
                 still_queued: agent::id_still_queued(&queue, &identifier),
+                blocked_id: None,
             }))
         };
         // Why the prompt is pending decides whether an interrupt may help at
@@ -24181,10 +24345,15 @@ its drain would also type, so it was not queued",
             let probe = DrainOptions {
                 // No readiness wait inside the locks (#804): the gate below
                 // polls the composer class lock-free at the probe interval,
-                // which catches a typeable frame at least as finely as the
-                // old 10 s in-call wait did once its own Herdr calls counted.
+                // and housekeeping bounds the changes the gate can't see.
+                // The probe still serves this call's real budget, so a
+                // foreign draft keeps #1775's composer-occupied ending
+                // instead of holding a serial watcher pass for the whole
+                // budget as supposed busyness (#3412). A genuine zero
+                // budget keeps probe wording.
                 ready_timeout: Duration::ZERO,
                 defer_composer_backoff: true,
+                probe_occupied_ending: !budget.is_zero(),
                 deadline: Some(
                     deadline
                         .saturating_sub(started.elapsed())
@@ -24232,10 +24401,15 @@ its drain would also type, so it was not queued",
                     earlier
                 }
             };
-            let composer = result
-                .blocked
-                .as_deref()
-                .and_then(|detail| probe_loop.composer_delay(detail, &options, started, deadline));
+            let composer = result.blocked.as_deref().and_then(|detail| {
+                probe_loop.composer_delay(
+                    detail,
+                    result.blocked_id.as_deref(),
+                    &options,
+                    started,
+                    deadline,
+                )
+            });
             let retryable = (result
                 .blocked
                 .as_deref()
@@ -24427,10 +24601,15 @@ its drain would also type, so it was not queued",
                 }
             };
             let typed = merged.delivered.len() + merged.quarantined.len();
-            let composer = merged
-                .blocked
-                .as_deref()
-                .and_then(|detail| probe_loop.composer_delay(detail, &options, started, deadline));
+            let composer = merged.blocked.as_deref().and_then(|detail| {
+                probe_loop.composer_delay(
+                    detail,
+                    merged.blocked_id.as_deref(),
+                    &options,
+                    started,
+                    deadline,
+                )
+            });
             let finished = (!merged
                 .blocked
                 .as_deref()
@@ -29069,6 +29248,8 @@ pub(crate) mod tests {
                     redirect_once: Mutex::new(BTreeMap::new()),
                     keys_sent: Mutex::new(Vec::new()),
                     muse_journal_path: Mutex::new(None),
+                    redraws: Mutex::new(Vec::new()),
+                    fail_redraw: AtomicBool::new(false),
                     hooks_answers: Mutex::new(Vec::new()),
                     pretrust_calls: Mutex::new(Vec::new()),
                     pretrust_fail: AtomicBool::new(false),
@@ -29738,6 +29919,10 @@ pub(crate) mod tests {
         /// The Muse journal file this fake models, when a test sets one (#2683
         /// delta MUST B): `ManagedApi::muse_journal_path` answers it.
         pub(crate) muse_journal_path: Mutex<Option<PathBuf>>,
+        /// Pinned pids a typing baseline asked to redraw, in order (#3412).
+        /// The fake repaints its Muse model; it never signals a pid.
+        pub(crate) redraws: Mutex<Vec<u64>>,
+        pub(crate) fail_redraw: AtomicBool,
         /// Hooks-trust answers the fake client confirmed, as (pane, decision) (#1932).
         pub(crate) hooks_answers: Mutex<Vec<(String, String)>>,
         /// Hook pre-trust calls, as environment entries (#1972).
@@ -30539,6 +30724,21 @@ pub(crate) mod tests {
         }
         fn muse_journal_path(&self, _pane: &str) -> Option<PathBuf> {
             self.muse_journal_path.lock().unwrap().clone()
+        }
+        fn redraw_harness_process(
+            &self,
+            identity: &CustomProcessIdentity,
+        ) -> crate::error::Result<()> {
+            self.redraws.lock().unwrap().push(identity.pid);
+            if self.fail_redraw.load(Ordering::Relaxed) {
+                return Err(AdapterError::unavailable("SIGWINCH failed"));
+            }
+            if let Some(editor) = self.muse_editor.lock().unwrap().as_mut() {
+                if !editor.notice_survives_redraw {
+                    editor.settings_notice = false;
+                }
+            }
+            Ok(())
         }
         fn agent_entry_gone(&self, name: &str, pane: &str) -> AdapterResult<bool> {
             // Keyed on the name, as real Herdr is: once a launch moves the

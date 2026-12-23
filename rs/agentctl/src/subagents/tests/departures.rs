@@ -237,6 +237,7 @@ fn only_new_work_bearing_prompts_count_as_landed() {
             message_id: "m-1".to_owned(),
             artifact: PathBuf::from("/queue"),
             still_queued,
+            blocked_id: None,
         }))
     };
     assert!(send_newly_landed(SendKind::Brief, false, &pending(true)));

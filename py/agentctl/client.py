@@ -35,6 +35,7 @@ from agentctl.submission import (
     composer_view,
     note_input_started,
     note_input_written,
+    render_screen,
     submit_verified,
 )
 
@@ -920,6 +921,22 @@ def _muse_frame(screen: str) -> str:
                 repaired.append("─" * len(lines[index - 1].strip()))
             return "\n".join(repaired + after)
     return screen
+
+
+def muse_frame_needs_repair(screen: str) -> bool:
+    """Whether reading ``screen`` set the settings notice aside, so nothing may
+    type into the frame as drawn (#3412 agentctl-muse-settings-notice).
+
+    Muse repaints only changed cells, so a paste into the damaged frame leaves
+    notice remnants beside the paste and the composer unreadable; status may read
+    the repair, but a typing baseline must force a redraw and paste only into a
+    frame that no longer needs one. A real draft that happens to be the notice text
+    also needs the repair here, and a redraw is what separates the two: damage
+    clears, a draft survives. Styling is rendered away first.
+    """
+    if "\x1b" in screen:
+        screen = "\n".join(plain for plain, _solid in render_screen(screen))
+    return _muse_frame(screen) != screen
 
 
 def _muse_composer_regions(
@@ -3616,6 +3633,24 @@ class HerdrClient:
         if len(info.foreground) != 1:
             return False
         return self._pane_process_identity(info, None, expected) is not None
+
+    def redraw_harness_process(self, identity: CustomProcessIdentity) -> None:
+        """Force the pinned harness process to repaint its whole frame, and give it a
+        moment to do so: SIGWINCH works with no resize at all.
+
+        A typing baseline asks for this when the frame repair set a settings notice
+        aside, because Muse repaints only changed cells and a paste into the damaged
+        frame would leave notice remnants beside it (#3412
+        agentctl-muse-settings-notice). The caller verified the pin immediately
+        before this.
+        """
+        try:
+            os.kill(identity.pid, signal.SIGWINCH)
+        except OSError as exc:
+            raise HerdrUnavailable(
+                f"SIGWINCH to harness pid {identity.pid} failed: {exc}"
+            ) from exc
+        time.sleep(0.3)
 
     def orphaned_harness_processes(
         self, pane_id: str, harness: str, pinned: CustomProcessIdentity,

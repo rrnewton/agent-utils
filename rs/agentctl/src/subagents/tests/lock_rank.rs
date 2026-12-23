@@ -952,3 +952,164 @@ fn a_drain_polls_a_working_pane_without_holding_its_locks() {
         "the prompt typed exactly once: {runs:?}"
     );
 }
+
+/// #3412 review: `drain_one`'s zero-timeout probes kept probe wording, so
+/// a staged foreign draft classified as busyness and held a serial watcher
+/// pass for the whole budget. A probe serving a real budget names the
+/// composer at once; a genuine zero budget keeps probe wording.
+#[test]
+fn drain_one_keeps_the_composer_occupied_ending_for_a_foreign_draft() {
+    let fixture = Fixture::new();
+    fixture.use_pane("drain-one-occupied");
+    let manager = fixture.manager();
+    manager
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness: "muse".to_owned(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    *fixture.client.status.lock().unwrap() = Some("done".to_owned());
+    let rule = "─".repeat(40);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "Muse Code 1.4.0\n{rule}\n❯ a person's draft\n{rule}\n\
+         kiki · xhigh · /work · Auto-review\n"
+    ));
+    assert_eq!(manager.status("worker").unwrap()["agent_status"], "staged");
+    agent::enqueue(
+        &manager.queue("worker").unwrap(),
+        "queued",
+        Some("queued-1"),
+    )
+    .unwrap();
+    let result = manager
+        .drain_one(
+            "worker",
+            "queued-1",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(60),
+                deadline: Some(Duration::from_secs(75)),
+                ..DrainOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(result.pending, ["queued-1"], "{result:?}");
+    assert!(
+        result
+            .blocked
+            .as_deref()
+            .is_some_and(|blocked| blocked.contains("composer occupied")),
+        "{result:?}"
+    );
+    let probe = manager
+        .drain_one(
+            "worker",
+            "queued-1",
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                deadline: Some(Duration::from_secs(75)),
+                ..DrainOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        probe
+            .blocked
+            .as_deref()
+            .is_some_and(|blocked| blocked.contains("last status=staged")),
+        "{probe:?}"
+    );
+}
+
+/// #3412 review, the smaller loop facts: locked attempts keep a lock-free
+/// gap even when the gate looks ready at once, a replaced record earns an
+/// attempt whatever its new pane looks like, and the composer-unreadable
+/// backoff belongs to the blocked prompt rather than to the loop.
+#[test]
+fn the_probe_loop_spaces_attempts_notices_replacements_and_resets_per_prompt() {
+    let fixture = Fixture::new();
+    fixture.use_pane("probe-loop-facts");
+    fixture.start(None);
+    let manager = fixture.manager();
+    let options = DrainOptions::default();
+    let busy = Some("pane did not become idle/done within 0s; last status=working");
+    // The pane looks ready on the first look, and the first look still
+    // waits out the probe interval: attempts never run back to back.
+    *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+    let mut probe = ProbeLoop::default();
+    let started = Instant::now();
+    assert!(manager.await_next_probe(
+        &mut probe,
+        "worker",
+        &options,
+        started,
+        Duration::from_secs(60),
+        None,
+        busy,
+    ));
+    assert!(
+        started.elapsed() >= READINESS_PROBE_INTERVAL,
+        "the attempt followed the last one with no lock-free gap"
+    );
+    // A record replaced while its new pane stays unready earns an attempt
+    // instead of waiting for housekeeping.
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    *fixture.client.screen.lock().unwrap() = Some("damaged frame, no composer".to_owned());
+    probe.record_identity = Some("the-record-before".to_owned());
+    let started = Instant::now();
+    assert!(manager.await_next_probe(
+        &mut probe,
+        "worker",
+        &options,
+        started,
+        Duration::from_secs(60),
+        None,
+        busy,
+    ));
+    assert!(
+        started.elapsed() < PROBE_HOUSEKEEPING_INTERVAL,
+        "the replacement waited for housekeeping"
+    );
+    // Two delays spent on one prompt exhaust the default attempt bound,
+    // and the next unreadable prompt gets its own delays.
+    let detail = "composer_unreadable: the pane shows no composer";
+    let mut probe = ProbeLoop::default();
+    let started = Instant::now();
+    for expected in agent::COMPOSER_RETRY_DELAYS[..2].iter() {
+        assert_eq!(
+            probe.composer_delay(
+                detail,
+                Some("a"),
+                &options,
+                started,
+                Duration::from_secs(600)
+            ),
+            Some(*expected)
+        );
+        probe.composer_retries += 1;
+    }
+    assert_eq!(
+        probe.composer_delay(
+            detail,
+            Some("a"),
+            &options,
+            started,
+            Duration::from_secs(600)
+        ),
+        None
+    );
+    assert_eq!(
+        probe.composer_delay(
+            detail,
+            Some("b"),
+            &options,
+            started,
+            Duration::from_secs(600)
+        ),
+        Some(agent::COMPOSER_RETRY_DELAYS[0])
+    );
+}
