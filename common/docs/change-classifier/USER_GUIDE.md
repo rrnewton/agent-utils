@@ -5,6 +5,19 @@ selection uses the verdict to decide what to run; a merge queue uses the compone
 as features of each change. The library (`change_classifier` in `rs/change-classifier`) and the
 command give the same answers.
 
+There's no project to find, because no marker a walk up from the current directory could trust
+names the policy file, so `--policy` always spells it out. The tool only reads — a policy, a node
+list, standard input and `git diff` — which is why there's no dry run, and three working commands
+beside the guides don't need an `adv` tier to hide behind. It advises on test selection and lands
+or runs nothing itself. `--json` is global and stands before or after the command; it makes
+standard output carry one document and nothing else, while the words stay on standard error.
+`--help` and `--version`, which names the recorded commit, stay text beside it.
+
+Exit statuses keep one meaning across the tool. Status 0 is a verdict, a glob that matched or
+vectors that passed, and 1 is the other half of a `glob` or `check-vectors` report rather than a
+failure. Status 2 means the command line or an input was wrong, and 3, from `classify` alone,
+means a matched rule named an unknown node. Each command below says which of them it returns.
+
 ## Commands
 
 ### `change-classify classify`
@@ -15,14 +28,19 @@ Classify one change.
 |---|---|---|
 | `--policy FILE` | required | The policy file (below). |
 | `--base REV` | none | The change is what `--head` changed since its merge base with `REV` (`git diff --name-status -M BASE...HEAD`). A rename or copy counts at both ends. |
-| `--head REV` | `HEAD` | The change's head, with `--base`. |
-| `--repo DIR` | `.` | The repository to diff in, with `--base`. |
-| `--paths PATH...` | none | The changed paths instead of `--base`. `-` reads them from standard input, one per line; a `git diff --name-status` listing is accepted too. |
+| `--head REV` | `HEAD` | The change's head. With `--base` only. |
+| `--repo DIR` | `.` | The repository to diff in. With `--base` only. |
+| `--paths PATH...` | none | The changed paths instead of `--base`. `-` reads them from standard input, one per line, and must stand alone; a `git diff --name-status` listing is accepted too. |
 | `--known-nodes FILE` | no check | The node names the policy may use: a JSON array of strings, or one name per line (blank lines and lines starting with `#` skipped). When a matched rule names a node outside the list, the classification is refused (below). |
-| `--json` | off | Print the whole classification as JSON (below). |
+| `--json` | off | Print the whole classification as JSON (below). Global: it stands before or after the command. |
 
 The text form prints the verdict, the components, the selected nodes and the reasons. Exit status
-is 0 for any verdict, 2 for a usage, policy or known-node-list error, and 3 for a refusal.
+is 0 for any verdict — `full` for an empty list from standard input included, since nothing to go
+on is an answer — 2 for a wrong line or input, and 3 for a refusal. A line that says two things
+refuses at 2 before any file is read: `--head` or `--repo` without `--base` won't quietly drop
+the request beside `--paths`, an explicit `--head HEAD` included, and `-` beside other paths
+won't classify a path called `-` in place of the input you meant to pipe in. An unreadable or
+malformed policy or node list and a Git failure are 2 as well.
 
 **Known nodes.** A policy can go stale: a footprint keeps naming a node after the node was renamed
 or removed. With `--known-nodes`, every rule a changed path matched (a footprint, or a
@@ -37,17 +55,48 @@ is `classify_known`.
 
 ### `change-classify glob PATTERN PATH`
 
-Exit status 0 when `PATH` matches `PATTERN`, 1 when it does not.
+Whether `PATH` matches `PATTERN`, which matches the whole path and never a suffix. The text form
+prints nothing, because the exit status is the report: 0 when it matches, 1 when it doesn't.
+With `--json` you'll get `{"schema": "change-classify-glob/v1", "pattern": ..., "path": ...,
+"match": true}` at the same status either way, since a glob that didn't match is the no you asked
+for rather than an error. Status 2 means the line itself was wrong, and a pattern or path that
+begins with `-` goes after `--`.
 
 ### `change-classify check-vectors [FILE]`
 
 Check golden vectors against this build: by default the vectors it ships
-(`rs/change-classifier/testdata/vectors.json`). Each failing case is printed by name; exit status
-1 when any fails.
+(`rs/change-classifier/testdata/vectors.json`). Each failing case is printed by name, and the exit
+status is 0 when every case passed or 1 when any failed. With `--json` the document is
+`{"schema": "change-classify-vectors-check/v1", "checked": N, "failed": M, "failures":
+[{"case": ..., "detail": ...}]}`, failures included at 1 because they're what you ran it for.
+Status 2 means the file couldn't be read or isn't vectors.
 
 ### `change-classify quickstart`, `change-classify userguide`
 
-Print the guides.
+Print the guides, which are these documented files rather than copies of them. They're text, so
+they refuse `--json` at 2 instead of wrapping prose in a document.
+
+## Errors as JSON
+
+Every exit-status-2 failure under `--json` prints one document on standard output, whether the
+parser refused the line or an input did, and the words themselves stay on standard error:
+
+```json
+{
+  "schema": "change-classify-error/v1",
+  "command": "classify",
+  "error": "--head goes with --base REV",
+  "exit_code": 2
+}
+```
+
+`command` is null when the line never named one, as with an unknown flag standing first or no
+command at all. Only the exact `--json` before `--` earns a document, because after the separator
+that word is a pattern, a path or a file name, and `--json=true` shouldn't turn the line it breaks
+into JSON. A parser refusal keeps the parser's own words, suggestions included, in `error` rather
+than a paraphrase of them. Reports that earn 1 or 3 aren't wrapped this way: the failing vector
+cases and the unknown nodes are the findings, and an envelope would only hide them behind another
+shape to learn.
 
 ## The policy
 
@@ -122,7 +171,9 @@ verdict with its own policy (for example, allow selective runs only for some bac
 ```
 
 `class` is `force-full`, `matched`, `inert` or `unknown`; `footprints` (indexes) and
-`backend_rules` (identifiers) are left out when empty.
+`backend_rules` (identifiers) are left out when empty. The classification carries no schema field
+and no wrapper, deliberately: consumers already read this object, so the new documents are the
+ones that carry a version. The unknown-node refusal keeps its shape for the same reason.
 
 ## The golden vectors
 
