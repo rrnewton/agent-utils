@@ -48,7 +48,7 @@ export { createGotoMessage } from "./gotomessage.ts";
 export type { GotoAsk, GotoMessage, GotoMessageDependencies, GotoResolved } from "./gotomessage.ts";
 export type { KeyPlace, ScreenKeys, ScreenKeysDependencies } from "./screenkeys.ts";
 export { createWriteKeys } from "./writekeys.ts";
-export type { WriteKeys, WriteKeysDependencies } from "./writekeys.ts";
+export type { WriteKeys, WriteKeysDependencies, WritePane } from "./writekeys.ts";
 export { createViewKeys } from "./viewkeys.ts";
 export type { UndoOfferStamp, ViewChoice, ViewKeys, ViewKeysDependencies } from "./viewkeys.ts";
 export { createChannelKeys } from "./channelkeys.ts";
@@ -56,7 +56,7 @@ export type { ChannelKeys, ChannelKeysDependencies, ChannelPicker, SteppedChanne
 export { createRowKeys } from "./rowkeys.ts";
 export type { ActedRow, OpenRowMenu, RowKeys, RowKeysDependencies } from "./rowkeys.ts";
 export { createDoneKeys } from "./donekeys.ts";
-export type { AfterDone, DoneKeys, DoneKeysDependencies, DoneRow } from "./donekeys.ts";
+export type { AfterDone, DoneKeys, DoneKeysDependencies, DonePane, DoneRow } from "./donekeys.ts";
 export { createFoldKeys } from "./foldkeys.ts";
 export type { FoldKeys, FoldKeysDependencies, FoldableRow, FoldedPane } from "./foldkeys.ts";
 export { READ_STEP, createSelectionKeys } from "./selectionkeys.ts";

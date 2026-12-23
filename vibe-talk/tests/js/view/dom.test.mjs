@@ -876,6 +876,7 @@ test("`#624 voice-page-modularity`: a scroll key no binding took goes to the lis
   const button = { space: true };
   let side = false;
   let main = true;
+  const jumps = [];
   const keys = createScrollKeys({
     scrollArea: () => (side ? "side" : area),
     sideScroll: () => "side",
@@ -885,6 +886,7 @@ test("`#624 voice-page-modularity`: a scroll key no binding took goes to the lis
     closeOverscroll: () => log.push("room closed"),
     openOverscroll: () => log.push("room opened"),
     scrollToNewest: () => log.push("newest"),
+    noteReaderJump: (jumped) => jumps.push(jumped === area ? "area" : jumped),
     visibleScroller: () => area,
     isTextField: (node) => Boolean(node && node.field),
     scrollsItself: (node) => Boolean(node && node.tall),
@@ -927,6 +929,11 @@ test("`#624 voice-page-modularity`: a scroll key no binding took goes to the lis
   main = false;
   assert.deepStrictEqual(route(key("PageDown"), inList), ["room opened", 1000, false], "off the main screen a page key looked for a list's pane");
   main = true;
+  // `#2373`: every key that moved the list itself stamped the reader's
+  // jump on it; a key handed to a field, the browser or a button didn't.
+  assert.deepStrictEqual(jumps, ["area", "area", "area", "area"],
+    "a page key, Home or End moved the list without stamping the reader's jump, or an unrouted key stamped one");
+  jumps.length = 0;
   log.length = 0;
   assert.equal(keys.jumpList(field, true), true);
   assert.deepStrictEqual(log, ["walk ended", "newest"], "Ctrl+End on the main list was not the Newest chip");
@@ -942,6 +949,273 @@ test("`#624 voice-page-modularity`: a scroll key no binding took goes to the lis
   assert.equal(keys.listEdge(inList, false), true);
   assert.deepStrictEqual([log, area.scrollTop], [["select first false"], 0]);
   assert.equal(keys.listEdge({ nowhere: true }, true), false, "Home and End outside a list were taken");
+  assert.deepStrictEqual(jumps, ["area", "side", "area", "area"],
+    "the Newest chip or a list edge moved a list without stamping the reader's jump on that list");
+});
+
+test("`#2373 reload-place-hot-load-drift`: n, the Shift+arrows, j and k stamp the list they move, and e stamps at its landing rather than its keypress", () => {
+  // The hand watch hears neither these keys nor the scroll their selection
+  // writes, which is the page's own echo. Without a stamp where the move
+  // happens, a slow client-config answer puts a reload's saved place back
+  // over the row the reader just chose from the desk.
+  const { createDoneKeys, createSelectionKeys } = VIEW_SHELL;
+  const log = [];
+  const area = { scrollTop: 1000 };
+  const pane = { scroller: () => area, head: () => 100, foot: () => 500 };
+  const rowOf = (id, top = 120, bottom = 300) => ({ id, getBoundingClientRect: () => ({ top, bottom }),
+    getAttribute(name) { return name === "data-id" ? id : null; }, hasAttribute: () => false });
+  const rows = [rowOf("1"), rowOf("2"), rowOf("3", 320, 900), rowOf("4")];
+  const state = { row: rows[0], read: new Set(["1", "2"]), settle: null };
+  const jump = (jumped) => log.push(jumped === area ? "jump area" : "jump elsewhere");
+  const done = createDoneKeys({
+    keyContext: () => ({ pane, row: state.row }),
+    rowForAct: () => ({ pane, row: state.row, took: true }),
+    paneRows: () => rows,
+    rowInView: () => true,
+    rowIsRead: (row) => state.read.has(row.id),
+    selectRow: (_pane, row) => { state.row = row; log.push(`select ${row.id}`); },
+    setStatus: (text) => log.push(`say ${text}`),
+    paneRowFor: (_pane, id) => rows.find((row) => row.id === id) || null,
+    nearRow: (_pane, at) => rows[at] || null,
+    takeRow: (_pane, row) => { state.row = row; log.push(`take ${row.id}`); },
+    bringIntoView: (_pane, row) => log.push(`bring ${row.id}`),
+    idsOf: (row) => [row.id],
+    isDone: () => false,
+    toggleDone: (ids) => log.push(`toggle ${ids}`),
+    afterDone: () => "unread",
+    afterShrinkSettles: (act) => { state.settle = act; },
+    noteReaderJump: jump,
+  });
+  const run = (act) => { log.length = 0; return [act(), ...log]; };
+  assert.deepStrictEqual(run(() => done.nextUnreadFromKeyboard({})), [true, "jump area", "select 3"],
+    "n moved the list without stamping it first");
+  state.read.add("4");
+  assert.deepStrictEqual(run(() => done.nextUnreadFromKeyboard({})), [true, "say Nothing unread below."],
+    "n with nowhere to go stamped a jump that moved nothing");
+  state.read.delete("4");
+  assert.deepStrictEqual(run(() => done.stepUnreadFromKeyboard({}, 1)), [true, "jump area", "select 4"],
+    "Shift+Down moved the list without stamping it");
+  assert.deepStrictEqual(run(() => done.stepUnreadFromKeyboard({}, -1)), [true, "jump area", "select 3"],
+    "Shift+Up moved the list without stamping it");
+  // e: the toggle and its shrink come first, unstamped, since a stamp there
+  // could cancel the settle the advance waits on. The landing stamps.
+  assert.deepStrictEqual(run(() => done.doneFromKeyboard({})), [true, "toggle 3"],
+    "e stamped at its keypress, before the shrink it waits on had settled");
+  assert.deepStrictEqual(run(() => state.settle()), [undefined, "jump area", "take 4", "bring 4"],
+    "the Done advance landed without stamping the list it moved");
+
+  const selection = { current: rows[2], inView: new Set(["3"]), menu: null };
+  const keys = createSelectionKeys({
+    paneFor: () => pane,
+    paneRows: () => rows,
+    currentRow: () => selection.current,
+    rowInView: (_pane, row) => selection.inView.has(row.id),
+    firstRowInView: () => rows[0],
+    landingHolds: () => false,
+    landingFirst: () => null,
+    nudge: (scroller, delta) => { scroller.scrollTop += delta; log.push(`nudge ${delta}`); },
+    selectRow: (_pane, row, ...rest) => log.push(["select", row.id, ...rest].join(" ")),
+    takeRow: () => {},
+    landingGap: () => 8,
+    openOverscroll: () => log.push("room opened"),
+    noteReaderJump: jump,
+    openRowMenu: () => selection.menu,
+    setStatus: (text) => log.push(`say ${text}`),
+  });
+  const was = globalThis.document;
+  globalThis.document = { activeElement: rows[2] };
+  try {
+    assert.deepStrictEqual(run(() => keys.stepFromKeyboard({}, 1)), [true, "jump area", "nudge 200"],
+      "j reading half a room through a tall message did not stamp the list");
+    selection.current = rows[1];
+    selection.inView = new Set(["2"]);
+    globalThis.document.activeElement = rows[1];
+    assert.deepStrictEqual(run(() => keys.stepFromKeyboard({}, -1)), [true, "jump area", "select 1 true -1"],
+      "k moving on to a row past the head did not stamp the list");
+    selection.current = null;
+    assert.deepStrictEqual(run(() => keys.stepFromKeyboard({}, 1)), [true, "jump area", "select 2"],
+      "j with nothing selected took a row without stamping the list");
+  } finally {
+    globalThis.document = was;
+  }
+});
+
+test("`#2373 reload-place-hot-load-drift`: going to write stamps the list the box stands in, and ↑ from the empty box stamps its pane", () => {
+  // m and the Ctrl+S and Ctrl+Enter chords reveal the box through the scroll
+  // owner's own write, so the hand watch sees only the page's echo, and
+  // typing afterwards is in a text field it refuses. Without a stamp in the
+  // act itself, a slow client-config answer carries the focused box, draft
+  // and all, back up to the saved place. The box isn't always in the
+  // channel's list either: Main channel among the cards moves it to the foot
+  // of the cards (`placeMainCard`), whose scroller a Threads place asks.
+  const { createWriteKeys } = VIEW_SHELL;
+  const log = [];
+  const node = (id, parentNode = null) => ({ id, nodeType: 1, hidden: false, parentNode, value: "",
+    focus: (options) => log.push(`focus ${id}${options && options.preventScroll ? " quietly" : ""}`),
+    scrollIntoView: () => log.push(`reveal ${id}`) });
+  const scroll = node("scroll-area");
+  const cards = node("side-scroll");
+  const box = node("channel-compose-text", scroll);
+  const sideBox = node("side-compose-text", cards);
+  const nodes = { "channel-compose-text": box, "reply-text": node("reply-text"),
+    "compose-text": node("compose-text"), "side-tools": node("side-tools"), "scroll-tools": node("scroll-tools") };
+  const channelPane = { name: "channel pane", scroller: () => scroll };
+  const sidePane = { name: "side pane", scroller: () => cards };
+  const state = { threadList: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
+  const keys = createWriteKeys({
+    byId: (id) => (state.side && id === "channel-compose-text" ? sideBox : nodes[id]),
+    leftById: (id) => nodes[id],
+    screen: () => "main",
+    view: () => "discord",
+    closeSettings: () => log.push("close settings"),
+    replyOnScreen: () => false,
+    channelOnScreen: () => true,
+    threadListOnScreen: () => state.threadList,
+    threadListBack: () => { log.push("thread list back"); state.threadList = false; },
+    mainRowsOnScreen: () => state.mainRows,
+    behindThreadList: () => state.behind,
+    inColumnGone: () => false,
+    isComposer: (held) => Boolean(held && /compose-text$/.test(held.id)),
+    inSide: () => state.side,
+    activeColumn: () => (state.side ? "side" : "main"),
+    mainColumn: () => "main",
+    inColumn: (column, act) => { log.push(`in ${column}`); const was = state.side; state.side = column === "side"; try { return act(); } finally { state.side = was; } },
+    channelPane: () => channelPane,
+    sidePane: () => sidePane,
+    paneFor: () => null,
+    paneColumn: (pane) => (pane === sidePane ? "side" : "main"),
+    paneRows: (pane) => state.rows.map((id) => `${pane.name} ${id}`),
+    selectRow: (_pane, row) => log.push(`select ${row}`),
+    noteReaderJump: (area) => log.push(`jump ${area.id}`),
+  });
+  const was = globalThis.document;
+  const run = (act) => { log.length = 0; return [act(), ...log]; };
+  globalThis.document = { activeElement: null };
+  try {
+    assert.deepStrictEqual(run(() => keys.composeFromKeyboard()),
+      [true, "jump scroll-area", "focus channel-compose-text quietly", "reveal channel-compose-text"],
+      "m went to the box without stamping the channel's list before the reveal");
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()),
+      [true, "in main", "jump scroll-area", "focus channel-compose-text quietly", "reveal channel-compose-text"],
+      "the chord's way into the same act moved the list unstamped");
+    globalThis.document.activeElement = box;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true],
+      "Ctrl+S already in the box stamped a move it did not make");
+    globalThis.document.activeElement = null;
+    // Main's box at the foot of the cards, where a Threads place stands: the
+    // cards' scroller takes the stamp, not the channel's behind them, and
+    // the thread list isn't left for a box it already holds.
+    box.parentNode = cards;
+    state.threadList = true;
+    state.mainRows = true;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()),
+      [true, "in main", "jump side-scroll", "focus channel-compose-text quietly", "reveal channel-compose-text"],
+      "writing among the cards stamped the channel's list instead of the cards'");
+    box.parentNode = scroll;
+    state.threadList = false;
+    state.mainRows = false;
+    box.hidden = true;
+    assert.deepStrictEqual(run(() => keys.composeFromKeyboard()), [false],
+      "a box that wasn't shown stamped a move that moved nothing");
+    box.hidden = false;
+    // ↑ in the empty box: a key typed in a field, so the hand watch refuses
+    // it, and a keeper that took its mark while the reader sat here could
+    // restore over the newest message they chose.
+    assert.deepStrictEqual(run(() => keys.newestFromComposer(box)), [true, "jump scroll-area", "select channel pane r2"],
+      "↑ chose the newest message without stamping its list first");
+    state.side = true;
+    assert.deepStrictEqual(run(() => keys.newestFromComposer(sideBox)), [true, "jump side-scroll", "select side pane r2"],
+      "↑ in the right column's box did not stamp that column's list");
+    assert.deepStrictEqual(run(() => keys.composeFromKeyboard()),
+      [true, "jump side-scroll", "focus side-compose-text quietly", "reveal side-compose-text"],
+      "m in the right column did not stamp its list");
+    state.side = false;
+    box.value = "words";
+    assert.deepStrictEqual(run(() => keys.newestFromComposer(box)), [false], "↑ in a box with words stamped a move");
+    box.value = "";
+    state.rows = [];
+    assert.deepStrictEqual(run(() => keys.newestFromComposer(box)), [false], "↑ over an empty list stamped a move");
+  } finally {
+    globalThis.document = was;
+  }
+});
+
+test("`#2373 reload-place-hot-load-drift`: Shift+O stamps its pane after its refusals and before the Done, so the shrink starts from the new stamp", () => {
+  // One press often moves little, but the key's own use is press, press,
+  // press up a thread, and each step past the head scrolls through the
+  // scroll owner's own nudge. Shift+O isn't a scroll key, so the hand watch
+  // heard only that echo and a slow client-config answer put the saved
+  // place back over the walk. The order is the other half of this case: the
+  // selection is synchronous while an async Done's shrink loop still runs,
+  // so a stamp at the landing would read as reader input after the loop's
+  // start and cancel the hold. The stamp has to lead the log, before the
+  // Done that starts the shrink and before the runs redraw captures.
+  const { createFoldKeys } = VIEW_SHELL;
+  const log = [];
+  const rowOf = (id, attributes = {}) => ({ id, attributes,
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    hasAttribute(name) { return name in this.attributes; } });
+  const channelPane = { scroller: () => ({ id: "scroll-area" }) };
+  const sidePane = { scroller: () => ({ id: "side-scroll" }) };
+  let rows = [rowOf("1"), rowOf("2"), rowOf("3")];
+  const state = { acted: { pane: channelPane, row: rows[2], took: true }, root: false, unpackRoot: false };
+  const keys = createFoldKeys({
+    rowForAct: () => state.acted,
+    paneRows: () => rows,
+    shownRowFor: (row) => rows.find((one) => one.id === row.attributes.shownAs) || null,
+    rowMessages: () => [{ thread: { is_root: state.unpackRoot } }],
+    isThreadRoot: (message) => Boolean(message.thread && message.thread.is_root),
+    isOpenThreadRoot: () => state.root,
+    setStatus: (text) => log.push(`say ${text}`),
+    idsOf: (row) => (row.attributes.empty ? [] : [row.id]),
+    threadViewKey: (id) => `thread:${id}`,
+    columnViewKey: (column) => `${column}:view`,
+    paneColumn: (pane) => (pane === sidePane ? "side" : "main"),
+    inColumn: (column, act) => { log.push(`in ${column}`); act(); },
+    foldedOnes: () => new Map(),
+    closeReadRun: (key, ids) => log.push(`close run ${key} ${ids}`),
+    isDone: () => false,
+    markDone: (ids) => log.push(`done+shrink ${ids}`),
+    renderSideColumn: () => log.push("side drawn"),
+    renderScrollTools: () => log.push("tools"),
+    applyReadRuns: () => log.push("runs"),
+    paneRowFor: (_pane, id) => rows.find((one) => one.id === id) || null,
+    selectRow: (_pane, row) => log.push(`select ${row.id}`),
+    noteReaderJump: (area) => log.push(`jump ${area.id}`),
+  });
+  const run = (act) => { log.length = 0; return [act(), ...log]; };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})),
+    [true, "jump scroll-area", "close run main:view 3", "done+shrink 3", "in main", "runs", "tools", "select 2", "say Folded away."],
+    "Shift+O did not stamp its list first, before the Done's shrink and the runs redraw");
+  // An unpacked thread among the cards names that column's list, which is
+  // the one a Threads place asks about.
+  rows = [rowOf("u0"), rowOf("u1", { "data-unpack-thread": "t9" })];
+  state.acted = { pane: sidePane, row: rows[1], took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})),
+    [true, "jump side-scroll", "close run thread:t9 u1", "done+shrink u1", "side drawn", "select u0", "say Folded away."],
+    "Shift+O among the cards did not stamp the cards' list before its Done");
+  // Nothing that refuses moved the reader anywhere, so nothing here may
+  // forfeit the correction a slow answer still owes them.
+  state.unpackRoot = true;
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true, "say The thread's first message stays."],
+    "the thread's first message stamped a move it refused");
+  state.unpackRoot = false;
+  rows = [rowOf("1"), rowOf("2")];
+  state.acted = { pane: channelPane, row: rows[0], took: true };
+  state.root = true;
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true, "say The thread's first message stays."]);
+  state.root = false;
+  state.acted = { pane: channelPane, row: rowOf("card", { "data-card": "" }), took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [false], "a card stamped a fold it refused");
+  rows = [rowOf("line", { "data-read-run": "head" })];
+  state.acted = { pane: channelPane, row: rows[0], took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true], "a run's line with nothing above it stamped a move");
+  rows = [rowOf("card", { "data-card": "" }), rows[0]];
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true], "a run's line under a card stamped a move");
+  state.acted = { pane: channelPane, row: rowOf("1", { empty: true }), took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [false], "a row with no messages stamped a move");
+  state.acted = { pane: null, row: null, took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true], "a press with no row stamped a move");
 });
 
 test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape keys act by the screen that is up, and Escape takes the first that applies", () => {

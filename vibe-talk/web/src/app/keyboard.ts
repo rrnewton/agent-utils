@@ -149,6 +149,8 @@ export interface KeyboardCompositionDependencies<
   closeOverscroll(): void;
   openOverscroll(area: HTMLElement): void;
   scrollToNewest(): void;
+  /** Stamp a deliberate jump as the reader's input on `area` (`#2373`). Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
   isTextField(node: HTMLElement): boolean;
   scrollsItself(node: HTMLElement): boolean;
   keepsOwnKeys(node: HTMLElement): boolean;
@@ -538,6 +540,7 @@ export function createKeyboardComposition<
     closeOverscroll: () => deps.closeOverscroll(),
     openOverscroll: (area) => deps.openOverscroll(area),
     scrollToNewest: () => deps.scrollToNewest(),
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
     visibleScroller: (node) => visibleScroller(node),
     isTextField: (node) => deps.isTextField(node),
     scrollsItself: (node) => deps.scrollsItself(node),
@@ -563,6 +566,7 @@ export function createKeyboardComposition<
     takeRow: (pane, row, focus) => takeRow(pane, row, focus),
     landingGap: () => deps.replyLandingGapPx(),
     openOverscroll: (area) => deps.openOverscroll(area),
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
     openRowMenu: () => deps.openRowMenu(),
     setStatus: (text) => deps.setStatus(text),
   });
@@ -585,6 +589,7 @@ export function createKeyboardComposition<
     toggleDone: (ids, row) => deps.guardQuietly(() => deps.toggleArchived(ids, row))(),
     afterDone: () => deps.afterDone(),
     afterShrinkSettles: deps.afterShrinkSettles ? (act) => deps.afterShrinkSettles!(act) : undefined,
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
   });
   const { nextUnreadFromKeyboard, stepUnreadFromKeyboard, doneFromKeyboard } = doneKeys;
 
@@ -634,6 +639,7 @@ export function createKeyboardComposition<
     applyReadRuns: () => deps.applyReadRuns(),
     paneRowFor: (pane, id, card) => paneRowFor(pane, id, card),
     selectRow: (pane, row) => selectRow(pane, row),
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
   });
   const { foldForRead, foldOneFromKeyboard } = foldKeys;
 
@@ -765,6 +771,7 @@ export function createKeyboardComposition<
     paneColumn: (pane) => paneColumn(pane),
     paneRows: (pane) => paneRows(pane),
     selectRow: (pane, row) => selectRow(pane, row),
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
   });
   const { composeFromKeyboard, writeFromKeyboard, newestFromComposer } = writeKeys;
 

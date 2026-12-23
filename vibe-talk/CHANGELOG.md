@@ -18,6 +18,26 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.6 — 2026-12-22
+
+Two older ways of taking the list over now keep your place while a reload's server answer is still coming. Folding your way up a thread with Shift+O and clicking a gathered stack's bridge line to glide back to its card both moved the list through the page's own scroll write, so neither counted as you moving it and the answer could put the saved place back over either one. Shift+O counts once the press will actually fold something, before the Done whose shrink holds the fold still, and the bridge glide counts in whichever list it glides (#2373).
+
+## 0.13.5 — 2026-12-22
+
+Going to write while a reload's server answer is still coming now keeps you in the message box. Pressing m, or Ctrl+S, wasn't counted as you moving the list, and neither was typing in the box afterwards, so the answer could carry the box — draft and all — back up to the place you'd been reading. Writing now counts in the list the box stands in, the cards included when Main's box is among them, and ↑ from the empty box counts too (#2373).
+
+## 0.13.4 — 2026-12-22
+
+Moving through the list from the keyboard while a reload's server answer is still coming now keeps the row you chose. The keys themselves — n and the Shift+arrows, j and k, and the move after marking Done with e — weren't counted as you moving the list, so the answer could put your saved place back over them, just as it could over a tap on Newest. Those keys count where they move the list now, as does the right column's own Newest chip (#2373).
+
+## 0.13.3 — 2026-12-22
+
+Tapping Newest while a reload's server answer is still coming now keeps you on the newest line. The chips and jump buttons beside or inside the list weren't counted as you moving it, so the answer could put your saved place back over the jump; a failed answer also left that place owed, and a later poll could restore it over a deep link. Deliberate jumps now count where they happen, and a failed answer spends the debt (#2373).
+
+## 0.13.2 — 2026-12-22
+
+A reload lands on the message you were reading even when the server's answer raises a banner above the list. That banner used to hold the row at the height it found, which left your saved place exactly one banner too high; the page now puts the place back once the answer is in, unless you moved the list yourself while it was coming (#2373).
+
 ## 0.13.1 — 2026-12-21
 
 A bot reply keeps the exact message it answered. The bridge already proved that parent and carried it in the sink record, but ingest never read it and provider reads cannot return another poster's metadata, so long threads lost the edge. The parent now enters the reply-pointer store when the record lands, and the existing arrow jumps to it through reconciliation and restarts.

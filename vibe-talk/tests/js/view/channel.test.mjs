@@ -3176,6 +3176,70 @@ test("`#624 voice-page-modularity`: replies are gathered by pointer and by threa
   assert.equal(owner.gatheredParent(), null, "a fresh column already had a gathering");
 });
 
+test("`#2373 reload-place-hot-load-drift`: a bridge line's glide stamps the list it glides, and a glide that refuses stamps nothing", () => {
+  // A touch stamps on touchstart, but a mouse press counts only on the
+  // scroll area itself, so clicking a gathered stack's bridge line glided
+  // the list through the scroll owner's own write with nothing counting
+  // the reader as having moved. In Threads that left a slow client-config
+  // answer putting the saved card back over the card they'd just gone up
+  // to. The line's click is the glide's only caller, and the function
+  // already walks up to whichever scroller holds the row, so the stamp
+  // belongs there once the top and the list are known.
+  const { createReplyGathering } = CHANNEL_VIEW;
+  const log = [];
+  const state = { card: null };
+  const owner = createReplyGathering({
+    cardRow: () => state.card,
+    finishPackSlide: () => log.push("slide finished"),
+    glideTo: (area, top, behavior) => log.push(`glide ${area.id} ${top} ${behavior}`),
+    glideBehavior: () => "smooth",
+    drawnTop: (row) => row.drawnTop,
+    floatingClearance: () => 40,
+    noteReaderJump: (area) => log.push(`jump ${area.id}`),
+  });
+  const rowOf = (id, attributes = {}, drawnTop = 0) => ({ id, attributes, drawnTop, parentNode: null,
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    hasAttribute(name) { return name in this.attributes; } });
+  const listIn = (areaId, scrollTop, rows) => {
+    const area = { id: areaId, scrollTop, parentNode: null };
+    const list = { id: `${areaId}-list`, parentNode: area, children: rows };
+    for (const row of rows) row.parentNode = list;
+    return list;
+  };
+  const run = (act) => { log.length = 0; act(); return [...log]; };
+  // Replies gathered in the channel: the stack hangs from the row above it,
+  // and that list takes the stamp before anything moves it.
+  const parent = rowOf("parent", {}, -600);
+  const reply = rowOf("reply", { "data-stack-under": "parent" });
+  listIn("scroll-area", 1000, [parent, reply]);
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(reply)),
+    ["jump scroll-area", "slide finished", "glide scroll-area 352 smooth"],
+    "the bridge glide in the channel did not stamp its list before gliding");
+  // An unpacked thread among the cards hangs from its card, and the list
+  // the walk finds is the cards', which is the one a Threads place asks.
+  const card = rowOf("card", {}, -900);
+  const unpacked = rowOf("u1", { "data-unpack-thread": "t9" });
+  listIn("side-scroll", 2000, [card, unpacked]);
+  state.card = card;
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(unpacked)),
+    ["jump side-scroll", "slide finished", "glide side-scroll 1052 smooth"],
+    "the bridge glide among the cards did not stamp the cards' list");
+  // Refusals moved nobody, so they keep whatever correction is still owed.
+  state.card = null;
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(unpacked)), [], "a bridge with no card stamped a move");
+  state.card = unpacked;
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(unpacked)), [], "a bridge hanging from itself stamped a move");
+  const orphan = rowOf("orphan", { "data-stack-under": "gone" });
+  listIn("scroll-area", 1000, [orphan]);
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(orphan)), [], "a stack with nothing above it stamped a move");
+  const detachedParent = rowOf("parent", {}, -600);
+  const detached = rowOf("reply", { "data-stack-under": "parent" });
+  const detachedList = { id: "list", parentNode: null, children: [detachedParent, detached] };
+  detached.parentNode = detachedList;
+  detachedParent.parentNode = detachedList;
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(detached)), [], "a row in no scroller stamped a move");
+});
+
 test("`#624 voice-page-modularity`: a new collapsed-lines count is put on between the scroll keepers, and off the main screen it is simply put on", () => {
   const { createReadingColumn } = CHANNEL_VIEW;
   const log = [];
@@ -4749,6 +4813,77 @@ test("`#624 voice-page-modularity`: a reopen enters the saved view and pays its 
   assert.equal(record.length, 4, "the owed read was paid twice");
 });
 
+test("`#2373 reload-place-hot-load-drift`: client-config's banner cannot keep a reopened place at its pre-config height", () => {
+  const { createOpeningView } = CHANNEL_VIEW;
+  // One reopen, then whatever `between` does while client-config is out, then
+  // the banner it raises moves the list's top from 0 to 72.
+  const reopen = (between) => {
+    const restores = [];
+    const store = new Map();
+    const state = { settled: false, held: null, listTop: 0, inputAt: 10, cardsAt: 10, moves: 0, config: false };
+    const row = { getAttribute: () => null };
+    const canon = { channel: "c1", scope: null, messages: [], dismissals: [], dismissed: new Set(),
+      views: new Map(), threads: [], hasThreads: false,
+      unplaced: new Set(), unplacedSince: new Map(), unplacedAnswered: new Set(),
+      removed: new Map(), complete: null, replyGaps: new Map(), settledByDone: new Map() };
+    const owner = createOpeningView({
+      uiState: () => ({
+        chosenView: () => undefined, chosenViewsHeld: () => [], forgetChosen: () => {},
+        setChosen: () => {}, remember: () => {}, heldPlace: () => state.held,
+        holdPlace: (held) => { state.held = held; }, settled: () => state.settled,
+        settle: () => { state.settled = true; },
+        saved: () => ({ channel: "c1", view: "discord",
+          place: { view: "main", atNewest: false, anchor: "m27", offset: 104 } }),
+      }),
+      providerFacts: { threading: () => false },
+      reopenedViews: ["main", "flat", "thread"], uiStateKey: "k", uiStateVersion: 1, uiStateChars: 100000,
+      channelStore: () => ({ current: () => canon }), threadPresence: () => ({ forget: () => {} }),
+      columns: () => ({ main: null, side: null }), readModes: () => ({ hiding: () => false, mode: () => "show" }),
+      screens: () => ({ screen: () => "main", view: () => "discord" }), columnWork: () => ({ side: () => false }),
+      messageCache: () => ({ storedExactly: (k, v) => store.set(k, v) }),
+      captureScroll: () => ({ pinned: false, anchor: null, top: 0 }), channelContextKey: () => "c1",
+      deepLinkFromAddress: () => null, deepLinkReaderMoved: () => false,
+      el: () => ({ }), idsOf: () => ["m27"], inColumn: (_c, fn) => fn(), listPlaceTop: () => state.listTop,
+      loadCanon: () => {}, renderColumns: () => {}, restoreChannelComposer: () => {},
+      restoreScroll: (mark) => restores.push(mark.top), scrollToNewest: () => restores.push("newest"),
+      scheduleBackSync: () => {}, selectedChannelId: () => "c1",
+      selection: () => ({ view: "main", thread: null, threadId: null, origin: "main" }),
+      token: () => "t", tokenFingerprint: () => "f", upsertThreadSummary: () => {},
+      viewKey: (view, threadId) => (view === undefined ? "main" : view === "thread" ? `thread:${threadId}` : view),
+      visibleList: () => ({ children: [row] }),
+      windowStorage: () => ({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) }),
+      deepLinks: () => ({ applied: () => true, readerMoves: () => state.moves }), sideColumnUp: () => false,
+      documentsQueryValue: () => null, documentsDeepLinkKey: () => "key",
+      showView: () => {}, showDocuments: () => {},
+      reopenReadOwed: () => ({ owe: () => {}, take: () => null, keep: () => {} }),
+      replayStarted: () => 7, readEnteredChannel: () => {}, freshAt: () => 5,
+      configApplied: () => state.config,
+      inputStamp: () => state.inputAt,
+      userMovedSince: (mark, cards) => (cards ? state.cardsAt : state.inputAt) > mark.inputAt,
+    });
+    owner.reopenSavedView();
+    between(state, owner);
+    state.listTop = 72;
+    state.config = true;
+    owner.reapplySavedPlaceAfterConfig();
+    owner.reapplySavedPlaceAfterConfig();
+    return restores;
+  };
+  assert.deepStrictEqual(reopen(() => {}), [104, 176],
+    "the saved offset was not put back once, against the list top client-config left");
+  assert.deepStrictEqual(reopen((state) => { state.inputAt = 11; }), [104],
+    "a reader who scrolled while client-config was out got yanked back to the saved place");
+  assert.deepStrictEqual(reopen((state) => { state.moves = 1; }), [104],
+    "a reader who chose another view while client-config was out got yanked back");
+  // The stamp a deliberate jump leaves is the scroll owner's, checked where
+  // the chip and the landing make it (and in the browser walk, tapped for
+  // real); here the debt only has to lose to it on its own list.
+  assert.deepStrictEqual(reopen((state) => { state.cardsAt = 11; }), [104, 176],
+    "input on the other column's list forfeited the channel place's correction");
+  assert.deepStrictEqual(reopen((_state, owner) => owner.forgetSavedPlaceOwedAfterConfig()), [104],
+    "a poll's answer after a failed client-config put the saved place back over what the read let land");
+});
+
 test("`#624 voice-page-modularity`: the card refresh notes a changed page build once, steps collapsed lines off fields, and re-reads for a landed summary", async () => {
   const { createCardRefresh } = CHANNEL_VIEW;
   const log = [];
@@ -5925,6 +6060,23 @@ test("`#2506 right-thread-loses-place-on-left-scroll`: the reader's input on one
     const later = { inputAt: keep.inputStamp() };
     assert.equal(keep.userMovedSinceIn(area, later), false, "a wheel on the right list read as the reader moving the left one");
     assert.equal(keep.userMovedSinceIn(side, {}), false, "a mark with no stamp read as moved");
+    // `#2373`: a deliberate jump stamps the list it jumped in, and only that
+    // one — in the very millisecond of the mark it has to beat, too, since a
+    // chip beside the list can be tapped that fast and no hand listener sees it.
+    keep.noteReaderJump(area);
+    assert.equal(keep.userMovedSinceIn(area, later), true, "a jump in the left list did not move it past a same-millisecond mark");
+    const jumped = { inputAt: keep.inputStamp() };
+    assert.equal(keep.userMovedSinceIn(side, jumped), false, "a jump in the left list read as the reader moving the right one");
+    keep.noteReaderJump(side);
+    assert.equal(keep.userMovedSinceIn(side, jumped), true, "a jump in the right list did not move the right list");
+    // Two jumps in one millisecond leave the stamp ahead of the clock. A
+    // wheel a millisecond later must still land past a mark taken in that
+    // window, not write the smaller `Date.now()` over it.
+    const ahead = { inputAt: keep.inputStamp() };
+    assert.ok(ahead.inputAt > now, "this proves nothing: the stamp was not ahead of the clock");
+    now += 1;
+    fire("wheel");
+    assert.equal(keep.userMovedSinceIn(area, ahead), true, "a wheel after a stamp ahead of the clock read as the reader never moving");
   } finally {
     Date.now = realNow;
   }

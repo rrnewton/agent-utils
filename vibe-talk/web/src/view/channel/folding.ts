@@ -81,6 +81,8 @@ export interface FoldingDependencies {
   inOtherColumn(fn: () => void): void;
   eachColumn(fn: () => void): void;
   readerActed(): void;
+  /** Stamp the unread chip's jump as the reader's input on `area` (`#2373`): the chip stands beside the list, as Newest does. Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
   /** Open the scroll owner's user-caused hold for a step that changes many rows' heights (`#2076`). Absent: unheld, as before. */
   beginUserChange?(): void;
   preservingScroll(fn: () => void, cause?: ScrollCause): void;
@@ -726,6 +728,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
       renderJumpUnread();
       return;
     }
+    if (deps.noteReaderJump) deps.noteReaderJump(el("scroll-area"));
     deps.readerActed();
     const pane = deps.channelPane();
     deps.takeRow(pane, target, true);

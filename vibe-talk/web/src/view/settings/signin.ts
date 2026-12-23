@@ -33,6 +33,10 @@ export interface SignInDependencies {
   reconcileChannelSnapshot(drawn: { key: string; threading: boolean }): void;
   clearError(): void;
   reopenSavedView(): void;
+  /** Put a pre-config reopen's saved place back against the list this answer left (`#2373`). */
+  reapplySavedPlaceAfterConfig(): void;
+  /** Spend that debt unapplied where this answer didn't come (`#2373`): the read below can let a deep link land, and a poll's later answer must not put the saved place back over it. */
+  forgetSavedPlaceOwedAfterConfig(): void;
   setState(state: string): void;
   voiceTranscript(): { loadStoredConversation(): void };
   startSettingsSync(): void;
@@ -91,6 +95,8 @@ export function createSignIn(deps: SignInDependencies): SignIn {
     try {
       config = await deps.config();
     } catch (error) {
+      // Before anything this failure sets going, the reopen's read included.
+      deps.forgetSavedPlaceOwedAfterConfig();
       const failure = error as { refused?: boolean; status?: number; message: string; network?: boolean };
       if (failure.refused) {
         // Whatever this credential read before, it can no longer read it.
@@ -121,6 +127,11 @@ export function createSignIn(deps: SignInDependencies): SignIn {
     deps.reconcileChannelSnapshot(drawn);
     deps.clearError();
     deps.showScreen("main");
+    // `#2373`: a saved shell put the reader back before this answer raised its
+    // banners, so that place goes on once more against the list as it now
+    // stands — unless they moved meanwhile. Nothing is owed where there was
+    // no shell, and the reopen below then measures the final list itself.
+    deps.reapplySavedPlaceAfterConfig();
     // With no saved shell there was no channel to reopen on until now; with one, the channel went up
     // at load and has waited for this to be read. `#189 restore-ui-state`.
     deps.reopenSavedView();

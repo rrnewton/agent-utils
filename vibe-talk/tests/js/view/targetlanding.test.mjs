@@ -14,17 +14,20 @@ import { moduleForTests } from "../../../web/build.mjs";
 const CHANNEL_VIEW = await moduleForTests("src/view/channel/index.ts");
 const WEB_SRC = fileURLToPath(new URL("../../../web/src", import.meta.url));
 
-test("landOnTarget expands, places, then arms the hold, in that order", () => {
+test("landOnTarget stamps the reader's jump, expands, places, then arms the hold, in that order", () => {
   const { createTargetLanding } = CHANNEL_VIEW;
   const calls = [];
   const landing = createTargetLanding({
     expand: (row) => calls.push(["expand", row.id]),
     note: (row, id) => calls.push(["note", row.id, id]),
+    // `#2373`: a reply arrow or a search hit is a button, so the landing
+    // itself is where the reader's move is stamped.
+    noteReaderJump: (row) => calls.push(["jump", row.id]),
   });
   const row = { id: "row-1" };
   const placed = landing.landOnTarget(row, "m1", (r) => calls.push(["place", r.id]));
   assert.equal(placed, true);
-  assert.deepEqual(calls, [["expand", "row-1"], ["place", "row-1"], ["note", "row-1", "m1"]]);
+  assert.deepEqual(calls, [["jump", "row-1"], ["expand", "row-1"], ["place", "row-1"], ["note", "row-1", "m1"]]);
 });
 
 test("landOnTarget with no row lands nothing and arms nothing", () => {
@@ -33,6 +36,7 @@ test("landOnTarget with no row lands nothing and arms nothing", () => {
   const landing = createTargetLanding({
     expand: () => calls.push("expand"),
     note: () => calls.push("note"),
+    noteReaderJump: () => calls.push("jump"),
   });
   assert.equal(landing.landOnTarget(null, "m1", () => calls.push("place")), false);
   assert.equal(landing.landOnTarget(undefined, "m1", () => calls.push("place")), false);

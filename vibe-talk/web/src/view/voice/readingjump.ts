@@ -19,6 +19,8 @@ export interface ReadingJumpDependencies {
    * its middle; true where it handled the landing.
    */
   followTall?(row: HTMLElement): boolean;
+  /** Stamp the chip's jump as the reader's input on the list `row` stands in (`#2373`). Optional for doubles. */
+  noteReaderJump?(row: HTMLElement): void;
 }
 
 /** The chip's commands. */
@@ -75,6 +77,7 @@ export function createReadingJump(deps: ReadingJumpDependencies): ReadingJump {
     jump() {
       const row = watched.find((one) => one.getAttribute("data-reading") === "true") || watched[0];
       if (!row) return false;
+      if (deps.noteReaderJump) deps.noteReaderJump(row);
       if (deps.followTall && deps.followTall(row)) return true;
       deps.intoView(row, "center");
       return true;

@@ -8,6 +8,12 @@ import { isTextField } from "../dom/index.ts";
 /** `#1321 after-done-setting`. What e does after marking Done: stay on it, the next message below, or the next unread below. Kept in Settings (`core/settings`' `afterDone`), said here so the keys need no setting but the choice. */
 export type AfterDone = "stay" | "next" | "unread";
 
+/** A list these keys move through, as far as they read it. */
+export interface DonePane {
+  /** The list's scroller. */
+  scroller(): HTMLElement;
+}
+
 /** The row a key acts on: its pane and row, and whether the key was taken even with no row to act on. */
 export interface DoneRow<Pane> {
   readonly pane: Pane | null;
@@ -15,7 +21,7 @@ export interface DoneRow<Pane> {
   readonly took: boolean;
 }
 
-export interface DoneKeysDependencies<Pane> {
+export interface DoneKeysDependencies<Pane extends DonePane> {
   /** The pane and row the keys are on from `target`, in sight or not. */
   keyContext(target: HTMLElement): { readonly pane: Pane | null; readonly row: HTMLElement | null };
   /** The row a key acts on from `target`; `stay` moves the selection without the focus. */
@@ -53,6 +59,8 @@ export interface DoneKeysDependencies<Pane> {
    * Optional: without it the move lands at once, as before.
    */
   afterShrinkSettles?(act: () => void): void;
+  /** Stamp a deliberate jump as the reader's input on `area` (`#2373`): no hand listener sees n, a Shift+arrow from the body (its scroll is the page's own echo), or the move after e. Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
 }
 
 /** The keys. Each returns whether it did anything, as a binding of the keymap does. */
@@ -77,7 +85,7 @@ export interface DoneKeys {
   doneFromKeyboard(target: HTMLElement): boolean;
 }
 
-export function createDoneKeys<Pane>(deps: DoneKeysDependencies<Pane>): DoneKeys {
+export function createDoneKeys<Pane extends DonePane>(deps: DoneKeysDependencies<Pane>): DoneKeys {
   /**
    * The first unread message after `at` in `rows`, by the read rule both read modes share. Over the cards
    * a card, which holds no message, is unread while it says its thread has unread replies (`#407
@@ -101,6 +109,10 @@ export function createDoneKeys<Pane>(deps: DoneKeysDependencies<Pane>): DoneKeys
     const again = next ? deps.paneRowFor(pane, next.getAttribute("data-id"), next.hasAttribute("data-card")) : null;
     const row = again || deps.paneRowFor(pane, ownId, false) || deps.nearRow(pane, at);
     if (!row) return;
+    // `#2373`: stamped at the landing, not the keypress — the move waits for
+    // the shrink to settle, and a stamp before that could cancel the settle
+    // it's waiting on.
+    if (deps.noteReaderJump) deps.noteReaderJump(pane.scroller());
     deps.takeRow(pane, row, !stay);
     deps.bringIntoView(pane, row);
   }
@@ -116,7 +128,10 @@ export function createDoneKeys<Pane>(deps: DoneKeysDependencies<Pane>): DoneKeys
         from = seen < 0 ? -1 : seen - 1;
       }
       const next = unreadAfter(rows, from);
-      if (next) deps.selectRow(pane, next);
+      if (next) {
+        if (deps.noteReaderJump) deps.noteReaderJump(pane.scroller());
+        deps.selectRow(pane, next);
+      }
       else deps.setStatus("Nothing unread below.");
       return true;
     },
@@ -132,7 +147,10 @@ export function createDoneKeys<Pane>(deps: DoneKeysDependencies<Pane>): DoneKeys
         upTo = seen < 0 ? rows.length : seen;
       }
       const next = direction > 0 ? unreadAfter(rows, from) : unreadBefore(rows, upTo);
-      if (next) deps.selectRow(pane, next);
+      if (next) {
+        if (deps.noteReaderJump) deps.noteReaderJump(pane.scroller());
+        deps.selectRow(pane, next);
+      }
       else deps.setStatus(direction > 0 ? "No more unread below." : "No more unread above.");
       return true;
     },

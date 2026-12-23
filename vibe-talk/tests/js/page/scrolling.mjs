@@ -4220,8 +4220,8 @@ test("`#338 column-overscroll`: at a desk PgDn or Space at the foot of the right
     find: "    if (area === deps.side()) closeOverscroll();\n    deps.toFoot(area);\n  }",
     replace: "    deps.toFoot(area);\n  }" }, { file: "src/view/shell/scrollkeys.ts",
     find: "    if (deps.scrollArea() === deps.sideScroll()) deps.closeOverscroll();\n", replace: "" }, { file: "src/app/main.js",
-    find: "    jumpNewest: inThisColumn(() => {\n      closeOverscroll();\n",
-    replace: "    jumpNewest: inThisColumn(() => {\n" }]));
+    find: "      scrollKeeping.noteReaderJump(el(\"scroll-area\"));\n      closeOverscroll();\n",
+    replace: "      scrollKeeping.noteReaderJump(el(\"scroll-area\"));\n" }]));
   assert.deepStrictEqual(kept, { ...real, endClosed: false, chipClosed: false });
 });
 

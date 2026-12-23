@@ -70,6 +70,8 @@ export interface FoldKeysDependencies<Pane extends FoldedPane, Entry, Message, C
   paneRowFor(pane: Pane, id: string, card: boolean): HTMLElement | null;
   /** Select `row` of `pane`, brought into view. */
   selectRow(pane: Pane, row: HTMLElement): void;
+  /** Stamp a deliberate jump as the reader's input on `area` (`#2373`): Shift+O isn't a scroll key, and its step above the fold is the page's own echo. Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
 }
 
 /** Folding from the keyboard. */
@@ -136,6 +138,16 @@ export function createFoldKeys<Pane extends FoldedPane, Entry, Message, Column>(
       }
       const ids = deps.idsOf(folding);
       if (ids.length === 0) return false;
+      // `#2373`: the reader has taken the list over — press after press this
+      // walk travels up it a row at a time, each step past the head scrolling
+      // through the owner's own nudge, so a keeper holding an earlier mark
+      // (a reload's saved place among them) must not put its place back over
+      // the walk. The stamp sits here rather than at the selection below,
+      // because that selection is synchronous while an async Done's shrink
+      // loop still runs in Fold read or Hide read: stamped there it would
+      // read as input after the loop's start and cancel the hold. Above the
+      // Done and the runs redraw, both of those capture from the new stamp.
+      if (deps.noteReaderJump) deps.noteReaderJump(pane.scroller());
       const key = unpack !== null ? deps.threadViewKey(unpack) : deps.columnViewKey(deps.paneColumn(pane));
       const folded = deps.foldedOnes().get(key) || new Set();
       for (const id of ids) folded.add(id);

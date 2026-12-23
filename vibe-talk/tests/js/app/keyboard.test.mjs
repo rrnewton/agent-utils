@@ -186,3 +186,16 @@ test("`#624 voice-page-modularity`: two compositions in one process share no pan
   one.rowShortcuts.set(new Map([["fold", ["x"]]]));
   assert.deepStrictEqual([...two.rowShortcuts.classes()], [], "the second composition saw the first's shortcuts");
 });
+
+test("`#2373 reload-place-hot-load-drift`: the composition hands the reader-jump stamp to the write keys", () => {
+  // The stamp is optional for doubles, so dropping it from `keyboard.ts`
+  // would typecheck and leave the write keys' own case green. Here the real
+  // composition has to deliver it: m reaches the channel's box (the fake
+  // page's one element, in both scrollers) and the jump lands in the log.
+  const { createKeyboardComposition } = APP;
+  const log = [];
+  const { deps, el } = fakeDeps(log, { noteReaderJump: (area) => log.push(area === el ? "jump el" : "jump elsewhere") });
+  const kb = createKeyboardComposition(deps);
+  assert.equal(kb.composeFromKeyboard(), true);
+  assert.deepStrictEqual(log, ["jump el"], "the composition did not hand the stamp to the write keys");
+});

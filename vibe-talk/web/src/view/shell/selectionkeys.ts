@@ -58,6 +58,8 @@ export interface SelectionKeysDependencies<Pane extends SteppedPane> {
   landingGap(): number;
   /** Open the room past the foot of `area`, for a reader resting there (`#338 column-overscroll`). */
   openOverscroll(area: HTMLElement): void;
+  /** Stamp a deliberate jump as the reader's input on `area` (`#2373`): no hand listener sees j or k, or an arrow from the body, whose scroll is the page's own echo. Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
   /** The ⋯ menu open on a row, or null. */
   openRowMenu(): SteppedMenu | null;
   /** Say `text` on the status line. */
@@ -108,6 +110,12 @@ export function createSelectionKeys<Pane extends SteppedPane>(deps: SelectionKey
     const rows = deps.paneRows(pane);
     if (rows.length === 0) return false;
     const area = pane.scroller();
+    // `#2373`: every way out below moves the list or takes the selection
+    // somewhere in it, half a room through a tall message included, so the
+    // reader's jump stamps here, where the move happens. Not inside
+    // `selectRow`: pointer selection and redraws travel through that too,
+    // and they don't all mean the reader moved the list.
+    if (deps.noteReaderJump) deps.noteReaderJump(area);
     const head = pane.head();
     const foot = pane.foot();
     const step = Math.max(1, Math.round((foot - head) * READ_STEP));

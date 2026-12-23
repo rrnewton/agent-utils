@@ -15,6 +15,14 @@ export interface TargetLandingDependencies {
   expand(row: HTMLElement): void;
   /** Arm the stay-put hold on `row`, holding message `id` (the jump anchor's note). */
   note(row: HTMLElement, id: string): void;
+  /**
+   * Stamp the jump as the reader's input on the list `row` stands in (`#2373`). A reply arrow,
+   * a search hit, a bookmark or a link is a button, so no hand listener sees the reader move;
+   * this landing is the one place every one of them arrives, a read's own advance included —
+   * the reader is being taken somewhere either way, and a place owed from before it must not
+   * put them back. Optional for doubles.
+   */
+  noteReaderJump?(row: HTMLElement): void;
 }
 
 /** The one target landing's command. */
@@ -32,6 +40,7 @@ export function createTargetLanding(deps: TargetLandingDependencies): TargetLand
   return {
     landOnTarget(row, id, place) {
       if (!row) return false;
+      if (deps.noteReaderJump) deps.noteReaderJump(row);
       deps.expand(row);
       place(row);
       deps.note(row, String(id));
