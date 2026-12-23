@@ -464,14 +464,37 @@ pub fn save_cooldown(paths: &Paths, cd: &Cooldown) -> Result<(), String> {
     write_atomically(paths, &paths.cooldown(), "cooldown", &text)
 }
 
+/// Whether `path` is a symbolic link whose target is missing. Reading one answers `NotFound`,
+/// exactly as a file that simply isn't there does, so status has to ask separately or a dangling
+/// link would report fresh full budgets.
+pub(crate) fn is_dangling(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Load the account's state for display only: nothing is created, moved, quarantined or written,
 /// and no lock is needed (saves replace the file atomically). The cooldown record is merged in as
 /// [`load`] does. A missing file is a fresh state;
-/// an unusable file is an error.
+/// an unusable file is an error, and a dangling symbolic link counts as unusable rather than
+/// missing.
 pub fn load_readonly(paths: &Paths) -> Result<State, String> {
+    // A dangling link where the directory belongs makes every file under it read as missing, so
+    // one account would report fresh exactly where `--all` now refuses to list anything.
+    if is_dangling(&paths.dir) {
+        return Err(format!(
+            "cannot read {}: it is a symbolic link whose target is missing",
+            paths.dir.display()
+        ));
+    }
     let path = paths.state();
     let mut st = match std::fs::read(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !is_dangling(&path) => State::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "cannot read {}: it is a symbolic link whose target is missing",
+                path.display()
+            ))
+        }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
         Ok(text) => match serde_json::from_slice::<State>(&text) {
             Ok(state) if state.version == STATE_VERSION => state,
@@ -492,6 +515,14 @@ pub fn load_readonly(paths: &Paths) -> Result<State, String> {
     };
     match read_cooldown(paths) {
         Ok(Some(cd)) => merge_cooldown(&mut st, cd),
+        // A cooldown-only account reaches status now, so its dangling link mustn't read as no
+        // pause either. Only the display path asks: a paced call's recovery is [`load`]'s.
+        Ok(None) if is_dangling(&paths.cooldown()) => {
+            return Err(format!(
+                "cannot read {}: it is a symbolic link whose target is missing",
+                paths.cooldown().display()
+            ))
+        }
         Ok(None) => {}
         Err(why) => {
             return Err(format!(

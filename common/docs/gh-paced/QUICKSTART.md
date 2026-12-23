@@ -101,6 +101,14 @@ See how a command would be charged, without running it:
 gh-paced classify -- api -X POST repos/o/r/issues/1/comments -f body=hi
 ```
 
+Both reports answer `--json`, before or after the command, and a failure is a
+document rather than prose a script has to parse. Status `--all` keeps the
+accounts it could read and names the ones it couldn't, a cooldown on its own
+included, while a state directory it can't list is an error rather than an empty
+array. A paced call refuses the flag
+before `--`, though, because that call's standard output is gh's alone; gh's own
+`--json` goes after the separator, where it always did.
+
 ## Default budgets
 
 These are per host and per account, sized so that four hosts sharing one account

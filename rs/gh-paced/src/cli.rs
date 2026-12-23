@@ -55,9 +55,24 @@ does. `--edit-guard` and `--drain` are run by gh and gh-paced themselves.
 
 USAGE
   gh-paced [--account NAME] [--real-gh PATH] [--admin-allow-file PATH] -- <gh arguments...>
-  gh-paced status [--account NAME | --all] [--json]
-  gh-paced classify [--json] -- <gh arguments...>
-  gh-paced quickstart | userguide | help | --help | -h | --version
+  gh-paced [--json] status [--account NAME | --all] [--json]
+  gh-paced [--json] classify [--json] [--admin-allow-file PATH] -- <gh arguments...>
+  gh-paced quickstart | userguide | help [status | classify] | --help | -h | --version
+
+--json belongs to gh-paced's own reports, status and classify, and may stand
+before or after the command (before `--`, in classify). A paced call refuses
+it before `--`, because that call's stdout is gh's alone, credentials it
+prints included; everything after `--` is gh's own argument list, its --json
+included. A status or classify failure under --json prints one
+gh-paced-error/v1 document on stdout, with the words still on stderr. Status
+--all keeps every account it could read and puts that document where a failed
+account stands. The guides are text and refuse extra arguments, while help
+and --version stay text beside --json. There's no project to find: the
+account and the real gh are named outright or by environment variable, since
+a walk up from the current directory could let a checkout choose whose
+budgets and credentials a call uses. There's no adv tier either, because two
+reports beside the guides don't hide the paced call, and --drain and
+--edit-guard keep the exact argv the programs that start them spell.
 
 PASS-THROUGH OPTIONS (before the required `--`)
   --account NAME   GitHub login whose budgets apply (letters, digits, hyphens;
@@ -149,7 +164,9 @@ ENVIRONMENT
                              (for an account with admin rights there)
   GH_PACED_ADMIN_ALLOW_FILE  admin allowlist file (default
                              ~/.local/etc/gh-paced/admin-allow when it exists);
-                             see --admin-allow-file
+                             see --admin-allow-file. Empty or whitespace counts
+                             as unset, since only the flag names a file outright,
+                             and an empty flag refuses
   GH_PACED_EDITOR            set by gh-paced for gh's editor guard: the
                              editor you would have had (GH_EDITOR, gh's
                              `editor` setting, GIT_EDITOR, VISUAL, EDITOR,
@@ -193,12 +210,24 @@ const STATUS_HELP: &str = "\
 gh-paced status: show one account's pacing state (local files only)
 
 USAGE
-  gh-paced status [--account NAME | --all] [--json]
+  gh-paced [--json] status [--account NAME | --all] [--json]
 
 OPTIONS
-  --account NAME  Account to show. Default: $GH_PACED_ACCOUNT.
-  --all           Show every account with a state file in the state directory.
-  --json          Print JSON instead of text.
+  --account NAME  Account to show. Default: $GH_PACED_ACCOUNT. Exclusive
+                  with --all; a line naming both refuses before any file
+                  is read.
+  --all           Show every account with a state or cooldown file in the
+                  state directory, a cooldown on its own included, since
+                  that record is the one meant to survive a damaged state
+                  file. A missing directory has no accounts; one that
+                  cannot be listed is an error at exit 78, not an empty
+                  report.
+  --json          Print JSON instead of text, before or after the command.
+                  One account is the established object and --all the
+                  established array. A failure is one gh-paced-error/v1
+                  document (schema, command, error, exit_code), except that
+                  --all keeps the accounts it could read and puts that
+                  document where a failed account stands, at exit 78.
 
 Shows, per class: tokens available and burst, refill rate, cost used in the
 last hour against the hourly cap, and seconds until the next one-token call
@@ -216,11 +245,15 @@ const CLASSIFY_HELP: &str = "\
 gh-paced classify: show how a gh command line would be paced
 
 USAGE
-  gh-paced classify [--json] [--admin-allow-file PATH] -- <gh arguments...>
+  gh-paced [--json] classify [--json] [--admin-allow-file PATH] -- <gh arguments...>
 
 OPTIONS
   --json  Print JSON (class, cost, command, reason, warnings, refusal,
-          admin_allow).
+          alias, admin_allow), before or after the command and before `--`.
+          A refusal the report names stays in that report at exit 0. A bad
+          line or configuration prints one gh-paced-error/v1 document
+          (schema, command, error, exit_code) instead, with the words still
+          on stderr. Everything after `--` is gh's, its --json included.
   --admin-allow-file PATH  Admin allowlist file (default
           $GH_PACED_ADMIN_ALLOW_FILE, else
           ~/.local/etc/gh-paced/admin-allow when it exists).
@@ -256,6 +289,87 @@ fn loud_error(text: &str) {
     eprintln!("GH-PACED ERROR {text}");
 }
 
+/// One failure of gh-paced's own command line, as the document a `--json` caller asked for.
+///
+/// The established status and classification shapes don't gain a wrapper or a schema field,
+/// because callers already read them. This document is the new surface, so it's the one that
+/// carries a version. `command` is null when the line never named one of gh-paced's own
+/// commands, which covers a paced line refused before gh starts: no gh output exists yet, so
+/// the document can't mix with it.
+fn error_document(command: Option<&str>, error: &str, exit_code: i32) -> serde_json::Value {
+    serde_json::json!({
+        "schema": "gh-paced-error/v1",
+        "command": command,
+        "error": error,
+        "exit_code": exit_code,
+    })
+}
+
+fn fail(json: bool, command: Option<&str>, exit_code: i32, error: &str) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&error_document(command, error, exit_code))
+                .expect("a document of strings serializes")
+        );
+    }
+    loud_error(error);
+    exit_code
+}
+
+/// Whether argv asks for JSON, for a failure the parser raises itself.
+///
+/// Only the exact `--json` before the first `--` counts, because everything after the
+/// separator is gh's own argument list and `--json=true` isn't a spelling gh-paced accepts.
+/// A value flag's value doesn't count either, so `--account --json` judges an account named
+/// `--json` rather than turning that broken line into JSON. Which flags take a value depends
+/// on the command the line names, though: `--real-gh` isn't status's to spend a word on, so
+/// `status --real-gh --json` still earns its document instead of losing the flag to a flag
+/// that doesn't belong there, and the guides and help take no values at all. A line naming no
+/// command of gh-paced's own is judged as the paced line it would be. The arguments stay
+/// `OsString`s here, because a line that isn't UTF-8 is one of the failures this scan serves.
+fn json_requested(argv: &[OsString], command: Option<&str>) -> bool {
+    let values: &[&str] = match command {
+        Some("status") => &["--account"],
+        Some("classify") => &["--admin-allow-file"],
+        Some(_) => &[],
+        None => &["--account", "--real-gh", "--admin-allow-file"],
+    };
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].to_str() {
+            Some("--") => return false,
+            Some("--json") => return true,
+            Some(flag) if values.contains(&flag) => i += 2,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// The command of gh-paced's own that a line names, if it names one where commands stand.
+///
+/// Leading copies of `--json` are the only words that may stand before a command, so the next
+/// word decides. A flag standing first blames no command instead of guessing at one further
+/// down, and the protocol flags `--drain` and `--edit-guard` aren't commands a person types.
+/// `--help` and `--version` name themselves alike, since a caller pinning the document
+/// shouldn't have to know that one of them was once spelled as a command and the other wasn't.
+fn command_in_argv(argv: &[OsString]) -> Option<&'static str> {
+    match argv
+        .iter()
+        .find(|arg| arg.to_str() != Some("--json"))
+        .and_then(|arg| arg.to_str())
+    {
+        Some("status") => Some("status"),
+        Some("classify") => Some("classify"),
+        Some("quickstart") => Some("quickstart"),
+        Some("userguide") => Some("userguide"),
+        Some("help" | "--help" | "-h") => Some("help"),
+        Some("--version") => Some("version"),
+        _ => None,
+    }
+}
+
 fn to_strings(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, String> {
     args.map(|a| {
         a.into_string()
@@ -264,7 +378,7 @@ fn to_strings(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, Strin
     .collect()
 }
 
-fn load_config(admin_allow_file: Option<&str>) -> Result<Config, i32> {
+fn load_config(admin_allow_file: Option<&str>) -> Result<Config, (i32, String)> {
     let path = config_path(&env_var);
     let (path, explicit) = match &path {
         Some((p, e)) => (Some(p.as_path()), *e),
@@ -275,29 +389,31 @@ fn load_config(admin_allow_file: Option<&str>) -> Result<Config, i32> {
             for w in warnings {
                 eprintln!("GH-PACED WARNING {w}");
             }
-            if let Some(f) = admin_allow_file.filter(|f| !f.is_empty()) {
+            if let Some(f) = admin_allow_file {
                 cfg.override_admin_allow_file(Path::new(f));
             }
             Ok(cfg)
         }
-        Err(e) => {
-            loud_error(&format!("configuration: {e}"));
-            Err(EXIT_CONFIG)
-        }
+        Err(e) => Err((EXIT_CONFIG, format!("configuration: {e}"))),
     }
 }
 
-fn account_from(opt: Option<String>) -> Result<String, i32> {
+fn account_from(opt: Option<String>) -> Result<String, (i32, String)> {
     let Some(account) = opt.or_else(|| env_var("GH_PACED_ACCOUNT").filter(|a| !a.is_empty()))
     else {
-        loud_error("no account: pass --account NAME or set GH_PACED_ACCOUNT (see gh-paced --help)");
-        return Err(EXIT_USAGE);
+        return Err((
+            EXIT_USAGE,
+            "no account: pass --account NAME or set GH_PACED_ACCOUNT (see gh-paced --help)"
+                .to_string(),
+        ));
     };
     if !state::valid_account(&account) {
-        loud_error(&format!(
-            "account {account:?} is not a valid GitHub login (letters, digits, hyphens; at most 39)"
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "account {account:?} is not a valid GitHub login (letters, digits, hyphens; at most 39)"
+            ),
         ));
-        return Err(EXIT_USAGE);
     }
     Ok(account)
 }
@@ -428,7 +544,10 @@ fn paced_outcome(
 ) -> Outcome {
     let account = match account_from(account) {
         Ok(a) => a,
-        Err(code) => return Outcome::Exit(code),
+        Err((code, e)) => {
+            loud_error(&e);
+            return Outcome::Exit(code);
+        }
     };
     let depth: u32 = env_var("GH_PACED_DEPTH")
         .and_then(|d| d.trim().parse().ok())
@@ -450,7 +569,10 @@ fn paced_outcome(
     };
     let cfg = match load_config(admin_allow_file.as_deref()) {
         Ok(c) => c,
-        Err(code) => return Outcome::Exit(code),
+        Err((code, e)) => {
+            loud_error(&e);
+            return Outcome::Exit(code);
+        }
     };
     let dir = match state::state_dir(&env_var) {
         Ok(d) => d,
@@ -573,24 +695,20 @@ fn run_drain(args: &[String]) -> i32 {
     crate::runner::drain(which, hook.as_ref())
 }
 
-fn run_status(args: &[String]) -> i32 {
+fn run_status(args: &[String], json: bool) -> i32 {
     let mut account = None;
     let mut all = false;
-    let mut json = false;
+    let mut help = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--help" | "-h" => {
-                print!("{STATUS_HELP}");
-                return 0;
-            }
+            "--help" | "-h" => help = true,
             "--all" => all = true,
-            "--json" => json = true,
+            "--json" => {}
             "--account" => {
                 i += 1;
                 let Some(a) = args.get(i) else {
-                    loud_error("--account needs a value");
-                    return EXIT_USAGE;
+                    return fail(json, Some("status"), EXIT_USAGE, "--account needs a value");
                 };
                 account = Some(a.clone());
             }
@@ -598,37 +716,81 @@ fn run_status(args: &[String]) -> i32 {
                 if let Some(a) = other.strip_prefix("--account=") {
                     account = Some(a.to_string());
                 } else {
-                    loud_error(&format!(
-                        "status: unknown argument {other:?} (see gh-paced status --help)"
-                    ));
-                    return EXIT_USAGE;
+                    return fail(
+                        json,
+                        Some("status"),
+                        EXIT_USAGE,
+                        &format!("status: unknown argument {other:?} (see gh-paced status --help)"),
+                    );
                 }
             }
         }
         i += 1;
     }
+    // Help stands alone apart from --json, which leaves it text. Printing it the moment the
+    // parser met it let `status --help --bogus` succeed on half a line.
+    if help {
+        if all || account.is_some() {
+            return fail(
+                json,
+                Some("status"),
+                EXIT_USAGE,
+                "status: --help stands alone (see gh-paced status --help)",
+            );
+        }
+        print!("{STATUS_HELP}");
+        return 0;
+    }
+    // The line is judged before any file is read, so a bad configuration can't turn a usage
+    // error into a configuration error. The account itself may come from the environment,
+    // which reading no file settles.
+    if all && account.is_some() {
+        return fail(
+            json,
+            Some("status"),
+            EXIT_USAGE,
+            "status: --all and --account are exclusive",
+        );
+    }
+    let single = if all {
+        None
+    } else {
+        match account_from(account) {
+            Ok(a) => Some(a),
+            Err((code, e)) => return fail(json, Some("status"), code, &e),
+        }
+    };
     let cfg = match load_config(None) {
         Ok(c) => c,
-        Err(code) => return code,
+        Err((code, e)) => return fail(json, Some("status"), code, &e),
     };
     let dir = match state::state_dir(&env_var) {
         Ok(d) => d,
         Err(e) => {
-            loud_error(&format!("state directory: {e}"));
-            return EXIT_CONFIG;
+            return fail(
+                json,
+                Some("status"),
+                EXIT_CONFIG,
+                &format!("state directory: {e}"),
+            )
         }
     };
-    let accounts = if all {
-        if account.is_some() {
-            loud_error("status: --all and --account are exclusive");
-            return EXIT_USAGE;
-        }
-        status::accounts(&dir)
-    } else {
-        match account_from(account) {
-            Ok(a) => vec![a],
-            Err(code) => return code,
-        }
+    let accounts = match single {
+        Some(a) => vec![a],
+        // A directory that can't be listed isn't a partial report, because there are no account
+        // positions to be partial about. It's the one error, exactly as the same directory named
+        // for one account already earned, instead of the empty array `--all` used to answer.
+        None => match status::accounts(&dir) {
+            Ok(accounts) => accounts,
+            Err(e) => {
+                return fail(
+                    json,
+                    Some("status"),
+                    EXIT_CONFIG,
+                    &format!("state directory: {e}"),
+                )
+            }
+        },
     };
     let now = crate::clock::Clock::now(&RealClock);
     let mut reports = Vec::new();
@@ -637,8 +799,16 @@ fn run_status(args: &[String]) -> i32 {
         match status::report(&Paths::new(dir.clone(), a), &cfg, now) {
             Ok(r) => reports.push(r),
             Err(e) => {
-                loud_error(&format!("status for {a}: {e}"));
+                let e = format!("status for {a}: {e}");
+                loud_error(&e);
                 rc = EXIT_CONFIG;
+                // JSON used to answer null for one failed account and quietly drop a failed
+                // one from --all, although status is the command people run when everything
+                // else is stuck. The document takes the failed account's place, in account
+                // order, and the accounts that could be read keep their established shape.
+                if json {
+                    reports.push(error_document(Some("status"), &e, EXIT_CONFIG));
+                }
             }
         }
     }
@@ -649,10 +819,10 @@ fn run_status(args: &[String]) -> i32 {
             reports
                 .into_iter()
                 .next()
-                .unwrap_or(serde_json::Value::Null)
+                .expect("one account makes a report or an error document")
         };
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-    } else if reports.is_empty() && all {
+    } else if reports.is_empty() && all && rc == 0 {
         println!("gh-paced: no account state in {}", dir.display());
     } else {
         for r in &reports {
@@ -662,22 +832,23 @@ fn run_status(args: &[String]) -> i32 {
     rc
 }
 
-fn run_classify(args: &[String]) -> i32 {
-    let mut json = false;
+fn run_classify(args: &[String], json: bool) -> i32 {
+    let mut help = false;
     let mut admin_allow_file: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--help" | "-h" => {
-                print!("{CLASSIFY_HELP}");
-                return 0;
-            }
-            "--json" => json = true,
+            "--help" | "-h" => help = true,
+            "--json" => {}
             "--admin-allow-file" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    loud_error("--admin-allow-file needs a value");
-                    return EXIT_USAGE;
+                    return fail(
+                        json,
+                        Some("classify"),
+                        EXIT_USAGE,
+                        "--admin-allow-file needs a value",
+                    );
                 };
                 admin_allow_file = Some(v.clone());
             }
@@ -686,22 +857,50 @@ fn run_classify(args: &[String]) -> i32 {
                 if let Some(v) = other.strip_prefix("--admin-allow-file=") {
                     admin_allow_file = Some(v.to_string());
                 } else {
-                    loud_error(&format!(
-                        "classify: unknown argument {other:?}; put gh arguments after `--`"
-                    ));
-                    return EXIT_USAGE;
+                    return fail(
+                        json,
+                        Some("classify"),
+                        EXIT_USAGE,
+                        &format!(
+                            "classify: unknown argument {other:?}; put gh arguments after `--`"
+                        ),
+                    );
                 }
             }
         }
         i += 1;
     }
+    if help {
+        if admin_allow_file.is_some() || i < args.len() {
+            return fail(
+                json,
+                Some("classify"),
+                EXIT_USAGE,
+                "classify: --help stands alone (see gh-paced classify --help)",
+            );
+        }
+        print!("{CLASSIFY_HELP}");
+        return 0;
+    }
     if i >= args.len() {
-        loud_error("classify: missing `--` before the gh arguments");
-        return EXIT_USAGE;
+        return fail(
+            json,
+            Some("classify"),
+            EXIT_USAGE,
+            "classify: missing `--` before the gh arguments",
+        );
+    }
+    if admin_allow_file.as_deref() == Some("") {
+        return fail(
+            json,
+            Some("classify"),
+            EXIT_USAGE,
+            "--admin-allow-file needs a path; an empty one doesn't name a file",
+        );
     }
     let cfg = match load_config(admin_allow_file.as_deref()) {
         Ok(c) => c,
-        Err(code) => return code,
+        Err((code, e)) => return fail(json, Some("classify"), code, &e),
     };
     let mut gh_args = args[i + 1..].to_vec();
     let mut alias_note = None;
@@ -769,19 +968,88 @@ fn run_classify(args: &[String]) -> i32 {
 
 /// Run the command line (without the program name) and return the exit status.
 pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
-    let args = match to_strings(args) {
+    let argv: Vec<OsString> = args.collect();
+    let command = command_in_argv(&argv);
+    let json = json_requested(&argv, command);
+    let args = match to_strings(argv.into_iter()) {
         Ok(a) => a,
-        Err(e) => {
-            loud_error(&e);
+        Err(e) => return fail(json, command, EXIT_USAGE, &e),
+    };
+    // Leading copies of --json may stand before one of gh-paced's own commands and nothing
+    // else. A paced call's stdout belongs to gh alone, and the protocol flags keep the exact
+    // argv the programs that start them spell, so neither takes the flag in that position.
+    let start = args.iter().take_while(|a| a.as_str() == "--json").count();
+    if start > 0
+        && !matches!(
+            args.get(start).map(String::as_str),
+            Some(
+                "status"
+                    | "classify"
+                    | "quickstart"
+                    | "userguide"
+                    | "help"
+                    | "--help"
+                    | "-h"
+                    | "--version"
+            )
+        )
+    {
+        return fail(
+            json,
+            None,
+            EXIT_USAGE,
+            "--json goes with status or classify; a paced call's stdout belongs to gh, \
+             so put gh's own --json after `--`",
+        );
+    }
+    let own = &args[start..];
+    // Help and the version stay text beside --json, because neither is a report. The guides
+    // refuse extra arguments outright instead of printing over half a line: `quickstart
+    // --json` and `--version --bogus` both used to succeed while dropping what followed.
+    let extra = |rest: &[String]| rest.iter().find(|a| a.as_str() != "--json").cloned();
+    match own.first().map(String::as_str) {
+        None => {
+            print!("{HELP}");
             return EXIT_USAGE;
         }
-    };
-    match args.first().map(String::as_str) {
-        None | Some("help" | "--help" | "-h") => {
+        Some("help") => {
+            let topics: Vec<&String> = own[1..].iter().filter(|a| a.as_str() != "--json").collect();
+            match topics.as_slice() {
+                [] => print!("{HELP}"),
+                [t] if t.as_str() == "status" => print!("{STATUS_HELP}"),
+                [t] if t.as_str() == "classify" => print!("{CLASSIFY_HELP}"),
+                _ => {
+                    return fail(
+                        json,
+                        Some("help"),
+                        EXIT_USAGE,
+                        "help takes at most one topic: status or classify",
+                    )
+                }
+            }
+            return 0;
+        }
+        Some("--help" | "-h") => {
+            if let Some(a) = extra(&own[1..]) {
+                return fail(
+                    json,
+                    Some("help"),
+                    EXIT_USAGE,
+                    &format!("unknown argument {a:?} after --help; try `gh-paced help status`"),
+                );
+            }
             print!("{HELP}");
-            return if args.is_empty() { EXIT_USAGE } else { 0 };
+            return 0;
         }
         Some("--version") => {
+            if let Some(a) = extra(&own[1..]) {
+                return fail(
+                    json,
+                    Some("version"),
+                    EXIT_USAGE,
+                    &format!("unknown argument {a:?} after --version"),
+                );
+            }
             println!(
                 "gh-paced {}\ncommit {}",
                 env!("CARGO_PKG_VERSION"),
@@ -792,26 +1060,43 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
             );
             return 0;
         }
-        Some("quickstart") => {
-            print!("{}", crate::QUICKSTART);
+        Some(name @ ("quickstart" | "userguide")) => {
+            if start > 0 || !own[1..].is_empty() {
+                return fail(
+                    json,
+                    command,
+                    EXIT_USAGE,
+                    &format!("{name} is text and takes no arguments"),
+                );
+            }
+            print!(
+                "{}",
+                if name == "quickstart" {
+                    crate::QUICKSTART
+                } else {
+                    crate::USER_GUIDE
+                }
+            );
             return 0;
         }
-        Some("userguide") => {
-            print!("{}", crate::USER_GUIDE);
-            return 0;
-        }
-        Some("status") => return run_status(&args[1..]),
+        Some("status") => return run_status(&own[1..], json),
         Some(crate::editor::EDIT_GUARD_FLAG) => {
             let cfg = match load_config(None) {
                 Ok(c) => c,
-                Err(code) => return code,
+                Err((code, e)) => {
+                    loud_error(&e);
+                    return code;
+                }
             };
-            return crate::editor::run_guard(&args[1..], &env_var, &cfg);
+            return crate::editor::run_guard(&own[1..], &env_var, &cfg);
         }
-        Some(crate::wrapper::DRAIN_FLAG) => return run_drain(&args[1..]),
-        Some("classify") => return run_classify(&args[1..]),
+        Some(crate::wrapper::DRAIN_FLAG) => return run_drain(&own[1..]),
+        Some("classify") => return run_classify(&own[1..], json),
         _ => {}
     }
+    // A paced line. Any exact --json before `--` refuses here, before gh starts, which is why
+    // the error document can't mix with gh's output; a valid paced line therefore never asks
+    // for JSON, and its runtime failures keep their established streams and statuses.
     let mut account = None;
     let mut real_gh = None;
     let mut admin_allow_file: Option<String> = None;
@@ -820,13 +1105,29 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
         let a = args[i].as_str();
         match a {
             "--" => {
+                if admin_allow_file.as_deref() == Some("") {
+                    return fail(
+                        json,
+                        None,
+                        EXIT_USAGE,
+                        "--admin-allow-file needs a path; an empty one doesn't name a file",
+                    );
+                }
                 return run_paced(account, real_gh, admin_allow_file, args[i + 1..].to_vec());
+            }
+            "--json" => {
+                return fail(
+                    json,
+                    None,
+                    EXIT_USAGE,
+                    "--json goes with status or classify; a paced call's stdout belongs to gh, \
+                     so put gh's own --json after `--`",
+                );
             }
             "--account" | "--real-gh" | "--admin-allow-file" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    loud_error(&format!("{a} needs a value"));
-                    return EXIT_USAGE;
+                    return fail(json, None, EXIT_USAGE, &format!("{a} needs a value"));
                 };
                 if a == "--account" {
                     account = Some(v.clone());
@@ -844,15 +1145,90 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
                 } else if let Some(v) = a.strip_prefix("--admin-allow-file=") {
                     admin_allow_file = Some(v.to_string());
                 } else {
-                    loud_error(&format!(
-                        "unknown argument {a:?}; gh arguments go after `--` (gh-paced --account NAME -- <gh args>)"
-                    ));
-                    return EXIT_USAGE;
+                    return fail(
+                        json,
+                        None,
+                        EXIT_USAGE,
+                        &format!(
+                            "unknown argument {a:?}; gh arguments go after `--` (gh-paced --account NAME -- <gh args>)"
+                        ),
+                    );
                 }
             }
         }
         i += 1;
     }
-    loud_error("missing `--` before the gh arguments (gh-paced --account NAME -- <gh args>)");
-    EXIT_USAGE
+    fail(
+        json,
+        None,
+        EXIT_USAGE,
+        "missing `--` before the gh arguments (gh-paced --account NAME -- <gh args>)",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    /// The scan as `main` runs it: the command first, then the flag it may spend words on.
+    fn json(args: &[&str]) -> bool {
+        let argv = argv(args);
+        json_requested(&argv, command_in_argv(&argv))
+    }
+
+    #[test]
+    fn only_the_exact_json_before_the_separator_counts() {
+        assert!(json(&["--json", "status"]));
+        assert!(json(&["status", "--bogus", "--json"]));
+        assert!(json(&["classify", "--json", "--", "pr", "view"]));
+        // gh's own flag, a spelling gh-paced doesn't accept, and a value flag's value.
+        assert!(!json(&[
+            "classify", "--", "pr", "view", "1", "--json", "state"
+        ]));
+        assert!(!json(&["--account", "x", "--", "pr", "view", "--json"]));
+        assert!(!json(&["status", "--json=true"]));
+        assert!(!json(&["status", "--account", "--json"]));
+        assert!(!json(&[
+            "classify",
+            "--admin-allow-file",
+            "--json",
+            "--",
+            "pr",
+            "view"
+        ]));
+        assert!(!json(&["status", "--account=--json"]));
+        // A paced line's own value flags still spend their word.
+        assert!(!json(&["--real-gh", "--json", "--", "pr", "view"]));
+        assert!(!json(&["--account", "--json", "--", "pr", "view"]));
+        // A flag that doesn't belong to the command spends nothing, so the exact flag behind it
+        // still earns the document the guide promises. The guides and help take no values.
+        assert!(json(&["status", "--real-gh", "--json"]));
+        assert!(json(&["status", "--admin-allow-file", "--json"]));
+        assert!(json(&["classify", "--account", "--json", "--", "pr"]));
+        assert!(json(&["help", "--account", "--json"]));
+        assert!(json(&["--version", "--account", "--json"]));
+        assert!(json(&["quickstart", "--account", "--json"]));
+    }
+
+    #[test]
+    fn a_command_stands_first_or_behind_leading_json() {
+        assert_eq!(command_in_argv(&argv(&["status"])), Some("status"));
+        assert_eq!(
+            command_in_argv(&argv(&["--json", "--json", "classify"])),
+            Some("classify")
+        );
+        assert_eq!(command_in_argv(&argv(&["--help"])), Some("help"));
+        assert_eq!(command_in_argv(&argv(&["--version"])), Some("version"));
+        assert_eq!(command_in_argv(&argv(&["--bogus", "status"])), None);
+        assert_eq!(
+            command_in_argv(&argv(&["--account", "x", "--", "status"])),
+            None
+        );
+        assert_eq!(command_in_argv(&argv(&["--drain"])), None);
+        assert_eq!(command_in_argv(&argv(&[])), None);
+    }
 }
