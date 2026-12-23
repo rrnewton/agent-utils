@@ -184,6 +184,12 @@ http-body-util = "0.1"
 # With a paused clock the elapsed time is exact and the suite still finishes instantly.
 tokio = { version = "1", features = ["io-util", "net", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
+# `#3410 voice-relay-held-port`: a dead upstream needs a port that stays closed while other tests
+# run beside it, and only a bound socket that never listens gives that. The standard library
+# can't make one -- its `TcpListener` always listens, and it sets `SO_REUSEADDR`, which is the
+# setting that opens a bound-but-not-listening address to another listener. Already in the tree
+# at this version through tokio and hyper-util, and tests only, so the binary doesn't grow.
+socket2 = "0.6"
 
 [lints.rust]
 missing_docs = "deny"

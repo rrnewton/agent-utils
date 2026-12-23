@@ -25,6 +25,8 @@ use vibe_talk::http::router;
 use vibe_talk::model::ChannelId;
 use vibe_talk::testing::{READ_CHANNEL, READ_TOKEN, WRITE_CHANNEL, WRITE_TOKEN};
 
+use crate::held_port::HeldClosedPort;
+
 /// What the fake sidecar answers, when a test has chosen.
 #[derive(Clone, Debug, Default, PartialEq)]
 enum Mode {
@@ -363,11 +365,10 @@ async fn a_down_sidecar_and_a_refusing_one_stop_the_read_differently() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{payload}");
     assert_eq!(payload["error"], "local_tts_error", "{payload}");
 
-    // Nothing listening: the connection itself is refused.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    let dead = harness(&format!("http://127.0.0.1:{port}"));
+    // Nothing listening: the connection itself is refused. The port stays held, so a
+    // neighbouring test's fake can't be given it and answer instead.
+    let closed = HeldClosedPort::new();
+    let dead = harness(&format!("http://{}", closed.address()));
     let (status, payload) = call(
         &dead,
         "POST",

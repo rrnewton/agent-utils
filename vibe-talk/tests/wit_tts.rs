@@ -25,6 +25,8 @@ use vibe_talk::http::router;
 use vibe_talk::model::ChannelId;
 use vibe_talk::testing::{READ_CHANNEL, READ_TOKEN, WRITE_CHANNEL, WRITE_TOKEN};
 
+use crate::held_port::HeldClosedPort;
+
 const TOKEN: &str = "wit-test-token-not-a-real-one";
 
 /// What the fake Wit.ai server answers, when a test has chosen.
@@ -506,8 +508,9 @@ async fn a_slow_wit_still_reads_and_an_absent_one_is_unreachable() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Nothing listening: the connection itself is refused.
-    let dead = harness_like_dead();
+    // Nothing listening: the connection itself is refused. `closed` outlives the call, or
+    // the kernel could give its port to a neighbouring test's fake.
+    let (dead, _closed) = harness_like_dead();
     let (status, payload) = call(
         &dead,
         "POST",
@@ -523,12 +526,12 @@ async fn a_slow_wit_still_reads_and_an_absent_one_is_unreachable() {
     assert_eq!(payload["error"], "wit_unreachable", "{payload}");
 }
 
-fn harness_like_dead() -> Harness {
-    // Bind and drop a listener to learn a port nothing serves.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    harness(&format!("http://127.0.0.1:{port}"), TOKEN)
+/// A harness aimed at a port nothing serves, with the reservation that keeps it that way.
+/// The caller holds the second value for as long as it makes calls.
+fn harness_like_dead() -> (Harness, HeldClosedPort) {
+    let closed = HeldClosedPort::new();
+    let dead = harness(&format!("http://{}", closed.address()), TOKEN);
+    (dead, closed)
 }
 
 #[tokio::test]

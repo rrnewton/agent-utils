@@ -18,6 +18,8 @@ use vibe_talk::model::{ChannelId, Message, MessageId, UserId};
 use vibe_talk::speech_tickets::SpeechTickets;
 use vibe_talk::testing::{self, READ_CHANNEL, READ_TOKEN, WRITE_TOKEN};
 
+use crate::held_port::HeldClosedPort;
+
 const KEY: &str = "github:octo/widgets@main:docs/report.md";
 const URL: &str = "https://github.com/octo/widgets/blob/main/docs/report.md";
 
@@ -1260,20 +1262,13 @@ fn the_default_fetch_deadline_is_inside_the_front_end_window() {
     );
 }
 
-/// A port nothing listens on: bind, take the number, let it go.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    port
-}
-
 /// `#2634`: a direct fetch that cannot connect, with no proxy configured
 /// anywhere, says so — that is the deployment whose only egress is a forward
 /// proxy it never told vibe-talk about.
 #[tokio::test]
 async fn a_refused_direct_fetch_says_no_proxy_is_configured() {
-    let base = format!("http://127.0.0.1:{}", closed_port());
+    let closed = HeldClosedPort::new();
+    let base = format!("http://{}", closed.address());
     let fetcher =
         GithubFetcher::new(TokenSource::None, Some(base.clone()), None).with_api_base(base);
     let error = fetcher
@@ -1294,8 +1289,11 @@ async fn a_refused_direct_fetch_says_no_proxy_is_configured() {
 /// different fix, from having no proxy at all.
 #[tokio::test]
 async fn a_refused_proxy_says_github_is_unreachable_through_it() {
-    let base = format!("http://127.0.0.1:{}", closed_port());
-    let proxy = format!("http://127.0.0.1:{}", closed_port());
+    // Both held at once, so they're two ports and neither can be taken meanwhile.
+    let origin = HeldClosedPort::new();
+    let dead_proxy = HeldClosedPort::new();
+    let base = format!("http://{}", origin.address());
+    let proxy = format!("http://{}", dead_proxy.address());
     let fetcher =
         GithubFetcher::new(TokenSource::None, Some(base.clone()), Some(proxy)).with_api_base(base);
     let error = fetcher
