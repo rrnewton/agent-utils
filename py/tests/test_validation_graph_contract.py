@@ -2629,7 +2629,8 @@ def test_the_nightly_notifier_survives_a_job_timeout() -> None:
     [run_step] = [s for s in _steps(contract) if "--steps" in str(s.get("run", ""))]
     env = run_step["env"]
     assert isinstance(env, dict)
-    assert set(env) == {"BOX_FLAGS", "AGENT_UTILS_CROSS_ALLOW_SKIP", "STEPS"}
+    assert set(env) == {"BOX_FLAGS", "AGENT_UTILS_CROSS_ALLOW_SKIP",
+                        "WRKSLOTS_TEST_ALLOW_HOST_CENSUS", "STEPS"}
     assert not any("github-script" in str(step.get("uses", "")) for step in _steps(contract))
     [step] = _steps(notify)
     script = str(step["with"]["script"])  # type: ignore[index]
@@ -2648,6 +2649,54 @@ def test_the_rust_suites_run_past_a_failing_test_binary() -> None:
                   and "cargo test" in step.cmd]
     assert rust_tests
     assert all("--no-fail-fast" in shlex.split(step.cmd) for step in rust_tests)
+
+
+def test_hosted_lanes_declare_the_host_census_the_runner_forces() -> None:
+    """#2811: the wrkslotsd real-Python fixtures and the standalone
+    wrkslots scenario each fail by name when their PID namespace is
+    unavailable, because a gate host that quietly lost namespaces
+    would otherwise rediscover the host-wide census as CPU drift.
+    Hosted runners aren't that host: nightly 50794774776 refused the
+    uid_map write in every shard that asked, while the fixtures
+    themselves passed host-wide. The three hosted lanes that can run
+    either guard therefore declare the opt-out the guards name, and
+    the graph declares it nowhere, so a local gate stays red."""
+    lanes = (
+        ("cross-dagrun.yml", "validate", "validate.py $VALIDATE_ARGS"),
+        ("cross-dagrun.yml", "rust-msrv-tests", "cargo test --locked --no-fail-fast $CRATES"),
+        ("nightly-all.yml", "contract", 'validate.py --steps "$STEPS"'),
+    )
+    for name, job_name, command in lanes:
+        [run_step] = [s for s in _steps(_job(_workflow(name), job_name))
+                      if command in str(s.get("run", ""))]
+        env = run_step.get("env")
+        assert isinstance(env, dict), (name, job_name)
+        assert env.get("WRKSLOTS_TEST_ALLOW_HOST_CENSUS") == "1", (name, job_name)
+    config = dag_from_path(REPO_ROOT / "validation.dag.yaml")
+    assert not any("WRKSLOTS_TEST_ALLOW_HOST_CENSUS" in step.env
+                   or "WRKSLOTS_TEST_ALLOW_HOST_CENSUS" in step.cmd
+                   for step in config.steps)
+
+
+def test_standard_cargo_suites_keep_their_wall_backstop() -> None:
+    """A cargo suite's wall clock includes waiting for the shared
+    target's file lock, which says nothing about the suite. Nightly
+    50794774776 spent build-stamp's whole 600 seconds that way in
+    both shards that ran it (0.06 CPU-s, no test started), and
+    change-classifier's doctest phase was back in the queue when its
+    600 ran out; each suite takes seconds alone, cold. Suites on the
+    standard 1200 CPU-second budget therefore keep the file's usual
+    8x pairing, so only measured exceptions such as merge-queue
+    carry a different wall ceiling."""
+    config = dag_from_path(REPO_ROOT / "validation.dag.yaml")
+    standard = [step for step in config.steps
+                if "cargo test" in step.cmd
+                and "rs/target/validation-tests" in step.cmd
+                and step.cpu_timeout == 1200]
+    assert {"rust.build-stamp.test", "rust.change-classifier.test",
+            "rust.dirsize.test", "rust.farmd.test"} <= {s.tag for s in standard}
+    assert {step.tag: step.timeout for step in standard
+            if step.timeout != 9600} == {}
 
 
 def test_the_app_page_suite_runs_once_beside_the_rust_suites() -> None:
