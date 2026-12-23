@@ -987,10 +987,19 @@ def forked_validation_exclusion_command(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
     *args: str,
-    interrupt: str,
+    interrupt: str | None,
     add_coordinator_authorization: bool,
 ) -> subprocess.CompletedProcess[str]:
-    """Crash an in-process cleanup without crossing an exec boundary."""
+    """Run a cleanup in a forked child, without crossing an exec boundary.
+
+    A fork keeps this interpreter's exclusion fixture and census stubs,
+    which an exec'd launcher can't inherit, while the command still runs
+    in its own process with its own exit. It doesn't get an exec'd child's
+    descriptor boundary, though: the fork shares the parent's open file
+    descriptions and their flocks, where close-on-exec descriptors
+    wouldn't survive an exec, so a lock the first phase leaked isn't
+    something this shape can catch.
+    """
 
     root = install_validation_exclusion_fixture(project, monkeypatch, request)
     argv = validation_exclusion_command_arguments(
@@ -999,20 +1008,48 @@ def forked_validation_exclusion_command(
         add_coordinator_authorization=add_coordinator_authorization,
     )
     assert str(root) not in argv
-    child = os.fork()
-    if child == 0:
-        os.environ["WRKSLOTS_TEST_INTERRUPT"] = interrupt
-        try:
-            returncode = wrkslots.main(argv)
-        except BaseException:
-            os._exit(255)
-        os._exit(returncode)
-    _pid, status = os.waitpid(child, 0)
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        child = os.fork()
+        if child == 0:
+            try:
+                if interrupt is None:
+                    os.environ.pop("WRKSLOTS_TEST_INTERRUPT", None)
+                else:
+                    os.environ["WRKSLOTS_TEST_INTERRUPT"] = interrupt
+                os.dup2(out_file.fileno(), 1)
+                os.dup2(err_file.fileno(), 2)
+                # pytest's capture objects aren't fds 1 and 2. Write
+                # through, because _interrupt_for_test crashes with
+                # os._exit and nothing flushes a buffer on that path.
+                sys.stdout = io.TextIOWrapper(
+                    os.fdopen(1, "wb", closefd=False, buffering=0),
+                    encoding="utf-8",
+                    write_through=True,
+                )
+                sys.stderr = io.TextIOWrapper(
+                    os.fdopen(2, "wb", closefd=False, buffering=0),
+                    encoding="utf-8",
+                    write_through=True,
+                )
+                returncode = wrkslots.main(argv)
+            except BaseException:
+                traceback.print_exc()
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os._exit(255)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(returncode)
+        _pid, status = os.waitpid(child, 0)
+        out_file.seek(0)
+        err_file.seek(0)
+        output = out_file.read().decode("utf-8", errors="replace")
+        errors = err_file.read().decode("utf-8", errors="replace")
     return subprocess.CompletedProcess(
         [sys.executable, "-m", "wrkslots", *argv],
         os.waitstatus_to_exitcode(status),
-        "",
-        "",
+        output,
+        errors,
     )
 
 
@@ -2417,6 +2454,140 @@ def stub_validate_batch_censuses(
         "_scoped_validation_run_cgroup_state",
         lambda _record: ("empty", None, "stubbed empty owner cgroup"),
     )
+
+
+def trust_frozen_parser_executables_in_mapped_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> bool:
+    """Let the pinned parser run where mapped root can't see host root.
+
+    The gate maps only the operator, so /usr/bin/git and /usr/bin/python3
+    look like nobody's and the product refuses them by design. A case whose
+    subject sits past the parser therefore trusts exactly those two system
+    paths, under exactly their parser labels, and only in that namespace;
+    every other path or label still goes through the real check, and an
+    identity namespace installs nothing. Resolving the parser path does
+    accept a symlinked /usr/bin/git where the real check refuses
+    resolved != path, which is test-only trust in a namespace that can't
+    prove host root anyway. The check itself keeps its own coverage in
+    test_root_owned_executable_accepts_host_root_helper, its mapped-root
+    negative, and the ordinary frozen-parser family.
+    """
+
+    if os.geteuid() != 0 or wrkslots._has_identity_user_namespace():
+        return False
+    real = wrkslots._root_owned_executable
+    parser_paths = {
+        "Git": Path("/usr/bin/git"),
+        "Python": Path("/usr/bin/python3").resolve(strict=True),
+    }
+
+    def trusted(path: Path, label: str) -> wrkslots._TrustedExecutablePath:
+        if parser_paths.get(label) != path:
+            return real(path, label)
+        resolved = path.resolve(strict=True)
+        # The real chain, so _recheck_trusted_executable still compares
+        # identities before execution rather than only re-resolving.
+        return wrkslots._TrustedExecutablePath(
+            resolved,
+            tuple(
+                wrkslots._trusted_path_identity(candidate)
+                for candidate in (resolved, *resolved.parents)
+            ),
+        )
+
+    monkeypatch.setattr(wrkslots, "_root_owned_executable", trusted)
+    return True
+
+
+def test_mapped_root_parser_trust_covers_only_the_system_parser_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A recording sentinel stands in for the real check before the trust
+    # installs, so delegation is observable whatever binaries a runner has
+    # and whatever the real check would say about this namespace. Anything
+    # the helper trusts itself never reaches the sentinel.
+    delegated: list[tuple[Path, str]] = []
+
+    def sentinel(path: Path, label: str) -> NoReturn:
+        delegated.append((path, label))
+        raise wrkslots.Refusal(f"recording sentinel: {label} {path}")
+
+    monkeypatch.setattr(wrkslots, "_root_owned_executable", sentinel)
+    # Non-root in a non-identity namespace: the identity check can't explain
+    # this refusal, so dropping the euid check turns it red even where the
+    # pin runs bare rather than as mapped root.
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(wrkslots, "_has_identity_user_namespace", lambda: False)
+    assert not trust_frozen_parser_executables_in_mapped_root(monkeypatch)
+    assert wrkslots._root_owned_executable is sentinel
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(wrkslots, "_has_identity_user_namespace", lambda: True)
+    assert not trust_frozen_parser_executables_in_mapped_root(monkeypatch)
+    assert wrkslots._root_owned_executable is sentinel
+
+    monkeypatch.setattr(wrkslots, "_has_identity_user_namespace", lambda: False)
+    assert trust_frozen_parser_executables_in_mapped_root(monkeypatch)
+    git = Path("/usr/bin/git")
+    python = Path("/usr/bin/python3").resolve(strict=True)
+    assert wrkslots._root_owned_executable(git, "Git").path == (
+        git.resolve(strict=True)
+    )
+    assert wrkslots._root_owned_executable(python, "Python").path == python
+    for path, label in ((git, "Git"), (python, "Python")):
+        trusted = wrkslots._root_owned_executable(path, label)
+        assert [identity[0] for identity in trusted.identities] == [
+            trusted.path,
+            *trusted.path.parents,
+        ]
+        wrkslots._recheck_trusted_executable(trusted)
+    assert delegated == []
+
+    # Every other program cli.py names under /usr/bin, each under its own
+    # label -- sudo and busctl explicitly, the census and exclusion
+    # programs as program.name in the root-owned and same-uid runners, and
+    # names like env and unshare that don't reach the real check yet.
+    # Deriving the set from the source keeps a new runner program from
+    # slipping past a hand-written list, which had already missed those
+    # two, and widening the trust map instead of stubbing a census goes red
+    # here. The sentinel needs no existence filter, since delegation
+    # doesn't need the binary to exist. The parser paths under wrong or
+    # swapped labels, a parser label on another path, and the parser paths
+    # in the spelling the call sites don't use (Git unresolved, Python
+    # resolved) delegate too.
+    others = sorted(
+        set(
+            re.findall(
+                r"/usr/bin/([A-Za-z0-9][A-Za-z0-9_+-]*)",
+                Path(wrkslots.__file__).read_text(encoding="utf-8"),
+            )
+        )
+        - {"git", "python3"}
+    )
+    assert {"sudo", "find", "busctl"} <= set(others)
+    cases: list[tuple[Path, str]] = [
+        (Path(f"/usr/bin/{name}"), name) for name in others
+    ]
+    cases += [
+        (python, "find"),
+        (python, "sudo"),
+        (python, python.name),
+        (git, "find"),
+        (git, "git"),
+        (git, "Python"),
+        (python, "Git"),
+        (Path("/usr/bin/find"), "Git"),
+        (Path("/usr/bin/find"), "Python"),
+    ]
+    if Path("/usr/bin/python3") != python:
+        cases.append((Path("/usr/bin/python3"), "Python"))
+    if git.resolve(strict=True) != git:
+        cases.append((git.resolve(strict=True), "Git"))
+    for path, label in cases:
+        with pytest.raises(wrkslots.Refusal, match="recording sentinel"):
+            wrkslots._root_owned_executable(path, label)
+    assert delegated == cases
 
 
 def validation_exclusion_guard(project: Path) -> Path:
@@ -7347,6 +7518,56 @@ def test_validation_exclusion_fixture_is_selected_only_in_process(
     assert alias == fenced
 
 
+def test_forked_exclusion_command_runs_in_its_own_process_and_keeps_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    monkeypatch.setenv("WRKSLOTS_TEST_INTERRUPT", "stale-interrupt")
+
+    def fake_main(argv: Sequence[str]) -> int:
+        print(f"child pid={os.getpid()} interrupt={os.environ.get('WRKSLOTS_TEST_INTERRUPT')}")
+        print("child refusal", file=sys.stderr)
+        return 7
+
+    monkeypatch.setattr(wrkslots, "main", fake_main)
+    result = forked_validation_exclusion_command(
+        project,
+        monkeypatch,
+        request,
+        "recover",
+        interrupt=None,
+        add_coordinator_authorization=False,
+    )
+    assert result.returncode == 7
+    assert result.stderr == "child refusal\n"
+    match = re.fullmatch(r"child pid=(\d+) interrupt=None\n", result.stdout)
+    assert match is not None, result.stdout
+    assert int(match.group(1)) != os.getpid()
+
+    # _interrupt_for_test crashes with os._exit(86), which flushes nothing,
+    # so output the crash callers might one day need has to reach the file
+    # as it's written rather than sitting in Python's buffer.
+    def crashing_main(argv: Sequence[str]) -> int:
+        print("before the crash", end="")
+        print("crash detail", file=sys.stderr, end="")
+        os._exit(86)
+
+    monkeypatch.setattr(wrkslots, "main", crashing_main)
+    crashed = forked_validation_exclusion_command(
+        project,
+        monkeypatch,
+        request,
+        "recover",
+        interrupt="some-point",
+        add_coordinator_authorization=False,
+    )
+    assert crashed.returncode == 86
+    assert crashed.stdout == "before the crash"
+    assert crashed.stderr == "crash detail"
+
+
 def test_validation_exclusion_guard_attribution_ignores_foreign_names(
     tmp_path: Path,
 ) -> None:
@@ -7796,16 +8017,24 @@ def test_frozen_validate_refuses_fenced_replacement_after_final_check(
     )
 
 
-@pytest.mark.ordinary_environment
 def test_frozen_validate_refuses_disappearance_after_final_check(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
 ) -> None:
+    # The censuses are stubbed and the coordinator is this process, so the
+    # privilege left is the root-owned exclusion guard and the privileged
+    # moves of it this case injects. Mapped namespace root owns that guard
+    # for real -- uid 0, mode 0, moved by a real /usr/bin/mv -- so the
+    # kernel boundary under test isn't faked, and no sudo runs (#2685).
+    require_host_temp_exclusion_view(tmp_path)
     project, repository, _remote = make_project(tmp_path)
     checkout, record, _target_sha = prepare_frozen_validation_checkout(
         project, repository, monkeypatch=monkeypatch, name="final-disappearance"
     )
+    install_validation_exclusion_fixture(project, monkeypatch, request)
+    trust_frozen_parser_executables_in_mapped_root(monkeypatch)
     stub_validate_batch_censuses(monkeypatch)
     config = wrkslots._load_config(str(project), "testhost")
     expected_identity = wrkslots._open_directory_identity(checkout, "test checkout")
@@ -7823,6 +8052,7 @@ def test_frozen_validate_refuses_disappearance_after_final_check(
             "inject a privileged guard disappearance",
         )
 
+    real_interrupt = wrkslots._interrupt_for_test
     monkeypatch.setattr(wrkslots, "_interrupt_for_test", disappear_after_final_check)
     rc = wrkslots.main(
         [
@@ -7873,8 +8103,19 @@ def test_frozen_validate_refuses_disappearance_after_final_check(
         ("--no-target-directory", "--", str(preserved), str(recorded_guard)),
         "restore the privileged moved guard",
     )
-    resumed = raw_command_with_census_authority_stub(
-        project, "recover", "--coordinator-pid", str(os.getpid())
+    # The resume forks rather than execs, because the exclusion fixture
+    # lives in this interpreter; it still runs in its own process, and the
+    # injected interrupt doesn't ride along.
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", real_interrupt)
+    resumed = forked_validation_exclusion_command(
+        project,
+        monkeypatch,
+        request,
+        "recover",
+        "--coordinator-pid",
+        str(os.getpid()),
+        interrupt=None,
+        add_coordinator_authorization=False,
     )
 
     assert resumed.returncode == 0, resumed.stderr
