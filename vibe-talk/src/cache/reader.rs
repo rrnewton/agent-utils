@@ -748,6 +748,86 @@ pub(crate) fn capped_rows(
     Ok(usize::try_from(count).unwrap_or(0))
 }
 
+/// What the file holds of one message, for the shadow's diagnostic line: times and scopes
+/// only, never its text. `#497 cache-shadow-missing-row`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FileRow {
+    /// Held: when a read last saw it, its home scope's key, and every scope listing it.
+    Held {
+        observed_ms: i64,
+        home: String,
+        scopes: Vec<Scope>,
+    },
+    /// Deleted, with a tombstone still held.
+    Tombstoned,
+    /// Neither held nor tombstoned.
+    Absent,
+    /// Held under a scope that may not be read, so nothing of it is said.
+    Unread,
+}
+
+/// What the file holds of each of `ids`, in the order asked and in ONE read transaction: a
+/// batch the writer commits meanwhile is either wholly in the snapshot or not at all, so the
+/// line that names these rows describes one moment rather than a walk across several.
+/// `#497 cache-shadow-missing-row`.
+pub(crate) fn file_snapshot(
+    connection: &Connection,
+    chan: &ChanKey,
+    ids: &[String],
+) -> rusqlite::Result<Vec<FileRow>> {
+    let snapshot = connection.unchecked_transaction()?;
+    let rows = match chan_id(&snapshot, chan)? {
+        None => vec![FileRow::Absent; ids.len()],
+        Some(chan_id) => {
+            let mut held = snapshot.prepare(
+                "SELECT observed_ms, home_scope, thread_id FROM message
+                 WHERE chan = ?1 AND message_id = ?2",
+            )?;
+            let mut scopes = snapshot.prepare(
+                "SELECT s.scope_key FROM message_scope s JOIN message m ON m.row_id = s.row_id
+                 WHERE m.chan = ?1 AND m.message_id = ?2 ORDER BY s.scope_key",
+            )?;
+            let mut tombstone = snapshot.prepare(
+                "SELECT EXISTS (SELECT 1 FROM tombstone WHERE chan = ?1 AND message_id = ?2)",
+            )?;
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                let found = held
+                    .query_row(params![chan_id, id], |row| {
+                        let home = match row.get::<_, String>(1)?.as_str() {
+                            "thread" => {
+                                Scope::Thread(row.get::<_, Option<String>>(2)?.unwrap_or_default())
+                            }
+                            "flat" => Scope::Flat,
+                            _ => Scope::Main,
+                        };
+                        Ok((row.get::<_, i64>(0)?, home.key()))
+                    })
+                    .optional()?;
+                rows.push(match found {
+                    Some((observed_ms, home)) => FileRow::Held {
+                        observed_ms,
+                        home,
+                        scopes: scopes
+                            .query_map(params![chan_id, id], |row| row.get::<_, String>(0))?
+                            .filter_map(|key| key.map(|k| Scope::parse(&k)).transpose())
+                            .collect::<rusqlite::Result<Vec<Scope>>>()?,
+                    },
+                    None if tombstone
+                        .query_row(params![chan_id, id], |row| row.get::<_, bool>(0))? =>
+                    {
+                        FileRow::Tombstoned
+                    }
+                    None => FileRow::Absent,
+                });
+            }
+            rows
+        }
+    };
+    snapshot.finish()?;
+    Ok(rows)
+}
+
 pub(crate) fn tombstoned(
     connection: &Connection,
     chan: &ChanKey,

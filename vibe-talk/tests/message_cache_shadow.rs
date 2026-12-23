@@ -926,7 +926,7 @@ async fn a_message_written_past_the_end_of_the_answers_claim_is_stale_or_newer_n
         "missing_rows=0",
         "version=-5000ms",
         "claim_end=-4000ms",
-        "arrived=refresher/listing@+0ms",
+        "arrived=never",
     ] {
         assert!(line.contains(field), "{field} in {line}");
     }
@@ -981,7 +981,7 @@ async fn a_message_written_before_the_read_the_answer_rests_on_is_missing_and_wa
         "read_reason=",
         "missing_rows=1",
         "claim=band",
-        "arrived=refresher/listing@+0ms",
+        "arrived=never",
         "file=absent",
         "held_back=0",
     ] {

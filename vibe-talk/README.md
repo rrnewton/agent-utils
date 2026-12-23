@@ -4912,9 +4912,10 @@ either. Counts are kept per consumer, in memory, from the moment the process sta
   line when it found only stale or newer messages, at most thirty of each an hour (the next says
   how many were held back). It names the channel, the scope, the read reason, the window and the
   read it rests on, and each message by id, with its times as offsets from the ask, where the
-  scope's coverage puts it, what offered it to the cache (`caller`, `stream`, `poller`,
-  `refresher`, `backfill`, `own-post`, or `never`) and what the file holds of it. Never a word of
-  text.
+  scope's coverage puts it, what had offered it to the cache (`caller`, `stream`, `poller`,
+  `refresher`, `backfill`, `own-post`, or `never`) and what the file held of it. Both of those are
+  snapshotted when the comparison is made, which for an ordinary read is before it offers what
+  it brought, so a missing row doesn't read as held by the very fill that repairs it. Never a word of text.
 
 With a table but no file open, an ask counts as `off`. With no table, nothing is counted. An ask
 the cache would never answer, such as Slack's Flat view, is not counted at all. An answer that

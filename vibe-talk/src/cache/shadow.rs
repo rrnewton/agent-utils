@@ -93,7 +93,7 @@
 //! The row counts are summed over comparisons. A comparison that finds any of them is written to
 //! the log, ids and times only ([`super::sink`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -961,6 +961,17 @@ impl Upstream {
                 .collect(),
             bounded,
         }
+    }
+
+    /// Every id upstream listed, each once: what a diagnostic snapshot taken before the
+    /// evaluation has read may yet need to name. `#497 cache-shadow-missing-row`.
+    pub(crate) fn ids(&self) -> Vec<String> {
+        let mut seen = HashSet::with_capacity(self.rows.len());
+        self.rows
+            .iter()
+            .filter(|row| seen.insert(row.id.as_str()))
+            .map(|row| row.id.clone())
+            .collect()
     }
 
     fn oldest(&self) -> Option<i64> {
