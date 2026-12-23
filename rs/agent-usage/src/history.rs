@@ -52,6 +52,13 @@ impl Lock {
 }
 
 fn open_lock(path: &Path) -> Result<File, String> {
+    // A FIFO where a lock belongs isn't a lock, and opening a directory
+    // there says less than this does.
+    if let Ok(meta) = std::fs::metadata(path) {
+        if !meta.is_file() {
+            return Err(format!("{} isn't a regular file", path.display()));
+        }
+    }
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -69,6 +76,13 @@ pub fn append(path: &Path, samples: &[Sample]) -> Result<(), String> {
         text.push_str(&serde_json::to_string(sample).map_err(|e| e.to_string())?);
         text.push('\n');
     }
+    // A FIFO where the history belongs would block the open forever, and
+    // a directory isn't a history either; both refuse by name.
+    if let Ok(meta) = std::fs::metadata(path) {
+        if !meta.is_file() {
+            return Err(format!("{} isn't a regular file", path.display()));
+        }
+    }
     let mut file = OpenOptions::new()
         .append(true)
         .create(true)
@@ -82,6 +96,12 @@ pub fn append(path: &Path, samples: &[Sample]) -> Result<(), String> {
 /// Every parseable sample in the history tail, oldest first. Unparseable lines (a torn write, a
 /// future format) are skipped.
 pub fn read(path: &Path) -> Vec<Sample> {
+    // Missing is an empty history. Anything that isn't a regular file is
+    // too, rather than a FIFO read that never returns; the append beside
+    // it refuses by name when a poll actually has samples to write.
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
     let Ok(mut file) = File::open(path) else {
         return Vec::new();
     };

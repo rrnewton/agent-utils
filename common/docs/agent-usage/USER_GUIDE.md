@@ -27,12 +27,14 @@ development servers whose harnesses run through a provider gateway get local bur
 ```text
 agent-usage [status] [--json | --line] [--provider P] [--max-age DUR | --cached] [--no-tokens]
 agent-usage poll [--json] [--provider P]
-agent-usage daemon [--interval DUR] [--once] [--detach]
-agent-usage daemon status [--json] | stop
+agent-usage daemon [--interval DUR] [--once | --detach [--json]]
+agent-usage daemon status [--json]
+agent-usage daemon stop [--dry-run] [--json]
 agent-usage history [--provider P] [--since DUR] [--json]
 agent-usage pace [--config FILE] [--lanes FILE] [--lines | --json] [--now TS] [--history FILE ...]
-agent-usage path
-agent-usage quickstart | userguide | help | --version
+agent-usage path [--json]
+agent-usage quickstart | userguide | help [COMMAND]
+agent-usage version [--json] | --version [--json]
 ```
 
 - `status` (the default) prints the report. For each selected provider it reuses the newest
@@ -48,21 +50,39 @@ agent-usage quickstart | userguide | help | --version
 - `poll` reads every selected provider now, appends the samples, and prints one line each.
 - `daemon` polls every `--interval` (default 15 minutes, at least 60 s) in the foreground until
   SIGTERM, SIGINT or SIGHUP. Only one daemon runs per cache directory; a second exits with 75.
-  `--once` polls a single time and exits, for cron or a systemd timer. `--detach` starts the
-  daemon in a new session with its output in `daemon.log`, prints its pid, and returns.
+  `--once` polls a single time and exits, for cron or a systemd timer, and a poll that fails
+  exits 70 there, since nobody reads a cron job's log; a daemon that stays in the foreground
+  rides out a bad poll instead. The interval has no top end worth naming, because a huge one
+  simply naps rather than wrapping round into polling again at once. `--detach` starts the
+  daemon in a new session with its output in `daemon.log` and prints its pid, and that answer
+  waits until the child holds the lock and has written the pid it names, so a child that dies
+  on a broken cache is an error naming its own last log line rather than a pid for nothing.
   `daemon status` reports whether one runs and how fresh the history is; `daemon stop` sends it
-  SIGTERM.
+  SIGTERM, and `--dry-run` names which daemon would get it while sending nothing. The daemon
+  always polls every provider, so it doesn't take `--provider`, and the foreground daemon
+  doesn't take `--json`, since it prints a log rather than an answer.
 - `history` prints stored samples from the last `--since` (default 24 h).
 - `pace` evaluates multi-bucket weekly quota pacing from sample history (one or more `--history`
   files merged per bucket, or the default cache history when omitted), an optional TOML/JSON
   `--config` file, and an optional `--lanes` JSON snapshot of active lanes and measured lane
   rates. Prints the `PACE:` block and any triggered `ACTION:` lines (`--lines`, the default) or
   structured JSON (`--json`). `--now TS` pins the clock to Unix seconds or an RFC 3339
-  timestamp.
-- `path` prints the cache directory.
+  timestamp, and a date or a zone offset that doesn't exist refuses rather than rolling
+  forward, while a leap second stays. Every file
+  `pace` is named has to be a readable regular file, judged before any of them loads, so a
+  directory can't read as an empty history and a FIFO can't hang the read.
+- `path` prints the cache directory, and `version` (or `--version`) prints the version and
+  the commit this binary was built from.
 
-`--provider` takes `claude`, `codex`, `agy` (alias `gemini`) or `all` (default) and may be repeated. Durations are
+`--provider` takes `claude`, `codex`, `agy` (alias `gemini`) or `all` (default) and may be repeated; a
+provider named twice, in any order, is still read once. Durations are
 seconds, or a number followed by `s`, `m`, `h` or `d`.
+
+An option belongs to the command that reads it, so a line naming one anywhere else is bad
+arguments and does no work: `poll --cached` doesn't poll, and `daemon --detach --once` doesn't
+start a daemon that runs forever. Contradictions refuse the same way (`--json` beside `--line`,
+`--cached` beside `--max-age`, a scalar named twice), and an unknown command is bad arguments
+even where no cache could be found.
 
 ## Sources
 
@@ -318,7 +338,19 @@ with no sample (`--cached` with an empty history) is left out.
 
 `poll --json` and `history --json` print one sample per line, as stored in `history.jsonl`:
 `v`, `ts`, `provider`, `status`, `source`, `detail`, `plan`, `meters` (id, label, `used_pct`,
-`resets_at`, `window_mins`), `tokens_cumulative` (Codex) and `elapsed_ms`.
+`resets_at`, `window_mins`), `tokens_cumulative` (Codex) and `elapsed_ms`. Those shapes didn't
+move, because callers already read them.
+
+The shorter answers name themselves: `path --json` prints `agent-usage-path/v1`, `--version
+--json` prints `agent-usage-version/v1`, a detached start prints `agent-usage-daemon-start/v1`
+with the pid its child proved by taking the lock, beside the interval and log, and
+`daemon stop --json` prints `agent-usage-daemon-stop/v1` with `signalled`, whether SIGTERM was
+sent. It doesn't claim the daemon has gone, because waiting for the lock to free could mean
+waiting out a poll; `daemon status` is what answers that. A failure prints one `agent-usage-error/v1`
+document as the whole of stdout, carrying the same words stderr got and the exit status, so a
+caller doesn't parse prose on the unhappy path. Only the exact flag earns that document; a
+file or provider value spelling `--json` doesn't. File values keep their exact bytes, so a
+history whose name isn't UTF-8 reads as itself.
 
 ## Files and environment
 
@@ -341,8 +373,10 @@ with no sample (`--cached` with an empty history) is left out.
 ## Exit status
 
 `0` when a report was printed, including when a provider's status is `unavailable` or `error`
-(read the `status` field); `64` for bad arguments; `70` when the cache directory cannot be used;
-`75` when a daemon is already running.
+(read the `status` field); `64` for bad arguments; `70` when the cache directory or a named
+file cannot be used, a failed `--once` poll and a detached child that died before it was
+running included; `75` when a daemon is already running, which is now the only thing a
+detached start answers 75 for.
 
 ## Cost
 

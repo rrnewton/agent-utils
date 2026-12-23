@@ -171,7 +171,7 @@ pub fn human_local(at: i64, now: i64) -> String {
     } else {
         format!(" {zone}")
     };
-    if (at - now).abs() < 20 * 3_600 {
+    if at.saturating_sub(now).abs() < 20 * 3_600 {
         format!("{clock}{zone}")
     } else {
         let name = MONTHS.get(month as usize - 1).copied().unwrap_or("?");

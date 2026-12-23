@@ -56,8 +56,8 @@ pub struct Burn {
 
 fn reset_between(a: &Point, b: &Point) -> bool {
     match (a.resets_at, b.resets_at) {
-        (Some(ra), _) if b.ts >= ra + RESET_SLACK / 2 => true,
-        (Some(ra), Some(rb)) => rb > ra + RESET_SLACK,
+        (Some(ra), _) if b.ts >= ra.saturating_add(RESET_SLACK / 2) => true,
+        (Some(ra), Some(rb)) => rb > ra.saturating_add(RESET_SLACK),
         _ => false,
     }
 }
@@ -65,7 +65,7 @@ fn reset_between(a: &Point, b: &Point) -> bool {
 /// Burn of `points` (sorted by time) over the `window_secs` ending at `now`. `None` when fewer
 /// than two usable points exist or they cover under a minute.
 pub fn burn(points: &[Point], now: i64, window: &'static str, window_secs: i64) -> Option<Burn> {
-    let start = now - window_secs;
+    let start = now.saturating_sub(window_secs);
     let usable: Vec<&Point> = points.iter().filter(|p| p.ts <= now).collect();
     let first_inside = usable.iter().position(|p| p.ts > start)?;
     let from = first_inside.saturating_sub(1);
@@ -84,12 +84,12 @@ pub fn burn(points: &[Point], now: i64, window: &'static str, window_secs: i64) 
             (b.value - a.value).max(0.0)
         };
         if a.ts < start && b.ts > a.ts {
-            inc *= (b.ts - start) as f64 / (b.ts - a.ts) as f64;
+            inc *= b.ts.saturating_sub(start) as f64 / b.ts.saturating_sub(a.ts) as f64;
         }
         used += inc;
     }
     let last = series[series.len() - 1].ts;
-    let covered = last - series[0].ts.max(start);
+    let covered = last.saturating_sub(series[0].ts.max(start));
     if covered < 60 {
         return None;
     }
@@ -168,7 +168,7 @@ pub fn project(
     let secs_to_full = (basis.per_hour > 1e-9)
         .then(|| (((100.0 - used_pct).max(0.0) / basis.per_hour) * 3_600.0) as i64);
     let full_before_reset = match (secs_to_full, resets_at) {
-        (Some(s), Some(r)) => Some(now + s < r),
+        (Some(s), Some(r)) => Some(now.saturating_add(s) < r),
         (None, Some(_)) => Some(false),
         _ => None,
     };

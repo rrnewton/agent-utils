@@ -78,7 +78,9 @@ pub fn should_poll(
     if provider == "claude" && latest.source.as_deref() == Some("oauth-usage") {
         min_age = min_age.max(claude_floor);
     }
-    now - latest.ts >= min_age
+    // Saturating throughout the age arithmetic: a crafted history can
+    // carry i64::MIN, and that sample is old rather than a panic.
+    now.saturating_sub(latest.ts) >= min_age
 }
 
 /// Run one step.

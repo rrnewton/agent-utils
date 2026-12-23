@@ -45,7 +45,7 @@ agent-usage --line          # one line: meters, burn per hour, resets, 1 h token
 agent-usage --cached        # never poll; report from the history only
 agent-usage daemon --detach # poll every 15 minutes in the background so burn rates have data
 agent-usage daemon status   # is it running, how fresh is the history
-agent-usage daemon stop
+agent-usage daemon stop --dry-run # which daemon would get SIGTERM; sends nothing
 ```
 
 Example: a claude.ai Max login with three hours of 15-minute history, followed by a host whose
@@ -72,7 +72,8 @@ claude: no plan limits to read (read now): no claude.ai login; this environment 
     24h: 10769 requests,   4.5G tokens (output 6.0M, cache read 4.4G, cache write 38M, input 22k)
 ```
 
-Burn rates need at least two readings, so start the daemon once per host (or run
+An option belongs to the command that reads it, so `poll --cached` refuses instead of polling,
+and a `--json` caller gets JSON on stdout when the line fails too. Burn rates need at least two readings, so start the daemon once per host (or run
 `agent-usage daemon --once` from cron). History lives in `~/.cache/agent-usage/history.jsonl`.
 
 Run `agent-usage userguide` for the full reference: sources, the burn arithmetic, files,

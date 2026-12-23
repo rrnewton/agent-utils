@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-usage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "build-stamp",
  "libc",
@@ -2311,7 +2311,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibe-talk"
-version = "0.22.7"
+version = "0.22.8"
 dependencies = [
  "agent-usage",
  "ammonia",

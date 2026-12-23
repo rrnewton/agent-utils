@@ -120,7 +120,9 @@ fn codex_limits(retries: &[(i64, u16, String)], now: i64) -> LimitsReport {
         windows: WINDOWS
             .iter()
             .map(|(name, secs)| {
-                let inside = retries.iter().filter(|(ts, _, _)| *ts >= now - secs);
+                let inside = retries
+                    .iter()
+                    .filter(|(ts, _, _)| *ts >= now.saturating_sub(*secs));
                 let (limited, other): (Vec<_>, Vec<_>) = inside.partition(|(_, c, _)| *c == 429);
                 LimitWindow {
                     window: name,
@@ -202,7 +204,7 @@ fn meter_report(samples: &[Sample], latest: &Sample, now: i64) -> Vec<MeterRepor
                 remaining_pct: ((100.0 - m.used_pct).max(0.0) * 10_000.0).round() / 10_000.0,
                 resets_at: m.resets_at,
                 resets_at_iso: m.resets_at.map(rfc3339_utc),
-                resets_in_secs: m.resets_at.map(|r| r - now),
+                resets_in_secs: m.resets_at.map(|r| r.saturating_sub(now)),
                 burn: burns,
                 projection,
             }
@@ -281,7 +283,7 @@ pub fn build(
             detail: latest.detail.clone(),
             plan: latest.plan.clone(),
             sampled_at: latest.ts,
-            age_secs: now - latest.ts,
+            age_secs: now.saturating_sub(latest.ts),
             fresh: fresh.contains(&provider),
             meters: meter_report(samples, good.unwrap_or(latest), now),
             meters_sampled_at: good.map(|g| g.ts),
@@ -379,7 +381,7 @@ pub fn render(report: &Report) -> String {
                 if let Some(ts) = p.meters_sampled_at {
                     out.push_str(&format!(
                         "  showing the last good reading, {} old:\n",
-                        human_duration(now - ts)
+                        human_duration(now.saturating_sub(ts))
                     ));
                 }
             }
@@ -390,7 +392,7 @@ pub fn render(report: &Report) -> String {
                 Some(r) => format!(
                     ", resets {} (in {})",
                     human_local(r, now),
-                    human_duration(r - now)
+                    human_duration(r.saturating_sub(now))
                 ),
                 None => String::new(),
             };
@@ -485,7 +487,10 @@ fn describe_event(e: &crate::limits::Event, now: i64) -> String {
         (Kind::Other, _) => "other".to_string(),
     };
     let text: String = e.detail.chars().take(120).collect();
-    format!("{} ago, {whose}: {text}", human_duration(now - e.ts))
+    format!(
+        "{} ago, {whose}: {text}",
+        human_duration(now.saturating_sub(e.ts))
+    )
 }
 
 fn render_limits(l: &LimitsReport, now: i64) -> String {
