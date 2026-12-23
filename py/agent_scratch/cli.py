@@ -44,21 +44,98 @@ from agent_scratch.core import (
     validate_config_paths,
 )
 
+#: The commands that answer a report, and so take ``--json``. The guides
+#: are text by definition, so asking either for JSON is a usage error
+#: rather than a document wrapping a book.
+_JSON_COMMANDS = ("init", "create", "list", "renew", "release", "reap")
+_COMMANDS = (*_JSON_COMMANDS, "quickstart", "userguide")
 
-def build_parser() -> argparse.ArgumentParser:
+
+def _json_in_argv(argv: Sequence[str]) -> bool:
+    """Whether argv asks for JSON, for an error the parser raises itself.
+
+    Only the spellings a caller writes count -- ``--json``, ``--format
+    json`` and ``--format=json`` -- and the scan stops at ``--``, after
+    which a word is a value. An abbreviation argparse would accept
+    (``--jso``) still works on a line that parses; it just doesn't earn
+    a JSON document for a line that doesn't. A repeated ``--format``
+    keeps argparse's last value, so the scan does too.
+    """
+    words = list(argv)
+    wanted = False
+    chosen: str | None = None
+    for index, word in enumerate(words):
+        if word == "--":
+            break
+        if word == "--json":
+            wanted = True
+        elif word.startswith("--format="):
+            chosen = word.removeprefix("--format=")
+        elif word == "--format" and index + 1 < len(words):
+            chosen = words[index + 1]
+    return wanted or chosen == "json"
+
+
+def _command_in_argv(argv: Sequence[str]) -> str | None:
+    """The command a broken line names, or None when it names none.
+
+    The command is the first bare word, so ``--json nonsense list``
+    doesn't blame ``list`` for a line whose command was ``nonsense``.
+    ``--format`` carries a value even where the parser refuses the
+    flag, so its value isn't mistaken for that word.
+    """
+    words = list(argv)
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            return None
+        if word == "--format":
+            index += 2
+            continue
+        if not word.startswith("-"):
+            return word if word in _COMMANDS else None
+        index += 1
+    return None
+
+
+def _error_document(command: str | None, message: str, exit_code: int) -> None:
+    print(json.dumps({"schema": "agent-scratch-error/v1", "command": command,
+                      "error": message, "exit_code": exit_code},
+                     indent=1, sort_keys=True))
+
+
+class _Parser(argparse.ArgumentParser):
+    """Argparse, except a --json caller gets the error document too."""
+
+    json_argv: Sequence[str] = ()
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        if _json_in_argv(self.json_argv):
+            command = _command_in_argv(self.json_argv)
+            _error_document(command, message, 2)
+        super().error(message)
+
+
+def build_parser(argv: Sequence[str] | None = None) -> argparse.ArgumentParser:
     """Build the argument parser."""
-    p = argparse.ArgumentParser(
+    p = _Parser(
         prog="agent-scratch",
         description="TTL scratch reservations: one btrfs subvolume each, in a "
         "dedicated image with a root-owned top level, qgroup quotas, warnings "
         "before expiry, and a reaper that never auto-deletes problem entries. "
-        "An accident boundary for cooperative agents, not containment.",
+        "An accident boundary for cooperative agents, not containment. "
+        "There is no project to discover: the configuration is the "
+        "root-owned /etc/agent-scratch/config.json a human installed, so "
+        "the current directory never decides which image a command "
+        "touches. Every report answers --json, refusals included, and the "
+        "destructive verbs are dry unless --apply or --yes says otherwise.",
         epilog="Examples:\n"
         "  agent-scratch quickstart\n"
         "  agent-scratch init --print-install\n"
         "  agent-scratch create build-a --purpose 'build cache' --owner agent-a "
         "--lane lane-a --readme 'Disposable cache for one build.'\n"
-        "  agent-scratch list --format json\n"
+        "  agent-scratch list --json\n"
         "  agent-scratch renew build-a --ttl 3d\n"
         "  agent-scratch reap            # dry run\n"
         "  agent-scratch reap --apply\n\n"
@@ -66,16 +143,27 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}\ncommit {_build_commit('AGENT_SCRATCH_SOURCE_COMMIT')}",
                    help="show the version and exit")
-    p.add_argument("--userguide", action="store_true",
-                   help="print the complete embedded operator guide and exit")
-    sub = p.add_subparsers(dest="command")
+    p.add_argument("--json", action="store_true", dest="json_global",
+                   help="print the report as JSON on stdout and nothing else; "
+                   "a refusal prints an agent-scratch-error/v1 document there "
+                   "too, with the words on stderr (also spelled after the command)")
+    # The guide is a command. The flag stays as a hidden alias for a
+    # release cycle, because scripts may still spell it.
+    p.add_argument("--userguide", action="store_true", help=argparse.SUPPRESS)
+    sub = p.add_subparsers(dest="command", parser_class=_Parser)
+    if argv is not None:
+        p.json_argv = argv
 
     def fmt(parser: argparse.ArgumentParser) -> None:
-        parser.add_argument("--format", choices=("human", "json"), default="human",
-                            help="report format (default: human; json is stable)")
+        parser.add_argument("--json", action="store_true",
+                            help="print the report as JSON on stdout and nothing "
+                            "else; the JSON is the stable surface, and a refusal "
+                            "prints an agent-scratch-error/v1 document")
+        parser.add_argument("--format", choices=("human", "json"), default=None,
+                            help=argparse.SUPPRESS)
+        if argv is not None and isinstance(parser, _Parser):
+            parser.json_argv = argv
 
-    sub.add_parser("quickstart", help="print the one-screen introduction")
-    sub.add_parser("userguide", help="print the complete operator guide")
     init = sub.add_parser(
         "init", help="print the human install plan, or provision with --apply",
         description="Default prints the root-helper, sudoers, configuration, "
@@ -134,12 +222,19 @@ def build_parser() -> argparse.ArgumentParser:
                          help="human-only problem-entry release; needs --reason, "
                          "--yes, a terminal, the typed name, and the sudo password")
     release.add_argument("--reason", help="reason, required with --force")
+    release.add_argument("--dry-run", action="store_true",
+                         help="report what would be deleted; the default, spelled out")
     fmt(release)
 
     reap = sub.add_parser("reap", help="warn, defer, and delete expired (dry by default)")
     reap.add_argument("--apply", action="store_true",
                       help="send due warnings and delete due reservations")
+    reap.add_argument("--dry-run", action="store_true",
+                      help="report what would happen; the default, spelled out")
     fmt(reap)
+    for name, help_text in (("quickstart", "print the one-screen introduction"),
+                            ("userguide", "print the complete operator guide")):
+        sub.add_parser(name, help=help_text)
     return p
 
 
@@ -324,24 +419,68 @@ def _emit(value: object, fmt: str) -> None:
             print(row)
 
 
+def _json_wanted(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "json_global", False) or getattr(args, "json", False)
+                or getattr(args, "format", None) == "json")
+
+
+def _usage(args: argparse.Namespace, message: str) -> int:
+    """Refuse a line that contradicts itself, in the form it asked for."""
+    if _json_wanted(args):
+        _error_document(args.command, message, 2)
+    print(f"agent-scratch: {message}", file=sys.stderr)
+    return 2
+
+
 def _service() -> Service:
     config: Config = load_config()
     return Service(config, HelperBackend(config))
 
 
 def _human_gate(expected: str, action: str) -> None:
-    """Terminal plus typed text, before the passworded helper path."""
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    """Terminal plus typed text, before the passworded helper path.
+
+    The prompt goes to stderr, and stdin and stderr are the streams
+    that must be a terminal. Stdout carries the report alone, so a
+    gated ``--json`` run still answers one document and may redirect
+    it; ``input(prompt)`` would put the prompt in front of it.
+    """
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
         raise ScratchError(f"{action} is human-only: it needs a terminal")
-    if input(f"Type {expected} to {action}: ") != expected:
+    print(f"Type {expected} to {action}: ", end="", file=sys.stderr, flush=True)
+    try:
+        typed = input()
+    except EOFError:
+        raise ScratchError("typed text did not match; nothing was done") from None
+    if typed != expected:
         raise ScratchError("typed text did not match; nothing was done")
 
 
 def main(argv: Sequence[str] | None = None, service: Service | None = None,
          now: int | None = None) -> int:
     """Run the command line."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    words = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser(words)
+    args = parser.parse_args(words)
+    if args.userguide and args.command is not None:
+        # The alias used to win over the command after it, so
+        # ``--userguide reap --json`` printed the guide and reaped
+        # nothing. The guide is the whole line or it isn't asked for.
+        return _usage(args, "--userguide takes no command; "
+                      "run the guide or the command, not both")
+    if _json_wanted(args) and args.command not in _JSON_COMMANDS:
+        return _usage(args, "--json needs a command that answers a report "
+                      f"({', '.join(_JSON_COMMANDS)}); the guides are text")
+    if getattr(args, "format", None) == "human" and (
+            args.json_global or getattr(args, "json", False)):
+        return _usage(args, "--json and --format human contradict each other")
+    if getattr(args, "dry_run", False) and (getattr(args, "apply", False)
+                                            or getattr(args, "yes", False)
+                                            or getattr(args, "force", False)):
+        return _usage(args, "--dry-run contradicts --apply, --yes and --force")
+    if getattr(args, "print_install", False) and getattr(args, "apply", False):
+        return _usage(args, "--print-install and --apply contradict each other")
+    fmt = "json" if _json_wanted(args) else "human"
     if args.userguide or args.command == "userguide":
         sys.stdout.write((files("agent_scratch") / "USER_GUIDE.md").read_text(encoding="utf-8"))
         return 0
@@ -354,38 +493,49 @@ def main(argv: Sequence[str] | None = None, service: Service | None = None,
     moment = int(time.time()) if now is None else now
     try:
         if args.command == "init" and not args.apply:
-            print(install_plan(args.image, args.mount, _size(args.size),
-                               args.state_dir, args.coordinator, os.getuid(),
-                               python=args.python))
-            print("Nothing was installed or provisioned.")
+            plan = install_plan(args.image, args.mount, _size(args.size),
+                                args.state_dir, args.coordinator, os.getuid(),
+                                python=args.python)
+            if fmt == "json":
+                # The plan is text a human installs, so the document
+                # carries it whole rather than inventing fields for
+                # sudoers lines.
+                _emit({"schema": "agent-scratch-install-plan/v1", "plan": plan,
+                       "installed": False, "provisioned": False}, fmt)
+            else:
+                print(plan)
+                print("Nothing was installed or provisioned.")
             return 0
         svc = service or _service()
         if args.command == "init":
             _human_gate(str(svc.config.mount), "provision it")
-            _emit(svc.backend.init_image(), args.format)
+            _emit(svc.backend.init_image(), fmt)
         elif args.command == "create":
             _emit(svc.create(args.name, args.purpose, args.owner, args.lane,
                              args.readme, parse_ttl(args.ttl),
-                             parse_quota(args.quota), moment), args.format)
+                             parse_quota(args.quota), moment), fmt)
         elif args.command == "list":
-            _emit(svc.list_rows(moment), args.format)
+            _emit(svc.list_rows(moment), fmt)
         elif args.command == "renew":
             _emit(svc.renew(args.name, parse_ttl(args.ttl), args.reason, moment),
-                  args.format)
+                  fmt)
         elif args.command == "release":
             if args.force:
                 if not args.yes or not args.reason:
                     raise ScratchError("--force needs --yes and --reason")
                 _human_gate(args.name, "force-release it")
-                _emit(svc.force_release(args.name, args.reason, moment), args.format)
+                _emit(svc.force_release(args.name, args.reason, moment), fmt)
             else:
-                _emit(svc.release(args.name, moment, yes=args.yes), args.format)
+                _emit(svc.release(args.name, moment, yes=args.yes), fmt)
         elif args.command == "reap":
             rows, clean = svc.reap(moment, apply=args.apply)
-            _emit(rows, args.format)
+            _emit(rows, fmt)
+            # An unclean dry run is a report that exits 1 on its own
+            # terms, not a failure, so it never gets an error document.
             return 0 if clean else 1
         return 0
     except ScratchError as exc:
+        if fmt == "json":
+            _error_document(args.command, str(exc), 1)
         print(f"agent-scratch: {exc}", file=sys.stderr)
         return 1
-

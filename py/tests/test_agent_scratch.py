@@ -384,12 +384,12 @@ def test_cli_init_and_json(h: Harness, capsys: pytest.CaptureFixture[str]) -> No
 def test_force_release_tty_confirmation(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     (h.config.mount / "bad").mkdir()
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "wrong")
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda: "wrong")
     assert main(["release", "bad", "--force", "--yes", "--reason", "human"],
                 service=h.service, now=NOW) == 1
     assert (h.config.mount / "bad").exists()
-    monkeypatch.setattr("builtins.input", lambda _prompt: "bad")
+    monkeypatch.setattr("builtins.input", lambda: "bad")
     assert main(["release", "bad", "--force", "--yes", "--reason", "human"],
                 service=h.service, now=NOW) == 0
     assert not (h.config.mount / "bad").exists()
@@ -893,11 +893,11 @@ def test_cli_human_gates_plan_and_root_proof(
     assert main(["init", "--mount", "/etc/scratch"]) == 1
     assert main(["init", "--apply"], service=h.service, now=NOW) == 1
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _p: "wrong")
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda: "wrong")
     assert main(["init", "--apply"], service=h.service, now=NOW) == 1
     monkeypatch.setattr(h.backend, "init_image", lambda: {"fs_uuid": "x"})
-    monkeypatch.setattr("builtins.input", lambda _p: str(h.config.mount))
+    monkeypatch.setattr("builtins.input", lambda: str(h.config.mount))
     assert main(["init", "--apply"], service=h.service, now=NOW) == 0
     assert not hasattr(root_proof, "main")  # -m only, no entry point
     assert root_proof._main([]) == 0
@@ -1048,3 +1048,199 @@ def test_root_proof_writes_run_as_served_uid(
     root_proof._uid_btrfs(h.config, "subvolume", "create", "/x")
     assert seen[1][0][1:] == ["subvolume", "create", "/x"]
     assert seen[1][1]["user"] == 1000
+
+
+def test_cli_json_everywhere_and_hidden_aliases(
+        h: Harness, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """#3366 agent-scratch-cli: --json is the spelling, and it's honest.
+
+    The rows keep the shape --format json always printed, because the
+    reaper unit the install plan writes spells that form and the JSON
+    is the stable surface. What changes is that init stops accepting
+    the flag and printing prose, a refusal answers a document instead
+    of leaving a caller to parse stderr, and stdout carries that
+    document alone -- the human gate's prompt included.
+    """
+    from agent_scratch.cli import build_parser
+
+    help_text = build_parser().format_help()
+    for name in ("init", "create", "list", "renew", "release", "reap",
+                 "quickstart", "userguide", "--json", "/etc/agent-scratch"):
+        assert name in help_text
+    assert "--userguide" not in help_text and "--format" not in help_text
+    # --format lived on the subparsers, so their help is where it hides.
+    for name in ("init", "create", "list", "renew", "release", "reap",
+                 "quickstart", "userguide"):
+        with pytest.raises(SystemExit) as help_exit:
+            main([name, "--help"], service=h.service, now=NOW)
+        assert help_exit.value.code == 0
+        sub_help = capsys.readouterr().out
+        assert "--format" not in sub_help and "--userguide" not in sub_help, name
+    # Help and version aren't reports, and they stay text on purpose.
+    for argv in (["--json", "--help"], ["--json", "--version"]):
+        with pytest.raises(SystemExit) as text_exit:
+            main(argv)
+        assert text_exit.value.code == 0
+        assert capsys.readouterr().out.startswith(("usage:", "agent-scratch "))
+
+    # The install plan, which used to ignore the request entirely.
+    assert main(["init", "--print-install", "--json"]) == 0
+    captured = capsys.readouterr()
+    document = json.loads(captured.out)
+    assert document["schema"] == "agent-scratch-install-plan/v1"
+    assert document["installed"] is False and document["provisioned"] is False
+    assert "sudoers" in document["plan"] and captured.err == ""
+    assert main(["init", "--print-install"]) == 0
+    assert json.loads(captured.out)["plan"] in capsys.readouterr().out
+
+    create = ["create", "build-a", "--purpose", "c", "--owner", "agent-a",
+              "--lane", "lane-a", "--readme", "Cache.", "--quota", "64MiB"]
+    assert main([*create, "--json"], service=h.service, now=NOW) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["expires_at"] == NOW + 3 * DAY and "schema" not in row
+    # The exact key set, so a dropped or renamed field can't slip by.
+    row_keys = {"name", "status", "reason", "path", "work", "qgroup_bytes",
+                "purpose", "owner", "lane", "age_seconds", "created_at",
+                "expires_at", "expires", "seconds_left", "ttl_seconds",
+                "quota_bytes", "renewals", "uuid"}
+    assert set(row) == row_keys
+    for argv in (["list", "--json"], ["--json", "list"],
+                 ["list", "--format", "json"], ["list", "--format=json"],
+                 ["list", "--json", "--format", "json"]):
+        assert main(argv, service=h.service, now=NOW) == 0, argv
+        listed = json.loads(capsys.readouterr().out)
+        assert listed[0]["name"] == "build-a" and set(listed[0]) == row_keys
+    assert main(["renew", "build-a", "--ttl", "3d", "--json"],
+                service=h.service, now=NOW) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert set(row) == row_keys and row["renewals"] == 1
+
+    # A refusal is a document on stdout and the words on stderr.
+    assert main(["renew", "missing", "--json"], service=h.service, now=NOW) == 1
+    captured = capsys.readouterr()
+    error = json.loads(captured.out)
+    assert error["schema"] == "agent-scratch-error/v1"
+    assert error["command"] == "renew" and error["exit_code"] == 1
+    assert error["error"] in captured.err
+    assert main(["renew", "missing"], service=h.service, now=NOW) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "agent-scratch:" in captured.err
+
+    # An unclean dry run exits 1 on its own terms; the rows are the answer.
+    assert main(["reap", "--dry-run", "--json"], service=h.service,
+                now=NOW + 3 * DAY) == 1
+    rows = json.loads(capsys.readouterr().out)
+    assert isinstance(rows, list) and len(rows) == 1
+    assert set(rows[0]) == row_keys | {"action"}
+    assert rows[0]["action"] == "deferred"
+    assert main(["release", "build-a", "--dry-run", "--json"],
+                service=h.service, now=NOW) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert set(row) == row_keys | {"action"} and row["action"] == "would_release"
+    assert (h.config.mount / "build-a").exists()
+
+    # Lines that contradict themselves refuse before touching anything.
+    # The guide alias is one of them: it used to win over the command
+    # after it, so ``--userguide reap --json`` printed the guide at
+    # exit 0 and reaped nothing.
+    for argv, service, command in (
+            (["reap", "--dry-run", "--apply", "--json"], h.service, "reap"),
+            (["release", "build-a", "--dry-run", "--yes", "--json"],
+             h.service, "release"),
+            (["release", "build-a", "--dry-run", "--force", "--json"],
+             h.service, "release"),
+            (["list", "--json", "--format", "human"], h.service, "list"),
+            (["--json", "list", "--format", "human"], h.service, "list"),
+            (["init", "--print-install", "--apply", "--json"], h.service, "init"),
+            (["--json", "quickstart"], None, "quickstart"),
+            (["--json", "--userguide", "list"], h.service, "list"),
+            (["--userguide", "list", "--json"], h.service, "list"),
+            (["--userguide", "reap", "--json"], h.service, "reap"),
+            (["--json", "--userguide"], None, None),
+            (["--json"], None, None)):
+        assert main(argv, service=service, now=NOW) == 2, argv
+        error = json.loads(capsys.readouterr().out)
+        assert error["schema"] == "agent-scratch-error/v1"
+        assert error["exit_code"] == 2 and error["command"] == command, argv
+    for argv in (["--userguide", "quickstart"], ["--userguide", "reap"],
+                 ["init", "--print-install", "--apply"]):
+        assert main(argv, service=h.service, now=NOW) == 2, argv
+        assert capsys.readouterr().out == ""
+    assert (h.config.mount / "build-a").exists()
+
+    # Argparse raises some usage errors itself, in subparsers included.
+    for argv, command in ((["list", "--json", "--nonsense"], "list"),
+                          (["--json", "nonsense"], None),
+                          (["--json", "nonsense", "list"], None),
+                          (["create", "--format", "json"], "create"),
+                          (["list", "--format=json", "--nonsense"], "list"),
+                          (["--format", "json", "list"], "list"),
+                          (["list", "--format", "human", "--format", "json",
+                            "--nonsense"], "list")):
+        with pytest.raises(SystemExit) as exit_info:
+            main(argv, service=h.service, now=NOW)
+        assert exit_info.value.code == 2
+        error = json.loads(capsys.readouterr().out)
+        assert error["exit_code"] == 2 and error["command"] == command, argv
+    # Plain lines stay plain, including a value after -- and a
+    # repeated --format whose last word was human.
+    for argv in (["list", "--nonsense"], ["list", "--", "--json"],
+                 ["list", "--format", "json", "--format", "human",
+                  "--nonsense"]):
+        with pytest.raises(SystemExit):
+            main(argv, service=h.service, now=NOW)
+        assert capsys.readouterr().out == "", argv
+
+    # The gated reports answer JSON too. The real input() reads a
+    # terminal stdin while stdout isn't one, which is the redirect a
+    # script wants; input(prompt) would put the prompt on stdout, in
+    # front of the document, and every parse here would fail.
+    import io
+
+    class Tty(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def typed(text: str) -> None:
+        monkeypatch.setattr(sys, "stdin", Tty(text))
+
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    monkeypatch.setattr(h.backend, "init_image", lambda: {"fs_uuid": "x"})
+    typed(f"{h.config.mount}\n")
+    assert main(["init", "--apply", "--json"], service=h.service, now=NOW) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"fs_uuid": "x"}
+    assert f"Type {h.config.mount} to provision it: " in captured.err
+
+    (h.config.mount / "bad").mkdir()
+    force = ["release", "bad", "--force", "--yes", "--reason", "human",
+             "--json"]
+    for answer in ("wrong\n", ""):  # a mismatch, then end of input
+        typed(answer)
+        assert main(force, service=h.service, now=NOW) == 1
+        captured = capsys.readouterr()
+        error = json.loads(captured.out)
+        assert error["command"] == "release" and error["exit_code"] == 1
+        assert "Type bad to force-release it: " in captured.err
+        assert (h.config.mount / "bad").exists()
+    typed("bad\n")
+    assert main(force, service=h.service, now=NOW) == 0
+    captured = capsys.readouterr()
+    row = json.loads(captured.out)
+    assert set(row) == {"name", "action", "status"}
+    assert row["name"] == "bad" and row["action"] == "force_released"
+    assert "Type bad to force-release it: " in captured.err
+    assert not (h.config.mount / "bad").exists()
+
+    assert main(["release", "build-a", "--yes", "--json"],
+                service=h.service, now=NOW) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert set(row) == {"name", "action", "uuid"} and row["action"] == "released"
+
+    # The hidden spellings still work for scripts that carry them.
+    assert main(["--userguide"]) == 0
+    guide = capsys.readouterr().out
+    assert main(["userguide"]) == 0
+    assert capsys.readouterr().out == guide
