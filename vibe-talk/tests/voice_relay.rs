@@ -14,6 +14,8 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use vibe_talk::testing::{READ_TOKEN, WRITE_TOKEN};
 
+use crate::held_port::HeldClosedPort;
+
 const VOICE_TOKEN: &str = "test-voice-token-00000000000";
 
 /// A bridge that reports each connection's request path and query, announces the session, and
@@ -304,11 +306,11 @@ async fn the_voice_token_opens_no_other_route() {
 
 #[tokio::test]
 async fn a_bridge_that_is_down_is_a_502_not_a_socket_that_drops() {
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("binds");
-    let upstream = format!("ws://{}/ws", closed.local_addr().expect("address"));
-    drop(closed);
+    // Held, not dropped (`#3410 voice-relay-held-port`): a dropped port goes back to the
+    // kernel, and a fake bridge in a neighbouring test can be given it before this server
+    // dials. That relayed happily and opened the socket this case says can't open.
+    let closed = HeldClosedPort::new();
+    let upstream = format!("ws://{}/ws", closed.address());
     let base = server(&upstream).await;
     refused_with(
         open(&ws(&base, "/api/v1/voice-socket"), Some(VOICE_TOKEN)).await,

@@ -15,6 +15,8 @@ use tower::ServiceExt as _;
 use vibe_talk::http::router;
 use vibe_talk::testing::{READ_TOKEN, WRITE_TOKEN};
 
+use crate::held_port::HeldClosedPort;
+
 async fn call(
     router: &axum::Router,
     uri: &str,
@@ -346,11 +348,10 @@ async fn pair_link_takes_base_url_and_refuses_without_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pair_link_says_when_the_server_is_not_running() {
-    // A port nothing listens on: bind one, note it, and let it go.
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("address");
+    // A port nothing listens on, held while the real binary is pointed at it. Letting it go
+    // first would let a neighbouring test's listener take it and answer the binary.
+    let closed = HeldClosedPort::new();
+    let address = closed.address();
     let config = config_file("down", address, Some("https://vibe.example"));
     let (status, stdout, stderr) =
         pair_link(vec!["--config".into(), config.display().to_string()]).await;
