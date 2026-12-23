@@ -770,6 +770,7 @@ export function createKeyboardComposition<
     paneColumn: (pane) => paneColumn(pane),
     paneRows: (pane) => paneRows(pane),
     selectRow: (pane, row) => selectRow(pane, row),
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
   });
   const { composeFromKeyboard, writeFromKeyboard, newestFromComposer } = writeKeys;
 

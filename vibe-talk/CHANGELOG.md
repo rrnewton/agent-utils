@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.5 — 2026-12-22
+
+Going to write while a reload's server answer is still coming now keeps you in the message box. Pressing m, or Ctrl+S, wasn't counted as you moving the list, and neither was typing in the box afterwards, so the answer could carry the box — draft and all — back up to the place you'd been reading. Writing now counts in the list the box stands in, the cards included when Main's box is among them, and ↑ from the empty box counts too (#2373).
+
 ## 0.13.4 — 2026-12-22
 
 Moving through the list from the keyboard while a reload's server answer is still coming now keeps the row you chose. The keys themselves — n and the Shift+arrows, j and k, and the move after marking Done with e — weren't counted as you moving the list, so the answer could put your saved place back over them, just as it could over a tap on Newest. Those keys count where they move the list now, as does the right column's own Newest chip (#2373).

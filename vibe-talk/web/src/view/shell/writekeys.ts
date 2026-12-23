@@ -6,7 +6,13 @@
 
 import { focusMinimally, nodeWithin, shownNode } from "../dom/index.ts";
 
-export interface WriteKeysDependencies<Pane, Column> {
+/** A list these keys can move, as far as they read it. */
+export interface WritePane {
+  /** The list's scroller. */
+  scroller(): HTMLElement;
+}
+
+export interface WriteKeysDependencies<Pane extends WritePane, Column> {
   /** An element of the page by id, in the column the code is working in. */
   byId(id: string): HTMLElement;
   /** An element of the left column by id, whichever column the code is working in. */
@@ -52,6 +58,8 @@ export interface WriteKeysDependencies<Pane, Column> {
   paneRows(pane: Pane): HTMLElement[];
   /** Select `row` of `pane`, brought into view. */
   selectRow(pane: Pane, row: HTMLElement): void;
+  /** Stamp a deliberate jump as the reader's input on `area` (`#2373`): no hand listener sees m or the chords that reach it, whose reveal is the page's own echo, or ↑ typed in the box. Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
 }
 
 /** The keys. Each returns whether it did anything, as a binding of the keymap does. */
@@ -103,7 +111,7 @@ export interface WriteKeys {
   newestFromComposer(target: HTMLElement | null | undefined): boolean;
 }
 
-export function createWriteKeys<Pane, Column>(deps: WriteKeysDependencies<Pane, Column>): WriteKeys {
+export function createWriteKeys<Pane extends WritePane, Column>(deps: WriteKeysDependencies<Pane, Column>): WriteKeys {
   function composeFromKeyboard(): boolean {
     // `#410 inline-reply-editor`. A reply open anywhere is the one box drawn: it is where writing goes,
     // from either column.
@@ -122,6 +130,15 @@ export function createWriteKeys<Pane, Column>(deps: WriteKeysDependencies<Pane, 
     if (!deps.channelOnScreen() || deps.behindThreadList(box)) return false;
     if (!shownNode(box)) return deps.inSide() ? deps.inColumn(deps.mainColumn(), composeFromKeyboard) : false;
     // The box is at the foot of the list, and writing in it is going there: as far as shows it.
+    // `#2373`: that reveal is the scroll owner's own write and typing afterwards is in a text
+    // field, so nothing else counts the reader as having moved. The stamp names the list the box
+    // actually stands in rather than assuming the channel's: Main channel among the cards moves
+    // Main's box to the foot of the cards (`placeMainCard`), and a Threads place asks that scroller.
+    if (deps.noteReaderJump) {
+      const area = [deps.channelPane(), deps.sidePane()].map((pane) => pane.scroller())
+        .find((one) => nodeWithin(one, box));
+      if (area) deps.noteReaderJump(area);
+    }
     focusMinimally(box);
     return true;
   }
@@ -157,6 +174,9 @@ export function createWriteKeys<Pane, Column>(deps: WriteKeysDependencies<Pane, 
       const pane = deps.inSide() ? deps.sidePane() : deps.channelPane();
       const rows = deps.paneRows(pane);
       if (rows.length === 0) return false;
+      // `#2373`: a key typed in a field, which the hand watch refuses, so a keeper holding a mark
+      // from while the reader sat in the box must not restore over this choice.
+      if (deps.noteReaderJump) deps.noteReaderJump(pane.scroller());
       deps.selectRow(pane, rows[rows.length - 1] as HTMLElement);
       return true;
     },

@@ -1040,6 +1040,106 @@ test("`#2373 reload-place-hot-load-drift`: n, the Shift+arrows, j and k stamp th
   }
 });
 
+test("`#2373 reload-place-hot-load-drift`: going to write stamps the list the box stands in, and ↑ from the empty box stamps its pane", () => {
+  // m and the Ctrl+S and Ctrl+Enter chords reveal the box through the scroll
+  // owner's own write, so the hand watch sees only the page's echo, and
+  // typing afterwards is in a text field it refuses. Without a stamp in the
+  // act itself, a slow client-config answer carries the focused box, draft
+  // and all, back up to the saved place. The box isn't always in the
+  // channel's list either: Main channel among the cards moves it to the foot
+  // of the cards (`placeMainCard`), whose scroller a Threads place asks.
+  const { createWriteKeys } = VIEW_SHELL;
+  const log = [];
+  const node = (id, parentNode = null) => ({ id, nodeType: 1, hidden: false, parentNode, value: "",
+    focus: (options) => log.push(`focus ${id}${options && options.preventScroll ? " quietly" : ""}`),
+    scrollIntoView: () => log.push(`reveal ${id}`) });
+  const scroll = node("scroll-area");
+  const cards = node("side-scroll");
+  const box = node("channel-compose-text", scroll);
+  const sideBox = node("side-compose-text", cards);
+  const nodes = { "channel-compose-text": box, "reply-text": node("reply-text"),
+    "compose-text": node("compose-text"), "side-tools": node("side-tools"), "scroll-tools": node("scroll-tools") };
+  const channelPane = { name: "channel pane", scroller: () => scroll };
+  const sidePane = { name: "side pane", scroller: () => cards };
+  const state = { threadList: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
+  const keys = createWriteKeys({
+    byId: (id) => (state.side && id === "channel-compose-text" ? sideBox : nodes[id]),
+    leftById: (id) => nodes[id],
+    screen: () => "main",
+    view: () => "discord",
+    closeSettings: () => log.push("close settings"),
+    replyOnScreen: () => false,
+    channelOnScreen: () => true,
+    threadListOnScreen: () => state.threadList,
+    threadListBack: () => { log.push("thread list back"); state.threadList = false; },
+    mainRowsOnScreen: () => state.mainRows,
+    behindThreadList: () => state.behind,
+    inColumnGone: () => false,
+    isComposer: (held) => Boolean(held && /compose-text$/.test(held.id)),
+    inSide: () => state.side,
+    activeColumn: () => (state.side ? "side" : "main"),
+    mainColumn: () => "main",
+    inColumn: (column, act) => { log.push(`in ${column}`); const was = state.side; state.side = column === "side"; try { return act(); } finally { state.side = was; } },
+    channelPane: () => channelPane,
+    sidePane: () => sidePane,
+    paneFor: () => null,
+    paneColumn: (pane) => (pane === sidePane ? "side" : "main"),
+    paneRows: (pane) => state.rows.map((id) => `${pane.name} ${id}`),
+    selectRow: (_pane, row) => log.push(`select ${row}`),
+    noteReaderJump: (area) => log.push(`jump ${area.id}`),
+  });
+  const was = globalThis.document;
+  const run = (act) => { log.length = 0; return [act(), ...log]; };
+  globalThis.document = { activeElement: null };
+  try {
+    assert.deepStrictEqual(run(() => keys.composeFromKeyboard()),
+      [true, "jump scroll-area", "focus channel-compose-text quietly", "reveal channel-compose-text"],
+      "m went to the box without stamping the channel's list before the reveal");
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()),
+      [true, "in main", "jump scroll-area", "focus channel-compose-text quietly", "reveal channel-compose-text"],
+      "the chord's way into the same act moved the list unstamped");
+    globalThis.document.activeElement = box;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true],
+      "Ctrl+S already in the box stamped a move it did not make");
+    globalThis.document.activeElement = null;
+    // Main's box at the foot of the cards, where a Threads place stands: the
+    // cards' scroller takes the stamp, not the channel's behind them, and
+    // the thread list isn't left for a box it already holds.
+    box.parentNode = cards;
+    state.threadList = true;
+    state.mainRows = true;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()),
+      [true, "in main", "jump side-scroll", "focus channel-compose-text quietly", "reveal channel-compose-text"],
+      "writing among the cards stamped the channel's list instead of the cards'");
+    box.parentNode = scroll;
+    state.threadList = false;
+    state.mainRows = false;
+    box.hidden = true;
+    assert.deepStrictEqual(run(() => keys.composeFromKeyboard()), [false],
+      "a box that wasn't shown stamped a move that moved nothing");
+    box.hidden = false;
+    // ↑ in the empty box: a key typed in a field, so the hand watch refuses
+    // it, and a keeper that took its mark while the reader sat here could
+    // restore over the newest message they chose.
+    assert.deepStrictEqual(run(() => keys.newestFromComposer(box)), [true, "jump scroll-area", "select channel pane r2"],
+      "↑ chose the newest message without stamping its list first");
+    state.side = true;
+    assert.deepStrictEqual(run(() => keys.newestFromComposer(sideBox)), [true, "jump side-scroll", "select side pane r2"],
+      "↑ in the right column's box did not stamp that column's list");
+    assert.deepStrictEqual(run(() => keys.composeFromKeyboard()),
+      [true, "jump side-scroll", "focus side-compose-text quietly", "reveal side-compose-text"],
+      "m in the right column did not stamp its list");
+    state.side = false;
+    box.value = "words";
+    assert.deepStrictEqual(run(() => keys.newestFromComposer(box)), [false], "↑ in a box with words stamped a move");
+    box.value = "";
+    state.rows = [];
+    assert.deepStrictEqual(run(() => keys.newestFromComposer(box)), [false], "↑ over an empty list stamped a move");
+  } finally {
+    globalThis.document = was;
+  }
+});
+
 test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape keys act by the screen that is up, and Escape takes the first that applies", () => {
   const { createScreenKeys } = VIEW_SHELL;
   const log = [];
