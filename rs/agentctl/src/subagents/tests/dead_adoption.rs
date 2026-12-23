@@ -1523,6 +1523,12 @@ fn dead_native_retirement_same_boot_relay_identity_refuses() {
     record.custom_process_identity = record.harness_identity.clone();
     fixture.manager().save(&record).unwrap();
     let record = fixture.manager().load("worker").unwrap();
+    // The fake defaults to an idle shell, which the #744 leg would take
+    // before this one; in production a missing pane errors that probe.
+    fixture
+        .client
+        .custom_at_idle_shell
+        .store(false, Ordering::Relaxed);
     let error = fixture
         .manager()
         .stop_with_options("worker", native_options(&fixture, &record))
@@ -1532,6 +1538,83 @@ fn dead_native_retirement_same_boot_relay_identity_refuses() {
         .root
         .join("registry/agents/worker/agent.json")
         .exists());
+}
+
+#[test]
+fn dead_native_retirement_same_boot_custom_pane_archives() {
+    // The other half of the leg's coverage: a herdr-pane identity comes
+    // from custom_process_identity, which pins the harness the pane
+    // launched, not from the harness anchor.
+    let _procs = super::pretend_processes(Vec::new());
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness: "muse".to_owned(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let mut record = fixture.manager().load("worker").unwrap();
+    assert_eq!(record.adapter, "herdr-pane");
+    let pane = record.pane_id.clone().unwrap();
+    record
+        .custom_process_identity
+        .as_mut()
+        .unwrap()
+        .boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_owned();
+    let identity = record.custom_process_identity.clone().unwrap();
+    record.session_agent = Some("muse".to_owned());
+    record.session_value = Some("custom-pane-session".to_owned());
+    record.native_session = Some(NativeSession::new(
+        "muse",
+        "custom-pane-session",
+        "observed",
+    ));
+    fixture.manager().save(&record).unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    fixture
+        .client
+        .custom_processes
+        .lock()
+        .unwrap()
+        .insert(pane.clone(), identity);
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(pane.clone());
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|item| item.pane_id != pane);
+    fixture
+        .client
+        .herdr_closed
+        .lock()
+        .unwrap()
+        .insert(pane);
+    fixture
+        .client
+        .custom_at_idle_shell
+        .store(false, Ordering::Relaxed);
+    let result = fixture
+        .manager()
+        .stop_with_options("worker", native_options(&fixture, &record))
+        .unwrap();
+    assert_eq!(result["retired_dead_native"], true);
+    assert_eq!(result["pane_closed"], false);
+    assert!(!fixture.root.join("registry/agents/worker").exists());
 }
 
 fn previous_boot_restored_entry(fixture: &Fixture) -> AgentRecord {

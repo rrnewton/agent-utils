@@ -349,6 +349,10 @@ def test_resume_records_an_unrecorded_bind_before_it_publishes(
     assert not world.journal.exists()
     assert (world.slot / ".git").exists()
     assert set(worktreesimage.load_bind_records(world.control)) == {"slot01"}
+    # The consequence the bind record exists for: publication sees the
+    # slot in the image and takes the Git worktree lock.
+    listed = git(world.repository, "worktree", "list", "--porcelain").stdout
+    assert "locked" in listed
 
 
 def test_resume_refuses_an_empty_mount_it_cannot_prove_its_own(
