@@ -10587,6 +10587,54 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
     Ok(tabs_dry_run_with(client, registry, config, host, socket, seams)?.listing)
 }
 
+/// The moves a pass takes to reach `desired`, in the order it takes
+/// them. The pass reconciles order before the planner runs, so a dry
+/// run that names only planner actions hides every move.
+pub(crate) fn order_moves(shown: &[String], desired: &[String]) -> Vec<String> {
+    let mut current = shown.to_vec();
+    let mut moves = Vec::new();
+    for (index, tab) in desired.iter().enumerate() {
+        if current.get(index) == Some(tab) {
+            continue;
+        }
+        if let Some(from) = current.iter().position(|candidate| candidate == tab) {
+            moves.push(format!(
+                "MoveTab {{ tab_id: {tab:?}, from: {from}, to: {index} }}"
+            ));
+            current.remove(from);
+            current.insert(index.min(current.len()), tab.clone());
+        }
+    }
+    moves
+}
+
+/// Plan order moves from fresh reads, or name why they're unproven.
+pub(crate) fn planned_order_moves(
+    order: std::result::Result<Vec<String>, String>,
+    labels: impl FnOnce() -> std::result::Result<BTreeMap<String, String>, String>,
+    rank: impl FnOnce(&[String], &BTreeMap<String, String>) -> Vec<(String, crate::tab_order::OrderKey)>,
+) -> (Vec<String>, Option<String>) {
+    let fresh = match order {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            return (
+                Vec::new(),
+                Some(format!("shown tab order unreadable: {error}")),
+            )
+        }
+    };
+    match labels() {
+        Err(error) => (Vec::new(), Some(format!("tab listing unreadable: {error}"))),
+        Ok(labels) => {
+            let entries = rank(&fresh, &labels);
+            (
+                order_moves(&fresh, &crate::tab_order::canonical_tabs(&entries)),
+                None,
+            )
+        }
+    }
+}
+
 /// One listing dry run's facts (#2878): the printed listing plus the
 /// census facts behind it, so `tabs enable` can gate on the proposed
 /// closes and `tabs check` can judge the same facts the listing showed.
@@ -10740,6 +10788,25 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
     );
     let shown: Vec<String> = order_tabs.iter().map(|(_, tab)| tab.clone()).collect();
     let ranked = census_ranked_entries(&census, &manager, config, &shown);
+    // The pass re-reads the socket order and labels after its census,
+    // so the dry run does the same. Census inputs would rank tabs on
+    // labels nobody read and miss anything that drifted meanwhile.
+    let (order_moves, order_unproven) = match (census.evidence.own_workspace.as_deref(), socket) {
+        (Some(own), Some(socket)) => planned_order_moves(
+            crate::tab_order::list_tabs(socket, own),
+            || client.tab_labels(own).map_err(|e| e.to_string()),
+            |fresh, labels| {
+                let keys = census_order_keys(&census, &manager, config);
+                let (claimed, viewer_tabs) = claimed_and_viewer_tabs(&census, &keys, Some(own));
+                ranked_entries(fresh, &claimed, &viewer_tabs, labels, &keys)
+            },
+        ),
+        (Some(_), None) => (
+            Vec::new(),
+            Some("no guarded Herdr socket for this Herdr binary".to_owned()),
+        ),
+        _ => (Vec::new(), None),
+    };
     let mut proposed = would_do.clone();
     proposed.extend(preview.iter().cloned());
     // #2733: pane-missing rows only on Herdr's own proof the pane is
@@ -10789,8 +10856,9 @@ pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
             "designated_coordinator": row.designated_coordinator,
             "note": if row.designated_coordinator { json!("revive with restore") } else { Value::Null },
         })).collect::<Vec<_>>(),
-        "would_do": would_do.iter().map(|action| format!("{action:?}")).collect::<Vec<_>>(),
+        "would_do": order_moves.iter().cloned().chain(would_do.iter().map(|action| format!("{action:?}"))).collect::<Vec<_>>(),
         "preview_after_grace": preview.iter().map(|action| format!("{action:?}")).collect::<Vec<_>>(),
+        "tab_order_unproven": order_unproven,
         "outside_findings": outside.iter().map(|duplicate| json!({
             "workspace_id": duplicate.workspace_id, "tab_id": duplicate.tab_id,
             "pane_id": duplicate.pane_id, "duplicate_of": duplicate.agent,
@@ -13362,6 +13430,44 @@ mod tests {
         assert_eq!(row["grace_assumed"], false);
         assert_eq!(row["grace_remaining_seconds"], Value::Null);
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_dry_run_names_the_order_moves_a_pass_takes() {
+        let shown: Vec<String> = ["w1:t3", "w1:t1", "w1:t2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let desired: Vec<String> = ["w1:t1", "w1:t2", "w1:t3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let moves = order_moves(&shown, &desired);
+        assert_eq!(
+            moves,
+            vec![
+                "MoveTab { tab_id: \"w1:t1\", from: 1, to: 0 }".to_owned(),
+                "MoveTab { tab_id: \"w1:t2\", from: 2, to: 1 }".to_owned(),
+            ]
+        );
+        assert!(order_moves(&desired, &desired).is_empty());
+    }
+
+    #[test]
+    fn unreadable_labels_prove_no_moves() {
+        let (moves, why) = planned_order_moves(
+            Ok(vec!["w1:t2".into(), "w1:t1".into()]),
+            || Err("gone".into()),
+            |_, _| panic!("labels weren't read, so nothing may rank"),
+        );
+        assert!(moves.is_empty());
+        assert!(why.unwrap().contains("tab listing unreadable"));
+        let (moves, why) = planned_order_moves(
+            Err("gone".into()),
+            || panic!("order wasn't read"),
+            |_, _| panic!(),
+        );
+        assert!(moves.is_empty() && why.is_some());
     }
 
     #[test]

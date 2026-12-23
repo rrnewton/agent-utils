@@ -2537,6 +2537,14 @@ fn tabs_enable_resolved<A: ManagedApi + ?Sized>(
     finish_enable(registry, host, options, dry, facts, verdict)
 }
 
+fn install_error(timer: bool, error: &str) -> String {
+    if timer || !error.contains("different contents") {
+        format!("installing the units failed: {error}")
+    } else {
+        format!("installing the units failed: {error}. --force would replace every differing unit and drop hand-added lines such as a host pin; agentctl tabs enable --timer installs only the hygiene timer pair and switches the runner")
+    }
+}
+
 fn finish_enable(
     registry: &Path,
     host: &dyn Host,
@@ -2673,7 +2681,7 @@ fn finish_enable(
                 document: json!({
                     "schema": ENABLE_SCHEMA,
                     "enabled": false,
-                    "error": format!("installing the units failed: {error}"),
+                    "error": install_error(options.timer, &error.to_string()),
                     "dry_run": dry.listing,
                     "unit": desired_unit,
                     "runner": runner_name,
@@ -2909,6 +2917,7 @@ mod tests {
         tab_infos: BTreeMap<String, crate::client::TabInfo>,
         missing_panes: BTreeSet<String>,
         panes_error: bool,
+        labels_error: bool,
         writes: Mutex<Vec<String>>,
     }
 
@@ -2923,6 +2932,7 @@ mod tests {
                 tab_infos: BTreeMap::new(),
                 missing_panes: BTreeSet::new(),
                 panes_error: false,
+                labels_error: false,
                 writes: Mutex::new(Vec::new()),
             }
         }
@@ -3090,6 +3100,9 @@ mod tests {
             Ok(self.missing_panes.contains(pane))
         }
         fn tab_labels(&self, workspace: &str) -> crate::error::Result<BTreeMap<String, String>> {
+            if self.labels_error {
+                return Err(crate::error::AdapterError::unavailable("listing gone"));
+            }
             Ok(if workspace == "w1" {
                 self.labels.clone()
             } else {
@@ -3436,11 +3449,16 @@ mod tests {
 
     /// A fake Herdr socket answering `tab.list` with `order`.
     fn fake_socket(root: &Path, order: Vec<String>) -> PathBuf {
+        fake_socket_orders(root, vec![order])
+    }
+
+    fn fake_socket_orders(root: &Path, orders: Vec<Vec<String>>) -> PathBuf {
         use std::io::{BufRead, BufReader, Write as _};
         let path = root.join("herdr.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            for (served, stream) in listener.incoming().enumerate() {
+                let order = orders[served.min(orders.len() - 1)].clone();
                 let Ok(mut stream) = stream else { return };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -4679,6 +4697,15 @@ mod tests {
     }
 
     #[test]
+    fn a_keeper_refusal_names_the_timer_route() {
+        let keeper = install_error(false, "these files exist with different contents");
+        assert!(keeper.contains("--timer"), "{keeper}");
+        assert!(keeper.contains("host pin"), "{keeper}");
+        assert!(!install_error(true, "x").contains("--timer installs"));
+        assert!(!install_error(false, "permission denied").contains("--timer"));
+    }
+
+    #[test]
     fn enable_recheck_refusal_through_finish_enable_changes_nothing() {
         // The re-check gate driven through enable's finishing path
         // (#2878 S5): a planner proposal its own re-checks refuse
@@ -5547,6 +5574,82 @@ mod tests {
                 listing[key]
             );
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_listing_moves_from_fresh_inputs_and_names_unproven_order() {
+        let (root, registry, client) = clean_fixture("fresh-order");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        // Census sees canonical order; the fresh read is reversed, so
+        // only fresh inputs can produce this move.
+        let socket = fake_socket_orders(
+            &root,
+            vec![
+                vec!["w1:t1".into(), "w1:t2".into()],
+                vec!["w1:t2".into(), "w1:t1".into()],
+            ],
+        );
+        let listing = crate::restore::tabs_listing(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+        )
+        .unwrap();
+        assert!(
+            listing["would_do"].to_string().contains("MoveTab"),
+            "{listing}"
+        );
+        assert_eq!(listing["tab_order_unproven"], Value::Null);
+        // One unreadable record doesn't suppress the moves a pass
+        // would still take.
+        let broken = registry.join("agents/broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(broken.join("agent.json"), "{not json").unwrap();
+        fs::set_permissions(broken.join("agent.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        let listing = crate::restore::tabs_listing(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+        )
+        .unwrap();
+        assert_eq!(listing["census_complete"], false, "{listing}");
+        assert!(
+            listing["would_do"].to_string().contains("MoveTab"),
+            "{listing}"
+        );
+        let listing =
+            crate::restore::tabs_listing(&client, &registry, &config(&registry), &host, None)
+                .unwrap();
+        assert!(listing["tab_order_unproven"]
+            .as_str()
+            .unwrap()
+            .contains("no guarded"));
+        let mut broken = client;
+        broken.labels_error = true;
+        std::fs::create_dir_all(root.join("second")).unwrap();
+        let socket = fake_socket(&root.join("second"), vec!["w1:t2".into(), "w1:t1".into()]);
+        let listing = crate::restore::tabs_listing(
+            &broken,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+        )
+        .unwrap();
+        assert!(
+            !listing["would_do"].to_string().contains("MoveTab"),
+            "{listing}"
+        );
+        assert!(listing["tab_order_unproven"]
+            .as_str()
+            .unwrap()
+            .contains("tab listing unreadable"));
         let _ = fs::remove_dir_all(root);
     }
 

@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.6] - 2026-12-22
+
+### Fixed
+
+- A tabs dry run names the order moves a pass takes, because the pass reconciles order before the planner and the listing used to report only planner actions. Enabling through the keeper now names the timer route too, since forcing it would drop hand-added unit lines.
+
 ## [0.49.5] - 2026-12-21
 
 ### Fixed
