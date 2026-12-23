@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.17.5 — 2026-12-23
+
+A deliberate scroll in the frontier row restores against the painted row, so a place near the end isn't clamped by a width that only exists before the current title lands. (#3397 frontier-top-row)
+
 ## 0.17.4 — 2026-12-23
 
 A capped jump takes its strip and chrome with it, Pause and Stop included, since the flags that held them up were the pretence of a rebuild. (#3397 frontier-top-row)
