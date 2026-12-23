@@ -757,6 +757,19 @@
 #doc-body li {
   margin: 0.25em 0;
 }
+/* A list's first item carries no top margin of its own, as the body's
+   first child doesn't above. That margin only ever collapsed through
+   the list into the room around it, so nothing moves where a document
+   simply stands; what it did do was join in a second time when the
+   scroll owner padded the list to hold an item at the head (`#3400`,
+   its head room), because the padding stops the collapse and the
+   correction had already counted the margin. Clearing a bookmark
+   before the first item dropped that item 4px. A line standing before
+   the item makes it no longer the first child, so the gap under the
+   line is still the item's own. */
+#doc-body li:first-child {
+  margin-top: 0;
+}
 #doc-body li > ul,
 #doc-body li > ol {
   margin: 0.25em 0;

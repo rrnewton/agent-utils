@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.18.1 — 2026-12-23
+
+Clearing a bookmark before a list's first item no longer drops that item a few pixels. The item's top margin only ever collapsed through the list, so the room the reader adds to hold the item at the head was counting it a second time; the first item carries no top margin now, and a document standing still doesn't move at all. (#3400 document-bookmarks)
+
 ## 0.18.0 — 2026-12-23
 
 A document can carry a bookmark now, the channel's blue line inside the reader. The bottom bar's icon beside the hamburger puts it at the first chunk that starts on the screen, not one that started above the fold and runs through it. While a document reads, the same press stands in the strip where Auto was — Autoplay sweeps unread messages and a document read never asked it anything — and it bookmarks just before the highlighted chunk, playing or held. One line per document rides the synced per-document state beside the star, so your phone and desktop agree, and it follows its paragraph where a changed copy moved it rather than staying on whatever paragraph took its number. (#3400 document-bookmarks)
