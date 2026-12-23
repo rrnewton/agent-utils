@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.19.0 — 2026-12-23
+
+The chat bridge's own warnings count as read the moment they arrive, so Fold read folds them away and autoplay never reads one aloud in either direction. Each warning stays visible in its thread, dimmed, and "Not noise" brings one back. The server holds a built-in library of the bridge's warning families and requires the bridge's account as well as the exact shape, which is what keeps a real reply posted under a warning line, an approval request waiting for an answer, and anybody quoting a warning unread. Nothing is recorded per message, so a held-messages alarm stays read after its resolved line lands under it and an edit out of the shape brings a message back. (#3401 bridge-warnings-auto-read)
+
 ## 0.18.4 — 2026-12-23
 
 Each pane keeps rooms of its own now, so a channel filter change that needs room for the row it places no longer spends a parked document's place in the same breath, and the other column can't evict this one's room either. A hidden room also stops counting at the shown view's foot: parking a short document won't stop the channel following its newest line through ordinary chrome changes, and room left past another view's foot won't make the view you're looking at read nearer its own. (#3400 document-bookmarks)

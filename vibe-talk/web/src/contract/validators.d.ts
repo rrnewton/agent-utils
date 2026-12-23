@@ -2022,7 +2022,10 @@ export interface Message {
    */
   manual_labels?: string[];
   /**
-   * Whether the owner's noise rules call this message read already. `#196 auto-read-noise`.
+   * Whether this message counts as read already: the owner's noise rules
+   * (`#196 auto-read-noise`), or the chat bridge's own warnings
+   * (`#3401 bridge-warnings-auto-read`). One flag either way, because every surface that
+   * spends it wants the same thing.
    *
    * DECIDED BY THIS SERVER EVERY TIME the message is served, from its current text, by
    * [`crate::noise::NoiseFilter::mark`]; it is never stored and never trusted from whoever

@@ -5894,6 +5894,64 @@ test("a placeholder and the answer seconds after it stay two rows", async () => 
   assert.equal(rows[1].getAttribute("data-noise"), "false");
 });
 
+test("`#3401 bridge-warnings-auto-read`: a bridge warning stays in the thread, folds with the read messages, and autoplay skips it both ways", async () => {
+  // The server judges the shape and the author (`noise.rs`, where the lookalikes are tested);
+  // the page only spends the flag. What this walk proves is where it spends it, because the
+  // owner's ask named the surfaces: visible, folded, and never read aloud by a sweep.
+  const warning = "[agentctl chat bridge] WARNING: _1 of your messages to coord5 has not reached " +
+    "it, the oldest sent 5 min ago (20:40 ET, \"message a\"). Why: request remains pending. " +
+    "This notice is updated in place in 5 min unless they are delivered; `agentctl chat alarm ack` " +
+    "silences it until the held messages or the reason change._";
+  const real = "[coordinator] [agentctl chat bridge] WARNING: missed when printed, posted from " +
+    "the transcript 3 min later\nthe gate is green";
+  const ids = [1, 2, 3, 4, 5].map((n) => `940000000000000010${n}`);
+  const channel = () => [
+    message({ id: ids[0], content: "the first real message", timestamp: "2026-08-19T05:30:00.000Z" }),
+    message({ id: ids[1], content: "a message already dealt with", timestamp: "2026-08-19T05:31:00.000Z" }),
+    message({ id: ids[2], content: warning, noise: true, timestamp: "2026-08-19T05:32:00.000Z" }),
+    message({ id: ids[3], content: real, timestamp: "2026-08-19T05:33:00.000Z" }),
+    message({ id: ids[4], content: "the last real message", timestamp: "2026-08-19T05:34:00.000Z" }),
+  ];
+
+  // Fold read: the warning is drawn first, dimmed and rescuable, and it takes its own row
+  // rather than heading the real reply under it. With the message above it Done, the two are
+  // one read run, while the reply under a warning line stays out of any run.
+  const page = newPage(new Map([["vibe-talk.voice.mark-read-fold-guard", "0"]]));
+  await signIn(page);
+  await showDiscord(page, channel());
+  assert.ok(shownIds(page).includes(ids[2]), "the warning was taken out of the thread");
+  assert.equal(rowWithId(page, ids[2]).getAttribute("data-noise"), "true");
+  assert.equal(notNoiseButton(rowWithId(page, ids[2])).hidden, false, "a warning offers no rescue");
+  assert.equal(rowWithId(page, ids[3]).getAttribute("data-noise"), "false",
+    "the page hid a real reply because its words look like a warning");
+  await doneButton(rowWithId(page, ids[1])).click();
+  await page.settle();
+  await chooseReadMode(page, "Fold read");
+  assert.ok(rowWithId(page, ids[2]).hasAttribute("data-read-run"),
+    "Fold read did not fold the warning in with the read message above it");
+  assert.equal(rowWithId(page, ids[3]).hasAttribute("data-read-run"), false,
+    "Fold read folded the real reply under a warning line");
+
+  // Autoplay, both ways, with the warning the only thing between real messages. The reply
+  // under a warning line is read in each direction, so the sweep isn't skipping on words.
+  const sweep = async (mode, start, ends) => {
+    const swept = newPage(new Map([["vibe-talk.voice.autoplay", mode]]));
+    await signIn(swept);
+    const rows = await inReadingMode(swept, channel().filter((m) => m.id !== ids[1]));
+    await rows[start].dispatch("click", {});
+    await swept.settle();
+    for (let at = 0; at < ends; at += 1) {
+      await swept.players.at(-1).end();
+      await swept.settle();
+    }
+    return readAloudMessages(swept);
+  };
+  assert.deepEqual(await sweep("1", 0, 2), [ids[0], ids[3], ids[4]],
+    "the forward sweep read the warning, or skipped a real message round it");
+  assert.deepEqual(await sweep("reverse", 3, 2), [ids[4], ids[3], ids[0]],
+    "the reverse sweep read the warning, or skipped a real message round it");
+});
+
 test("NOT NOISE RESCUES ONE MESSAGE: THE SERVER IS TOLD, AND THE ROW IS ORDINARY AT ONCE", async () => {
   const page = newPage();
   await signIn(page);
@@ -5997,6 +6055,10 @@ test("the Mark-read automatically group explains itself in Help, where its ? lea
   assert.match(help, /whole text/, "Help does not say a rule must match the whole message");
   assert.match(help, /<code>\*<\/code>/, "Help does not say how a prefix rule is written");
   assert.match(help, /Not noise/, "Help does not say how to rescue a message a rule caught");
+  // `#3401 bridge-warnings-auto-read`: Help says the bridge's warnings count as read, and what
+  // keeps a real reply under a warning line unread.
+  assert.match(help, /chat bridge's own warnings/, "Help does not mention the bridge's warnings");
+  assert.match(help, /under a warning line/, "Help does not say a real reply under a warning stays unread");
   assert.match(help, /voice\s+agent\s+cannot\s+change/, "Help does not say who may change the rules");
 });
 
