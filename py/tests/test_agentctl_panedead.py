@@ -219,21 +219,20 @@ def test_retire_same_boot_custom_pane_archives(
     # pins the harness the pane launched.
     manager, fake = setup(tmp_path, monkeypatch)
     manager.start("worker", cwd=str(tmp_path), harness="muse")
-    started = manager.get("worker")
-    assert started.adapter == "herdr-pane" and started.custom_process_identity is not None
-    # Pin the same generation the helper proves dead, in this boot.
-    record = _same_boot_dead(manager, fake, monkeypatch) if started.harness_anchor else started
-    if not started.harness_anchor:
-        assert record.pane_id is not None and record.custom_process_identity is not None
-        object.__setattr__(record.custom_process_identity, "boot_id", _current_boot())
-        record.session_agent = "muse"
-        record.session_value = "custom-pane-session"
-        record.native_session = {"schema": "agentctl-native-session/v1",
-                                 "agent": "muse", "value": "custom-pane-session",
-                                 "source": "observed"}
-        manager._save(record)
-        _make_pane_gone(fake, record.pane_id, monkeypatch)
-        monkeypatch.setattr(fake, "process_liveness", lambda _e: "dead", raising=False)
+    record = manager.get("worker")
+    # Pin the shape this case exists for: an anchored pane would archive
+    # through another leg and the coverage would vanish quietly.
+    assert record.adapter == "herdr-pane" and record.harness_anchor is None
+    assert record.pane_id is not None and record.custom_process_identity is not None
+    object.__setattr__(record.custom_process_identity, "boot_id", _current_boot())
+    record.session_agent = "muse"
+    record.session_value = "custom-pane-session"
+    record.native_session = {"schema": "agentctl-native-session/v1",
+                             "agent": "muse", "value": "custom-pane-session",
+                             "source": "observed"}
+    manager._save(record)
+    _make_pane_gone(fake, record.pane_id, monkeypatch)
+    monkeypatch.setattr(fake, "process_liveness", lambda _e: "dead", raising=False)
     monkeypatch.setattr(fake, "pane_is_idle_shell", lambda _pane: False, raising=False)
     result = _retire(manager)
     assert result["retired_dead_native"] is True

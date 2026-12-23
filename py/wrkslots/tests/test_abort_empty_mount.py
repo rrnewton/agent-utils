@@ -352,7 +352,9 @@ def test_resume_records_an_unrecorded_bind_before_it_publishes(
     # The consequence the bind record exists for: publication sees the
     # slot in the image and takes the Git worktree lock.
     listed = git(world.repository, "worktree", "list", "--porcelain").stdout
-    assert "locked" in listed
+    blocks = [block.splitlines() for block in listed.strip().split("\n\n")]
+    own = [lines for lines in blocks if f"worktree {world.slot}" in lines]
+    assert len(own) == 1 and "locked in worktrees image" in own[0]
 
 
 def test_resume_refuses_an_empty_mount_it_cannot_prove_its_own(

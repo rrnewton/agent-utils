@@ -1562,14 +1562,11 @@ fn dead_native_retirement_same_boot_custom_pane_archives() {
     let mut record = fixture.manager().load("worker").unwrap();
     assert_eq!(record.adapter, "herdr-pane");
     let pane = record.pane_id.clone().unwrap();
-    record
-        .custom_process_identity
-        .as_mut()
-        .unwrap()
-        .boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .unwrap()
-        .trim()
-        .to_owned();
+    record.custom_process_identity.as_mut().unwrap().boot_id =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .to_owned();
     let identity = record.custom_process_identity.clone().unwrap();
     record.session_agent = Some("muse".to_owned());
     record.session_value = Some("custom-pane-session".to_owned());
@@ -1598,12 +1595,7 @@ fn dead_native_retirement_same_boot_custom_pane_archives() {
         .lock()
         .unwrap()
         .retain(|item| item.pane_id != pane);
-    fixture
-        .client
-        .herdr_closed
-        .lock()
-        .unwrap()
-        .insert(pane);
+    fixture.client.herdr_closed.lock().unwrap().insert(pane);
     fixture
         .client
         .custom_at_idle_shell
