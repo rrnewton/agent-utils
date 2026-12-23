@@ -1,189 +1,116 @@
 #!/usr/bin/env python3
 """Keep testrun-core's resolved dependency tree to its small, fixed set.
 
-testrun-core is vendored byte-for-byte by consumers whose build systems reject YAML
-parsers, extra build scripts and procedural macros. This check resolves the crate's
-normal and build dependency closure exactly as ``cargo build -p testrun-core`` would
-(``cargo tree``), reads each package's targets (``cargo metadata``), and fails if:
+testrun-core is vendored byte-for-byte by consumers whose build systems
+reject YAML parsers, extra build scripts and procedural macros. This
+check resolves the crate's normal and build dependency closure for the
+host, exactly as ``cargo build -p testrun-core`` would (``cargo
+tree``), reads each package's targets (``cargo metadata``), and fails
+if:
 
-- any package in the closure is outside ``ALLOWED`` (a new crate needs a decision here);
+- the direct dependencies the manifest declares aren't exactly
+  ``libc``, ``serde`` and ``serde_json``, wherever they're declared
+  -- a rename, a target-specific table, a build dependency and a
+  workspace inheritance all count, because ``serde_yaml`` under
+  ``cfg(windows)`` is a declaration the host closure can't show and
+  the manifest is the only sight of it, while dev-dependencies don't
+  ship and stay out;
+- any package in the closure is outside ``ALLOWED`` (a new crate needs
+  a decision here, and a closure that needs less than the whole set
+  hasn't broken anything);
 - any package name mentions YAML;
 - any package is a procedural macro other than ``serde_derive``;
-- testrun-core itself has a build script, a procedural macro target, or any feature;
-- any package other than the base crates in ``BUILD_SCRIPT_ALLOWED`` has a build script.
+- testrun-core itself has a build script, a procedural macro target,
+  or any feature;
+- any package other than the base crates in ``BUILD_SCRIPT_ALLOWED``
+  has a build script.
 
-"No build script" means none in testrun-core itself and none beyond the base crates
-the crate is allowed to use: serde, serde_core, serde_json, libc and zmij each ship one,
-so a closure with no build script at all is impossible with those dependencies.
+"No build script" means none in testrun-core itself and none beyond
+the base crates the crate is allowed to use: serde, serde_core,
+serde_json, libc and zmij each ship one, so a closure with no build
+script at all is impossible with those dependencies. Transitive
+dependencies only another platform needs stay out of sight either
+way, because the manifest catches this crate's own declarations for
+every target rather than its dependencies', and the judgement
+is by name: a path crate, or a patched or git substitution that keeps an
+allowed name and version, isn't distinguished by its source.
 
-``--self-test`` checks the rules against synthetic trees without running Cargo.
+Cargo comes only from an absolute PATH entry and runs from the
+filesystem root without the settings that choose a closure. Cargo
+discovers ``.cargo/config.toml`` from its working directory upward,
+so a target or source replacement written into the tree being
+judged, or into an ancestor of it, used to resolve another
+platform's tree, while an ambient ``CARGO_BUILD_TARGET`` or
+``RUSTC_WRAPPER`` did the same job through the environment; the
+manifest path is absolute, and a relative cache is made absolute
+before the move. The cache and the toolchain stay trusted, config
+file in ``CARGO_HOME`` included, with ``RUSTUP_TOOLCHAIN`` and
+``RUSTUP_HOME`` beside it, since an offline run needs the cache and
+a caller may pin its toolchain that way. This check also reads its
+own manifest, the workspace manifest and the lock as regular files
+before Cargo starts, so a FIFO in one of those places refuses rather
+than hanging Cargo; another workspace member can still block it, as
+it would any Cargo step. A second package under one name and version
+used to win by standing last in the metadata, and an empty or
+unknown target kind used to shrink the judgement, so both fail by
+name now. ``--self-test`` checks the rules against
+synthetic trees without running Cargo, and it judges them with
+ordinary conditions, because an optimised interpreter carried none of
+the old asserts and the self-test answered ok regardless.
+
+The text keeps its shape, because the gate starts this check and its
+step log is the contract. ``--json`` prints one
+``dependency-check/v1`` document instead, with every package beside
+the violations, while a failure that isn't a verdict answers one
+``dependency-check-error/v1`` document carrying the same words stderr
+got, usage errors included. Only the exact ``--json`` before ``--``
+earns that document for a line the parser refuses itself; a line it
+finished keeps an abbreviation. There's no ``adv`` and no ``-C``,
+because one check and its self-test don't need a tier and the script
+finds its own tree from its path.
+
+    python3 scripts/check_testrun_core_deps.py
+    python3 scripts/check_testrun_core_deps.py --json
+    python3 scripts/check_testrun_core_deps.py --self-test
+
+Exit 0 means the tree held, or the self-test passed; exit 1 means the
+check failed, whether the closure broke a rule or Cargo and its
+answers couldn't be judged; exit 2 is a bad command line, which does
+no work, or output that can't be written, the help included. An
+interrupt exits 130.
+
 """
 
 from __future__ import annotations
 
-import argparse
-import json
-import re
-import subprocess
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-MANIFEST = REPO_ROOT / "rs" / "Cargo.toml"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from dependency_check import DependencyCheck, run  # noqa: E402
+
 SUBJECT = "testrun-core"
-# serde without its derive feature, serde_json with default features, libc, and what
-# those pull in. serde_derive is the one procedural macro a consumer accepts, but it
-# is not used today; enabling it would also pull its own compile-time dependencies.
+# serde without its derive feature, serde_json with default features,
+# libc, and what those pull in. serde_derive is the one procedural
+# macro a consumer accepts, but it is not used today; enabling it
+# would also pull its own compile-time dependencies.
 ALLOWED = frozenset({SUBJECT, "serde", "serde_core", "serde_json", "libc", "itoa", "memchr", "zmij"})
-# These base crates ship build scripts of their own; consumers already build them.
+# These base crates ship build scripts of their own; consumers already
+# build them.
 BUILD_SCRIPT_ALLOWED = frozenset({"serde", "serde_core", "serde_json", "libc", "zmij"})
-PROC_MACRO_ALLOWED = frozenset({"serde_derive"})
-_TREE_LINE = re.compile(r"^(?P<name>[A-Za-z0-9_-]+) v(?P<version>\S+)(?P<rest>.*)$")
-
-
-@dataclass(frozen=True)
-class Package:
-    """One resolved package: its name, version and the target kinds it builds."""
-
-    name: str
-    version: str
-    kinds: frozenset[str]
-    features: frozenset[str] = frozenset()
-
-
-def violations(packages: list[Package]) -> list[str]:
-    """Return every rule the resolved closure breaks; empty means the tree is acceptable."""
-
-    errors: list[str] = []
-    names = {package.name for package in packages}
-    if SUBJECT not in names:
-        errors.append(f"{SUBJECT} is missing from its own dependency tree")
-    for package in sorted(packages, key=lambda item: (item.name, item.version)):
-        label = f"{package.name} v{package.version}"
-        if "yaml" in package.name.lower():
-            errors.append(f"{label}: YAML crates are not allowed")
-        if "proc-macro" in package.kinds and package.name not in PROC_MACRO_ALLOWED:
-            errors.append(f"{label}: procedural macros other than serde_derive are not allowed")
-        if package.name not in ALLOWED:
-            errors.append(f"{label}: not in the allowed dependency set {sorted(ALLOWED)}")
-        if "custom-build" in package.kinds and package.name not in BUILD_SCRIPT_ALLOWED:
-            errors.append(
-                f"{label}: build scripts are not allowed (only testrun-core's allowed base crates "
-                f"{sorted(BUILD_SCRIPT_ALLOWED)} may have one, and testrun-core itself may not)"
-            )
-        if package.name == SUBJECT and package.features:
-            errors.append(f"{label}: declares features {sorted(package.features)}; it must have none")
-    return errors
-
-
-def _run(argv: list[str]) -> str:
-    result = subprocess.run(argv, cwd=REPO_ROOT, text=True, capture_output=True, check=False)
-    if result.returncode != 0:
-        raise SystemExit(
-            f"check-testrun-core-deps: command failed ({result.returncode}): {' '.join(argv)}\n"
-            f"{result.stderr}"
-        )
-    return result.stdout
-
-
-def resolved_packages() -> list[Package]:
-    """Resolve the closure with cargo tree and attach target kinds from cargo metadata."""
-
-    tree = _run([
-        "cargo", "tree", "--manifest-path", str(MANIFEST), "--offline", "--locked",
-        "-p", SUBJECT, "-e", "normal,build", "--prefix", "none", "--format", "{p}",
-    ])
-    wanted: set[tuple[str, str]] = set()
-    for line in tree.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        match = _TREE_LINE.match(line)
-        if match is None:
-            raise SystemExit(f"check-testrun-core-deps: cannot parse cargo tree line {line!r}")
-        wanted.add((match["name"], match["version"]))
-    payload: object = json.loads(_run([
-        "cargo", "metadata", "--manifest-path", str(MANIFEST), "--offline", "--locked",
-        "--format-version", "1",
-    ]))
-    if not isinstance(payload, dict) or not isinstance(payload.get("packages"), list):
-        raise SystemExit("check-testrun-core-deps: cargo metadata has no package list")
-    found: dict[tuple[str, str], Package] = {}
-    for raw in payload["packages"]:
-        if not isinstance(raw, dict):
-            continue
-        key = (str(raw.get("name")), str(raw.get("version")))
-        if key not in wanted:
-            continue
-        kinds: set[str] = set()
-        for target in raw.get("targets", []):
-            if isinstance(target, dict):
-                kinds.update(str(kind) for kind in target.get("kind", []))
-        features = raw.get("features", {})
-        found[key] = Package(
-            key[0], key[1], frozenset(kinds),
-            frozenset(features) if isinstance(features, dict) else frozenset(),
-        )
-    missing = sorted(wanted - set(found))
-    if missing:
-        raise SystemExit(f"check-testrun-core-deps: cargo metadata lacks {missing}")
-    return list(found.values())
-
-
-def self_test() -> None:
-    """Prove each rule rejects what it should and accepts the expected tree."""
-
-    def pkg(name: str, *kinds: str, features: tuple[str, ...] = ()) -> Package:
-        return Package(name, "1.0.0", frozenset(kinds or ("lib",)), frozenset(features))
-
-    good = [
-        pkg(SUBJECT), pkg("serde", "lib", "custom-build"), pkg("serde_core", "lib", "custom-build"),
-        pkg("serde_json", "lib", "custom-build"), pkg("libc", "lib", "custom-build"),
-        pkg("itoa"), pkg("memchr"), pkg("zmij", "lib", "custom-build"),
-    ]
-    assert violations(good) == [], violations(good)
-    cases: list[tuple[list[Package], str]] = [
-        ([*good, pkg("serde_norway")], "not in the allowed"),
-        ([*good, pkg("unsafe-libyaml-norway")], "YAML crates are not allowed"),
-        ([*good, pkg("serde_yaml")], "YAML crates are not allowed"),
-        ([*good, pkg("thiserror-impl", "proc-macro")], "procedural macros other than serde_derive"),
-        ([pkg(SUBJECT, "lib", "custom-build"), *good[1:]], "build scripts are not allowed"),
-        ([*good, pkg("memchr", "lib", "custom-build")], "build scripts are not allowed"),
-        ([pkg(SUBJECT, features=("default",)), *good[1:]], "it must have none"),
-        (good[1:], "missing from its own dependency tree"),
-    ]
-    for packages, expected in cases:
-        found = violations(packages)
-        assert any(expected in error for error in found), (expected, found)
-    # serde_derive passes the procedural-macro rule but still needs an allowlist decision.
-    derive = violations([*good, pkg("serde_derive", "proc-macro")])
-    assert derive and all("procedural macros" not in error for error in derive), derive
-    print(f"check-testrun-core-deps: self-test ok ({len(cases) + 2} cases)")
+DIRECT_ALLOWED = frozenset({"libc", "serde", "serde_json"})
+CHECK = DependencyCheck(
+    prog="check-testrun-core-deps", script="check_testrun_core_deps.py",
+    subject=SUBJECT, allowed=ALLOWED,
+    build_script_allowed=BUILD_SCRIPT_ALLOWED,
+    direct_allowed=DIRECT_ALLOWED,
+    direct_manifest="rs/testrun-core/Cargo.toml",
+    direct_reason="a declaration the host closure can't show still counts")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--self-test", action="store_true", help="check the rules on synthetic trees only")
-    args = parser.parse_args(argv)
-    if args.self_test:
-        self_test()
-        return 0
-    packages = resolved_packages()
-    errors = violations(packages)
-    if errors:
-        for error in errors:
-            print(f"check-testrun-core-deps: {error}", file=sys.stderr)
-        print(
-            "check-testrun-core-deps: the rule: testrun-core has no build script; its closure is "
-            f"exactly {sorted(ALLOWED)}; no crate named like YAML; no proc-macro but serde_derive; "
-            f"build scripts only in {sorted(BUILD_SCRIPT_ALLOWED)}, which ship their own.",
-            file=sys.stderr,
-        )
-        return 1
-    names = ", ".join(sorted(f"{package.name} v{package.version}" for package in packages))
-    print(f"check-testrun-core-deps: ok - {len(packages)} packages: {names}")
-    return 0
+    return run(CHECK, __doc__ or "", argv)
 
 
 if __name__ == "__main__":

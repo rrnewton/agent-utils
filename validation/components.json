@@ -207,6 +207,7 @@
         "scripts/check_testrun_core_deps.py",
         "scripts/dagrun_profile_chart.py",
         "scripts/dagrun_profile_report.py",
+        "scripts/dependency_check.py",
         "scripts/irq_survey.py",
         "skills/cpuset-alloc/",
         "skills/dagrun/"
@@ -234,6 +235,7 @@
         "py/tests/test_dagrun_profile_chart.py",
         "py/tests/test_dagrun_profile_report.py",
         "py/tests/test_data_outputs.py",
+        "py/tests/test_dependency_check_cli.py",
         "py/tests/test_enforcement_manifest.py",
         "py/tests/test_estimates.py",
         "py/tests/test_io.py",
