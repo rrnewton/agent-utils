@@ -1217,15 +1217,25 @@ fn a_double_dash_a_help_global_and_a_listing_still_meet_clap() {
 /// standard output still a pipe a caller could parse. The console
 /// test's launcher is far more than this needs: nothing here reads a
 /// controlling terminal or an ancestry, so the child just inherits
-/// the slave as its standard error. It drains that terminal before
-/// reading the piped output, which holds only while every command
-/// run through it prints well under a pipe buffer there — today's
-/// documents and help pages do, and a command that didn't would
-/// need both streams drained together instead.
+/// the slave as its standard error. Both streams drain on their
+/// own threads while the child runs, because either one can fill
+/// while the other stays open: the guide alone is far larger than
+/// a pipe holds, so reading the terminal to end of file first
+/// leaves the child blocked inside its write and the helper
+/// waiting for an exit that can't happen. The wait is bounded
+/// too, which turns a hang of any other kind into a named failure
+/// instead of a suite that never answers.
 #[cfg(target_os = "linux")]
 fn run_with_terminal_stderr(scratch: &Scratch, arguments: &[&str]) -> (Output, String) {
     use std::io::Read as _;
     use std::os::unix::io::FromRawFd as _;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    // Every command run through here answers at once, even on a
+    // loaded farm. Sixty seconds is the hang backstop the other
+    // binary-driving suites already use, not a latency claim.
+    const RUN_LIMIT: Duration = Duration::from_secs(60);
 
     let (mut master_fd, mut slave_fd) = (-1, -1);
     // SAFETY: openpty fills both descriptors or fails, and the null
@@ -1255,22 +1265,74 @@ fn run_with_terminal_stderr(scratch: &Scratch, arguments: &[&str]) -> (Output, S
     let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
     let mut command = scratch.command(arguments, &[]);
     command.stdout(Stdio::piped()).stderr(Stdio::from(slave));
-    let child = command.spawn().expect("run agentctl on a pty");
+    let mut child = command.spawn().expect("run agentctl on a pty");
     drop(command);
+    let deadline = Instant::now() + RUN_LIMIT;
     // The slave moved into the command, so the master answers end of
     // file once the child is gone. Linux reports that as EIO rather
     // than a clean zero, which is the end of the same stream.
-    let mut terminal = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    loop {
-        match master.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(count) => terminal.extend_from_slice(&chunk[..count]),
-            Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
-            Err(error) => panic!("read the pty: {error}"),
+    let (terminal_sender, terminal_reader) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut terminal = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let result = loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break Ok(terminal),
+                Ok(count) => terminal.extend_from_slice(&chunk[..count]),
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break Ok(terminal),
+                Err(error) => break Err(format!("read the pty: {error}")),
+            }
+        };
+        let _ = terminal_sender.send(result);
+    });
+    let mut piped = child.stdout.take().expect("piped standard output");
+    let (output_sender, output_reader) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = piped
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+            .map_err(|error| format!("read the piped output: {error}"));
+        let _ = output_sender.send(result);
+    });
+    let status = loop {
+        match child.try_wait().expect("poll agentctl") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "agentctl {arguments:?} ran longer than {RUN_LIMIT:?} \
+                     with a terminal for standard error and was killed"
+                );
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
         }
-    }
-    let output = child.wait_with_output().expect("wait for agentctl");
+    };
+    // The streams drained while the child ran, so what's left is
+    // their end of file. A descendant that inherited one and kept
+    // it open would hold that end past the child's exit; the same
+    // deadline covers the wait for it, and the failure names the
+    // stream rather than leaving the suite hanging on it.
+    let receive = |reader: mpsc::Receiver<Result<Vec<u8>, String>>, stream: &str| match reader
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => panic!("{error}"),
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+            "agentctl {arguments:?} exited, but {stream} didn't close \
+                 within {RUN_LIMIT:?}"
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("the thread draining {stream} for agentctl {arguments:?} died")
+        }
+    };
+    let terminal = receive(terminal_reader, "the terminal");
+    let output = Output {
+        status,
+        stdout: receive(output_reader, "the piped output"),
+        stderr: Vec::new(),
+    };
     (output, text(&terminal))
 }
 
@@ -1320,6 +1382,54 @@ fn an_old_spelling_warns_a_terminal_and_no_one_else() {
             "{arguments:?}: {terminal}"
         );
     }
+}
+
+/// What a fresh pipe on this host holds before a writer blocks.
+#[cfg(target_os = "linux")]
+fn pipe_capacity() -> usize {
+    let mut descriptors = [-1, -1];
+    // SAFETY: pipe fills both descriptors or fails, fcntl only
+    // reads the new pipe's capacity, and both ends close here.
+    let capacity = unsafe {
+        assert_eq!(libc::pipe(descriptors.as_mut_ptr()), 0, "pipe failed");
+        let capacity = libc::fcntl(descriptors[0], libc::F_GETPIPE_SZ);
+        libc::close(descriptors[0]);
+        libc::close(descriptors[1]);
+        capacity
+    };
+    usize::try_from(capacity).expect("a pipe capacity")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_run_drains_a_guide_larger_than_the_pipe() {
+    // The terminal helper used to read the pty to end of file before
+    // it touched the piped output. A guide larger than the pipe
+    // stops the child inside its write, so the child never exits,
+    // the terminal never ends, and each side waits on the other.
+    // The plain run comes first so the size claim rests on the
+    // guide this binary actually prints, not on a remembered one.
+    let scratch = Scratch::new("adv-terminal-guide");
+    let plain = scratch.run(&["userguide"]);
+    assert_eq!(code(&plain), 0, "{}", text(&plain.stderr));
+    let capacity = pipe_capacity();
+    assert!(
+        plain.stdout.len() > capacity,
+        "the guide is {} bytes and a pipe holds {capacity}, so this \
+         case no longer reaches the deadlock it names",
+        plain.stdout.len()
+    );
+    let (output, terminal) = run_with_terminal_stderr(&scratch, &["userguide"]);
+    assert_eq!(code(&output), 0, "{terminal}");
+    assert!(
+        output.stdout == plain.stdout,
+        "the terminal run returned {} guide bytes against the plain \
+         run's {}",
+        output.stdout.len(),
+        plain.stdout.len()
+    );
+    assert!(output.stderr.is_empty());
+    assert!(terminal.is_empty(), "{terminal}");
 }
 
 #[test]
