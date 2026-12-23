@@ -3264,12 +3264,29 @@ class Case:
     "executor":{"kind":"podman","image":IMG,"binary":str(fake)}}}}))
   (d/"l").mkdir(); self.sock=d/"l/l.sock"; self.p=None; self.launch()
  def launch(self):
-  old=self.sock.stat().st_ino if self.sock.exists() else None
   env={k:v for k,v in os.environ.items() if not k.startswith("CONTAINERS_")}
+  err=open(self.d/"launcher.err","wb")
   self.p=subprocess.Popen([BIN,"htcondor","launcher","--config",str(self.d/"worker.json"),"--node","ep1",
    "--socket",str(self.sock),"--execute-root",str(self.d/"execute"),"--log",str(self.d/"log.jsonl")],
-   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env)
-  wait(lambda:self.sock.exists() and (old is None or self.sock.stat().st_ino!=old),"socket")
+   stdout=subprocess.DEVNULL,stderr=err,env=env)
+  err.close()
+  # Ready means a connect answers, which is how the launcher itself
+  # tells a live socket from a stale one. A changed inode can't say
+  # it: ext4 hands the replacement socket the inode the stale one
+  # just freed, so a restarted launcher sat listening while this
+  # driver waited out its whole bound on the hosted runner. A path
+  # existing can't say it either, since bind creates the file before
+  # listen. The old launcher is killed and waited before a relaunch,
+  # so nothing but this process can answer here.
+  def live():
+   if self.p.poll() is not None:
+    raise AssertionError(f"launcher exited {self.p.returncode}: "
+     +(self.d/"launcher.err").read_text(errors="replace")[-2000:])
+   c=socket.socket(socket.AF_UNIX); c.settimeout(1)
+   try: c.connect(str(self.sock)); return True
+   except OSError: return False
+   finally: c.close()
+  wait(live,"socket")
  def stop(self):
   if self.p:
    try: self.p.send_signal(signal.SIGCONT)
@@ -3293,9 +3310,19 @@ class Case:
   c.close(); return json.loads(b)
  def settled(self,n=1):
   # The launcher records an attempt only after custody decided its
-  # envelope, so this can't pass on an attempt still in flight.
+  # envelope, so this can't pass on an attempt still in flight. Only
+  # lines naming a job count, because the readiness connect above is
+  # recorded too, as a bad request with no job, and it mustn't be the
+  # line that settles a case.
   log=self.d/"log.jsonl"
-  wait(lambda:log.exists() and len(log.read_text().splitlines())>=n,"launcher log")
+  def attempts():
+   if not log.exists(): return 0
+   count=0
+   for line in log.read_text().splitlines():
+    try: count+=bool(json.loads(line).get("job"))
+    except Exception: pass  # a line still being written
+   return count
+  wait(lambda:attempts()>=n,"launcher log")
  def held(self):
   envelope(self.d/"execute/next"); r=self.ask(self.d/"execute/next")
   assert "launcher-quota" in r.get("err",""), (self.name,"expected hold",r)
