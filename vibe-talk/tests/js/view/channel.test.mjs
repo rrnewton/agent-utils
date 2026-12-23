@@ -3176,6 +3176,70 @@ test("`#624 voice-page-modularity`: replies are gathered by pointer and by threa
   assert.equal(owner.gatheredParent(), null, "a fresh column already had a gathering");
 });
 
+test("`#2373 reload-place-hot-load-drift`: a bridge line's glide stamps the list it glides, and a glide that refuses stamps nothing", () => {
+  // A touch stamps on touchstart, but a mouse press counts only on the
+  // scroll area itself, so clicking a gathered stack's bridge line glided
+  // the list through the scroll owner's own write with nothing counting
+  // the reader as having moved. In Threads that left a slow client-config
+  // answer putting the saved card back over the card they'd just gone up
+  // to. The line's click is the glide's only caller, and the function
+  // already walks up to whichever scroller holds the row, so the stamp
+  // belongs there once the top and the list are known.
+  const { createReplyGathering } = CHANNEL_VIEW;
+  const log = [];
+  const state = { card: null };
+  const owner = createReplyGathering({
+    cardRow: () => state.card,
+    finishPackSlide: () => log.push("slide finished"),
+    glideTo: (area, top, behavior) => log.push(`glide ${area.id} ${top} ${behavior}`),
+    glideBehavior: () => "smooth",
+    drawnTop: (row) => row.drawnTop,
+    floatingClearance: () => 40,
+    noteReaderJump: (area) => log.push(`jump ${area.id}`),
+  });
+  const rowOf = (id, attributes = {}, drawnTop = 0) => ({ id, attributes, drawnTop, parentNode: null,
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    hasAttribute(name) { return name in this.attributes; } });
+  const listIn = (areaId, scrollTop, rows) => {
+    const area = { id: areaId, scrollTop, parentNode: null };
+    const list = { id: `${areaId}-list`, parentNode: area, children: rows };
+    for (const row of rows) row.parentNode = list;
+    return list;
+  };
+  const run = (act) => { log.length = 0; act(); return [...log]; };
+  // Replies gathered in the channel: the stack hangs from the row above it,
+  // and that list takes the stamp before anything moves it.
+  const parent = rowOf("parent", {}, -600);
+  const reply = rowOf("reply", { "data-stack-under": "parent" });
+  listIn("scroll-area", 1000, [parent, reply]);
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(reply)),
+    ["jump scroll-area", "slide finished", "glide scroll-area 352 smooth"],
+    "the bridge glide in the channel did not stamp its list before gliding");
+  // An unpacked thread among the cards hangs from its card, and the list
+  // the walk finds is the cards', which is the one a Threads place asks.
+  const card = rowOf("card", {}, -900);
+  const unpacked = rowOf("u1", { "data-unpack-thread": "t9" });
+  listIn("side-scroll", 2000, [card, unpacked]);
+  state.card = card;
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(unpacked)),
+    ["jump side-scroll", "slide finished", "glide side-scroll 1052 smooth"],
+    "the bridge glide among the cards did not stamp the cards' list");
+  // Refusals moved nobody, so they keep whatever correction is still owed.
+  state.card = null;
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(unpacked)), [], "a bridge with no card stamped a move");
+  state.card = unpacked;
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(unpacked)), [], "a bridge hanging from itself stamped a move");
+  const orphan = rowOf("orphan", { "data-stack-under": "gone" });
+  listIn("scroll-area", 1000, [orphan]);
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(orphan)), [], "a stack with nothing above it stamped a move");
+  const detachedParent = rowOf("parent", {}, -600);
+  const detached = rowOf("reply", { "data-stack-under": "parent" });
+  const detachedList = { id: "list", parentNode: null, children: [detachedParent, detached] };
+  detached.parentNode = detachedList;
+  detachedParent.parentNode = detachedList;
+  assert.deepStrictEqual(run(() => owner.glideToBridgeTop(detached)), [], "a row in no scroller stamped a move");
+});
+
 test("`#624 voice-page-modularity`: a new collapsed-lines count is put on between the scroll keepers, and off the main screen it is simply put on", () => {
   const { createReadingColumn } = CHANNEL_VIEW;
   const log = [];

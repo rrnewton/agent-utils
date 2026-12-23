@@ -107,6 +107,8 @@ export interface GatheringDependencies {
   floatingClearance(area: Element): number;
   activeGather(): GatherState;
   activeList(): ListState;
+  /** Stamp the bridge line's glide as the reader's input on `area` (`#2373`): a mouse press counts only on the scroll area itself, and the glide is the page's own write. Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
 }
 
 /** The gathering, as the page calls it. */
@@ -724,6 +726,12 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
       area = area.parentNode as HTMLElement | null;
     }
     if (!area) return;
+    // `#2373`: the line's click is this glide's only caller, so going back up
+    // the bridge is the reader moving the list the walk just named — a touch
+    // stamped on touchstart already, while a mouse press inside the list
+    // never did. Without it a keeper holding an earlier mark, a reload's
+    // saved card among them, could put its place back over this one.
+    if (deps.noteReaderJump) deps.noteReaderJump(area);
     deps.finishPackSlide();
     const to = headOfList(area, top);
     deps.glideTo(area, to, deps.glideBehavior());

@@ -639,6 +639,7 @@ export function createKeyboardComposition<
     applyReadRuns: () => deps.applyReadRuns(),
     paneRowFor: (pane, id, card) => paneRowFor(pane, id, card),
     selectRow: (pane, row) => selectRow(pane, row),
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
   });
   const { foldForRead, foldOneFromKeyboard } = foldKeys;
 

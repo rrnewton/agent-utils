@@ -2657,6 +2657,7 @@ const gatheringOwner = createReplyGathering({
   floatingClearance: (area) => floatingClearance(area),
   activeGather: () => columnWork.active().gather,
   activeList: () => columnWork.active().list,
+  noteReaderJump: (area) => scrollKeeping.noteReaderJump(area),
 });
 const { gatherState, listState, gatheredParent, gatheredThread, heldMessagesById, replyLinks, repliesTo, conversationHead, gatheredRows, listedMessages, arrangeChannelRows, gatherFromReply, toggleGathered, toggleDotGather, gatherReplies, gatherNow, gatherReport, keepOnScreen, scatterReplies, putRepliesBack, renderReplyLinks, bridgeTop, glideToBridgeTop, headOfList, bridgePiece, ungatherButton } = gatheringOwner;
 

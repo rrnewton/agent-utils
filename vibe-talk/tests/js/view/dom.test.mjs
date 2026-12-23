@@ -1140,6 +1140,84 @@ test("`#2373 reload-place-hot-load-drift`: going to write stamps the list the bo
   }
 });
 
+test("`#2373 reload-place-hot-load-drift`: Shift+O stamps its pane after its refusals and before the Done, so the shrink starts from the new stamp", () => {
+  // One press often moves little, but the key's own use is press, press,
+  // press up a thread, and each step past the head scrolls through the
+  // scroll owner's own nudge. Shift+O isn't a scroll key, so the hand watch
+  // heard only that echo and a slow client-config answer put the saved
+  // place back over the walk. The order is the other half of this case: the
+  // selection is synchronous while an async Done's shrink loop still runs,
+  // so a stamp at the landing would read as reader input after the loop's
+  // start and cancel the hold. The stamp has to lead the log, before the
+  // Done that starts the shrink and before the runs redraw captures.
+  const { createFoldKeys } = VIEW_SHELL;
+  const log = [];
+  const rowOf = (id, attributes = {}) => ({ id, attributes,
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    hasAttribute(name) { return name in this.attributes; } });
+  const channelPane = { scroller: () => ({ id: "scroll-area" }) };
+  const sidePane = { scroller: () => ({ id: "side-scroll" }) };
+  let rows = [rowOf("1"), rowOf("2"), rowOf("3")];
+  const state = { acted: { pane: channelPane, row: rows[2], took: true }, root: false, unpackRoot: false };
+  const keys = createFoldKeys({
+    rowForAct: () => state.acted,
+    paneRows: () => rows,
+    shownRowFor: (row) => rows.find((one) => one.id === row.attributes.shownAs) || null,
+    rowMessages: () => [{ thread: { is_root: state.unpackRoot } }],
+    isThreadRoot: (message) => Boolean(message.thread && message.thread.is_root),
+    isOpenThreadRoot: () => state.root,
+    setStatus: (text) => log.push(`say ${text}`),
+    idsOf: (row) => (row.attributes.empty ? [] : [row.id]),
+    threadViewKey: (id) => `thread:${id}`,
+    columnViewKey: (column) => `${column}:view`,
+    paneColumn: (pane) => (pane === sidePane ? "side" : "main"),
+    inColumn: (column, act) => { log.push(`in ${column}`); act(); },
+    foldedOnes: () => new Map(),
+    closeReadRun: (key, ids) => log.push(`close run ${key} ${ids}`),
+    isDone: () => false,
+    markDone: (ids) => log.push(`done+shrink ${ids}`),
+    renderSideColumn: () => log.push("side drawn"),
+    renderScrollTools: () => log.push("tools"),
+    applyReadRuns: () => log.push("runs"),
+    paneRowFor: (_pane, id) => rows.find((one) => one.id === id) || null,
+    selectRow: (_pane, row) => log.push(`select ${row.id}`),
+    noteReaderJump: (area) => log.push(`jump ${area.id}`),
+  });
+  const run = (act) => { log.length = 0; return [act(), ...log]; };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})),
+    [true, "jump scroll-area", "close run main:view 3", "done+shrink 3", "in main", "runs", "tools", "select 2", "say Folded away."],
+    "Shift+O did not stamp its list first, before the Done's shrink and the runs redraw");
+  // An unpacked thread among the cards names that column's list, which is
+  // the one a Threads place asks about.
+  rows = [rowOf("u0"), rowOf("u1", { "data-unpack-thread": "t9" })];
+  state.acted = { pane: sidePane, row: rows[1], took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})),
+    [true, "jump side-scroll", "close run thread:t9 u1", "done+shrink u1", "side drawn", "select u0", "say Folded away."],
+    "Shift+O among the cards did not stamp the cards' list before its Done");
+  // Nothing that refuses moved the reader anywhere, so nothing here may
+  // forfeit the correction a slow answer still owes them.
+  state.unpackRoot = true;
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true, "say The thread's first message stays."],
+    "the thread's first message stamped a move it refused");
+  state.unpackRoot = false;
+  rows = [rowOf("1"), rowOf("2")];
+  state.acted = { pane: channelPane, row: rows[0], took: true };
+  state.root = true;
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true, "say The thread's first message stays."]);
+  state.root = false;
+  state.acted = { pane: channelPane, row: rowOf("card", { "data-card": "" }), took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [false], "a card stamped a fold it refused");
+  rows = [rowOf("line", { "data-read-run": "head" })];
+  state.acted = { pane: channelPane, row: rows[0], took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true], "a run's line with nothing above it stamped a move");
+  rows = [rowOf("card", { "data-card": "" }), rows[0]];
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true], "a run's line under a card stamped a move");
+  state.acted = { pane: channelPane, row: rowOf("1", { empty: true }), took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [false], "a row with no messages stamped a move");
+  state.acted = { pane: null, row: null, took: true };
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true], "a press with no row stamped a move");
+});
+
 test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape keys act by the screen that is up, and Escape takes the first that applies", () => {
   const { createScreenKeys } = VIEW_SHELL;
   const log = [];
