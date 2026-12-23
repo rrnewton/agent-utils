@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from wrkslots import cli as wrkslots_cli
-from wrkslots import imagecmd, slotimage
+from wrkslots import imagecmd, slotimage, worktreesimage
 
 from wrkslots.tests.rust_binary import rust_wrkslotsd
 
@@ -128,15 +128,30 @@ def test_wt_unmount_direct_refusal_matches_python(
 
 
 def test_wt_grow_shrink_refusal_matches_python(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = _root(tmp_path)
     image = root / "wt.img"
     with image.open("wb") as handle:
         handle.truncate(3 * GIB)
+    # This is the one case here whose image file exists, so Python's
+    # config load tried to re-establish its mount through sudo before
+    # grow ever judged the size.  A test run refuses that sudo (#2685),
+    # the stripped warning hid the refusal, and the differential still
+    # matched while the canary failed the session.  Neutralise the
+    # load-time mount the way the worktrees-image tests do; the Rust
+    # loader never mounts, and grow's own refusal runs nothing.
+    monkeypatch.setattr(worktreesimage, "ensure_image_mounted", lambda *a, **k: None)
+    monkeypatch.setattr(worktreesimage, "ensure_binds", lambda *a, **k: [])
     expected = _oracle(
         capsys, imagecmd._cmd_wt_image_grow, _args(root, to_size_bytes=1)
     )
+    # Both editions refusing is only the subject if they refuse the
+    # shrink itself.
+    assert expected[0] == 3, expected
+    assert "does not exceed current apparent size" in expected[2], expected
     result = _rust(root, "grow", "--to-size-bytes", "1")
     assert (result.returncode, result.stdout, _strip_load_warning(result.stderr)) == expected
 

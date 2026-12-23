@@ -33,6 +33,32 @@ _REAL_SCOPED = wrkslots._scoped_validation_run_cgroup_state
 _REAL_SAME_UID = wrkslots._capture_same_uid_process_path_census
 _REAL_OBSERVATIONS = wrkslots._same_uid_process_observations
 
+# The censuses that run find and grep trust them only as root-owned
+# executables in the initial identity user namespace; in the repository's
+# mapped-root namespace /usr/bin/find is not root-owned and they refuse.
+_REAL_CENSUS_COMMANDS = pytest.mark.skipif(
+    not wrkslots._has_identity_user_namespace(),
+    reason="the census commands are trusted only in the initial identity user namespace",
+)
+
+
+def _proc_root(tmp_path: Path, *pids: int) -> Path:
+    """A proc root listing only ``pids``, as the census-threads cases pin theirs.
+
+    The real same-UID census then reads this case's own processes and
+    nobody else's.  Unpinned, it met whatever non-dumpable processes the
+    host happened to carry, sent those to the privileged readers, and a
+    test run refuses that sudo (#2685) -- so recovery refused on the
+    guard, the case passed on the refusal alone, and the canary failed
+    the session.  In a mapped namespace the untrusted-executable refusal
+    stood in for the same nothing.
+    """
+    root = tmp_path / "proc"
+    root.mkdir(exist_ok=True)
+    for pid in pids:
+        (root / str(pid)).symlink_to(Path("/proc") / str(pid))
+    return root
+
 
 def _record(slot: str, cgroup_path: str | None) -> wrkslots.ActiveRecord:
     owner = None
@@ -375,6 +401,8 @@ def test_unclosed_census_never_clears_checkout_for_deletion(
     assert seal_path.is_file()
 
 
+@_REAL_CENSUS_COMMANDS
+@pytest.mark.ordinary_environment(reason="the census commands are trusted only in the initial identity user namespace (#2065)")
 def test_real_holder_with_real_unclosed_census_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -391,8 +419,19 @@ def test_real_holder_with_real_unclosed_census_refuses(
     # Only the same-UID census runs for real; one inventory bound makes
     # its non-closure deterministic while the holder guarantees a match.
     monkeypatch.setattr(wrkslots, "_SAME_UID_CENSUS_INVENTORIES", 1)
+    unclosed: list[wrkslots._CensusDidNotClose] = []
+
+    def census_spy(
+        paths: Sequence[Path], *, budget: wrkslots._ReadOnlyCommandBudget
+    ) -> wrkslots._ProcessPathCensus:
+        try:
+            return _REAL_SAME_UID(paths, budget=budget)
+        except wrkslots._CensusDidNotClose as exc:
+            unclosed.append(exc)
+            raise
+
     monkeypatch.setattr(
-        wrkslots, "_capture_same_uid_process_path_census", _REAL_SAME_UID
+        wrkslots, "_capture_same_uid_process_path_census", census_spy
     )
     holder: subprocess.Popen[str] = subprocess.Popen(
         ["sleep", "3600"],
@@ -401,11 +440,27 @@ def test_real_holder_with_real_unclosed_census_refuses(
         text=True,
         cwd=slot_path,
     )
+    proc_root = _proc_root(tmp_path, holder.pid)
+    monkeypatch.setattr(
+        wrkslots,
+        "_same_uid_process_observations",
+        lambda budget: _REAL_OBSERVATIONS(budget, proc_root),
+    )
     try:
         rc = _recover(project)
     finally:
         terminate_process(holder)
     assert rc == 3
+    # The census itself didn't close, and it had already found this
+    # holder in the fenced checkout.  A refusal from anywhere else -- the sudo
+    # guard included -- leaves this empty or naming nobody.
+    assert unclosed, "the real same-UID census never refused as unclosed"
+    assert any(
+        pid == holder.pid and Path(slot).parent == slot_path.parent
+        and Path(slot).name.startswith(f".{slot_path.name}.fenced.")
+        for exc in unclosed
+        for pid, slot, _kind, _detail in exc.found
+    ), [exc.found for exc in unclosed]
     assert slot_path.is_dir()
     assert finish_path.is_file()
     assert seal_path.is_file()
@@ -570,6 +625,8 @@ def test_evidence_changed_after_completed_round_refuses(
     assert seal_path.is_file()
 
 
+@_REAL_CENSUS_COMMANDS
+@pytest.mark.ordinary_environment(reason="the census commands are trusted only in the initial identity user namespace (#2065)")
 def test_handoff_in_unproven_round_then_motion_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -583,21 +640,20 @@ def test_handoff_in_unproven_round_then_motion_refuses(
     _owner_dead(monkeypatch, record)
     root = _tree(tmp_path)
     _real_scoped(monkeypatch, record, root)
+    refusals: list[wrkslots.Refusal] = []
+
+    def census_spy(
+        paths: Sequence[Path], *, budget: wrkslots._ReadOnlyCommandBudget
+    ) -> wrkslots._ProcessPathCensus:
+        try:
+            return _REAL_SAME_UID(paths, budget=budget)
+        except wrkslots.Refusal as exc:
+            refusals.append(exc)
+            raise
+
     monkeypatch.setattr(
-        wrkslots, "_capture_same_uid_process_path_census", _REAL_SAME_UID
+        wrkslots, "_capture_same_uid_process_path_census", census_spy
     )
-    inventories = 0
-
-    def observations(
-        budget: wrkslots._ReadOnlyCommandBudget,
-    ) -> tuple[wrkslots._AbsentProcessObservation, ...]:
-        nonlocal inventories
-        inventories += 1
-        if inventories > 1:
-            raise wrkslots._ProcessEvidenceChanged("injected late motion")
-        return _REAL_OBSERVATIONS(budget)
-
-    monkeypatch.setattr(wrkslots, "_same_uid_process_observations", observations)
     # The holder forks a child in the slot and exits; the child is the
     # live holder the first round meets and cannot prove unrelated.
     holder = subprocess.Popen(
@@ -616,11 +672,35 @@ def test_handoff_in_unproven_round_then_motion_refuses(
     assert holder.stdout is not None
     child_pid = int(holder.stdout.readline())
     holder.wait(timeout=10)
+    proc_root = _proc_root(tmp_path, child_pid)
+    inventories = 0
+
+    def observations(
+        budget: wrkslots._ReadOnlyCommandBudget,
+    ) -> tuple[wrkslots._AbsentProcessObservation, ...]:
+        nonlocal inventories
+        inventories += 1
+        if inventories > 1:
+            raise wrkslots._ProcessEvidenceChanged("injected late motion")
+        return _REAL_OBSERVATIONS(budget, proc_root)
+
+    monkeypatch.setattr(wrkslots, "_same_uid_process_observations", observations)
     try:
         rc = _recover(project)
     finally:
         os.kill(child_pid, signal.SIGKILL)
     assert rc == 3
+    # Motion after a round the census never proved is the plain
+    # evidence-changed refusal.  A round that had proven the child
+    # unrelated would refuse as unclosed instead, an empty first
+    # inventory would have closed at once, and the sudo guard's refusal
+    # names neither -- so this shows the first round really met the
+    # holder and couldn't prove it unrelated.
+    assert refusals, "the real same-UID census never refused"
+    assert any(
+        type(exc) is wrkslots.Refusal and "evidence changed" in str(exc)
+        for exc in refusals
+    ), refusals
     assert slot_path.is_dir()
     assert finish_path.is_file()
     assert seal_path.is_file()

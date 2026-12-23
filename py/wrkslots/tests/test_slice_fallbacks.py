@@ -5,8 +5,10 @@ validation teardown (escaped live members are caught by it)."""
 import dataclasses
 import functools
 import os
+import re
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -73,6 +75,68 @@ def _spawn_holder(path: Path) -> subprocess.Popen[str]:
     return holder
 
 
+# The censuses that run find and grep trust them only as root-owned
+# executables in the initial identity user namespace; in the repository's
+# mapped-root namespace /usr/bin/find is not root-owned and they refuse.
+_REAL_CENSUS_COMMANDS = pytest.mark.skipif(
+    not cli._has_identity_user_namespace(),
+    reason="the census commands are trusted only in the initial identity user namespace",
+)
+
+
+def _pin_census_to_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder_pid: int
+) -> None:
+    """Run the real fallback census over this case's own holder, without sudo.
+
+    The snapshot reads a proc root listing only the holder, the way the
+    census-threads cases pin theirs, so every entry the trusted readers
+    ask about is this user's.  Sudo, which a test run refuses (#2685),
+    therefore has a stand-in that runs the real trusted find and grep
+    through ``_run_same_uid_command``: the root-owned-executable check,
+    the argv bound and the census's own budget all stay in play, and the
+    mountinfo read doesn't go through it at all.  Unpinned, these cases
+    passed on whichever refusal came first -- the guard's on a bare host,
+    the untrusted-executable one in a mapped namespace -- because the
+    old assertion matched any refusal containing "us".
+    """
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    (proc_root / str(holder_pid)).symlink_to(Path("/proc") / str(holder_pid))
+    real = cli._absent_validate_process_snapshot
+    monkeypatch.setattr(
+        cli,
+        "_absent_validate_process_snapshot",
+        lambda include_owner_cgroups=True: real(
+            proc_root, include_owner_cgroups=include_owner_cgroups
+        ),
+    )
+
+    def privileged_as_same_uid(
+        program: Path,
+        arguments: Sequence[str],
+        *,
+        input_data: bytes | None = None,
+        input_limit: int = 1024 * 1024,
+        budget: cli._ReadOnlyCommandBudget | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        del input_limit  # this user's command takes the batch budget's bound
+        assert budget is not None
+        return cli._run_same_uid_command(
+            program, arguments, budget=budget, input_data=input_data
+        )
+
+    monkeypatch.setattr(cli, "_run_root_owned_command", privileged_as_same_uid)
+
+
+def _holder_refusal(holder_pid: int, fenced: Path) -> str:
+    """The refusal of a census that found the holder's own descriptor."""
+    return (
+        rf"^live process {holder_pid} uses slot {re.escape(str(fenced))}: "
+        rf"link={re.escape(str(fenced))}; stop it and retry$"
+    )
+
+
 @pytest.mark.ordinary_environment(reason="teardown falls back to a root-owned sudo and host scopes (#2065)")
 @pytest.mark.load_quarantine  # #2065 hot-host-census-tests: teardown falls back to a live host census
 def test_teardown_without_a_slice_falls_back_to_the_census(
@@ -91,6 +155,8 @@ def test_teardown_without_a_slice_falls_back_to_the_census(
     cli._assert_validate_teardown_unused(config, record, (fenced,))
 
 
+@_REAL_CENSUS_COMMANDS
+@pytest.mark.ordinary_environment(reason="the census commands are trusted only in the initial identity user namespace (#2065)")
 def test_teardown_escaped_member_is_caught_by_the_fallback_census(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -105,8 +171,9 @@ def test_teardown_escaped_member_is_caught_by_the_fallback_census(
         ),
     )
     holder = _spawn_holder(fenced)
+    _pin_census_to_holder(tmp_path, monkeypatch, holder.pid)
     try:
-        with pytest.raises(cli.Refusal, match="(?i)us"):
+        with pytest.raises(cli.Refusal, match=_holder_refusal(holder.pid, fenced)):
             cli._assert_validate_teardown_unused(
                 config, record, (fenced,)
             )
@@ -115,6 +182,8 @@ def test_teardown_escaped_member_is_caught_by_the_fallback_census(
         holder.wait(timeout=10)
 
 
+@_REAL_CENSUS_COMMANDS
+@pytest.mark.ordinary_environment(reason="the census commands are trusted only in the initial identity user namespace (#2065)")
 def test_teardown_empty_slice_does_not_excuse_a_live_holder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -131,8 +200,9 @@ def test_teardown_empty_slice_does_not_excuse_a_live_holder(
         functools.partial(cli._slice_subtree_state, cgroup_root=proc_root),
     )
     holder = _spawn_holder(fenced)
+    _pin_census_to_holder(tmp_path, monkeypatch, holder.pid)
     try:
-        with pytest.raises(cli.Refusal, match="(?i)us"):
+        with pytest.raises(cli.Refusal, match=_holder_refusal(holder.pid, fenced)):
             cli._assert_validate_teardown_unused(
                 config, record, (fenced,)
             )

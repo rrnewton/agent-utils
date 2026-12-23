@@ -81,8 +81,11 @@ def _rows(payload: dict[str, object]) -> dict[str, dict[str, object]]:
     return {str(row["slot"]): row for row in rows}
 
 
-# Unpinned: the real census runs while the writer lock is probed.
-@pytest.mark.real_process_evidence
+# The subject is when the audit censuses, not what the census finds, so the
+# pinned census serves: the lock is probed at the census's entry either way.
+# Unpinned, the real census reached sudo (#2685), the guard refused it, the
+# row went UNKNOWN, and the case still passed on the lock probe alone while
+# the canary failed the session.
 def test_audit_measures_outside_the_state_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -107,6 +110,10 @@ def test_audit_measures_outside_the_state_lock(
     payload = _python(root, tmp_path)
     assert observed["writer_lock_acquired"] is True
     assert payload["slots"], "fixture audit produced no rows"
+    # The census the lock probe wrapped actually answered: a refused one
+    # leaves the row UNKNOWN, which this case once accepted.
+    rows = _rows(payload)
+    assert rows["slot-a"]["verdict"] != "UNKNOWN", rows["slot-a"]
 
 
 def test_audit_revision_only_change_retains_rows(

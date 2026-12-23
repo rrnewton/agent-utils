@@ -1195,9 +1195,20 @@ def _in_process_recovery_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     monkeypatch.setattr(wrkslots, "_assert_slot_unused", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        wrkslots, "_capture_process_path_census", lambda *_a, **_k: wrkslots._ProcessPathCensus((), ())
-    )
+    # Every census the launcher stubs, not just the all-process one.  The
+    # same-UID census was missing here, so an in-process recovery ran it
+    # for real, it sent the host's non-dumpable processes to the
+    # privileged readers, and a test run refuses that sudo (#2685).  The
+    # legacy-recovery case passed on the refusal while the canary failed
+    # the session; one later case had already added both stubs by hand.
+    for census in (
+        "_capture_process_path_census",
+        "_capture_lsof_process_path_census",
+        "_capture_same_uid_process_path_census",
+    ):
+        monkeypatch.setattr(
+            wrkslots, census, lambda *_a, **_k: wrkslots._ProcessPathCensus((), ())
+        )
     monkeypatch.setattr(
         wrkslots, "_scoped_validation_run_cgroup_state", lambda _r: ("empty", None, "stub")
     )
@@ -3344,9 +3355,15 @@ def test_r4_the_legacy_recovery_path_is_unchanged(
 
     monkeypatch.setattr(wrkslots, "_capture_process_path_census", capture)
     monkeypatch.setattr(wrkslots, "_unit_proof_kill_step", no_kill)
-    wrkslots.main(["--project-root", str(project), "recover", "--coordinator-authorized",
-                   "--coordinator-pid", str(os.getpid())])
-    capsys.readouterr()
+    recovered = wrkslots.main(
+        ["--project-root", str(project), "recover", "--coordinator-authorized",
+         "--coordinator-pid", str(os.getpid())]
+    )
+    captured = capsys.readouterr()
+    # The recovery finished, not merely reached the census: while the
+    # same-UID census ran for real here, its sudo refusal could stop the
+    # recovery after these two entries and nothing noticed.
+    assert recovered == 0, captured.err
     assert census[:2] == [("capture", (fenced,)), ("verdict", fenced)], census
 
 
