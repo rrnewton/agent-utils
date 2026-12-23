@@ -48,6 +48,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import case_timings  # noqa: E402
 PY_ROOT = REPO_ROOT / "py"
 
+# The startup smokes ask whether an installed tool starts, never how
+# quickly (#3253). A fresh environment has no bytecode, so the first
+# wrkslots invocation compiles a 5.7 MB cli.py and its siblings for
+# about 4.4 CPU-seconds on Python 3.12, and nightly 50794774776 showed a four-CPU
+# runner building the Rust workspace beside a step can't be counted
+# on to deliver that inside fifteen wall seconds. Thirty, which these
+# calls carried, is the same bet with a little more room. The standalone check already gives
+# every command 300 seconds and the dependency smoke gives its
+# invocations no bound at all; the graph step keeps the real wall and
+# CPU ceilings, so this only names a tool that never answers.
+_STARTUP_BACKSTOP_SECONDS = 300
+
 
 @dataclass(frozen=True)
 class Project:
@@ -1077,7 +1089,7 @@ def _smoke_wheel(
             [str(python), "-m", project.package, *args],
             env=env,
             cwd=run_root,
-            timeout=30,
+            timeout=_STARTUP_BACKSTOP_SECONDS,
         )
         combined = result.stdout + result.stderr
         if "Traceback (most recent call last)" in combined:
@@ -1104,7 +1116,8 @@ def _smoke_wheel(
             invocations.append(guide_args)
         for command_args in invocations:
             result = _run(
-                [str(executable), *command_args], env=env, cwd=run_root, timeout=30
+                [str(executable), *command_args], env=env, cwd=run_root,
+                timeout=_STARTUP_BACKSTOP_SECONDS,
             )
             combined = result.stdout + result.stderr
             if "Traceback (most recent call last)" in combined:
@@ -1135,7 +1148,8 @@ def _smoke_wheel(
                           ["chat", "init", "--help"], ["chat", "run", "--help"],
                           ["chat", "tick", "--help"], ["chat", "reply", "--help"],
                           ["start", "--help"], ["mcp", "--help"]):
-            _run([agentctl_command, *arguments], env=env, cwd=run_root, timeout=30)
+            _run([agentctl_command, *arguments], env=env, cwd=run_root,
+                 timeout=_STARTUP_BACKSTOP_SECONDS)
         _run([str(python), "-c", "import agentctl.chat, agentctl.sessions, agentctl.mcp; "
               "import agentctl.foreign.agent_runner, agentctl.foreign.mcp.server"], env=env, cwd=run_root)
 

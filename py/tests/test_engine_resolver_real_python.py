@@ -239,9 +239,16 @@ def test_planted_nonpython_cache_entry_is_ignored(tmp_path: Path) -> None:
 
 
 def test_python3_pybin_invocation_still_works() -> None:
+    # The one real wrkslots in this file, where every other case runs
+    # a stub that prints and leaves. Importing it cold takes about
+    # 4.4 CPU-seconds on Python 3.12, which a loaded four-CPU runner didn't deliver
+    # inside the dispatch-wiring case's fifteen wall seconds
+    # (nightly 50794774776, #3253); thirty is the same bet with a
+    # little more room. This is a hang backstop, as the module
+    # docstring already says the waits here are.
     result = subprocess.run(
         ["python3", str(AU_ROOT / "py" / "bin" / "wrkslots"), "--version"],
-        cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=30,
+        cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=300,
     )
     assert result.returncode == 0, result.stderr
     assert "wrkslots" in result.stdout
