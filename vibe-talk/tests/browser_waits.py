@@ -50,6 +50,35 @@ def wait_until(page: Page, expression: str, what: str, *, seconds: float = HANG_
         page.wait_for_timeout(int(_POLL_S * 1000))
 
 
+def pause_clock(page: Page, *, seconds: float = HANG_BACKSTOP_MS / 1000) -> None:
+    """Pause the page's installed clock a second of page time from now, retrying with a
+    fresh target where the host outran the last one.
+
+    `pause_at` takes an absolute time, so the page has to be asked what now is first, and
+    that answer goes stale on the way back: a walk that aimed 1 ms ahead met "Cannot
+    fast-forward to the past" in nightly 50794774776. No fixed margin closes that race,
+    because a loaded host can spend any margin between the two calls, so this retries the
+    pause itself (the `click_when_clear` pattern) and only that error; anything else
+    Playwright says still fails the walk. The target is a date, which Playwright reads
+    exactly, where a bare number is seconds and the page's own milliseconds would land
+    millennia out. The jump stays a second a try, firing what's due at most once, and
+    `seconds` is the hang backstop, as above."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            page.clock.pause_at(str(page.evaluate("() => new Date(Date.now() + 1000).toISOString()")))
+            return
+        except PlaywrightError as error:
+            if "Cannot fast-forward to the past" not in str(error):
+                raise
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"pausing the page clock: every target was past before the pause landed, "
+                    f"still so after the hang backstop ({seconds:g}s)") from None
+
+
 def click_when_clear(page: Page, selector: str, *, seconds: float = HANG_BACKSTOP_MS / 1000) -> None:
     """Click as soon as the target can actually be clicked, retrying the click itself.
 
