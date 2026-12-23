@@ -289,6 +289,41 @@ test("frontier: 14 expands as the read crosses into it (`#3397`)", () => {
   assert.deepEqual(at("14.1", 1), [...ROOTS.slice(0, 15), "14.1", "14.2", "15"]);
 });
 
+test("frontier: depth beyond two, heading-only parents, and the author's numbers (`#3397`)", () => {
+  // Four levels with no paragraphs of their own: each parent's heading
+  // is its only chunk, and the read standing on the deepest heading
+  // still expands exactly its ancestors.
+  const bare = [
+    "# T", "",
+    "## One", "", "### One one", "", "#### One one one", "",
+    "##### Deep one", "", "##### Deep two", "", "##### Deep three", "", "##### Deep four", "",
+    "## Two", "", "### Two one", "",
+  ].join("\n");
+  const { blocks, model: built } = model(bare);
+  const deep = built.sections.find((s) => s.number === "1.1.1.2");
+  const nav = SECTIONS.buildScrubberNav(blocks, built, deep.start);
+  assert.deepEqual(rowOf(nav, built),
+    ["1", "1.1", "1.1.1", "1.1.1.1", "1.1.1.2", "1.1.1.3", "…(1.1.1.4)", "2"]);
+  // The title block stands at the first section, and skipped source
+  // levels collapse before the frontier ever sees them.
+  assert.deepEqual(rowOf(SECTIONS.buildScrubberNav(blocks, built, built.titleBlock), built), ["1", "2"]);
+  const skipped = "# T\n\n## Alpha\n\nWords.\n\n##### Deep\n\nWords.\n\n##### Deep two\n\nWords.\n\n## Beta\n\nWords.\n";
+  assert.deepEqual(rowReading("1.1", skipped).row, ["1", "1.1", "1.2", "2"]);
+  // Author numbers are opaque names by the time the frontier reads
+  // them: the tree decides the slice, never the spelling.
+  const authored = [
+    "# T", "",
+    "## III. Third", "", "Words.", "",
+    "### A. First", "", "Words.", "", "### B. Second", "", "Words.", "",
+    "### C. Third", "", "Words.", "", "### D. Fourth", "", "Words.", "",
+    "## IV. Fourth", "", "Words.", "", "### A. First", "", "Words.", "",
+  ].join("\n");
+  const { blocks: aBlocks, model: aBuilt } = model(authored);
+  const second = aBuilt.sections.find((s) => s.title === "Second");
+  assert.deepEqual(rowOf(SECTIONS.buildScrubberNav(aBlocks, aBuilt, second.start + 1), aBuilt),
+    ["III", "III.A", "III.B", "III.C", "…(III.D)", "IV"]);
+});
+
 test("frontier: every block's row keeps document order and one current (`#3397`)", () => {
   const { blocks, model: built } = model(frontierDocument());
   for (let block = 0; block < blocks.length; block += 1) {
