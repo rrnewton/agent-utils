@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, TypeVar, cast
 
-from agentctl import __version__, _chat_skill_links, agent, launch_spec, registry_layout
+from agentctl import __version__, _chat_skill_links, agent, launch_spec, orientation, registry_layout
 from agentctl.client import (
     AgentPaneInfo,
     CustomProcessIdentity,
@@ -5019,6 +5019,68 @@ class ManagedAgents:
 
         return self._agent_for_links(sender_header.ancestry())
 
+    def _orientation_documents(self) -> dict[str, dict[str, object]]:
+        """Readable records for an orientation, or none where the registry can't be listed."""
+        try:
+            return self._ordering_documents()
+        except Exception:
+            return {}
+
+    def _start_orientation(self, name: str) -> str:
+        """The one-time orientation a fresh brief carries (owner 358).
+
+        This edition records no manager edge, so the manager is the
+        ancestry-proved caller, else the designated coordinator where
+        that isn't the new agent itself, else nobody. Compose this
+        only where the brief is delivered: purpose derivation and the
+        direct-report cap read the brief and registry as the caller
+        left them, never the framed text.
+        """
+        try:
+            manager = self.caller_agent()
+        except Exception:
+            manager = None
+        if manager is None or manager == name:
+            designated = self._designated_name(self._orientation_documents())
+            manager = designated if designated != name else None
+        return orientation.render(name, manager, orientation.markers(self.registry))
+
+    def orientation_text(self) -> str:
+        """``agentctl orientation`` for the calling agent, blanks where unknown.
+
+        Identity is the ancestry-proved caller, else
+        ``AGENTCTL_AGENT`` where a record answers to it. The manager
+        is the recorded ``managed_by`` parent where it resolves in
+        this registry, else the designated coordinator where that
+        isn't the caller, and a cloud record gets the cloud paragraph
+        even though this edition can't start one. The command never
+        fails for an unknown caller and reads only: it migrates and
+        writes nothing, so a registry that doesn't exist yet still
+        gets the blank form.
+        """
+        documents = self._orientation_documents()
+        try:
+            name = self.caller_agent()
+        except Exception:
+            name = None
+        if name is None:
+            environment = os.environ.get("AGENTCTL_AGENT")
+            if environment is not None and registry_layout.is_agent_name(environment) \
+                    and environment in documents:
+                name = environment
+        if name is None:
+            return orientation.render(None, None, orientation.markers(self.registry))
+        manager = self._order_parents(documents).get(name)
+        if manager is None:
+            designated = self._designated_name(documents)
+            manager = designated if designated != name else None
+        document = documents.get(name, {})
+        launch = document.get("launch")
+        adapter = (launch.get("adapter") if isinstance(launch, dict)
+                   else document.get("adapter"))
+        return orientation.render(name, manager, orientation.markers(self.registry),
+                                  adapter == "agentcloud")
+
     def agent_for_holder_pid(self, pid: int) -> str | None:
         """The registered agent a proof-pipe holder acts for (#2935 relay)."""
         from agentctl import sender_header
@@ -7048,10 +7110,34 @@ class ManagedAgents:
                     # its first prompt; it gets as long as it has to start working.
                     readback_seconds=working_timeout,
                 ))
-                agent.send(client, self._target(record), self._queue(name), brief,
+                # Owner 358, composed here and nowhere earlier, so the
+                # purpose above came from the caller's own brief. A
+                # fresh conversation gets the orientation once and a
+                # resumed one gets nothing, since it already holds it.
+                # A single-line slash brief stays bare -- prose above it
+                # would turn a /goal into ordinary text -- and the
+                # orientation queues behind it only once the send
+                # itself succeeded, so a refused goal teaches nobody.
+                # The queue stamp is read from the pristine brief,
+                # because a hand-written sender header no longer
+                # stands on the first line.
+                taught = None if resume is not None else self._start_orientation(name)
+                slash = taught is not None and orientation.slash_brief(brief)
+                agent.send(client, self._target(record), self._queue(name),
+                           brief if taught is None or slash
+                           else orientation.with_brief(taught, brief),
                            ready_timeout=ready_timeout, working_timeout=working_timeout,
                            max_attempts=max_attempts, deliver_while_working=deliver_while_working,
-                           allow_legacy_workspace_binding=True)
+                           allow_legacy_workspace_binding=True,
+                           recipient_agent=record.name, recipient_token=record.token,
+                           sender_agent=agent._stamped_sender(brief))
+                if slash:
+                    assert taught is not None
+                    agent.queue_only(
+                        self._queue(name), self._target(record), taught,
+                        recipient_agent=record.name, recipient_token=record.token,
+                        sender_agent=agent._stamped_sender(brief),
+                    )
             # Keep the generation lock until its initial instruction and result
             # are captured; a replacement must never receive this launch's brief.
             status = self.status(name)
@@ -7894,8 +7980,11 @@ class ManagedAgents:
     def receipt(self, name: str, message_id: str) -> tuple[dict[str, object], int]:
         """Where one sent prompt ended, as one definite state (#2874).
 
-        The surface here is ``agentctl status NAME --message ID``; the
-        document and exit statuses are the shared receipt's. A stopped
+        ``agentctl adv delivery receipt NAME ID`` and ``agentctl
+        status NAME --message ID`` share this reader, with the same
+        document and exit statuses both ways. It reads an interactive
+        queue directory, so a turn-runner lane's numbered turns and a
+        Rust wrapper or cloud record aren't covered. A stopped
         agent's prompts answer from its archive record.
         """
         name = self._resolve_alias(name)

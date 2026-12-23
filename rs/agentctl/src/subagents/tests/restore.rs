@@ -6951,6 +6951,25 @@ fn restore_starts_a_claude_agent_fresh_when_its_transcript_is_gone_and_says_so()
         crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
             .unwrap();
     assert_eq!(notice["agents"][0]["action"], "revived-fresh");
+    // Owner 358: restore rides the revive's orientation and adds no
+    // second one of its own; its warning still queues behind it.
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    assert_eq!(
+        runs.iter()
+            .filter(|text| text.contains("Run agentctl orientation to read this again."))
+            .count(),
+        1,
+        "{runs:?}"
+    );
+    assert_eq!(
+        runs[0],
+        crate::orientation::render(
+            Some("lane"),
+            None,
+            &crate::orientation::default_markers(),
+            false,
+        )
+    );
 }
 
 #[test]
@@ -6985,6 +7004,16 @@ fn restore_resumes_a_claude_agent_whose_transcript_exists_or_cannot_be_checked()
         let revived = fixture.manager().load("lane").unwrap();
         assert_eq!(revived.native_session.unwrap().value, session);
         assert!(report["fresh_starts"].as_array().unwrap().is_empty());
+        assert!(
+            !fixture
+                .client
+                .runs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|text| text.contains("agentctl orientation")),
+            "a resumed restore taught nobody"
+        );
     }
 }
 

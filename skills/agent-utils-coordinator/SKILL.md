@@ -92,10 +92,13 @@ report it (and fix it in agent-utils if that is your job) rather than routing ar
 
 Teach an agent the shared rules once, at the top of its first brief, and don't teach them again
 in later messages. Repeated instructions cost tokens on every turn that follows, and a one-word
-prefix carries the state just as well once the agent knows the words. A fresh conversation gets
-the orientation — a new start, a fresh revive or restore, and a turnover successor, whose
-handoff is all it has. A resumed conversation doesn't, because it already holds it, and neither
-do ordinary sends, queued batches, or chat requests. agentctl renders the text itself, with
+prefix carries the state just as well once the agent knows the words. A fresh start with a brief
+gets the orientation, and so do a fresh revive or restore, a replace, and a turnover successor,
+whose handoff is all it has. A start with no brief isn't taught, though, since agentctl won't
+wake a turn just for that, and neither are `chat launch`, an adopted agent, or a turn-runner
+`reset`; point those at `agentctl orientation` when it matters. A resumed conversation doesn't
+get it either, because it already holds it, and neither do ordinary sends, queued batches, or
+chat requests. agentctl renders the text itself, with
 the names filled in, and one renderer serves both the injected text and `agentctl orientation`,
 so the two can't drift. This skill doesn't copy the wording for the same reason. Run the command
 if you want to read exactly what a lane was taught.
@@ -113,10 +116,13 @@ the only two the watcher reads. Everything else stays the system's to report —
 is running, whether a pane looks idle, whether a message arrived, whether a tool looks stuck —
 since an agent claiming those words would add a second, less reliable source for the same fact.
 Waiting counts as `BLOCKED:`, and the same line names what's being waited on, because the
-watcher quotes that line and nobody should have to open a pane to learn it. A registry that
-overrides `--done-marker` replaces those two words rather than adding to them, and its
-orientation renders its own words, because teaching `DONE:` to a lane whose watcher listens
-for something else would be worse than teaching nothing. Cloud agents aren't watched this way
+watcher quotes that line and nobody should have to open a pane to learn it. A registry that sets
+`done_markers` in its settings replaces those words rather than adding to them, and the watcher
+and the orientation both read that key, because teaching `DONE:` to a lane whose watcher listens
+for something else would be worse than teaching nothing. A watcher that still pins
+`--done-marker` on its command line is the exception: the flag wins for that watcher and warns,
+while orientations keep rendering the registry's words, so move the words into settings.
+Cloud agents aren't watched this way
 at all, so their orientation teaches the reply a person reads, not a notice nobody sends.
 
 Later messages carry no teaching at all. A send keeps its one-line header naming the sender, and

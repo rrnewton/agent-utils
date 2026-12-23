@@ -39,7 +39,7 @@ from agentctl.profiles import (
 )
 from agentctl.sessions import Sessions
 from agentctl.subagents import AgentRecord
-from .test_herdr_subagents import FakeManagedClient
+from .test_herdr_subagents import FakeManagedClient, oriented
 
 
 def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Sessions, FakeManagedClient, list[str]]:
@@ -820,7 +820,7 @@ def test_cli_headless_muse_profile_reaches_worker_with_exact_structured_argument
     assert captured[0]["harness_args"] == [
         "--reasoning-effort", "ultra", "--image=first.png", "--image=second.png",
     ]
-    assert captured[0]["brief"] == "return PROFILE_OK"
+    assert captured[0]["brief"] == oriented("worker", "return PROFILE_OK")
     assert fake.launched == []
 
 
@@ -2980,8 +2980,8 @@ def _visible_commands(root: object) -> tuple[object, list[str]]:
 
 def test_the_grouped_top_level_is_the_parser_exactly() -> None:
     # The tables hold names and headings and the parser holds everything
-    # else, so they have to agree exactly: the top level lists 39 of the
-    # 57 registered commands plus adv, the 18 moved ones sit in the adv
+    # else, so they have to agree exactly: the top level lists 40 of the
+    # 58 registered commands plus adv, the 18 moved ones sit in the adv
     # table, and no command is in both places or neither. This is what
     # keeps the next command from landing in no tier.
     _commands, visible = _visible_commands(cli.parser())
@@ -2990,9 +2990,9 @@ def test_the_grouped_top_level_is_the_parser_exactly() -> None:
              for name in group.commands if name not in group.refused]
     assert grouped[-1] == "adv" and "adv" not in visible
     assert sorted(grouped[:-1] + moved) == sorted(visible)
-    assert len(grouped) == len(set(grouped)) == 40
+    assert len(grouped) == len(set(grouped)) == 41
     assert len(moved) == len(set(moved)) == 18
-    assert len(visible) == 57
+    assert len(visible) == 58
     assert not set(grouped) & set(moved)
 
 
@@ -3542,7 +3542,7 @@ def _chat_listed(text: str) -> list[str]:
 def test_the_tier_table_is_the_parsers_exactly() -> None:
     from agentctl import chat as chat_module
 
-    # The table itself, exact: a recount at this base found 57 top-level
+    # The table itself, exact: a recount at this base found 58 top-level
     # commands, 18 of which move, plus four names refused by name.
     assert [(group.name, group.heading, group.commands, group.refused)
             for group in cli._ADV_GROUPS] == [
@@ -3673,10 +3673,10 @@ def test_adv_listings_and_every_help_form(
     assert "agentctl adv chat launch" in quickstart
     assert "agentctl chat launch" not in quickstart
 
-    # The top level lists 39 plus adv, under Learn more.
+    # The top level lists 40 plus adv, under Learn more.
     top_help = cli.parser().format_help()
     learn = top_help.split("\nLearn more:\n", 1)[1].split("\nOptions:", 1)[0]
-    assert _listed(learn) == ["quickstart", "userguide", "adv"]
+    assert _listed(learn) == ["orientation", "quickstart", "userguide", "adv"]
     assert cli._ADV_SUMMARY in " ".join(top_help.split())
     # Python has no help command, and adv doesn't invent one.
     code, out, err = _run_cli(capsys, ["help", "adv"])
@@ -3813,12 +3813,12 @@ def test_a_moved_verb_from_each_group_answers_the_same_both_ways(
         assert _run_cli(capsys, ["--registry", registry, *adv_form]) == _run_cli(
             capsys, ["--registry", registry, *alias]), adv_form
 
-    # No moved verb in this edition takes --json (the core reads all
-    # stayed at the top), so migrate-layout is the nearest case: an
-    # alias invocation's stdout still parses as exactly one document,
-    # with nothing on stderr.
-    assert not cli._JSON_COMMANDS & {
-        name for group in cli._ADV_GROUPS for name in group.commands}
+    # The receipt is the one moved verb that takes --json (the other
+    # core reads all stayed at the top), so migrate-layout is the
+    # nearest plain case: an alias invocation's stdout still parses
+    # as exactly one document, with nothing on stderr.
+    assert cli._JSON_COMMANDS & {
+        name for group in cli._ADV_GROUPS for name in group.commands} == {"receipt"}
     code, out, err = _run_cli(capsys, ["--registry", registry, "migrate-layout"])
     assert (code, err) == (0, "")
     assert cast("dict[str, object]", _pretty(out))["registry"] == registry

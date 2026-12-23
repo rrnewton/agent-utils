@@ -4522,22 +4522,24 @@ fn an_eden_muse_alias_replays_on_revive_twice() {
         candidate
     };
     assert!(manager
-        .candidate_policy_matches(&candidate(&old), &old)
+        .candidate_policy_matches(&candidate(&old), &old, None)
         .unwrap());
     let mut moved_alias = candidate(&old);
     moved_alias.slot_checkout_alias = Some(eden.mount.display().to_string());
     assert!(!manager
-        .candidate_policy_matches(&moved_alias, &old)
+        .candidate_policy_matches(&moved_alias, &old, None)
         .unwrap());
     let mut moved_slot = candidate(&old);
     moved_slot.slot_path = Some(eden.project.display().to_string());
-    assert!(!manager.candidate_policy_matches(&moved_slot, &old).unwrap());
+    assert!(!manager
+        .candidate_policy_matches(&moved_slot, &old, None)
+        .unwrap());
     // The self-referential heal is recognised from the slot
     // directory even though the cwd is the alias outside it.
     let mut self_referential = old.clone();
     self_referential.slot_project = Some(eden.slot_path.display().to_string());
     assert!(manager
-        .candidate_policy_matches(&candidate(&old), &self_referential)
+        .candidate_policy_matches(&candidate(&old), &self_referential, None)
         .unwrap());
 
     let call = format!(
@@ -9341,4 +9343,149 @@ fn a_refused_wrapper_launch_errors_and_leaves_the_lane_reviving() {
         true
     );
     assert_eq!(launches.calls(), ["lead"]);
+}
+
+// Owner 358: a fresh revive is taught before its old queue reaches it.
+
+fn orientation_text() -> String {
+    crate::orientation::render(
+        Some("worker"),
+        None,
+        &crate::orientation::default_markers(),
+        false,
+    )
+}
+
+fn queue_old_prompt(fixture: &Fixture, id: &str, text: &str) {
+    let queue = fixture.root.join("registry/agents/worker/queue/inbox");
+    agent::create_private_directory(&queue, "test queue lane", true, false).unwrap();
+    agent::atomic_json(
+        &queue.join(format!("{id}.json")),
+        &json!({"id": id, "text": text,
+                "queued_at": agent_queue::queue::unix_seconds() - 10.0}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_fresh_revive_orients_alone_before_the_carried_queue() {
+    let (fixture, _old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(result["orientation"]["delivered"], true, "{result}");
+    assert_eq!(result["queued_delivered"], json!(["m-1"]), "{result}");
+    // Typed order is the point: the old work never reaches an
+    // untaught conversation, although its queued_at is older.
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [orientation_text(), "queued prompt m-1".to_owned()]
+    );
+
+    // The resumed revive beside it types its queue and nothing else.
+    let (fixture, _old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert!(result.get("orientation").is_none(), "{result}");
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["queued prompt m-1"]);
+}
+
+#[test]
+fn an_interrupted_fresh_revive_still_orients_on_the_rerun() {
+    // The journal carries the fresh start, so a crash after launch
+    // doesn't lose the teaching. A journal an older build wrote has
+    // no such field, and its stopped record's mark answers instead.
+    for legacy_journal in [false, true] {
+        let (fixture, old) = recoverable("claude", false);
+        queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+        fixture
+            .manager()
+            .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+            .unwrap();
+        super::super::revive::fail_once("launched");
+        assert!(fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .is_err());
+        let path = journal_path(&fixture, &old);
+        let mut journal: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            journal["fresh"]["session"].as_str().is_some(),
+            "the journal names no fresh start: {journal}"
+        );
+        if legacy_journal {
+            journal.as_object_mut().unwrap().remove("fresh");
+            agent::atomic_json(&path, &journal).unwrap();
+        }
+        let result = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(result["revived"], true, "legacy={legacy_journal}: {result}");
+        assert_eq!(
+            *fixture.client.runs.lock().unwrap(),
+            [orientation_text(), "queued prompt m-1".to_owned()],
+            "legacy={legacy_journal}"
+        );
+    }
+}
+
+#[test]
+fn an_auto_fresh_muse_lane_is_oriented_and_told_it_started_fresh() {
+    // The notice the old plan set as a brief nothing sent: this test
+    // fails on the old code for the notice alone.
+    let (fixture, mut old) = recoverable("muse", false);
+    no_sessions(&mut old);
+    old.launch_spec = None;
+    fixture.manager().save(&old).unwrap();
+    let (_store, _store_guard) = pretend_muse_store(&fixture);
+    *fixture.client.muse_editor.lock().unwrap() = Some(
+        super::herdr_compatibility::MuseEditor::new("Launch overrides", false, None),
+    );
+    let result = match fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+    {
+        Ok(result) => result,
+        Err(error) => panic!(
+            "{error}\ncandidate: {}\njournal: {}",
+            fs::read_to_string(stage_path(&fixture, &old).join("agent.json")).unwrap_or_default(),
+            fs::read_to_string(journal_path(&fixture, &old)).unwrap_or_default()
+        ),
+    };
+    assert_eq!(result["revived"], true, "{result}");
+    assert!(
+        result["orientation"]["notice_message_id"]
+            .as_str()
+            .is_some(),
+        "{result}"
+    );
+    let typed: Vec<String> = fixture
+        .client
+        .literal_pastes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, text)| text.clone())
+        .chain(fixture.client.runs.lock().unwrap().iter().cloned())
+        .collect();
+    let orientation_at = typed
+        .iter()
+        .position(|text| text.contains("Run agentctl orientation to read this again."))
+        .unwrap_or_else(|| panic!("no orientation typed: {typed:?}"));
+    let notice_at = typed
+        .iter()
+        .position(|text| text.contains("restarted fresh after an outage"))
+        .unwrap_or_else(|| panic!("no auto-fresh notice typed: {typed:?}"));
+    assert!(orientation_at < notice_at, "{typed:?}");
 }

@@ -2053,20 +2053,52 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         drop(direct_lock);
         let queue_root = self.queue(agent_name)?;
         agent_queue::queue::prepare(&queue_root)?;
+        // Owner 358: a fresh conversation with a brief gets the
+        // orientation inside the brief's own queue item, so batching
+        // can't split the pair or order the teaching after the task.
+        // Composed here, after the purpose and cap reads above, and
+        // `options.brief` stays pristine for the roster message. A
+        // single-line slash brief queues bare first — the wrapper
+        // takes a non-batchable head alone — and the orientation
+        // follows as the next item. A resumed session, and a start
+        // with no brief, queue exactly what they queued before.
         let brief_id = match options.brief.as_deref().filter(|text| !text.is_empty()) {
-            Some(text) => Some(
-                self.enqueue_headless(
-                    &queue_root,
-                    text,
-                    None,
-                    "normal",
-                    "turn-boundary",
-                    None,
-                    false,
-                    None,
-                )?
-                .id,
-            ),
+            Some(text) => {
+                let orientation =
+                    (!resumed).then(|| self.orientation_for_record(&record, &record.name, false));
+                let slash = orientation
+                    .as_ref()
+                    .filter(|_| crate::orientation::slash_brief(text));
+                let prompt = match (&orientation, slash) {
+                    (Some(orientation), None) => crate::orientation::with_brief(orientation, text),
+                    _ => text.to_owned(),
+                };
+                let id = self
+                    .enqueue_headless(
+                        &queue_root,
+                        &prompt,
+                        None,
+                        "normal",
+                        "turn-boundary",
+                        None,
+                        false,
+                        None,
+                    )?
+                    .id;
+                if let Some(orientation) = slash {
+                    self.enqueue_headless(
+                        &queue_root,
+                        orientation,
+                        None,
+                        "normal",
+                        "turn-boundary",
+                        None,
+                        false,
+                        None,
+                    )?;
+                }
+                Some(id)
+            }
             None => None,
         };
         // The lock goes into the launch rather than down here (#3328

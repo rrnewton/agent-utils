@@ -2817,7 +2817,11 @@ pub fn token_marker(token: &str) -> String {
 }
 
 /// The sender agent a prompt's own text names: its sender header's sender, when it has one.
-fn header_sender(text: &str) -> Option<String> {
+/// pub(crate) for a caller that puts framing above a brief (the
+/// one-time orientation): the hand-written header no longer stands
+/// on the first line, so that caller reads it from the pristine
+/// brief and stamps it explicitly.
+pub(crate) fn header_sender(text: &str) -> Option<String> {
     text.lines()
         .next()
         .and_then(|first| crate::sender_header::parse(first.trim()))

@@ -367,8 +367,9 @@ registers: `receipt`, `prompts` and `answer` under delivery; `anchor`,
 `migrate-layout` under ops; `restore`, `restore-teams`, `reset` and
 `repair` under recovery; and `launch`, `init`, `tick`, `run` and
 `deregister` under chat administration, beside a `chat` that keeps
-`status`, `history`, `context`, `reply`, `close` and the guides. Some of
-those summaries say the edition refuses the command, and they still do.
+`status`, `history`, `context`, `reply`, `close` and the guides. Receipt
+is a real command here too (see below), while summaries that still say
+the edition refuses a command mean what they say.
 The four names it refuses by name without registering — `pacing`, `tabs`,
 `services`, `team` — refuse the same way under `adv`, exit 2 with nothing
 on stdout, and no listing promises them; names it doesn't know at all gain
@@ -975,6 +976,75 @@ direct-report cap: a manager already full refuses the start before any pane,
 record, slot claim, or brief, and the Rust edition's `delegate` and
 `start --takes-reports` are the way to split the team instead. See "The
 coordinator, the control tree, and the direct-report cap" below.
+
+### One orientation for a fresh conversation
+
+A brief doesn't need to teach the shared rules, because agentctl puts a
+short orientation above a fresh conversation's brief and leaves your
+words verbatim below it. The text names the agent and who it answers
+to, says which verdict words may open a reply when work stops — waiting
+counts as blocked, with the wait named in the same line — and explains
+messaging: `agentctl send` rather than a typed terminal, `--queue-only`
+toward a manager unless delivery proof is needed that turn, and no
+completion message where `watch-agents` runs. One renderer per edition
+serves the injected text and `agentctl orientation`, and the local text
+matches byte for byte across editions, so run that command when you want
+to read exactly what a lane was taught. It fills in the calling agent
+where ancestry proves it, else `$AGENTCTL_AGENT` where a record answers
+to it; an unknown caller gets blanks rather than an error, and the
+command writes and migrates nothing, a registry that doesn't exist yet
+included.
+
+Which paths teach is deliberately narrow:
+
+- A fresh start **with a brief** teaches once: an interactive lane in
+  either edition, a Rust headless wrapper lane in the brief's own queue
+  item, a Python turn-runner lane, and a cloud session, whose paragraph
+  admits that no watcher reads its verdict and puts the whole report in
+  the reply a person reads. Purpose, the direct-report cap, and the
+  roster still read your pristine brief, and a sender header you wrote
+  by hand still stamps the queue item's sender. The cloud size check
+  counts the orientation before any session exists; other paths keep
+  their existing check where it was.
+- In Rust, a fresh revive or harness switch sends the orientation alone
+  before the carried queue, with the auto-fresh notice behind it where
+  one applies. Restore rides that revive and adds nothing of its own.
+  A replace carries it inside the journalled first prompt, under the
+  new name, and a turnover successor gets it in the prompt its journal
+  records word for word, so a rerun can't refuse its own text after a
+  manager or settings change.
+- A single-line slash brief travels bare, because prose above a `/goal`
+  would turn it into ordinary text, and the orientation follows as its
+  own message. It goes only after that brief succeeds, so a refused
+  goal teaches nobody; a cloud goal keeps its orientation separate even
+  when the goal runs to several lines.
+- Nothing routine repeats it. Resumed conversations already hold it,
+  and ordinary sends, batches, and chat requests carry no teaching at
+  all. The chat bridge's silence reminders and notices about real
+  failures stay as they were, since those are news rather than a
+  refresher.
+
+The gaps are just as plain. A start with no brief sends nothing, rather
+than waking a turn just to teach, so give a lane a brief when you want
+it oriented. `chat launch`, adopt and attach-self, a turn-runner
+`reset`, `anchor --new-conversation`, and `herdr-subagents` stay
+untaught too, because none of them hands a fresh conversation a brief
+through a registry that can name its manager and its words; point such
+an agent at `agentctl orientation` when it matters. A crash in the
+small window after a fresh revive removes its journal can also lose
+the orientation along with the queue carry, and no rerun revisits
+either.
+
+The registry owns the verdict words. `done_markers` in
+`REGISTRY/settings.json` is a list of non-empty strings; with exactly
+two the order is finished, then blocked, and any other count renders
+the exact prefixes without inventing meanings for them. An absent or
+unusable value keeps `DONE:` and `BLOCKED:`, because damaged settings
+must never stop a start. `watch-agents` reads the same key, so the
+watcher and the teaching agree by construction. A command line that
+still pins `--done-marker` wins for that watcher only, and it warns on
+stderr that orientations render the registry's words; move the words
+into settings to bring the two back together.
 
 `--model` selects an accessible model; omission preserves the harness default.
 `--reasoning-effort` maps to the selected harness's structured effort option.
@@ -3207,9 +3277,14 @@ under `permission_denials` with its action (`waiting`, `denied`, `failed`,
 `gave-up`, `reported`, `due` under `--check-only`).
 
 A verdict is a prose line of the agent's last reply that starts with a
-`--done-marker` once its indentation and any reply bullet are stripped; the
-markers are `DONE:` and `BLOCKED:` unless `--done-marker` is given, which
-replaces them. The last reply runs from the first assistant block after the
+configured marker once its indentation and any reply bullet are stripped.
+The markers are `done_markers` in the registry's `settings.json`, else
+`DONE:` and `BLOCKED:` — the same words the one-time orientation teaches
+(see "One orientation for a fresh conversation" above). A
+`--done-marker` on the command line still replaces them for that watcher
+only, with a stderr warning that orientations render the registry's
+words, so a pinned unit can disagree with what its lanes were taught
+until the words move into settings. The last reply runs from the first assistant block after the
 last user turn on screen (Claude Code and Muse echo a turn as `❯ text`, Codex
 as `› text`) to the bottom, so a reply that opens with its verdict is read
 however long it is: Muse draws it as `◆ DONE: ...`, Claude Code as
@@ -4632,8 +4707,11 @@ pending (with its `deadline`), filed failed (with `reached_pane`, whether its
 text reached the target pane: `yes` never resend, `no` resend under the same ID,
 `unproven` resend under the same ID, which rechecks arrival (transcript and
 composer) before requeueing, never under a new ID), or set aside (#2874
-agentctl-send-pending-no-recipient). The Python edition answers the same
-receipt with `agentctl status NAME --message ID`. A send naming an existing
+agentctl-send-pending-no-recipient). Both editions run that receipt, and
+`agentctl status NAME --message ID` answers the same document. The
+printed field keeps the old `agentctl receipt` spelling, as printed
+exact commands do, while prose spells the current
+`agentctl adv delivery receipt NAME ID`. A send naming an existing
 `--message-id` answers that ID's definite state and types nothing new. Every
 send that does not end delivered prints the same `receipt`, and the running
 `watch-agents` tells a registered sender once about each of its prompts filed
@@ -5051,8 +5129,11 @@ verification finish first, bounded by the delivery's own timeouts, so a
 deadline cannot leave a prompt half-typed and filed possibly submitted.
 
 Every send ends in a definite state its sender can read (#2874
-agentctl-send-pending-no-recipient). `agentctl adv delivery receipt NAME ID` (Python:
-`agentctl status NAME --message ID`) says delivered (with the pane, the `proof` that decided it — `harness_transcript`, `native_goal`, `screen` or `lifecycle`, #3160 delivered-transcript-proof and #3180 codex-goal-pending-retype — its evidence words, and `transcript: proved` only for the first kind), pending
+agentctl-send-pending-no-recipient). `agentctl adv delivery receipt NAME ID` runs in both
+editions — Python answers it through the same reader as
+`agentctl status NAME --message ID`, for an interactive queue and its
+archive, though numbered turn-runner turns and Rust wrapper or cloud
+journals stay outside that reader — and it says delivered (with the pane, the `proof` that decided it — `harness_transcript`, `native_goal`, `screen` or `lifecycle`, #3160 delivered-transcript-proof and #3180 codex-goal-pending-retype — its evidence words, and `transcript: proved` only for the first kind), pending
 (with its deadline and transmission details such as the recorded recipient
 generation), held, inflight, failed (with `reached_pane`: `yes`, `no`, or
 `unproven`) or cancelled, and a stopped agent's prompts answer from its

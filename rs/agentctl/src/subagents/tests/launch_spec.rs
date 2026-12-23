@@ -1798,6 +1798,33 @@ fn harness_switch_applies_in_the_same_pane() {
         "{:?}",
         after.extra
     );
+    // Owner 358: the switched conversation is fresh, so the generic
+    // revive path taught it before the switch notice, exactly once.
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    let taught: Vec<_> = runs
+        .iter()
+        .filter(|text| text.contains("Run agentctl orientation to read this again."))
+        .collect();
+    assert_eq!(taught.len(), 1, "{runs:?}");
+    assert_eq!(
+        taught[0],
+        &crate::orientation::render(
+            Some("worker"),
+            None,
+            &crate::orientation::default_markers(),
+            false,
+        )
+    );
+    if let Some(notice) = runs
+        .iter()
+        .position(|text| text.contains("harness switched"))
+    {
+        let orientation = runs
+            .iter()
+            .position(|text| text.contains("Run agentctl orientation"))
+            .unwrap();
+        assert!(orientation < notice, "{runs:?}");
+    }
 }
 
 #[test]
@@ -2628,6 +2655,31 @@ fn replace_renames_the_lane_for_its_new_task() {
     let after = fixture.manager().load("mu-parser").unwrap();
     assert_eq!(after.purpose(), Some("Fix the parser".to_owned()));
     assert!(after.former_tokens().is_empty());
+    // Owner 358: one orientation, inside the journalled first prompt
+    // and under the new name the lane hasn't taken yet when it's
+    // composed. The generic revive path sent no second one.
+    let prompts = typed(&fixture);
+    let taught: Vec<_> = prompts
+        .iter()
+        .filter(|text| text.contains("Run agentctl orientation to read this again."))
+        .collect();
+    assert_eq!(taught.len(), 1, "{prompts:?}");
+    assert!(
+        taught[0].starts_with("[from coordinator via agentctl"),
+        "{}",
+        taught[0]
+    );
+    assert!(
+        taught[0].contains(&crate::orientation::render(
+            Some("mu-parser"),
+            None,
+            &crate::orientation::default_markers(),
+            false,
+        )),
+        "{}",
+        taught[0]
+    );
+    assert!(taught[0].contains("## Your task"), "{}", taught[0]);
 }
 
 #[test]

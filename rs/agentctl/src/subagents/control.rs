@@ -3130,6 +3130,103 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
     }
 
+    /// Whom an orientation says `agent` answers to (owner 358): the
+    /// recorded `managed_by` edge when a record of this registry still
+    /// answers to it, else the designated coordinator unless that is
+    /// the agent itself (`own_token` catches a coordinator about to be
+    /// renamed, whose designation still names its old name), else
+    /// nobody. Reads only, and an unreadable registry answers nobody
+    /// rather than refusing, because a help text must never fail.
+    pub(super) fn orientation_manager(
+        &self,
+        agent: &str,
+        edge: Option<&Edge>,
+        own_token: Option<&str>,
+    ) -> Option<String> {
+        let records = self.readable_records().unwrap_or_default();
+        let nodes = Self::control_nodes(&records);
+        let registry = PathBuf::from(self.registry_text());
+        if let Some(manager) = edge
+            .and_then(|edge| resolve(&nodes, &registry, edge))
+            .map(|node| node.name.clone())
+            .filter(|manager| manager != agent)
+        {
+            return Some(manager);
+        }
+        let (_, designated) = self.designated_record(&records).ok().flatten()?;
+        let designated = designated?;
+        (designated.name != agent && Some(designated.token.as_str()) != own_token)
+            .then_some(designated.name)
+    }
+
+    /// The orientation for `agent`, rendered with this registry's
+    /// verdict words.
+    pub(super) fn orientation_text(
+        &self,
+        agent: &str,
+        edge: Option<&Edge>,
+        own_token: Option<&str>,
+        cloud: bool,
+    ) -> String {
+        let manager = self.orientation_manager(agent, edge, own_token);
+        crate::orientation::render(
+            Some(agent),
+            manager.as_deref(),
+            &crate::orientation::markers(&self.registry),
+            cloud,
+        )
+    }
+
+    /// [`Self::orientation_text`] for a record in hand, taught under
+    /// `agent` — the new name, for a replace whose rename hasn't
+    /// happened yet.
+    pub(super) fn orientation_for_record(
+        &self,
+        record: &AgentRecord,
+        agent: &str,
+        cloud: bool,
+    ) -> String {
+        self.orientation_text(
+            agent,
+            record.edge(MANAGED_BY).as_ref(),
+            Some(&record.token),
+            cloud,
+        )
+    }
+
+    /// The orientation `agentctl orientation` prints for whoever
+    /// called: the ancestry-proved agent, else `$AGENTCTL_AGENT` when
+    /// a record answers to it (the headless wrapper sets it), else
+    /// blanks. Nothing here writes or migrates the registry, and an
+    /// unknown caller still gets the whole text.
+    pub(crate) fn orientation_for_caller(&self, env_agent: Option<&str>) -> String {
+        let records = self.readable_records().unwrap_or_default();
+        let proved = self.caller_edge().map(|edge| edge.agent);
+        let caller = match &proved {
+            Some(name) => Some(name.clone()),
+            None => env_agent
+                .filter(|candidate| {
+                    name(candidate).is_ok()
+                        && records.iter().any(|record| record.name == *candidate)
+                })
+                .map(str::to_owned),
+        };
+        let Some(caller) = caller else {
+            return crate::orientation::render(
+                None,
+                None,
+                &crate::orientation::markers(&self.registry),
+                false,
+            );
+        };
+        match records.iter().find(|record| record.name == caller) {
+            Some(record) => self.orientation_for_record(record, &caller, record.is_cloud()),
+            // A relay proof can name an agent this registry no longer
+            // holds; the name still stands, with no edge to read.
+            None => self.orientation_text(&caller, None, None, false),
+        }
+    }
+
     /// The live direct children of the proved caller `caller`, for
     /// `send --to-children` (#1904), in name order.
     pub(crate) fn live_children(&self, caller: &str) -> Result<Vec<String>> {

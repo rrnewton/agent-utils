@@ -11279,6 +11279,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     supersede_key,
                     None,
                     provenance.as_ref(),
+                    None,
                 )
             };
             (result, record.is_headless())
@@ -16280,15 +16281,53 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             // A just-started harness may take longer than READBACK to print its first prompt;
             // it gets as long as it has to start working.
             let readback = Some(options.delivery.working_timeout);
+            // Owner 358: a fresh conversation gets the orientation once,
+            // composed here and nowhere earlier, so the purpose line,
+            // the cap preflight, and the roster hash all read the
+            // caller's own brief. A resumed conversation already holds
+            // it, and a start with no brief sends nothing rather than
+            // waking a turn just to teach. A single-line slash brief
+            // travels bare, since the harness acts on it only alone;
+            // its orientation queues behind it for the next drain,
+            // rather than holding this start for the goal's first turn.
+            // The typed-size check stays where it was, at enqueue.
+            let orientation = options
+                .resume
+                .is_none()
+                .then(|| self.orientation_for_record(&record, &record.name, false));
+            let slash = orientation
+                .as_ref()
+                .filter(|_| crate::orientation::slash_brief(&brief));
+            let prompt = match (&orientation, slash) {
+                (Some(orientation), None) => crate::orientation::with_brief(orientation, &brief),
+                _ => brief.clone(),
+            };
+            // The queue stamp is read from the pristine brief,
+            // because a hand-written sender header no longer
+            // stands on the first line once the orientation opens
+            // the prompt; Python's start does the same.
+            let header_sender = agent::header_sender(&brief);
             self.send_record(
                 &record,
-                &brief,
+                &prompt,
                 options.delivery,
                 None,
                 None,
                 readback,
                 None,
+                header_sender.as_deref(),
             )?;
+            if let Some(orientation) = slash {
+                agent::queue_identified_managed(
+                    &self.target(&record)?,
+                    &self.queue(&record.name)?,
+                    orientation,
+                    None,
+                    None,
+                    None,
+                    &self.enqueue_stamps(&record),
+                )?;
+            }
             // Codex writes its conversation's rollout only once it has a first prompt, so a
             // session the launch could not see may be held now (#916).
             if record.native_session.is_none()
@@ -20307,6 +20346,7 @@ its drain would also type, so it was not queued",
             None,
             None,
             None,
+            None,
         )?;
         if result.outcome.as_str() != "delivered" {
             return Err(fail(format!(
@@ -22429,6 +22469,7 @@ its drain would also type, so it was not queued",
         supersede_key: Option<&str>,
         readback: Option<Duration>,
         provenance: Option<&RawSlashProvenance>,
+        header_sender: Option<&str>,
     ) -> Result<QueueResult> {
         if provenance.is_some() {
             Self::raw_slash_record(record)?;
@@ -22470,6 +22511,16 @@ its drain would also type, so it was not queued",
             expected_workspace: self.project_workspace()?,
             readback,
         };
+        let mut stamps = self.enqueue_stamps_with_provenance(record, provenance);
+        // Framing above a brief (the orientation) moves a
+        // hand-written sender header off the first line, where
+        // enqueue would have read it; the caller that added the
+        // framing hands that sender over explicitly. A raw slash
+        // command never takes it: its sender is only ever the
+        // provenance's, owner console included.
+        if provenance.is_none() && stamps.sender_agent.is_none() {
+            stamps.sender_agent = header_sender.map(str::to_owned);
+        }
         match message_id {
             Some(identifier) => agent::send_identified_managed(
                 &client,
@@ -22479,7 +22530,7 @@ its drain would also type, so it was not queued",
                 options,
                 identifier,
                 supersede_key,
-                &self.enqueue_stamps_with_provenance(record, provenance),
+                &stamps,
             ),
             None => agent::send_managed(
                 &client,
@@ -22488,7 +22539,7 @@ its drain would also type, so it was not queued",
                 text,
                 options,
                 supersede_key,
-                &self.enqueue_stamps_with_provenance(record, provenance),
+                &stamps,
             ),
         }
     }
@@ -26912,6 +26963,21 @@ pub(crate) mod tests {
             self.cancelled.load(Ordering::SeqCst)
         }
     }
+    /// What a fresh start types for `brief` in a fixture with no
+    /// manager and the default words (owner 358), from the renderer
+    /// itself rather than a second copy of the prose.
+    pub(crate) fn oriented(name: &str, brief: &str) -> String {
+        crate::orientation::with_brief(
+            &crate::orientation::render(
+                Some(name),
+                None,
+                &crate::orientation::default_markers(),
+                false,
+            ),
+            brief,
+        )
+    }
+
     /// A registry over a fake Herdr client; the chat service's tests use it too.
     pub(crate) struct Fixture {
         pub(crate) root: PathBuf,
@@ -29530,7 +29596,10 @@ pub(crate) mod tests {
             .store(true, Ordering::Relaxed);
         let status = fixture.start(Some("initial task".to_owned()));
         assert_eq!(status["lifecycle"], "running");
-        assert_eq!(*fixture.client.runs.lock().unwrap(), ["initial task"]);
+        assert_eq!(
+            *fixture.client.runs.lock().unwrap(),
+            [oriented("worker", "initial task")]
+        );
     }
 
     #[test]

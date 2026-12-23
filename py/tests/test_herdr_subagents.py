@@ -16,6 +16,7 @@ from typing import cast
 import pytest
 
 from agentctl import agent as delivery
+from agentctl import orientation
 from agentctl.client import (
     AgentIdentity, AgentPaneInfo, CustomProcessIdentity, HerdrClient,
     MuseHookPretrust, MusePretrustReport, Pane, PaneShellProof,
@@ -45,6 +46,17 @@ HOOKS_TRUST_DIALOG_TEXT = (
     "  3. Continue without trusting\n"
     "Up/Down to choose, Enter to confirm. Esc continues without trusting.\n"
 )
+
+
+def oriented(name: str, brief: str, manager: str | None = None) -> str:
+    """A fresh brief as typed: the one-time orientation (owner 358) above it.
+
+    The renderer's bytes are pinned as literals in
+    test_agentctl_orientation; lifecycle cases use it so they keep
+    asserting the exact submission rather than settling for a suffix.
+    """
+    return orientation.with_brief(
+        orientation.render(name, manager, orientation.DEFAULT_MARKERS), brief)
 
 
 class FakeManagedClient:
@@ -631,7 +643,7 @@ def test_named_workers_share_workspace_but_never_reuse_tabs(tmp_path: Path, monk
     second = manager.start("two", cwd=str(tmp_path), harness="claude", model="selected-model")
     assert first["workspace_id"] == second["workspace_id"] == "w1"
     assert first["pane_id"] != second["pane_id"]
-    assert fake.submitted == ["start here"]
+    assert fake.submitted == [oriented("one", "start here")]
     assert fake.launched[0][3] == ("--no-alt-screen",)
     assert fake.launched[1][3] == ("--session-id", cast(dict[str, str], second["native_session"])["value"], "--model", "selected-model")
     assert [item["name"] for item in manager.list()] == ["one", "two"]
@@ -1795,7 +1807,7 @@ def test_muse_start_answers_the_hooks_dialog_and_delivers_the_brief(
     assert fake.hooks_answers == [("decline", 39)]
     # Decline never pre-trusts (#1972): no approve call is even attempted.
     assert fake.pretrust_calls == []
-    assert fake.submitted == ["do the thing"]
+    assert fake.submitted == [oriented("worker", "do the thing")]
     assert status["lifecycle"] == "running"
     assert "declined hook trust (39 hooks) per built-in default" in capsys.readouterr().err
 
@@ -1830,7 +1842,7 @@ def test_muse_start_trusts_hooks_only_under_an_explicit_trust_setting(
     assert len(fake.pretrust_calls) == 1
     assert fake.pretrust_cwds == [str(tmp_path)]
     assert fake.hooks_answers == []
-    assert fake.submitted == ["do the thing"]
+    assert fake.submitted == [oriented("worker", "do the thing")]
     assert "pre-trusted plugin:ours:hook:new (sha256:new) per profile 'muse-x' in profiles.json" in capsys.readouterr().err
 
 
@@ -1862,7 +1874,7 @@ def test_muse_start_falls_back_to_the_dialog_when_pretrust_fails(
     )
     assert len(fake.pretrust_calls) == 1
     assert fake.hooks_answers == [("trust", 39)]
-    assert fake.submitted == ["do the thing"]
+    assert fake.submitted == [oriented("worker", "do the thing")]
     assert "hook pre-trust failed" in capsys.readouterr().err
 
 

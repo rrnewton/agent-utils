@@ -45,6 +45,7 @@ pub mod lineage;
 pub mod lock_wait;
 pub(crate) mod masked;
 pub(crate) mod mcp;
+pub(crate) mod orientation;
 pub mod pacing;
 pub mod pane_admission;
 pub(crate) mod paste_backstop;

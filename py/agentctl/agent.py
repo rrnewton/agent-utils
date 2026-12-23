@@ -3480,8 +3480,9 @@ def receipt_document(
 ) -> tuple[dict[str, object], int]:
     """Where ``message_id`` ended in the queue at ``root``, as one definite state (#2874).
 
-    Answers the shared receipt document and exit statuses; the
-    surface here is ``agentctl status NAME --message ID``.
+    Answers the shared receipt document and exit statuses, for
+    ``agentctl adv delivery receipt NAME ID`` and for
+    ``agentctl status NAME --message ID``.
     """
     found = _phase_paths(root, message_id)
     acknowledged = False

@@ -931,11 +931,55 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(brief) = options.brief.take() {
             options.brief = Some(crate::agent::with_shown_note(&brief, None).into_owned());
         }
-        if options
+        // Owner 358: a cloud start is always fresh, so a brief brings
+        // the orientation with it. It's composed into a separate
+        // prompt and `options.brief` is left alone, because the
+        // record's purpose and the cap check below read the caller's
+        // own words, and a start with no brief creates exactly what
+        // it created before. A leading /goal (the naive predicate
+        // below, multiline included) and a single-line slash brief
+        // both travel bare, since ingress and the harness act on them
+        // only alone; their orientation follows as its own send. The
+        // size check runs on the text that will actually travel as
+        // the first input, orientation included, before any session
+        // exists.
+        let orientation = options.brief.as_ref().map(|_| {
+            self.orientation_text(
+                agent_name,
+                self.prepared_manager_edge().as_ref(),
+                None,
+                true,
+            )
+        });
+        let leading_goal = options
             .brief
             .as_deref()
-            .is_some_and(|brief| brief.len() > MAX_CLOUD_TEXT_BYTES)
-        {
+            .is_some_and(|brief| brief.trim_start().starts_with("/goal"));
+        let slash_brief = !leading_goal
+            && options
+                .brief
+                .as_deref()
+                .is_some_and(crate::orientation::slash_brief);
+        let first_prompt = (!leading_goal)
+            .then(|| {
+                options.brief.as_deref().map(|brief| {
+                    if slash_brief {
+                        brief.to_owned()
+                    } else {
+                        crate::orientation::with_brief(
+                            orientation.as_deref().expect("a brief brings one"),
+                            brief,
+                        )
+                    }
+                })
+            })
+            .flatten();
+        let first_input_bytes = if leading_goal {
+            options.brief.as_deref().map(str::len)
+        } else {
+            first_prompt.as_deref().map(str::len)
+        };
+        if first_input_bytes.is_some_and(|bytes| bytes > MAX_CLOUD_TEXT_BYTES) {
             return Err(fail(format!(
                 "agentcloud brief exceeds {MAX_CLOUD_TEXT_BYTES} bytes; agentcloudctl takes the first input as one argument, so shorten it and send the remainder with agentctl send"
             )));
@@ -979,8 +1023,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .brief
             .as_deref()
             .filter(|brief| brief.trim_start().starts_with("/goal"));
-        if let Some(brief) = options.brief.as_deref().filter(|_| goal_brief.is_none()) {
-            create.extend(["--prompt".to_owned(), brief.to_owned()]);
+        if let Some(prompt) = first_prompt {
+            create.extend(["--prompt".to_owned(), prompt]);
         }
 
         // The project workspace policy places the terminal tab exactly as for a local worker,
@@ -1098,19 +1142,50 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut deferred = None;
         if let Some(brief) = goal_brief.filter(|_| verified) {
             // The viewer start can take seconds; recheck placement immediately before delivery,
-            // exactly as an ordinary send does.
+            // exactly as an ordinary send does. The orientation follows
+            // only a goal that actually landed: a refused policy or a
+            // failed goal sends no teaching after it.
             let delivered = self
                 .cloud_workspace_policy(&record)
                 .and_then(|()| self.cloud_send_record(&record, brief, None));
+            match delivered {
+                Ok(_) => {
+                    if let Err(error) = self.cloud_send_record(
+                        &record,
+                        orientation.as_deref().expect("a brief brings one"),
+                        None,
+                    ) {
+                        deferred = Some(format!(
+                            "session {session} is running and attached and its /goal brief was delivered, but the orientation after it was not: {error}"
+                        ));
+                    }
+                }
+                Err(error) => {
+                    deferred = Some(format!(
+                        "session {session} is running and attached, but its /goal brief was not delivered: {error}"
+                    ));
+                }
+            }
+        } else if slash_brief && verified {
+            // The slash brief rode --prompt bare; its orientation is
+            // the next input, under the same placement recheck an
+            // ordinary send gets.
+            let delivered = self.cloud_workspace_policy(&record).and_then(|()| {
+                self.cloud_send_record(
+                    &record,
+                    orientation.as_deref().expect("a brief brings one"),
+                    None,
+                )
+            });
             if let Err(error) = delivered {
                 deferred = Some(format!(
-                    "session {session} is running and attached, but its /goal brief was not delivered: {error}"
+                    "session {session} is running and attached and its slash brief was its first input, but the orientation after it was not delivered: {error}"
                 ));
             }
         }
         if !verified {
             let brief = if options.brief.is_some() {
-                "the brief was NOT queued; "
+                "the brief was NOT queued, and neither was its orientation; "
             } else {
                 ""
             };
@@ -3354,29 +3429,38 @@ exit 0
             .unwrap();
 
         let calls = fixture.calls();
-        assert_eq!(
-            calls[0],
-            strings(&[
-                "create",
-                "--ws-url",
-                ENDPOINT,
-                "--title",
-                "sub-worker",
-                "--harness",
-                "claude-code",
-                "--model",
-                "claude-opus",
-                "--effort",
-                "high",
-                "--provision",
-                "--envspec",
-                "monorepo",
-                "--purpose",
-                "sub-worker checkout",
-                "--prompt",
-                "Run hostname, then reply DONE.",
-            ])
+        // Owner 358: the cloud orientation (no watcher reads it)
+        // stands above the brief in the one --prompt, exact bytes.
+        let prompt = crate::orientation::with_brief(
+            &crate::orientation::render(
+                Some("sub-worker"),
+                None,
+                &crate::orientation::default_markers(),
+                true,
+            ),
+            "Run hostname, then reply DONE.",
         );
+        let mut expected = strings(&[
+            "create",
+            "--ws-url",
+            ENDPOINT,
+            "--title",
+            "sub-worker",
+            "--harness",
+            "claude-code",
+            "--model",
+            "claude-opus",
+            "--effort",
+            "high",
+            "--provision",
+            "--envspec",
+            "monorepo",
+            "--purpose",
+            "sub-worker checkout",
+            "--prompt",
+        ]);
+        expected.push(prompt);
+        assert_eq!(calls[0], expected);
         assert_eq!(calls[1], ["list", "--ws-url", ENDPOINT]);
         let commands = fixture.herdr.commands.lock().unwrap().clone();
         assert_eq!(commands.len(), 1);
@@ -3422,6 +3506,10 @@ exit 0
         assert!(
             !record["arguments"].to_string().contains("reply DONE"),
             "the brief is input, not launch policy"
+        );
+        assert!(
+            !record["arguments"].to_string().contains("orientation"),
+            "neither is its orientation"
         );
     }
 
@@ -3480,6 +3568,69 @@ exit 0
     }
 
     #[test]
+    fn a_cloud_prompt_names_the_manager_and_counts_the_orientation() {
+        // The record doesn't exist when the prompt is composed, so
+        // the manager comes from the prepared edges and the
+        // designation (owner 358). A brief that fits alone and
+        // doesn't fit taught refuses before any session exists.
+        let fixture = Fixture::new();
+        fixture.list_row(true);
+        fixture.start(None).unwrap();
+        let template = fixture.record();
+        let mut coord = template.clone();
+        coord["name"] = json!("coord");
+        coord["token"] = json!("coord-generation");
+        coord["pane_id"] = json!("coord-pane");
+        coord["tab_id"] = json!("coord-tab");
+        coord["session_value"] = Value::Null;
+        coord["native_session"] = Value::Null;
+        coord.as_object_mut().unwrap().remove("managed_by");
+        coord.as_object_mut().unwrap().remove("created_by");
+        let directory = fixture.root.join("registry/agents/coord");
+        DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        agent::atomic_json(&directory.join("agent.json"), &coord).unwrap();
+        fixture.manager().coordinator_set("coord").unwrap();
+        fixture
+            .manager()
+            .start_with_reasoning_effort(
+                "directed",
+                &fixture.root,
+                "high",
+                fixture.options(Some("the task")),
+            )
+            .unwrap();
+        let calls = fixture.calls();
+        let create = calls.iter().rev().find(|call| call[0] == "create").unwrap();
+        let prompt = &create[create.iter().position(|arg| arg == "--prompt").unwrap() + 1];
+        assert_eq!(
+            prompt,
+            &crate::orientation::with_brief(
+                &crate::orientation::render(
+                    Some("directed"),
+                    Some("coord"),
+                    &crate::orientation::default_markers(),
+                    true,
+                ),
+                "the task",
+            )
+        );
+        let calls = fixture.calls().len();
+        let brief = "x".repeat(MAX_CLOUD_TEXT_BYTES - 10);
+        let error = fixture
+            .manager()
+            .start_with_reasoning_effort(
+                "oversized",
+                &fixture.root,
+                "high",
+                fixture.options(Some(&brief)),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeds"), "{error}");
+        assert_eq!(fixture.calls().len(), calls, "a session was created anyway");
+    }
+
+    #[test]
     fn unverified_create_keeps_the_session_attached_but_fails_loudly() {
         let fixture = Fixture::new();
         fixture.respond(
@@ -3490,7 +3641,7 @@ exit 0
         );
         let message = fixture.start(Some("task")).unwrap_err().to_string();
         assert!(message.contains("UNVERIFIED"));
-        assert!(message.contains("brief was NOT queued"));
+        assert!(message.contains("brief was NOT queued, and neither was its orientation"));
         assert!(message.contains("Do not start it again"));
         let record = fixture.record();
         assert_eq!(record["lifecycle"], "running");
@@ -3523,6 +3674,48 @@ exit 0
         assert_eq!(calls[1][0], "send");
         assert_eq!(calls[1][6], "/goal finish the migration");
         assert!(!calls[1].contains(&"--end-of-turn".to_owned()));
+        // The goal travels bare, so ingress still consumes it; the
+        // orientation is the next input, whole (owner 358).
+        assert_eq!(calls[2][0], "send");
+        assert_eq!(
+            calls[2][6],
+            crate::orientation::render(
+                Some("sub-worker"),
+                None,
+                &crate::orientation::default_markers(),
+                true,
+            )
+        );
+    }
+
+    #[test]
+    fn a_slash_brief_rides_the_prompt_bare_and_its_orientation_follows() {
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        fixture.start(Some("/help")).unwrap();
+        let calls = fixture.calls();
+        let prompt = calls[0].iter().position(|arg| arg == "--prompt").unwrap();
+        assert_eq!(calls[0][prompt + 1], "/help");
+        assert_eq!(calls[1][0], "send");
+        assert_eq!(
+            calls[1][6],
+            crate::orientation::render(
+                Some("sub-worker"),
+                None,
+                &crate::orientation::default_markers(),
+                true,
+            )
+        );
+        // And a start with no brief sends nothing at all.
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        fixture.start(None).unwrap();
+        assert!(
+            !fixture.verbs().iter().any(|verb| verb == "send"),
+            "{:?}",
+            fixture.verbs()
+        );
+        assert!(!fixture.calls()[0].contains(&"--prompt".to_owned()));
     }
 
     #[test]
@@ -5613,7 +5806,7 @@ exit 0
         assert!(message.contains("\"elsewhere\""), "{message}");
         assert!(
             !fixture.verbs().iter().any(|verb| verb == "send"),
-            "the goal was delivered to a misplaced agent"
+            "the goal, or its orientation, was delivered to a misplaced agent"
         );
         assert_eq!(fixture.record()["lifecycle"], "running");
     }

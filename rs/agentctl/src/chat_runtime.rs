@@ -58862,6 +58862,9 @@ is unknown\n"
         let key = admitted(&state, 1).remove(0);
         let prompt = prompted(&state, &key);
         assert!(!prompt.contains("CHAT_REPLY"), "{prompt}");
+        // Owner 358: a chat request is routine traffic, so it never
+        // carries the fresh conversation's orientation.
+        assert!(!prompt.contains("agentctl orientation"), "{prompt}");
         assert!(
             prompt.contains(&format!(
                 "\n\nNothing you print reaches the chat: send each reply by writing it to a file and \

@@ -1703,6 +1703,29 @@ impl Proof {
     }
 }
 
+/// A fresh conversation one revive starts, carried from the plan
+/// through the journal to the finished result (owner 358). The
+/// candidate drops the fresh mark and `StartOptions.resume` names a
+/// session either way, so without this an interrupted auto-fresh
+/// revive couldn't be recognised on the rerun, and its notice —
+/// the brief the old plan set and nothing ever sent — stayed lost.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct FreshStart {
+    /// The fresh conversation's session, as the plan chose it.
+    session: String,
+    /// Why it's fresh, as the mark or the auto-fresh plan said.
+    reason: String,
+    /// The auto-fresh Muse notice, when this plan minted the
+    /// session itself; an explicit mark has none, since whoever
+    /// marked it owns the explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
+    /// Keys a newer agentctl added, kept when this record is written back (#809
+    /// chat-bridge-json-forward-compat).
+    #[serde(flatten)]
+    unknown: crate::forward_compat::KeptKeys,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Journal {
     #[serde(skip)]
@@ -1721,6 +1744,12 @@ pub(super) struct Journal {
     stopped_record_sha256: String,
     ready_record_sha256: Option<String>,
     proof: Proof,
+    /// The fresh conversation this revive starts, when it starts
+    /// one (owner 358). Absent in a resumed revive and in every
+    /// journal an older build wrote; the stopped record's own mark
+    /// still answers for an explicit fresh one of those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fresh: Option<FreshStart>,
     /// Keys a newer agentctl added, kept when this record is written back (#809
     /// chat-bridge-json-forward-compat).
     #[serde(flatten)]
@@ -1983,6 +2012,10 @@ fn parse_journal(path: &Path) -> Result<Journal> {
             .as_deref()
             .is_some_and(|value| !valid_digest(value))
         || (journal.phase != "launching" && journal.ready_record_sha256.is_none())
+        || journal.fresh.as_ref().is_some_and(|fresh| {
+            !valid_metadata_text(&fresh.session)
+                || fresh.notice.as_deref().is_some_and(str::is_empty)
+        })
         || !journal.proof.valid()
     {
         return Err(invalid());
@@ -2164,6 +2197,8 @@ struct LaunchPlan {
     /// launched candidate makes such an id durable; a dry run must
     /// not name it (#1603 agentctl-orphaned-harness).
     ephemeral_native: bool,
+    /// The fresh conversation this plan starts, when it starts one.
+    fresh: Option<FreshStart>,
     project_workspace: Option<String>,
     slot_command: Option<String>,
     relay_command: Option<String>,
@@ -2523,9 +2558,22 @@ fn with_declared_overrides(record: &AgentRecord, argv: Vec<String>) -> Result<Ve
     Ok(out)
 }
 
-/// The exact harness arguments a revive of `record` launches.
-fn expected_arguments(record: &AgentRecord, pinned: Option<&str>) -> Result<Vec<String>> {
-    if let Some((session, _)) = fresh_revive(record) {
+/// The exact harness arguments a revive of `record` launches, and
+/// so the arguments its candidate must carry. `fresh` is the attempt's
+/// fresh session from its journal (owner 358), which an auto-fresh
+/// Muse revive needs here: no mark stands on its old record, so
+/// reading only the mark expected a `resume` selector the fresh
+/// launch never carried, and every auto-fresh candidate failed
+/// verification as unpinned.
+fn expected_arguments(
+    record: &AgentRecord,
+    pinned: Option<&str>,
+    fresh: Option<&str>,
+) -> Result<Vec<String>> {
+    if let Some(session) = fresh
+        .map(str::to_owned)
+        .or_else(|| fresh_revive(record).map(|(session, _)| session))
+    {
         if let Some(argv) = spec_arguments(record) {
             let argv = launch_spec::fresh_arguments(&record.harness, &argv, &session)?;
             return with_declared_overrides(record, argv);
@@ -3077,16 +3125,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ..StartOptions::default()
         };
         options.reuse_pane = reuse_pane;
-        if auto_fresh_muse {
-            options.brief = Some(format!(
-                "You are {name}, restarted fresh after an outage because Muse cannot resume \
-                 the previous conversation. Working directory: {cwd}. Check `agentctl status \
-                 {name}` and your queued messages (`agentctl prompts {name}`), then continue \
-                 your previous task from the repository state.",
-                name = record.name,
-                cwd = record.cwd
-            ));
-        }
+        // The notice rides the plan, not `options.brief`: `launch`
+        // never read a brief, so the old brief here reached nobody
+        // and an auto-fresh lane started with no explanation at all.
+        let fresh_start = fresh.as_ref().map(|(session, reason)| FreshStart {
+            session: session.clone(),
+            reason: reason.clone(),
+            notice: auto_fresh_muse.then(|| {
+                format!(
+                    "You are {name}, restarted fresh after an outage because Muse cannot resume \
+                     the previous conversation. Working directory: {cwd}. Check `agentctl status \
+                     {name}` and your queued messages (`agentctl prompts {name}`), then continue \
+                     your previous task from the repository state.",
+                    name = record.name,
+                    cwd = record.cwd
+                )
+            }),
+            unknown: Default::default(),
+        });
         let base = harness_arguments(&record.harness, record.model.as_deref(), None, &[])?;
         if !policy.starts_with(&base) {
             return Err(fail("recorded harness policy arguments are inconsistent"));
@@ -3192,7 +3248,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &structured,
             )?,
         };
-        self.finish_launch_plan(record, options, arguments, native, auto_fresh_muse, cwd)
+        self.finish_launch_plan(
+            record,
+            options,
+            arguments,
+            native,
+            auto_fresh_muse,
+            fresh_start,
+            cwd,
+        )
     }
 
     /// Launch what the spec says: its arguments with one explicit resume, and the environment
@@ -3279,10 +3343,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             launch_spec::replay_arguments(&record.harness, &argv, &native.value)?
         };
         let arguments = with_declared_overrides(record, arguments)?;
-        self.finish_launch_plan(record, options, arguments, native, false, cwd)
+        let fresh_start = fresh_revive(record).map(|(session, reason)| FreshStart {
+            session,
+            reason,
+            notice: None,
+            unknown: Default::default(),
+        });
+        self.finish_launch_plan(record, options, arguments, native, false, fresh_start, cwd)
     }
 
     /// The slot boxing, workspace policy, and identity checks every revive plan shares.
+    #[allow(clippy::too_many_arguments)]
     fn finish_launch_plan(
         &self,
         record: &AgentRecord,
@@ -3290,6 +3361,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         arguments: Vec<String>,
         native: NativeSession,
         ephemeral_native: bool,
+        fresh: Option<FreshStart>,
         cwd: PathBuf,
     ) -> Result<LaunchPlan> {
         // A new plan's chosen conversation must agree with every
@@ -3585,6 +3657,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             arguments,
             native,
             ephemeral_native,
+            fresh,
             project_workspace,
             slot_command,
             relay_command,
@@ -4255,6 +4328,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: &AgentRecord,
         old: &AgentRecord,
+        fresh: Option<&FreshStart>,
     ) -> Result<bool> {
         // The candidate is the durable pin for a discovered
         // conversation (#1603 agentctl-orphaned-harness): a fresh
@@ -4265,12 +4339,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .as_ref()
             .map(|native| native.value.as_str())
             .or(record.resume.as_deref());
-        let native = revive_conversation(old, pinned)?;
+        // The journal's fresh attempt decides beside the mark: an
+        // auto-fresh plan minted its session itself, so no mark
+        // stands anywhere (owner 358).
+        let fresh_session = fresh
+            .map(|fresh| fresh.session.clone())
+            .or_else(|| fresh_revive(old).map(|(session, _)| session));
+        let native = match &fresh_session {
+            Some(session) => NativeSession::new(&old.harness, session, "asserted"),
+            None => revive_conversation(old, pinned)?,
+        };
         // A fresh harness that doesn't assign ids launches with no
         // selectors (#3090), so its candidate names only what capture
         // observed after launch — or nothing yet. The marker id is the
         // attempt's identity, never a conversation to verify against.
-        let observed_fresh = fresh_revive(old).is_some()
+        let observed_fresh = fresh_session.is_some()
             && !crate::harness::adapter(&old.harness)
                 .is_some_and(|adapter| adapter.assigns_session_id());
         let selectors_match =
@@ -4339,7 +4422,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         for effective in effectives {
             // An unrebuildable recorded generation is no match, not
             // an error: the refusal stays the ordinary one (#1992).
-            let expected_arguments = match expected_arguments(effective, Some(&native.value)) {
+            let expected_arguments = match expected_arguments(
+                effective,
+                Some(&native.value),
+                fresh_session.as_deref(),
+            ) {
                 Ok(arguments) => arguments,
                 Err(_) if std::ptr::eq(effective, old) => return Ok(false),
                 Err(error) => return Err(error),
@@ -4417,8 +4504,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record: &AgentRecord,
         old: &AgentRecord,
         proof: &Proof,
+        fresh: Option<&FreshStart>,
     ) -> Result<()> {
-        if !self.candidate_policy_matches(record, old)?
+        if !self.candidate_policy_matches(record, old, fresh)?
             || !matches!(
                 record.lifecycle.as_str(),
                 "running" | "starting" | "launch_failed"
@@ -4885,7 +4973,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 if journal.ready_record_sha256.is_some() && candidate.lifecycle != "running" {
                     return Err(fail("ready revive candidate lifecycle changed"));
                 }
-                if let Err(error) = self.verify_candidate(candidate, old, &journal.proof) {
+                if let Err(error) =
+                    self.verify_candidate(candidate, old, &journal.proof, journal.fresh.as_ref())
+                {
                     // An unpinned live candidate revive would pin and
                     // publish (#1934) plans as recover, not blocked.
                     if !Self::candidate_unpinned(candidate)
@@ -5017,6 +5107,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// Setup precedes the durable launch latch, so a zero-claim orphan can be preserved safely.
+    #[allow(clippy::too_many_arguments)]
     fn preserve_unlaunched_setup(
         &self,
         old: &AgentRecord,
@@ -5025,6 +5116,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         content: &[u8],
         proof: &Proof,
         planned: &str,
+        fresh: Option<&FreshStart>,
     ) -> Result<()> {
         match fs::symlink_metadata(operation) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -5095,7 +5187,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .map_err(|_| fail("invalid orphaned revive candidate"))?;
                 candidate.validate_loaded(&staged.path.join("agent.json"), &old.name)?;
                 if candidate.lifecycle != "starting"
-                    || !self.candidate_policy_matches(&candidate, old)?
+                    || !self.candidate_policy_matches(&candidate, old, fresh)?
                     || candidate.extra.get("revived_from") != Some(&json!(old.token))
                     || candidate.pane_reported_by_agentctl
                     || candidate.workspace_id.is_some()
@@ -5117,10 +5209,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     || !candidate.goal_messages.is_empty()
                     || candidate.goal_session_id.is_some()
                     || candidate.goal_command.is_some()
-                    || candidate
-                        .native_session
-                        .as_ref()
-                        .is_none_or(|native| native.source != "asserted")
+                    || match &candidate.native_session {
+                        // A fresh harness that mints its own ids
+                        // stages no selector at all (#3090); every
+                        // other candidate names its asserted pin.
+                        None => {
+                            !(fresh.is_some() || fresh_revive(old).is_some())
+                                || crate::harness::adapter(&old.harness)
+                                    .is_some_and(|adapter| adapter.assigns_session_id())
+                        }
+                        Some(native) => native.source != "asserted",
+                    }
                 {
                     return Err(fail(
                         "orphaned revive candidate may have been launched; no automatic relaunch",
@@ -5393,6 +5492,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             true,
             None,
             false,
+            true,
         )
     }
 
@@ -7240,6 +7340,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                             .map(|s| format!(" ({s})"))
                             .unwrap_or_default()
                     );
+                    // Owner 358: the orientation rides this journalled
+                    // prompt, under the sender header it already opens
+                    // with and taught under the new name, since the
+                    // rename happens after the revive. A crash rerun
+                    // reuses the prior journal's text whole, so nobody
+                    // is taught twice, and the generic revive path is
+                    // suppressed for a replace below.
+                    text.push_str(&format!(
+                        "\n\n{}",
+                        self.orientation_for_record(
+                            &target,
+                            options.new_name.as_deref().unwrap_or(name),
+                            false,
+                        )
+                    ));
                     if let Some(handoff) = &options.handoff {
                         text.push_str(&format!(
                             "\n\n## Handoff from the previous session\n\n{}",
@@ -7525,6 +7640,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 false,
                 None,
                 true,
+                replace.is_none(),
             )?
         };
         let new = self.load(name)?;
@@ -8154,6 +8270,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 false,
                 planned.as_deref(),
                 false,
+                true,
             )
         };
         let result = relaunch().map_err(|error| {
@@ -8476,6 +8593,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             false,
             None,
             false,
+            true,
         )
     }
 
@@ -8494,8 +8612,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // The switch or replace that wrote the standing restart journal
         // may revive through it; a bare revive may not (#3137).
         own_journal: bool,
+        // Whether a fresh conversation gets its orientation here
+        // (owner 358). A replace carries its own inside the
+        // journalled first prompt, under the new name, so it alone
+        // says no; every other caller — a bare or auto-fresh revive,
+        // a switch, a restart that found a fresh mark, restore
+        // riding the revive — says yes.
+        orient_fresh: bool,
     ) -> Result<Value> {
-        let mut result = self.revive_once(
+        let (mut result, fresh) = self.revive_once(
             agent_name,
             dry_run,
             expected_token,
@@ -8505,6 +8630,72 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             planned,
             own_journal,
         )?;
+        if let Some(fresh) = fresh.filter(|_| orient_fresh && !dry_run) {
+            // Before the carry, while the new queue is still empty:
+            // carried items keep their old queued_at, so anything
+            // queued beside them would be typed last and the old
+            // work would reach the fresh conversation untaught. The
+            // ids derive from the fresh session, so a rerun queues
+            // nothing twice. Durability has one honest hole here —
+            // finish_revive already removed the journal, so a crash
+            // between it and this send loses the orientation and the
+            // carry alike, and no rerun revisits either; the journal
+            // field covers every interruption before that point.
+            let record = self.load(agent_name);
+            let suffix = &digest(fresh.session.as_bytes())[..16];
+            let mut orientation = serde_json::Map::new();
+            let send = |text: &str, id: String| {
+                self.send_identified(
+                    agent_name,
+                    text,
+                    DrainOptions {
+                        ready_timeout: Duration::from_secs(60),
+                        deliver_while_working: true,
+                        ..DrainOptions::default()
+                    },
+                    Some(&id),
+                    None,
+                )
+                .map(|queue| (id, queue))
+            };
+            match record {
+                Ok(record) => {
+                    let text = self.orientation_for_record(&record, &record.name, false);
+                    match send(&text, format!("orientation-{suffix}")) {
+                        Ok((id, queue)) => {
+                            orientation.insert("message_id".into(), json!(id));
+                            orientation
+                                .insert("delivered".into(), json!(queue.delivered.contains(&id)));
+                            orientation.insert("pending".into(), json!(queue.pending));
+                        }
+                        Err(error) => {
+                            orientation.insert("error".into(), json!(error.to_string()));
+                        }
+                    }
+                }
+                Err(error) => {
+                    orientation.insert("error".into(), json!(error.to_string()));
+                }
+            }
+            if let Some(notice) = &fresh.notice {
+                // The auto-fresh explanation the old plan set as a
+                // brief nothing sent, now actually delivered, right
+                // behind the orientation and ahead of the old queue.
+                match send(notice, format!("fresh-notice-{suffix}")) {
+                    Ok((id, queue)) => {
+                        orientation.insert("notice_message_id".into(), json!(id));
+                        orientation.insert(
+                            "notice_delivered".into(),
+                            json!(queue.delivered.contains(&id)),
+                        );
+                    }
+                    Err(error) => {
+                        orientation.insert("notice_error".into(), json!(error.to_string()));
+                    }
+                }
+            }
+            result["orientation"] = Value::Object(orientation);
+        }
         if let Some(archive) = result["archive"].as_str().filter(|_| !dry_run) {
             match self.carry_over_queue(agent_name, Path::new(archive)) {
                 Ok(carry) => {
@@ -8926,7 +9117,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         recorded_only: bool,
         planned: Option<&str>,
         own_journal: bool,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<FreshStart>)> {
         name(agent_name)?;
         if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
             return Err(fail("startup timeout must be between 0 and 300 seconds"));
@@ -8947,15 +9138,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .read_record(agent_name)
             .is_ok_and(|record| record.is_headless())
         {
-            return self.revive_headless(
-                agent_name,
-                dry_run,
-                expected_token,
-                abandon_candidate,
-                planned,
-                own_journal,
-                None,
-            );
+            // A headless revive only ever resumes its recorded
+            // session, so it starts nothing fresh to orient.
+            return self
+                .revive_headless(
+                    agent_name,
+                    dry_run,
+                    expected_token,
+                    abandon_candidate,
+                    planned,
+                    own_journal,
+                    None,
+                )
+                .map(|result| (result, None));
         }
         let pending = journals(&self.registry)?
             .into_iter()
@@ -9028,7 +9223,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         _ => self.pending_revive_plan(&journal, &old, &stopped),
                     };
                     plan["transaction_phase"] = json!(journal.phase);
-                    return Ok(plan);
+                    return Ok((plan, None));
                 }
                 if abandon_candidate {
                     return Err(fail(format!(
@@ -9037,7 +9232,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         journal.phase
                     )));
                 }
-                return Ok(self.pending_revive_plan(&journal, &old, &stopped));
+                return Ok((self.pending_revive_plan(&journal, &old, &stopped), None));
             }
             if abandon_candidate {
                 return Err(fail(format!(
@@ -9049,10 +9244,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 return Err(fail("agent was replaced before revive"));
             }
             if record.lifecycle != "running" {
-                return Ok(self.revive_plan_document(
-                    &record,
-                    "skip",
-                    "record lifecycle is not running",
+                return Ok((
+                    self.revive_plan_document(
+                        &record,
+                        "skip",
+                        "record lifecycle is not running",
+                        None,
+                    ),
                     None,
                 ));
             }
@@ -9066,9 +9264,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 if let Some(slot_owner) = self.live_slot_owner(&record, None) {
                     plan["slot_owner"] = slot_owner;
                 }
-                return Ok(plan);
+                return Ok((plan, None));
             }
-            return Ok(
+            return Ok((
                 match self.preflight_revive(&record, startup_timeout, planned) {
                     Ok((launch, _proof)) => {
                         // An auto-fresh id this plan minted is not the
@@ -9091,7 +9289,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         self.revive_plan_document(&record, "blocked", &error.to_string(), None)
                     }
                 },
-            );
+                None,
+            ));
         }
         let _name = self.lock(agent_name)?;
         let _identity = self.identity_lock()?;
@@ -9173,7 +9372,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
             // The attempt is out of the way: revive again from the start, under fresh locks.
             drop((pane, queue, _identity, _name));
-            let mut result = self.revive_once(
+            let (mut result, fresh) = self.revive_once(
                 agent_name,
                 false,
                 expected_token,
@@ -9184,7 +9383,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 own_journal,
             )?;
             result["abandoned_candidate"] = abandoned;
-            return Ok(result);
+            return Ok((result, fresh));
         }
         if abandon_candidate {
             return Err(fail(format!(
@@ -9246,6 +9445,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &original,
             &proof,
             &plan.native.value,
+            plan.fresh.as_ref(),
         )?;
         DirBuilder::new()
             .mode(0o700)
@@ -9324,7 +9524,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         candidate.goal_command = None;
         candidate.goal_messages.clear();
         candidate.goal_message_id = None;
-        let observed_fresh = fresh_revive(&record).is_some()
+        // The plan's fresh attempt, not only a mark: an auto-fresh
+        // Muse candidate staged the minted id as asserted
+        // selectors, which verification then couldn't agree with
+        // the selector-free launch (owner 358).
+        let observed_fresh = plan.fresh.is_some()
             && !crate::harness::adapter(&candidate.harness).is_some_and(|a| a.assigns_session_id());
         candidate.resume = (!observed_fresh).then(|| plan.native.value.clone());
         candidate.native_session = (!observed_fresh)
@@ -9397,6 +9601,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             stopped_record_sha256: digest(&stopped_bytes),
             ready_record_sha256: None,
             proof,
+            fresh: plan.fresh.clone(),
         };
         self.write_revive_journal(None, &mut journal)?;
         checkpoint("launching")?;
@@ -9422,7 +9627,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail(format!("revive launch of {agent_name:?} is incomplete; staged artifacts and journal retained; inspect the candidate before rerunning `agentctl revive {agent_name}`")));
         }
         checkpoint("launched")?;
-        self.verify_candidate(&candidate, &record, &journal.proof)?;
+        self.verify_candidate(&candidate, &record, &journal.proof, journal.fresh.as_ref())?;
         // Pane reuse (#744): the candidate already relaunched in the old pane,
         // so the idle-shell proof cannot be re-derived; it was proved at launch.
         let reused = candidate.pane_id.as_deref() == Some(journal.proof.pane_id.as_str());
@@ -9875,7 +10080,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(true)
     }
 
-    fn finish_revive(&self, journal: &mut Journal, old: &AgentRecord) -> Result<Value> {
+    fn finish_revive(
+        &self,
+        journal: &mut Journal,
+        old: &AgentRecord,
+    ) -> Result<(Value, Option<FreshStart>)> {
         let (_, stopped) = stopped_artifact(&self.registry, journal)?;
         let mut active_path = self.directory(&journal.name)?;
         let archive_path = self
@@ -9928,7 +10137,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // still lives in its pane on the recorded session, is pinned
             // and published instead of blocking forever (#1934); every
             // other unverifiable candidate keeps the refusal.
-            if let Err(error) = self.verify_candidate(&candidate, old, &journal.proof) {
+            if let Err(error) =
+                self.verify_candidate(&candidate, old, &journal.proof, journal.fresh.as_ref())
+            {
                 // Pinning re-proves pane, harness and session before it
                 // changes anything, and verification runs again after
                 // it; only an unpinned candidate may attempt it.
@@ -9942,7 +10153,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     });
                     self.save(&candidate)?;
                     staged_bytes = artifact_bytes(&staged, "agent.json")?;
-                    self.verify_candidate(&candidate, old, &journal.proof)
+                    self.verify_candidate(&candidate, old, &journal.proof, journal.fresh.as_ref())
                         .map_err(|_| error)?;
                 } else {
                     return Err(fail(format!(
@@ -10057,7 +10268,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     ));
                 }
             }
-            self.verify_candidate(&candidate, old, &journal.proof)?;
+            self.verify_candidate(&candidate, old, &journal.proof, journal.fresh.as_ref())?;
             // The old generation has left its directory, so the new one is published in layout 2
             // whichever layout the old one used (#593 registry-agents-subdir).
             self.prepare_layout()?;
@@ -10222,7 +10433,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Err(error) => json!({"owed": error.to_string()}),
             };
         }
-        Ok(result)
+        // A journal an older build wrote names no fresh start, but
+        // its stopped record still carries an explicit mark; only an
+        // old auto-fresh attempt stays unrecognised, as it was.
+        let fresh = journal.fresh.clone().or_else(|| {
+            fresh_revive(old).map(|(session, reason)| FreshStart {
+                session,
+                reason,
+                notice: None,
+                unknown: Default::default(),
+            })
+        });
+        Ok((result, fresh))
     }
 
     /// Snapshot names and tokens, then recover independent eligible generations in order.

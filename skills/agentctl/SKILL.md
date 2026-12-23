@@ -98,13 +98,16 @@ Use the installed command as the authority:
   it is filed failed (#2874 agentctl-send-pending-no-recipient). Where `watch-agents` runs, send
   no completion message at all (#3014 agentctl-notice-digest): your verdict, reply, and handoff
   are the report, with the idle episode as backstop; still send for a question, or when no
-  watcher runs. That verdict is one word, because the watcher reads only two: `DONE:` when the
+  watcher runs. That verdict is one word, because the watcher reads only its configured
+  markers (`done_markers` in the registry's settings, two by default): `DONE:` when the
   work is finished and someone can check it, and `BLOCKED:` when you can't go further, waiting
   on a test run, a review or a decision included, with the wait named in the same line. Don't
   invent other state words; record, pane, message and trouble states are the system's to
-  report. agentctl teaches this once, above a fresh conversation's brief, so briefs and later
-  messages don't repeat it; `agentctl orientation` prints the same text again, and only when
-  you ask. Run one watcher, not `watch-agents` and `inbox watch` together.
+  report. agentctl teaches this once, above the brief of a fresh start and on the other fresh
+  paths the guide names, so briefs and later messages don't repeat it. A briefless start, `chat
+  launch`, an adoption and a turn-runner `reset` aren't taught; `agentctl orientation` prints
+  the same text again, and only when you ask. Run one watcher, not `watch-agents` and
+  `inbox watch` together.
 - `agentctl send --to-manager --file PROMPT` / `agentctl send --to-children --file PROMPT`
   (relationship addressing: `--to-manager` delivers to your recorded
   `managed_by` without naming it — with no manager, to the designated coordinator, said so in the

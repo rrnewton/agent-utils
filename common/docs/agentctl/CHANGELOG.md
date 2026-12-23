@@ -7,6 +7,53 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.0] - 2026-12-23
+
+### Added
+
+- A fresh conversation gets one short orientation, and nothing
+  routine repeats it (owner 358). A fresh start with a brief carries
+  the text above the brief — interactive in either edition, the Rust
+  headless wrapper in the brief's own queue item, a Python turn-runner
+  lane, and a cloud session with a paragraph that admits no watcher
+  reads its verdict — while a fresh revive or switch sends it alone
+  before the carried queue, a replace and a turnover successor carry
+  it in their journalled prompts, and restore rides the revive. A
+  slash or goal brief travels bare with the orientation behind it,
+  only after the brief lands, and a refused goal teaches nobody.
+  Resumed conversations, ordinary sends, batches and chat requests
+  get nothing, and neither do briefless starts, `chat launch`,
+  adoption or a turn-runner `reset`, because agentctl won't wake a
+  turn just to teach. `agentctl orientation` prints the same rendered
+  text on request, blanks for an unknown caller, writing nothing.
+  The text teaches the verdict words an agent may claim — waiting is
+  blocked, with the wait named in the same line — beside
+  `agentctl send`, `--queue-only` toward a manager, and no completion
+  message where a watcher runs; the chat silence reminders and
+  failure notices didn't move.
+- The registry owns its verdict words. `done_markers` in
+  `settings.json` is what both the orientation and `watch-agents`
+  read, with `DONE:` / `BLOCKED:` where the value is absent or
+  unusable and exactly two meaning finished, then blocked. A watcher
+  that still pins `--done-marker` wins for itself and warns on stderr
+  that orientations render the registry's words.
+- The Python edition runs `agentctl adv delivery receipt NAME ID`
+  through the same reader as `status --message`, `--json` and exit
+  statuses included, so the spelling the orientation teaches is real
+  in both editions. A printed `receipt` field keeps the old
+  `agentctl receipt NAME ID` spelling in both, as printed exact
+  commands do, and the cross differential compares it exactly now.
+
+### Fixed
+
+- An auto-fresh Muse revive can succeed at all. Verification expected
+  a resume selector the fresh launch never carried, so it refused
+  every candidate as unpinned; the journal now records the typed fresh
+  start, an interrupted auto-fresh revive is recognisable on the
+  rerun, and verification trusts the attempt it recorded. A restore
+  catch-up for a fresh conversation also stops claiming a launch
+  brief holds the task, since no fresh restore path sends one.
+
 ## [0.49.5] - 2026-12-21
 
 ### Fixed

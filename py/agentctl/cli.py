@@ -124,8 +124,9 @@ def _shown(result: object, args: argparse.Namespace) -> object:
 #: The core reads that take --json, each of them declaring the flag itself.
 #: It isn't a global, because a global would also have to mean something on
 #: every command that prints text or serves a protocol. The other edition
-#: has a few more of these; the ones here are the reads both editions share.
-_JSON_COMMANDS = frozenset(("capabilities", "profiles", "list", "status", "doctor", "read"))
+#: has a few more of these; the ones here are the reads both editions share,
+#: the receipt under `adv delivery` included.
+_JSON_COMMANDS = frozenset(("capabilities", "profiles", "list", "status", "doctor", "read", "receipt"))
 
 
 def _json_argument(parser: argparse.ArgumentParser, document: str) -> None:
@@ -184,7 +185,7 @@ _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "rename", "alias", "move", "goal", "set-effort", "set-model",
         "attach-self", "skill", "mcp",
     )),
-    ("Learn more", ("quickstart", "userguide", "adv")),
+    ("Learn more", ("orientation", "quickstart", "userguide", "adv")),
 )
 
 _ADV_SUMMARY = (
@@ -506,6 +507,14 @@ def parser() -> argparse.ArgumentParser:
              "launch failure moves nothing (default: no reports are taken and the plain cap applies)")
     _delivery(start)
     start.epilog = (start.epilog or "") + (
+        "\n\nOrientation: a fresh conversation with a brief gets a short orientation once, above "
+        "the brief, naming the agent, who it answers to, the verdict words it may claim, and how "
+        "to message other agents (`agentctl orientation` prints the same text). A resumed "
+        "conversation and a start with no brief get nothing, later sends never repeat it, and a "
+        "single-line slash brief such as /goal travels bare with the orientation following as its "
+        "own message. The verdict words are done_markers in REGISTRY/settings.json, a list of "
+        "non-empty strings (default [\"DONE:\", \"BLOCKED:\"]; with exactly two the order is "
+        "finished, then blocked, and an unusable value keeps the default)."
         "\n\nDirect-report cap: direct_report_cap in REGISTRY/settings.json bounds one manager's live "
         "(running or starting) effective direct reports (a JSON integer from 0 to 1000000; default 8 "
         "when absent or null, 0 turns the cap off, and an unusable value warns and uses 8). A warning "
@@ -696,7 +705,7 @@ def parser() -> argparse.ArgumentParser:
     status_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in the launch spec (default: flag names only, values elided)")
     status_command.add_argument("--message", metavar="MESSAGE_ID",
-        help="print only the definite state of this queued prompt (what the Rust edition's `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874)")
+        help="print only the definite state of this queued prompt (what `agentctl adv delivery receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874)")
     _json_argument(status_command, "the status with schema agentctl-status/v1 in place of the "
                    "record's storage schema, or a --message receipt with agentctl-receipt/v1")
     send = command("send", "Submit follow-up work; uncertain delivery is retained for inspection. In a slot box, send relays to the host. Every prompt opens with its sender header: a message starting with / is delivered as attributed text unless sent with --raw-slash by a positively proven sender (the Rust edition only; this edition refuses --raw-slash) (#2838).",
@@ -716,6 +725,19 @@ def parser() -> argparse.ArgumentParser:
     drain = command("drain", "Deliver safely pending interactive requests; never replay uncertain submissions.",
         "agentctl drain reviewer --ready-timeout 0", named=True)
     _delivery(drain)
+    receipt = command("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
+        "with whether it reached the pane, or set aside. It reads the agent's interactive queue without changing it "
+        "and prints one JSON document: agent, message_id, sender, recipient_agent, recipient_token (a sha256:<12 hex> "
+        "marker of the recipient generation, never the raw token), state, pane, and resend, which says what the sender "
+        "should do. `agentctl status NAME --message ID` prints the same document with the same exit status, and a stopped "
+        "agent's prompts answer from its archive record. Exit 0 delivered, 75 pending or inflight, 76 failed, "
+        "65 cancelled, 1 unknown. A turn-runner lane's numbered turns and a Rust wrapper or cloud record aren't "
+        "covered by this reader, because neither holds an interactive queue directory here.",
+        "agentctl adv delivery receipt reviewer 01796601875304671607-3287431", named=True)
+    receipt.add_argument("message_id", metavar="MESSAGE_ID",
+        help="queue message ID the send printed (its message_id), or the --message-id it was given")
+    _json_argument(receipt, "the same document with schema agentctl-receipt/v1, the exit status "
+                   "still saying how the prompt ended")
     command("prompts", "Inspect a blocking question; reveal collapsed forms without selecting or submitting.",
         "agentctl prompts reviewer", named=True)
     answer = command("answer", "Answer a recognized TUI question and verify it was dismissed; never retry uncertain answers.",
@@ -927,11 +949,6 @@ def parser() -> argparse.ArgumentParser:
          "edition refuses).", "agentctl tree"),
         ("progress", "Declare what counts as progress for an agent, for watch-agents to judge (Rust edition only; "
          "this edition refuses).", "agentctl progress lane-a --file status.md --hours 6"),
-        ("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
-         "with whether it reached the pane, or set aside. This edition answers with `agentctl status "
-         "NAME --message ID` (the same document and exit statuses); the receipt spelling itself is "
-         "refused here.",
-         "agentctl status reviewer --message 01796601875304671607-3287431"),
     ):
         command(rust_only, purpose, example)
     for name, purpose in (
@@ -1017,6 +1034,16 @@ def parser() -> argparse.ArgumentParser:
              "PID was reused and the kill is refused (required)")
     kill_pid.add_argument("--signal", dest="signal_name", choices=tuple(_KILL_SIGNALS), default="TERM",
         metavar="NAME", help="signal to send: TERM, KILL, INT, HUP, QUIT, USR1, USR2 or CONT (default: TERM)")
+    command("orientation", "Print the one-time orientation a fresh conversation gets, for the calling agent. "
+        "It names the agent where agentctl can tell who called (the ancestry-proved caller, else "
+        "AGENTCTL_AGENT when a record answers to it), who it answers to (its recorded manager, else the designated coordinator), the verdict "
+        "words it may claim, and how to message other agents; an unknown caller gets the same text with blanks "
+        "rather than an error. The verdict words are done_markers in REGISTRY/settings.json, a list of non-empty "
+        "strings (default [\"DONE:\", \"BLOCKED:\"]; with exactly two the order is finished, then blocked, and "
+        "an unusable value keeps the default). Nothing routine repeats this text: a fresh brief carries it once, "
+        "resumed conversations and ordinary sends don't, and this command is how an agent reads it again. It reads "
+        "only, so it migrates and writes nothing, a registry that doesn't exist yet included.",
+        "agentctl orientation")
     command("quickstart", "Print a short working setup, available offline.", "agentctl quickstart")
     command("userguide", "Print the complete installed operator guide.", "agentctl userguide")
     profiles = command("profiles", "List safe metadata for ignored private launch profiles.",
@@ -1063,7 +1090,7 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
 _RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "org", "set",
-              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt", "pacing", "replace")
+              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "pacing", "replace")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a
 #: dry run). Everything else, reads and the chat services included, leaves the layout alone.
@@ -1376,12 +1403,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                          default_state=Path(resolve_registry(prefix.registry)) / ".chat")
     if (command_index < len(arguments) and arguments[command_index] in _RUST_ONLY
             and not {"-h", "--help"} & set(arguments[command_index + 1:])):
-        guidance = (
-            "this edition answers it with `agentctl status NAME --message ID` (the same document "
-            "and exit statuses)"
-            if arguments[command_index] == "receipt"
-            else "run it with the Rust agentctl (for example DAGRUN_ENGINE=rust)"
-        )
+        guidance = "run it with the Rust agentctl (for example DAGRUN_ENGINE=rust)"
         print(f"agentctl: {arguments[command_index]} is implemented only by the Rust edition of agentctl; "
               f"{guidance}", file=sys.stderr)
         return 2
@@ -1426,6 +1448,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         from agentctl.mcp import _serve
         return _serve(args.registry, args.herdr_bin)
     try:
+        if args.command == "orientation":
+            # Before _WRITES_AGENTS below and with no Herdr call: a
+            # reminder shouldn't migrate a registry, create one, or
+            # need a terminal host standing.
+            print(Sessions(HerdrClient(herdr_bin=args.herdr_bin),
+                           args.registry).orientation_text())
+            return 0
         if args.command == "capabilities":
             # Inside the try, with the other core reads: --json promises a
             # failure document, and a command outside it couldn't keep that.
@@ -1685,9 +1714,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             # it without waiting for interpreter shutdown.
             print(json.dumps(_shown(listing_document, args), indent=2, sort_keys=True), flush=True)
             return 1 if any(row.get("record_error") is True for row in result) else 0
-        elif args.command == "status":
-            if getattr(args, "message", None):
-                document, code = sessions.receipt(name, args.message)
+        elif args.command in ("status", "receipt"):
+            # One reader for both spellings, so the receipt command and
+            # status --message can't drift in document or exit status.
+            message = (args.message_id if args.command == "receipt"
+                       else getattr(args, "message", None) or None)
+            if message is not None:
+                document, code = sessions.receipt(name, message)
                 if args.json:
                     # The same receipt the other edition's receipt command
                     # prints, so it carries the same schema. The exit stays
@@ -1901,7 +1934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if getattr(args, "name", "") and exc.message_id:
             # The shared undelivered document (#2874): the resolved record
             # agent (never a typed alias), its pane, and its recipient
-            # generation marker, beside this edition's receipt surface.
+            # generation marker, beside the receipt command.
             from agentctl import agent as _agent
 
             resolved = args.name
@@ -1918,7 +1951,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if pane is not None:
                 failure["pane"] = pane
             failure["recipient"] = {"agent": resolved, "pane": pane, "token": token}
-            failure["receipt"] = f"agentctl status {resolved} --message {exc.message_id}"
+            # A printed exact command keeps the old spelling (the
+            # guide's rule): a prompt or a captured document may
+            # reach an older binary than the one that wrote it.
+            # The orientation's prose teaches the adv form.
+            failure["receipt"] = f"agentctl receipt {resolved} {exc.message_id}"
         print(json.dumps(_shown(failure, args), sort_keys=True))
         if args.command == "stop":
             print(stop_refusal_message(

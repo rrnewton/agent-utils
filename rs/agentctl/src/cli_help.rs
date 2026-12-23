@@ -96,7 +96,10 @@ pub(crate) const GROUPS: &[Group] = &[
             "mcp",
         ],
     ),
-    ("Learn more", &["quickstart", "userguide", "adv", "help"]),
+    (
+        "Learn more",
+        &["orientation", "quickstart", "userguide", "adv", "help"],
+    ),
 ];
 
 /// The width the listing wraps at. Clap isn't wrapping to the terminal here

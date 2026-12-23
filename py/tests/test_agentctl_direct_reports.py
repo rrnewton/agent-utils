@@ -24,7 +24,7 @@ from agentctl.subagents import AgentRecord, ManagedAgents
 from .test_agentctl_lifecycle import prepare_revive
 from .test_agentctl_list_fast import _nested_v2_record
 from .test_agentctl_sessions import setup as sessions_setup
-from .test_herdr_subagents import FakeManagedClient, setup
+from .test_herdr_subagents import FakeManagedClient, oriented, setup
 
 
 def _edge(
@@ -420,7 +420,7 @@ def test_eighth_report_starts_with_warning_in_result_and_stderr(
                f"forces one: {_split(manager.registry, ['report-a', 'report-b'])}")
     assert result["direct_report_warnings"] == [warning]
     assert f"agentctl: warning: {warning}" in capsys.readouterr().err
-    assert fake.submitted == ["work"]
+    assert fake.submitted == [oriented("eighth", "work", "coord")]
 
 
 def test_ninth_refuses_before_slot_pane_record_or_brief(

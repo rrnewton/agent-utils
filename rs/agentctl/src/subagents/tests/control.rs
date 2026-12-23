@@ -2517,3 +2517,280 @@ fn bind_caller_proof_gathers_checked_ancestry_before_the_cloud_word() {
     assert_eq!(gather(&manager, None, true), BindCallerProof::OwnerTerminal);
     assert_eq!(gather(&manager, None, false), BindCallerProof::Unproved);
 }
+
+// Owner 358: one orientation for a fresh conversation, and nothing
+// routine repeats it.
+
+/// Every queued item's text in `name`'s queue, by phase then the
+/// order it was queued in.
+fn queued_texts(fixture: &Fixture, name: &str) -> Vec<(String, String)> {
+    let queue = fixture.manager().queue(name).unwrap();
+    let mut out = Vec::new();
+    for phase in ["inbox", "inbox.v2", "inflight", "processed", "failed"] {
+        let Ok(entries) = fs::read_dir(queue.join(phase)) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        paths.sort();
+        let mut items: Vec<(f64, String)> = paths
+            .iter()
+            .map(|path| {
+                let document: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                (
+                    document["queued_at"].as_f64().unwrap_or_default(),
+                    document["text"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.extend(items.into_iter().map(|(_, text)| (phase.to_owned(), text)));
+    }
+    out
+}
+
+fn taught(name: &str, manager: Option<&str>) -> String {
+    crate::orientation::render(
+        Some(name),
+        manager,
+        &crate::orientation::default_markers(),
+        false,
+    )
+}
+
+#[test]
+fn a_fresh_start_is_taught_once_and_a_resumed_one_is_not() {
+    let fixture = Fixture::new();
+    register(&fixture, "lieutenant", 77);
+    let mut manager = fixture.manager();
+    manager.caller_ancestry = called_from(&[77]);
+    let brief = "Fix the parser\n\nDetails follow.";
+    let started = manager
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                brief: Some(brief.to_owned()),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    // Exact bytes: the renderer's text naming the recorded manager,
+    // the brief verbatim below it. The purpose still comes from the
+    // brief's own first line, because composition happens late.
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [crate::orientation::with_brief(
+            &taught("worker", Some("lieutenant")),
+            brief
+        )]
+    );
+    assert_eq!(started["purpose"], "Fix the parser", "{started}");
+    // A later send carries no teaching at all.
+    manager
+        .send("worker", "one more thing", DrainOptions::default())
+        .unwrap();
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1], "one more thing");
+
+    // A resumed conversation already holds it, and a start with no
+    // brief wakes no turn just to teach.
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                resume: Some("worker-conversation".to_owned()),
+                brief: Some(brief.to_owned()),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(*fixture.client.runs.lock().unwrap(), [brief]);
+    let fixture = Fixture::new();
+    fixture.start(None);
+    assert!(fixture.client.runs.lock().unwrap().is_empty());
+    assert!(queued_texts(&fixture, "worker").is_empty());
+}
+
+#[test]
+fn a_slash_brief_travels_bare_with_the_orientation_queued_behind_it() {
+    let fixture = Fixture::new();
+    fixture.start(Some("/compact\n".to_owned()));
+    // Typed bare, trailing newline and all, exactly as given.
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["/compact\n"]);
+    let queued = queued_texts(&fixture, "worker");
+    let pending: Vec<&str> = queued
+        .iter()
+        .filter(|(phase, _)| phase.starts_with("inbox"))
+        .map(|(_, text)| text.as_str())
+        .collect();
+    assert_eq!(pending, [taught("worker", None).as_str()], "{queued:?}");
+}
+
+#[test]
+fn a_hand_written_brief_header_still_stamps_its_sender() {
+    let fixture = Fixture::new();
+    let brief = "[from coord-hand via agentctl \u{b7} reply: agentctl send coord-hand]\nReview the parser change\n";
+    fixture.start(Some(brief.to_owned()));
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [crate::orientation::with_brief(
+            &taught("worker", None),
+            brief
+        )]
+    );
+    // The orientation took the first line, where enqueue reads a
+    // sender header, so the start stamps the pristine brief's
+    // sender explicitly; Python's start does the same.
+    let queue = fixture.manager().queue("worker").unwrap();
+    let processed: Vec<Value> = fs::read_dir(queue.join("processed"))
+        .unwrap()
+        .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
+        .collect();
+    assert_eq!(processed.len(), 1, "{processed:?}");
+    assert_eq!(processed[0]["sender_agent"], "coord-hand", "{processed:?}");
+    assert_eq!(processed[0]["recipient_agent"], "worker");
+}
+
+#[test]
+fn the_designated_coordinator_answers_when_no_edge_does() {
+    let fixture = Fixture::new();
+    register(&fixture, "coordinator", 88);
+    let manager = fixture.manager();
+    manager.coordinator_set("coordinator").unwrap();
+    fixture.start(Some("the task".to_owned()));
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [crate::orientation::with_brief(
+            &taught("worker", Some("coordinator")),
+            "the task"
+        )]
+    );
+    // The coordinator itself answers to nobody.
+    assert_eq!(
+        manager.orientation_for_caller(Some("coordinator")),
+        taught("coordinator", None)
+    );
+    // A proved caller reads its own names; an unknown one gets blanks,
+    // and a name no record answers to proves nobody.
+    let mut manager = fixture.manager();
+    manager.caller_ancestry = called_from(&[88]);
+    assert_eq!(
+        manager.orientation_for_caller(None),
+        taught("coordinator", None)
+    );
+    let manager = fixture.manager();
+    assert_eq!(
+        manager.orientation_for_caller(Some("worker")),
+        taught("worker", Some("coordinator"))
+    );
+    for unknown in [None, Some("nobody"), Some("Not A Name")] {
+        assert_eq!(
+            manager.orientation_for_caller(unknown),
+            crate::orientation::render(None, None, &crate::orientation::default_markers(), false),
+            "{unknown:?}"
+        );
+    }
+}
+
+#[test]
+fn custom_done_markers_teach_the_registrys_words() {
+    let fixture = Fixture::new();
+    agent_queue::registry::prepare(&registry(&fixture)).unwrap();
+    fs::write(
+        registry(&fixture).join("settings.json"),
+        r#"{"done_markers": ["FINISHED:", "STUCK:"]}"#,
+    )
+    .unwrap();
+    fixture.start(Some("the task".to_owned()));
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [crate::orientation::with_brief(
+            &crate::orientation::render(
+                Some("worker"),
+                None,
+                &["FINISHED:".to_owned(), "STUCK:".to_owned()],
+                false,
+            ),
+            "the task"
+        )]
+    );
+    assert_eq!(
+        crate::orientation::markers(&registry(&fixture)),
+        ["FINISHED:", "STUCK:"]
+    );
+}
+
+#[test]
+fn a_headless_brief_carries_its_orientation_in_its_own_item() {
+    let headless = |brief: Option<&str>, session: Option<&str>| HeadlessStart {
+        harness: "claude".to_owned(),
+        arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+        launch: false,
+        brief: brief.map(str::to_owned),
+        session: session.map(str::to_owned),
+        ..HeadlessStart::default()
+    };
+    let fixture = Fixture::new();
+    let started = fixture
+        .manager()
+        .start_headless(
+            "worker",
+            &fixture.root,
+            headless(Some("Fix the parser\n\nDetails."), None),
+        )
+        .unwrap();
+    // One item, so batching can't split the teaching from the task,
+    // and the purpose still comes from the brief.
+    let queued = queued_texts(&fixture, "worker");
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert_eq!(
+        queued[0].1,
+        crate::orientation::with_brief(&taught("worker", None), "Fix the parser\n\nDetails.")
+    );
+    assert_eq!(started["purpose"], "Fix the parser", "{started}");
+
+    // A slash brief queues bare first; the orientation follows.
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start_headless("worker", &fixture.root, headless(Some("/compact"), None))
+        .unwrap();
+    let queued = queued_texts(&fixture, "worker");
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert_eq!(queued[0].1, "/compact");
+    assert_eq!(queued[1].1, taught("worker", None));
+
+    // Resumed and brief-less headless starts queue what they always did.
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start_headless(
+            "worker",
+            &fixture.root,
+            headless(
+                Some("the task"),
+                Some("11111111-1111-4111-8111-111111111111"),
+            ),
+        )
+        .unwrap();
+    let queued = queued_texts(&fixture, "worker");
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert_eq!(queued[0].1, "the task");
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start_headless("worker", &fixture.root, headless(None, None))
+        .unwrap();
+    assert!(queued_texts(&fixture, "worker").is_empty());
+}

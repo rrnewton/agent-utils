@@ -411,7 +411,19 @@ fn a_headless_agent_turns_over_to_a_fresh_session_that_reads_the_handoff_first()
         "{}",
         seen[0]
     );
+    // Owner 358: the successor is taught inside that first prompt,
+    // under the turnover header, and the queued work behind it
+    // repeats nothing.
+    assert!(
+        seen[0].contains("You are to-turn, an agent managed through agentctl.")
+            && seen[0].contains("Run agentctl orientation to read this again.")
+            && seen[0].find("Run agentctl orientation").unwrap()
+                < seen[0].find("Mechanical handoff").unwrap(),
+        "{}",
+        seen[0]
+    );
     assert!(seen[1].ends_with("queued two"), "{}", seen[1]);
+    assert!(!seen[1].contains("agentctl orientation"), "{}", seen[1]);
     assert!(first_input_of(&fixture.inputs(), &first)
         .iter()
         .all(|text| !text.ends_with("queued two")));

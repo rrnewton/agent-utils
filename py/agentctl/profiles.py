@@ -157,6 +157,33 @@ def _settings_json(text: str) -> object:
     return _serde_json(text)
 
 
+def setting_value(registry: Path, key: str) -> object:
+    """One key of ``registry/settings.json``, or ``None``, read tolerantly.
+
+    The bounds match the Rust edition's ``setting_value``: a missing
+    file, key or ``null`` is ``None``, and so is an unreadable,
+    oversized, non-JSON or non-object file. Callers that warn about a
+    damaged file read it themselves (:func:`direct_report_cap`); a
+    caller whose default is always safe, such as the orientation's
+    verdict words, takes this quiet form so a damaged settings file
+    never stops a start or a help command.
+    """
+    try:
+        with (registry / "settings.json").open("rb") as source:
+            raw = source.read(_MAX_SETTINGS_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > _MAX_SETTINGS_BYTES:
+        return None
+    try:
+        document = _settings_json(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    return cast(dict[str, object], document).get(key)
+
+
 def direct_report_cap(registry: Path) -> tuple[int, str | None]:
     """The registry's ``direct_report_cap`` (#3015), else 8.
 
