@@ -116,7 +116,10 @@ Use the installed command as the authority:
   `agentctl start SUB --file PATH --takes-reports A,B,C` (at least two counted live reports,
   both managers inside the cap after the move). The warning at 6 and every cap refusal print
   that split with the registry, manager and a fitted counted subset filled in, or say no single
-  start can fit both managers. A success warns when at least three live tree children hang
+  start can fit both managers. That fitted subset is arithmetic rather than a team, so don't
+  treat it as the split to make: the coordinator skill's "Topic sub-coordinators" section is the
+  authority on the fresh topic seat, what its brief owes, and the invariant that a finished
+  worker has no direct reports. A success warns when at least three live tree children hang
   under a manager without counting (#3129), a coordinator replacement rewires the old
   generation's reports itself (clearing the new root's own edge where the rewire would close a
   raw cycle), and `agentctl coordinator repair-reports [--from OLD] [--apply]` audits reports an
@@ -227,7 +230,8 @@ When the registry's designated coordinator changes (a session is retired and a s
 1. **Designate the new coordinator first**, while the old one is still live: `agentctl coordinator set NEW`. The set first rewires the reports the old generation's tokens prove, so the counted span and watcher routing survive the replacement, and its report names them in `direct_reports.rewired`; reports an earlier replacement stranded are `agentctl coordinator repair-reports`' audit first, then its `--apply`. The command also checks every agent-teams declaration naming this registry: one pinned to the old name is fixed in place (the pin is dropped, so delivery resolves the designation at send time), and a pinned coordinator process that was the old coordinator's harness becomes the registry designation (in a declaration naming no registry, from `init --coordinator-self`, it moves to NEW's harness), so NEW's sends are not refused as sender-not-coordinator; any other pin is reported under `team_declarations.flagged` — fix it by hand with `agent-teams init TEAM --registry <registry>`.
 2. **Check team declarations**: `agent-teams check` must be green. Every red flag names its fix (pinned agent, target not live, target missing or archived, target not the designated coordinator, target is a child tab, tree-root mismatch, designated coordinator not a root). Do not retire the old coordinator while any flag names it.
 3. **Drain or forward the old inbox**: `agentctl drain OLD` (or read its queue) so nothing already accepted waits in the old queue; messages a sender still holds as `undeliverable` (stored as `deferred`) retry with `agent-teams pump` once step 1 lands, and each sending host's `watch-agents` runs that pump every 10 minutes.
-4. **Retire the old one**: `agentctl stop OLD --handover-to NEW` (the designation moves first and stays on NEW even if the stop then fails; stopping the live designated coordinator is refused without `--handover-to` or an explicit `--force-coordinator`, which warns; a coordinator whose harness is gone and the `--retire-dead-*` paths are not refused). Only then archive or remove it.
+4. **Hand over the heartbeat and the daily root**, while the old coordinator can still answer for them: step 4 of the coordinator skill's "Coordinator handover" is the authority here, and the incoming coordinator confirms the ledger names the owner's current day and a live driver before anyone retires the old seat.
+5. **Retire the old one**: `agentctl stop OLD --handover-to NEW` (the designation moves first and stays on NEW even if the stop then fails; stopping the live designated coordinator is refused without `--handover-to` or an explicit `--force-coordinator`, which warns; a coordinator whose harness is gone and the `--retire-dead-*` paths are not refused). Only then archive or remove it.
 
 Never stop or retire the designated coordinator first and designate the successor afterwards: sends in between answer `undeliverable` and sit in senders' outboxes until the designation exists.
 
