@@ -6629,6 +6629,129 @@ test("`#2004 vibe-talk-read-highlight-missing`: a cloud read whose cuts disagree
   assert.equal(playingId(page), null, "Stop left the document playing");
 });
 
+test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clears the document's surface", async () => {
+  // A jump reports no stop of its own, so the owner has to remember
+  // which document may be standing through a prepare or a recovery
+  // wait. Without that, the navigator and the block light outlived
+  // every read that ended in one of those waits.
+  const reported = (page) => page.pure("globalThis.__docReports");
+  const start = async (page) => {
+    page.speechBlocks["notes"] = DOC_KINDS;
+    await signIn(page);
+    await showDiscord(page, [message({ content: "a message that is never read" })]);
+    await page.pure("(globalThis.__docReports = [], readAloudOwner().readDocument("
+      + "{ key: 'notes', title: 'Notes', texts: " + JSON.stringify(DOC_BLOCKS) + ","
+      + " kinds: ['paragraph', 'paragraph', 'paragraph'],"
+      + " onReadingBlock: (block) => { globalThis.__docReports.push(block); } }))");
+    await page.settle();
+    assert.equal(playingId(page), "doc:notes", "the premise: the document is not playing");
+  };
+  const holdPastTicket = async (page) => {
+    await page.el("read-next").click();
+    await page.settle();
+    assert.ok(reported(page).every((block) => block !== null),
+      "a jump reported a stop in the middle of itself");
+    await page.el("read-aloud").click();
+    await page.settle();
+    page.setClock(page.clock() + page.speechTicketTtlSeconds * 1000 + 1_000);
+  };
+
+  // Stop while the ended ticket prepares again.
+  {
+    const page = newPage();
+    await start(page);
+    await holdPastTicket(page);
+    let release = () => {};
+    page.prepareHold = () => new Promise((resolve) => { release = resolve; });
+    await page.el("read-aloud").click();
+    await page.settle();
+    assert.equal(playingId(page), null, "the premise: something plays through the reprepare");
+    // A seek in that wait isn't a read ending: the surface stands.
+    const seeking = page.pure("readAloudOwner().readDocument("
+      + "{ key: 'notes', title: 'Notes', texts: " + JSON.stringify(DOC_BLOCKS) + ","
+      + " kinds: ['paragraph', 'paragraph', 'paragraph'],"
+      + " onReadingBlock: (block) => { globalThis.__docReports.push(block); } },"
+      + " { part: 0, block: 0 })");
+    await page.settle();
+    assert.ok(reported(page).every((block) => block !== null),
+      "a seek during a held prepare blanked the navigator");
+    await page.el("read-aloud-stop").click();
+    await page.settle();
+    assert.equal(reported(page).at(-1), null, "a stop in the wait left the surface standing");
+    release();
+    await seeking;
+    await page.settle();
+    assert.equal(playingId(page), null, "the released prepare revived a stopped read");
+  }
+  // The reprepare itself fails. An awaited failure lands after the
+  // jump's flag drops, so the early return does this clear.
+  {
+    const page = newPage();
+    await start(page);
+    await holdPastTicket(page);
+    page.prepareFails = true;
+    await page.el("read-aloud").click();
+    await page.settle();
+    assert.equal(reported(page).at(-1), null, "a failed reprepare left the surface standing");
+    assert.equal(ownerReadState(page), "failed");
+  }
+  // Stop through a recovery wait, where no jump paint stands at all.
+  {
+    const page = newPage();
+    page.enableStreamedAudio();
+    page.enableAbort();
+    await start(page);
+    await page.el("read-next").click();
+    await page.settle();
+    page.audioStreams.at(-1).controller.bytes(joined(wavHeader(1000, 1), pcm(0x2000, 0x2000)));
+    await page.settle();
+    page.audioStreams.at(-2).controller.fail();
+    await page.settle();
+    assert.match(page.el("status").textContent, /cut off; trying again/);
+    assert.equal(playingId(page), null, "the premise: something plays through the recovery wait");
+    await page.el("read-aloud-stop").click();
+    await page.settle();
+    assert.equal(reported(page).at(-1), null, "a stop in the recovery wait left the surface standing");
+  }
+  // Machinery asking a last block past the re-ask cap ends the read,
+  // through a jump, while its strip stands: paint, flags, surface and
+  // chrome together. A direct ask wouldn't distinguish a teardown from
+  // silence, since its own previous stop already sent the null.
+  {
+    const page = newPage();
+    await signIn(page);
+    await showDiscord(page, [message({ content: "a message that is never read" })]);
+    const entry = { url: "/api/v1/speech/ticket-for-doc-capped",
+      until: { mono: 9007199254740991, wall: 9007199254740991 }, blocks: DOC_KINDS };
+    const ask = (block, reason) => page.pure("(globalThis.__docReports = globalThis.__docReports || [],"
+      + " readAloudOwner().readDocument({ key: 'capped', title: 'Capped', texts: "
+      + JSON.stringify(DOC_BLOCKS) + ", kinds: ['paragraph', 'paragraph', 'paragraph'], entry: "
+      + JSON.stringify(entry) + ", onReadingBlock: (block) => { globalThis.__docReports.push(block); } },"
+      + ` { part: 0, block: ${block}, reason: '${reason}' }))`);
+    for (let tries = 0; tries < 3; tries += 1) {
+      await ask(2, "resume");
+      await page.settle();
+      assert.equal(playingId(page), "doc:capped", "the premise: a priming ask didn't play");
+      await page.el("read-aloud-stop").click();
+      await page.settle();
+    }
+    // A gesture elsewhere leaves the last block's count alone.
+    await ask(0, "tap");
+    await page.settle();
+    assert.equal(playingId(page), "doc:capped");
+    assert.equal(page.el("read-steer").hidden, false, "the premise: no strip stands");
+    assert.notEqual(reported(page).at(-1), null, "the premise: the surface already went");
+    page.pure("readAloudOwner().jumpReading(2, 'resume')");
+    await page.settle();
+    assert.match(page.el("status").textContent, /too many times/, "the cap never arrived");
+    assert.equal(playingId(page), null);
+    assert.equal(reported(page).at(-1), null, "a capped jump left its surface standing");
+    assert.equal(page.el("read-steer").hidden, true, "a capped jump left its painted strip counting");
+    assert.notEqual(page.el("read-aloud-label").text(), "Pause", "Pause stands over a capped read");
+    assert.equal(page.el("read-aloud-stop").hidden, true, "Stop stands over a capped read");
+  }
+});
+
 test("`#1039 documents-read-parity` stage 3: the bar's audio toggle is offered in Documents and picks the next read's voice", async () => {
   const page = devicePage();
   page.readAloud = { backend: "conversation", label: "Internal voice preview", playback: "audio", local_only: false };

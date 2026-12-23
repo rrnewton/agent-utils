@@ -25,7 +25,7 @@ import { documentHeadingId, renderDocumentMarkdown } from "./render.ts";
 import { firstMeaningfulVisible } from "../dom/index.ts";
 import { documentReadBlocks } from "./blocks.ts";
 import { authorNumberOf, buildScrubberNav, buildSections } from "./sections.ts";
-import type { ScrubberNavModel, SectionModel } from "./sections.ts";
+import type { ScrubEllipsisCell, ScrubberNavModel, SectionModel } from "./sections.ts";
 import { splitIssueHeader } from "./issueheader.ts";
 import { readerAnchorDelta, readerAnchorOf } from "./viewstate.ts";
 import type { ReaderAnchor } from "./viewstate.ts";
@@ -885,22 +885,43 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
 
   /**
    * Draw the navigator (`#1541 documents-nav-outline-tree`, revised
-   * `#2266`): two rows inside the read scrubber. Row one is every
-   * section flat in document order, its § number and title; row two
-   * is the current section's own chunks as unnumbered ticks, one
-   * chunk exactly one block. Every cell starts reading at its own
-   * block through the same `startReading` a tap in the body takes
-   * (one delegated listener on the container, in `wire`). Cells are
-   * built once per document and current section; a position report
-   * only moves the current/heard marking, so focus and presses
-   * survive block boundaries. Shown only while a read of the open
-   * document stands (the scrubber is its home; at the reader's head
-   * it was always on and scrolled away). A host without the element
-   * keeps the reader as it was.
+   * `#2266` and `#3397 frontier-top-row`): two rows inside the read
+   * scrubber. Row one is a varying-depth slice through the section
+   * tree at the read — every top-level section, the read's ancestors
+   * expanded to their neighbouring siblings, one ellipsis button per
+   * hidden run; row two is the chunks as unnumbered ticks, one chunk
+   * exactly one block. Every cell starts reading at its own block
+   * through the same `startReading` a tap in the body takes (one
+   * delegated listener on the container, in `wire`). The chunk row is
+   * built once per document and the top row refills in place when the
+   * slice changes; a position report inside one slice only moves the
+   * current/heard marking, so focus and presses survive block
+   * boundaries. Shown only while a read of the open document stands
+   * (the scrubber is its home; at the reader's head it was always on
+   * and scrolled away). A host without the element keeps the reader
+   * as it was.
    */
   let navBuiltKey: string | null = null;
+  /** The slice the top row currently holds (`#3397`), by cell identity. */
+  let navSectionKey: string | null = null;
+  /** The section the top row was last drawn for, and a centring still owed. */
+  let navCurrentSection: number | null = null;
+  let navCentreOwed = false;
+  /**
+   * Where focus in the top row came from (`#3397`): the reader walked or
+   * tabbed to it, rather than a press or a refill leaving it there.
+   * Identity alone can't tell those apart, because an ellipsis carries
+   * its target and that target walks away as the hidden run grows.
+   */
+  let navFocusDeliberate = false;
+  /** A focus this code is moving itself, so `focusin` doesn't judge it. */
+  let navFocusOurs = false;
+  /** A render held back while a pointer stands in the top row. */
+  let navRenderDeferred = false;
   /** A row drag in flight (`#2266` step D), and the click it must not become. */
-  let navDrag: { row: HTMLElement; x: number; left: number; moved: boolean } | null = null;
+  let navDrag: {
+    row: HTMLElement; x: number; left: number; moved: boolean; pointerId: number | null;
+  } | null = null;
   let navDragMoved = false;
 
   /** The navigator row over `target`, walking parents as the body tap does. */
@@ -937,15 +958,44 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
 
   function onNavPointerDown(event: PointerEvent): void {
     if (!event || (event.button !== undefined && event.button !== 0)) return;
+    // A second finger doesn't take the drag over: its release would
+    // otherwise flush a held render under the first.
+    if (navDrag !== null) return;
     const row = navRowOf(event.target);
     if (row === null || typeof row.scrollLeft !== "number") return;
-    navDrag = { row, x: event.clientX, left: row.scrollLeft, moved: false };
+    navDrag = {
+      row, x: event.clientX, left: row.scrollLeft, moved: false,
+      pointerId: typeof event.pointerId === "number" ? event.pointerId : null,
+    };
+    // A press isn't a place the reader walked to.
+    navFocusDeliberate = false;
+    // Capture on the pressed element itself (`#3397`), never the row: a
+    // mouse drag that drifts off the thin strip still delivers its
+    // release here, and the click keeps the cell it was pressed on.
+    // Without it that release goes elsewhere, the drag never ends, and
+    // every later report defers against a pointer nobody is holding.
+    const pressed = event.target as HTMLElement | null;
+    if (pressed !== null && typeof pressed.setPointerCapture === "function"
+        && typeof event.pointerId === "number") {
+      try {
+        pressed.setPointerCapture(event.pointerId);
+      } catch {
+        // A host that won't capture keeps the drag it had.
+      }
+    }
+  }
+
+  /** Whether this event belongs to the drag in flight, by pointer. */
+  function navDragOwns(event: PointerEvent): boolean {
+    return navDrag !== null
+      && (navDrag.pointerId === null || event?.pointerId === navDrag.pointerId);
   }
 
   function onNavPointerMove(event: PointerEvent): void {
-    if (navDrag === null || !event) return;
+    if (navDrag === null || !event || !navDragOwns(event)) return;
     if (event.buttons === 0) {
-      onNavPointerUp();
+      // A release the page never saw becomes no click, like a cancel.
+      onNavPointerUp(event, true);
       return;
     }
     const dx = event.clientX - navDrag.x;
@@ -956,14 +1006,58 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     }
   }
 
-  function onNavPointerUp(): void {
-    if (navDrag === null) return;
-    navDragMoved = navDrag.moved;
+  function onNavPointerUp(event?: PointerEvent, cancelled = false): void {
+    if (navDrag === null || (event !== undefined && !navDragOwns(event))) return;
+    // A cancel becomes no click, so nothing may stay standing to
+    // swallow the reader's next genuine tap.
+    navDragMoved = cancelled ? false : navDrag.moved;
     navDrag = null;
+    if (!navRenderDeferred) return;
+    // After the click this pointer is about to become, never before it:
+    // refilling the row here would replace the very button being
+    // pressed and swallow the press (`#3397`). The click handler
+    // flushes it itself; this timer only covers a release that never
+    // becomes a click at all.
+    setTimeout(() => flushDeferredNav(), 0);
+  }
+
+  /** Render a position a pointer in the top row held back (`#3397`). */
+  function flushDeferredNav(): void {
+    if (!navRenderDeferred || navDrag !== null) return;
+    navRenderDeferred = false;
+    navDragMoved = false;
+    renderNavigator();
+  }
+
+  /** Move focus ourselves, without scrolling and without judging it. */
+  function focusNav(element: HTMLElement): void {
+    if (typeof element.focus !== "function") return;
+    navFocusOurs = true;
+    try {
+      element.focus({ preventScroll: true });
+    } finally {
+      navFocusOurs = false;
+    }
+  }
+
+  /**
+   * Focus arriving in the top row (`#3397`): a Tab is the reader's own
+   * place, while focus under a standing pointer is that press and focus
+   * this code moved was judged where it moved it.
+   */
+  function onNavFocusIn(event: Event): void {
+    if (navFocusOurs) return;
+    const row = navRowOf(event.target);
+    if (row === null || typeof row.className !== "string"
+        || !row.className.split(/\s+/).includes("doc-nav-sections")) return;
+    navFocusDeliberate = navDrag === null;
   }
 
   /** Arrow keys walk the section row's focus, revealing each cell in turn. */
   function onNavKeyDown(event: KeyboardEvent): void {
+    // Pressing a cell ends the walk that reached it: focus after an
+    // Enter or Space is what the press left behind.
+    if (event && (event.key === "Enter" || event.key === " ")) navFocusDeliberate = false;
     if (!event || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
     if (event.ctrlKey || event.altKey || event.metaKey) return;
     const target = event.target as { className?: unknown } | null;
@@ -982,7 +1076,9 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     const next = buttons[at + (event.key === "ArrowRight" ? 1 : -1)] as HTMLElement | undefined;
     if (next === undefined || typeof next.focus !== "function") return;
     if (typeof event.preventDefault === "function") event.preventDefault();
-    next.focus();
+    // Walking the row is a deliberate place, wherever it lands.
+    navFocusDeliberate = true;
+    focusNav(next);
     const row = navRowOf(next);
     if (row !== null) {
       scrollCellIntoRow(row, next);
@@ -1022,11 +1118,18 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     else if (cellBox.right > rowBox.right) row.scrollLeft += (cellBox.right - rowBox.right) + 4;
   }
 
-  function sectionButton(number: string, title: string, start: number, label: string): HTMLButtonElement {
+  function sectionButton(
+    number: string,
+    title: string,
+    start: number,
+    label: string,
+    sectionIndex?: number,
+  ): HTMLButtonElement {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "doc-nav-unit doc-nav-section";
     button.setAttribute("data-start", String(start));
+    if (sectionIndex !== undefined) button.setAttribute("data-section", String(sectionIndex));
     button.setAttribute("aria-label", label);
     button.setAttribute("title", number === "" ? "§ Whole document" : `§${number} ${title}`.trim());
     const num = document.createElement("span");
@@ -1040,6 +1143,135 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     return button;
   }
 
+  /**
+   * One hidden run's ellipsis (`#3397`): a section button in every way
+   * the row's walk cares about, so taps, clicks and arrow keys reach it
+   * like its neighbours, reading from the hidden section nearest the
+   * window. Its label says how much it covers and where it lands (R6),
+   * and names the hiding first, so it never reads as that section's own
+   * cell.
+   */
+  function ellipsisButton(cell: ScrubEllipsisCell): HTMLButtonElement {
+    const target = navModel?.sections[cell.target];
+    const count = cell.hidden.length === 1 ? "1 hidden section" : `${cell.hidden.length} hidden sections`;
+    const where = target ? `read from section ${target.number} ${target.title}`.trim() : "read from here";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "doc-nav-unit doc-nav-section doc-nav-ellipsis";
+    button.setAttribute("data-start", String(cell.start));
+    button.setAttribute("data-section", String(cell.target));
+    button.setAttribute("aria-label", `${count}: ${where}`);
+    button.setAttribute("title", `${count}: ${where}`);
+    const num = document.createElement("span");
+    num.className = "doc-nav-num";
+    num.setAttribute("aria-hidden", "true");
+    num.textContent = "…";
+    button.appendChild(num);
+    return button;
+  }
+
+  /** Empty one navigator element, children and all, on any host. */
+  function clearNav(element: HTMLElement): void {
+    if (typeof element.replaceChildren === "function") element.replaceChildren();
+    else element.textContent = "";
+  }
+
+  /** Fill the top row with one slice (`#3397`). */
+  function fillSectionRow(line: HTMLElement, built: ScrubberNavModel): void {
+    if (wholeDocumentOnly(built)) {
+      line.appendChild(sectionButton("", "Whole document", 0, "Read from the start"));
+      return;
+    }
+    for (const cell of built.sections) {
+      line.appendChild(cell.kind === "ellipsis"
+        ? ellipsisButton(cell)
+        : sectionButton(
+          cell.number, cell.title, cell.start,
+          `Read from section ${cell.number} ${cell.title}`.trim(), cell.sectionIndex));
+    }
+  }
+
+  /** The slice's identity: which sections stand, and what each ellipsis covers. */
+  function sectionRowKey(built: ScrubberNavModel): string {
+    return built.sections
+      .map((cell) => (cell.kind === "ellipsis" ? `…${cell.hidden.join(",")}` : String(cell.sectionIndex)))
+      .join(" ");
+  }
+
+  /**
+   * Refill the top row in place when the slice changes (`#3397`), and
+   * say whether the row was there to refill. The row element itself
+   * stays, so a drag in flight keeps its row and the chunk row below
+   * isn't touched at all, and focus lands on the same section's cell,
+   * on the ellipsis that now covers it, or on the current cell where
+   * neither stands. The saved scroll goes back to the caller rather
+   * than onto the row here: no cell carries the current title yet, so
+   * the row stands a title narrower than the paint will make it, and
+   * restoring now would clamp a deliberate place near the end against
+   * a width that only exists in between.
+   */
+  function refillSectionRow(nav: HTMLElement, built: ScrubberNavModel): number | null | false {
+    const line = nav.querySelectorAll(".doc-nav-sections")[0] as HTMLElement | undefined;
+    if (line === undefined) return false;
+    let focusSection: number | null = null;
+    if (typeof document !== "undefined" && document.activeElement !== null
+        && typeof line.contains === "function" && line.contains(document.activeElement)) {
+      const active = document.activeElement as HTMLElement;
+      const named = typeof active.getAttribute === "function" ? active.getAttribute("data-section") : null;
+      focusSection = named === null ? built.currentSection : Number(named);
+      if (!Number.isInteger(focusSection)) focusSection = built.currentSection;
+    }
+    const left = typeof line.scrollLeft === "number" ? line.scrollLeft : null;
+    clearNav(line);
+    fillSectionRow(line, built);
+    if (focusSection !== null) {
+      let at = built.sections.findIndex((cell) => (cell.kind === "ellipsis"
+        ? cell.hidden.includes(focusSection as number)
+        : cell.sectionIndex === focusSection));
+      if (at === -1) at = built.sections.findIndex((cell) => cell.current);
+      const button = line.querySelectorAll(".doc-nav-section")[Math.max(0, at)] as HTMLElement | undefined;
+      if (button !== undefined) focusNav(button);
+    }
+    return left;
+  }
+
+  /**
+   * Centre the current section in the top row (`#3397`), and say
+   * whether the row could be measured at all. The slice exists to show
+   * the context around the read, and a current cell left at whichever
+   * edge it entered by shows only half of it. The browser clamps the
+   * scroll, so a read near either end of the document simply stands as
+   * centred as the row allows. A reader who has walked focus somewhere
+   * else in the row keeps their place instead: their deliberate
+   * position outranks the read's, so this says it's done without
+   * moving anything. What decides that is where focus came from
+   * (`onNavFocusIn`), never which section it names: a pressed sibling
+   * falling behind a growing ellipsis keeps changing the name its
+   * button carries, so identity alone lets untouched focus look
+   * deliberate a few boundaries after the press.
+   */
+  function centreCurrentSection(nav: HTMLElement, built: ScrubberNavModel): boolean {
+    const line = nav.querySelectorAll(".doc-nav-sections")[0] as HTMLElement | undefined;
+    if (line === undefined || typeof line.getBoundingClientRect !== "function") return false;
+    if (typeof line.clientWidth !== "number" || line.clientWidth === 0) return false;
+    if (navFocusDeliberate && typeof document !== "undefined" && document.activeElement !== null
+        && typeof line.contains === "function" && line.contains(document.activeElement)) {
+      const active = document.activeElement as HTMLElement;
+      // Standing on the current cell itself needs no protection.
+      if (typeof active.getAttribute !== "function"
+          || active.getAttribute("aria-current") !== "true") return true;
+    }
+    const at = Math.max(0, built.sections.findIndex((cell) => cell.current));
+    const cell = line.querySelectorAll(".doc-nav-section")[at] as HTMLElement | undefined;
+    if (cell === undefined || typeof cell.getBoundingClientRect !== "function") return false;
+    const rowBox = line.getBoundingClientRect();
+    const cellBox = cell.getBoundingClientRect();
+    line.scrollLeft = Math.round(line.scrollLeft
+      + (cellBox.left + cellBox.right) / 2 - (rowBox.left + rowBox.right) / 2);
+    updateRowClip(line);
+    return true;
+  }
+
   function buildNavigatorDom(nav: HTMLElement, built: ScrubberNavModel): void {
     // Focus inside the rows survives a rebuild: same row, same start.
     let focusStart: string | null = null;
@@ -1050,20 +1282,12 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       focusStart = typeof active.getAttribute === "function" ? active.getAttribute("data-start") : null;
       focusChunk = typeof active.className === "string" && active.className.includes("doc-nav-chunk");
     }
-    nav.textContent = "";
+    clearNav(nav);
     const sectionsLine = document.createElement("div");
     sectionsLine.className = "doc-nav-row doc-nav-sections";
     sectionsLine.setAttribute("role", "group");
     sectionsLine.setAttribute("aria-label", "Sections of the document");
-    if (wholeDocumentOnly(built)) {
-      sectionsLine.appendChild(sectionButton("", "Whole document", 0, "Read from the start"));
-    } else {
-      for (const cell of built.sections) {
-        sectionsLine.appendChild(sectionButton(
-          cell.number, cell.title, cell.start,
-          `Read from section ${cell.number} ${cell.title}`.trim()));
-      }
-    }
+    fillSectionRow(sectionsLine, built);
     nav.appendChild(sectionsLine);
     // `#2624 vibe-talk-nested-chunk-navigator`: the chunk row nested —
     // every section's chunks in document order, each small chunk boxed
@@ -1078,7 +1302,9 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         const wrap = document.createElement("span");
         wrap.className = "doc-nav-group";
         wrap.setAttribute("role", "group");
-        const section = built.sections[group.sectionIndex];
+        // `#3397`: the top row holds a slice, so a group's section is
+        // named from the tree itself, never from its place in the row.
+        const section = navModel?.sections[group.sectionIndex];
         wrap.setAttribute("aria-label", section ? `Section ${section.number} chunks` : "Chunks");
         for (const cell of group.chunks) {
           const button = document.createElement("button");
@@ -1098,7 +1324,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     if (focusStart !== null) {
       const again = Array.from(nav.querySelectorAll(focusChunk ? ".doc-nav-chunk" : ".doc-nav-section"))
         .find((el) => el.getAttribute("data-start") === focusStart) as HTMLElement | undefined;
-      if (again !== undefined && typeof again.focus === "function") again.focus();
+      if (again !== undefined) focusNav(again);
     }
   }
 
@@ -1109,21 +1335,14 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       if (heard) el.setAttribute("data-heard", "");
       else el.removeAttribute("data-heard");
     };
-    let currentSectionButton: Element | undefined;
     let currentChunkButton: Element | undefined;
     const sectionButtons = nav.querySelectorAll(".doc-nav-section");
     if (wholeDocumentOnly(built)) {
-      if (sectionButtons[0] !== undefined) {
-        mark(sectionButtons[0], true, false);
-        currentSectionButton = sectionButtons[0];
-      }
+      if (sectionButtons[0] !== undefined) mark(sectionButtons[0], true, false);
     } else {
       built.sections.forEach((cell, at) => {
         const button = sectionButtons[at];
-        if (button !== undefined) {
-          mark(button, cell.current, cell.heard);
-          if (cell.current) currentSectionButton = button;
-        }
+        if (button !== undefined) mark(button, cell.current, cell.heard);
       });
     }
     const chunkButtons = nav.querySelectorAll(".doc-nav-chunk");
@@ -1136,10 +1355,15 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         if (cell.current) currentChunkButton = button;
       }
     });
-    for (const current of [currentSectionButton, currentChunkButton]) {
-      // `#2624`: a chunk's parent is its group wrap; its row stands above it.
-      const row = current === undefined ? null : navRowOf(current);
-      if (current !== undefined && row) scrollCellIntoRow(row, current as HTMLElement);
+    // The chunk row still follows its current tick (`#2624`: a chunk's
+    // parent is its group wrap; its row stands above it). The top row
+    // doesn't come here at all (`#3397`): a paint that dragged it back
+    // on every block would take the row away from a reader who had
+    // scrolled ahead to look at a later section, so only a change of
+    // section moves it, by centring.
+    const chunkRow = currentChunkButton === undefined ? null : navRowOf(currentChunkButton);
+    if (currentChunkButton !== undefined && chunkRow) {
+      scrollCellIntoRow(chunkRow, currentChunkButton as HTMLElement);
     }
     nav.querySelectorAll(".doc-nav-row").forEach((row) => updateRowClip(row as HTMLElement));
   }
@@ -1152,26 +1376,82 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       return;
     }
     if (!nav) return;
-    if (!readingActive || navBlocks === null || navModel === null) {
+    const forget = (): void => {
       nav.hidden = true;
       navBuiltKey = null;
+      navSectionKey = null;
+      navCurrentSection = null;
+      navCentreOwed = false;
+      navFocusDeliberate = false;
+      navRenderDeferred = false;
+    };
+    if (!readingActive || navBlocks === null || navModel === null) {
+      forget();
       return;
     }
     const built = buildScrubberNav(navBlocks, navModel, navBlock);
     if (built.sections.length + built.chunks.length <= 1) {
-      nav.hidden = true;
-      navBuiltKey = null;
+      forget();
       return;
     }
+    // `#3397`: a pointer standing in the top row outranks a report.
+    // Refilling under it would replace the button being pressed, so
+    // the click would land on the row and read from nowhere, and a drag
+    // would snap back to where it began. The position is already kept
+    // in `navBlock`; the pointer's own release renders it, after the
+    // click it becomes.
+    if (navDrag !== null && typeof nav.contains === "function" && !nav.contains(navDrag.row)) {
+      navDrag = null;
+      navDragMoved = false;
+    }
+    if (navDrag !== null && navBuiltKey !== null
+        && typeof navDrag.row.className === "string"
+        && navDrag.row.className.split(/\s+/).includes("doc-nav-sections")) {
+      navRenderDeferred = true;
+      return;
+    }
+    navRenderDeferred = false;
     nav.hidden = false;
     // `#2624`: the chunk row holds every group, so the navigator is
-    // built once per document, not again at each section boundary.
+    // built once per document. `#3397`: the top row's slice follows the
+    // read, so that row alone refills when the slice changes — a report
+    // inside one slice still only moves the markings.
     const key = `${readKey}`;
+    const sectionKey = sectionRowKey(built);
+    let savedScroll: number | null = null;
     if (key !== navBuiltKey) {
       buildNavigatorDom(nav, built);
       navBuiltKey = key;
+      navCurrentSection = null;
+    } else if (sectionKey !== navSectionKey) {
+      const refilled = refillSectionRow(nav, built);
+      if (refilled === false) buildNavigatorDom(nav, built);
+      else savedScroll = refilled;
+    }
+    navSectionKey = sectionKey;
+    // Centring follows the section rather than the slice: a flat
+    // document, or a step between siblings of a short list, keeps one
+    // slice the whole way and still owes the reader their context.
+    if (built.currentSection !== navCurrentSection) {
+      navCurrentSection = built.currentSection;
+      navCentreOwed = true;
     }
     paintNavigator(nav, built);
+    // The saved scroll lands now that the row has its painted width,
+    // with its clip attributes refreshed against the real place.
+    if (savedScroll !== null) {
+      const line = nav.querySelectorAll(".doc-nav-sections")[0] as HTMLElement | undefined;
+      if (line !== undefined) {
+        line.scrollLeft = savedScroll;
+        updateRowClip(line);
+      }
+    }
+    // After the paint, because the current cell's title only stands
+    // once it's marked current, and the centring needs its real width.
+    // A row with no width yet — a read starting deep while the strip
+    // still stands hidden, or a view the reader has switched away from
+    // — keeps the debt for the first report that can measure it.
+    if (navCentreOwed && centreCurrentSection(nav, built)) navCentreOwed = false;
   }
 
   /** The attribute on the block being read: read-aloud's own for a message's block. */
@@ -2118,24 +2398,31 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       listening.listen<WheelEvent>(navEl, "wheel", (event) => onNavWheel(event), { passive: false });
       listening.listen<PointerEvent>(navEl, "pointerdown", (event) => onNavPointerDown(event));
       listening.listen<PointerEvent>(navEl, "pointermove", (event) => onNavPointerMove(event));
-      listening.listen(navEl, "pointerup", () => onNavPointerUp());
-      listening.listen(navEl, "pointercancel", () => onNavPointerUp());
+      listening.listen<PointerEvent>(navEl, "pointerup", (event) => onNavPointerUp(event));
+      listening.listen<PointerEvent>(navEl, "pointercancel", (event) => onNavPointerUp(event, true));
+      listening.listen(navEl, "focusin", (event) => onNavFocusIn(event));
       listening.listen<KeyboardEvent>(navEl, "keydown", (event) => onNavKeyDown(event));
       listening.listen<MouseEvent>(navEl, "click", (event) => {
-        // A drag that moved ends in a click that is not a tap.
+        // A drag that moved ends in a click that is not a tap. Either
+        // way the click is where a held render lands (`#3397`), so it
+        // never waits on a timer racing the browser's own input.
         if (navDragMoved) {
           navDragMoved = false;
+          flushDeferredNav();
           return;
         }
         const target = event.target;
-        if (target === null || typeof target !== "object") return;
-        const cell = typeof (target as HTMLElement).closest === "function"
+        const cell = target !== null && typeof target === "object"
+          && typeof (target as HTMLElement).closest === "function"
           ? (target as HTMLElement).closest("[data-start]")
           : null;
-        if (cell === null) return;
-        const start = Number(cell.getAttribute("data-start"));
-        if (!Number.isInteger(start)) return;
+        const start = cell === null ? Number.NaN : Number(cell.getAttribute("data-start"));
+        if (!Number.isInteger(start)) {
+          flushDeferredNav();
+          return;
+        }
         if (typeof event.stopPropagation === "function") event.stopPropagation();
+        navFocusDeliberate = false;
         startReading(start);
       });
     } catch {

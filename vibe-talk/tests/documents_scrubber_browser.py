@@ -17,11 +17,17 @@ section's chunk blocks), fitting on screen with the flat per-block
 timeline hidden; tapping a section, a chunk or the document body starts
 the read at exactly that block with the reading light on it (the FIRST
 block lit after the tap, recorded in the page, and the first words
-spoken), the table's chunk between its neighbouring paragraphs. All
-waits are on page state, never on the clock (owner rule 346).
-Screenshots land in $DOCNAV_SCREENSHOTS when that names a directory.
+spoken), the table's chunk between its neighbouring paragraphs. A
+frontier document at the owner's own size (`#3397 frontier-top-row`)
+holds the top row exact in both directions — ellipses, aunts and
+uncles, a collapsed top-level section expanding as the read crosses
+it — by touch and by keyboard. All waits are on page state, never on
+the clock (owner rule 346). Screenshots land in $DOCNAV_SCREENSHOTS
+when that names a directory; `--screenshots DIR` runs only the frontier
+stills, phone and desktop in light and dark, with BUILD.txt.
 """
 
+import argparse
 import json
 import os
 import sys
@@ -30,7 +36,7 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from playwright.sync_api import BrowserContext, Locator, Page, sync_playwright
 
@@ -70,6 +76,26 @@ Authored opening paragraph with plain words to read aloud here.
 
 Authored closing paragraph with plain words to read aloud here.
 """
+
+
+def frontier_document(label: str) -> str:
+    """`#3397`: the owner's example at real size. Sixteen top-level
+    sections counting the Introduction; 13 has six children, 13.1 five
+    and 13.3 six, 14 has children and grandchildren of its own, and
+    every other section has children too, so a row that wrongly expands
+    one is caught by name. Each section carries a paragraph of its own
+    before its children, so the read can stand in a parent itself."""
+    lines = [f"# The {label} frontier report", "", f"Opening words of the {label} document.", ""]
+    for s in range(1, 16):
+        lines += [f"## Part {s} of {label}", "", f"Part {s} opening words of {label} here.", ""]
+        for ss in range(1, (6 if s == 13 else 2) + 1):
+            lines += [f"### Part {s}.{ss} of {label}", "",
+                      f"Part {s}.{ss} opening words of {label} here.", ""]
+            grandchildren = {(13, 1): 5, (13, 3): 6, (14, 1): 2, (14, 2): 1}.get((s, ss), 0)
+            for sss in range(1, grandchildren + 1):
+                lines += [f"#### Part {s}.{ss}.{sss} of {label}", "",
+                          f"Part {s}.{ss}.{sss} opening words of {label} here.", ""]
+    return "\n".join(lines)
 
 
 def first_spoken_after(page: Page, marker: int) -> str:
@@ -231,6 +257,52 @@ def scroll_body_to_centre(locator: Locator) -> None:
         }""", timeout=20_000)
 
 
+def row_words(page: Page) -> list[str]:
+    """The top row as words (`#3397`): each cell's § number, `…` per ellipsis."""
+    return cast(list[str], page.evaluate(
+        "() => [...document.querySelectorAll('#doc-nav .doc-nav-sections .doc-nav-num')]"
+        ".map((el) => el.textContent)"))
+
+
+def hold_read(page: Page, touch: bool) -> None:
+    """Pause the standing read, so the slice can't move between acts.
+
+    A held tap still cues its block and the arrows still paint theirs,
+    which is what lets a walk name the row exactly on a hot host instead
+    of chasing a cloud read that advances a block a second.
+    """
+    page.tap("#read-aloud") if touch else page.click("#read-aloud")
+    page.wait_for_function("() => readAloudOwner().nowPlaying?.paused === true", timeout=20_000)
+
+
+def resume_read(page: Page, touch: bool) -> None:
+    page.tap("#read-aloud") if touch else page.click("#read-aloud")
+    page.wait_for_function("() => readAloudOwner().nowPlaying?.paused === false", timeout=20_000)
+
+
+def check_centred(page: Page, what: str) -> None:
+    """The row stands where centring should put it, clamped as designed.
+
+    Near either end the product centres only as far as the row allows,
+    so this compares the scroll against the centring formula clamped
+    to what the painted row can hold, within rounding. A caller that
+    needs the check to distinguish centring from a plain restore
+    scrolls the row away before its step.
+    """
+    placed = page.evaluate("""() => {
+      const row = document.querySelector('#doc-nav .doc-nav-sections');
+      const cell = row.querySelector('[aria-current="true"]');
+      const r = row.getBoundingClientRect();
+      const c = cell.getBoundingClientRect();
+      const wanted = row.scrollLeft + (c.left + c.right) / 2 - (r.left + r.right) / 2;
+      return { left: row.scrollLeft,
+               wanted: Math.min(Math.max(Math.round(wanted), 0),
+                                Math.max(0, row.scrollWidth - row.clientWidth)) };
+    }""")
+    check(abs(placed["left"] - placed["wanted"]) <= 2,
+          f"{what}: the row stands at {placed['left']}, centring wants {placed['wanted']}")
+
+
 TABLE_DOC = """# Table notes
 
 ## Results
@@ -337,14 +409,17 @@ def walk_big(page: Page, touch: bool, card_name: str, label: str, width: int, vo
     page.wait_for_selector("#read-steer #doc-nav:not([hidden]) .doc-nav-row", timeout=20_000)
     rows = page.evaluate("() => document.querySelectorAll('#doc-nav .doc-nav-row').length")
     check(rows == 2, f"the scrubber navigator shows {rows} rows at {width}px, want exactly 2")
-    # `#2266`: every section stands in the row as its § number, nothing
-    # folded behind a gap cell, and chunk ticks carry no numbers.
-    secnums = page.evaluate(
-        "() => [...document.querySelectorAll('#doc-nav .doc-nav-num')].map((el) => el.textContent)")
-    check(secnums[:4] == ["§0", "§1", "§1.1", "§1.2"] and "§3.2" in secnums and "§12.3" in secnums,
-          f"the section row does not stand flat in order: {secnums[:6]!r}... total {len(secnums)}")
-    nav_text = page.evaluate("() => document.getElementById('doc-nav').textContent")
-    check("…" not in nav_text, f"a gap cell still hides sections or chunks: {nav_text[:80]!r}")
+    # `#3397 frontier-top-row`, held at a known section rather than
+    # racing the playing read: the top level stands whole, and no
+    # section the read isn't in shows its subsections. Chunk ticks
+    # carry no numbers.
+    hold_read(page, touch)
+    lit_at = lit_marker(page)
+    tap_cell(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 1 "]').first)
+    wait_first_lit(page, lit_at, "Part 1 of", "tapping section 1")
+    check(row_words(page) == [f"§{s}" for s in range(13)],
+          f"sections the read isn't in still show their detail: {row_words(page)!r}")
+    resume_read(page, touch)
     tick_texts = page.evaluate(
         "() => [...document.querySelectorAll('#doc-nav .doc-nav-chunk')].map((el) => el.textContent)")
     check(all(text == "" for text in tick_texts), f"chunk ticks still carry numbers: {tick_texts[:6]!r}")
@@ -377,14 +452,29 @@ def walk_big(page: Page, touch: bool, card_name: str, label: str, width: int, vo
     if voice != "cloud":
         wait_spoken(page, voice, marker, "Part 2 of")
 
-    # Deep navigation: into section 3, then its child 3.2, which
-    # stands current and highlighted (scrolled into its row's view).
+    # Deep navigation (`#3397`), held so the slice can't move between
+    # acts: section 3 stands whole until the read crosses into 3.1,
+    # which opens 3 to its neighbours and one ellipsis, and 3.2 is a
+    # press from there. It stands current and highlighted, scrolled
+    # into its row's view.
+    hold_read(page, touch)
     lit_at = lit_marker(page)
     tap_cell(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 3 "]').first)
     wait_first_lit(page, lit_at, "Part 3 of", "tapping section 3")
+    check(row_words(page) == [f"§{s}" for s in range(13)],
+          f"3's detail showed before the read crossed into it: {row_words(page)!r}")
+    lit_at = lit_marker(page)
+    act("#read-next")
+    wait_first_lit(page, lit_at, "Part 3.1 of", "stepping into 3.1")
+    check(row_words(page) == ["§0", "§1", "§2", "§3", "§3.1", "§3.2", "…"]
+          + [f"§{s}" for s in range(4, 13)],
+          f"the slice at 3.1 is {row_words(page)!r}")
     lit_at = lit_marker(page)
     tap_cell(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 3.2 "]').first)
     wait_first_lit(page, lit_at, "Part 3.2 of", "tapping section 3.2")
+    check(row_words(page) == ["§0", "§1", "§2", "§3", "§3.1", "§3.2", "§3.3"]
+          + [f"§{s}" for s in range(4, 13)],
+          f"the slice at 3.2 is {row_words(page)!r}")
     deep_rows = page.evaluate("() => document.querySelectorAll('#doc-nav .doc-nav-row').length")
     check(deep_rows == 2, f"deep in 3.2 the navigator shows {deep_rows} rows at {width}px, want 2")
     current_section = page.evaluate(
@@ -420,6 +510,320 @@ def walk_big(page: Page, touch: bool, card_name: str, label: str, width: int, vo
     if shots:
         Path(shots).mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(Path(shots) / f"scrubber-{label}-{width}.png"))
+
+
+ROOTS_15 = [f"§{s}" for s in range(16)]
+DEEP_1334 = (ROOTS_15[:14] + ["…", "§13.2", "§13.3", "…", "§13.3.3", "§13.3.4", "§13.3.5", "…",
+                              "§13.4", "…", "§14", "§15"])
+
+
+def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
+                  shots: Path | None = None, prefix: str = "") -> None:
+    """`#3397 frontier-top-row`, held throughout so every slice is exact:
+    the backwards mirror deep in 13.3.4, ellipses pressed in both
+    directions (by touch, and on a desk by arrow keys and Enter, with
+    focus surviving the refill), then 14 pressed whole and expanding as
+    the read crosses its headers into its first subsection."""
+    def act(selector: str) -> None:
+        page.tap(selector) if touch else page.click(selector)
+
+    def press(locator: Locator) -> None:
+        locator.tap() if touch else locator.click()
+
+    def shot(state: str) -> None:
+        if shots is not None:
+            page.screenshot(path=str(shots / f"{prefix}-{state}.png"))
+
+    card = page.locator("#documents-list .doc-card", has_text=card_name)
+    card.tap() if touch else card.click()
+    page.wait_for_function(
+        "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
+        arg=f"Part 13.3.4 opening words of {label}", timeout=20_000)
+    install_lit_log(page)
+    set_voice(page, touch, "cloud")
+    # The read opens deep, from a marked paragraph, while the strip
+    # still stands hidden — the case where a centring keyed to the
+    # slice was owed nothing and left the current cell at an edge.
+    deep = page.locator("#doc-body > p", has_text=f"Part 13.3.4 opening words of {label}").first
+    scroll_body_to_centre(deep)
+    click_centre(page, deep, touch, "the 13.3.4 paragraph (marking tap)")
+    lit_at = lit_marker(page)
+    act("#read-aloud")
+    page.wait_for_selector("#read-steer #doc-nav:not([hidden]) .doc-nav-row", timeout=20_000)
+    wait_first_lit(page, lit_at, f"Part 13.3.4 opening words of {label}", "Read from the deep mark")
+    hold_read(page, touch)
+    # However far the playing read got before the hold landed, its
+    # section stands centred; the exact slice comes once held.
+    check_centred(page, "a read opening deep didn't centre its section")
+    lit_at = lit_marker(page)
+    press(page.locator('#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 13.3.4"]').first)
+    wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "tapping the 13.3.4 chunk")
+    check(row_words(page) == DEEP_1334, f"the slice at 13.3.4 is {row_words(page)!r}")
+    overflow = page.evaluate("""() => {
+      const row = document.querySelector('#doc-nav .doc-nav-sections');
+      return { scroll: row.scrollWidth, client: row.clientWidth };
+    }""")
+    check(overflow["scroll"] > overflow["client"],
+          f"sixteen top-level sections don't scroll off the row: {overflow}")
+    check_centred(page, "a read opening deep didn't centre its section")
+    # The context fits, measured rather than trusted to centring: both
+    # neighbours' § numbers stand wholly clear of the row's 1.2rem
+    # clipped-edge fade, and the nearest ellipsis on each side stands
+    # on screen with them.
+    geometry = page.evaluate("""() => {
+      const row = document.querySelector('#doc-nav .doc-nav-sections');
+      const r = row.getBoundingClientRect();
+      const cells = [...row.querySelectorAll('.doc-nav-section')];
+      const at = cells.findIndex((el) => el.getAttribute('aria-current') === 'true');
+      const box = (el) => { const b = el.getBoundingClientRect(); return [b.left, b.right]; };
+      return {
+        row: [r.left, r.right],
+        predecessor: box(cells[at - 1].querySelector('.doc-nav-num')),
+        successor: box(cells[at + 1].querySelector('.doc-nav-num')),
+        before: box(cells[at - 2]),
+        after: box(cells[at + 2]),
+        words: [cells[at - 2].textContent, cells[at + 2].textContent],
+        rem: parseFloat(getComputedStyle(document.documentElement).fontSize),
+      };
+    }""")
+    check(geometry["words"] == ["…", "…"], f"the nearest ellipses aren't beside the neighbours: {geometry}")
+    for side in ("predecessor", "successor"):
+        left, right = geometry[side]
+        fade = 1.2 * geometry["rem"]
+        check(left >= geometry["row"][0] + fade - 1 and right <= geometry["row"][1] - fade + 1,
+              f"the {side}'s number stands under the edge fade: {geometry}")
+    for side in ("before", "after"):
+        left, right = geometry[side]
+        check(right > geometry["row"][0] and left < geometry["row"][1],
+              f"the nearest ellipsis {side} isn't on screen at all: {geometry}")
+    shot("1-deep-13-3-4")
+
+    if not touch:
+        # Focus on a section the next slice hides lands on the ellipsis
+        # covering it, and the reader's scroll stands through the
+        # boundary. Twice, because the two places prove different
+        # halves: the centred place near the row's end catches a restore
+        # against the unpainted width, where preservation and recentring
+        # happen to agree, while an interior place is the only thing
+        # that can tell the deliberate guard from its absence. The steps
+        # go through the Next control's own click, which leaves focus
+        # where the reader put it.
+        for chosen in (None, 200):
+            page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.3 "]').first.focus()
+            if chosen is not None:
+                page.evaluate(
+                    f"() => {{ document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = {chosen}; }}")
+            deliberate_left = page.evaluate(
+                "() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
+            if chosen is not None:
+                check(deliberate_left == chosen,
+                      f"the premise: the row wouldn't take the scroll: {deliberate_left}")
+            for words in (f"Part 13.3.4 opening words of {label}", f"Part 13.3.5 of {label}"):
+                lit_at = lit_marker(page)
+                page.evaluate("() => document.getElementById('read-next').click()")
+                wait_first_lit(page, lit_at, words, "stepping past the focused section")
+            active = page.evaluate("() => document.activeElement?.getAttribute('aria-label') || ''")
+            check(str(active).startswith("3 hidden sections: read from section 13.3.3"),
+                  f"focus didn't land on the covering ellipsis: {active!r}")
+            # The painted row can hold the chosen place, or this would be
+            # a font change rather than a product red.
+            holdable = page.evaluate("""() => {
+              const row = document.querySelector('#doc-nav .doc-nav-sections');
+              return row.scrollWidth - row.clientWidth;
+            }""")
+            check(holdable >= deliberate_left,
+                  f"the premise: the painted row holds {holdable}, not {deliberate_left}")
+            left = page.evaluate("() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
+            check(left == deliberate_left,
+                  f"a deliberate place lost its scroll: {deliberate_left} -> {left}")
+            lit_at = lit_marker(page)
+            press(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.4 "]').first)
+            wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "returning to 13.3.4")
+            check(row_words(page) == DEEP_1334, f"the slice back at 13.3.4 is {row_words(page)!r}")
+
+    # The forwards ellipsis covers exactly 13.3.6 and presses there.
+    forwards = page.locator(
+        '#doc-nav .doc-nav-ellipsis[aria-label^="1 hidden section: read from section 13.3.6 "]').first
+    lit_at = lit_marker(page)
+    if touch:
+        press(forwards)
+    else:
+        # Arrow keys walk ellipses like sections, and Enter presses one.
+        page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.5 "]').first.focus()
+        page.keyboard.press("ArrowRight")
+        active = page.evaluate("() => document.activeElement?.getAttribute('aria-label') || ''")
+        check(str(active).startswith("1 hidden section: read from section 13.3.6"),
+              f"ArrowRight off 13.3.5 landed on {active!r}, not its ellipsis")
+        page.keyboard.press("ArrowRight")
+        active = page.evaluate("() => document.activeElement?.getAttribute('aria-label') || ''")
+        check(str(active).startswith("Read from section 13.4"),
+              f"ArrowRight off the ellipsis landed on {active!r}, not 13.4")
+        page.keyboard.press("ArrowLeft")
+        page.keyboard.press("Enter")
+    wait_first_lit(page, lit_at, f"Part 13.3.6 of {label}", "pressing the forwards ellipsis")
+    check(row_words(page) == ROOTS_15[:14]
+          + ["…", "§13.2", "§13.3", "…", "§13.3.5", "§13.3.6", "§13.4", "…", "§14", "§15"],
+          f"the slice at 13.3.6 is {row_words(page)!r}")
+    if not touch:
+        active = page.evaluate(
+            "() => [document.activeElement?.getAttribute('aria-label') || '',"
+            " document.activeElement?.getAttribute('aria-current')]")
+        check(str(active[0]).startswith("Read from section 13.3.6") and active[1] == "true",
+              f"focus didn't follow the ellipsis to its section: {active!r}")
+
+    # Backwards mirrors it: the hidden run's nearest section is 13.3.4.
+    lit_at = lit_marker(page)
+    press(page.locator(
+        '#doc-nav .doc-nav-ellipsis[aria-label^="4 hidden sections: read from section 13.3.4 "]').first)
+    wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "pressing the backwards ellipsis")
+    check(row_words(page) == DEEP_1334, f"the slice back at 13.3.4 is {row_words(page)!r}")
+
+    # A pressed sibling hiding behind a growing ellipsis: press §13.3.1,
+    # touch nothing else, and let the read run. The ellipsis covering it
+    # keeps changing the section its button names, so only where focus
+    # came from can tell the leftovers from a place.
+    lit_at = lit_marker(page)
+    press(page.locator('#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 13.3.1"]').first)
+    wait_first_lit(page, lit_at, f"Part 13.3.1 of {label}", "tapping the 13.3.1 chunk")
+    # Step into its paragraph first: pressing the section from its own
+    # heading lights the block already lit, which the log rightly
+    # records as no change at all.
+    lit_at = lit_marker(page)
+    act("#read-next")
+    wait_first_lit(page, lit_at, f"Part 13.3.1 opening words of {label}", "stepping into 13.3.1")
+    lit_at = lit_marker(page)
+    press(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.1 "]').first)
+    wait_first_lit(page, lit_at, f"Part 13.3.1 of {label}", "pressing section 13.3.1")
+    for number in (2, 3, 4, 5, 6):
+        # Scrolled away first, as a reader may be: near the end a plain
+        # restore clamps to the same place centring chooses, so only a
+        # row standing elsewhere can tell the two apart.
+        page.evaluate("() => { document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = 0; }")
+        for words in (f"Part 13.3.{number - 1} opening words of {label}", f"Part 13.3.{number} of {label}"):
+            lit_at = lit_marker(page)
+            page.evaluate("() => document.getElementById('read-next').click()")
+            wait_first_lit(page, lit_at, words, f"stepping to {words!r}")
+        check_centred(page, f"a pressed sibling behind an ellipsis switched centring off at §13.3.{number}")
+    lit_at = lit_marker(page)
+    press(page.locator('#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 13.3.4"]').first)
+    wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "returning to 13.3.4")
+    check(row_words(page) == DEEP_1334, f"the slice back at 13.3.4 is {row_words(page)!r}")
+
+    # Pressing 14 starts at its heading with the row top-level again,
+    # and the row expands as the read crosses the headers below it.
+    lit_at = lit_marker(page)
+    section14 = page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 14 "]').first
+    # A reader scrolls the row to a section off its edge, then presses
+    # what they can see: by coordinates, with the hit proved first.
+    section14.evaluate("el => el.scrollIntoView({ block: 'nearest', inline: 'center' })")
+    click_centre(page, section14, touch, "section cell 14")
+    wait_first_lit(page, lit_at, f"Part 14 of {label}", "pressing section 14")
+    check(row_words(page) == ROOTS_15, f"14 showed detail at its heading: {row_words(page)!r}")
+    shot("2-collapsed-14")
+    # Identity over one expansion. Every Next here is a jump, and a
+    # jump used to report a stop in the middle of itself, which made
+    # the reader rebuild the whole navigator — chunk groups included —
+    # on each press; the cells standing through §14.1.1 are the guard
+    # on that report, seen from the page.
+    page.evaluate("() => { window.__frontierChunks = [...document.querySelectorAll('#doc-nav .doc-nav-chunk')]; }")
+    for words, want in (
+            (f"Part 14 opening words of {label}", ROOTS_15),
+            (f"Part 14.1 of {label}", ROOTS_15[:15] + ["§14.1", "§14.2", "§15"]),
+            (f"Part 14.1 opening words of {label}", ROOTS_15[:15] + ["§14.1", "§14.2", "§15"]),
+            (f"Part 14.1.1 of {label}",
+             ROOTS_15[:15] + ["§14.1", "§14.1.1", "§14.1.2", "§14.2", "§15"])):
+        lit_at = lit_marker(page)
+        act("#read-next")
+        wait_first_lit(page, lit_at, words, f"stepping to {words!r}")
+        check(row_words(page) == want, f"the slice at {words!r} is {row_words(page)!r}")
+    shot("3-expanded-14-1-1")
+    same_chunks = page.evaluate("""() => {
+      const now = [...document.querySelectorAll('#doc-nav .doc-nav-chunk')];
+      return now.length === window.__frontierChunks.length
+        && now.every((el, at) => el === window.__frontierChunks[at]
+          && el.getAttribute('data-start') !== null);
+    }""")
+    check(same_chunks is True, "the chunk row's cells were replaced under the frontier")
+
+    # A move inside one slice still centres: the top level is the same
+    # row at §5 and at §11, so a slice-keyed centring would leave §11
+    # at whichever edge the press brought it to.
+    for number in (5, 11):
+        lit_at = lit_marker(page)
+        press(page.locator(
+            f'#doc-nav .doc-nav-section[aria-label^="Read from section {number} "]').first)
+        wait_first_lit(page, lit_at, f"Part {number} of {label}", f"pressing section {number}")
+        check(row_words(page) == ROOTS_15, f"the slice at §{number} is {row_words(page)!r}")
+        check_centred(page, f"§{number} isn't centred inside its unchanged slice")
+
+    # Focus left on §11 by that press is leftovers, not a place, and
+    # it stays leftovers however many boundaries follow: §11.1 centres,
+    # and so does §11.2 after it. The steps go through the Next
+    # control's own click, so nothing moves focus for us.
+    for words in (f"Part 11 opening words of {label}", f"Part 11.1 of {label}",
+                  f"Part 11.1 opening words of {label}", f"Part 11.2 of {label}"):
+        if "opening" in words:
+            page.evaluate("() => { document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = 0; }")
+        lit_at = lit_marker(page)
+        page.evaluate("() => document.getElementById('read-next').click()")
+        wait_first_lit(page, lit_at, words, f"stepping to {words!r}")
+        if "opening" not in words:
+            check_centred(page, f"stale focus switched centring off at {words!r}")
+
+    # And a reader who scrolls ahead keeps the row: the next block's
+    # report, inside the same section, doesn't drag it back.
+    page.evaluate("() => { document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = 0; }")
+    lit_at = lit_marker(page)
+    act("#read-next")
+    wait_first_lit(page, lit_at, f"Part 11.2 opening words of {label}", "stepping inside §11.2")
+    left = page.evaluate("() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
+    check(left == 0, f"a block report dragged the top row back to {left}")
+
+    if not touch:
+        # A pointer in the row holds the render, and a drag released
+        # well below the strip still lets it land: capture brings the
+        # release home, so the navigator can't freeze on a drag nobody
+        # is holding any more.
+        cell = page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 12 "]').first
+        cell.evaluate("el => el.scrollIntoView({ block: 'nearest', inline: 'center' })")
+        box = cell.bounding_box(timeout=20_000)
+        check(box is not None, "section cell 12 has no box")
+        assert box is not None
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        lit_at = lit_marker(page)
+        page.evaluate("() => document.getElementById('read-next').click()")
+        wait_first_lit(page, lit_at, f"Part 12 of {label}", "stepping under a held pointer")
+        current = page.evaluate(
+            "() => document.querySelector('#doc-nav .doc-nav-sections [aria-current=\"true\"]')"
+            "?.getAttribute('aria-label') || ''")
+        check(str(current).startswith("Read from section 11.2"),
+              f"the row refilled under a standing pointer: {current!r}")
+        page.mouse.move(x - 80, y + 200)
+        page.mouse.up()
+        page.wait_for_function(
+            """() => (document.querySelector('#doc-nav .doc-nav-sections [aria-current="true"]')
+              ?.getAttribute('aria-label') || '').startsWith('Read from section 12 ')""",
+            timeout=20_000)
+
+        # An unmoved press under a deferred report still reads from the
+        # cell under the finger, not from wherever the report got to.
+        cell = page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13 "]').first
+        cell.evaluate("el => el.scrollIntoView({ block: 'nearest', inline: 'center' })")
+        box = cell.bounding_box(timeout=20_000)
+        check(box is not None, "section cell 13 has no box")
+        assert box is not None
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        for words in (f"Part 12 opening words of {label}", f"Part 12.1 of {label}"):
+            lit_at = lit_marker(page)
+            page.evaluate("() => document.getElementById('read-next').click()")
+            wait_first_lit(page, lit_at, words, "stepping under an unmoved press")
+        lit_at = lit_marker(page)
+        page.mouse.up()
+        wait_first_lit(page, lit_at, f"Part 13 of {label}", "releasing the unmoved press")
+        check(row_words(page) == ROOTS_15, f"the slice at §13 is {row_words(page)!r}")
 
 
 def walk_table(page: Page, touch: bool, voice: str) -> None:
@@ -478,11 +882,15 @@ def walk_canary(page: Page, touch: bool, card_name: str, label: str, voice: str)
         timeout=20_000)
     page.wait_for_selector("#read-steer #doc-nav:not([hidden]) .doc-nav-row", timeout=20_000)
 
-    # Labels and count: § sections flat, ticks unnumbered, and the
-    # count in drawn blocks (9) on either voice — never spoken pieces.
-    secnums = page.evaluate(
-        "() => [...document.querySelectorAll('#doc-nav .doc-nav-num')].map((el) => el.textContent)")
-    check(secnums == ["§1", "§2", "§2.1"], f"the canary section row is {secnums!r}")
+    # Labels and count: a frontier slice (`#3397`) wherever the playing
+    # read has got to — holding it here would let the cloud voice prepare
+    # the rest, and the body tap below couldn't prove it said anything.
+    # The frontier walk names exact slices held; this one only refuses a
+    # row that isn't a slice of this document. Ticks stay unnumbered, and
+    # the count is in drawn blocks (9) on either voice.
+    secnums = row_words(page)
+    check(secnums in (["§1", "§2"], ["§1", "§2", "§2.1"]),
+          f"the canary section row isn't a slice: {secnums!r}")
     tick_texts = page.evaluate(
         "() => [...document.querySelectorAll('#doc-nav .doc-nav-chunk')].map((el) => el.textContent)")
     check(all(text == "" for text in tick_texts), f"canary ticks carry numbers: {tick_texts!r}")
@@ -591,10 +999,12 @@ def walk_geometry(page: Page) -> None:
     first = strip_box()
     # Positions change (sections, chunk counts); the box does not.
     lit_at = lit_marker(page)
+    # `#3397`: §2.1 isn't in the top row until the read is in §2, so the
+    # deep position comes through its chunk tick, which always stands.
     click_centre(page, page.locator(
-        '#doc-nav .doc-nav-section[aria-label^="Read from section 2.1 "]').first,
-        False, "section cell 2.1")
-    wait_first_lit(page, lit_at, "Gamma cloudcanary subsection", "tapping section §2.1")
+        '#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 2.1"]').first,
+        False, "chunk tick 2.1")
+    wait_first_lit(page, lit_at, "Gamma cloudcanary subsection", "tapping the §2.1 chunk")
     deep = strip_box()
     check(deep == first, f"the strip changed size deep in the document: {first} -> {deep}")
     lit_at = lit_marker(page)
@@ -745,6 +1155,10 @@ def walk_authored(page: Page, touch: bool) -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--screenshots", type=Path,
+                        help="run only the frontier stills (phone and desktop, light and dark) into DIR")
+    args = parser.parse_args()
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     sidecar = ThreadingHTTPServer(("127.0.0.1", 0), harness.SidecarHandler)
@@ -763,6 +1177,8 @@ def main() -> int:
         (work / "canary-device").write_text(canary_document("devicecanary"))
         (work / "canary-phone").write_text(canary_document("phonecanary"))
         (work / "canary-taps").write_text(canary_document("taps"))
+        (work / "frontier-phone").write_text(frontier_document("frontierphone"))
+        (work / "frontier-desk").write_text(frontier_document("frontierdesk"))
         (work / "vibe-talk.toml").write_text(
             f'[server]\nbind = "127.0.0.1:{port}"\n'
             '[discord]\nbot_token = "documents-scrubber-check-bot-token-never-sent"\n'
@@ -786,7 +1202,7 @@ def main() -> int:
             browser_waits.wait_for_server(server, lambda: call(base, "GET", "/healthz", READ_TOKEN), server_log)
             names = ("big-phonecloud", "big-phonedevice", "big-deskcloud", "big-deskdevice",
                      "authored-doc", "table-doc", "canary-cloud", "canary-device", "canary-phone",
-                     "canary-taps")
+                     "canary-taps", "frontier-phone", "frontier-desk")
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE_TOKEN,
                  {"text": "Docs: " + " and ".join(f"https://paste.example/{name}" for name in names)})
             docs = []
@@ -802,9 +1218,11 @@ def main() -> int:
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(args=CHROMIUM_AUDIO_ARGS)
 
-                def fresh_page(width: int, height: int, touch: bool) -> tuple[BrowserContext, Page]:
+                def fresh_page(width: int, height: int, touch: bool,
+                               scheme: Literal["light", "dark"] = "light") -> tuple[BrowserContext, Page]:
                     ctx = browser.new_context(
-                        viewport={"width": width, "height": height}, has_touch=touch, is_mobile=touch)
+                        viewport={"width": width, "height": height}, has_touch=touch, is_mobile=touch,
+                        color_scheme=scheme)
                     browser_waits.hot_host_timeouts(ctx)
                     page = ctx.new_page()
                     browser_waits.hot_host_timeouts(page)
@@ -815,6 +1233,29 @@ def main() -> int:
                     page.goto(base + "/?v=docs", wait_until="load")
                     page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
                     return ctx, page
+
+                if args.screenshots is not None:
+                    # The frontier stills (`#3397`): the same asserted walk
+                    # at phone and desktop in light and dark, photographed
+                    # deep, collapsed, and expanded. What a still can't
+                    # show (R17) — the expansion itself, focus, the
+                    # backwards mirror — the walk's own checks carry.
+                    harness.write_build_stamp(args.screenshots)
+                    schemes: tuple[Literal["light", "dark"], ...] = ("light", "dark")
+                    for scheme in schemes:
+                        for size, width, height, touch, name, label in (
+                                ("phone", 393, 852, True, "frontier-phone", "frontierphone"),
+                                ("desktop", 1280, 800, False, "frontier-desk", "frontierdesk")):
+                            ctx, page = fresh_page(width, height, touch, scheme)
+                            walk_frontier(page, touch, name, label,
+                                          shots=args.screenshots, prefix=f"{size}-{scheme}")
+                            ctx.close()
+                    browser.close()
+                    shots = sorted(p.name for p in args.screenshots.glob("*.png"))
+                    check(len(shots) == 12, f"{len(shots)} frontier stills, not twelve: {shots}")
+                    print(f"documents scrubber frontier stills: {len(shots)} in {args.screenshots}, "
+                          "phone and desktop in light and dark, BUILD.txt beside them")
+                    return 0
 
                 for width, height, touch, name, voice in (
                         (393, 852, True, "big-phonecloud", "cloud"),
@@ -838,6 +1279,12 @@ def main() -> int:
                     ctx, page = fresh_page(width, height, touch)
                     walk_canary(page, touch, name, label, voice)
                     ctx.close()
+                for width, height, touch, name, label in (
+                        (393, 852, True, "frontier-phone", "frontierphone"),
+                        (1280, 800, False, "frontier-desk", "frontierdesk")):
+                    ctx, page = fresh_page(width, height, touch)
+                    walk_frontier(page, touch, name, label)
+                    ctx.close()
                 ctx, page = fresh_page(1280, 800, False)
                 walk_geometry(page)
                 ctx.close()
@@ -848,7 +1295,8 @@ def main() -> int:
             print("documents scrubber browser check: numbers on the document (author's win, title "
                   "unnumbered), two scrubber rows from the section tree fitting 393x852 and 1280x800, "
                   "section, chunk and body taps land on the right block on both voices (canary: "
-                  "after a split paragraph and a table), table chunk between its neighbours")
+                  "after a split paragraph and a table), table chunk between its neighbours, "
+                  "frontier top row exact in both directions by touch and keyboard")
             return 0
         finally:
             server.terminate()

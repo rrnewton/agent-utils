@@ -5939,6 +5939,11 @@ const TRANSCRIPT_PAGE_LIMIT = sourceConstant("TRANSCRIPT_PAGE_LIMIT");
 // boundary between a judgement and a different behaviour wearing the same name.
 
 const TUNING_BANDS = {
+  // `#3397 frontier-top-row`. Siblings standing beside each section on the
+  // read's path: at least the predecessor and successor the owner asked
+  // for, never so many that the slice becomes the flat list it replaced
+  // and the neighbours' numbers leave the strip.
+  FRONTIER_NEIGHBOURS: [1, 2, "siblings beside each section on the read's path in the document top row"],
   // `#2859 vibe-talk-composer-at-autocomplete`. The mention popup's numbers: rows enough to
   // choose from without covering the box's page, a query cap past any name's start, picks
   // enough for a long message's mentions and no unbounded list, and the popup's gap and

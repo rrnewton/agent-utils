@@ -903,6 +903,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       ...(docPayload !== null
         ? { document: docPayload, segments: segments!, segment: flat[startAt]!.segment, blocks: [listed!] }
         : {}) };
+    if (pendingDocument === docPayload) pendingDocument = null;
     // `#828 voice-page-read-nav-center`: its strip, React alone, from the first word.
     renderReadSteer();
     // `#1330 doc-read-highlight`: the first block is the surface's to light from the start.
@@ -1376,6 +1377,23 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    */
   let pendingRead: string | null = null;
   /**
+   * The document surface that may be standing while nothing plays
+   * (`#3397 frontier-top-row`): a read preparing, a jump whose ended
+   * ticket prepares again, or a recovery through its wait. The jump's
+   * paint can't carry this — a recovery has none, and a stop clears it
+   * early — so without it, a stop or a failure in those waits had
+   * nobody to tell, and the navigator and block light stood for as
+   * long as the reader looked at them. Cleared when a read takes over
+   * or the surface is told.
+   */
+  let pendingDocument: DocumentPayload | null = null;
+
+  /** Tell one document surface its read is gone, once. */
+  function clearDocumentSurface(payload: DocumentPayload) {
+    if (pendingDocument === payload) pendingDocument = null;
+    if (payload.onReadingBlock) payload.onReadingBlock(null);
+  }
+  /**
    * `#2721`: the read being started is an autoplay advance (the `autoplay`
    * ReadReason autoplay's read dep threads): its fresh start lands
    * top-aligned, never centred. Set on every `readAloud` entry, consumed at
@@ -1440,6 +1458,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       quietReadAloudContext();
     }
     if (nowPlaying === null) {
+      // `#3397`: nothing playing isn't nothing standing. A stop during
+      // a prepare, a jump's reprepare or a recovery wait still owes the
+      // document's surface its null, or the strip outlives the read.
+      if (!readJumping && pendingDocument !== null) clearDocumentSurface(pendingDocument);
       // ABORTING A READ THAT NEVER STARTED still has to take the highlight off. This returned early,
       // so a message aborted while its audio was still being fetched stayed lit with nothing coming
       // — the row claimed to be working on something that had already been abandoned.
@@ -1459,7 +1481,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const stoppedDocument = nowPlaying.kind === "document" ? nowPlaying.document : undefined;
     nowPlaying = null;
     // `#1330 doc-read-highlight`: a stopped document read's surface takes its light off.
-    if (stoppedDocument && stoppedDocument.onReadingBlock) stoppedDocument.onReadingBlock(null);
+    // A jump hasn't stopped, though (`#3397 frontier-top-row`): its
+    // optimistic paint already said where the read is going, and a null
+    // here made the reader forget its whole navigator on every Next —
+    // the built rows, a deliberate place in them, and a render a
+    // standing pointer was holding back. What clears the surface when
+    // the rebuild never arrives is `pendingDocument`, above, and a
+    // failure tells its own payload where it happens.
+    if (!readJumping && stoppedDocument) clearDocumentSurface(stoppedDocument);
     // `#376 read-aloud-blocks`. The media keys and the steering strip belong to a read in progress,
     // and a jump to another block of it is still that read.
     if (!readJumping) releaseMediaSession();
@@ -1702,6 +1731,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       report: ((reason: string, text: string) => void) | null = null, piece = 0) {
     noteReadStop("error");
     stopReading();
+    // `#3397`: a failure tells its own payload, whoever raised it — a
+    // synchronous one inside a jump still has the flag up, and the stop
+    // above rightly said nothing on a jump's behalf.
+    if (pendingDocument === payload) clearDocumentSurface(payload);
     setReadState("failed");
     if (/speech_silent/u.test(String(detail))) reason = "silent";
     const text = cloudFailureText(reason, detail);
@@ -4393,6 +4426,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const ticket = readingTicket;
     const id = parts[0]!;
     pendingRead = id;
+    if (payload !== null) pendingDocument = payload;
     setReadState("working");
     if (payload === null) deps.eachColumn(deps.renderChannelRows);
     deps.setStatus("Reading aloud was cut off; trying again…");
@@ -4418,6 +4452,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         if (wait !== null) {
           recoverRead(parts, { ...from, recovery: from.recovery + 1 }, wait, payload, reportBlock);
         } else {
+          if (pendingDocument !== null) clearDocumentSurface(pendingDocument);
           releaseMediaSession();
           quietReadAloudContext();
         }
@@ -4620,7 +4655,21 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         first += 1;
       }
       if (first >= segments.length) {
+        // `#3397`: the read has ended, so its paint and its document
+        // surface end with it. A stop here couldn't say so — inside a
+        // jump's prefix the flag is still up — and telling the payload
+        // alone would leave the painted strip counting nothing.
+        jumpPaint = null;
+        // The flags held a place for this read, and they're why the
+        // strip stands: inside a jump's prefix nothing else can drop
+        // them, so Pause and Stop would stay over nothing.
+        readJumpPending = false;
+        readRecovering = false;
+        if (payload !== null) clearDocumentSurface(payload);
+        releaseMediaSession();
+        quietReadAloudContext();
         setReadState("ready");
+        renderReadSteer();
         deps.setStatus("That read was asked for too many times; tap it to hear it again.");
         return;
       }
@@ -4926,6 +4975,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       audio: players[first]!, urls: objectUrls, players, parts, segments, segment: first, blocks, streamed, tickets, paused: false };
     // `#2058`: the real read has taken over from the jump's optimistic paint.
     jumpPaint = null;
+    if (pendingDocument === payload) pendingDocument = null;
     setReadState("ready");
     // `#2527 read-start-follow-after-reader-scroll`: decided BEFORE the redraw below. A reader who
     // scrolled between pressing Read and this start keeps where they scrolled: following is paused
@@ -5201,8 +5251,17 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       }
     }
     const already = from === null && ((nowPlaying !== null && nowPlaying!.id === id) || pendingRead === id);
+    // `#3397`: a seek inside the document a wait is holding isn't a
+    // read ending. Keeping its surface through this stop is the whole
+    // point of the guard — a second cell click during a reprepare or a
+    // recovery wait used to blank the navigator until takeover. The
+    // toggle-off, a message and another document still clear it.
+    const keptSurface = !already && from !== null && from.block !== null
+      && pendingDocument !== null && pendingDocument.key === key ? pendingDocument : null;
+    if (keptSurface !== null) pendingDocument = null;
     noteReadStop(already || (nowPlaying === null && pendingRead === null) ? "user_stop" : "superseded");
     stopReading();
+    if (keptSurface !== null) pendingDocument = keptSurface;
     if (already) {
       return;
     }
@@ -5216,6 +5275,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       ...(doc.sections ? { sections: doc.sections } : {}),
       ...(doc.onReadingBlock ? { onReadingBlock: doc.onReadingBlock } : {}),
       ...(doc.onReact ? { onReact: doc.onReact } : {}) };
+    pendingDocument = payload;
     if (readAloudPlayback !== "audio") {
       try {
         if (readAloudPlayback !== "browser") throw new Error("This speech playback method is not supported by this page.");
@@ -5223,6 +5283,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       } catch (error) {
         if (ticket === readingTicket) {
           stopReading();
+          if (pendingDocument === payload) clearDocumentSurface(payload);
           setReadState("failed");
           deps.setStatus((error as Error).message);
         }
