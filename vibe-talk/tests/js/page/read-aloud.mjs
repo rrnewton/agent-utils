@@ -6875,14 +6875,25 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
     await page.el("read-aloud").click();
     await page.settle();
     assert.equal(playingId(page), null, "the premise: something plays through the reprepare");
+    // A seek in that wait isn't a read ending: the surface stands.
+    const seeking = page.pure("readAloudOwner().readDocument("
+      + "{ key: 'notes', title: 'Notes', texts: " + JSON.stringify(DOC_BLOCKS) + ","
+      + " kinds: ['paragraph', 'paragraph', 'paragraph'],"
+      + " onReadingBlock: (block) => { globalThis.__docReports.push(block); } },"
+      + " { part: 0, block: 0 })");
+    await page.settle();
+    assert.ok(reported(page).every((block) => block !== null),
+      "a seek during a held prepare blanked the navigator");
     await page.el("read-aloud-stop").click();
     await page.settle();
     assert.equal(reported(page).at(-1), null, "a stop in the wait left the surface standing");
     release();
+    await seeking;
     await page.settle();
     assert.equal(playingId(page), null, "the released prepare revived a stopped read");
   }
-  // The reprepare itself fails, with the jump's flag still up.
+  // The reprepare itself fails. An awaited failure lands after the
+  // jump's flag drops, so the early return does this clear.
   {
     const page = newPage();
     await start(page);
@@ -6910,6 +6921,32 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
     await page.el("read-aloud-stop").click();
     await page.settle();
     assert.equal(reported(page).at(-1), null, "a stop in the recovery wait left the surface standing");
+  }
+  // Machinery asking a last block past the re-ask cap ends the read,
+  // paint and surface together.
+  {
+    const page = newPage();
+    await signIn(page);
+    await showDiscord(page, [message({ content: "a message that is never read" })]);
+    const entry = { url: "/api/v1/speech/ticket-for-doc-capped",
+      until: { mono: 9007199254740991, wall: 9007199254740991 }, blocks: DOC_KINDS };
+    const ask = () => page.pure("(globalThis.__docReports = globalThis.__docReports || [],"
+      + " readAloudOwner().readDocument({ key: 'capped', title: 'Capped', texts: "
+      + JSON.stringify(DOC_BLOCKS) + ", kinds: ['paragraph', 'paragraph', 'paragraph'], entry: "
+      + JSON.stringify(entry) + ", onReadingBlock: (block) => { globalThis.__docReports.push(block); } },"
+      + " { part: 0, block: 2, reason: 'resume' }))");
+    for (let tries = 0; tries < 6 && !/too many times/.test(page.el("status").textContent); tries += 1) {
+      await ask();
+      await page.settle();
+      if (playingId(page) !== null) {
+        await page.el("read-aloud-stop").click();
+        await page.settle();
+      }
+    }
+    assert.match(page.el("status").textContent, /too many times/, "the cap never arrived");
+    assert.equal(playingId(page), null);
+    assert.equal(reported(page).at(-1), null, "a capped read left its surface standing");
+    assert.equal(page.el("read-steer").hidden, true, "a capped read left its painted strip counting");
   }
 });
 
