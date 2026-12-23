@@ -653,7 +653,7 @@
   display: flex;
   align-items: center;
   gap: 0.35em;
-  max-width: 12rem;
+  max-width: 8rem;
 }
 .doc-nav-num {
   flex: 0 0 auto;
@@ -672,15 +672,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* Titles show in the desktop regime, and for the current section
-   everywhere: a phone row of § numbers still names where it stands. */
+/* `#3397`: only the current section carries its title, at either
+   width, and the cell caps at 8rem. Titles on every cell spent the
+   strip before the context got any — a centred cell at 12rem pushed
+   its predecessor's § number under the clipped-edge fade, which is
+   the neighbour the slice exists to show. The outline still carries
+   every title, and a cell's tooltip names its own. */
 .doc-nav-section[aria-current="true"] .doc-nav-title {
   display: inline;
-}
-@media (min-width: 900px) and (pointer: fine) {
-  .doc-nav-title {
-    display: inline;
-  }
 }
 .doc-nav-chunk {
   flex: 1 1 0;
