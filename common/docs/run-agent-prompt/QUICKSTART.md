@@ -17,8 +17,11 @@ run-agent-prompt --profile-file recovery-profiles.toml --prompt-file prompt.txt
 The prompt is read from `--prompt-file PATH` or stdin and never
 appears in argv. Each attempt runs in its own fresh temporary
 workspace unless `--cwd DIR` selects another directory. Exit 0 means stdout holds the
-winning answer; exit 69 means every harness failed; exit 2 means a
-usage or config error.
+winning answer; exit 69 means every harness failed; exit 2 means the
+line, config, profiles or prompt refused before any harness ran.
+`--json` prints one `run-agent-prompt-answer/v1` document instead —
+the answer verbatim, null at 69, beside every attempt — so a script
+doesn't scrape stderr to learn who answered.
 
 Run `run-agent-prompt --userguide` for models, effort, config,
 timeouts, logging, and the child-environment contract.
