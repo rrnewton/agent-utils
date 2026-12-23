@@ -28,7 +28,7 @@ Add the crate as a dependency when planning belongs inside an application:
 
 ```toml
 [dependencies]
-pr-landing-planner = "0.4"
+pr-landing-planner = "0.5"
 ```
 
 ## Rust API

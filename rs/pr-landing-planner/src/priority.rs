@@ -140,12 +140,29 @@ fn run_priority_command(
     pr_number: i64,
     source: &mut CommandPriority,
 ) -> i64 {
+    // A bare bash or wrapper name would let an empty PATH entry run
+    // the working directory's file, so both resolve first. The
+    // command inside the shell is its author's own, as ever.
+    let bash = match crate::host::program_on_path("bash") {
+        Ok(bash) => bash,
+        Err(why) => {
+            source.last_error = Some(why);
+            return source.default;
+        }
+    };
     let mut command = if let Some((program, prefix)) = wrapper.split_first() {
+        let program = match crate::host::program_on_path(program) {
+            Ok(program) => program,
+            Err(why) => {
+                source.last_error = Some(why);
+                return source.default;
+            }
+        };
         let mut command = Command::new(program);
-        command.args(prefix).args(["bash", "-c", rendered]);
+        command.args(prefix).args([bash.as_str(), "-c", rendered]);
         command
     } else {
-        let mut command = Command::new("bash");
+        let mut command = Command::new(bash);
         command.args(["-c", rendered]);
         command
     };

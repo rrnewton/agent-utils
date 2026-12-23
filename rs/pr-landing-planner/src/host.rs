@@ -108,6 +108,54 @@ const TOKEN_VARIABLES: [&str; 4] = [
     "GITHUB_ENTERPRISE_TOKEN",
 ];
 
+/// *program* as a file to execute, never through an empty `PATH` entry.
+///
+/// A name carrying a slash stands as spelled. A bare name resolves to
+/// the canonical first executable in a nonempty entry, and a name no
+/// nonempty entry holds refuses, because handing it to a spawn would
+/// let an empty entry run the working directory's file — this planner
+/// ran `./gh` and `./git` that way while the Python resolver beside it
+/// refused to return a bare name at all.
+pub(crate) fn program_on_path(program: &str) -> Result<String, String> {
+    program_in_path(program, &std::env::var_os("PATH").unwrap_or_default())
+}
+
+pub(crate) fn program_in_path(program: &str, path_env: &std::ffi::OsStr) -> Result<String, String> {
+    if program.contains('/') {
+        return Ok(program.to_string());
+    }
+    for directory in std::env::split_paths(path_env) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = directory.join(program);
+        if let Ok(resolved) = std::fs::canonicalize(&candidate) {
+            if is_executable_file(&resolved) {
+                return Ok(resolved.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Err(format!(
+        "{program} isn't in a nonempty PATH entry, so nothing here can name the file \
+         to run; install it or put its directory on PATH. The bare name isn't \
+         spawned instead, because an empty PATH entry would run the working \
+         directory's ./{program}"
+    ))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        // Access, not any execute bit: a 0o001 file this user owns
+        // can't run, and the next entry should answer instead.
+        path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn git_or_gh_command(program: &str, scrub_tokens: bool) -> Command {
     let mut command = Command::new(program);
     if scrub_tokens {
@@ -149,11 +197,22 @@ impl GitHubHost {
         allowed: &[i32],
         scrub_tokens: bool,
     ) -> Result<Output, String> {
-        let (program, rest) = args
-            .split_first()
-            .ok_or_else(|| "cannot run an empty command".to_owned())?;
+        // The program, and the gh or git standing behind a net wrapper,
+        // both resolve here: a wrapper handed a bare name would search
+        // PATH again and find the working directory's file.
+        let mut args = args.to_vec();
+        if args.is_empty() {
+            return Err("cannot run an empty command".to_owned());
+        }
+        args[0] = program_on_path(&args[0])?;
+        if !self.wrapper.is_empty() && args.len() > self.wrapper.len() {
+            let inner = self.wrapper.len();
+            args[inner] = program_on_path(&args[inner])?;
+        }
+        let (program, rest) = args.split_first().expect("checked above");
         let mut command = git_or_gh_command(program, scrub_tokens);
         command.args(rest);
+        let args = &args;
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
@@ -1317,5 +1376,33 @@ mod tests {
         }
         let gh = super::git_or_gh_command("gh-fake", false);
         assert_eq!(gh.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn a_bare_program_never_resolves_through_an_empty_path_entry() {
+        let dir = std::env::temp_dir().join(format!("planner-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let git = dir.join("tools/git");
+        std::fs::write(&git, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for path in ["", ":", "::"] {
+            let why = super::program_in_path("git", std::ffi::OsStr::new(path)).unwrap_err();
+            assert!(why.contains("nonempty PATH"), "{why}");
+        }
+        let with_empty = format!(":{}", dir.join("tools").display());
+        assert_eq!(
+            super::program_in_path("git", std::ffi::OsStr::new(&with_empty)).unwrap(),
+            std::fs::canonicalize(&git).unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            super::program_in_path("./git", std::ffi::OsStr::new("")).unwrap(),
+            "./git"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

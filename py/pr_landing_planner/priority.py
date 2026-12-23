@@ -16,6 +16,8 @@ import subprocess
 from collections.abc import Sequence
 from typing import Protocol
 
+from pr_landing_planner.gh_resolve import GhResolveError, program_on_path
+
 DEFAULT_PRIORITY = 100
 #: Default label pattern: ``p0``..``p9`` or ``priority-N`` / ``priority:N`` (case-insensitive).
 DEFAULT_LABEL_PATTERN = r"^(?:p|priority[:-])(\d+)$"
@@ -111,7 +113,16 @@ class CommandPriority:
         """Run the configured command and return its priority or the configured default."""
 
         rendered = self._cmd.replace("{pr}", str(pr_number))
-        argv = [*self._wrapper, "bash", "-c", rendered]
+        # A bare bash or wrapper would let an empty PATH entry run the
+        # working directory's file; the shell command stays its author's.
+        try:
+            wrapper = list(self._wrapper)
+            if wrapper:
+                wrapper[0] = program_on_path(wrapper[0])
+            argv = [*wrapper, program_on_path("bash"), "-c", rendered]
+        except GhResolveError as error:
+            self.last_error = str(error)
+            return self._default
         try:
             proc = subprocess.run(
                 argv,

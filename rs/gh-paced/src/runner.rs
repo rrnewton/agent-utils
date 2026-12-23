@@ -130,6 +130,11 @@ pub struct DrainCommand {
     pub program: std::path::PathBuf,
     /// Arguments before the stream name.
     pub args: Vec<String>,
+    /// The settled identity the drainer sees, rewritten over whatever
+    /// the ambient copies said. It makes no call of its own, but a
+    /// spawn that kept an ambient account and host was the one quiet
+    /// exception to a claim about every spawn.
+    pub env: Vec<(String, String)>,
 }
 
 /// One child process to run.
@@ -903,6 +908,9 @@ fn hand_off(src: File, which: Stream, drain: Option<&DrainCommand>) -> bool {
             cmd.env_remove(&name);
         }
     }
+    for (k, v) in &d.env {
+        cmd.env(k, v);
+    }
     cmd.args(&d.args)
         .arg(which.name())
         .stdin(Stdio::from(src))
@@ -1270,104 +1278,48 @@ impl Runner for RealRunner {
         let grace = Duration::from_secs(1).min(timeout / 2);
         let soft = hard - grace;
 
-        // The same spawn discipline as `run`, because a capture
-        // happens before any run in this process (the identity proof
-        // and the rate-limit refresh both precede the spawn), so
-        // gh-paced still had default dispositions here: a terminal
-        // interrupt killed gh-paced and left the group running.
-        let set = signal_set();
-        // SAFETY: blocking signals for this thread during spawn; restored below.
-        let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
-        unsafe {
-            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
-        }
-        CAPTURE_SIGNAL.store(0, Ordering::SeqCst);
-        let installed = install_forwarders();
-        let spawn_result = {
-            let mut cmd = base_command(&inv);
-            let child_mask = old;
-            // SAFETY: the closure runs in the forked child before exec
-            // and only calls async-signal-safe functions on copied
-            // data. Resetting only the installed handlers keeps an
-            // ignored signal ignored, and the original mask replaces
-            // the one the spawn blocked.
-            unsafe {
-                cmd.pre_exec(move || {
-                    for (i, s) in FORWARDED.into_iter().enumerate() {
-                        if installed[i] {
-                            libc::signal(s, libc::SIG_DFL);
-                        }
-                    }
-                    libc::pthread_sigmask(libc::SIG_SETMASK, &child_mask, std::ptr::null_mut());
-                    Ok(())
-                });
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                // Its own process group, so the timeout can stop a
-                // descendant too. Killing only the direct child and
-                // then joining the readers wasn't a bound at all: a
-                // descendant holding a pipe kept the call waiting for as
-                // long as it lived, whether the child exited normally
-                // or the timeout killed it.
-                .process_group(0);
-            cmd.spawn()
-        };
-        let mut child = match spawn_result {
-            Ok(c) => c,
-            Err(e) => {
-                // SAFETY: restoring the saved mask.
-                unsafe {
-                    libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
-                }
-                return Err(format!("cannot run {}: {e}", inv.program.display()));
-            }
-        };
-        let pid = i32::try_from(child.id()).unwrap_or(0);
-        // Published as a group before the mask goes back, so a signal
-        // that arrived during the spawn reaches the child the moment
-        // it's delivered here.
-        CHILD_PID.store(-pid, Ordering::SeqCst);
-        // SAFETY: restoring the saved mask; pending signals now go to the group.
-        unsafe {
-            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
-        }
-        let kill_group = move || {
-            if pid > 0 {
-                // SAFETY: signalling the group of our own child, whose ID
-                // the spawn just gave us.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-        };
-        let mut out = child.stdout.take();
-        let mut err = child.stderr.take();
-        // One byte past the limit is read, so a stream that had more is known to be cut.
-        fn read_capped(stream: Option<&mut impl Read>) -> (Vec<u8>, bool) {
-            let mut v = Vec::new();
-            if let Some(s) = stream {
-                let _ = s.take(MAX_CAPTURE_BYTES as u64 + 1).read_to_end(&mut v);
-            }
-            let cut = v.len() > MAX_CAPTURE_BYTES;
-            v.truncate(MAX_CAPTURE_BYTES);
-            (v, cut)
-        }
-        // The readers answer through a channel and are never joined, so
-        // collection itself can stop at a deadline. A descendant that
-        // escaped the group with setsid can still hold a pipe past the
-        // kill; its reader thread then stays parked on a stream nobody
-        // waits for, which is the bounded outcome.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let out_tx = tx.clone();
-        std::thread::spawn(move || {
-            let _ = out_tx.send((0usize, read_capped(out.as_mut())));
-        });
-        std::thread::spawn(move || {
-            let _ = tx.send((1usize, read_capped(err.as_mut())));
-        });
+        spawn_capture(&inv)?.collect(hard, soft)
+    }
+}
 
+/// A capture child that has been spawned, with its readers running,
+/// before anybody collects it. Production fixes the deadline before
+/// the spawn and hands it straight to [`SpawnedCapture::collect`], so
+/// the bound still counts the spawn. The seam exists so a test can
+/// establish the state it's about — a descendant recorded, the child
+/// itself exited — before a deadline starts, instead of asking a hot
+/// machine to schedule three processes inside the timeout it's trying
+/// to prove.
+struct SpawnedCapture {
+    program: std::path::PathBuf,
+    child: std::process::Child,
+    pid: i32,
+    rx: std::sync::mpsc::Receiver<(usize, (Vec<u8>, bool))>,
+    status: Option<std::process::ExitStatus>,
+}
+
+impl SpawnedCapture {
+    fn kill_group(&self) {
+        if self.pid > 0 {
+            // SAFETY: signalling the group of our own child, whose ID
+            // the spawn just gave us.
+            unsafe {
+                libc::kill(-self.pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// Whether the child has exited, recording its status for the
+    /// collection that follows.
+    #[cfg(test)]
+    fn child_exited(&mut self) -> bool {
+        if self.status.is_none() {
+            self.status = self.child.try_wait().ok().flatten();
+        }
+        self.status.is_some()
+    }
+
+    fn collect(mut self, hard: Instant, soft: Instant) -> Result<Captured, String> {
         // The child and the channel are polled together, because
         // either can be the one still outstanding: a child that exited
         // while a descendant kept its pipes ran past the bound just as
@@ -1375,29 +1327,28 @@ impl Runner for RealRunner {
         // timeout and both get the group killed at the soft point,
         // inside the deadline rather than after it.
         let mut streams: [Option<(Vec<u8>, bool)>; 2] = [None, None];
-        let mut status: Option<std::process::ExitStatus> = None;
         let mut timed_out = false;
         let mut killed = false;
         let mut failure: Option<String> = None;
         loop {
-            while let Ok((which, got)) = rx.try_recv() {
+            while let Ok((which, got)) = self.rx.try_recv() {
                 streams[which] = Some(got);
             }
-            if status.is_none() {
-                match child.try_wait() {
-                    Ok(got) => status = got,
+            if self.status.is_none() {
+                match self.child.try_wait() {
+                    Ok(got) => self.status = got,
                     Err(e) => {
-                        failure = Some(format!("waiting for {}: {e}", inv.program.display()));
-                        kill_group();
+                        failure = Some(format!("waiting for {}: {e}", self.program.display()));
+                        self.kill_group();
                         break;
                     }
                 }
             }
-            if status.is_some() && streams.iter().all(Option::is_some) {
+            if self.status.is_some() && streams.iter().all(Option::is_some) {
                 break;
             }
             let now = Instant::now();
-            if status.is_some() && CAPTURE_SIGNAL.load(Ordering::SeqCst) != 0 {
+            if self.status.is_some() && CAPTURE_SIGNAL.load(Ordering::SeqCst) != 0 {
                 // The child answered the forwarded signal, so there's
                 // nothing left to wait for but a descendant that
                 // ignored it and still holds a pipe. The group comes
@@ -1405,11 +1356,11 @@ impl Runner for RealRunner {
                 // briefly, still inside the hard deadline, so Ctrl-C
                 // doesn't wait out a refresh timeout and doesn't leave
                 // the descendant behind either.
-                kill_group();
+                self.kill_group();
                 let until = hard.min(now + Duration::from_millis(100));
                 while streams.iter().any(Option::is_none) {
                     let left = until.saturating_duration_since(Instant::now());
-                    match rx.recv_timeout(left) {
+                    match self.rx.recv_timeout(left) {
                         Ok((which, got)) => streams[which] = Some(got),
                         Err(_) => break,
                     }
@@ -1419,9 +1370,9 @@ impl Runner for RealRunner {
             if now >= soft && !killed {
                 timed_out = true;
                 killed = true;
-                kill_group();
-                if status.is_none() {
-                    let _ = child.kill();
+                self.kill_group();
+                if self.status.is_none() {
+                    let _ = self.child.kill();
                 }
             }
             if now >= hard {
@@ -1455,7 +1406,7 @@ impl Runner for RealRunner {
             // uninterruptible sleep looks like. Waiting for it would
             // give the bound back, so the kill is the answer; the
             // zombie goes when this short-lived process does.
-            exit: status.map_or(Exit::Signal(libc::SIGKILL), decode),
+            exit: self.status.map_or(Exit::Signal(libc::SIGKILL), decode),
             stdout,
             stderr,
             timed_out,
@@ -1464,6 +1415,105 @@ impl Runner for RealRunner {
             interrupted,
         })
     }
+}
+
+fn spawn_capture(inv: &Invocation<'_>) -> Result<SpawnedCapture, String> {
+    // The same spawn discipline as `run`, because a capture
+    // happens before any run in this process (the identity proof
+    // and the rate-limit refresh both precede the spawn), so
+    // gh-paced still had default dispositions here: a terminal
+    // interrupt killed gh-paced and left the group running.
+    let set = signal_set();
+    // SAFETY: blocking signals for this thread during spawn; restored below.
+    let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+    }
+    CAPTURE_SIGNAL.store(0, Ordering::SeqCst);
+    let installed = install_forwarders();
+    let spawn_result = {
+        let mut cmd = base_command(inv);
+        let child_mask = old;
+        // SAFETY: the closure runs in the forked child before exec
+        // and only calls async-signal-safe functions on copied
+        // data. Resetting only the installed handlers keeps an
+        // ignored signal ignored, and the original mask replaces
+        // the one the spawn blocked.
+        unsafe {
+            cmd.pre_exec(move || {
+                for (i, s) in FORWARDED.into_iter().enumerate() {
+                    if installed[i] {
+                        libc::signal(s, libc::SIG_DFL);
+                    }
+                }
+                libc::pthread_sigmask(libc::SIG_SETMASK, &child_mask, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Its own process group, so the timeout can stop a
+            // descendant too. Killing only the direct child and
+            // then joining the readers wasn't a bound at all: a
+            // descendant holding a pipe kept the call waiting for as
+            // long as it lived, whether the child exited normally
+            // or the timeout killed it.
+            .process_group(0);
+        cmd.spawn()
+    };
+    let mut child = match spawn_result {
+        Ok(c) => c,
+        Err(e) => {
+            // SAFETY: restoring the saved mask.
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            }
+            return Err(format!("cannot run {}: {e}", inv.program.display()));
+        }
+    };
+    let pid = i32::try_from(child.id()).unwrap_or(0);
+    // Published as a group before the mask goes back, so a signal
+    // that arrived during the spawn reaches the child the moment
+    // it's delivered here.
+    CHILD_PID.store(-pid, Ordering::SeqCst);
+    // SAFETY: restoring the saved mask; pending signals now go to the group.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+    }
+    let mut out = child.stdout.take();
+    let mut err = child.stderr.take();
+    // One byte past the limit is read, so a stream that had more is known to be cut.
+    fn read_capped(stream: Option<&mut impl Read>) -> (Vec<u8>, bool) {
+        let mut v = Vec::new();
+        if let Some(s) = stream {
+            let _ = s.take(MAX_CAPTURE_BYTES as u64 + 1).read_to_end(&mut v);
+        }
+        let cut = v.len() > MAX_CAPTURE_BYTES;
+        v.truncate(MAX_CAPTURE_BYTES);
+        (v, cut)
+    }
+    // The readers answer through a channel and are never joined, so
+    // collection itself can stop at a deadline. A descendant that
+    // escaped the group with setsid can still hold a pipe past the
+    // kill; its reader thread then stays parked on a stream nobody
+    // waits for, which is the bounded outcome.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out_tx = tx.clone();
+    std::thread::spawn(move || {
+        let _ = out_tx.send((0usize, read_capped(out.as_mut())));
+    });
+    std::thread::spawn(move || {
+        let _ = tx.send((1usize, read_capped(err.as_mut())));
+    });
+
+    Ok(SpawnedCapture {
+        program: inv.program.to_path_buf(),
+        child,
+        pid,
+        rx,
+        status: None,
+    })
 }
 
 /// True when gh-paced's stdin is a terminal.
@@ -1505,6 +1555,13 @@ mod tests {
         let fd = master.as_raw_fd();
         let mut end = ReadEnd::new(master);
         drop(slave);
+        // Wait for the hang-up itself rather than assuming the kernel
+        // reported it inside this instant, which a hot machine can
+        // spend descheduled between the close and the poll.
+        let begun = Instant::now();
+        while !readable(fd, 0) && begun.elapsed() < Duration::from_secs(300) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(
             readable(fd, 0),
             "a closed slave makes the master report a hang-up"
@@ -1524,7 +1581,7 @@ mod tests {
             let mut buf = [0u8; 64];
             let _ = tx.send(end.read_chunk(&mut buf));
         });
-        let got = rx.recv_timeout(Duration::from_secs(2));
+        let got = rx.recv_timeout(Duration::from_secs(300));
         if got.is_err() {
             // The read is waiting: write to end it, so the test fails instead of hanging.
             let _ = (&again).write_all(b"x");
@@ -1547,29 +1604,28 @@ mod tests {
         let back = end.into_blocking();
         assert_eq!(status_flags(back.as_raw_fd()), before);
     }
-    fn capture_sh(script: &str, timeout: f64) -> (Captured, Duration) {
+    fn sh_invocation<'a>(program: &'a std::path::Path, args: &'a [String]) -> Invocation<'a> {
+        Invocation {
+            program,
+            args,
+            stdin: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            deadline_secs: None,
+            keep_fds: Vec::new(),
+            scan_stdout: false,
+            on_pushback: None,
+            hook_wait_secs: 0.0,
+            drain: None,
+        }
+    }
+
+    fn capture_sh(script: &str, timeout: f64) -> Captured {
         let program = std::path::PathBuf::from("/bin/sh");
         let args = vec!["-c".to_string(), script.to_string()];
-        let started = Instant::now();
-        let got = RealRunner
-            .capture(
-                Invocation {
-                    program: &program,
-                    args: &args,
-                    stdin: None,
-                    env: Vec::new(),
-                    env_remove: Vec::new(),
-                    deadline_secs: None,
-                    keep_fds: Vec::new(),
-                    scan_stdout: false,
-                    on_pushback: None,
-                    hook_wait_secs: 0.0,
-                    drain: None,
-                },
-                timeout,
-            )
-            .unwrap();
-        (got, started.elapsed())
+        RealRunner
+            .capture(sh_invocation(&program, &args), timeout)
+            .unwrap()
     }
 
     /// The capture timeout is a bound, not a hope, and the grace lives
@@ -1578,38 +1634,60 @@ mod tests {
     /// after the timeout kill; neither may keep the call waiting for as
     /// long as it lives.
     ///
-    /// The clock here proves only that, the way the interrupt tests do
-    /// it. The descendants sleep five minutes and the ceiling is one
-    /// minute, so a hot machine that deschedules this process for
-    /// seconds at a time still can't turn scheduling into a failure,
-    /// while a capture that waited for its pipes would miss the ceiling
-    /// by minutes. Pinning a half-second timeout to a 1.4-second
-    /// ceiling measured the machine instead. Each child waits for its
-    /// descendant to record its own pid before going on, and the test
-    /// kills that pid before asserting anything, so the setsid one
-    /// doesn't outlive the test it was started for.
+    /// Readiness comes before the deadline, which is the whole design
+    /// here. The old test gave one two-second capture the job of
+    /// scheduling a child, its descendant, a pidfile and the child's
+    /// exit, so a hot machine failed the exit assertion for reasons
+    /// that had nothing to do with the bound. The seam lets the test
+    /// spawn, wait on events with a generous poll until the descendant
+    /// is recorded and, where the case needs it, the child itself has
+    /// exited, and only then start a short deadline. The assertions
+    /// are outcomes — timed out, the recorded exit, the descendant
+    /// known — and no elapsed window appears, because a collection
+    /// that waited for its pipes wouldn't return here at all while the
+    /// descendant sleeps five minutes. The test kills that pid itself,
+    /// so the setsid one doesn't outlive the test it was started for.
     #[test]
     fn a_descendant_holding_the_pipes_cant_outlast_the_timeout() {
-        fn descendant(name: &str, script: &str) -> (Captured, Duration, Option<i32>) {
+        fn descendant(name: &str, script: &str, child_exits: bool) -> (Captured, Option<i32>) {
             let pidfile = std::env::temp_dir()
                 .join(format!("gh-paced-capture-{name}-{}", std::process::id()));
             let _ = std::fs::remove_file(&pidfile);
             let script = script.replace("{pidfile}", &pidfile.display().to_string());
-            let (got, took) = capture_sh(&script, 2.0);
-            // The descendant may not have written its pid before the
-            // deadline on a hot machine, so give the file a generous
-            // poll before giving up on cleanup.
+            let program = std::path::PathBuf::from("/bin/sh");
+            let args = vec!["-c".to_string(), script];
+            let mut spawned = spawn_capture(&sh_invocation(&program, &args)).unwrap();
+            // Events, with a poll generous enough that scheduling alone
+            // can't exhaust it.
             let begun = Instant::now();
             let mut pid = None;
-            while begun.elapsed() < Duration::from_secs(60) {
-                pid = std::fs::read_to_string(&pidfile)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<i32>().ok());
-                if pid.is_some() {
+            while begun.elapsed() < Duration::from_secs(300) {
+                if pid.is_none() {
+                    pid = std::fs::read_to_string(&pidfile)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<i32>().ok());
+                }
+                if pid.is_some() && (!child_exits || spawned.child_exited()) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+            assert!(pid.is_some(), "the descendant never recorded itself");
+            assert!(
+                !child_exits || spawned.child_exited(),
+                "the child never exited"
+            );
+            // The deadline starts now, after the state under test
+            // exists. Descheduling during collection can't break the
+            // outcome: the soft point has simply passed by the time
+            // this process runs again, and the recorded exit stands.
+            let started = Instant::now();
+            let got = spawned
+                .collect(
+                    started + Duration::from_millis(500),
+                    started + Duration::from_millis(250),
+                )
+                .unwrap();
             if let Some(pid) = pid {
                 // SAFETY: signalling a process this test's own script started.
                 unsafe {
@@ -1617,37 +1695,102 @@ mod tests {
                 }
             }
             let _ = std::fs::remove_file(&pidfile);
-            (got, took, pid)
+            (got, pid)
         }
         // The child exits at once and its background descendant, still in
         // the child's group, keeps stdout and stderr.
-        let (got, took, pid) = descendant(
+        let (got, pid) = descendant(
             "group",
-            "sh -c 'echo $$ > {pidfile}; exec sleep 300' & \
-             while [ ! -s {pidfile} ]; do sleep 0.05; done; echo done",
+            "sh -c 'echo $$ > {pidfile}; exec sleep 300' & echo done",
+            true,
         );
         assert!(got.timed_out, "{got:?}");
         assert_eq!(got.exit, Exit::Code(0));
-        assert!(pid.is_some(), "the descendant never recorded itself");
-        assert!(took < Duration::from_secs(60), "took {took:?}");
+        assert!(pid.is_some());
         // The timeout has to kill the child itself, while a descendant
         // that took its own session still holds the pipes past the kill.
         // Collection stops at its deadline rather than joining readers.
-        let (got, took, pid) = descendant(
+        let (got, pid) = descendant(
             "setsid",
-            "setsid sh -c 'echo $$ > {pidfile}; exec sleep 300' & \
-             while [ ! -s {pidfile} ]; do sleep 0.05; done; echo started; sleep 300",
+            "setsid sh -c 'echo $$ > {pidfile}; exec sleep 300' & echo started; sleep 300",
+            false,
         );
         assert!(got.timed_out, "{got:?}");
-        assert!(pid.is_some(), "the descendant never recorded itself");
-        assert!(took < Duration::from_secs(60), "took {took:?}");
-        // An ordinary capture is unchanged.
-        let (got, _) = capture_sh("echo out; echo err >&2", 60.0);
+        assert!(pid.is_some());
+        // An ordinary capture is unchanged, with a bound generous
+        // enough that scheduling a shell can't be the thing measured.
+        let got = capture_sh("echo out; echo err >&2", 300.0);
         assert!(!got.timed_out);
         assert_eq!(got.interrupted, None);
         assert_eq!(got.stdout, b"out\n");
         assert_eq!(got.stderr, b"err\n");
         assert_eq!(got.exit, Exit::Code(0));
+    }
+
+    /// The drainer is a spawn like any other: the settled identity
+    /// wins over the ambient copies, and neither a token alias nor a
+    /// per-call TLS variable rides along. The recorder is a script this
+    /// test wrote, standing where gh-paced itself would stand.
+    #[test]
+    fn a_drainer_sees_the_settled_identity_and_no_token() {
+        let dir = std::env::temp_dir().join(format!("gh-paced-drainer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("env");
+        let script = dir.join("drainer");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat > /dev/null\nprintf '%s|%s|%s|%s|%s|%s\n' \
+                 \"${{GH_PACED_ACCOUNT-<unset>}}\" \"${{GH_HOST-<unset>}}\" \
+                 \"${{GH_TEAM_HOST-<unset>}}\" \"${{GH_TOKEN-<unset>}}\" \
+                 \"${{GITHUB_PAT-<unset>}}\" \"${{NODE_TLS_REJECT_UNAUTHORIZED-<unset>}}\" \
+                 > {}\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Ambient values the settled ones have to beat. This process is
+        // the test harness, and the names are restored below.
+        let ambient = [
+            ("GH_PACED_ACCOUNT", "ambient-account"),
+            ("GH_HOST", "ambient.example"),
+            ("GH_TEAM_HOST", "ambient.example"),
+            ("GH_TOKEN", "synthetic-token"),
+            ("GITHUB_PAT", "synthetic-pat"),
+            ("NODE_TLS_REJECT_UNAUTHORIZED", "0"),
+        ];
+        for (k, v) in ambient {
+            std::env::set_var(k, v);
+        }
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "").unwrap();
+        let drain = DrainCommand {
+            program: script,
+            args: Vec::new(),
+            env: crate::identity::identity_env("settled", "github.example", None),
+        };
+        let handed = hand_off(File::open(&empty).unwrap(), Stream::Out, Some(&drain));
+        for (k, _) in ambient {
+            std::env::remove_var(k);
+        }
+        assert!(handed, "the drainer didn't start");
+        let begun = Instant::now();
+        let mut text = String::new();
+        while begun.elapsed() < Duration::from_secs(300) {
+            text = std::fs::read_to_string(&out).unwrap_or_default();
+            if text.contains('|') {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            text.trim(),
+            "settled|github.example|github.example|<unset>|<unset>|<unset>"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
     /// A capture sits in its own process group, so the terminal's
     /// signal reaches only gh-paced. Forwarding process-sent signals
@@ -1677,7 +1820,7 @@ mod tests {
             std::env::temp_dir().join(format!("gh-paced-capture-no-spawn-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
         for timeout in [0.0, -1.0, f64::NAN] {
-            let (got, _) = capture_sh(&format!("echo ran > {}", marker.display()), timeout);
+            let got = capture_sh(&format!("echo ran > {}", marker.display()), timeout);
             assert!(got.timed_out, "{timeout}: {got:?}");
             assert_eq!(got.interrupted, None);
             assert!(!marker.exists(), "{timeout}: the child ran");

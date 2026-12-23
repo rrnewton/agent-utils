@@ -837,6 +837,14 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                 if *kind == Kind::JsonStdin {
                     let value = inline.map_or(Some(true), parse_go_bool);
                     flags.push((name.to_string(), value));
+                    // A boolean's inline value gets the same redaction
+                    // here that the generic arm below gives every other
+                    // boolean. Skipping it was the leak: `--json=SECRET`
+                    // kept the secret in the audit because this arm
+                    // claimed the flag before that check could run.
+                    if inline.is_some() && value.is_none() {
+                        red.push((at, format!("--{}=<arg>", shown_flag(name))));
+                    }
                     if value == Some(false) {
                         // The last occurrence wins, as in pflag: a later `--json=false` means
                         // gh never reads stdin, so an earlier `--json`'s source is dropped.
@@ -1215,6 +1223,13 @@ fn git_long(name: &str) -> Option<(&'static GitFlag, bool)> {
 struct GitFlags {
     refusal: Option<String>,
     shown: Vec<String>,
+    /// Every value a documented flag took, beside the flag as a
+    /// refusal may name it. The wrapper judges these, because a flag
+    /// the table allows can still carry a URL or a credential:
+    /// `--reference=https://u:secret@evil.example/o/r` and
+    /// `--server-option=token=…` ran while only the flag's name was
+    /// read.
+    values: Vec<(String, String)>,
 }
 
 /// Read what stands after a clone's `--` the way `git clone` reads it.
@@ -1245,6 +1260,7 @@ struct GitFlags {
 /// earlier scan refused that branch for holding a `c`.
 fn read_gitflags(gitflags: &[String]) -> GitFlags {
     let mut shown = Vec::new();
+    let mut values: Vec<(String, String)> = Vec::new();
     let mut refusal: Option<String> = None;
     let note = |refusal: &mut Option<String>, why: String| {
         if refusal.is_none() {
@@ -1276,10 +1292,11 @@ fn read_gitflags(gitflags: &[String]) -> GitFlags {
             continue;
         }
         if let Some(long) = t.strip_prefix("--") {
-            let (name, inline) = match long.split_once('=') {
-                Some((n, _)) => (n, true),
-                None => (long, false),
+            let (name, inline_value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
             };
+            let inline = inline_value.is_some();
             let Some((flag, negated)) = git_long(name) else {
                 shown.push(if inline {
                     "--<flag>=<arg>".into()
@@ -1311,8 +1328,12 @@ fn read_gitflags(gitflags: &[String]) -> GitFlags {
                 // when an earlier word didn't already make one.
                 note(&mut refusal, format!("the git clone flag `--{name}` after `--` takes no value, so gh-paced can't read the rest of the line the way git would"));
             }
+            if let Some(value) = inline_value {
+                values.push((format!("--{}", flag.name), value.to_string()));
+            }
             if takes && !inline {
                 if i < gitflags.len() {
+                    values.push((format!("--{}", flag.name), gitflags[i].clone()));
                     shown.push("<arg>".to_string());
                     i += 1;
                 } else {
@@ -1329,6 +1350,7 @@ fn read_gitflags(gitflags: &[String]) -> GitFlags {
             let mut display = String::from("-");
             let mut consumed_next = false;
             let mut bad = false;
+            let mut short_value: Option<(String, Option<String>)> = None;
             for (j, ch) in chars.iter().enumerate() {
                 match ch {
                     // Boolean shorthands bundle freely.
@@ -1342,8 +1364,14 @@ fn read_gitflags(gitflags: &[String]) -> GitFlags {
                         // the next word is, whatever it looks like.
                         if j + 1 < chars.len() {
                             display.push_str("<arg>");
+                            let attached: String = chars[j + 1..].iter().collect();
+                            short_value = Some((
+                                format!("-{ch}"),
+                                Some(attached.strip_prefix('=').unwrap_or(&attached).to_string()),
+                            ));
                         } else if i < gitflags.len() {
                             consumed_next = true;
+                            short_value = Some((format!("-{ch}"), None));
                         } else {
                             note(
                                 &mut refusal,
@@ -1361,20 +1389,36 @@ fn read_gitflags(gitflags: &[String]) -> GitFlags {
             }
             shown.push(if bad { "-<flag>".to_string() } else { display });
             if consumed_next {
+                if let Some((flag, _)) = short_value.take() {
+                    values.push((flag, gitflags[i].clone()));
+                }
                 shown.push("<arg>".to_string());
                 i += 1;
+            }
+            if let Some((flag, Some(value))) = short_value {
+                values.push((flag, value));
             }
             continue;
         }
         shown.push("<arg>".to_string());
         note(&mut refusal, "a word after a clone's `--` isn't a git flag, and git takes its first positional as the repository, so a second repository can stand where gh-paced read flags".to_string());
     }
-    GitFlags { refusal, shown }
+    GitFlags {
+        refusal,
+        shown,
+        values,
+    }
 }
 
 /// Why a clone's git flags can't run, when they can't.
 pub(crate) fn gitflag_refusal(gitflags: &[String]) -> Option<String> {
     read_gitflags(gitflags).refusal
+}
+
+/// Every value a clone's documented git flags took, beside the flag's
+/// name, for the wrapper to judge as a credential or a target.
+pub(crate) fn gitflag_values(gitflags: &[String]) -> Vec<(String, String)> {
+    read_gitflags(gitflags).values
 }
 
 /// A clone's git flags with every value dropped, for an audit record.
@@ -1450,12 +1494,29 @@ fn scoped_repo_flags(command: &str) -> &'static [&'static str] {
 }
 
 /// The named targets the wrapper judges each in its own way, wherever
-/// one stands: a `--hostname` names a host outright, and an
-/// attestation's signer names a repository or a workflow path. These
-/// were captured on every command already and then judged only on an
-/// attestation, which is how `search issues --hostname tenant.ghe.com`
-/// ran.
-const NAMED_TARGET_FLAGS: &[&str] = &["hostname", "signer-repo", "signer-workflow"];
+/// one stands: `--hostname` and config's `--host` name a host outright,
+/// and an attestation's signer names a repository or a workflow path.
+/// The hostname was captured on every command already and then judged
+/// only on an attestation, which is how
+/// `search issues --hostname tenant.ghe.com` ran; `--host` wasn't named
+/// here at all, so a local `config set git_protocol ssh --host
+/// tenant.example` wrote another host's configuration while the
+/// config reader skipped the flag for arity. Both names now stand
+/// here, and config's `-h` joins them in the shorthand reading below,
+/// scoped to config because `-h` is help or a homepage elsewhere.
+const NAMED_TARGET_FLAGS: &[&str] = &[
+    "hostname",
+    "host",
+    "signer-repo",
+    "signer-workflow",
+    // External addresses by design, judged for a credential only and
+    // never for their host: a homepage, a TUF root and an OIDC issuer
+    // aren't GitHub targets, but a password standing in one is still a
+    // second credential on the call.
+    "homepage",
+    "tuf-url",
+    "cert-oidc-issuer",
+];
 
 /// The value-taking long flags gh 2.104 gives the modelled commands:
 /// searches, labels, bodies, titles, Go templates, field text, owners,
@@ -1550,6 +1611,7 @@ const TEXT_VALUE_LONGS: &[&str] = &[
     "head",
     "help-wanted-issues",
     "homepage",
+    "host",
     "hostname",
     "id",
     "idle-timeout",
@@ -2218,6 +2280,7 @@ pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
                 // repositories on a secret or variable and a reviewer, a
                 // reason or a ref elsewhere, `-p` a project or a
                 // protocol, and `-s` a search or a state.
+                let named_flag = (c.family == "config" && *ch == 'h').then_some("host");
                 let repo_flag = match (cmd, *ch) {
                     ("repo create", 'p') => Some("template"),
                     ("repo sync", 's') => Some("source"),
@@ -2227,7 +2290,7 @@ pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
                     ("secret set" | "variable set", 'r') => Some("repos"),
                     _ => None,
                 };
-                if repo_flag.is_some() || short_takes_value(c, *ch) {
+                if named_flag.is_some() || repo_flag.is_some() || short_takes_value(c, *ch) {
                     let attached: String = chars[j + 1..].iter().collect();
                     let value = if attached.is_empty() {
                         let v = rest.get(i).cloned();
@@ -2240,6 +2303,8 @@ pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
                         if let Some(value) = value {
                             out.repo_flags.push(value);
                         }
+                    } else if let (Some(flag), Some(value)) = (named_flag, value.clone()) {
+                        out.named.push((flag, value));
                     } else if let (Some(flag), Some(value)) = (repo_flag, value) {
                         out.repos.push((flag, value));
                     }

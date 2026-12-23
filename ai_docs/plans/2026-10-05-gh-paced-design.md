@@ -105,10 +105,22 @@ where an invalid host refuses before normalization can launder it into
 github.com. Extra, empty and dash positionals answer in both readings instead of
 leaning on gh rejecting them, the newer discussion and skill reads carry their
 own `-L` costs, and no per-call variable chooses a certificate authority, logs
-headers or names the program that shows output, while `GH_CONFIG_DIR` and
-`SSH_AUTH_SOCK` stay as named limits. The fixes were checked against the
-installed gh with a fake store and a local proxy rather than against a fake
-gh alone. An omission can still cost identity protection for a command's own
+headers or names the program that shows output, while `GH_CONFIG_DIR`, `HOME`
+and the XDG directories stay as named per-invocation limits beside
+`SSH_AUTH_SOCK`. A CHANGES review of that round found those readers still
+answering for one reading where a line could carry several, and the current
+shape judges them all: each api method meets each endpoint, api fields, JSON
+bodies and every `--input` answer for credentials as the endpoint does,
+credential `get`, `store` and `erase` read the whole request, config's `--host`
+names only the settled host, and every spawn drops TLS weakening and GitHub
+token aliases by meaning. The inventory also stopped naming three configurable
+seams where the tree has them by the dozen, herdr-run's default `gh` allowlist,
+the planner's `--net-wrapper` and Python wrkviz's `GhApiTransport(gh=...)`
+included. The identity rounds were checked
+hermetically, against recorder fakes with synthetic values and no gh on
+`PATH`; no real gh, credential store or network stood behind them, so what
+only the real CLI could confirm stays named as unconfirmed rather than
+leaned on. An omission can still cost identity protection for a command's own
 URL, which the guide now says plainly; a WRITE charge doesn't cover it. Identity is never discovered
 from GitHub. The sanctioned account for this repository is the owner's own,
 `rrnewton`; the suspended bot stays unnamed, here as everywhere else. gh-paced runs the
@@ -136,6 +148,36 @@ network:
 
 A call costing more than its class's burst is refused before gh runs (exit 75),
 except a watch, because one gh call makes its requests back to back.
+
+An api line is priced by reading, because asking whether any endpoint was
+GraphQL before looking at the method let a benign query reprice a DELETE as a
+READ in either order. Each method meets each endpoint on its own, pagination
+already inside the cost, and the call takes the tightest bucket (WRITE over
+SEARCH over READ) beside the largest cost. The maxima are separate on purpose:
+the readings are alternatives for the one call gh makes, so summing them prices
+several calls, while picking one whole could hide a 10-token search behind a
+1-token write. The shown call is the winning reading, a bare `search` is
+SEARCH, `GET rate_limit` is free only as the whole line, and only GET and POST
+read GraphQL — a DELETE, TRACE, HEAD or OPTIONS carrying a query, an empty or
+missing query, stdin, a mutation and a missing endpoint all write. The admin
+check answers for every reading rather than that winner, so a hooks `GET`
+entry doesn't cover a `DELETE` beside it, every `--input` contributes its
+fields, a branch rename is a POST alone, and every write on `repos/o/r` is its
+settings. An admitted hooks `GET` stays a READ, since admission never repriced
+anything. One limit reader serves every read and search except `auth status`,
+whose exact parser refuses a `-L`; a zero, negative, non-numeric, empty,
+missing or too-large limit refuses at an unbounded cost (exit 64) beside a
+valid one too, and a missing watch interval answers the same way, because
+charging one token leaned on gh rejecting a shape nobody had confirmed on every
+list. Every priced flag counts — each method, `--input`, limit and interval —
+and pagination or a watch is on when any occurrence is on. That's honest about
+scripts rather than convenient for them: `--paginate --paginate=false` costs
+10, so a wrapper that means to override its caller drops the caller's flag,
+while a single false is off and `--include` keeps pflag's last occurrence
+because it only describes output. `pr list --label -dL --limit 1000` refuses
+for the same reason, and `--label=-dL` is the remedy. The tree comes from gh's
+reference, which has no `repo deploy-key view`, so that word stays opaque WRITE
+beside a READ list, while `release verify-asset` reads beside `verify`.
 
 gh's own aliases are expanded first, the way gh 2.97 expands them, and the
 expansion is what is classified, guarded and passed to gh (see round 5).
@@ -297,9 +339,16 @@ snapshot halves it when the search pool drops to 50%.
 ## Incident replay
 
 All of these run in `cargo test -p gh-paced` (`tests/replay.rs`) with a fake gh
-and a fake clock, so no network is used. The fake gh records each invocation at
-the fake time; sleeps advance the fake clock. Numbers below are the test's own
-`eprintln!` output from one run.
+and a scripted clock, so no network is used and nothing measures the host. The
+clock moves only when a test moves it, a lock holder stays until the test
+releases it, and the assertions are outcomes: the wait the code computed in its
+refusal, the lock loop's monotonic readings, who ran and who didn't. No `SLACK`
+and no elapsed window remain, after a review found one-second units governing
+refusal and bound assertions under a claim that the tests didn't time a hot
+machine. Capture got the same treatment beside them, since its spawn and
+collection now split and a deadline starts only after the descendant under test
+exists, while the cli tests check computed waits rather than elapsed ones.
+Numbers below are the test's own `eprintln!` output from one run.
 
 ### (a) The content guard refuses the archive parts
 
@@ -675,11 +724,11 @@ six findings and has **not** been reviewed by Codex:
 | Severity | Finding | Fix | Test that fails with the old behaviour restored |
 | --- | --- | --- | --- |
 | blocker | `extension exec foo --help` was LOCAL, so it ran unpaced, unchecked and unaudited; gh passes `--help` on to the extension, which may ignore it | `--help` is free only on a known command path that does not run an extension | `classify::help_detection_is_not_fooled_by_a_flag_value` |
-| major | `pr list --label -dL --limit 1000` cost 1: the value `-dL` was read as a group that swallowed the real `--limit` | recording a value no longer skips the token after it, so every token is still examined as a flag | `classify::grouped_shorthands_are_read` (two mutants) |
+| major | `pr list --label -dL --limit 1000` cost 1: the value `-dL` was read as a group that swallowed the real `--limit` | recording a value no longer skips the token after it, so every token is still examined as a flag (current correction: that line now refuses outright, since the `-dL` reading leaves a limit without a number and an unpriceable limit is unbounded; `--label=-dL` keeps the label one word) | `classify::grouped_shorthands_are_read` (two mutants) |
 | major | `pr list --limit=0x3e8` cost 1, but pflag parses Go base-0 integers (1000) | limits are parsed with Go's integer syntax: sign, `0x`/`0o`/`0b`, leading-zero octal, underscores | `classify::limit_values_are_read_as_gh_reads_them` (new) |
 | major | an alias's repeated flag was pruned to its last occurrence (`my-alias --body=<10 KiB> --body=small`) | no last-wins pruning for an alias, extension or unknown command | `guard::alias_flag_shaped_arguments_are_inspected` |
 | major | an unknown `gh api` flag's value became the audit `command` (`api GET CANARY` for `api --token CANARY repos/o/r`) | such a call is recorded as `api <unparsed>` with method and endpoint `<unparsed>`; refusal reasons keep only the flag name | `classify::paginate_and_limit_costs` (two mutants) |
-| minor | `pr checks 1 --watch=false` was charged 20 and refused as a watch | the effective boolean value is used; the last occurrence wins | `classify::watch_loops_are_charged_and_fast_ones_refused` |
+| minor | `pr checks 1 --watch=false` was charged 20 and refused as a watch | the effective boolean value is used; the last occurrence wins (current correction: a watch now prices like every other priced flag, so any occurrence that's on keeps it on and only a single false is off) | `classify::watch_loops_are_charged_and_fast_ones_refused` |
 
 Mutation checks: each fix was reverted on its own (8 mutants; two rows have
 two) and its named test failed every time.
@@ -789,7 +838,7 @@ passes after it.
 | major: interactive `issue create` and `pr merge` were refused | allowed; gh's editor is pointed at `gh-paced --edit-guard`, which runs the user's editor and checks the saved text | `cli::interactive_issue_create_and_pr_merge_run_on_a_terminal`, `cli::text_written_in_the_editor_is_checked` |
 | major: watch requests were unbounded by their charge | watches are refused (exit 64) unless `GH_PACED_ALLOW_WATCH=1`; the refusal points at polling with plain paced calls | `cli::a_watch_without_the_opt_in_is_refused_before_gh_runs`, `classify::watches_need_an_explicit_opt_in` |
 | major: descendant cutoffs discarded later output and pushback | a stream still open after the cutoffs is handed to a `gh-paced --drain` process that copies it to EOF and scans stderr for pushback, recording the cooldown | `cli::late_output_after_a_quiet_spell_is_delivered_and_scanned`, `cli::late_output_past_the_elapsed_cutoff_is_delivered` |
-| major: `--paginate=false` and `--include=false` were read as true | API booleans follow pflag's value parsing and last-wins | `classify::api_booleans_honour_explicit_false_values` |
+| major: `--paginate=false` and `--include=false` were read as true | API booleans follow pflag's value parsing and last-wins (current correction: that reading didn't survive the priced-flag rule — `--paginate` and `--slurp` are on when any occurrence is on, so `--paginate --paginate=false` costs 10, while `--include` alone keeps pflag's last occurrence because it describes output rather than pricing the call) | `classify::api_booleans_honour_explicit_false_values` |
 | minor: help said gh-paced never reads or prints a token | help rewritten to say that output, including credentials gh prints, passes through, and what the audit holds | none (text only) |
 
 Found while fixing these, not by the review: the burst refusal made `gh status`

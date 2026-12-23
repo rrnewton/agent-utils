@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # gh-paced-wrapper/v1
 # gh-team: run the GitHub CLI as the account a team configures, paced by gh-paced.
 #
@@ -60,7 +60,9 @@ normalize_host() {
     local LC_ALL=C host name port digits
     host="$(trim "$1")"
     host="${host,,}"
-    host="${host%:}"
+    # Only an empty port: x.example:8443: keeps its second colon, as
+    # gh-paced and both resolvers read it.
+    if [[ "$host" == *: && "${host%:}" != *:* ]]; then host="${host%:}"; fi
     if [[ "$host" == *:* ]]; then
         port="${host##*:}"
         name="${host%:*}"
@@ -92,7 +94,7 @@ normalize_host() {
 valid_host() {
     local LC_ALL=C host name port digits
     host="$(trim "$1")"
-    host="${host%:}"
+    if [[ "$host" == *: && "${host%:}" != *:* ]]; then host="${host%:}"; fi
     name="$host"; port=""
     if [[ "$host" == *:* && "${host##*:}" =~ ^[0-9]+$ ]]; then
         name="${host%:*}"; port="${host##*:}"
@@ -131,10 +133,17 @@ done
 host="${host:-github.com}"
 
 # BASH_SOURCE, not $0: `bash gh` through PATH leaves $0 as the bare name,
-# which readlink would resolve against the working directory. A readlink
-# that isn't there refuses outright, because an empty GH_PATH would send
-# an extension's callback to whatever gh it finds itself.
-if ! self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || [[ -z "$self" || ! -f "$self" ]]; then
+# which readlink would resolve against the working directory. Readlink
+# itself comes from an absolute path or not at all, since a PATH search
+# reads an empty entry as the working directory and a ./readlink there
+# could pin GH_PATH wherever it liked. A readlink that isn't there
+# refuses outright, because an empty GH_PATH would send an extension's
+# callback to whatever gh it finds itself.
+readlink=""
+for candidate in /usr/bin/readlink /bin/readlink; do
+    if [[ -f "$candidate" && -x "$candidate" ]]; then readlink="$candidate"; break; fi
+done
+if [[ -z "$readlink" ]] || ! self="$("$readlink" -f "${BASH_SOURCE[0]}" 2>/dev/null)" || [[ -z "$self" || ! -f "$self" ]]; then
     say "can't resolve this wrapper's own path with readlink -f; refusing, because GH_PATH has to pin the file that ran"
     exit 78
 fi

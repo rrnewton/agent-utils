@@ -61,7 +61,9 @@ follows for direct callers too, as gh-paced itself now does. `gh-team` proves
 and paces every non-local call that reaches it, extensions calling back through
 `GH_PATH` included where gh honours a pre-set value; local calls need no login,
 so `--version` and help still answer on a machine where nothing is signed in,
-with the caller's token variables dropped all the same. A tool an agent invokes
+with the caller's token variables dropped all the same, although a credential
+request still gets judged whole, so storing a password through git can't run
+there and neither can sending a token as data. A tool an agent invokes
 can still get there another way, though. Rust dagrun's artifacts, the Rust
 planner's default, Python local-ci-hub's remote provider (which dispatches
 workflows, so it writes) and the minibeads submodule run `gh` from `PATH`, so
@@ -75,9 +77,15 @@ lands by pushing beside its fetches and `ls-remote` reads, and anything that
 fetches, pushes, clones or runs `ls-remote` authenticates however git's
 configuration says, so a wrapper reaches it only when the credential helper
 happens to be the wrapper, and an SSH clone authenticates through a key rather
-than the proved token. Configurable commands are another class — the planner's
-`bash -c` priority command, the merge queue's `land.command`, wrkviz's explicit
-transport — and GitHub Actions writes with its own workflow token, the nightly
+than the proved token. Herdr-run's default allowlist is `git` and `gh`, so the pane's
+own `PATH` decides what that `gh` is; the planner's `--net-wrapper` in both
+editions, the merge queue's network wrapper and Python wrkviz's
+`GhApiTransport(gh=...)` are explicit seams beside it. Configurable commands
+are another class, and it's wide: dagrun's step commands, tick-hub's gates,
+wrkslots' hooks, local-ci-hub's validate and digest commands and probes,
+agentctl's profile argv, progress commands and plugins, most of the merge
+queue's shell seams beside `land.command`, the planner's priority command and
+wrkviz's explicit transport. GitHub Actions writes with its own workflow token, the nightly
 notifier's issues, artifact uploads and the Pages deploy included. The merge
 queue and wrkslots' credential helper prefer `FLEET_REAL_GH`, the real CLI by
 design, and vibe-talk makes its own bearer-authenticated HTTP requests for

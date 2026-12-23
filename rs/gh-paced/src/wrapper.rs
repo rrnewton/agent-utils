@@ -798,7 +798,20 @@ impl Wrapper<'_> {
             // otherwise call `custom:tenant` a host and https its
             // scheme. `other.example.invalid:o/r` and a port keep their
             // colons, as `unknown_scheme_target` explains.
+            // One separator behind the colon is a transport here too,
+            // although a bare repository reads it as an empty port:
+            // `custom:/tenant/o/r/pull/1` ran on a URL positional and
+            // a shaped one while every repository route judged its
+            // host. The configured host keeps that spelling, since
+            // `github.com:/o/r/pull/1` names it plainly.
+            let one_separator = value
+                .split_once(':')
+                .is_some_and(|(_, rest)| rest.starts_with(['/', '\\']))
+                .then(|| identity::unknown_scheme_endpoint(value))
+                .flatten()
+                .filter(|scheme| !identity::same_hostname(scheme, &self.github_host));
             let found = identity::unknown_scheme_target(value)
+                .or(one_separator)
                 .or_else(|| identity::target_url_host(value).map(|(s, _)| s))
                 .or_else(|| value.split_once("://").map(|(s, _)| s.to_ascii_lowercase()));
             transport(what, found, value)
@@ -818,6 +831,19 @@ impl Wrapper<'_> {
                 )
             })
         };
+        // The narrower reading for a place that isn't a target: a
+        // password or a named parameter counts, a bare user name
+        // doesn't, because an email address has that shape too.
+        let shaped_held = |what: &str, value: &str| -> Option<String> {
+            identity::password_or_parameter_credential(value).map(|held| {
+                format!(
+                    "{what} carries {held}, and gh-paced only runs a call with the stored \
+                     login it proved for {account} on {}; drop the credential and let the \
+                     configured login answer",
+                    self.github_host
+                )
+            })
+        };
         let url = |what: &str, value: &str| -> Option<String> {
             held(what, value)
                 .or_else(|| scheme(what, value))
@@ -826,14 +852,23 @@ impl Wrapper<'_> {
         // A positional whose place doesn't say it's a target, judged
         // only when its shape says so plainly. An unknown scheme needs
         // a path or a dotted name beside it here, because a label
-        // called `priority:high` isn't a transport.
+        // called `priority:high` isn't a transport. A password needs
+        // nothing beside it at all: requiring a `?`, `#`, `;` or `%`
+        // let a plainly shaped `user:secret@github.com/o` run on a
+        // run, a release, browse, a project and a codespace alike,
+        // after `--` included, while an email address or `foo@bar`
+        // carries no password and still counts as a name.
         let shaped = |what: &str, value: &str| -> Option<String> {
             let found = identity::url_shaped_host(value);
             if found.is_none()
-                && !(identity::unknown_scheme_target(value).is_some()
+                && !((identity::unknown_scheme_target(value).is_some()
+                    || (identity::unknown_scheme_endpoint(value).is_some()
+                        && value
+                            .split_once(':')
+                            .is_some_and(|(_, rest)| rest.starts_with(['/', '\\']))))
                     && (value.contains(['/', '\\']) || value.contains('.')))
             {
-                return held(what, value).filter(|_| value.contains(['?', '#', ';', '%']));
+                return shaped_held(what, value);
             }
             held(what, value)
                 .or_else(|| scheme(what, value))
@@ -967,6 +1002,28 @@ impl Wrapper<'_> {
                     ));
                 }
             }
+            // Fields are the endpoint's query in another spelling,
+            // and a credential-named one refuses whatever the method,
+            // as `identity::api_field_credential` explains. Reading
+            // only headers, endpoints and hostnames here let
+            // `api -X GET user -f access_token=…` run the call the
+            // endpoint spelling refuses.
+            for (pair, typed) in a
+                .raw_fields
+                .iter()
+                .map(|f| (f, false))
+                .chain(a.typed_fields.iter().map(|f| (f, true)))
+            {
+                if let Some(what) = identity::api_field_credential(pair, typed) {
+                    return Some(format!(
+                        "a `gh api` field carries {what}, and gh-paced only runs a call with \
+                         the stored login it proved for {account} on {}; drop the credential \
+                         from the field and let the configured login answer. A call that means \
+                         to send a token as data can't run through the pacer",
+                        self.github_host
+                    ));
+                }
+            }
             // Every positional, as the classifier reads them: gh takes
             // one endpoint and presumably rejects a second, which nobody
             // here has confirmed, so `api "" https://tenant.ghe.com/…`
@@ -979,6 +1036,13 @@ impl Wrapper<'_> {
                 // beside the proved one, whatever host answers it.
                 if let Some(why) = held("the api endpoint", endpoint) {
                     return Some(why);
+                }
+                if identity::unknown_scheme_endpoint(endpoint).is_some() {
+                    return Some(format!(
+                        "the api URL uses another scheme, and gh would send {account}'s stored \
+                         token over it; gh-paced accepts an https api URL or a plain \
+                         endpoint path, nothing else"
+                    ));
                 }
                 if let Some(scheme) = identity::split_authority(endpoint).and_then(|a| a.scheme) {
                     if scheme != "https" {
@@ -1024,9 +1088,14 @@ impl Wrapper<'_> {
         // explains.
         for (flag, value) in &parsed.named {
             let why = match *flag {
-                "hostname" if value.trim().is_empty() => None,
-                "hostname" => held("`--hostname`", value)
-                    .or_else(|| judge("`--hostname`", Some(value.clone()))),
+                "hostname" | "host" if value.trim().is_empty() => None,
+                "hostname" | "host" => held(&format!("`--{flag}`"), value)
+                    .or_else(|| judge(&format!("`--{flag}`"), Some(value.clone()))),
+                // External by design, so their host isn't judged; a
+                // credential standing in one still is.
+                "homepage" | "tuf-url" | "cert-oidc-issuer" => {
+                    shaped_held(&format!("`--{flag}`"), value)
+                }
                 "signer-repo" => repository("`--signer-repo`", value),
                 // `[host/]owner/repo/.github/workflows/<file>@<ref>`:
                 // the host is there only when `.github` stands fourth.
@@ -1221,6 +1290,24 @@ impl Wrapper<'_> {
                 "{why}, so it won't hand {account}'s credential to a clone that carries \
                  one; clone without it and set the config afterwards"
             ));
+        }
+        // An allowed flag's value answers too. A URL-bearing value is
+        // a target however the flag is spelled — a reference or an
+        // origin naming another host, an unknown transport, a plain
+        // http one — while a branch, a filter, a date or a local path
+        // answers only for a password or a named credential, which is
+        // what catches `--server-option=token=…` without touching
+        // `--filter=blob:none` or `--branch -cfoo`.
+        for (flag, value) in guard::gitflag_values(&parsed.gitflags) {
+            let what = format!("the git clone flag `{flag}` after `--`");
+            let why = if identity::url_bearing(&value) {
+                repository(&what, &value)
+            } else {
+                shaped_held(&what, &value)
+            };
+            if why.is_some() {
+                return why;
+            }
         }
         // Positionals that really are text, a value, a path, an
         // external address or another program's arguments stay unread:
@@ -1628,15 +1715,46 @@ impl Wrapper<'_> {
         self.rewrite_hostname_flags(&mut args, &c0);
         let args = args.as_slice();
         if c0.class == Class::Local {
+            // A credential store or erase is local, but git still
+            // sends its request on stdin, password included in the
+            // ordinary case. Leaving stdin inherited let both of them
+            // carry another host's password to gh unread, while `get`
+            // was judged whole; the operation doesn't change what a
+            // clean request is, so these read, judge and replay it
+            // byte for byte too.
+            let credential_stdin = if matches!(
+                c0.command.as_str(),
+                "auth git-credential store" | "auth git-credential erase"
+            ) {
+                match (self.stdin_reader)(64 * 1024 + 1, None) {
+                    Ok(buf) if buf.len() <= 64 * 1024 => Some(buf),
+                    Ok(_) => {
+                        let summary = audit::summarize(&guard::redacted_line(&c0, args));
+                        let why = "the git credential request is implausibly long";
+                        return Outcome::Exit(
+                            self.refuse_before_gh(&c0, &summary, why, EXIT_USAGE),
+                        );
+                    }
+                    Err(e) => {
+                        let summary = audit::summarize(&guard::redacted_line(&c0, args));
+                        let why = format!("cannot read the git credential request: {e}");
+                        return Outcome::Exit(
+                            self.refuse_before_gh(&c0, &summary, &why, EXIT_USAGE),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
             // The target flags a local line names outright, before it
             // runs: `--hostname` on `alias list` is the same known name
             // as on a search, and only `$GH_REPO` and the positionals
             // stay unread there.
-            if let Some(why) = self.target_refusal(args, &c0, None) {
+            if let Some(why) = self.target_refusal(args, &c0, credential_stdin.as_deref()) {
                 let summary = audit::summarize(&guard::redacted_line(&c0, args));
                 return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &why, EXIT_USAGE));
             }
-            return self.spawn(args, None, &c0, Vec::new()).0;
+            return self.spawn(args, credential_stdin, &c0, Vec::new()).0;
         }
         let split = c0.rest_start.min(args.len());
         // One redactor for the whole line: this summary used to copy the
@@ -1754,7 +1872,11 @@ impl Wrapper<'_> {
             }
             self.flush();
         }
-        let stdin = match self.content_guard(&c, rest, &summary) {
+        let api_stdin = match self.api_input(&c, rest, &summary) {
+            Ok(s) => s,
+            Err(code) => return Outcome::Exit(code),
+        };
+        let stdin = match self.content_guard(&c, rest, &summary, api_stdin) {
             Ok(s) => s.or(credential_stdin),
             Err(code) => return Outcome::Exit(code),
         };
@@ -1888,6 +2010,7 @@ impl Wrapper<'_> {
                     c.command.clone()
                 },
             ],
+            env: identity::identity_env(&self.paths.account, &self.github_host, None),
         });
         let inv = Invocation {
             program: &real_gh,
@@ -1969,14 +2092,96 @@ impl Wrapper<'_> {
         }
     }
 
-    fn content_guard(
+    /// Judge a `gh api --input` body, and answer the stdin bytes when
+    /// the body stood there so the content guard and gh get the same
+    /// copy. The file reading happens on the snapshot, so the bytes
+    /// judged are the bytes gh sends. A body past the classifier's
+    /// inspection bound can't be proved clean and refuses, which is
+    /// the price of a large binary upload through `gh api --input`;
+    /// an ordinary request body is nowhere near it.
+    fn api_input(
         &mut self,
         c: &Classification,
         rest: &[String],
         summary: &str,
     ) -> Result<Option<Vec<u8>>, i32> {
-        if c.class != Class::Write {
+        if c.family != "api" {
             return Ok(None);
+        }
+        // Every `--input`, not the last one pflag would keep: which
+        // copy gh sends is its habit, and a first file carrying a
+        // token shouldn't escape because a clean one followed it.
+        let a = parse_api(rest);
+        let limit = usize::try_from(crate::classify::MAX_INSPECT_BYTES).unwrap_or(usize::MAX);
+        let mut stdin: Option<Vec<u8>> = None;
+        for input in a.all_inputs() {
+            let bytes = if input == "-" {
+                match &stdin {
+                    Some(bytes) => bytes.clone(),
+                    None => {
+                        self.flush();
+                        let bytes = (self.stdin_reader)(limit + 1, None).map_err(|e| {
+                            self.refuse_before_gh(
+                                c,
+                                summary,
+                                &format!("cannot read the `gh api --input` body: {e}"),
+                                EXIT_USAGE,
+                            )
+                        })?;
+                        stdin = Some(bytes.clone());
+                        bytes
+                    }
+                }
+            } else {
+                use std::io::Read as _;
+                let mut bytes = Vec::new();
+                let read = std::fs::File::open(input)
+                    .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes));
+                if let Err(e) = read {
+                    return Err(self.refuse_before_gh(
+                        c,
+                        summary,
+                        &format!(
+                            "cannot read the `gh api --input` body {}: {e}",
+                            identity::strip_credentials(input)
+                        ),
+                        EXIT_USAGE,
+                    ));
+                }
+                bytes
+            };
+            if bytes.len() > limit {
+                return Err(self.refuse_before_gh(
+                    c,
+                    summary,
+                    "the `gh api --input` body is too large to inspect for a credential of \
+                     its own, so gh-paced won't send it beside the login it proved",
+                    EXIT_USAGE,
+                ));
+            }
+            if let Some(what) = identity::api_input_credential(&bytes) {
+                let why = format!(
+                    "a `gh api --input` body carries {what}, and gh-paced only runs a call \
+                     with the stored login it proved for {} on {}; drop the credential from \
+                     the body and let the configured login answer. A call that means to send \
+                     a token as data can't run through the pacer",
+                    self.paths.account, self.github_host
+                );
+                return Err(self.refuse_before_gh(c, summary, &why, EXIT_USAGE));
+            }
+        }
+        Ok(stdin)
+    }
+
+    fn content_guard(
+        &mut self,
+        c: &Classification,
+        rest: &[String],
+        summary: &str,
+        prebuffered: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, i32> {
+        if c.class != Class::Write {
+            return Ok(prebuffered);
         }
         if self.cfg.allow_large_body {
             self.loud(
@@ -1986,7 +2191,7 @@ impl Wrapper<'_> {
                     c.command
                 ),
             );
-            return Ok(None);
+            return Ok(prebuffered);
         }
         if let Some(why) = guard::uninspectable(c, rest, self.stdin_is_tty) {
             let reason = format!(
@@ -1997,8 +2202,8 @@ impl Wrapper<'_> {
             return Err(EXIT_CONTENT);
         }
         let sources = guard::body_sources(c, rest, self.stdin_is_tty);
-        let mut stdin_buf = None;
-        if sources.iter().any(guard::BodySource::is_stdin) {
+        let mut stdin_buf = prebuffered;
+        if stdin_buf.is_none() && sources.iter().any(guard::BodySource::is_stdin) {
             self.flush();
             match (self.stdin_reader)(self.cfg.max_body_bytes + 1, None) {
                 Ok(buf) => stdin_buf = Some(buf),

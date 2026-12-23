@@ -1023,7 +1023,10 @@ whichever login is active, while without an account plain `gh` in a nonempty
 entry still answers, neither paced nor identity-proved, and no candidate at
 all refuses rather than spawning a bare name. A non-UTF-8 account or host
 refuses in both editions too, instead of dropping the identity in one of them.
-One rule covers `$GH_HOST` and `$GH_TEAM_HOST` — each validated and normalized,
+A configured `$GH_PACED_REAL_GH` that hardlinks gh-paced or might wrap it
+refuses by name rather than being skipped. One rule covers `$GH_HOST` and
+`$GH_TEAM_HOST` — each validated and normalized, a trailing colon going only
+when it's an empty port so `x.example:8443:` is invalid,
 an invalid host such as `.` or a disagreement refusing, neither meaning
 github.com — and the resolver hands that identity to the gh child in its
 environment. That last part matters here, because wrkviz pins
@@ -1033,7 +1036,7 @@ instead of quietly answering on github.com as the same login name. Wrkviz
 reads no token and opens no connection of its own on that default transport,
 and nothing about the credential enters the cache. The library seam is the
 exception worth knowing about: a caller that supplies its own transport has
-chosen its own HTTP client and credential, which the resolver never sees. ETags make unchanged
+chosen its own HTTP client and credential, which the resolver never sees, and Python's `GhApiTransport(gh=...)` chooses a command instead of the resolver's choice while keeping the github.com pin in the line. ETags make unchanged
 reruns byte-stable. `refresh --github-metadata` performs the same optional step after its normal
 build. Successful records are saved individually, so a rate limit or unavailable repository cannot
 discard metadata already fetched.

@@ -69,6 +69,9 @@ dropped, any other port kept. An invalid host refuses where it's read, naming
 its variable without echoing it, because normalization on its own laundered
 `.` and `:443` into an empty host that wrappers read as github.com, and it
 turned `github.com:443:443` and `tenant:443.` into spellings gh-paced accepts.
+A trailing colon goes only when it's an empty port, so `github.com:` names
+github.com while `x.example:8443:` keeps its second colon and is invalid in
+gh-paced, both resolvers, `gh-team` and the printed wrappers alike.
 Trimming and case folding are ASCII in both resolvers and in the shell
 wrappers, so a non-breaking space doesn't trim away in one edition and refuse
 in another. Two different normalized hosts refuse too, naming both variables,
@@ -106,7 +109,10 @@ on purpose, because any readable script naming gh-paced anywhere in it,
 marker or not, is too wrapper-shaped to wrap again, and a hardlink to gh-paced
 goes with it, since path equality doesn't establish file identity: the outer
 gh-paced would prove one account while the inner wrapper dropped those tokens
-and proved whatever it hard-codes. Any script can copy a marker, though, and a dead exec after
+and proved whatever it hard-codes. A configured `$GH_PACED_REAL_GH` meets that
+same judgment rather than skipping it, and a hardlink to gh-paced or a script
+that might wrap it refuses by name there, because somebody named that file
+outright and quietly choosing another one would hide the mistake. Any script can copy a marker, though, and a dead exec after
 `exit 0` still passes, so the resolver accepts a script that declares the
 v1 contract and is shaped like one rather than proving the wrapper paces
 anything. It isn't a defence against whoever controls `PATH`, because that
@@ -132,19 +138,26 @@ GitHub who the caller might be in any of these cases.
 The rest of the suite doesn't resolve, and a `PATH` wrapper reaches only
 some of it. This is the inventory of the routes in this repository that reach
 GitHub without the resolver, so you can see what putting `gh-team` first on
-the agents' `PATH` does and doesn't buy:
+the agents' `PATH` does and doesn't buy. A route counts here when the tree's
+own code runs `gh`, talks to GitHub itself, runs networked git, or hands a
+caller- or config-supplied command a shell; fixed internal tools don't, and
+neither does choosing the interpreter or `PATH` a tool starts under, since
+whoever does that already chooses the code that runs.
 
 | Route | What it runs | A `PATH` wrapper covers it? |
 |---|---|---|
 | Rust dagrun github-artifacts backend | `gh api` to list and download artifacts | Yes |
 | Rust pr-landing-planner | `gh` by default, for live collection | Yes, unless `--gh-cmd` names something else |
 | Python planner `--gh-cmd` | That command as the whole gh prefix | Only if you name the wrapper; the flag bypasses the resolver completely |
+| Planner `--net-wrapper`, both editions | A command prefix in front of every live `gh`, `git fetch` and priority command | It wraps whatever those resolve to, and it can substitute anything; empty by default |
+| Python wrkviz `GhApiTransport(gh=...)` | That command instead of the resolver's choice, with the github.com pin still in the line | Only if you name the wrapper |
+| herdr-run's default allowlist | `git` and `gh` in a Herdr pane, with aliases, extensions and codespaces denied | Only where the pane's own `PATH` puts the wrapper first as `gh` |
 | Python local-ci-hub remote provider | `gh run list`, and `gh workflow run` to dispatch | Yes; note the dispatch, so this one writes |
 | minibeads submodule | `gh` for issue reads and writes, and a repository view | Yes, but `--token` loses its meaning there (below) |
 | Merge queue, gh | An explicit `github.gh`, else `$FLEET_REAL_GH`, else `gh` | No when `$FLEET_REAL_GH` is set; an explicit command still wins |
 | wrkslots credential helper | `$FLEET_REAL_GH`, else the `gh` on `PATH` resolved to an absolute path | No when `$FLEET_REAL_GH` is set, and there's no override beyond the variable |
 | Networked git | `fetch`, `push`, `clone` and `ls-remote` in the merge queue, the planner, dagrun's git backend, local-ci-hub's publish, tick-hub and anything like them | Only when git's credential helper happens to be `!gh auth git-credential` with `gh` resolving to the wrapper |
-| Configurable commands | Whatever a configured shell command or an explicit transport chooses to run: the planner's `--priority-cmd`, the merge queue's `land.command`, wrkviz's explicit pull-metadata transport | Only if that command itself names the wrapper |
+| Configurable commands | Whatever a supplied shell command, argv or transport chooses to run; the seams are listed below | Only if that command names the wrapper, or finds it first on `PATH` |
 | GitHub Actions in this repository | The workflow token GitHub mints for each run, with the permissions each workflow declares | No; it isn't this host's `gh` at all |
 | vibe-talk documents and pull-request names | Its own bearer-authenticated HTTP client, with one token file, per-owner token files, or a token command | No |
 
@@ -161,19 +174,64 @@ Wrkslots is the exception that sets a helper explicitly for fetch, push and
 `ls-remote`, which the row above already covers, and an SSH remote makes
 even that helper irrelevant.
 
-Configurable commands are a class of their own for the same reason. The
-planner runs `--priority-cmd` through `bash -c` once per pull request and the
-merge queue runs its `land.command` through `sh -c` once per change, so a
-`gh`, a `curl` or a push inside either command is whatever its author wrote,
+Configurable commands are a class of their own for the same reason, and the
+class is wide, because most of this suite exists to run other people's work.
+A `gh`, a `curl` or a push inside any of these is whatever its author wrote,
 paced only if the command names the wrapper or happens to find it first on
-`PATH`. That's the point of both seams — a hosted rebase merge, a priority
-lookup somewhere else — and it also means no inventory of the tools' own calls
-can cover them. Wrkviz's pull metadata has the library version of the same
-seam: `enrich_with_transport` in Rust and an explicit `transport=` in Python
-fetch through whatever `HttpTransport` the caller supplied, which is how the
-tests use a fake, while the default transport is the resolved `gh api` line with
+`PATH`, so no inventory of the tools' own calls can cover them. The seams,
+by tool:
+
+- **dagrun** runs every step's `cmd` through `bash -c` in both editions, and
+  the repository's own validation graph is steps like any other.
+- **tick-hub** runs a reminder's gate command and its status checks'
+  `exempt_cmd`, both through `bash -c`.
+- **wrkslots** runs `post_provision_hooks` and `pre_remove_hooks` as shell
+  commands, plus the configured liveness programs and an SSH remote's
+  `proxy_command`. Its network git also picks up a `with-proxy` found on
+  `PATH`, which is a prefix in the `--net-wrapper` mould.
+- **local-ci-hub** runs the project's validate command, its receipt
+  `digest_command`, its health probes, the host's quiet command, and the
+  command a caller hands its landing lock.
+- **agentctl** launches whatever a profile's argv names, which is the agents
+  themselves, and it also runs a progress metric's `--command` through
+  `sh -c`, user-installed process plugins, and a bridge's outbound helper.
+- **The merge queue** has the most of them: the validator's `list`, `select`
+  and `run` shell commands with an admission prefix in front of them (or a
+  configured dagrun executable and DAG), `tool_identity` and `tool_refresh`,
+  a donor's `pre_claim_check`, the peripheral classifier, the precheck and
+  its background command, the submit approval command, regeneration and its
+  build command, `land.command`, every `hooks.on_*` event command, the
+  notify command, and a `net_wrapper` prefix on its network git.
+- **The planner** runs `--priority-cmd` through `bash -c` once per pull
+  request. **farmd** runs a worker profile's argv for each job, the gate
+  script runs the command it admits beside its quiet and preflight commands,
+  the experiment runner runs its spec's argv, and run-agent-prompt launches
+  its profile's command. Vibe-talk's token, paste, bearer-token and tail
+  commands and its harness programs belong here too, beside the token source
+  below.
+
+Wrkviz's pull metadata has the library version of the same seam:
+`enrich_with_transport` in Rust and an explicit `transport=` in Python fetch
+through whatever `HttpTransport` the caller supplied, which is how the tests
+use a fake, while the default transport is the resolved `gh api` line with
 its github.com pin. A caller that hands wrkviz its own HTTP client has chosen
 its own credential, and the resolver never sees it.
+
+Herdr-run belongs in the table rather than that list, because its default
+isn't neutral. Out of the box it allows `git` and `gh` and nothing else,
+with `with-proxy` as a prefix, and it denies gh's aliases, extensions and
+codespaces while leaving ordinary reads and writes alone. The command runs
+in a pane, so the pane's `PATH` decides what `gh` is; a host that puts the
+wrapper first there gets paced calls, and a host that doesn't gets the real
+CLI with the allowlist's blessing.
+
+An empty `PATH` entry deserves one sentence of its own, because the claim
+isn't tree-wide. The resolver, both planners and the wrappers resolve every
+bare name they spawn from a nonempty entry or refuse, readlink included, so
+none of them runs the working directory's `./gh`, `./git` or `./readlink`.
+The other tools in the table still spawn bare names in places, and a spawn
+reads an empty entry as the current directory, so a `PATH` with one in it
+is a host setup to fix rather than a shape these tools defend against.
 
 GitHub Actions doesn't run this host's `gh` at all, and it still writes, so it
 belongs here rather than in a reader's assumptions. Each run gets the workflow
@@ -344,12 +402,28 @@ for), a `--hostname` or an attestation signer wherever one stands on a
 modelled command, a standalone URL or repository gh takes as a positional,
 the named URL and repository flags (`--url`, `--parent`, `--duplicate-of`,
 the sub-issue and blocking flags, `--repos`, a template, source or branch
-repository), and the host in a git credential request,
-which gh-paced reads inside that call's wait bound, judges and replays byte
-for byte; a request spelled as one `url=` line, or asking for a login that
-isn't the configured one, is read the same way, and so is `auth
-git-credential -- get`, where the separator used to turn the whole call into
-an ordinary write with its stdin unread. Relationship flags that take a list
+repository), `--host` beside `--hostname`, config's `-h` included, and the
+host in a git credential request. Config's flag matters although the call is
+local, since `config set git_protocol ssh --host tenant.example` would
+otherwise write another host's configuration; only the settled host answers
+there.
+
+A credential request is read whole, for `get`, `store` and `erase` alike,
+inside a `get` call's wait bound. Knowing four exact keys and stopping at the
+blank line was the hole, because git really sends `password=`, `credential=`
+beside `authtype=`, `wwwauth[]=` and helper state, a `path=` can carry a token
+parameter, and cased duplicates or content behind the blank line went to gh
+unread. What runs is narrow on purpose: UTF-8 lines ending in LF or CRLF, one
+blank line or EOF terminating the request with nothing behind it, each exact
+lower-case key git documents standing as it should, and no credential or
+helper-state key, unknown or cased key, malformed line, padded value or
+contradiction between `url=` and the lines beside it. Only a clean request is
+replayed, and then byte for byte, `auth git-credential -- get` included. The
+price is that storing a password through git can't run through the pacer at
+all, however ordinary git makes that line, because the pacer only answers with
+the login it proved; a clean `store` or `erase` naming the configured host
+still runs exactly as spelled, and a request with no host stays gh's to
+reject. Relationship flags that take a list
 are read as the comma-separated value pflag parses, quotes included, so
 `--add-sub-issue='"https://tenant/o/r/issues/1"'` doesn't hide a tenant
 behind a quote character. An empty value in gh's own flags or environment
@@ -361,9 +435,13 @@ naming a host because it dropped part of its scheme, so `ssh://`, `git://`,
 `:443`, a trailing dot and a trailing slash are the same target spelled out.
 Separators count in any mix and empty parts collapse, because a repository
 position holding either spelling names a host outright or it's a line nobody
-meant. An unknown scheme with no authority behind it, `custom:tenant.ghe.com`
-or `custom:tenant/o/r`, refuses as a transport gh-paced can't judge, exactly
-as `file://` does. Three bare shapes keep their colons, since each is already
+meant. An unknown scheme refuses as a transport gh-paced can't judge, however few
+separators stand behind its colon: `custom:tenant.ghe.com`,
+`custom:tenant/o/r`, `custom:/tenant/o/r/pull/1` on a URL-shaped positional
+and `custom:/repos/o/r/hooks` or `custom:tenant.ghe.com/repos/o/r/hooks` on an
+api endpoint all refuse, exactly as `file://` does. An endpoint isn't a bare
+repository, so the exemptions below don't belong there, while a search
+qualifier behind a slash or a query mark keeps its colon. Three bare shapes keep their colons, since each is already
 judged as what it is: `other.example.invalid:o/r`, which gh reads as an owner
 on the configured host, a port in `tenant.ghe.com:8443/o/r`, and userinfo
 before a host. A port with no path gets no such exemption, because
@@ -382,19 +460,32 @@ takes userinfo out before it splits a token on delimiters. Naming the
 configured host doesn't make a target safe, though, because a target can
 carry another real credential beside the proved one. A password in userinfo
 always refuses, as does empty userinfo, a credential in a query, fragment or
-matrix path parameter such as `api user?access_token=…` — the key answers by its
-components after repeated percent decoding, so `apiKey`, `access_token` and an
-escaped spelling count alike — and a user name alone that could be a token
+matrix path parameter such as `api user?access_token=…`, and a user name alone
+that could be a token
 standing where a name belongs; `git@github.com:o/r.git`,
 `ssh://git@github.com/o/r`, the configured account itself, and a bare
 `x-access-token` with nothing after it still run. That check covers clones,
 gists, checkouts, extensions, api URLs and plain endpoints, `$GH_REPO` and the
 named flags alike, because whether real gh retains the other credential on
-every route is exactly the habit this wrapper won't lean on. Named credentials
-in free text get the same over-approximate scrubbing in records — `apikey=`,
-`pwd=`, `credential=`, `session=`, `jwt=`, a `Bearer` in its several
-spellings, an escaped `token%3D` — while a secret typed as ordinary prose
-still stands as spelled, which the audit section says plainly. A bare URL whose host is a single
+every route is exactly the habit this wrapper won't lean on. A key answers by what its components mean rather than by a spelling list.
+Separators and camel case split it first, and a joined compound then answers
+for a credential stem wherever ordinary glue stands around it, so
+`access_token`, `accessToken`, `privatekey`, `passphrase`,
+`clientsecretstring` and `masterkeymaterial` all count, including variants
+nobody enumerated. A `key` needs a modifier that makes it a secret, which is
+why a cache `key=build-1`, `sort_key`, `public_key`, `monkey` and `keyboard`
+run, as `author`, `tokenizer`, `secretary` and a search qualifier do.
+`token_type` refusing beside the token it describes is the visible price of
+failing closed there. Parameters get scanned at every `=` and `:` after percent
+escapes come off to a fixed point, with the name read back to the last
+separator, so commas, pipes, matrix parameters, slashes, quotes and nesting
+don't need lists of their own; nesting past 32 decoding rounds refuses rather
+than being read half-decoded. Named credentials in free text get the same
+over-approximate scrubbing in records — `apikey=`, `pwd=`, `credential=`,
+`session=`, `jwt=`, a `Bearer` in its several spellings, an escaped `token%3D`
+— while a secret typed as ordinary prose still stands as spelled, which the
+audit section says plainly. Free-text labels, templates and bodies aren't
+judged as targets beyond that redaction, whatever URL they mention. A bare URL whose host is a single
 label counts, as `intranet/o/r/pull/1` does, and `secret set --repos` and
 `variable set --repos` are read as the comma-separated list pflag parses, so
 one entry naming another host refuses the line however the others read. An
@@ -514,7 +605,10 @@ an autolink's tracker template, an artifact create's files and links behind its
 issue, a variable's value, a gist's files, a repository path under
 `repo read-file` or `read-dir`, a key file under `ssh-key add` or `gpg-key add`,
 a local skill directory however dotted, an attestation `oci://` image and what
-a codespace hands its child. `gh api` judges every positional as an endpoint, its scheme,
+a codespace hands its child. A password needs no punctuation beside it all the
+same: a plainly shaped `user:secret@github.com/o` refuses on a run, a release,
+`browse`, a project or a codespace, after `--` included, while an email
+address or `foo@bar` carries no password and stays a name. `gh api` judges every positional as an endpoint, its scheme,
 host, class and admin check included. Cobra probably rejects most extra
 arguments today, and nobody here has confirmed that, so the wrapper doesn't
 lean on it. Gh itself resolves a
@@ -527,9 +621,24 @@ Plain http refuses wherever a target stands, the configured host included,
 since `repo clone http://github.com/o/r` would have the credential helper
 asked for a token to send unencrypted; a plain-http credential request
 quits here too, rather than leaning on gh's helper refusing it. On the api
-line only https or a plain endpoint path runs, and an `Authorization`,
-`Cookie`, `Proxy-Authorization` or `Host` header refuses outright, since
-gh lets a caller's header win over the environment. An unrecognised
+line only https or a plain endpoint path runs. Fields don't get a quieter
+reading than the endpoint, since gh moves them into the URL for a read and
+beside `--input`: every `-f`/`-F`/`--raw-field`/`--field` spelling answers,
+nested keys such as `a[access_token]` and `config[secret]` included, as does a
+value that's wholly a credential-bearing URL, parameter string or JSON body.
+Every `--input` is judged on the snapshot the guard and gh share, stdin
+included, with JSON read as JSON at any depth and anything else read as the
+parameter text it could be. Prose inside a body string stays prose, because a
+sentence mentioning a URL is a body, while the URL standing alone as the value
+is a target the request carries. That bargain has two plain costs. A token
+can't be sent as data through the pacer, so checking or revoking one and
+setting a webhook's secret happen by hand, and an `--input` body past 1 MiB
+refuses because nobody can prove it clean, a large binary upload included. A
+header answers by its name's components beside that, so `X-Api-Key:` and
+`X-GitHub-Token:` refuse with `Authorization`, `Cookie`,
+`Proxy-Authorization` and `Host`, since gh lets a caller's header win over the
+environment; a benign name doesn't excuse a bearer or basic credential, a
+named credential or a password standing in its value either. An unrecognised
 `gh api` flag refuses too, because it may take the endpoint as its value
 and the target then can't be proved. What stands after `--` on a clone is
 git's, and several of its flags undo the rest of this section, so gh-paced
@@ -543,8 +652,15 @@ shorthands included. A word that isn't a flag value refuses beside them,
 because git takes its first positional as the repository, and so does a
 flag git doesn't document, since it may take the next word. Arbitrary git
 config can't be judged by name, so those flags refuse and the config can go
-on after the clone; `--depth=1`, `--branch -cfoo` and `--reference` run as
-they stand, and no git flag value reaches the audit record.
+on after the clone. An allowed flag's value still answers, though: a
+URL-bearing `--reference` or origin is a target however it's spelled, another
+host, plain http and an unknown transport included, while a branch, a filter,
+a date or a local path answers only for a password or a named credential, which
+catches `--server-option=token=…` without touching `--filter=blob:none` or
+`--branch -cfoo`. `--depth=1` runs as it stands, and no git flag value reaches
+the audit record. A homepage, a TUF root and an OIDC issuer get the narrower
+reading for the same reason: they're external by design, so their host isn't
+judged, but a password standing in one is still a second credential.
 
 A clone's environment can't replace the transport either, and the rule there
 is deny-by-default rather than a list of dangerous names somebody has to
@@ -578,7 +694,15 @@ class therefore answers by stack rather than by one name at a time: the whole
 `SSL_`, `OPENSSL_`, `CURL_`, `GNUTLS_` and `X509_` prefixes go,
 `SSLKEYLOGFILE` and the other keylog spellings, `GODEBUG`, and the named CA
 variables the common stacks an extension might use read, anything ending in
-`_CA_BUNDLE`, `_CA_CERTS`, `_CAINFO` or `_CAPATH` included. `GH_DEBUG` goes for
+`_CA_BUNDLE`, `_CA_CERTS`, `_CAINFO` or `_CAPATH` included. Weakening TLS counts
+beside choosing an authority, so `NODE_TLS_REJECT_UNAUTHORIZED`,
+`PYTHONHTTPSVERIFY`, `NETRC`, `WGETRC`, the JVM options and `NODE_OPTIONS` with
+their kin go too, as GitHub token aliases do by meaning inside their own
+prefixes: `GITHUB_PAT`, `GH_PAT`, `GITHUB_API_TOKEN` and the next alias somebody
+invents can't sit beside the proved token. The rule stops short of a generic
+`*_TOKEN` sweep on purpose, because that would take `SSH_AUTH_SOCK` and the
+session bus the keyring needs, and another service's token is that service's
+business. `GH_DEBUG` goes for
 the reason the git traces do, since it logs the request and its headers, and
 `GH_BROWSER`, `BROWSER`, `GH_PAGER`, `PAGER`, `LESSOPEN`, `LESSCLOSE` and
 `SUDO_ASKPASS` name a program gh or its pager would run for one call, so gh
@@ -587,9 +711,11 @@ pager doesn't get one. The editor stays, because the editor guard already
 captures it. An empty `GH_NO_UPDATE_NOTIFIER` counts as unset beside them,
 rather than turning a notifier back on for a local call. The proxies themselves
 stay, and they're a named limit rather than part of this class. The rule covers
-every spawn gh-paced makes, the local calls and the identity proof included,
-because a proof running under a caller's environment wouldn't be the local read
-it claims to be.
+every spawn gh-paced makes, local calls, the identity proof, the drainer and
+the editor included, because a proof running under a caller's environment
+wouldn't be the local read it claims to be. The drainer sees the settled
+account and host rather than the ambient copies, and the editor loses the
+proved token altogether, since it needs no GitHub credential to edit a file.
 
 It costs something real, and you should know before you go looking.
 Repository discovery now comes from the working directory alone, so a hook
@@ -608,10 +734,11 @@ the sharp one, because it chooses gh's configuration, aliases included, for one
 call. It stays all the same, since gh-paced reads that same configuration to
 resolve the call and dropping it from the child alone would judge one config
 and run another; ignoring it everywhere was the other coherent choice, and the
-guide names it as a limit instead. The claim narrows to that, plainly: apart
-from `GH_CONFIG_DIR`, a caller can't smuggle config in for one invocation,
-while a home or config directory somebody points the process at is theirs to
-answer for. `SSH_AUTH_SOCK` stays beside it, because dropping it breaks SSH
+guide names it as a limit instead. The claim narrows to that, plainly: the
+per-call variables above can't retarget a call, but `GH_CONFIG_DIR`, `HOME`
+and the XDG directories are all per-invocation variables too, so a caller who
+points any of them elsewhere for one call has chosen that call's
+configuration, and it's theirs to answer for. `SSH_AUTH_SOCK` stays beside it, because dropping it breaks SSH
 clones outright, which leaves an SSH clone authenticating through a key rather
 than the proved token. `PATH` and the proxy variables are limits of the same kind.
 Gh-paced runs the real gh by absolute path and never searches `PATH` for it,
@@ -690,7 +817,9 @@ trim() {
 }
 normalize_host() {  # the form gh-paced compares: lower case, no trailing
     local LC_ALL=C host name port digits   # dot, :443 dropped, another port kept
-    host="$(trim "$1")"; host="${host,,}"; host="${host%:}"
+    host="$(trim "$1")"; host="${host,,}"
+    # Only an empty port: x.example:8443: keeps its second colon.
+    if [[ "$host" == *: && "${host%:}" != *:* ]]; then host="${host%:}"; fi
     if [[ "$host" == *:* ]]; then
         port="${host##*:}"; name="${host%:*}"
         if [[ "$port" =~ ^[0-9]+$ ]]; then
@@ -710,7 +839,9 @@ normalize_host() {  # the form gh-paced compares: lower case, no trailing
 # spelling gh-paced accepts. The refusal doesn't echo the value.
 valid_host() {
     local LC_ALL=C host name port digits
-    host="$(trim "$1")"; host="${host%:}"; name="$host"; port=""
+    host="$(trim "$1")"
+    if [[ "$host" == *: && "${host%:}" != *:* ]]; then host="${host%:}"; fi
+    name="$host"; port=""
     if [[ "$host" == *:* && "${host##*:}" =~ ^[0-9]+$ ]]; then
         name="${host%:*}"; port="${host##*:}"
     fi
@@ -742,13 +873,23 @@ host="${host:-github.com}"
 [[ "$paced" == /* ]] || { echo "gh: the gh-paced path must be absolute, not $paced" >&2; exit 78; }
 [[ "$real_gh" == /* ]] || { echo "gh: the real gh must be an absolute path, not $real_gh" >&2; exit 78; }
 # BASH_SOURCE, not $0: `bash gh` through PATH leaves $0 as the bare name,
-# which readlink would resolve against the working directory. A readlink
-# that isn't there refuses, because export would mask an empty GH_PATH.
-if ! self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || [ -z "$self" ] || [ ! -f "$self" ]; then
+# which readlink would resolve against the working directory. Readlink
+# comes from an absolute path or not at all, since an empty PATH entry
+# would run the working directory's ./readlink and let it pin GH_PATH.
+# A readlink that isn't there refuses, because export would mask an
+# empty GH_PATH.
+readlink=""
+for candidate in /usr/bin/readlink /bin/readlink; do
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then readlink="$candidate"; break; fi
+done
+if [ -z "$readlink" ] || ! self="$("$readlink" -f "${BASH_SOURCE[0]}" 2>/dev/null)" || [ -z "$self" ] || [ ! -f "$self" ]; then
     echo "gh: can't resolve this wrapper's own path with readlink -f; refusing, because GH_PATH has to pin the file that ran" >&2
     exit 78
 fi
-[ -x "$paced" ] || { echo "gh: $paced is missing; refusing to call GitHub unpaced" >&2; exit 127; }
+# Regular files, both of them: a directory passes -x, and the real gh
+# wasn't checked at all.
+if [ ! -f "$paced" ] || [ ! -x "$paced" ]; then echo "gh: $paced is missing; refusing to call GitHub unpaced" >&2; exit 127; fi
+if [ ! -f "$real_gh" ] || [ ! -x "$real_gh" ]; then echo "gh: $real_gh is missing; refusing" >&2; exit 127; fi
 # -ef compares device and inode, so a hardlink refuses as a symlink does.
 if [ "$paced" -ef "$self" ] || [ "$real_gh" -ef "$self" ]; then
     echo "gh: gh-paced or the real gh resolves to this wrapper; refusing to recurse" >&2
@@ -766,8 +907,10 @@ the marker: the resolver would hand this script one configured account and
 the script would run another. It pins `GH_PATH` to itself beside that, so
 an extension calling back through the path gh hands it arrives here again
 instead of reaching the real gh, and it doesn't dispatch on its own name,
-since the resolver executes the canonical target. Copy it whole, or use the
-shipped one below and skip the maintenance.
+since the resolver executes the canonical target. Both programs have to be
+regular executable files, gh-paced and the real gh alike, because a directory
+passes an execute test, and readlink comes from an absolute path or not at all.
+Copy it whole, or use the shipped one below and skip the maintenance.
 
 A ready-made account wrapper ships beside the crate as `rs/gh-paced/gh-team`.
 Link it into a team's own tool directory under the name `gh`, put that
@@ -959,17 +1102,38 @@ naming another host or a login the credential store doesn't hold, since
 
 | Class | Covers | Cost |
 | --- | --- | --- |
-| LOCAL | `help`, `--version`, `--help` after one of gh's own commands, `completion`, gh's own `config` and `alias` subcommands (`config get/set/list/clear-cache`, `alias list/set/delete/import`), the help topics (`environment`, `formatting`, `reference`, ...), `auth token --no-refresh`, `auth git-credential store/erase` (a `config get` or `config set` that reaches identity state, and `auth setup-git`, refuse instead; see the identity section) | free, not audited |
-| READ | `gh api` with GET, HEAD or OPTIONS; `gh api graphql` whose query has no `mutation`; `pr view/list/status/checks/diff/checkout`; `issue view/list/status`, `issue artifact list/view/download`; `run view/list/download/watch` (a watch needs `GH_PACED_ALLOW_WATCH=1`, see below); `workflow view/list`; `repo view/list/clone/set-default/gitignore/license/read-file/read-dir`, `repo autolink list/view`, `repo deploy-key list/view`; `discussion view/list`; `skill list/preview`; `release view/list/download/verify`; the `list` and `view` forms of `label`, `gist`, `secret`, `variable`, `cache`, `ssh-key`, `gpg-key`, `org`, `project`, `ruleset`, `codespace` (its `logs` and a bare `ports` listing included, while `ports forward` and `ports visibility` write), `extension`; `auth status`; `browse`; `credits` | 1 |
+| LOCAL | `help`, `--version`, `--help` after one of gh's own commands, `completion`, gh's own `config` and `alias` subcommands (`config get/set/list/clear-cache`, `alias list/set/delete/import`), the help topics (`environment`, `formatting`, `reference`, ...), `auth token --no-refresh`, `auth git-credential store/erase` with a clean request (their stdin is judged whole, so a password there refuses; a `config get` or `config set` that reaches identity state, and `auth setup-git`, refuse instead; see the identity section) | free, not audited |
+| READ | `gh api` GET, HEAD or OPTIONS on an ordinary endpoint; a GraphQL GET or POST whose inspected query has no `mutation`; `pr view/list/status/checks/diff/checkout`; `issue view/list/status`, `issue artifact list/view/download`; `run view/list/download/watch` (a watch needs `GH_PACED_ALLOW_WATCH=1`, see below); `workflow view/list`; `repo view/list/clone/set-default/gitignore/license/read-file/read-dir`, `repo autolink list/view`, `repo deploy-key list` (gh has no deploy-key `view`); `discussion view/list`; `skill list/preview`; `release view/list/download/verify/verify-asset`; the `list` and `view` forms of `label`, `gist`, `secret`, `variable`, `cache`, `ssh-key`, `gpg-key`, `org`, `project`, `ruleset`, `codespace` (its `logs` and a bare `ports` listing included, while `ports forward` and `ports visibility` write), `extension`; `auth status`; `browse`; `credits` | 1 |
 | READ | `gh status` (it makes several GraphQL and REST read requests, more as notifications grow) | 10, the default READ burst |
-| SEARCH | `gh search ...`, `gh extension search`, `gh skill search`, `gh api search/...` however the endpoint is spelled, an Enterprise `api/v3/search/...` and a full Enterprise URL included | 1 |
-| WRITE | `gh api` with POST, PATCH, PUT or DELETE; `gh api` with any `-f`, `-F`, `--raw-field`, `--field` or `--input` and no explicit `-X GET` (gh sends those as POST); a GraphQL mutation, or a GraphQL request that cannot be inspected (a query on stdin, `--input -`, a nested `query[...]` field); `pr create/comment/edit/merge/close/reopen/review/ready`; `issue create/comment/edit/close/reopen/delete/transfer/lock`, `issue artifact create/edit/delete`; `label`, `release`, `gist`, `secret`, `variable` changes; `workflow run`; `run rerun/cancel`; `repo create/edit/delete/fork`; **every command gh-paced does not recognise** (shell aliases, including one beneath one of gh's groups such as `issue publish`, extensions, new gh subcommands; an ordinary alias takes the class of its expansion), and the commands that hand their arguments to another program (`extension exec`, `copilot`), even with `--help`, because an alias or extension may turn that argument into anything | 1 |
+| SEARCH | `gh search ...`, `gh extension search`, `gh skill search`, and an api GET, HEAD or OPTIONS on `search` or `search/...` however the endpoint is spelled, an Enterprise `api/v3/search/...` and a full Enterprise URL included | 1 |
+| WRITE | `gh api` with POST, PATCH, PUT, DELETE, TRACE, CONNECT or a method gh-paced doesn't know, a writing method on search included; `gh api` with no endpoint; `gh api` with any `-f`, `-F`, `--raw-field`, `--field` or `--input` and no explicit method (gh sends those as POST, so a GraphQL query still reads); GraphQL under any method but GET or POST (DELETE, TRACE, HEAD or OPTIONS carrying a query included), a mutation, an empty or missing query, or a request that cannot be inspected (a query on stdin, `--input -`, a nested `query[...]` field); `repo deploy-key view` and anything else the tree doesn't name; `pr create/comment/edit/merge/close/reopen/review/ready`; `issue create/comment/edit/close/reopen/delete/transfer/lock`, `issue artifact create/edit/delete`; `label`, `release`, `gist`, `secret`, `variable` changes; `workflow run`; `run rerun/cancel`; `repo create/edit/delete/fork`; **every command gh-paced does not recognise** (shell aliases, including one beneath one of gh's groups such as `issue publish`, extensions, new gh subcommands; an ordinary alias takes the class of its expansion), and the commands that hand their arguments to another program (`extension exec`, `copilot`), even with `--help`, because an alias or extension may turn that argument into anything | 1 |
 | GIT_CREDENTIAL | `gh auth git-credential get` and `gh auth git-credential -- get`, which git calls before each network operation | 1 |
 
+A `gh api` line can name more than one method or endpoint, and no reading of
+it gets to vouch for its neighbour. Gh-paced prices each method on each
+endpoint on its own, with pagination already inside that reading's cost, and
+the call then takes the tightest bucket among them — WRITE over SEARCH over
+READ — beside the largest cost any reading could make. Those two maxima
+matter separately, since picking one reading whole could hide a 10-token
+search behind a 1-token write, while summing them would price one call gh
+makes as several; the readings are alternatives for that call, not requests
+known to all run. A benign GraphQL query beside a DELETE therefore stays a
+WRITE in either order, and a search beside a query keeps its SEARCH bucket.
+What `classify` and the records show is the winning reading, the first one
+when several tie. `GET rate_limit` gets GitHub's free-on-the-primary-limit
+reading only when it's the whole line, and it still costs a READ token here,
+since secondary limits count it; beside another endpoint it won't downgrade
+anything.
+
 For a GraphQL call, every document gh might send is inspected: each `-f/-F
-query=...` value (an `@file` is read) and, with `--input FILE`, the file's
-`query` string and its raw text. The call is READ only when none of them
-contains a mutation.
+query=...` value (an `@file` is read) and every `--input FILE`, its `query`
+string and its raw text alike, so a query file standing after a mutation or
+after stdin can't vouch for the first one. Only GET and POST read GraphQL,
+because those are the methods it's served over, and even then the call is READ
+only when a query stands there and none of the documents contains a mutation.
+A bare `search` counts as search for the same reason: nobody here has
+enumerated what the front end answers there, so the tighter bucket is the
+safe side of that doubt.
 
 Some calls cost more than one token:
 
@@ -978,18 +1142,25 @@ Some calls cost more than one token:
   searches too, and since 10 is more than the WRITE burst (1) and the SEARCH
   burst (2), a paginated write or search is refused at the defaults (see the
   last item below). A paginated READ fits the READ burst of 10.
-- `-L/--limit N` on a list or search costs one token per 100 items requested,
-  rounded up, because gh fetches up to 100 items per request. The newer
-  commands carry it beside the older ones — `discussion list -L 1000` costs
-  10 READ tokens and `skill search x -L 1000` 10 SEARCH tokens, where both
-  used to charge a single WRITE token however much they asked for, and
+- `-L/--limit N` costs one token per 100 items requested, rounded up, because
+  gh fetches up to 100 items per request. One limit reader serves every read
+  and search, `browse`, `credits` and `gh status` included, so no path can
+  quietly skip it again; `auth status` is the one exception, since its exact
+  parser refuses a `-L` outright. `discussion list -L 1000` therefore costs
+  10 READ tokens and `skill search x -L 1000` 10 SEARCH tokens, and
   `repo autolink list` and `repo deploy-key list` price their limits too. At
   the default READ burst of 10, `-L 1000` is the largest limit a READ list can
   ask for, and `-L 200` the largest for a search, so that skill search refuses
-  at the defaults rather than running cheap.
-- `gh status` costs 10 READ tokens: it makes several GraphQL and REST requests,
-  more when there are many notifications, and 10 is the most one call can be
-  charged at the default READ burst.
+  at the defaults rather than running cheap. An occurrence nobody can price
+  refuses the line at an unbounded cost instead (exit 64): zero, a negative
+  number, a word, an empty or missing value, or a number too large to read. A
+  valid limit beside one doesn't vouch for it, because the scan can't say
+  which occurrence gh took, and gh-paced won't lean on gh rejecting a shape
+  nobody here has confirmed on every list; one command reading zero as "no
+  limit" would page without bound for the price of a single read.
+- `gh status` costs 10 READ tokens before any limit it carries: it makes
+  several GraphQL and REST requests, more when there are many notifications,
+  and 10 is the default READ burst.
 - Watch loops, `gh pr checks --watch` and `gh run watch`, keep polling for as
   long as they run, and gh-paced cannot count the requests each poll makes.
   They are **refused (exit 64) unless `GH_PACED_ALLOW_WATCH=1` is set**. The
@@ -1008,7 +1179,8 @@ Some calls cost more than one token:
   polling interval shorter than 30 s is refused (exit 64) unless
   `GH_PACED_ALLOW_FAST_WATCH=1` is set. Pass `--interval 30` instead. Every
   `--interval` value must be a plain positive whole number of seconds (`30`,
-  not `0`, `-1`, `030` or `0x1e`); anything else is refused (exit 64) even
+  not `0`, `-1`, `030` or `0x1e`, and a flag with no value at all counts
+  rather than vanishing); anything else is refused (exit 64) even
   with the override, because gh treats zero or a negative interval as no sleep
   at all.
 - **A call costing more than its class's burst is refused at once** (exit 75),
@@ -1023,10 +1195,19 @@ Some calls cost more than one token:
 - A call whose cost is larger than its class's hourly cap can never be
   admitted, so it is refused at once (exit 75) rather than after a wait.
 
-When a flag that sets a cost or a limit is repeated (`--interval`, `-L`), the
-most conservative value counts, whichever occurrence gh honours. Short flags
-are read the way gh reads them, including groups: `pr list -dL1000` is
-`-d -L 1000`.
+Every priced flag counts, however often it stands there. Each `-X/--method`
+and each `--input` adds its reading or its documents, the largest `-L` and the
+smallest `--interval` set the price, and `--paginate`, `--slurp` and `--watch`
+are on when any occurrence is on. A single `--paginate=false` is off, while a
+later false doesn't unprice the pagination beside it, and the guides won't
+pretend a script's override works here: a wrapper that appends
+`--paginate=false` to a caller's `--paginate` still pays 10 tokens, and one
+that appends `--watch=false` still meets the watch refusal. Dropping the
+caller's flag is the remedy, since gh-paced can't tell which occurrence gh
+honoured, or whether a word was a flag at all rather than another flag's
+value. `--include` keeps pflag's last occurrence all the same, because it
+describes the output rather than pricing the call. Short flags are read the
+way gh reads them, including groups: `pr list -dL1000` is `-d -L 1000`.
 
 For costs, gh-paced doesn't try to know which of gh's flags take a value, so it
 reads every word that could be a cost or limit flag and errs toward charging
@@ -1037,8 +1218,10 @@ can be another flag's value (`--label -- --limit 1000` sets the label to `--`
 and the limit to 1000), so gh-paced reads past every `--` and charges that call
 10. The other side of the same rule: a value that looks like a limit flag is
 read as one. `pr list --label -L50001` (a label named `-L50001`) is charged 501
-tokens and refused. Write such a value with `=` (`--label=-L50001`), which
-gh-paced reads as one word.
+tokens and refused, while `pr list --label -dL --limit 1000` refuses outright,
+because the `-dL` reading takes the next word and no number stands there. Write
+such a value with `=` (`--label=-L50001`, `--label=-dL`), which gh-paced reads
+as one word.
 
 ## Budgets and the GitHub limits behind them
 
@@ -1346,7 +1529,7 @@ missing permission cannot even cost a request:
 
 | Request | Methods |
 | --- | --- |
-| `repos/OWNER/REPO` (repository settings: edit or delete) | `PATCH`, `DELETE` |
+| `repos/OWNER/REPO` (repository settings: edit or delete) | writes |
 | `repos/OWNER/REPO/actions/permissions...` | all |
 | `repos/OWNER/REPO/hooks...` | all |
 | `repos/OWNER/REPO/rulesets...` | writes |
@@ -1357,9 +1540,14 @@ missing permission cannot even cost a request:
 | `orgs/ORG/hooks...` | all |
 | `orgs/ORG/rulesets...` | writes |
 
-"Writes" are every method but `GET`, `HEAD` and `OPTIONS`. Reads that GitHub
-serves with read or push access (listing rulesets or collaborators, reading a
-branch) are not refused, and neither is renaming a branch or GraphQL. One
+"Writes" are every method but `GET`, `HEAD` and `OPTIONS`, an unrecognised
+method included, so a `POST` or `PUT` on `repos/o/r` is the repository's
+settings rather than a call this wrapper leans on GitHub rejecting. Reads that
+GitHub serves with read or push access (listing rulesets or collaborators,
+reading a branch) are not refused, and neither is GraphQL. Renaming a branch
+isn't either, but the exemption admits a POST alone, spelled out or implied by
+the fields it carries: a `PUT` or `DELETE` whose last segment spells `rename`
+meets the branch-protection check like any other write there. One
 normaliser and one canonical reading serve every judgment of an endpoint, and
 gh's `{owner}` and `{repo}` placeholders count as names. Cleaning matters
 because whether GitHub's front end resolves dot segments is exactly the habit
@@ -1399,8 +1587,11 @@ one READ token, nothing about which depended on a front-end habit. The
 normaliser also serves every record that shows an endpoint, which is why an
 audit line holds the cleaned endpoint rather than the spelling you sent; an
 escaped slash inside a branch name does become a separator there. Every
-positional counts as an endpoint, so a listed call in first place can't cover
-an admin one behind it, encoded or not. The list is a convenience, not a
+positional counts as an endpoint and every method counts beside it, so the
+check judges each reading of the line rather than the one that won the price:
+a listed call in first place can't cover an admin one behind it, encoded or
+not, and an allowlist entry for a hooks `GET` doesn't cover a `DELETE`
+standing beside it. The list is a convenience, not a
 complete catalogue: a request missing from it that GitHub refuses for lack of
 permission is still classified as a permission denial and starts no cooldown. An account that does have
 admin rights there sets `GH_PACED_ALLOW_ADMIN_API=1` for that one call:
@@ -1446,16 +1637,19 @@ DELETE repos/OWNER/REPO/rulesets/{id}
 * `/{id}` is allowed only as the final segment of a `PUT` or `DELETE` on a
   `.../rulesets` path, and matches exactly one further non-empty segment.
 * `fields=a,b` (at most one third token) restricts the request body: every
-  field the call sends — `-f`/`-F`/`--raw-field`/`--field` keys and top-level
-  `--input` JSON keys — must be listed, and a call whose body cannot be
-  inspected (for example `--input -`) is refused (fail closed). Several entries
+  field the call sends — `-f`/`-F`/`--raw-field`/`--field` keys and the
+  top-level JSON keys of every `--input`, not just the last one — must be
+  listed, and a call whose body cannot be inspected (for example `--input -`
+  anywhere on the line) is refused (fail closed). Several entries
   may name one method and path with different fields, and any one of them may
   admit the call on its own, since taking only the first refused a
   description-only call in a file that listed `fields=default_branch` first;
   their fields don't pool, so a call that needs two entries between them stays
   refused, with every reason in the refusal.
 
-An admitted call is still charged as a `WRITE`, prints one
+An admitted call is charged as the call was priced, which isn't always a
+write: an allowlisted `GET` on hooks or Actions permissions is a READ, and
+pagination prices the call an entry admits without widening the entry. It prints one
 `GH-PACED ADMIN-ALLOW [account] METHOD path fields=...` line on stderr, and
 is recorded in the audit log as an `admin-allow` event with the method, path,
 fields and time. `GH_PACED_ALLOW_ADMIN_API=1` is unchanged and admits any
@@ -1985,7 +2179,8 @@ Environment variables:
 | `SSH_AUTH_SOCK` | stays, so an SSH clone authenticates through a key rather than the proved token; see Limitations |
 | `GH_PACED_CALLER` | a short tag naming who asked, for git-credential audit records; free text isn't accepted as one, and a tag inside the charset is recorded as spelled, so don't put a credential there |
 | `GIT_*`, `SSH_ASKPASS` | dropped for every spawn except the exact allowlist in the identity section, traces included |
-| `SSL_*`, `OPENSSL_*`, `CURL_*`, `GNUTLS_*`, `X509_*`, keylog and CA variables, `GODEBUG` | dropped for every spawn, so no per-call variable chooses a certificate authority or weakens TLS |
+| `SSL_*`, `OPENSSL_*`, `CURL_*`, `GNUTLS_*`, `X509_*`, keylog and CA variables, TLS-weakening switches, `NETRC`, JVM and Node options, `GODEBUG` | dropped for every spawn, so no per-call variable chooses a certificate authority, weakens TLS or preloads code |
+| GitHub token aliases (`GITHUB_PAT`, `GH_PAT`, `GITHUB_API_TOKEN`, …) | dropped by meaning inside their own prefixes for every spawn; no generic `*_TOKEN` sweep, so `SSH_AUTH_SOCK` and the session bus stay |
 | `GH_DEBUG`, `GH_BROWSER`, `BROWSER`, `GH_PAGER`, `PAGER`, `LESSOPEN`, `LESSCLOSE`, `SUDO_ASKPASS` | dropped for every spawn; gh keeps its own defaults and doesn't log headers |
 | `GH_REPO` | gh's own variable, read only so a value naming another host, or carrying a credential of its own, refuses before the call |
 | `GH_PACED_REAL_GH` | default for `--real-gh` |
@@ -2002,7 +2197,7 @@ Environment variables:
 | `GH_PACED_ALLOW_ADMIN_API` | `1` sends `gh api` calls to [endpoints that need admin rights](#endpoints-that-need-admin-rights) (refused with exit 64 otherwise) |
 | `GH_PACED_ADMIN_ALLOW_FILE` | admin allowlist file (default `~/.local/etc/gh-paced/admin-allow` when it exists); `--admin-allow-file` overrides it. See [the host-local admin allowlist](#the-host-local-admin-allowlist-scoped-alternative) |
 | `GH_PACED_EDITOR` | set by gh-paced for its own editor guard: the editor gh would otherwise have used. Do not set it yourself |
-| `GH_PACED_STATE_DIR` | state directory (default `$XDG_STATE_HOME/gh-paced` or `~/.local/state/gh-paced`); give each GitHub host its own, since state is keyed by login name alone |
+| `GH_PACED_STATE_DIR` | state directory (default `$XDG_STATE_HOME/gh-paced` or `~/.local/state/gh-paced`, a non-UTF-8 `$XDG_STATE_HOME` refusing at 78 when it's consulted); give each GitHub host its own, since state is keyed by login name alone |
 | `GH_PACED_CONFIG` | config file path |
 
 ## State, the audit log, and `status`
@@ -2096,6 +2291,11 @@ from its value onward, since its value may hold spaces. A space alone introduces
 that value only when the word after the name is credential-shaped, a digit, a
 symbol, capitals or real length, so `token <secret>` goes while "the stored
 token has a shape" and "basic checks" read exactly as they did.
+An escaped delimiter is still a delimiter here, so
+`https://user:secret%40github.com/o/r` doesn't record the password it refused,
+and `--json=SECRET` loses its value like every other boolean's inline value;
+an escape that hides nothing keeps its spelling exactly. Nesting past the
+decoding bound can't be read at all, and a record won't carry it.
 Over-approximately has a visible cost, and it's worth knowing before you go
 looking for a record that isn't there: an email address loses its local part, a
 list whose first URL has no userinfo can lose that URL to the second one's
@@ -2191,10 +2391,10 @@ of its own.
 | gh's own | the call ran; gh-paced returns gh's status, or dies by gh's signal |
 | 75 | refused: the wait would exceed `GH_PACED_MAX_WAIT` (`GH_PACED_GIT_MAX_WAIT` for GIT_CREDENTIAL, which then also prints `quit=1` on stdout, as it does when the call became admissible only after that bound), a GIT_CREDENTIAL call arrived during a cooldown, the cost is above the class's burst (not for a watch) or can never fit under the hourly cap, a watch ran past the deadline its cost paid for, or gh-paced is nested too deep |
 | 65 | refused by the write content guard: body too large, base64-looking content (in an argument, a file, stdin, or one of gh's alias expansions), a body gh would compose itself, or a body file that cannot be copied for inspection. Text refused by the editor guard makes the editor fail instead, so gh exits with its own status (usually 1) and sends nothing |
-| 64 | usage error, or a refused command shape (a watch without `GH_PACED_ALLOW_WATCH=1`, a watch interval under 30 s, or one that is not a positive whole number, one of gh's aliases gh-paced cannot resolve for certain (see [gh's own aliases](#ghs-own-aliases)), a `gh api` call to an [endpoint that needs admin rights](#endpoints-that-need-admin-rights) with neither `GH_PACED_ALLOW_ADMIN_API=1` nor an exact admin-allowlist match, a shared-state `auth` or identity `config` command, an unknown flag on a modelled command or standing before the command words, an empty or `-` lead token, a bare `--version` below the root, a flag standing where a `codespace ports` child is in reach, the documented `-c name forward` included, cobra's `__complete` or `__completeNoDesc`, a `config get` or `config set` carrying an extra word past its key and a set's value, an invalid `--hostname` or host variable on a direct call, or a target naming another host or account than the configured one, carrying a credential of its own in userinfo or a query, or standing in an extra, empty or dash positional that answers in both readings) |
+| 64 | usage error, or a refused command shape (a watch without `GH_PACED_ALLOW_WATCH=1`, a watch interval under 30 s or not a plain positive whole number, a missing one included, a `--limit` nobody can price (zero, negative, non-numeric, empty, missing or too large to read, beside a valid one too), one of gh's aliases gh-paced cannot resolve for certain (see [gh's own aliases](#ghs-own-aliases)), a `gh api` call to an [endpoint that needs admin rights](#endpoints-that-need-admin-rights) with neither `GH_PACED_ALLOW_ADMIN_API=1` nor an exact admin-allowlist match, a shared-state `auth` or identity `config` command, an unknown flag on a modelled command or standing before the command words, an empty or `-` lead token, a bare `--version` below the root, a flag standing where a `codespace ports` child is in reach, the documented `-c name forward` included, cobra's `__complete` or `__completeNoDesc`, a `config get` or `config set` carrying an extra word past its key and a set's value, an invalid `--hostname` or host variable on a direct call, or a target naming another host or account than the configured one, carrying a credential of its own in userinfo, a parameter, an api field or `--input` body, a header, a clone flag's value or a credential request that isn't clean, or standing in an extra, empty or dash positional that answers in both readings) |
 | 70 | internal error: the pacing state cannot be read or written, or its lock was not obtained within `GH_PACED_LOCK_WAIT` (within what is left of `GH_PACED_GIT_MAX_WAIT` for a GIT_CREDENTIAL call, which then also prints `quit=1` on stdout), or a GIT_CREDENTIAL call could not set the timer for its sleep |
-| 78 | configuration error, `$GH_HOST` and `$GH_TEAM_HOST` naming different hosts, a non-UTF-8 identity variable, or a non-UTF-8 real-gh, config, state, allowlist, depth or in-flight-chain variable (read as unset, each would quietly fall back to a default nobody chose), no usable stored login for the configured account on the configured host (a GIT_CREDENTIAL call then also prints `quit=1`), `--real-gh` resolves to gh-paced, or gh's `config.yml` cannot be read and the command line names a command. `gh-team` also answers 78 for an invalid or disagreeing host, a relative program path, a wrapper it can't resolve with `readlink -f`, and a hardlink to itself |
-| 127 | the real gh cannot be found or run (a GIT_CREDENTIAL call whose gh never started then also prints `quit=1` on stdout) |
+| 78 | configuration error, `$GH_HOST` and `$GH_TEAM_HOST` naming different hosts, a non-UTF-8 identity variable, or a non-UTF-8 real-gh, config, state, allowlist, depth or in-flight-chain variable, `$XDG_STATE_HOME` included when the default state directory is built from it (read as unset, each would quietly fall back to a default nobody chose; an explicit state directory still answers beside a broken XDG home), no usable stored login for the configured account on the configured host (a GIT_CREDENTIAL call then also prints `quit=1`), `--real-gh` resolves to gh-paced, or gh's `config.yml` cannot be read and the command line names a command. `gh-team` also answers 78 for an invalid or disagreeing host, a relative program path, a wrapper it can't resolve with `readlink -f`, and a hardlink to itself |
+| 127 | the real gh cannot be found or run, and a wrapper whose gh-paced or real gh isn't a regular executable file (a directory included) answers the same way (a GIT_CREDENTIAL call whose gh never started then also prints `quit=1` on stdout) |
 
 A caller that sees 75 should not retry immediately. The message says when the
 next slot opens.
@@ -2259,6 +2459,15 @@ and none of it is fixed by configuration.
   and it reads the store once: credentials rewritten while a call waits for a
   slot are outside what gh-paced defends against, as a rewritten `config.yml`
   already was.
+- **A credential can't travel as data, and a large api body can't travel at
+  all.** The key grammar fails closed, so checking or revoking a token, setting
+  a webhook's secret, a `token_type` beside a token, and storing a password
+  through git's credential helper all refuse through the pacer, however
+  legitimate each one is. An `--input` body past 1 MiB refuses for a neighbouring
+  reason, since nobody inspected it whole, which takes a large binary upload
+  with it. Run those by hand with the real gh, deliberately, rather than
+  spelling the key around the check; a variant the reader hasn't seen is meant
+  to refuse too.
 - **An SSH clone authenticates through a key, not the proved token.** The
   target still has to name the configured host and it can't carry a credential
   of its own, but `git@github.com:o/r.git` and `ssh://git@github.com/o/r` hand
@@ -2345,12 +2554,17 @@ and none of it is fixed by configuration.
   query cannot be read is charged as WRITE. `gh status` is charged 10 READ
   tokens, though the number of requests it makes grows with the number of
   notifications.
-- **A flag value can look like a cost flag.** `pr list --label -L50001` is
-  charged 501 tokens and refused, because the cost scan doesn't know that
-  `--label` takes the next word as its value; the identity check does know,
-  and it won't read that label as a target either way. Write such a value
-  with `=` (`--label=-L50001`). The cost rule errs the other way only toward
-  charging more (see [Request classes](#request-classes)).
+- **A flag value can look like a cost flag, and a later flag can't cancel an
+  earlier one.** `pr list --label -L50001` is charged 501 tokens and refused,
+  because the cost scan doesn't know that `--label` takes the next word as its
+  value, and `pr list --label -dL --limit 1000` refuses because that reading
+  leaves the limit without a number; the identity check does know, and it
+  won't read either label as a target. Write such a value with `=`
+  (`--label=-L50001`, `--label=-dL`). A script that appends
+  `--paginate=false` or `--watch=false` hasn't turned anything off either,
+  since any occurrence that's on keeps the price, so a wrapper that means to
+  override its caller has to drop the caller's flag instead (see
+  [Request classes](#request-classes)).
 - **Watch charges are estimates, and watches are off by default.** With
   `GH_PACED_ALLOW_WATCH=1`, gh-paced sees a watch's command line and output,
   not the HTTP requests gh makes on each poll, so it cannot count them; the

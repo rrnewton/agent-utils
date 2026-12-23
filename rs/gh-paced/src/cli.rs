@@ -54,8 +54,15 @@ nothing in the configured family, so a hostname, a repository in any spelling
 gh accepts, an api or positional URL, or a git credential request naming
 another host refuses first (exit 64), as does a target carrying a
 credential of its own on any host - userinfo beyond a plain safe user
-name, or a credential parameter in an api endpoint's query - since gh
-would otherwise hold a second real credential beside the proved one. A
+name, a credential parameter wherever one stands, an api field, JSON
+body or header naming one, or a value that's wholely a credential -
+since gh would otherwise hold a second real credential beside the
+proved one. Every --input is inspected (past 1 MiB refuses, binary
+uploads included), config's --host and a clone's git-flag values
+answer as targets or credentials, and a git credential request is
+read whole for get, store and erase alike, only a clean one replayed
+byte for byte. A token sent as data - checking one, a webhook secret,
+storing a password through git - can't run through the pacer. A
 gist name counts as the host beside it, and a positional counts by the
 place it stands in, so a clone's directory or a skill path isn't a
 target, unless an empty word or a bare - uncounts the places, when
@@ -90,21 +97,26 @@ index, prefix, discovery bounds, terminal prompting and commit
 identity, SSH_ASKPASS included in the drop, beside the certificate,
 TLS and keylog variables gh, git and the common stacks read (SSL_*,
 OPENSSL_*, CURL_*, GNUTLS_*, X509_*, SSLKEYLOGFILE, GODEBUG and the
-named CA bundles), GH_DEBUG, which logs headers, and the browser and
-pager programs (GH_BROWSER, BROWSER, GH_PAGER, PAGER, LESSOPEN). So no
-per-call variable can choose a transport, credential program, git
-config, certificate authority or repository, log the headers, or name
-the program that shows the output, and a prepared .git/config can't
-arrive through GIT_DIR; gh keeps its own pager and browser defaults
-through the pacer. Discovery therefore comes from the working
-directory alone: a hook exporting GIT_DIR, and a bare repository named
-only that way, won't find its repository here, and the traces don't
-reach a clone. HOME, XDG_CONFIG_HOME, XDG_DATA_HOME and GH_CONFIG_DIR
-stay, so the standing config they choose is the caller's own.
-GH_CONFIG_DIR can choose that config, aliases included, for one call,
-and it stays because gh-paced reads the same config to resolve the
-call; dropping it from the child alone would judge one config and run
-another. SSH_AUTH_SOCK stays too, so an SSH clone authenticates
+named CA bundles, the TLS-weakening switches and JVM or Node options
+beside them), GitHub token aliases, GH_DEBUG and its kin, which log
+headers, and the browser and pager programs (GH_BROWSER, BROWSER,
+GH_PAGER, PAGER, LESSOPEN). Apart from the configuration homes named
+next, no per-call variable can choose a transport, credential
+program, git config, certificate authority or repository, log the
+headers, or name the program that shows the output, and a prepared
+.git/config can't arrive through GIT_DIR; gh keeps its own pager and
+browser defaults through the pacer. Discovery therefore comes from
+the working directory alone: a hook exporting GIT_DIR, and a bare
+repository named only that way, won't find its repository here, and
+the traces don't reach a clone. HOME, XDG_CONFIG_HOME, XDG_DATA_HOME
+and GH_CONFIG_DIR stay, and every one of them is a per-invocation
+variable: a caller can point any of them at a different standing
+configuration for one call, gh's aliases, git's global config and a
+certificate authority named there included, so that configuration is
+the caller's own rather than something the pacer proved. They stay
+because gh-paced reads the same config to resolve the call; dropping
+one from the child alone would judge one config and run another.
+SSH_AUTH_SOCK stays too, so an SSH clone authenticates
 through a key rather than the proved token, which the guide names as a
 limit. Every child also sees the settled identity in GH_PACED_ACCOUNT,
 GH_HOST and GH_TEAM_HOST alike, whatever the ambient copies said.
@@ -217,6 +229,14 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   LOCAL            unpaced, unaudited (help, completion, config, alias, ...)
   gh's aliases are expanded first and paced as the command they name.
   Unknown commands (extensions) are WRITE, even with --help.
+  Each method on the line is priced on each api endpoint, and the
+  call takes the tightest bucket beside the largest cost, so a benign
+  GraphQL query can't reprice a delete as a read in either order; only
+  GET and POST read GraphQL. Repeated priced flags all count, and a
+  later --paginate=false doesn't unprice pagination an earlier word
+  asked for. A limit that can't be priced - zero, negative,
+  non-numeric, missing or huge - refuses at exit 64 on every read and
+  search, as a missing watch interval does.
   `gh api --paginate` costs 10 tokens, for writes too. A call costing more
   than its class's burst (for example a SEARCH --paginate, or a --limit that
   needs more pages than the burst) is refused at once (exit 75): one gh call
@@ -239,8 +259,10 @@ GITHUB PUSHBACK
   changes, repository or organization settings) are refused before they reach
   GitHub (exit 64) unless GH_PACED_ALLOW_ADMIN_API=1 or the exact method, path
   (and, when the entry names fields=, body fields) match the host-local admin
-  allowlist. An admitted allowlisted call prints one GH-PACED ADMIN-ALLOW line
-  and is recorded in the audit log.
+  allowlist. Every method-and-endpoint reading meets that check, a
+  branch rename is a POST alone, and an admitted call keeps the price
+  it was classified at. It prints one GH-PACED ADMIN-ALLOW line and is
+  recorded in the audit log.
 
 ENVIRONMENT
   GH_PACED_ACCOUNT           default for --account
@@ -317,11 +339,13 @@ EXIT STATUS
       admin-allowlist match, a shared-state `auth` or identity `config`
       command, or a target
       naming another host or account than the configured one, or
-      carrying a credential of its own)
+      carrying a credential of its own; a limit that can't be priced,
+      a missing interval, or an --input past the inspection bound)
   70  internal error: pacing state cannot be read or written, or its lock was
       not obtained within GH_PACED_LOCK_WAIT (within what is left of
       GH_PACED_GIT_MAX_WAIT for GIT_CREDENTIAL)
-  78  configuration error, including no usable stored login for the
+  78  configuration error, a non-UTF-8 $XDG_STATE_HOME included, and
+      no usable stored login for the
       configured account on the configured host (a GIT_CREDENTIAL call then
       also prints `quit=1`, as it does for every failure before gh starts)
   127 the real gh cannot be found or run
@@ -391,7 +415,8 @@ aliases (read from gh's config.yml), which are expanded first, as a real run
 expands them; the expansion is shown on an `alias:` line (an `alias` key with
 --json). REFUSED shows only the refusals decided from the command line, the
 configuration and gh's aliases: a watch without GH_PACED_ALLOW_WATCH=1, an
-unreadable or too-short --interval on a watch, an alias gh-paced cannot
+unreadable or too-short --interval on a watch, a limit that can't be
+priced on a read or search, an alias gh-paced cannot
 resolve, a gh api endpoint that needs admin rights, a shared-state auth or
 identity config command (`config get oauth_token` included), a flag
 gh-paced doesn't recognise before the command is complete, cobra's
@@ -582,9 +607,17 @@ fn load_config(admin_allow_file: Option<&str>) -> Result<Config, (i32, String)> 
 }
 
 /// The state directory, with the same non-UTF-8 rule: a broken value
-/// mustn't quietly move a call to the default budgets.
+/// mustn't quietly move a call to the default budgets. That covers the
+/// XDG home the default is built from, not just the explicit variable,
+/// since a non-UTF-8 `XDG_STATE_HOME` read as unset here and the call
+/// ran against the budgets under `HOME` nobody chose. A variable the
+/// resolution won't consult doesn't refuse the call, so an explicit
+/// state directory still answers with a broken XDG home beside it.
 fn checked_state_dir() -> Result<PathBuf, String> {
-    env_text("GH_PACED_STATE_DIR").map_err(|(_, e)| e)?;
+    let explicit = env_text("GH_PACED_STATE_DIR").map_err(|(_, e)| e)?;
+    if explicit.is_none_or(|v| v.is_empty()) {
+        env_text("XDG_STATE_HOME").map_err(|(_, e)| e)?;
+    }
     state::state_dir(&env_var)
 }
 
@@ -1008,10 +1041,9 @@ fn run_drain(args: &[String]) -> i32 {
             Some((p, e)) => (Some(p.as_path()), *e),
             None => (None, false),
         };
-        if let (Ok((cfg, _)), Ok(dir)) = (
-            Config::load(path, explicit, &env_var),
-            state::state_dir(&env_var),
-        ) {
+        if let (Ok((cfg, _)), Ok(dir)) =
+            (Config::load(path, explicit, &env_var), checked_state_dir())
+        {
             let paths = Paths::new(dir, account);
             let (account, command) = (account.clone(), command.clone());
             hook = Some(crate::runner::PushbackHook(std::sync::Arc::new(

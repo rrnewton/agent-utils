@@ -5,11 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.5.0] - 2026-12-23
+
+### Changed
+
+- Breaking, as a minor below 1.0: the shared resolver makes the same two judgments in both editions that gh-paced already made. A trailing colon goes only when it's an empty port, so `x.example:8443:` is invalid here rather than coming back unnormalized, and a configured `$GH_PACED_REAL_GH` meets the don't-wrap judgment a `PATH` candidate gets: a hardlink to gh-paced, or a script that might wrap it, refuses by name instead of being skipped for another file, because somebody named that one outright. A file that isn't there stands as spelled, so gh-paced's own missing-gh refusal still answers. Those refusals reach the command line as exit 2, where a consumer that collapses a failed metadata fetch isn't told them apart from any other fetch failure. The gh-paced guide's inventory names Python's `GhApiTransport(gh=...)` beside the explicit transport now, since that seam chooses a command instead of the resolver's choice while keeping the github.com pin in the line (#3381 gh-identity).
+
 ## [0.4.0] - 2026-12-23
 
 ### Changed
 
-- Breaking, as a minor below 1.0: a hermetic delta review of 0.3.0 found the resolver's neighbouring readers and the edition divergences beside them still open, in both editions. Rust's `argv` holds OS strings, because a judged candidate under a non-UTF-8 directory used to come back through a lossy display conversion as a replacement-character decoy. An invalid host such as `.`, `:443` or `github.com:443:443` refuses where it's read instead of normalizing into github.com, Rust stops dropping a non-UTF-8 account or host with `.ok()`, the don't-wrap scan reads a whole readable script, a hardlink counts as the file it is, and no candidate at all refuses rather than returning a bare `gh` that a spawn would read as `./gh`. The editions agree on ASCII trimming and case folding, `$AGENT_UTILS_GH` splitting, script lines and `env` options, and who can execute a candidate, and a copied Rust binary no longer prefers a surviving build checkout. The guide also names the explicit transport as a seam the resolver never sees (#3381 gh-identity).
+- Breaking, as a minor below 1.0: a hermetic delta review of 0.3.0 found the resolver's neighbouring readers and the edition divergences beside them still open, in both editions. Rust's `argv` holds OS strings, because a judged candidate under a non-UTF-8 directory used to come back through a lossy display conversion as a replacement-character decoy. An invalid host such as `.`, `:443` or `github.com:443:443` refuses where it's read instead of normalizing into github.com, Rust stops dropping a non-UTF-8 account or host with `.ok()`, the don't-wrap scan reads a whole readable script, a hardlink counts as the file it is, and no candidate at all refuses rather than returning a bare `gh` that a spawn would read as `./gh`. The editions agree on ASCII trimming and case folding, `$AGENT_UTILS_GH` splitting, script lines and `env` options, and who can execute a candidate, and a copied Rust binary no longer prefers a surviving build checkout. The resolver loosened beside those refusals, admitting an exec past 64 KiB, a line continuation, `env -u` and `exec -a`, and its refusals reach the command line as exit 2, where a consumer that collapses a failed metadata fetch isn't told them apart from any other fetch failure. The guide also names the explicit transport as a seam the resolver never sees (#3381 gh-identity).
 
 ## [0.3.0] - 2026-12-23
 

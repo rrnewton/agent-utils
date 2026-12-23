@@ -184,11 +184,25 @@ pub fn run_guard(args: &[String], env: &dyn Fn(&str) -> Option<String>, cfg: &Co
         );
         return crate::cli::EXIT_CONFIG;
     }
-    match Command::new(&words[0])
-        .args(&words[1..])
-        .args(files)
-        .status()
-    {
+    let mut editor = Command::new(&words[0]);
+    // The editor is a spawn like any other, and it inherits gh's
+    // environment, proved token included, unless the guard says
+    // otherwise. It needs no GitHub credential to edit a file, and a
+    // per-call TLS or transport variable has no more business here
+    // than in gh itself. The settled identity names stay, since
+    // gh-paced already rewrote them for gh.
+    for name in crate::identity::TOKEN_VARIABLES {
+        editor.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(crate::identity::per_call_child_variable)
+        {
+            editor.env_remove(&name);
+        }
+    }
+    match editor.args(&words[1..]).args(files).status() {
         Err(e) => {
             eprintln!("GH-PACED ERROR cannot run the editor {:?}: {e}", words[0]);
             return crate::wrapper::EXIT_NO_GH;

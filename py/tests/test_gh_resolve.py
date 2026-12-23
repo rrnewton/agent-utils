@@ -17,7 +17,13 @@ import sys
 
 import pytest
 
-from wrkviz.gh_resolve import GhCommand, GhResolveError, normalize_hostname, resolve_gh
+from wrkviz.gh_resolve import (
+    GhCommand,
+    GhResolveError,
+    normalize_hostname,
+    program_on_path,
+    resolve_gh,
+)
 
 
 def _program(path: Path, body: str) -> Path:
@@ -723,6 +729,8 @@ _INVALID_HOSTS = [
     "github.com..",
     "github.com::",
     "github.com:443.",
+    "x.example:8443:",
+    "github.com:443:",
     "-tenant.ghe.com",
     "tenant-.ghe.com",
     "tenant..ghe.com",
@@ -1036,9 +1044,11 @@ def test_the_copy_paste_wrappers_declare_the_contract_and_run(tmp_path: Path) ->
         "'env': {k: os.environ.get(k) for k in "
         "('GH_PACED_ACCOUNT', 'GH_HOST', 'GH_TEAM_HOST', 'GH_TOKEN', 'GH_PATH')}}))\n",
     )
-    wrapper = _script(
-        tmp_path / "bin" / "gh", scripts[0].replace("/opt/tools/bin/gh-paced", str(paced))
+    fake_real = _program(tmp_path / "real-gh", "")
+    script = scripts[0].replace("/opt/tools/bin/gh-paced", str(paced)).replace(
+        "real_gh=/usr/bin/gh", f"real_gh={fake_real}"
     )
+    wrapper = _script(tmp_path / "bin" / "gh", script)
     assert _declared_wrapper(wrapper)
     subprocess.run(
         [str(wrapper), "pr", "list"],
@@ -1049,7 +1059,7 @@ def test_the_copy_paste_wrappers_declare_the_contract_and_run(tmp_path: Path) ->
     seen = json.loads(record.read_text())
     assert seen["argv"] == [
         "--account", "example-user", "--hostname", "tenant.ghe.com",
-        "--real-gh", "/usr/bin/gh", "--", "pr", "list",
+        "--real-gh", str(fake_real), "--", "pr", "list",
     ]
     assert seen["env"].pop("GH_PATH") == str(wrapper.resolve())
     assert seen["env"] == _IDENTITY
@@ -1082,6 +1092,7 @@ def test_the_copy_paste_wrappers_declare_the_contract_and_run(tmp_path: Path) ->
         {"GH_HOST": "tenant.ghe.com", "GH_TEAM_HOST": "."},
         {"GH_HOST": "github.com:443:443"},
         {"GH_HOST": "tenant:443."},
+        {"GH_HOST": "x.example:8443:"},
         {"GH_HOST": "\xa0tenant.ghe.com"},
         {"GH_HOST": "\x1ctenant.ghe.com"},
     ):
@@ -1104,18 +1115,33 @@ def test_the_copy_paste_wrappers_declare_the_contract_and_run(tmp_path: Path) ->
              "PATH": os.pathsep.join([str(wrapper.parent), "/usr/bin", "/bin"])},
     )
     assert json.loads(record.read_text())["env"]["GH_PATH"] == str(wrapper.resolve())
-    # A missing readlink fails closed instead of pinning GH_PATH to "",
-    # which `export` used to mask.
+    # Readlink comes from an absolute path, so a ./readlink behind an
+    # empty PATH entry can't pin GH_PATH, and no PATH at all still works.
     record.unlink()
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    refused = subprocess.run(
-        [str(wrapper), "pr", "list"],
-        env={"GH_PACED_ACCOUNT": "example-user", "PATH": str(empty)},
-        capture_output=True, text=True,
+    planted = work / "readlink-ran"
+    _program(work / "readlink", f"open({str(planted)!r}, 'w').write('ran')\nprint('/elsewhere/gh')\n")
+    subprocess.run(
+        [str(wrapper), "pr", "list"], check=True, cwd=work,
+        env={"GH_PACED_ACCOUNT": "example-user", "PATH": ":/bin"},
     )
-    assert refused.returncode == 78
-    assert "readlink" in refused.stderr
+    assert not planted.exists()
+    assert json.loads(record.read_text())["env"]["GH_PATH"] == str(wrapper.resolve())
+    record.unlink()
+    # A directory passes -x, and the real gh wasn't checked at all:
+    # both seats want regular files now.
+    for seat in ("paced", "real"):
+        directory = tmp_path / f"dir-{seat}"
+        directory.mkdir()
+        text = script.replace(str(paced), str(directory)) if seat == "paced" else script.replace(
+            str(fake_real), str(directory)
+        )
+        dir_wrapper = _script(tmp_path / f"dir-wrapper-{seat}" / "gh", text)
+        refused = subprocess.run(
+            [str(dir_wrapper), "pr", "list"],
+            env={"GH_PACED_ACCOUNT": "example-user"},
+            capture_output=True, text=True,
+        )
+        assert refused.returncode == 127, (seat, refused.stderr)
     assert not record.exists()
     # A relative pacer and a hardlink to the wrapper refuse too.
     relative = _script(
@@ -1169,3 +1195,36 @@ def test_the_copy_paste_wrappers_declare_the_contract_and_run(tmp_path: Path) ->
     )
     assert refused.returncode == 78 and "recurse" in refused.stderr
     assert not record.exists()
+
+
+def test_a_bare_program_never_resolves_through_an_empty_path_entry(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    _program(work / "git", "")
+    _program(work / "gh", "")
+    tools = tmp_path / "tools"
+    git = _program(tools / "git", "")
+    for path in ("", ":", "::"):
+        with pytest.raises(GhResolveError, match="nonempty PATH"):
+            program_on_path("git", {"PATH": path})
+    # The empty entry is skipped, not read as the working directory,
+    # and a name with a slash stands as spelled.
+    assert program_on_path("git", {"PATH": f":{tools}"}) == str(git.resolve())
+    assert program_on_path("./git", {"PATH": ""}) == "./git"
+    assert program_on_path("/opt/tools/git", {"PATH": ""}) == "/opt/tools/git"
+
+
+def test_a_configured_real_gh_meets_the_path_judgement(tmp_path: Path) -> None:
+    paced = _program(tmp_path / "paced" / "gh-paced", "")
+    env = _env(tmp_path / "paced", GH_PACED_ACCOUNT="example-user")
+    hardlink = tmp_path / "hardlinked-gh"
+    os.link(paced, hardlink)
+    wrapper = _script(tmp_path / "wrapper-gh", "#!/bin/bash\nexec gh-paced --account someone -- \"$@\"\n")
+    for configured in (hardlink, wrapper):
+        with pytest.raises(GhResolveError, match="GH_PACED_REAL_GH"):
+            resolve_gh({**env, "GH_PACED_REAL_GH": str(configured)}, use_source_root=False)
+    # A clean configured file and a missing one both stand as spelled,
+    # so gh-paced's own missing-gh refusal still answers for the latter.
+    real = _real_gh(tmp_path / "real")
+    for configured in (str(real), str(tmp_path / "no-such-gh")):
+        command = resolve_gh({**env, "GH_PACED_REAL_GH": configured}, use_source_root=False)
+        assert command.argv[-3:] == ["--real-gh", configured, "--"]

@@ -381,7 +381,10 @@ pub fn extract_fields(a: &ApiArgs) -> FieldSet {
         }
         fields.push(key.to_string());
     }
-    if let Some(input) = &a.input {
+    // Every `--input`, not the last one the parser happened to keep: a file standing
+    // after another one can't vouch for its fields, and stdin anywhere on the line
+    // makes the body uninspectable.
+    for input in a.all_inputs() {
         if input == "-" {
             return FieldSet::Unknown("the request body is on stdin (--input -)".to_string());
         }
@@ -818,5 +821,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.fields, ["<field>"]);
+    }
+
+    /// Every `--input` on the line sends fields a restricted entry has to answer for.
+    /// Keeping only the last file let a second one vouch for the first, in either order.
+    #[test]
+    fn every_input_file_counts_toward_the_fields() {
+        let dir = std::env::temp_dir().join(format!("gh-paced-allow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = dir.join("named.json");
+        std::fs::write(&named, r#"{"default_branch": "main"}"#).unwrap();
+        let extra = dir.join("extra.json");
+        std::fs::write(&extra, r#"{"description": "x"}"#).unwrap();
+        let parse = |args: &[&str]| {
+            crate::classify::parse_api(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        };
+        let named = named.display().to_string();
+        let extra = extra.display().to_string();
+        for args in [
+            vec![
+                "-X",
+                "PATCH",
+                "repos/o/r",
+                "--input",
+                &extra,
+                "--input",
+                &named,
+            ],
+            vec![
+                "-X",
+                "PATCH",
+                "repos/o/r",
+                "--input",
+                &named,
+                "--input",
+                &extra,
+            ],
+        ] {
+            let a = parse(&args);
+            let FieldSet::Known(fields) = extract_fields(&a) else {
+                panic!("both files are readable: {args:?}");
+            };
+            assert!(fields.contains(&"description".to_string()), "{fields:?}");
+            assert!(fields.contains(&"default_branch".to_string()), "{fields:?}");
+            let es = entries("PATCH repos/o/r fields=default_branch\n");
+            assert!(
+                check(&es, None, "PATCH", "repos/o/r", &extract_fields(&a)).is_err(),
+                "{args:?}"
+            );
+        }
+        // Stdin or an unreadable file anywhere on the line makes the body uninspectable,
+        // whatever stands after it.
+        for args in [
+            vec!["repos/o/r", "--input", "-", "--input", &named],
+            vec!["repos/o/r", "--input", &named, "--input", "-"],
+            vec!["repos/o/r", "--input", "missing.json", "--input", &named],
+        ] {
+            assert!(
+                matches!(extract_fields(&parse(&args)), FieldSet::Unknown(_)),
+                "{args:?}"
+            );
+        }
+        // One readable file, repeated, is still just its fields.
+        let a = parse(&["repos/o/r", "--input", &named, "--input", &named]);
+        assert_eq!(
+            extract_fields(&a).sorted_unique(),
+            Some(vec!["default_branch".to_string()])
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

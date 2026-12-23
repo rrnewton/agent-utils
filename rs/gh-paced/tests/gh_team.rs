@@ -359,6 +359,8 @@ fn an_invalid_host_refuses_in_both_orders_and_under_any_locale() {
         "github.com..",
         "github.com::",
         "github.com:443.",
+        "x.example:8443:",
+        "github.com:443:",
         "-tenant.ghe.com",
         "tenant-.ghe.com",
         "tenant..ghe.com",
@@ -489,17 +491,9 @@ fn judged_is_executed_for_programs_hardlinks_and_gh_path() {
             stderr(&output)
         );
     }
-    // A missing readlink fails closed instead of pinning GH_PATH to "".
-    let tools = team.dir.join("tools");
-    std::fs::create_dir_all(&tools).unwrap();
-    symlink("/bin/bash", tools.join("bash")).unwrap();
-    let output = team.run(
-        &["pr", "list"],
-        &[account, ("PATH", tools.to_str().unwrap())],
-    );
-    assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
-    assert!(stderr(&output).contains("readlink"), "{}", stderr(&output));
     assert_eq!(team.log(), "", "something ran in a refusing case");
+    // Readlink no longer comes from PATH at all (the empty-entry test
+    // below plants one), so a PATH without it isn't a refusal any more.
 
     // `bash gh` through PATH leaves $0 as the bare name, so GH_PATH comes
     // from BASH_SOURCE and names the wrapper, not $PWD/gh.
@@ -512,6 +506,43 @@ fn judged_is_executed_for_programs_hardlinks_and_gh_path() {
         Some(&empty),
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        team.log()
+            .contains(&format!("gh_path={}", wrapper.display())),
+        "{}",
+        team.log()
+    );
+}
+
+#[test]
+fn an_empty_path_entry_cant_supply_readlink() {
+    // Readlink comes from an absolute path, so a ./readlink behind an
+    // empty entry can't pin GH_PATH wherever it likes.
+    let team = Team::new("readlink");
+    let work = team.dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let planted = work.join("readlink");
+    std::fs::write(
+        &planted,
+        format!(
+            "#!/bin/bash\necho ran >> {}\necho /elsewhere/gh\n",
+            work.join("readlink-ran").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = team.run_program(
+        &team.dir.join("bin/gh"),
+        &["pr", "view", "5"],
+        &[
+            ("GH_PACED_ACCOUNT", "team-account"),
+            ("PATH", ":/usr/bin:/bin"),
+        ],
+        Some(&work),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(!work.join("readlink-ran").exists());
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("gh-team");
     assert!(
         team.log()
             .contains(&format!("gh_path={}", wrapper.display())),

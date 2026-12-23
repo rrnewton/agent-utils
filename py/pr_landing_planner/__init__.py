@@ -80,7 +80,7 @@ from pr_landing_planner.priority import (
     make_priority_provider,
 )
 
-__version__: str = "0.4.0"
+__version__: str = "0.5.0"
 
 __all__ = [
     "__version__",

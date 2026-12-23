@@ -149,8 +149,11 @@ standing before the command words left no command to judge, cobra's
 an ordinary write with its stdin unread, and a quoted comma-separated
 relationship value hid a tenant behind a quote character, so those refuse or
 get read the way gh reads them. The host families didn't match gh's reading
-either, since stripping a port handed whole configured hosts the fake
-placeholder: any normalized host still carrying a port is Enterprise first, then
+either, since the old table handed the fake placeholder to `github.com`,
+`github.localhost` and `*.ghe.com` carrying any valid port, `:443` and `:0443`
+included, beside unported `*.github.com` and `*.github.localhost`, while other
+ported hosts such as `tenant.example:8443` and `api.github.com:8443` were
+already correct: any normalized host still carrying a port is Enterprise first, then
 `github.com`, any `*.github.com`, `github.localhost`, any
 `*.github.localhost` and any `*.ghe.com` read `GH_TOKEN`. Local calls drop
 the caller's tokens now, the proof's timeout bounds its descendants, empty
@@ -468,6 +471,108 @@ authority, an unknown scheme, `--is-alphanumeric`, userinfo it might retain, or
 a front end a percent-encoded, upper-case or suffixed endpoint therefore stays
 unconfirmed, and the wrapper judges or admits each one in the direction that
 doesn't lean on gh rejecting it.
+
+A CHANGES review of 0.5.0 found its core proof, endpoint canonicalization,
+host rule and Python/Rust resolver agreement holding up remarkably well, and the
+classes around them still unfinished. The sharpest finding was pricing: the
+classifier asked whether any endpoint was GraphQL before it looked at method or
+search, so a benign query beside a DELETE repriced the call as READ in either
+order, search beside a query lost its bucket, and a paginated DELETE fit the
+default read burst. Beside that sat api fields bypassing the credential check
+entirely, `config --host` judged nowhere, a credential-request reader that knew
+four exact keys and skipped `store` and `erase`, two audit leaks, a plainly
+shaped bare password, replay tests still measuring a hot machine in one-second
+units, and an inventory whose configurable-command class named three seams. One
+disclosure belongs with it, as the review put it up front: a resolver probe
+accidentally reached the system `gh` once, through the default `PATH` under a
+fake `HOME`, where it printed only a login prompt, and no finding depends on it.
+
+Pricing now answers by reading. Each method meets each endpoint on its own,
+with pagination already inside that reading's cost, and the call takes the
+tightest bucket (WRITE over SEARCH over READ) beside the largest cost. The
+maxima are separate because the readings are alternatives for the one call gh
+makes: picking one whole could hide a 10-token search behind a 1-token write,
+while summing them prices several calls. Only GET and POST read GraphQL, a bare
+`search` is SEARCH, `GET rate_limit` is free only as the whole line, and the
+shown call is the winning reading. Every priced flag counts — each method,
+`--input`, limit and interval — and pagination or a watch is on when any
+occurrence is on. We wrote the script cost down rather than smoothing it over,
+since `--paginate --paginate=false` costs 10 and a wrapper that means to
+override its caller now drops the caller's flag; `--include` keeps pflag's last
+occurrence, because it describes output. One limit reader serves every read and
+search except `auth status`, `browse`, `credits` and `gh status` included, and
+a limit nobody can price refuses at an unbounded cost beside a valid one too.
+The admin check judges every reading, so a hooks `GET` entry doesn't cover a
+`DELETE` beside it, every `--input` contributes its fields, a branch rename is a
+POST alone, and every write on `repos/o/r` is its settings. The tree also lost a
+command it had invented, since gh's reference has no `repo deploy-key view`, and
+gained `release verify-asset` as a read.
+
+Credentials answer by meaning wherever they stand. A key's components decide,
+so `privatekey`, `passphrase`, `clientsecretstring` and `masterkeymaterial`
+fail closed without being enumerated, while `author`, `monkey`, `sort_key` and
+`public_key` run; parameters get scanned at every `=` and `:` once escapes come
+off to a fixed point, and nesting past 32 rounds refuses rather than being read
+half-decoded. Api fields in every spelling, nested keys, whole credential
+values, JSON bodies and every `--input` get judged, headers by name components
+and value shape together, and prose inside a body string stays prose. The costs
+are real and the guides name them: a token can't travel as data, so checking or
+revoking one and setting a webhook's secret happen by hand, `token_type` beside
+a token refuses, an `--input` past 1 MiB refuses with large binary uploads, and
+storing a password through git can't run through the pacer, because credential
+`get`, `store` and `erase` now read the whole request and replay only a clean
+one byte for byte. `--host`, `--hostname` and config's `-h` name only the settled
+host, an unknown endpoint scheme refuses however few separators it carries, a
+clone flag's URL value is a target while its branch or filter answers only for a
+credential, and `--json=…` or an encoded `%40` doesn't leak into the audit.
+Free-text labels, templates and bodies still aren't judged beyond redaction.
+
+Every spawn drops TLS weakening, JVM and Node options, netrc files and GitHub
+token aliases by meaning, with no generic `*_TOKEN` sweep because that would
+take `SSH_AUTH_SOCK` and the session bus. The drainer sees the settled identity
+and the editor loses the proved token. `x.example:8443:` is invalid everywhere
+now, since a trailing colon goes only when it's an empty port; the resolver,
+both planners and the wrappers resolve bare names from nonempty `PATH` entries,
+although other tools still spawn bare names in places, so the guide scopes that
+claim rather than making it tree-wide. Printed wrappers want regular files, a
+configured `$GH_PACED_REAL_GH` that hardlinks gh-paced refuses by name, and a
+non-UTF-8 `$XDG_STATE_HOME` refuses when the default state directory is built
+from it. The inventory names herdr-run's default `gh` allowlist, Python
+wrkviz's `GhApiTransport(gh=...)`, the planner's `--net-wrapper` in both
+editions and the configurable seams by tool. That list replaces the three-seam
+version above, and the design note no longer credits these rounds with a real-gh
+check they never ran. The guides also say that `HOME` and the XDG directories are
+per-invocation variables beside `GH_CONFIG_DIR`, since "apart from
+`GH_CONFIG_DIR`, a caller can't smuggle config in for one invocation" wasn't
+true.
+
+The tests stopped timing the host. Replay runs under a scripted clock, a lock
+holder stays until the test releases it, and refusals are checked by the wait the
+code computed and the lock loop by its monotonic readings, with no `SLACK` or
+elapsed window left; capture splits spawn from collection, so a deadline starts
+after the descendant under test exists, and the cli tests check computed waits.
+That replaces the outcome-not-timing claim above, which one-second slack units
+had made false when it was written.
+
+This round takes gh-paced 0.6.0, wrkviz 0.5.0, dagrun 0.28.0 and the planner
+0.5.0. Earlier entries keep only the corrections of claims that were already
+false when they were written, and this time that audit went wider: autolink and
+deploy-key lists were always READ and only gained `-L`, while `skill list` and
+`codespace logs` really moved and had been omitted; the 0.3.0 port bug now names
+exactly which hosts met the placeholder, `:443` and `:0443` included, rather
+than claiming every ported host did; and the 0.5.0 exit sentence covers the 64s
+that went away, 65 and 75 in both directions, 127, nothing at 70, resolver
+loosening, and the other tools' exit 2 beside dagrun's unmoved run exit. The new
+round's exits moved both ways again, with `release verify-asset` leaving the
+content guard for READ beside the new refusals.
+
+Verification is hermetic and focused, against recorder fakes with synthetic
+values and no gh on `PATH`. The final run passed 201 gh-paced library tests, 124
+cli, 9 conformance, 10 gh-team and 32 replay, beside the Rust planner's 68,
+wrkviz's 45 and 154 Python tests under a hostile ambient account, with clippy,
+formatting, strict mypy, the embedded guides and the version checker clean. Full
+validate and the farm haven't run and the host wasn't hot, so this says nothing
+yet about a hot host or about what only the real CLI could confirm.
 
 ## Terms
 

@@ -12,7 +12,7 @@ The order, first match wins:
    module runs from (``target/release/gh-paced`` or
    ``target/<host>/release/gh-paced`` in its build tree), then a ``gh-paced``
    in a nonempty ``PATH`` entry. It wraps the real ``gh``:
-   ``GH_PACED_REAL_GH`` when set, else the first ``gh`` in a nonempty ``PATH``
+   ``GH_PACED_REAL_GH`` when set (judged the same way, and refused by name when it might wrap gh-paced), else the first ``gh`` in a nonempty ``PATH``
    entry that might not itself wrap gh-paced (any readable script naming
    gh-paced anywhere in it is skipped here, marker or not, as is a hardlink
    to gh-paced, because pacing a wrapper again proves one account outside
@@ -246,7 +246,11 @@ def _valid_hostname(host: str) -> bool:
     """
 
     host = _trim(host)
-    if host.endswith(":"):
+    # Only an empty port: `x.example:8443:` keeps its second colon and
+    # stays invalid, as gh-paced reads it. Stripping one colon blindly
+    # made that spelling valid here, unnormalized in the resolvers and
+    # normalized in bash, which is three answers to one question.
+    if host.endswith(":") and ":" not in host[:-1]:
         host = host[:-1]
     name, separator, port = host.rpartition(":")
     if not separator or not port or not all("0" <= c <= "9" for c in port):
@@ -674,9 +678,49 @@ def _same_file(left: Path, right: Path) -> bool:
     return (one.st_dev, one.st_ino) == (other.st_dev, other.st_ino)
 
 
+def program_on_path(program: str, env: Mapping[str, str] | None = None) -> str:
+    """*program* as a file to execute, never through an empty ``PATH`` entry.
+
+    A name carrying a slash stands as spelled, since a spawn doesn't
+    search for it. A bare name resolves to the canonical first
+    executable in a nonempty entry, and a name no nonempty entry holds
+    refuses: handing the bare name to a spawn would let an empty entry
+    (or an unset ``PATH``'s system default) run the working
+    directory's file, which is how a planner ran ``./gh`` and ``./git``
+    while the resolver beside it refused to. Callers that spawn ``gh``,
+    ``git`` or a shell next to this resolver use the same reading.
+    """
+
+    if "/" in program:
+        return program
+    environment = os.environ if env is None else env
+    resolved = _on_path(program, environment)
+    if resolved is None:
+        raise GhResolveError(
+            f"{program} isn't in a nonempty PATH entry, so nothing here can name the "
+            f"file to run; install it or put its directory on PATH. The bare name "
+            f"isn't spawned instead, because an empty PATH entry would run the "
+            f"working directory's ./{program}"
+        )
+    return str(resolved)
+
+
 def _real_gh(env: Mapping[str, str], paced: Path) -> str | None:
     configured = _trim(env.get(REAL_GH_VARIABLE, ""))
     if configured:
+        # A configured file meets the same judgement a PATH candidate
+        # does. A hardlink to gh-paced, or a script that might wrap it,
+        # refuses by name rather than being skipped, because somebody
+        # named this one outright; a file that isn't there stands as
+        # spelled, so gh-paced's own missing-gh refusal still answers.
+        judged = _canonical(Path(configured))
+        if judged is not None and (_same_file(judged, paced) or _might_wrap_gh_paced(judged)):
+            raise GhResolveError(
+                f"{REAL_GH_VARIABLE} names gh-paced itself or a script that might wrap "
+                "it (a hardlink counts, since identity is device and inode), and "
+                "pacing a wrapper again proves one account outside while the inner "
+                "one proves another; point it at the real GitHub CLI or unset it"
+            )
         return configured
     for directory in env.get("PATH", "").split(os.pathsep):
         if not directory:
@@ -788,6 +832,7 @@ __all__ = [
     "TEAM_HOST_VARIABLE",
     "WRAPPER_MARKER",
     "normalize_hostname",
+    "program_on_path",
     "resolve_gh",
     "source_root",
 ]

@@ -1201,6 +1201,59 @@ fn short_group_value(group: &str, target: char) -> GroupValue<'_> {
     GroupValue::Absent
 }
 
+/// Every occurrence of a flag that sets a price, as its value or `None` when the flag
+/// ends the line and no value stands there.
+///
+/// [`flag_values`] answers which values a line names, which is the right question for a
+/// repository and the wrong one for a cost: `pr list -L` named no value at all, so the
+/// scan dropped the flag whole and the list cost one token, and `-L= 100` read as a
+/// limit of 100 although the `=` had already given the flag an empty value. A priced
+/// flag therefore keeps its occurrence whatever stands there — missing, empty, or a
+/// word the superset scan may have taken from another flag's value — and the caller
+/// that can't price one of them refuses rather than guessing which reading gh took.
+/// The scan itself is the same superset, for the same reason.
+fn priced_flag_values<'a>(
+    rest: &'a [String],
+    short: Option<char>,
+    long: &str,
+) -> Vec<Option<&'a str>> {
+    let long_eq = format!("{long}=");
+    let mut out = Vec::new();
+    for (i, t) in rest.iter().enumerate() {
+        let t = t.as_str();
+        if t == long {
+            out.push(rest.get(i + 1).map(String::as_str));
+            continue;
+        }
+        if let Some(v) = t.strip_prefix(long_eq.as_str()) {
+            out.push(Some(v));
+            continue;
+        }
+        let (Some(target), Some(group)) = (short, t.strip_prefix('-')) else {
+            continue;
+        };
+        if group.is_empty() || group.starts_with('-') {
+            continue;
+        }
+        for (idx, ch) in group.char_indices() {
+            if ch == target {
+                let after = &group[idx + ch.len_utf8()..];
+                out.push(match after.strip_prefix('=') {
+                    // An `=` gives the flag the rest of the token, empty included.
+                    Some(v) => Some(v),
+                    None if after.is_empty() => rest.get(i + 1).map(String::as_str),
+                    None => Some(after),
+                });
+                break;
+            }
+            if ch == '=' || ch == 'R' {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// One flag of a command whose flags gh-paced knows outright.
 struct FlagSpec {
     long: &'static str,
@@ -1536,30 +1589,23 @@ fn config_identity_refusal(rest: &[String], verb: &str) -> Option<String> {
     None
 }
 
-/// Whether a boolean long flag (`--watch`, `--watch=false`) may be on, as gh would read it: the
-/// last occurrence wins. A value gh cannot parse as a boolean counts as on (gh exits with an
-/// error, so charging for it costs nothing real).
+/// Whether a boolean long flag that sets a price (`--watch`, `--watch=false`) is on in
+/// any occurrence. A single false is off, and a value gh cannot parse as a boolean counts
+/// as on.
 ///
-/// Each `--` is either the end of the flags or the value of the flag before it, and gh-paced
-/// does not know which flags take a value. So the flag counts as on when it is on just before
-/// any `--` (that `--` ended the flags) or at the end (every `--` was a value).
+/// The priced flags all answer alike here. pflag lets the last occurrence win, and the
+/// limit and interval readers never depended on that habit; a watch or a pagination that
+/// a later false could unprice was the same bargain taken the other way, on a scan that
+/// can't tell a flag from another flag's value in the first place. For that reason a `--`
+/// doesn't stop the scan either, since only a `--` no flag took as its value ends the
+/// flags, and reading past one can only add an occurrence.
 fn bool_flag_set(rest: &[String], long: &str) -> bool {
     let long_eq = format!("{long}=");
-    let mut on = false;
-    for t in rest {
-        if t == "--" {
-            if on {
-                return true;
-            }
-            continue;
-        }
-        if t == long {
-            on = true;
-        } else if let Some(v) = t.strip_prefix(long_eq.as_str()) {
-            on = crate::guard::parse_go_bool(v) != Some(false);
-        }
-    }
-    on
+    rest.iter().any(|t| {
+        t == long
+            || t.strip_prefix(long_eq.as_str())
+                .is_some_and(|v| crate::guard::parse_go_bool(v) != Some(false))
+    })
 }
 
 /// Parse an integer flag value the way pflag does (Go's `strconv.ParseInt(s, 0, 64)`): an
@@ -1905,8 +1951,11 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
     if family == "api" {
         return classify_api(rest, cfg);
     }
+    // Every read and search goes through the one limit reader, these three included.
+    // Leaving them out priced a `-L` standing on them at nothing, which leaned on gh
+    // rejecting a flag its tables know by name.
     if family == "browse" {
-        return paced(
+        let mut c = paced(
             Class::Read,
             1,
             family,
@@ -1914,9 +1963,11 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
             "browse".into(),
             "opens a URL; may look up the repository",
         );
+        apply_limit_cost(&mut c, rest);
+        return c;
     }
     if family == "credits" {
-        return paced(
+        let mut c = paced(
             Class::Read,
             1,
             family,
@@ -1924,13 +1975,15 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
             "credits".into(),
             "reads the contributor list",
         );
+        apply_limit_cost(&mut c, rest);
+        return c;
     }
     if family == "status" {
         // Its searches are GraphQL `search` queries, which draw on the GraphQL points that READ
         // tracks (as `gh api graphql` and `pr list --search` do), not on the REST search limit;
         // its other requests are REST reads (notifications, events), more when there are many
         // notifications. Charged the whole default READ burst, the most one call may cost.
-        return paced(
+        let mut c = paced(
             Class::Read,
             STATUS_COST,
             family,
@@ -1938,6 +1991,8 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
             "status".into(),
             "gh status makes several GraphQL and REST read requests (charged the 10-token read burst)",
         );
+        apply_limit_cost(&mut c, rest);
+        return c;
     }
     let Some(raw_sub) = words.get(1).map(String::as_str) else {
         return fail_safe(
@@ -2119,7 +2174,10 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
     if family == "repo" && (sub == "autolink" || sub == "deploy-key") {
         let third = words.get(2).map(|w| normalize_sub(w)).unwrap_or("");
         let command = format!("{family} {sub} {third}").trim().to_string();
-        if matches!(third, "list" | "view") {
+        // Only an autolink views. The tree comes from gh's own reference and names no
+        // `deploy-key view`, so that word stays opaque in the walk above rather than
+        // becoming a read this branch invented for it.
+        if third == "list" || (sub == "autolink" && third == "view") {
             // The one read path that never priced `-L`, beside the
             // artifact list right above it that always did.
             let mut c = paced(Class::Read, 1, family, sub_owned, command, "lists or views");
@@ -2200,27 +2258,55 @@ fn fail_safe(family: &str, sub: Option<String>, command: String, why: &str) -> C
     )
 }
 
-/// `-L/--limit N` on a list or search: gh fetches up to 100 items per request.
+/// `-L/--limit N` on a read or search: gh fetches up to 100 items per request.
+///
+/// This is the one limit reader, and every read and search path calls it except
+/// `auth status`, whose exact parser refuses a `-L` outright. The largest positive
+/// occurrence sets the cost, values read as pflag reads them (`--limit=0x3e8` is 1000).
+/// An occurrence nobody can price refuses the line at an unbounded cost instead: zero,
+/// a negative number, a word, an empty value, a flag with no value at all, or a number
+/// too large to read. The old reader dropped those and charged one token, on the claim
+/// that gh rejects them before any request — a habit nobody here has confirmed on every
+/// list, and one command reading zero as "no limit" would page without bound for the
+/// price of a single read. A valid occurrence beside one doesn't vouch for it either,
+/// since the scan can't say which of them gh took, and the superset reading of a label
+/// spelled `-dL` refuses for the same reason a label spelled `-L50001` always cost 501:
+/// writing the text with `=` (`--label=-dL`) keeps it one word.
 fn apply_limit_cost(c: &mut Classification, rest: &[String]) {
-    // The largest of all `--limit` values, whichever occurrence gh honours.
-    // Values are read as pflag reads them (`--limit=0x3e8` is 1000). A value gh cannot parse, or
-    // a negative one, makes gh exit with an error before any request.
-    let largest = flag_values(rest, Some('L'), "--limit")
+    let values = priced_flag_values(rest, Some('L'), "--limit");
+    if values.is_empty() {
+        return;
+    }
+    let parsed: Vec<Option<i128>> = values.iter().map(|v| v.and_then(parse_go_int)).collect();
+    if parsed.iter().any(|n| !n.is_some_and(|n| n > 0)) {
+        c.cost = u32::MAX;
+        // The value itself stays out, as an interval's does: a refusal is audited, and
+        // a limit nobody can parse may be a credential somebody spelled there.
+        c.refusal = Some(format!(
+            "{} has a --limit that is not a positive whole number of items, so gh-paced \
+             can't bound the pages it may fetch; a zero or unreadable limit may mean no \
+             limit at all to gh, and gh-paced won't lean on gh rejecting it. Pass a \
+             positive `--limit`, and write a value that only looks like the flag with `=` \
+             (`--label=-dL`)",
+            c.command
+        ));
+        return;
+    }
+    let Some(n) = parsed
         .into_iter()
-        .filter_map(parse_go_int)
-        .filter(|&n| n > 0)
+        .flatten()
         .map(|n| u64::try_from(n).unwrap_or(u64::MAX))
-        .max();
-    if let Some(n) = largest {
-        let pages = n.div_ceil(100).max(1);
-        let pages = u32::try_from(pages).unwrap_or(u32::MAX);
-        if pages > c.cost {
-            c.warnings.push(format!(
-                "--limit {n} may fetch {pages} pages; charging {pages} {} tokens",
-                c.class.name()
-            ));
-            c.cost = pages;
-        }
+        .max()
+    else {
+        return;
+    };
+    let pages = u32::try_from(n.div_ceil(100).max(1)).unwrap_or(u32::MAX);
+    if pages > c.cost {
+        c.warnings.push(format!(
+            "--limit {n} may fetch {pages} pages; charging {pages} {} tokens",
+            c.class.name()
+        ));
+        c.cost = pages;
     }
 }
 
@@ -2245,6 +2331,11 @@ fn apply_limit_cost(c: &mut Classification, rest: &[String]) {
 /// `GH_PACED_ALLOW_WATCH=1` accepts the estimate. Polling with repeated plain calls instead
 /// (`gh pr checks`, `gh run view`) is paced call by call.
 fn apply_watch(c: &mut Classification, rest: &[String], cfg: &Config) {
+    // A line the limit reader already refused gets no deadline: its cost is unbounded,
+    // and a deadline worked out from that cost would be a number nothing could honour.
+    if c.refusal.is_some() {
+        return;
+    }
     let (is_watch, default_interval, startup, requests_per_poll) =
         match (c.family.as_str(), c.sub.as_deref()) {
             ("pr", Some("checks")) => (bool_flag_set(rest, "--watch"), 10.0, 2, 2),
@@ -2254,11 +2345,11 @@ fn apply_watch(c: &mut Classification, rest: &[String], cfg: &Config) {
     if !is_watch {
         return;
     }
-    // Every `--interval` value must be one gh sleeps for. gh honours the last occurrence, so a
-    // single non-positive or unreadable value anywhere is refused, and the smallest valid value
-    // sets the pace.
-    let values = flag_values(rest, Some('i'), "--interval");
-    if values.iter().any(|v| parse_interval(v).is_none()) {
+    // Every `--interval` occurrence must be one gh sleeps for, a flag with no value
+    // included, so a single non-positive or unreadable one anywhere is refused and the
+    // smallest valid value sets the pace.
+    let values = priced_flag_values(rest, Some('i'), "--interval");
+    if values.iter().any(|v| v.and_then(parse_interval).is_none()) {
         // The value itself stays out: a refusal is audited, and an
         // interval nobody can parse may be a credential somebody
         // spelled there.
@@ -2270,7 +2361,7 @@ fn apply_watch(c: &mut Classification, rest: &[String], cfg: &Config) {
     }
     let interval = values
         .iter()
-        .filter_map(|v| parse_interval(v))
+        .filter_map(|v| v.and_then(parse_interval))
         .reduce(f64::min)
         .unwrap_or(default_interval);
     c.cost = c.cost.max(cfg.watch_cost).max(startup + requests_per_poll);
@@ -2750,14 +2841,22 @@ pub(crate) fn canonical_endpoint_segments(endpoint: &str) -> Vec<String> {
 /// Parsed `gh api` arguments.
 #[derive(Debug, Default, Clone)]
 pub struct ApiArgs {
-    /// Explicit `-X/--method` value.
+    /// The last explicit `-X/--method` value, for a caller that wants the one pflag
+    /// would keep. Pricing and the admin check read [`ApiArgs::methods`] instead.
     pub method: Option<String>,
+    /// Every explicit `-X/--method` value, in its shown form and in order. A priced
+    /// flag takes its most conservative occurrence, as `--limit` does, so a `GET`
+    /// standing after a `DELETE` doesn't unprice the delete beside it.
+    pub methods: Vec<String>,
     /// `-f/--raw-field key=value` pairs, verbatim.
     pub raw_fields: Vec<String>,
     /// `-F/--field key=value` pairs, verbatim (`@file` and `@-` read a file or stdin).
     pub typed_fields: Vec<String>,
-    /// `--input FILE` (`-` = stdin).
+    /// The last `--input FILE` (`-` = stdin). Inspection reads [`ApiArgs::inputs`].
     pub input: Option<String>,
+    /// Every `--input` value, in order, for the same reason as the methods: a query
+    /// file standing after a mutation, or after stdin, can't vouch for the first one.
+    pub inputs: Vec<String>,
     /// Every `-H/--header` value, in order. The wrapper refuses a credential
     /// header outright, because gh lets one win over the environment.
     pub headers: Vec<String>,
@@ -2770,16 +2869,38 @@ pub struct ApiArgs {
     /// rewrite a same-host spelling without touching body text that
     /// merely looks like the flag.
     pub hostname_spans: Vec<(usize, usize, String)>,
-    /// `--paginate`, as gh resolves it (`--paginate=false` and a later false value turn it off).
+    /// `--paginate` on in any occurrence. A single `--paginate=false` is off, while a
+    /// later false doesn't unprice the pagination standing beside it, as with `--limit`.
     pub paginate: bool,
     /// `--slurp`, resolved the same way.
     pub slurp: bool,
-    /// `-i/--include`, resolved the same way (`-i=false` is off).
+    /// `-i/--include`, as gh resolves it (`-i=false` is off, and the last one wins):
+    /// it describes the output rather than pricing the call.
     pub include: bool,
-    /// Positional arguments; the first is the endpoint.
+    /// Positional arguments. Every one of them is an endpoint to the classifier.
     pub positionals: Vec<String>,
     /// First flag the parser did not recognise.
     pub unknown: Option<String>,
+}
+
+impl ApiArgs {
+    /// Every `--input` to inspect, a hand-built `input` included.
+    pub(crate) fn all_inputs(&self) -> Vec<&String> {
+        if self.inputs.is_empty() {
+            self.input.iter().collect()
+        } else {
+            self.inputs.iter().collect()
+        }
+    }
+
+    /// Every explicit method to price, a hand-built `method` included.
+    fn all_methods(&self) -> Vec<&String> {
+        if self.methods.is_empty() {
+            self.method.iter().collect()
+        } else {
+            self.methods.iter().collect()
+        }
+    }
 }
 
 const API_VALUE_SHORT: &[char] = &['X', 'H', 'f', 'F', 'q', 't', 'p'];
@@ -2842,10 +2963,16 @@ pub(crate) fn shown_method(value: &str) -> String {
 
 fn api_store(a: &mut ApiArgs, name: &str, value: String) {
     match name {
-        "X" | "method" => a.method = Some(shown_method(&value)),
+        "X" | "method" => {
+            a.method = Some(shown_method(&value));
+            a.methods.push(shown_method(&value));
+        }
         "f" | "raw-field" => a.raw_fields.push(value),
         "F" | "field" => a.typed_fields.push(value),
-        "input" => a.input = Some(value),
+        "input" => {
+            a.input = Some(value.clone());
+            a.inputs.push(value);
+        }
         "H" | "header" => a.headers.push(value),
         "hostname" => a.hostnames.push(value),
         _ => {}
@@ -2887,14 +3014,16 @@ pub fn parse_api(rest: &[String]) -> ApiArgs {
                 }
                 api_store(&mut a, name, value);
             } else if API_BOOL_LONG.contains(&name) {
-                // pflag: `--flag` is true, `--flag=VALUE` is VALUE, and the last one wins. A
-                // value gh cannot read as a boolean counts as true (gh rejects it anyway).
+                // pflag: `--flag` is true and `--flag=VALUE` is VALUE. A value gh cannot
+                // read as a boolean counts as true. Pagination prices the call, so any
+                // occurrence that's on keeps it on; `--include` only describes the output,
+                // and it keeps pflag's last occurrence.
                 let on = inline
                     .as_deref()
                     .is_none_or(|v| crate::guard::parse_go_bool(v) != Some(false));
                 match name {
-                    "paginate" => a.paginate = on,
-                    "slurp" => a.slurp = on,
+                    "paginate" => a.paginate |= on,
+                    "slurp" => a.slurp |= on,
                     "include" => a.include = on,
                     _ => {}
                 }
@@ -3011,15 +3140,25 @@ fn read_small(path: &str) -> Option<String> {
 ///
 /// - every `-f/-F query=...` value (a typed `@file` is read; `@-` is uninspectable);
 /// - a key such as `query[...]`, which gh nests into an object, is uninspectable;
-/// - `--input FILE` must be a JSON object with a string `query`; its raw text is also returned so
-///   the word `mutation` anywhere in it (a second operation, an escaped name) counts;
-/// - `--input -` is uninspectable.
+/// - every `--input FILE`, which must be a JSON object with a string `query`; its raw text
+///   is also returned so the word `mutation` anywhere in it (a second operation, an
+///   escaped name) counts. The parser once kept only the last file, so a query standing
+///   after a mutation or after stdin priced the whole call;
+/// - `--input -` is uninspectable, and so is an empty or blank query wherever it stands,
+///   since there's nothing in it to vouch for a read.
 fn graphql_documents(a: &ApiArgs) -> Option<Vec<String>> {
     let mut docs = Vec::new();
+    fn push_query(docs: &mut Vec<String>, query: String) -> Option<()> {
+        if query.trim().is_empty() {
+            return None;
+        }
+        docs.push(query);
+        Some(())
+    }
     for f in &a.raw_fields {
         let (key, value) = f.split_once('=').unwrap_or((f.as_str(), ""));
         if key == "query" {
-            docs.push(value.to_string());
+            push_query(&mut docs, value.to_string())?;
         } else if key.starts_with("query[") {
             return None;
         }
@@ -3029,21 +3168,21 @@ fn graphql_documents(a: &ApiArgs) -> Option<Vec<String>> {
         if key == "query" {
             match value.strip_prefix('@') {
                 Some("-") => return None,
-                Some(path) => docs.push(read_small(path)?),
-                None => docs.push(value.to_string()),
+                Some(path) => push_query(&mut docs, read_small(path)?)?,
+                None => push_query(&mut docs, value.to_string())?,
             }
         } else if key.starts_with("query[") {
             return None;
         }
     }
-    if let Some(input) = &a.input {
+    for input in a.all_inputs() {
         if input == "-" {
             return None;
         }
         let text = read_small(input)?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
         let query = value.as_object()?.get("query")?.as_str()?.to_string();
-        docs.push(query);
+        push_query(&mut docs, query)?;
         docs.push(text);
     }
     Some(docs)
@@ -3071,10 +3210,13 @@ fn is_graphql(endpoint: &str) -> bool {
 }
 
 /// True when `endpoint` is on the search API, in any spelling and
-/// behind any Enterprise prefix.
+/// behind any Enterprise prefix. A bare `search` counts too: nobody
+/// here has enumerated what the front end answers there, and the
+/// bucket GitHub limits hardest is the safe side of that doubt.
 fn is_search(endpoint: &str) -> bool {
-    let segments = canonical_endpoint_segments(endpoint);
-    segments.len() > 1 && segments[0] == "search"
+    canonical_endpoint_segments(endpoint)
+        .first()
+        .is_some_and(|s| s == "search")
 }
 
 /// True when `endpoint` is exactly the rate limit, in any spelling and
@@ -3083,43 +3225,148 @@ fn is_rate_limit(endpoint: &str) -> bool {
     canonical_endpoint_segments(endpoint) == ["rate_limit"]
 }
 
+/// What the GraphQL documents on one line add up to, every field and file counted.
+enum GraphqlBody {
+    /// At least one document, and none of them is a mutation.
+    Query,
+    /// A document contains a mutation.
+    Mutation,
+    /// No query stands on the line at all.
+    NoQuery,
+    /// Stdin, an unreadable file, a nested key or an empty query.
+    Uninspectable,
+}
+
+fn graphql_body(a: &ApiArgs) -> GraphqlBody {
+    match graphql_documents(a) {
+        Some(docs) if docs.is_empty() => GraphqlBody::NoQuery,
+        Some(docs) if docs.iter().all(|d| !contains_word(d, "mutation")) => GraphqlBody::Query,
+        Some(_) => GraphqlBody::Mutation,
+        None => GraphqlBody::Uninspectable,
+    }
+}
+
+/// One reading of a `gh api` line: a method on an endpoint, priced on its own.
+struct ApiReading<'a> {
+    method: &'a str,
+    /// The endpoint as spelled, or `None` when the line names none.
+    endpoint: Option<&'a String>,
+    class: Class,
+    cost: u32,
+    reason: String,
+}
+
+/// How tightly a bucket is limited, for comparing api readings.
+///
+/// WRITE outranks SEARCH, which outranks READ, because that's the order GitHub's own
+/// limits and the default budgets both take: content-generating requests are capped
+/// hardest, search has a separate and tighter limit than the core API, and an ordinary
+/// read draws on the widest one. An api reading produces only those three, since a local
+/// call and a git credential never come through here. Ranking the bucket rather than
+/// asking which endpoint looks benign is what stops a query, a free rate limit or an
+/// ordinary read from downgrading the write or the search standing beside it.
+fn api_bucket_rank(class: Class) -> u8 {
+    match class {
+        Class::Local => 0,
+        Class::Read => 1,
+        Class::Search => 2,
+        Class::Write | Class::GitCredential => 3,
+    }
+}
+
+/// Price one method on one endpoint, with pagination already inside the cost.
+///
+/// An endpoint nobody named prices by its method, as it always has, and an unknown
+/// method, a missing endpoint, a mutation and an uninspectable body are all WRITE. Only
+/// GET and POST can read GraphQL, because those are the methods it's served over: a
+/// `DELETE` or a `TRACE` carrying a query used to read as a query, which leaned on the
+/// front end rejecting a method nobody here has sent it. The free rate limit is free
+/// only when it's the whole line, so `sole` says whether this reading is the only one.
+fn price_api_reading<'a>(
+    method: &'a str,
+    explicit: bool,
+    endpoint: Option<&'a String>,
+    body: &GraphqlBody,
+    sole: bool,
+    paginate: bool,
+    cfg: &Config,
+) -> ApiReading<'a> {
+    let cost = if paginate {
+        cfg.paginate_cost.max(1)
+    } else {
+        1
+    };
+    let reading = |class, reason: String| ApiReading {
+        method,
+        endpoint,
+        class,
+        cost,
+        reason,
+    };
+    let Some(endpoint) = endpoint else {
+        return reading(
+            Class::Write,
+            "gh api with no endpoint to inspect; classified WRITE (fail safe)".into(),
+        );
+    };
+    if method == "<method>" {
+        // A GraphQL query without a mutation would otherwise read as a READ beside a
+        // method nobody recognises.
+        return reading(
+            Class::Write,
+            "explicit <method> request, which isn't a method gh-paced knows".into(),
+        );
+    }
+    if is_graphql(endpoint) {
+        // Inspected for every method: `-X GET graphql -f query=mutation{...}` is still
+        // a mutation as far as this wrapper is concerned.
+        if !matches!(method, "GET" | "POST") {
+            return reading(
+                Class::Write,
+                format!(
+                    "explicit {method} request on the GraphQL API, which is served over \
+                     GET and POST; classified WRITE (fail safe)"
+                ),
+            );
+        }
+        return match body {
+            GraphqlBody::Query => reading(Class::Read, "GraphQL query without a mutation".into()),
+            GraphqlBody::Mutation => reading(Class::Write, "GraphQL mutation".into()),
+            GraphqlBody::NoQuery => reading(
+                Class::Write,
+                "GraphQL request with no query to inspect; classified WRITE (fail safe)".into(),
+            ),
+            GraphqlBody::Uninspectable => reading(
+                Class::Write,
+                "GraphQL request whose body cannot be inspected; classified WRITE (fail safe)"
+                    .into(),
+            ),
+        };
+    }
+    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        if is_search(endpoint) {
+            reading(Class::Search, format!("{method} on the search API"))
+        } else if sole && method == "GET" && is_rate_limit(endpoint) {
+            reading(
+                Class::Read,
+                "GET /rate_limit (free on the primary limit, counted by secondary limits)".into(),
+            )
+        } else {
+            reading(Class::Read, format!("{method} request"))
+        }
+    } else if explicit {
+        reading(Class::Write, format!("explicit {method} request"))
+    } else {
+        reading(
+            Class::Write,
+            "fields or --input without -X GET make gh send a POST".into(),
+        )
+    }
+}
+
 fn classify_api(rest: &[String], cfg: &Config) -> Classification {
     let a = parse_api(rest);
-    // Every positional is an endpoint here, not just the first. Gh takes
-    // one and presumably rejects a second, but nobody here has confirmed
-    // that against a real gh, and reading only the first let
-    // `api "" <tenant URL>` and an admin endpoint in second place run
-    // unjudged. The shown endpoint is the first one that names anything,
-    // normalised, while the class and the admin check answer for all of
-    // them; the wrapper judges every positional's scheme and host the
-    // same way. The judgments read the positionals as spelled rather
-    // than the shown form, because the credential scrubber that makes
-    // an endpoint showable can delete a segment holding an `@`, and a
-    // display rule mustn't decide whether a call needs admin rights.
-    let endpoints: Vec<&String> = a
-        .positionals
-        .iter()
-        .filter(|p| !normalize_endpoint(p).is_empty())
-        .collect();
-    let endpoint = endpoints
-        .first()
-        .map(|p| normalize_endpoint(p))
-        .unwrap_or_default();
-    let has_body = !a.raw_fields.is_empty() || !a.typed_fields.is_empty() || a.input.is_some();
-    let method = a.method.clone().unwrap_or_else(|| {
-        if has_body {
-            "POST".into()
-        } else {
-            "GET".into()
-        }
-    });
     let paginate = a.paginate || a.slurp;
-    let api = ApiCall {
-        method: method.clone(),
-        endpoint: endpoint.clone(),
-        paginate,
-        include: a.include,
-    };
     if let Some(flag) = &a.unknown {
         // The unknown flag may take a value, so the method and the endpoint gh-paced read may be
         // that value (`api --token SECRET repos/o/r` reads `SECRET` as the endpoint). Neither is
@@ -3138,99 +3385,196 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
         c.api = Some(ApiCall {
             method: "<unparsed>".into(),
             endpoint: "<unparsed>".into(),
-            ..api
+            paginate,
+            include: a.include,
         });
         charge_pagination(&mut c, paginate, cfg);
         return c;
     }
-    let command = format!("api {method} {endpoint}").trim().to_string();
-    let mut c = paced(Class::Write, 1, "api", None, command, "");
-    c.api = Some(api);
-    let read_method = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
-    if method == "<method>" {
-        // A GraphQL query without a mutation would otherwise read as
-        // a READ beside a method nobody recognises.
-        c.reason = "explicit <method> request, which isn't a method gh-paced knows".into();
-    } else if endpoints.iter().any(|e| is_graphql(e)) {
-        // Inspected for every method: `-X GET graphql -f query=mutation{...}` is still a
-        // mutation as far as this wrapper is concerned.
-        match graphql_documents(&a) {
-            Some(docs) if docs.is_empty() => {
-                c.reason =
-                    "GraphQL request with no query to inspect; classified WRITE (fail safe)".into()
-            }
-            Some(docs) if docs.iter().all(|d| !contains_word(d, "mutation")) => {
-                c.class = Class::Read;
-                c.reason = "GraphQL query without a mutation".into();
-            }
-            Some(_) => c.reason = "GraphQL mutation".into(),
-            None => {
-                c.reason =
-                    "GraphQL request whose body cannot be inspected; classified WRITE (fail safe)"
-                        .into()
-            }
+    // Every positional is an endpoint here, not just the first, and every method the
+    // line names is a method. Gh takes one of each and presumably rejects a second
+    // endpoint, but nobody here has confirmed that against a real gh, and reading only
+    // the first let `api "" <tenant URL>` and an admin endpoint in second place run
+    // unjudged. An empty or root-only word names no endpoint, so it adds no reading
+    // beside a real one, while a line naming none at all is one opaque reading.
+    //
+    // The class then has to answer for all of them, which the first version of this
+    // didn't: it asked whether any endpoint was GraphQL before it looked at the method
+    // or the search API, so a benign query beside a DELETE repriced the call as a READ
+    // in either order, a search beside a query lost its bucket, and a paginated DELETE
+    // fit the default read burst. So each method is priced on each endpoint on its own,
+    // through the canonical segments and with pagination inside the cost, and no
+    // endpoint gets to vouch for its neighbour.
+    //
+    // The readings are alternatives for the one call gh will make, not requests known to
+    // all run, so the price combines them by taking the tightest bucket and the largest
+    // cost rather than by adding them up. Taking both maxima matters even though
+    // pagination makes today's costs equal: choosing one reading whole would let a
+    // write costing one token hide a search costing ten, and the single bucket a call
+    // gets has to cover the strictest bucket and the most requests any reading could
+    // make. Summing would price a line gh answers with one request as several, which
+    // isn't the bargain the rest of the classifier takes with a repeated `--limit` or an
+    // extra positional on `pr view`. The shown call is the reading that won the bucket,
+    // the first of them when several tie, and the admin check below still answers for
+    // every reading rather than for that one.
+    //
+    // No other command needs this, because the command tree settles one command before
+    // its arguments begin: an extra positional on `pr view` names another pull request,
+    // not another kind of request, and the flags that can raise a read's price already
+    // take their most conservative occurrence.
+    //
+    // The judgments read the positionals as spelled rather than the shown form, because
+    // the credential scrubber that makes an endpoint showable can delete a segment
+    // holding an `@`, and a display rule mustn't decide whether a call needs admin rights.
+    let endpoints: Vec<&String> = a
+        .positionals
+        .iter()
+        .filter(|p| !normalize_endpoint(p).is_empty())
+        .collect();
+    let explicit = !a.all_methods().is_empty();
+    let mut methods: Vec<String> = Vec::new();
+    for method in a.all_methods() {
+        if !methods.contains(method) {
+            methods.push(method.clone());
         }
-    } else if read_method {
-        if endpoints.iter().any(|e| is_search(e)) {
-            c.class = Class::Search;
-            c.reason = format!("{method} on the search API");
-        } else if endpoints.len() == 1 && is_rate_limit(endpoints[0]) {
-            c.class = Class::Read;
-            c.reason =
-                "GET /rate_limit (free on the primary limit, counted by secondary limits)".into();
-        } else {
-            c.class = Class::Read;
-            c.reason = format!("{method} request");
-        }
-    } else if a.method.is_some() {
-        c.reason = format!("explicit {method} request");
-    } else {
-        c.reason = "fields or --input without -X GET make gh send a POST".into();
     }
+    if methods.is_empty() {
+        let has_body =
+            !a.raw_fields.is_empty() || !a.typed_fields.is_empty() || !a.all_inputs().is_empty();
+        methods.push(if has_body {
+            "POST".into()
+        } else {
+            "GET".into()
+        });
+    }
+    let named: Vec<Option<&String>> = if endpoints.is_empty() {
+        vec![None]
+    } else {
+        endpoints.iter().map(|e| Some(*e)).collect()
+    };
+    let body = if endpoints.iter().any(|e| is_graphql(e)) {
+        graphql_body(&a)
+    } else {
+        GraphqlBody::NoQuery
+    };
+    let sole = methods.len() == 1 && endpoints.len() == 1;
+    let readings: Vec<ApiReading> = methods
+        .iter()
+        .flat_map(|method| {
+            named.iter().map(|endpoint| {
+                price_api_reading(method, explicit, *endpoint, &body, sole, paginate, cfg)
+            })
+        })
+        .collect();
+    let mut winning = &readings[0];
+    for reading in &readings[1..] {
+        if (api_bucket_rank(reading.class), reading.cost)
+            > (api_bucket_rank(winning.class), winning.cost)
+        {
+            winning = reading;
+        }
+    }
+    let cost = readings.iter().map(|r| r.cost).max().unwrap_or(1);
+    let endpoint = winning
+        .endpoint
+        .map(|e| normalize_endpoint(e))
+        .unwrap_or_default();
+    let command = format!("api {} {endpoint}", winning.method)
+        .trim()
+        .to_string();
+    let reason = if readings.len() == 1 {
+        winning.reason.clone()
+    } else {
+        format!(
+            "the most conservative reading of a line naming {} method(s) and {} \
+             endpoint(s): {}",
+            methods.len(),
+            endpoints.len(),
+            winning.reason
+        )
+    };
+    let mut c = paced(winning.class, cost, "api", None, command, &reason);
+    c.api = Some(ApiCall {
+        method: winning.method.to_string(),
+        endpoint,
+        paginate,
+        include: a.include,
+    });
     charge_pagination(&mut c, paginate, cfg);
     if !cfg.allow_admin_api {
-        // Every endpoint, so an allowlisted one in first place can't
-        // cover an admin endpoint standing behind it.
-        for endpoint in &endpoints {
-            let Some(what) = admin_only(&method, endpoint) else {
-                continue;
-            };
-            let fields = crate::admin_allow::extract_fields(&a);
-            match crate::admin_allow::check(
-                &cfg.admin_allow_entries,
-                cfg.admin_allow_error.as_deref(),
-                &method,
-                endpoint,
-                &fields,
-            ) {
-                Ok(allowed) => {
-                    if c.admin_allow.is_none() {
-                        c.reason =
-                            format!("{} (admin allowlist entry `{}`)", c.reason, allowed.entry);
-                        c.admin_allow = Some(allowed);
+        // Every reading, so an allowlisted call can't cover an admin endpoint standing
+        // behind it, and an entry for one method can't cover another method beside it.
+        // Pagination doesn't widen an entry either: it prices the call the entry admits,
+        // and that price is already above the default write burst.
+        let fields = crate::admin_allow::extract_fields(&a);
+        let mut admitted: Vec<(&str, &String, crate::admin_allow::AdminAllow)> = Vec::new();
+        'readings: for endpoint in &endpoints {
+            for method in &methods {
+                let Some(what) = admin_only(method, endpoint) else {
+                    continue;
+                };
+                match crate::admin_allow::check(
+                    &cfg.admin_allow_entries,
+                    cfg.admin_allow_error.as_deref(),
+                    method,
+                    endpoint,
+                    &fields,
+                ) {
+                    Ok(allowed) => admitted.push((method, endpoint, allowed)),
+                    Err(detail) => {
+                        let allow_hint = match &cfg.admin_allow_path {
+                            Some(p) => format!(
+                                "the host-local allowlist {} admits only the exact method and path it names; {detail}",
+                                p.display()
+                            ),
+                            None => format!(
+                                "no host-local admin allowlist file is in use; {detail}"
+                            ),
+                        };
+                        c.refusal = Some(format!(
+                            "{} calls {what}, which GitHub serves only to an account with admin rights; \
+                             without them GitHub answers HTTP 403 or 404, so gh-paced does not send it. {allow_hint} If \
+                             this account has admin rights there, set GH_PACED_ALLOW_ADMIN_API=1 for this \
+                             call",
+                            c.command
+                        ));
+                        c.admin_allow = None;
+                        admitted.clear();
+                        break 'readings;
                     }
                 }
-                Err(detail) => {
-                    let allow_hint = match &cfg.admin_allow_path {
-                        Some(p) => format!(
-                            "the host-local allowlist {} admits only the exact method and path it names; {detail}",
-                            p.display()
-                        ),
-                        None => format!(
-                            "no host-local admin allowlist file is in use; {detail}"
-                        ),
-                    };
-                    c.refusal = Some(format!(
-                        "{} calls {what}, which GitHub serves only to an account with admin rights; \
-                         without them GitHub answers HTTP 403 or 404, so gh-paced does not send it. {allow_hint} If \
-                         this account has admin rights there, set GH_PACED_ALLOW_ADMIN_API=1 for this \
-                         call",
-                        c.command
-                    ));
-                    c.admin_allow = None;
-                    break;
+            }
+        }
+        if !admitted.is_empty() {
+            let mut entries: Vec<&str> = Vec::new();
+            for (_, _, allowed) in &admitted {
+                if !entries.contains(&allowed.entry.as_str()) {
+                    entries.push(&allowed.entry);
                 }
             }
+            c.reason = format!(
+                "{} (admin allowlist {} {})",
+                c.reason,
+                if entries.len() == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                },
+                entries
+                    .iter()
+                    .map(|e| format!("`{e}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            // The record carries the reading that was priced when that reading needed
+            // the allowlist, and the first admitted one otherwise.
+            let chosen = admitted
+                .iter()
+                .position(|(method, endpoint, _)| {
+                    *method == winning.method && Some(*endpoint) == winning.endpoint
+                })
+                .unwrap_or(0);
+            c.admin_allow = Some(admitted.swap_remove(chosen).2);
         }
     }
     c
@@ -3244,12 +3588,25 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
 /// `{owner}`-style placeholders count as names. Reads that need only read or push access
 /// (listing rulesets or collaborators, reading a branch), removing a collaborator (anyone may
 /// remove themselves) and GraphQL are left alone.
+///
+/// Each exemption answers for its method as well as its path, and an unrecognised method
+/// is a write here as it is in pricing. The branch rename didn't: any write whose last
+/// segment spelled `rename` walked past the protection check, so a `PUT` or a `DELETE`
+/// on `branches/main/protection/rename` ran unjudged. A rename is a POST, spelled out or
+/// implied by the fields it carries, and that's the only reading the exemption admits.
+/// The repository itself had the same shape in miniature, since only `PATCH` and
+/// `DELETE` counted while the organization beside it took every write; a `POST`, a `PUT`
+/// or a method nobody knows on `repos/o/r` is its settings too, rather than a call this
+/// wrapper leans on GitHub rejecting. Webhooks and Actions permissions need admin rights
+/// to read as well, so they take every method, and pagination or body fields don't change
+/// any of these answers — they price the call and answer to an allowlist entry, which is
+/// a different question from whether it needs admin rights.
 pub fn admin_only(method: &str, endpoint: &str) -> Option<&'static str> {
     let write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
     let segs = canonical_endpoint_segments(endpoint);
     let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     match segs.as_slice() {
-        ["repos", _, _] if matches!(method, "PATCH" | "DELETE") => {
+        ["repos", _, _] if write => {
             Some("the repository's settings (editing or deleting the repository)")
         }
         ["repos", _, _, "actions", "permissions", ..] => {
@@ -3257,12 +3614,13 @@ pub fn admin_only(method: &str, endpoint: &str) -> Option<&'static str> {
         }
         ["repos", _, _, "hooks", ..] => Some("the repository's webhooks"),
         ["repos", _, _, "rulesets", ..] if write => Some("a change to the repository's rulesets"),
-        // Branch names may hold slashes; `.../rename` renames a branch, whatever its name.
+        // Branch names may hold slashes, so a POST ending in `rename` renames the branch
+        // its middle segments name, a branch called `protection` included.
         ["repos", _, _, "branches", rest @ ..]
             if write
                 && rest.len() >= 2
                 && rest[1..].contains(&"protection")
-                && rest.last() != Some(&"rename") =>
+                && !(method == "POST" && rest.last() == Some(&"rename")) =>
         {
             Some("a change to branch protection")
         }
@@ -4066,11 +4424,20 @@ mod tests {
         assert_eq!(short_group_value("dL", 'L'), GroupValue::Next);
         assert_eq!(short_group_value("RL5", 'L'), GroupValue::Absent);
         assert_eq!(short_group_value("d", 'L'), GroupValue::Absent);
-        // A token read as another flag's value is still examined as a flag: gh reads `-dL` as
-        // the label here, and then sees `--limit 1000`.
-        assert_eq!(cls("pr list --label -dL --limit 1000").cost, 10);
-        assert_eq!(cls("pr list --search -L -L 1000").cost, 10);
-        assert_eq!(cls("pr list --limit --limit=1000").cost, 10);
+        // A token read as another flag's value is still examined as a flag. One reading of
+        // each of these gives the limit a word nobody can price, so none of them runs cheap;
+        // spelling the text with `=` makes it one word and the real limit prices normally.
+        for line in [
+            "pr list --label -dL --limit 1000",
+            "pr list --search -L -L 1000",
+            "pr list --limit --limit=1000",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+            assert_eq!(c.cost, u32::MAX, "{line:?}");
+        }
+        assert_eq!(cls("pr list --label=-dL --limit 1000").cost, 10);
+        assert_eq!(cls("pr list --search=-L -L 1000").cost, 10);
     }
 
     /// pflag reads integers with Go's base-prefix rules, so `--limit=0x3e8` is 1000.
@@ -4088,9 +4455,14 @@ mod tests {
         ] {
             assert_eq!(cls(line).cost, 10, "{line:?}");
         }
-        // gh rejects a negative or unreadable limit before any request.
-        assert_eq!(cls("pr list --limit=-5000").cost, 1);
-        assert_eq!(cls("pr list --limit=lots").cost, 1);
+        // Nobody here has confirmed that gh rejects a zero, negative or unreadable limit
+        // on every list, and a command that reads zero as "no limit" would page without
+        // bound. Those lines refuse here instead, at an unbounded cost.
+        for line in ["pr list --limit=-5000", "pr list --limit=lots"] {
+            let c = cls(line);
+            assert_eq!(c.cost, u32::MAX, "{line:?}");
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+        }
         assert_eq!(parse_go_int("0x3e8"), Some(1000));
         assert_eq!(parse_go_int("-0b11"), Some(-3));
         assert_eq!(parse_go_int("010"), Some(8));
@@ -4102,6 +4474,125 @@ mod tests {
             cls("pr list --limit 99999999999999999999999").cost,
             u32::MAX
         );
+    }
+
+    /// One limit reader prices every list, so a value it can't price refuses on the newer
+    /// commands exactly as it does on `pr list` — every spelling, and beside a valid
+    /// occurrence in either order. A positive limit keeps its old cost throughout.
+    #[test]
+    fn an_unpriceable_limit_refuses_on_every_list() {
+        let commands = [
+            "pr list",
+            "issue list",
+            "run list",
+            "workflow list",
+            "repo list",
+            "release list",
+            "label list",
+            "gist list",
+            "secret list",
+            "variable list",
+            "cache list",
+            "ssh-key list",
+            "gpg-key list",
+            "org list",
+            "project list",
+            "project item-list 1",
+            "project field-list 1",
+            "ruleset list",
+            "codespace list",
+            "codespace ports",
+            "extension list",
+            "agent-task list",
+            "search issues x",
+            "extension search x",
+            "discussion list",
+            "skill list",
+            "skills list",
+            "skill search x",
+            "issue artifact list 1",
+            "repo autolink list",
+            "repo deploy-key list",
+            "repo gitignore list",
+            "repo license list",
+        ];
+        for command in commands {
+            let c = cls(&format!("{command} -L 200"));
+            assert_eq!(c.cost, 2, "{command:?} with a valid limit: {c:?}");
+            assert!(c.refusal.is_none(), "{command:?}: {c:?}");
+            for limit in ["-L 0", "--limit=-1", "-L lots"] {
+                let line = format!("{command} {limit}");
+                let c = cls(&line);
+                assert_eq!(c.cost, u32::MAX, "{line:?}: {c:?}");
+                let refusal = c.refusal.unwrap_or_default();
+                assert!(refusal.contains("--limit"), "{line:?}: {refusal}");
+            }
+        }
+        // Every spelling of the flag, a missing value and an empty one included. The
+        // flag at the end of the line used to vanish from the scan altogether.
+        for line in [
+            "discussion list -L0",
+            "discussion list -L=0",
+            "discussion list --limit 0",
+            "discussion list --limit=0",
+            "discussion list -L -1",
+            "discussion list -L=-1",
+            "discussion list --limit +0",
+            "discussion list --limit 0x0",
+            "discussion list --limit 00",
+            "discussion list -L 1.5",
+            "discussion list -L 1e3",
+            "discussion list -L=",
+            "discussion list --limit=",
+            "discussion list -L",
+            "discussion list --limit",
+            "pr list -dL0",
+            "pr list -dL",
+            "pr list -L --json",
+            "pr list --limit 999999999999999999999999999999999999999999999999999999999999999999999999999999",
+            // A valid occurrence doesn't vouch for an unpriceable one, in either order.
+            "skill search x -L 100 -L 0",
+            "skill search x -L 0 -L 100",
+            "repo deploy-key list --limit 200 --limit=lots",
+            "repo autolink list --limit=lots --limit 200",
+            // The other reads that take a limit flag standing on them, and a watch,
+            // whose deadline must not be worked out from an unbounded cost.
+            "discussion view 1 -L 0",
+            "repo autolink view 1 -L 0",
+            "status -L 0",
+            "browse -L lots",
+            "credits -L",
+        ] {
+            let c = cls(line);
+            assert_eq!(c.cost, u32::MAX, "{line:?}: {c:?}");
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+        }
+        let c = clsw("pr checks 1 --watch --interval 60 -L 0");
+        assert!(c.refusal.is_some(), "{c:?}");
+        assert_eq!(c.deadline_secs, None);
+        // A missing interval is the same class: the scan used to drop it and price the
+        // default pace instead.
+        assert!(clsw("run watch 1 -i").refusal.is_some());
+        assert!(clsw("run watch 1 --interval").refusal.is_some());
+        assert!(clsw("run watch 1 -i=").refusal.is_some());
+        // The one read the limit reader doesn't price: an exact parser refuses the flag.
+        assert!(cls("auth status -L 0").refusal.is_some());
+        // Benign limits are unchanged, boundaries included.
+        for (line, cost) in [
+            ("pr list -L 1", 1),
+            ("pr list -L 100", 1),
+            ("pr list -L 101", 2),
+            ("discussion list", 1),
+            ("status", 10),
+            ("status -L 1000", 10),
+            ("browse 1", 1),
+            ("credits", 1),
+            ("repo deploy-key list -L 30", 1),
+        ] {
+            let c = cls(line);
+            assert_eq!(c.cost, cost, "{line:?}: {c:?}");
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
     }
 
     #[test]
@@ -4127,18 +4618,17 @@ mod tests {
         assert_eq!(c.cost, 1);
         assert!(c.refusal.is_none());
         assert_eq!(c.deadline_secs, None);
-        // `--watch` is a boolean: gh honours its value and its last occurrence.
-        for line in [
-            "pr checks 12 --watch=false",
-            "pr checks 12 --watch=0",
-            "pr checks 12 --watch --watch=F",
-        ] {
+        // A single `--watch=false` is off. A flag that sets a cost takes its most
+        // conservative occurrence when it's repeated, as `--limit` and `--interval`
+        // already did, so a later false doesn't unprice the watch standing beside it.
+        for line in ["pr checks 12 --watch=false", "pr checks 12 --watch=0"] {
             let c = cls(line);
             assert_eq!((c.cost, c.deadline_secs), (1, None), "{line:?}");
             assert!(c.refusal.is_none(), "{line:?}");
         }
         for line in [
             "pr checks 12 --watch=false --watch",
+            "pr checks 12 --watch --watch=F",
             "pr checks 12 --watch=true",
             "pr checks 12 --watch=maybe",
         ] {
@@ -4233,14 +4723,66 @@ mod tests {
         let qin = dir.join("qin.json");
         std::fs::write(&qin, r#"{"query": "query { viewer { login } }"}"#).unwrap();
         assert_eq!(line(&format!("--input {}", qin.display())), Class::Read);
-        // Every query value counts, whichever gh keeps.
+        // Every query value counts, whichever gh keeps, and `--input` is no different
+        // for being a scalar flag: the parser used to keep only the last file, so a
+        // query standing after a mutation, or after stdin, priced the whole call.
         assert_eq!(line("-f query=query{x} -f query=mutation{y}"), Class::Write);
         assert_eq!(line("-f query=mutation{y} -f query=query{x}"), Class::Write);
-        // GraphQL is inspected whatever the method.
+        assert_eq!(
+            line(&format!(
+                "--input {} --input {}",
+                inp.display(),
+                qin.display()
+            )),
+            Class::Write
+        );
+        assert_eq!(
+            line(&format!(
+                "--input {} --input {}",
+                qin.display(),
+                inp.display()
+            )),
+            Class::Write
+        );
+        assert_eq!(
+            line(&format!("--input - --input {}", qin.display())),
+            Class::Write
+        );
+        assert_eq!(
+            line(&format!(
+                "--input {} --input {}",
+                qin.display(),
+                qin.display()
+            )),
+            Class::Read
+        );
+        // GraphQL is inspected whatever the method, and only the methods GraphQL is
+        // served over can read at all.
         assert_eq!(line("-X GET -f query=mutation{y}"), Class::Write);
         assert_eq!(line("-X GET -f query=query{y}"), Class::Read);
-        // No query at all: nothing to vouch for a read.
+        assert_eq!(line("-X POST -f query=query{y}"), Class::Read);
+        for method in [
+            "DELETE", "PUT", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT",
+        ] {
+            assert_eq!(
+                line(&format!("-X {method} -f query=query{{y}}")),
+                Class::Write,
+                "{method}"
+            );
+        }
+        // No query at all, and an empty one, leave nothing to vouch for a read.
         assert_eq!(line(""), Class::Write);
+        assert_eq!(line("-f query="), Class::Write);
+        assert_eq!(line("-F query="), Class::Write);
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, r#"{"query": "  "}"#).unwrap();
+        assert_eq!(line(&format!("--input {}", empty.display())), Class::Write);
+        let blank = dir.join("blank.graphql");
+        std::fs::write(&blank, " \n").unwrap();
+        assert_eq!(
+            line(&format!("-F query=@{}", blank.display())),
+            Class::Write
+        );
         assert!(contains_word("mutation{x}", "mutation"));
         assert!(!contains_word("query { mutations }", "mutation"));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -4300,23 +4842,27 @@ mod tests {
         assert_eq!((c.cost, c.deadline_secs), (1, None));
     }
 
-    /// pflag resolves `--paginate=false`, `--include=false` and `-i=false` to false, and the
-    /// last occurrence wins.
+    /// A single `--paginate=false` is off, while a repeated flag that sets a cost takes
+    /// its most conservative occurrence, as `--limit` already did. `--include` describes
+    /// the output rather than pricing it, so it keeps pflag's reading.
     #[test]
     fn api_booleans_honour_explicit_false_values() {
         let args = |line: &str| -> Vec<String> { line.split(' ').map(String::from).collect() };
         for line in [
             "api --paginate=false repos/o/r/issues",
-            "api --paginate --paginate=false repos/o/r/issues",
             "api --paginate=0 --slurp=false repos/o/r/issues",
         ] {
             let c = cls(line);
             assert_eq!((c.class, c.cost), (Class::Read, 1), "{line:?}");
         }
-        assert_eq!(
-            cls("api --paginate=false --paginate repos/o/r/issues").cost,
-            10
-        );
+        for line in [
+            "api --paginate=false --paginate repos/o/r/issues",
+            "api --paginate --paginate=false repos/o/r/issues",
+            "api --slurp --slurp=false repos/o/r/issues",
+            "api --paginate --slurp=false repos/o/r/issues",
+        ] {
+            assert_eq!(cls(line).cost, 10, "{line:?}");
+        }
         assert_eq!(cls("api --paginate=maybe repos/o/r/issues").cost, 10);
         assert!(!parse_api(&args("--include=false repos/o/r")).include);
         assert!(!parse_api(&args("--include --include=false repos/o/r")).include);
@@ -4764,8 +5310,12 @@ mod tests {
         ] {
             assert!(argv(args).refusal.is_some(), "{args:?} must be refused");
         }
-        // The shown endpoint is the first one that names anything.
+        // The shown endpoint is the reading that was priced; an empty word names none.
         assert_eq!(argv(&["api", "", "repos/o/r"]).command, "api GET repos/o/r");
+        assert_eq!(
+            argv(&["api", "user", "search/issues"]).command,
+            "api GET search/issues"
+        );
         assert_eq!(
             argv(&["api", "", "graphql", "-f", "query=mutation{x}"]).class,
             Class::Write
@@ -4776,6 +5326,210 @@ mod tests {
             .reason
             .contains("free on the primary limit"));
         assert!(argv(&["api", "", "repos/o/r"]).refusal.is_none());
+    }
+
+    /// A benign GraphQL query used to reprice whatever stood beside it, because the
+    /// classifier asked whether any endpoint was GraphQL before it looked at the method
+    /// or the search API. Every method and endpoint on the line is one reading of the one
+    /// call gh will make, and the price is the most conservative of them, so no neighbour
+    /// can downgrade another in either order.
+    #[test]
+    fn api_pricing_takes_the_most_conservative_reading() {
+        let q = "-f query=query{x}";
+        for (line, class, cost) in [
+            // Benign single calls keep their old price exactly.
+            ("api user".into(), Class::Read, 1),
+            (format!("api graphql {q}"), Class::Read, 1),
+            ("api search/issues?q=x".into(), Class::Search, 1),
+            ("api rate_limit".into(), Class::Read, 1),
+            ("api -X DELETE repos/o/r/issues/1".into(), Class::Write, 1),
+            ("api --paginate repos/o/r/issues".into(), Class::Read, 10),
+            ("api -X HEAD repos/o/r".into(), Class::Read, 1),
+            ("api some/endpoint/nobody/named".into(), Class::Read, 1),
+            // The blocker, in both orders and with pagination: a paginated DELETE must
+            // not fit the default read burst just because a query stands beside it.
+            (
+                format!("api -X DELETE repos/o/r/issues/1 graphql {q}"),
+                Class::Write,
+                1,
+            ),
+            (
+                format!("api -X DELETE graphql repos/o/r/issues/1 {q}"),
+                Class::Write,
+                1,
+            ),
+            (
+                format!("api --paginate -X DELETE repos/o/r/issues/1 graphql {q}"),
+                Class::Write,
+                10,
+            ),
+            (
+                format!("api --slurp -X DELETE graphql repos/o/r/issues/1 {q}"),
+                Class::Write,
+                10,
+            ),
+            // Search keeps its bucket beside a query, and loses it only to a write.
+            (
+                format!("api -X GET search/issues graphql {q}"),
+                Class::Search,
+                1,
+            ),
+            (
+                format!("api -X GET graphql search/issues {q}"),
+                Class::Search,
+                1,
+            ),
+            (
+                format!("api --paginate -X GET user search/issues {q}"),
+                Class::Search,
+                10,
+            ),
+            // Fields with no method make the REST reading a POST, so that reading writes
+            // however benign the query beside it is.
+            (format!("api user graphql {q}"), Class::Write, 1),
+            (format!("api search/issues graphql {q}"), Class::Write, 1),
+            ("api user search/issues -f q=x".into(), Class::Write, 1),
+            ("api user --input -".into(), Class::Write, 1),
+            // The free rate limit is free only alone, and a write beside it still writes.
+            ("api rate_limit user".into(), Class::Read, 1),
+            ("api rate_limit search/issues".into(), Class::Search, 1),
+            (
+                format!("api -X DELETE rate_limit graphql {q}"),
+                Class::Write,
+                1,
+            ),
+            ("api -X POST rate_limit".into(), Class::Write, 1),
+            // A mutation, an uninspectable body and a missing query all outrank a read or
+            // a search, wherever they stand.
+            (
+                "api -X GET user graphql -f query=mutation{x}".into(),
+                Class::Write,
+                1,
+            ),
+            (
+                "api -X GET search/issues graphql -F query=@-".into(),
+                Class::Write,
+                1,
+            ),
+            ("api -X GET search/issues graphql".into(), Class::Write, 1),
+            ("api -X GET user graphql -f query=".into(), Class::Write, 1),
+            // An endpoint nobody named prices by its method, beside anything.
+            (
+                format!("api -X DELETE some/endpoint graphql {q}"),
+                Class::Write,
+                1,
+            ),
+            ("api some/endpoint search/code".into(), Class::Search, 1),
+            ("api search".into(), Class::Search, 1),
+            ("api -X POST search/issues".into(), Class::Write, 1),
+            ("api -X TRACE user".into(), Class::Write, 1),
+            // Canonical spellings answer as the calls they spell, neighbours included.
+            (
+                format!("api -X GET s%65arch/issues GRAPHQL.json {q}"),
+                Class::Search,
+                1,
+            ),
+            (
+                format!("api -X GET api/v3/search/issues https://tenant.ghe.com/api/graphql {q}"),
+                Class::Search,
+                1,
+            ),
+            (
+                format!("api -X DELETE x/../repos/o/r/issues/1 ./graphql {q}"),
+                Class::Write,
+                1,
+            ),
+            // What stands after `--` is an endpoint too, flag-shaped words included.
+            ("api -X GET user -- search/issues".into(), Class::Search, 1),
+            (
+                "api -X GET search/issues -- graphql".into(),
+                Class::Write,
+                1,
+            ),
+            // Repeated methods: every occurrence is a reading, in either order.
+            ("api -X DELETE -X GET user".into(), Class::Write, 1),
+            ("api -X GET -X DELETE user".into(), Class::Write, 1),
+            (
+                "api --method=GET --method=DELETE user".into(),
+                Class::Write,
+                1,
+            ),
+            ("api -X GET -X HEAD user".into(), Class::Read, 1),
+            ("api -X GET -X FLY user".into(), Class::Write, 1),
+            ("api -X FLY -X GET user".into(), Class::Write, 1),
+            (format!("api -X GET -X POST graphql {q}"), Class::Read, 1),
+            (
+                format!("api -X GET -X DELETE search/issues graphql {q}"),
+                Class::Write,
+                1,
+            ),
+            // The readings are alternatives for one call, not requests known to all run,
+            // so the cost is the largest reading's rather than their sum. Pagination is
+            // already inside each reading.
+            ("api user repos/o/r".into(), Class::Read, 1),
+            (
+                "api -X DELETE user repos/o/r/issues/1".into(),
+                Class::Write,
+                1,
+            ),
+            (
+                "api --paginate user repos/o/r/issues".into(),
+                Class::Read,
+                10,
+            ),
+            // No endpoint at all is not a read.
+            ("api".into(), Class::Write, 1),
+            ("api -X GET".into(), Class::Write, 1),
+            ("api --paginate".into(), Class::Write, 10),
+            ("api -f x=1".into(), Class::Write, 1),
+            (format!("api {q}"), Class::Write, 1),
+        ] {
+            let c = cls(&line);
+            assert_eq!((c.class, c.cost), (class, cost), "{line:?}: {c:?}");
+        }
+        // Every spelling of the method flag reaches the same readings.
+        for method in [
+            "-X DELETE",
+            "-XDELETE",
+            "-X=DELETE",
+            "--method DELETE",
+            "--method=delete",
+            "-iXDELETE",
+        ] {
+            let line = format!("api {method} repos/o/r/issues/1 graphql {q}");
+            assert_eq!(cls(&line).class, Class::Write, "{line:?}");
+        }
+        // An admin endpoint beside a query still refuses, and a paginated write stays
+        // above the default write burst rather than fitting the read one.
+        let c = cls(&format!("api -X GET repos/o/r/hooks graphql {q}"));
+        assert!(c.refusal.is_some(), "{c:?}");
+        let c = cls(&format!(
+            "api --paginate -X DELETE repos/o/r/issues/1 graphql {q}"
+        ));
+        assert_eq!(c.class, Class::Write);
+        assert!(f64::from(c.cost) > Config::default().write.burst, "{c:?}");
+        // An empty or root-only word names no endpoint, alone or beside a real one.
+        let argv = |args: &[&str]| {
+            classify(
+                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                &Config::default(),
+            )
+        };
+        for args in [
+            &["api", ""][..],
+            &["api", "./"],
+            &["api", ".."],
+            &["api", "-X", "GET", ""],
+        ] {
+            assert_eq!(argv(args).class, Class::Write, "{args:?}");
+        }
+        assert_eq!(argv(&["api", "", "user"]).class, Class::Read);
+        assert!(cls("api rate_limit")
+            .reason
+            .contains("free on the primary limit"));
+        assert!(!cls("api -X HEAD rate_limit")
+            .reason
+            .contains("free on the primary limit"));
     }
 
     fn cfg_allow(text: &str) -> Config {
@@ -4893,6 +5647,109 @@ mod tests {
         assert!(c.refusal.is_some(), "{c:?}");
         assert!(c.admin_allow.is_none(), "{c:?}");
     }
+
+    /// The branch-rename exemption ignored the method, so any write ending in `rename`
+    /// walked past the protection check. A rename is the one POST GitHub documents there;
+    /// the neighbouring exemptions answer for their methods the same way, and every
+    /// method and endpoint on the line meets the allowlist on its own.
+    #[test]
+    fn admin_exemptions_respect_the_method() {
+        // The rename itself still runs, spelled out or implied by its fields, with a
+        // branch called `protection` and with slashes in the name alike.
+        for line in [
+            "api -X POST repos/o/r/branches/protection/rename -f new_name=x",
+            "api repos/o/r/branches/protection/rename -f new_name=x",
+            "api -X POST repos/o/r/branches/rel/protection/x/rename -f new_name=y",
+            "api -X POST repos/o/r/branches/main/rename -f new_name=x",
+            // The reads and the self-removal the check has always left alone.
+            "api repos/o/r/branches/main/protection",
+            "api repos/o/r/rulesets",
+            "api repos/o/r/collaborators",
+            "api -X DELETE repos/o/r/collaborators/me",
+            "api repos/o/r",
+            "api orgs/acme",
+        ] {
+            assert!(cls(line).refusal.is_none(), "{line:?}: {:?}", cls(line));
+        }
+        for line in [
+            "api -X PUT repos/o/r/branches/main/protection/rename",
+            "api -X PATCH repos/o/r/branches/main/protection/rename",
+            "api -X DELETE repos/o/r/branches/main/protection/rename",
+            "api -X TRACE repos/o/r/branches/main/protection/rename",
+            "api -X FLY repos/o/r/branches/main/protection/rename",
+            "api -X PUT repos/o/r/branches/rel/protection/x/rename",
+            "api --paginate -X DELETE repos/o/r/branches/main/protection/rename",
+            "api -X DELETE repos/o/r/branches/main/protection/rename -f new_name=x",
+            // A write on the repository itself is its settings whatever the method is
+            // called, as the organization beside it already answered.
+            "api -X POST repos/o/r",
+            "api -X PUT repos/o/r",
+            "api -X TRACE repos/o/r",
+            "api -X FLY repos/o/r",
+            "api repos/o/r -f description=x",
+            "api -X PUT orgs/acme",
+            "api -X PUT repos/o/r/collaborators/u",
+            "api -X POST repos/o/r/rulesets -f name=x",
+            "api repos/o/r/hooks",
+            "api -X DELETE repos/o/r/hooks/1",
+        ] {
+            assert!(cls(line).refusal.is_some(), "{line:?}: {:?}", cls(line));
+        }
+        // Every reading meets the allowlist: an entry for the GET doesn't cover the
+        // DELETE standing beside it, in either order, and pagination doesn't widen an
+        // entry — it only prices the call the entry already admits.
+        let cfg = cfg_allow("GET repos/o/r/hooks\nPATCH repos/o/r fields=default_branch\n");
+        for line in [
+            "api -X GET -X DELETE repos/o/r/hooks",
+            "api -X DELETE -X GET repos/o/r/hooks",
+            "api -X GET repos/o/r/hooks repos/o/r/hooks/1",
+        ] {
+            let c = cls_allow(line, &cfg);
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+            assert!(c.admin_allow.is_none(), "{line:?}");
+        }
+        let c = cls_allow("api -X GET repos/o/r/hooks", &cfg);
+        assert!(c.refusal.is_none(), "{c:?}");
+        let c = cls_allow(
+            "api --paginate -X PATCH repos/o/r -f default_branch=main",
+            &cfg,
+        );
+        assert!(c.refusal.is_none(), "{c:?}");
+        assert_eq!((c.class, c.cost), (Class::Write, 10));
+        // A second `--input` doesn't hide the first one's fields from a restricted entry.
+        let c = cls_allow(
+            "api -X PATCH repos/o/r --input - --input missing.json",
+            &cfg,
+        );
+        assert!(c.refusal.is_some(), "{c:?}");
+    }
+
+    /// The tree comes from gh's own reference, and it has no `repo deploy-key view`:
+    /// deploy keys list, add and delete, while autolinks also view. Pricing a word the
+    /// reference doesn't name as a read would invent a command, so it stays opaque.
+    #[test]
+    fn deploy_keys_have_no_view_to_price() {
+        let c = cls("repo deploy-key view 1");
+        assert_eq!((c.class, c.cost), (Class::Write, 1), "{c:?}");
+        assert!(c.opaque, "{c:?}");
+        for (line, class, cost) in [
+            ("repo deploy-key list", Class::Read, 1),
+            ("repo deploy-key list -L 200", Class::Read, 2),
+            ("repo deploy-key add key.pub", Class::Write, 1),
+            ("repo deploy-key delete 1", Class::Write, 1),
+            ("repo autolink list", Class::Read, 1),
+            ("repo autolink view 1", Class::Read, 1),
+            ("repo autolink create", Class::Write, 1),
+            ("repo autolink delete 1", Class::Write, 1),
+            ("repo gitignore view Rust", Class::Read, 1),
+            ("repo license view mit -L 200", Class::Read, 2),
+        ] {
+            let c = cls(line);
+            assert_eq!((c.class, c.cost), (class, cost), "{line:?}: {c:?}");
+            assert!(!c.opaque, "{line:?}");
+        }
+    }
+
     fn cls_argv(args: &[&str]) -> Classification {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         classify(&args, &Config::default())
@@ -4946,7 +5803,7 @@ mod tests {
             &["issue", "create", "--body", "-"][..],
             &["issue", "create", "--body-file", "-"][..],
             &["gist", "create", "-"][..],
-            &["api", "--input", "-", "repos/o/r"][..],
+            &["api", "--input", "-", "repos/o/r/issues"][..],
             &["pr", "view", "-"][..],
             &["search", "issues", ""][..],
             &["codespace", "ports", "--", "-"][..],

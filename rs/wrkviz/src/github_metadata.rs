@@ -473,7 +473,13 @@ pub fn normalize_hostname(host: &str) -> String {
 /// port are fine, as they are for gh-paced.
 fn valid_hostname(host: &str) -> bool {
     let host = trim_ascii(host);
-    let host = host.strip_suffix(':').unwrap_or(host);
+    // Only an empty port: `x.example:8443:` keeps its second colon and
+    // stays invalid, as gh-paced reads it, rather than validating here
+    // and travelling unnormalized.
+    let host = match host.strip_suffix(':') {
+        Some(name) if !name.contains(':') => name,
+        _ => host,
+    };
     let (name, port) = match host.rsplit_once(':') {
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
             (name, Some(port))
@@ -1063,9 +1069,29 @@ fn declared_wrapper(path: &Path) -> bool {
     marker && named && execs
 }
 
-fn real_gh(path_env: &OsStr, paced: &Path, configured: Option<&OsStr>) -> Option<OsString> {
+fn real_gh(
+    path_env: &OsStr,
+    paced: &Path,
+    configured: Option<&OsStr>,
+) -> Result<Option<OsString>, String> {
     if let Some(configured) = configured.map(trim_os).filter(|value| !value.is_empty()) {
-        return Some(configured);
+        // A configured file meets the same judgement a PATH candidate
+        // does, and refuses by name rather than being skipped, because
+        // somebody named this one outright. A file that isn't there
+        // stands as spelled, so gh-paced's missing-gh refusal answers.
+        if let Some(judged) = canonical(Path::new(&configured)) {
+            if same_file(&judged, paced) || might_wrap_gh_paced(&judged) {
+                return Err(
+                    "GH_PACED_REAL_GH names gh-paced itself or a script that might \
+                     wrap it (a hardlink counts, since identity is device and inode), \
+                     and pacing a wrapper again proves one account outside while the \
+                     inner one proves another; point it at the real GitHub CLI or \
+                     unset it"
+                        .into(),
+                );
+            }
+        }
+        return Ok(Some(configured));
     }
     for directory in path_entries(path_env) {
         if directory.is_empty() {
@@ -1077,9 +1103,9 @@ fn real_gh(path_env: &OsStr, paced: &Path, configured: Option<&OsStr>) -> Option
         if same_file(&resolved, paced) || might_wrap_gh_paced(&resolved) {
             continue;
         }
-        return Some(resolved.into_os_string());
+        return Ok(Some(resolved.into_os_string()));
     }
-    None
+    Ok(None)
 }
 
 /// The configured GitHub identity, or why there isn't one.
@@ -1259,7 +1285,7 @@ fn resolve_gh_from(
         })?;
         let (account, hostname) = configured_identity(account, host, team_host)
             .map_err(|why| format!("gh-paced is available ({}) but {why}", paced.display()))?;
-        let real = real_gh(path_env, &paced, configured_real.as_deref());
+        let real = real_gh(path_env, &paced, configured_real.as_deref())?;
         let mut command = vec![
             paced.clone().into_os_string(),
             "--account".into(),
@@ -2256,6 +2282,8 @@ mod identity_tests {
         "github.com..",
         "github.com::",
         "github.com:443.",
+        "x.example:8443:",
+        "github.com:443:",
         "-tenant.ghe.com",
         "tenant-.ghe.com",
         "tenant..ghe.com",
@@ -2508,11 +2536,44 @@ mod identity_tests {
                 temp.path.join("linked").display(),
                 temp.path.join("real").display()
             ),
-            Some(paced),
+            Some(paced.clone()),
             Some("example-user"),
         )
         .unwrap();
         assert!(command.argv.contains(&real_os), "{:?}", command.argv);
+        // A configured real gh meets the same judgement: the hardlink
+        // and a wrapper script refuse by name, while a clean file and
+        // a missing one stand as spelled.
+        let wrapper = script(
+            &temp.path.join("wrapper-gh"),
+            "#!/bin/bash\nexec gh-paced --account someone -- \"$@\"\n",
+        );
+        for configured in [temp.path.join("linked/gh"), wrapper] {
+            let why = resolve_gh_from(
+                None,
+                OsStr::new(""),
+                Some(paced.clone()),
+                Some("example-user".into()),
+                None,
+                None,
+                Some(configured.into_os_string()),
+            )
+            .unwrap_err();
+            assert!(why.contains("GH_PACED_REAL_GH"), "{why}");
+        }
+        for configured in [real.clone(), temp.path.join("no-such-gh")] {
+            let command = resolve_gh_from(
+                None,
+                OsStr::new(""),
+                Some(paced.clone()),
+                Some("example-user".into()),
+                None,
+                None,
+                Some(configured.clone().into_os_string()),
+            )
+            .unwrap();
+            assert!(command.argv.contains(&configured.into_os_string()));
+        }
         script(
             &temp.path.join("long/gh"),
             &format!("{V1_HEAD}#{}\n{V1_EXEC}", "x".repeat(70000)),

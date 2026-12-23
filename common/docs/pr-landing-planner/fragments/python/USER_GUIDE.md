@@ -17,7 +17,12 @@ account configured but no gh-paced anywhere, `gh` answers only when the first
 one in a nonempty entry declares the `# gh-paced-wrapper/v1` contract. A plain
 `gh` refuses there rather than quietly running as whichever login is active,
 while without an account it still answers, neither paced nor identity-proved.
-`--gh-cmd` bypasses all of that, and the flag table says so. The gh sites share
+A trailing colon goes only when it's an empty port, so `x.example:8443:` is
+invalid, a configured `$GH_PACED_REAL_GH` that hardlinks gh-paced or might wrap
+it refuses by name, and every bare program resolves from a nonempty `PATH`
+entry before the spawn, so an empty entry can't run the working directory's
+`./git`, `./gh`, wrapper or `bash`. `--gh-cmd` bypasses the resolver, and the
+flag table says so, although its bare program still resolves that way. The gh sites share
 one helper that owns the prefix, the network wrapper and the identity
 environment, so the git fetch doesn't inherit gh's merged pairs; it keeps this
 process's ambient environment without the four token variables, which leaves the

@@ -20,7 +20,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 from pr_landing_planner.classify import parse_rollup
-from pr_landing_planner.gh_resolve import GhCommand, GhResolveError, resolve_gh
+from pr_landing_planner.gh_resolve import (
+    GhCommand,
+    GhResolveError,
+    program_on_path,
+    resolve_gh,
+)
 from pr_landing_planner.landing_context import (
     ALLOWED_RETIREMENT_PERMISSIONS,
     retirement_record,
@@ -169,8 +174,15 @@ def _run(
     allowed: tuple[int, ...] = (0,),
     env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    # The program resolves before the spawn, so an empty PATH entry
+    # can't run the working directory's ./git or ./gh.
+    resolved = list(cmd)
+    try:
+        resolved[0] = program_on_path(resolved[0])
+    except GhResolveError as error:
+        raise HostCommandError(cmd, 2, str(error)) from error
     proc = subprocess.run(
-        list(cmd), cwd=cwd, capture_output=True, text=True,
+        resolved, cwd=cwd, capture_output=True, text=True,
         env=_git_environment() if env is None else dict(env),
     )
     if proc.returncode not in allowed:
@@ -526,7 +538,14 @@ class GitHubHost:
         return self._gh_prefix
 
     def _net(self, cmd: Sequence[str]) -> list[str]:
-        return [*self._wrapper, *cmd]
+        # The gh or git behind a wrapper resolves too, since a wrapper
+        # handed a bare name would search PATH again on its own.
+        inner = list(cmd)
+        try:
+            inner[0] = program_on_path(inner[0])
+        except GhResolveError as error:
+            raise HostCommandError(cmd, 2, str(error)) from error
+        return [*self._wrapper, *inner]
 
     def _run_gh(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         """Run gh through the net wrapper, with the resolver's identity environment.

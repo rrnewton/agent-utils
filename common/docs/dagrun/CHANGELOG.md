@@ -5,11 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.0] - 2026-12-23
+
+### Changed
+
+- Breaking, as a minor below 1.0: dagrun's copy of the shared resolver makes the same two judgments gh-paced already made, which is the only dagrun code this round changes. A trailing colon goes only when it's an empty port, so `x.example:8443:` is invalid here rather than coming back unnormalized, and a configured `$GH_PACED_REAL_GH` that hardlinks gh-paced or might wrap it refuses by name instead of being skipped for another file. The backend degrades on that resolver error as it does on the others, so dagrun's run exit doesn't move. The Rust edition still doesn't resolve, and its version moves only to keep the editions agreeing (#3381 gh-identity).
+
 ## [0.27.0] - 2026-12-23
 
 ### Changed
 
-- Breaking, as a minor below 1.0: a hermetic delta review of 0.26.0 found the resolver's neighbouring readers still open, and this round closes them in dagrun's copy of the shared resolver, which is the only dagrun code it changes. An invalid host refuses where it's read, because normalization alone laundered `.` and `:443` into github.com and `github.com:443:443` into an accepted spelling; the don't-wrap scan reads a whole readable script and a hardlink counts as the file it is; a non-UTF-8 identity refuses while a non-UTF-8 path survives; and no candidate at all refuses rather than returning a bare `gh` that a spawn would read as `./gh`, `PATH` unset included. Trimming is ASCII, `$AGENT_UTILS_GH` keeps an explicit empty argument and refuses an unbalanced quote as a `GhResolveError`, and script lines, `env` options and who can execute a candidate read the same as Rust wrkviz's mirror. The guide also says outright that its Python artifacts backend needs `$GH_PACED_ACCOUNT`, which it previously didn't mention at all, and that the Rust backend needs a wrapper first on `PATH`. The Rust edition still doesn't resolve, so its version moves only to keep the editions agreeing (#3381 gh-identity).
+- Breaking, as a minor below 1.0: a hermetic delta review of 0.26.0 found the resolver's neighbouring readers still open, and this round closes them in dagrun's copy of the shared resolver, which is the only dagrun code it changes. An invalid host refuses where it's read, because normalization alone laundered `.` and `:443` into github.com and `github.com:443:443` into an accepted spelling; the don't-wrap scan reads a whole readable script and a hardlink counts as the file it is; a non-UTF-8 identity refuses while a non-UTF-8 path survives; and no candidate at all refuses rather than returning a bare `gh` that a spawn would read as `./gh`, `PATH` unset included. Trimming is ASCII, `$AGENT_UTILS_GH` keeps an explicit empty argument and refuses an unbalanced quote as a `GhResolveError`, and script lines, `env` options and who can execute a candidate read the same as Rust wrkviz's mirror. The guide also says outright that its Python artifacts backend needs `$GH_PACED_ACCOUNT`, which it previously didn't mention at all, and that the Rust backend needs a wrapper first on `PATH`. The resolver loosened in the same round, since reading whole script lines admitted an exec past 64 KiB, a line continuation, `env -u` and `exec -a` that the old scan refused. Dagrun's own run exit didn't move apart from an unbalanced quote, where a leaked `ValueError` crash became a resolver error the backend degrades on. The Rust edition still doesn't resolve, so its version moves only to keep the editions agreeing (#3381 gh-identity).
 
 ## [0.26.0] - 2026-12-23
 

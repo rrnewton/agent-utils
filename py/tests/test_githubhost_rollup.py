@@ -9,6 +9,8 @@ checks/no authority" rather than aborting the whole plan. These tests pin that f
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import sys
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 
@@ -29,7 +31,7 @@ def _fake_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
     makes the file hermetic by construction, whatever the farm exports.
     """
     monkeypatch.setattr(
-        githubhost, "resolve_gh", lambda: GhCommand(["gh-fake"])
+        githubhost, "resolve_gh", lambda: GhCommand(["/fake/gh-fake"])
     )
 
 
@@ -599,3 +601,39 @@ def test_ambient_identity_cannot_reach_the_rollup_tests(
     monkeypatch.setenv("PATH", "")
     monkeypatch.setattr(githubhost, "_run", _fake_run_factory())
     assert [p.number for p in GitHubHost().list_open_prs("owner/repo", "main")] == [1, 2]
+
+
+def test_an_empty_path_entry_cant_supply_git_gh_or_bash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both planners ran ./git (and Rust's ./gh) behind an empty entry,
+    # while the resolver refused a bare name. Recorders in the working
+    # directory prove nothing planted there runs.
+    from pr_landing_planner.priority import CommandPriority
+
+    ran = tmp_path / "ran"
+    for name in ("git", "gh", "bash"):
+        fake = tmp_path / name
+        fake.write_text(f"#!{sys.executable}\nopen({str(ran)!r}, 'a').write({name!r})\n")
+        fake.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    for path in ("", ":", ":/no-such-dir"):
+        monkeypatch.setenv("PATH", path)
+        with pytest.raises(HostCommandError, match="nonempty PATH"):
+            githubhost._run(["git", "rev-parse", "HEAD"], cwd=str(tmp_path))
+        host = GitHubHost(git_dir=str(tmp_path), gh_cmd="gh")
+        with pytest.raises(HostCommandError, match="nonempty PATH"):
+            host._run_gh(["pr", "list"])
+        source = CommandPriority("printf 1")
+        assert source.priority(1, []) == source._default
+        assert "nonempty PATH" in (source.last_error or "")
+    assert not ran.exists()
+    # A real entry beside the empty one still answers, by absolute path.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    git = tools / "git"
+    git.write_text(f"#!{sys.executable}\nprint('tools-git')\n")
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f":{tools}")
+    assert githubhost._run(["git"], cwd=str(tmp_path)).stdout.strip() == "tools-git"
+    assert not ran.exists()
