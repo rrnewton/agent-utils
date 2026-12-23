@@ -174,15 +174,17 @@ forces anything.
   unretired. Review, land, or retire first. A notice digest is a work list: each line is acted
   on, retired, or delegated before anything new starts. Finished is not verified, so a finish
   line still gets its diff and test output read before the lane is retired.
-- **Sibling.** Plan the split at 6 reports and add or promote a sibling sub-coordinator by area
-  at 8, with its own digest and its own tick config, state directory, and recipient. Move an
+- **Sibling.** Plan the split at 6 reports and add a fresh sibling sub-coordinator by topic
+  at 8, with its own digest and the hourly driver "Topic sub-coordinators" describes. Move an
   existing subset with the Rust `agentctl delegate --to SUB NAME... --brief-file PATH`
   (`--dry-run` first), or, while full, `agentctl start SUB --file PATH --takes-reports A,B,C`
   with at least two counted live reports. You do not have to size that subset yourself: the
   warning at 6 and every cap refusal print both commands with the registry, manager and a
   fitted counted subset filled in, and say so where no single start can fit both managers.
-  Swap in one area's reports at the same count. The top reads sub-coordinator summaries, not lane
-  traffic. Workers send to their direct manager; skip-level sends stay marked and rare.
+  Swap in one topic's reports at the same count, because the fitted subset is arithmetic rather
+  than a team. The top reads sub-coordinator summaries, not lane traffic. Workers send to their
+  direct manager; skip-level sends stay marked and rare. "Topic sub-coordinators" below says
+  what makes that seat a manager rather than a place to park reports.
 - **Wider before more.** Before adding a lane, turn an existing subagent whose context matches
   into a wide lane. For a Muse or Codex lane that's `agentctl set-effort LANE ultra` — `ultra`
   stays reserved for real parallel work, and the change is recorded rather than forced mid-turn,
@@ -198,6 +200,117 @@ forces anything.
   independence allows, and batch validation. Width must not merge unrelated contexts. Fresh
   context stays the rule for unrelated work and for an independent review, and a long-term lane
   is still not diverted to interrupt work.
+
+## Topic sub-coordinators
+
+A sub-coordinator is a fresh topic seat with batching and retirement duties, never a renamed
+slice worker. **A finished worker has no direct reports.** That's an invariant of the tree, not
+a preference to balance against the cap, and it has no exception for parking, a rename, or a
+brief that tells the worker to leave its reports alone. Finished means the task has ended,
+whether or not a manager has verified the work yet, so a lane that's doubtful or holding
+unaccounted work may stay up, named, for its own disposition while nobody reports to it. If the
+tree shows direct reports under a finished worker, the tree is wrong: in the same cycle, retire
+any of those reports that are themselves finished and accounted for, move the rest to a live
+coordinator or topic seat that's briefed to manage them, and only then settle the finished
+worker's own disposition. That distinction isn't cosmetic. In one audited fleet the "managers"
+were workers from a finished consolidation,
+split into slices a few days earlier and then told in words to oversee completed seats "for span
+management" and not to send them anything. The tooling treated those edges as real management,
+so the watcher sent idle and escalation notices to people forbidden to contact their reports,
+and their panes filled with refusals: the alert was for another lane, the assignment still ended
+at the slice, the lead still owned it. Between them those managers sent their reports nothing
+over the days that followed, while the lead worked around its own tree with skip-level briefs.
+Nobody looked stuck on paper, because every notice was delivered and answered. The answers were
+refusals, and nothing escalated a refusal.
+
+So an edge you can't brief isn't management. If a lane only needs a home until somebody decides
+what it holds, say it's parked, keep it under the live manager who'll decide — never under a
+finished worker — and don't let parking satisfy the cap in your own accounting. A manager that
+answers a notice by
+disowning the report is a coordination defect, not a handled notice: rewire the report to a real
+topic seat in the same cycle, and treat the recurrence as evidence the seat was never briefed to
+manage. Don't fix it by renaming the worker, either. A better name on a finished slice doesn't
+make a sub-coordinator, and repurposing an idle lane for unrelated work breaks the
+fresh-agent-per-task rule in "Agent lifetime". Fresh context is the requirement, and a fresh start
+is the default because a sub-coordinator usually belongs in the harness root rather than a slot.
+`agentctl replace` isn't forbidden where you can prove its fresh session lands in that right place,
+pinned and reporting to you, with no old manager edges carried over, but recycling a finished
+slotted lane seldom proves any of that, so don't reach for it just to save a tab. Size the seat to
+the real work rather than to the cap: group the topics that share code and people, let a seat hold
+three reports when three is the work, and don't fill one to eight because eight is allowed. The one
+grouping exception carries no discretion, since a sub-team or lane the owner names and will track
+directly stays your direct report and never sits under the topic seat; retire or replace an idle
+lane if the cap needs the room.
+
+Batching is a duty in the brief because pacing won't do it for you. The watcher digest batches
+its own routine notices per recipient, and in that fleet it worked as designed. `agentctl send
+--tier update|blocker` is interactive-only, though, since a headless agent has no watcher drain,
+and a synchronous send isn't paced at all. Nobody used the tiers anyway: roughly nine messages
+in ten carried no pacing tier that day, and telemetry delayed none of its judgements. Messages
+reached the coordinator every few minutes, and most of them weren't lane chatter but a relay seat
+and frequent timer reminders and checks. Retiring the relay and giving lanes a manager who
+watches them fixed more than any interval would have. Before you tune a pacing setting, count
+who actually sends.
+
+### The brief a topic seat needs
+
+Every sub-coordinator brief carries the same six parts, with the harness's own paths, profiles and
+landing rules filled in. A brief missing one of them leaves the seat to invent it, and invented
+authority is how a manager becomes a forwarder. You set the hourly driver up before you dispatch
+the seat, because a seat can't be its own alarm. Where tick-hub is installed, give this manager
+its own tick config, state directory, and recipient; where it isn't, point the harness's existing
+hourly timer at a queue-only, superseding disposition prompt for the seat, and where there's no
+such timer either, create and record one first rather than calling memory an hourly cycle. The
+brief then names that driver and the absolute status-file path you assigned, so neither is left
+for the seat to choose.
+
+```text
+Topic: what this seat owns and why those things belong together, what it doesn't
+  own, who it reports to, and what stays the coordinator's call (landing, owner
+  chat, other teams). Name the files to read first.
+Reports: each report by name, what it's actually doing, and what it's holding —
+  slot, commits, packets, unlanded or dirty work, held evidence, an unsent
+  handback. Name the held ones explicitly. The tree is the truth if the roster
+  and the registry ever disagree.
+Post-land queue: the follow-ons this topic dispatches itself, in priority order,
+  gated on a concrete fact rather than a feeling ("<file> exists and names the
+  landed commit"). Until that fact holds the seat inventories and accounts, and
+  it doesn't build. Fresh agent per task, in its own slot, with a write
+  destination, the evidence wanted, and a wind-down; a fresh reviewer per change,
+  stopped when that change lands. Profiles come from owner policy, and an
+  expensive seat needs a reason the work is genuinely tricky.
+Batch: one summary per work cycle covering every report that changed, not one
+  message per lane or per step, written to <absolute status-file path the
+  coordinator assigned> as well, newest first. Lanes report to this seat, not
+  past it. Where the watcher runs, a lane's DONE: verdict is its report, so
+  don't ask for a completion message on top.
+  Recurring reminders carry --queue-only, a --ttl and a --supersede-key, so only
+  the newest copy can ever be typed.
+Blockers: escalate at once only for a genuine blocker, a safety problem, or a
+  decision that belongs to the coordinator or the owner. One message names the
+  decision and your recommendation. A daemon notice about your own report is
+  yours to answer by reading the lane and acting; forwarding it unchanged isn't
+  management, and "the lead owns it" is never the answer.
+Hourly disposition: <tick config or timer the coordinator configured> drives
+  this cycle. No completed agent whose handback is delivered and whose work
+  is accounted for lives longer than an hour, so with each cycle, sweep your
+  own reports and retire anything that meets that proof. The named exception
+  is an agent that's doubtful or holding unaccounted work: it stays, named
+  in the digest with the reason rather than sitting silently. That exception
+  doesn't bend the invariant, though, because a finished worker has no direct
+  reports even while it's held for disposition. The same sweep therefore
+  retires accounted reports found under a finished worker and moves the rest
+  to this seat or another live, briefed seat. Stopping an agent isn't
+  reclaiming its slot.
+```
+
+The seat's first job is the inventory, and its first summary follows that inventory: roster by
+state, what it has dispatched, and anything it needs decided. It retires a finished report with
+proof without asking first, because that's the behaviour the brief asked for. You do the
+lead-level disposition sweep before each heartbeat update and ask about anything completed that's
+still up, which keeps the hourly rule from depending on every seat remembering it alone. When a
+seat's topic runs out, retire or rewire its reports first and then retire the seat rather than
+handing it an unrelated topic, since the finished seat retains no direct reports either.
 
 ## Tab gardening
 
@@ -255,7 +368,10 @@ When you (the coordinator) are being replaced, or you replace another coordinato
 1. **Designate the new coordinator** while the old one is still live: `agentctl coordinator set NEW`. It fixes agent-teams declarations pinned to the old name, moves a pinned coordinator process that was the old harness to the registry designation (or, for a declaration naming no registry, to your harness) so you may send for the team, and flags any other pin (`team_declarations` in its output).
 2. **Check team declarations**: `agent-teams check` green on every host of the fleet. Every red flag (pinned agent, target not live, missing or archived, not the designated coordinator, child tab, tree-root mismatch, designated not a root) names the command that fixes it.
 3. **Drain or forward the old inbox**: `agentctl drain OLD`; senders holding `undeliverable` messages (kept as `deferred`) retry with `agent-teams pump` after step 1; each sending host's `watch-agents` pumps every 10 minutes.
-4. **Retire the old coordinator** last: `agentctl stop OLD --handover-to NEW`. Stopping the live designated coordinator without a handover is refused for exactly this reason.
+4. **Hand over the heartbeat and the daily root** while the old coordinator can still answer for them. A chat root the owner reads each day is owned state, not a habit in somebody's context, and a turnover is exactly when it gets dropped: in one case the new coordinator posted a day's updates into an older thread and opened that day's root late in the evening, because nothing in the handover named the root. So the channel, the current root, its date, the owner's timezone, the cadence and the timer or seat that drives it live in a durable ledger file in the harness, one line per root, rather than in a pane. "Today" always means the owner's calendar day in that named timezone, never the host's day. The handover names that file, today's channel and root, and the next update due.
+
+   The incoming coordinator then runs the cheap check before it posts any update or retires the old seat, and again at its first tick: read the ledger's newest line and confirm it names the owner's today, the channel and a root, and that whatever drives the cadence is still enabled. That's one file read, so there's no reason to defer it. If the line names an earlier owner day, open today's root now, say plainly that it's late and where the earlier updates landed, and append the line. Never keep posting into an old thread because it's the one you were handed, and never treat a missing ledger as proof no heartbeat exists — ask the outgoing seat or the owner channel's recent roots, then write the ledger you wished you'd been given.
+5. **Retire the old coordinator** last: `agentctl stop OLD --handover-to NEW`. Stopping the live designated coordinator without a handover is refused for exactly this reason.
 
 A send answered `undeliverable` is never lost and never delivered: it stays in the sender's outbox until the target is fixed. Treat any `undeliverable` you receive, or a watch-agents notice that this host refused messages as undeliverable, as a handover that was done out of order.
 
@@ -285,8 +401,9 @@ that adds or removes support for one harness.
   that pass, later routine digests keep `--min-notice-interval` (default 600 seconds), and a
   blocked agent, a `BLOCKED:` verdict, a dead agent, or a red alert bypasses it with the
   pending routine lines. Act on the digest rather than waiting for a sweep, and run one
-  watcher, not `watch-agents` and `inbox watch` together. Give each manager its own tick
-  config, state directory, and recipient.
+  watcher, not `watch-agents` and `inbox watch` together. Where tick-hub runs, give each
+  manager its own tick config, state directory, and recipient; the topic-seat brief names the
+  hourly driver either way.
 
 ## Slot lifecycle
 
