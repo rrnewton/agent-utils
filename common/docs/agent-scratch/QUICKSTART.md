@@ -10,7 +10,7 @@ root helper, configuration, and sudoers text, then provisions with
 ```sh
 agent-scratch create build-a --purpose 'build cache' --owner agent-a \
   --lane lane-a --readme 'Disposable cache for one build.'
-agent-scratch list --format json
+agent-scratch list --json
 agent-scratch renew build-a --ttl 3d
 agent-scratch reap
 ```
@@ -18,4 +18,6 @@ agent-scratch reap
 Work in the printed `work/` path. Defaults are 3d and 16GiB. Warnings
 arrive at 24h and 1h where the grant reaches them. `reap` is a dry run
 unless `--apply` is given. Problem entries are reported, never
-auto-deleted. Run `agent-scratch --userguide` for the full contract.
+auto-deleted. Every report takes `--json`, refusals included, and `release` and `reap`
+accept `--dry-run` for the default spelled out. Run
+`agent-scratch userguide` for the full contract.

@@ -97,7 +97,7 @@ actual bytes stay within them.
 ```sh
 agent-scratch create build-a --purpose 'build cache' --owner agent-a \
   --lane lane-a --readme 'Disposable cache for one build.' --ttl 3d --quota 16GiB
-agent-scratch list --format json
+agent-scratch list --json
 agent-scratch renew build-a --ttl 3d --reason 'build still running'
 agent-scratch release build-a          # report only
 agent-scratch release build-a --yes
@@ -115,8 +115,40 @@ client. A live owner blocks only the reaper; the owner may still release
 on purpose. `init --apply` needs a terminal, the typed mount path, and
 the sudo password.
 
-Reports accept `--format human` or `--format json`. JSON is the stable
-surface. There is no clock flag or environment override.
+Every command that answers a report takes `--json`, before or after the
+command, and the JSON rows are the stable surface. The rows keep the shape
+they always had, because installed reaper units spell `--format json` and
+a cleanup shouldn't move a stable surface to look tidy. What `--json` adds
+is the unhappy path: a refusal prints one `agent-scratch-error/v1`
+document on stdout, naming the command, the message and the exit code,
+while the words still go to stderr. A usage error does the same at exit 2,
+provided the line spelled `--json` or `--format json` in full; an
+abbreviation argparse accepts still works on a line that parses, but it
+doesn't turn a broken one into JSON. An unexpected failure, such as a
+helper timeout, isn't a refusal and gets no document. An unclean reap
+isn't an error either. Its rows are the report, so they print as rows and
+the exit status stays 1. Stdout carries the document alone in every case:
+the human gate's typed-text prompt goes to stderr, and only stdin and
+stderr need a terminal, so a gated report may redirect its JSON.
+
+`init --print-install --json` wraps the whole plan in an
+`agent-scratch-install-plan/v1` document, with `installed` and
+`provisioned` both false, rather than inventing fields for sudoers lines.
+The guides are text, so `--json quickstart` refuses instead of wrapping
+a book; `--help` and `--version` aren't reports and stay text too.
+`--format human` and `--format json` still work, as does `--userguide`,
+because scripts carry those spellings; the help just doesn't teach them
+any more. A line that contradicts itself refuses at exit 2 before touching
+anything: `--json` beside `--format human`, `--dry-run` beside `--apply`,
+`--yes` or `--force`, `--print-install` beside `--apply`, and
+`--userguide` beside any command, since the alias used to win over the
+command after it and a reap spelled that way reaped nothing.
+
+There's no project to discover and no clock flag or environment override.
+The configuration is the root-owned file above, so the current directory
+never decides which image a command touches. That's deliberate, since a
+discovered file would let whoever wrote a directory point the client at
+another image.
 
 ## Warnings and the reaper
 

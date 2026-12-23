@@ -14,11 +14,11 @@ installs no privileged text itself.
 ```sh
 agent-scratch create build-a --purpose 'build cache' --owner agent-a \
   --lane lane-a --readme 'Disposable cache for one build.'
-agent-scratch list --format json
+agent-scratch list --json
 agent-scratch reap
 ```
 
 Defaults are 3d and 16GiB, with 30d and 128GiB maxima per grant, no
 overcommit, and cumulative lane and lifetime caps. Work only in the
 `work/` path `create` prints. Run `agent-scratch quickstart` or
-`agent-scratch --userguide` for the operator contract and its limits.
+`agent-scratch userguide` for the operator contract and its limits.
