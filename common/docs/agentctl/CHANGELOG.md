@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.6] - 2026-12-22
+
+### Fixed
+
+- The agent watcher re-reads the designated coordinator each pass, so a retired startup coordinator can't become the turnover candidate, and stale pending findings get pruned.
+
 ## [0.49.5] - 2026-12-21
 
 ### Fixed
