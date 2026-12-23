@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.16.3 — 2026-12-23
+
+The highlighted paragraph stays with the voice in a huge document. Documents past the chat renderer's size bound weren't reaching its Markdown parser at all, so the server read blank-line runs while the reader drew every heading and list item, and the light fell hundreds of blocks behind; the server now cuts a document with the reader's own block model, so a spoken block names the drawn block it came from. A pause no longer lights segments scheduled minutes ahead either, since only the audio clock says when a segment is playing, and the lit paragraph holds its screen place through a refreshed copy, a banner or a reflow until you scroll away. (#3398 highlighted-paragraph-hold)
+
 ## 0.16.2 — 2026-12-23
 
 A jump target no longer drifts a fraction at a time as messages load around it. Each load restored the row to the top it found, and the browser lands that write on a whole pixel, so the fractions added up while the stay-put hold, which knew where the jump had put the row, ignored anything under a whole pixel. It now holds the row within half a pixel of its landing.

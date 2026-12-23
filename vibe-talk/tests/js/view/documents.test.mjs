@@ -1430,6 +1430,7 @@ async function withReader(options, run) {
   const stops = [];
   const backs = [];
   const statuses = [];
+  const nudges = [];
   const reader = mod.createDocumentsReader({
     intoView: (element, block, inline) => { if (element && typeof element.scrollIntoView === "function") element.scrollIntoView(inline === undefined ? { block } : { block, inline }); },
     api,
@@ -1441,13 +1442,20 @@ async function withReader(options, run) {
     stopSpeaking: (key) => { stops.push(key); },
     onBack: () => { backs.push("back"); },
     onStatus: (text) => { statuses.push(text); },
+    // The scroll owner's delta write (`#3398`): recorded exactly, and
+    // applied by the test's own layout where it has one, clamps included.
+    nudge: (scroller, delta) => {
+      nudges.push(delta);
+      if (options.nudge) options.nudge(scroller, delta);
+      else if (typeof scroller.scrollTop === "number") scroller.scrollTop += delta;
+    },
   });
   const savedDocument = globalThis.document;
   globalThis.document = { createElement: (tag) => readerEl(tag) };
   try {
     await reader.open("demo-doc");
     const buttons = els["doc-outline"].children.map((item) => item.children[0]);
-    await run({ reader, els, headings, buttons, reads, readFroms, stops, backs, statuses });
+    await run({ reader, els, headings, buttons, reads, readFroms, stops, backs, statuses, nudges });
   } finally {
     if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
   }
@@ -3292,6 +3300,393 @@ test("documents reader: a body tap's block stays put through the jump's reports 
     assert.deepEqual(drawn.items[1].scrolls, [{ block: "nearest" }],
       "a fresh Read kept the earlier tap's scroll instead of landing its block clear");
   });
+});
+
+// ---- 7c. the lit paragraph holds its pixel (`#3398 highlighted-paragraph-hold`) ------------------
+//
+// A mutable layout under the reader: each drawn block's box is its place in
+// the document less the scroller's, plus wherever the scroller itself
+// stands, so a test can move the document, the scroller or the reader and
+// the boxes follow as a browser's would. The observers are fakes the test
+// fires by hand, which is what makes the conditions exact — the browser
+// walk is where a real arrival has to raise them itself.
+
+function holdLayout(tops, heights) {
+  const layout = {
+    tops: [...tops],
+    heights: [...heights],
+    areaTop: 0,
+    // The scroller's own dimensions, room to spare until a test takes it
+    // away: the foot is scrollHeight less clientHeight, as the reader
+    // measures it, and both the nudges and a clamp the test stands in
+    // for the browser on stop there.
+    clientHeight: 600,
+    scrollHeight: 10000,
+    foot() {
+      return Math.max(0, layout.scrollHeight - layout.clientHeight);
+    },
+    shiftFrom(at, delta) {
+      for (let i = at; i < layout.tops.length; i += 1) layout.tops[i] += delta;
+    },
+    nudge(area, delta) {
+      area.scrollTop = Math.min(layout.foot(), Math.max(0, area.scrollTop + delta));
+    },
+    clamp(area) {
+      area.scrollTop = Math.min(layout.foot(), Math.max(0, area.scrollTop));
+    },
+    place(els, drawn) {
+      const area = els["scroll-area"];
+      [drawn.heading, ...drawn.items, drawn.closing].forEach((el, at) => {
+        el.getBoundingClientRect = () => {
+          const top = layout.areaTop + layout.tops[at] - area.scrollTop;
+          return { top, bottom: top + layout.heights[at] };
+        };
+      });
+    },
+    top(els, at) {
+      return layout.areaTop + layout.tops[at] - els["scroll-area"].scrollTop;
+    },
+  };
+  return layout;
+}
+
+async function withHoldReader(layout, scrollTop, run, { observers = true } = {}) {
+  const made = { resize: [], mutation: [] };
+  class FakeResize {
+    constructor(cb) { this.cb = cb; this.targets = []; made.resize.push(this); }
+    observe(target) { this.targets.push(target); }
+    disconnect() { this.targets = []; }
+    fire() { this.cb(); }
+  }
+  class FakeMutation {
+    constructor(cb) { this.cb = cb; this.seen = []; made.mutation.push(this); }
+    observe(target, options) { this.seen.push({ target, options }); }
+    disconnect() { this.seen = []; }
+    fire() { this.cb(); }
+  }
+  const saved = { resize: globalThis.ResizeObserver, mutation: globalThis.MutationObserver };
+  if (observers) {
+    globalThis.ResizeObserver = FakeResize;
+    globalThis.MutationObserver = FakeMutation;
+  } else {
+    delete globalThis.ResizeObserver;
+    delete globalThis.MutationObserver;
+  }
+  try {
+    await withReader({ content: LIST_DOC, outline: [], nudge: layout.nudge }, async (ctx) => {
+      const area = ctx.els["scroll-area"];
+      area.scrollTop = scrollTop;
+      Object.defineProperties(area, {
+        clientHeight: { configurable: true, get: () => layout.clientHeight },
+        scrollHeight: { configurable: true, get: () => layout.scrollHeight },
+      });
+      area.getBoundingClientRect = () => (
+        { top: layout.areaTop, bottom: layout.areaTop + layout.clientHeight });
+      const drawn = drawnListBody(ctx.els);
+      layout.place(ctx.els, drawn);
+      ctx.reader.readAloud();
+      await run({
+        ...ctx,
+        drawn,
+        area,
+        report: ctx.reads[0].onReadingBlock,
+        watchers: made,
+        fire: (kind) => { for (const one of made[kind]) one.fire(); },
+        scroll: () => { for (const fn of area.listeners.scroll || []) fn({}); },
+      });
+    });
+  } finally {
+    if (saved.resize === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = saved.resize;
+    if (saved.mutation === undefined) delete globalThis.MutationObserver;
+    else globalThis.MutationObserver = saved.mutation;
+  }
+}
+
+const holdBlocks = () => holdLayout([0, 200, 400, 600, 800], [100, 100, 100, 100, 100]);
+
+test("documents reader: layout under the lit paragraph is undone exactly, below it for free (#3398)", async () => {
+  const layout = holdBlocks();
+  await withHoldReader(layout, 300, async ({ els, drawn, area, report, nudges, watchers, fire }) => {
+    report(2);
+    assert.deepEqual(drawn.items[1].scrolls, [], "the premise: block 2 already stands clear at 100px");
+    assert.equal(layout.top(els, 2), 100);
+    assert.equal(watchers.resize.length, 1, "the hold built no size watch");
+    assert.deepEqual(watchers.resize[0].targets, [els["doc-body"], area],
+      "the size watch doesn't cover the body and the scroller");
+    assert.equal(watchers.mutation.length, 1, "the hold built no mutation watch");
+    assert.equal(watchers.mutation[0].seen[0].target, els["doc-body"]);
+    assert.equal(watchers.mutation[0].seen[0].options.childList, true);
+    // Growth below the paragraph extends below it (R12): no write at all.
+    layout.shiftFrom(3, 90);
+    fire("resize");
+    assert.deepEqual(nudges, [], "an arrival below the lit paragraph scrolled the reader");
+    // Half a pixel is as exact as a whole-pixel scroll write gets (R11), and
+    // the next half makes a whole one the hold still owes.
+    layout.shiftFrom(0, 0.5);
+    fire("resize");
+    assert.deepEqual(nudges, [], "half a pixel of drift bought a scroll write");
+    layout.shiftFrom(0, 0.5);
+    fire("resize");
+    assert.deepEqual(nudges, [1], "a pixel of drift wasn't undone by exactly a pixel");
+    assert.equal(layout.top(els, 2), 100);
+    // The fetching notice going, above the paragraph: a mutation alone.
+    layout.shiftFrom(0, -37.5);
+    fire("mutation");
+    assert.deepEqual(nudges, [1, -37.5], "the notice going wasn't undone by its exact height");
+    assert.equal(layout.top(els, 2), 100);
+    // A reflow isn't a uniform shift: the blocks above wrap taller and the
+    // lit one does too, and only its own drift is owed.
+    layout.tops = [-36.5, 180, 430, 760, 1000];
+    layout.heights = [120, 140, 160, 140, 120];
+    fire("resize");
+    assert.deepEqual(nudges, [1, -37.5, 66.5], "the reflow wasn't undone by the lit block's own drift");
+    assert.equal(layout.top(els, 2), 100);
+    // A banner taking a row over the scroller moves the scroller, not the
+    // document in it. The paragraph keeps its place on the screen, so the
+    // scroller-relative place is the one that gives.
+    layout.areaTop = 44;
+    fire("resize");
+    assert.deepEqual(nudges, [1, -37.5, 66.5, 44], "a banner over the scroller carried the paragraph down");
+    assert.equal(layout.top(els, 2), 100);
+  });
+});
+
+test("documents reader: a changed copy relights its block in place, and a foot clamp doesn't loop (#3398)", async () => {
+  const layout = holdBlocks();
+  await withHoldReader(layout, 300, async ({ els, drawn, area, report, nudges, fire }) => {
+    report(2);
+    // The refreshed copy: the body replaced whole, its earlier paragraphs
+    // taller, the light gone with the node it stood on.
+    layout.shiftFrom(0, 120);
+    els["doc-body"].children = [];
+    els["doc-body"].childNodes = [];
+    const fresh = drawnListBody(els);
+    layout.place(els, fresh);
+    fire("mutation");
+    assert.equal(fresh.items[1].getAttribute("data-reading-block"), "current",
+      "the changed copy left the voice's block unlit until a later segment");
+    assert.equal(drawn.items[1].getAttribute("data-reading-block"), null,
+      "the light stayed on the detached node as well");
+    assert.deepEqual(nudges, [120], "the changed copy wasn't undone by its exact shift");
+    assert.equal(layout.top(els, 2), 100);
+    // Near the foot the document hasn't the room the pixel needs. One write
+    // a condition, clamped, rather than a correction chasing itself.
+    layout.scrollHeight = area.scrollTop + 20 + layout.clientHeight;
+    layout.shiftFrom(0, 80);
+    fire("resize");
+    assert.deepEqual(nudges, [120, 80]);
+    assert.equal(layout.top(els, 2), 160, "the premise: the clamp left the paragraph short of its pixel");
+    fire("resize");
+    assert.deepEqual(nudges, [120, 80, 60], "a clamped hold asked more than once for one condition");
+    assert.equal(layout.top(els, 2), 160);
+    // Growth below makes the room again, and the original pixel is still
+    // the one owed — accepting the clamped place would have lost it.
+    layout.scrollHeight += 500;
+    layout.shiftFrom(3, 500);
+    fire("resize");
+    assert.deepEqual(nudges, [120, 80, 60, 60]);
+    assert.equal(layout.top(els, 2), 100, "room coming back didn't restore the paragraph's pixel");
+  });
+});
+
+test("documents reader: a pure foot clamp keeps the hold and following, whichever event says so first (#3398)", async () => {
+  // A refreshed copy shrinks below the lit paragraph. Nothing above it
+  // moves, so the browser's clamp is a cancelling move exactly like a
+  // reader's scroll — except that the scroller came back up onto its
+  // maximum, which no hand can do. The observer hears about it first.
+  const shrank = holdBlocks();
+  shrank.scrollHeight = 900;
+  await withHoldReader(shrank, 300, async ({ els, drawn, area, report, nudges, fire, scroll }) => {
+    report(2);
+    assert.equal(area.scrollTop, shrank.foot(), "the premise: the reader stands at the foot");
+    assert.equal(shrank.top(els, 2), 100);
+    shrank.tops[3] = 550;
+    shrank.tops[4] = 650;
+    shrank.scrollHeight = 780;
+    els["doc-body"].children = [];
+    els["doc-body"].childNodes = [];
+    const fresh = drawnListBody(els);
+    shrank.place(els, fresh);
+    shrank.clamp(area);
+    assert.equal(area.scrollTop, 180, "the premise: the clamp took the scroller back up by 120px");
+    assert.equal(shrank.top(els, 2), 220, "the premise: the paragraph went down by exactly as much");
+    fire("mutation");
+    assert.deepEqual(nudges, [], "a clamp with no room behind it bought a scroll write");
+    assert.equal(fresh.items[1].getAttribute("data-reading-block"), "current",
+      "the copy that shrank below the paragraph left it unlit");
+    assert.equal(drawn.items[1].getAttribute("data-reading-block"), null);
+    // The clamp's own scroll event, arriving after the observer: the
+    // memory already stands at the clamped place, so it says nothing.
+    scroll();
+    // Room comes back below, and a later condition retries the pixel the
+    // landing chose rather than the place the clamp left.
+    shrank.tops[3] = 600;
+    shrank.tops[4] = 800;
+    shrank.scrollHeight = 900;
+    fire("resize");
+    assert.deepEqual(nudges, [120], "room coming back didn't restore the paragraph's pixel");
+    assert.equal(shrank.top(els, 2), 100);
+    // Following was never paused, which is the part that matters: arrivals
+    // below put the next block off screen, and its report still goes to it.
+    shrank.shiftFrom(3, 400);
+    shrank.scrollHeight += 400;
+    fire("resize");
+    assert.deepEqual(nudges, [120], "growth below the lit paragraph scrolled the reader");
+    report(3);
+    assert.equal(shrank.top(els, 3), 700, "the premise: the next block stands off screen");
+    assert.deepEqual(fresh.items[2].scrolls, [{ block: "nearest" }],
+      "a foot clamp paused following, so the next boundary lit its block off screen");
+  });
+
+  // The window grows taller instead, and here the clamp's scroll event
+  // beats the size report to it. The listener has to know a clamp too, or
+  // it breaks the hold before the observer ever sees the shape.
+  const taller = holdBlocks();
+  taller.scrollHeight = 900;
+  await withHoldReader(taller, 300, async ({ els, area, report, nudges, fire, scroll }) => {
+    report(2);
+    taller.clientHeight = 720;
+    taller.clamp(area);
+    assert.equal(area.scrollTop, 180);
+    assert.equal(taller.top(els, 2), 220);
+    scroll();
+    fire("resize");
+    assert.deepEqual(nudges, [120], "the size report didn't retry the pixel a clamp took");
+    assert.equal(area.scrollTop, 180, "the retry found room a taller window hadn't left");
+    assert.equal(taller.top(els, 2), 220);
+    // The window back to its own height is the condition with the room.
+    taller.clientHeight = 600;
+    fire("resize");
+    assert.deepEqual(nudges, [120, 120]);
+    assert.equal(area.scrollTop, taller.foot());
+    assert.equal(taller.top(els, 2), 100, "a clamp the scroll listener saw first lost the pixel");
+    // A hand leaving the same foot upwards ends below the maximum, and
+    // the memory the clamp refreshed hides none of it.
+    area.scrollTop -= 120;
+    scroll();
+    taller.shiftFrom(0, 60);
+    fire("resize");
+    assert.deepEqual(nudges, [120, 120], "a scroll up from the foot read as another clamp");
+    assert.equal(area.scrollTop, 180);
+  });
+
+  // Down onto the foot is a hand too, and a host that reports no
+  // dimensions shows no foot for a clamp to end at.
+  const down = holdBlocks();
+  down.scrollHeight = 900;
+  await withHoldReader(down, 180, async ({ area, report, nudges, fire, scroll }) => {
+    report(2);
+    area.scrollTop = down.foot();
+    scroll();
+    down.shiftFrom(0, 60);
+    fire("resize");
+    assert.deepEqual(nudges, [], "a scroll down to the foot read as a clamp");
+  });
+  const bare = holdBlocks();
+  bare.scrollHeight = 900;
+  await withHoldReader(bare, 300, async ({ area, report, nudges, fire, scroll }) => {
+    report(2);
+    bare.scrollHeight = undefined;
+    bare.clientHeight = undefined;
+    area.scrollTop = 180;
+    scroll();
+    fire("resize");
+    assert.deepEqual(nudges, [], "a host with no scroller dimensions invented a foot");
+  });
+});
+
+test("documents reader: the reader's scroll breaks the hold and pauses following until the read catches up (#3398)", async () => {
+  const layout = holdBlocks();
+  await withHoldReader(layout, 300, async ({ els, drawn, area, report, nudges, fire, scroll }) => {
+    report(2);
+    // The reader scrolls well ahead: the scroller and the block go opposite
+    // ways by the same amount. A foot clamp imitates that shape exactly,
+    // but this scroll goes down and doesn't end at the foot either.
+    area.scrollTop += 500;
+    scroll();
+    layout.shiftFrom(0, 60);
+    fire("mutation");
+    fire("resize");
+    assert.deepEqual(nudges, [], "an arrival after the reader scrolled dragged them back");
+    assert.equal(area.scrollTop, 800);
+    // The next boundary lights its block where it stands, off screen.
+    report(3);
+    assert.equal(drawn.items[2].getAttribute("data-reading-block"), "current",
+      "a paused follow stopped lighting blocks");
+    assert.deepEqual(drawn.items[2].scrolls, [], "the next boundary dragged the reader back");
+    assert.equal(area.scrollTop, 800);
+    layout.shiftFrom(0, 40);
+    fire("resize");
+    assert.deepEqual(nudges, [], "a reflow while following was paused moved the reader");
+    // The read catches up with where the reader went: following resumes by
+    // itself, and the paragraph it lands on is held from there.
+    report(4);
+    assert.equal(layout.top(els, 4), 100, "the premise: block 4 stands in view again");
+    layout.shiftFrom(0, 25);
+    fire("resize");
+    assert.deepEqual(nudges, [25], "following didn't resume once a reported block stood in view");
+    assert.equal(layout.top(els, 4), 100);
+  });
+});
+
+test("documents reader: a tapped block is held where the tap left it, and a tap resumes following (#3398, #2266)", async () => {
+  const layout = holdBlocks();
+  await withHoldReader(layout, 430, async ({ els, drawn, area, reads, nudges, fire, scroll }) => {
+    // Block 2 stands cut off by the scroller's head, as a tapped block may.
+    assert.equal(layout.top(els, 2), -30);
+    await flush(dispatchClick(els["doc-body"], { target: drawn.items[1] }));
+    assert.equal(reads.length, 2, "the body tap started no jump");
+    reads[1].onReadingBlock(2);
+    assert.deepEqual(drawn.items[1].scrolls, [], "the tap's landing yanked its own block clear");
+    layout.shiftFrom(0, 45);
+    fire("mutation");
+    assert.deepEqual(nudges, [45], "an arrival moved the tapped block off the place the tap left it");
+    assert.equal(layout.top(els, 2), -30);
+    // Away by hand, then a tap on what's in front of the reader now: a read
+    // they asked for follows again, without any block having to catch up.
+    area.scrollTop += 400;
+    scroll();
+    layout.shiftFrom(0, 30);
+    fire("resize");
+    assert.deepEqual(nudges, [45], "an arrival after the reader scrolled dragged them back");
+    await flush(dispatchClick(els["doc-body"], { target: drawn.closing }));
+    assert.equal(reads.length, 3, "the second body tap started no jump");
+    reads[2].onReadingBlock(4);
+    assert.deepEqual(drawn.closing.scrolls, [], "the tap's landing yanked its own block clear");
+    const landed = layout.top(els, 4);
+    layout.shiftFrom(0, -35);
+    fire("resize");
+    assert.deepEqual(nudges, [45, -35], "a tap didn't resume the hold");
+    assert.equal(layout.top(els, 4), landed);
+  });
+});
+
+test("documents reader: a paragraph taller than the port is left covering it, and held there (#3398)", async () => {
+  const layout = holdLayout([0, 200, 400, 1400, 1600], [100, 100, 900, 100, 100]);
+  await withHoldReader(layout, 500, async ({ els, drawn, report, nudges, fire }) => {
+    assert.equal(layout.top(els, 2), -100, "the premise: the tall paragraph covers the whole port");
+    report(2);
+    assert.deepEqual(drawn.items[1].scrolls, [],
+      "a paragraph that can never stand wholly clear was moved within itself");
+    layout.shiftFrom(0, 70);
+    fire("resize");
+    assert.deepEqual(nudges, [70]);
+    assert.equal(layout.top(els, 2), -100);
+  });
+  // A host with neither observer still reads, and still notices the reader
+  // scrolling: the scroll watch doesn't depend on the layout one.
+  const bare = holdBlocks();
+  await withHoldReader(bare, 300, async ({ drawn, area, report, watchers, scroll }) => {
+    report(2);
+    assert.deepEqual(watchers, { resize: [], mutation: [] });
+    area.scrollTop += 500;
+    scroll();
+    report(3);
+    assert.equal(drawn.items[2].getAttribute("data-reading-block"), "current");
+    assert.deepEqual(drawn.items[2].scrolls, [],
+      "without observers the next boundary dragged the reader back");
+  }, { observers: false });
 });
 
 test("documents reader: a tap on a block reads from that block only while reading (#1505, #1543)", async () => {

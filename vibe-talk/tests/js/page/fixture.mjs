@@ -11137,9 +11137,21 @@ async function neutralReadBack(page, { pending = spokenDraft(), said, before = n
  * Walk the test clock forward `ms`, firing each timer whose delay runs out on the way, in the order
  * they fall due, and letting what each one starts finish. For behaviour that depends on how often
  * something happens and how long since a timer was armed, which `expireTimers` cannot express.
+ *
+ * A running audio context keeps time with the walk (`#3398 highlighted-paragraph-hold`): in a
+ * browser its clock advances for exactly the stretch each step covers, and code that asks the
+ * audio clock where the voice is — rather than believing the timer that woke it — would
+ * otherwise wait for time this fixture never gave it. Suspended, it stands still, as a held
+ * clock does. `expireTimers` deliberately doesn't do this, since firing one timer by its delay
+ * says nothing about how long the audio clock ran in between; a pause can spend the whole delay.
  */
 async function passTime(page, ms) {
   const end = page.clock() + ms;
+  const moveClock = (to) => {
+    const elapsed = to - page.clock();
+    if (elapsed > 0 && page.audio && page.audio.state === "running") page.audio.currentTime += elapsed / 1000;
+    page.setClock(to);
+  };
   for (let fired = 0; fired < 10_000; fired += 1) {
     let next = null;
     for (const [id, timer] of page.timers) {
@@ -11148,11 +11160,11 @@ async function passTime(page, ms) {
     }
     if (next === null) break;
     page.timers.delete(next.id);
-    page.setClock(Math.max(page.clock(), next.due));
+    moveClock(Math.max(page.clock(), next.due));
     next.timer.fn();
     await page.settle();
   }
-  page.setClock(end);
+  moveClock(end);
 }
 
 // --- `#277 reply-in-column` ---------------------------------------------------------------------

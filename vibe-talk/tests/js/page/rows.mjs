@@ -3600,8 +3600,18 @@ test("a prepared read PLAYS AS IT ARRIVES, rather than after the ~225 KB an <aud
   assert.equal(hush.startedAt, 0.5, "the pre-roll was not given its lead");
   assert.equal(audio.sources[0].startedAt, 0.8, "the first piece did not follow its pre-roll");
 
-  // `playing` is when speech is due, not when the piece was queued.
+  stream.controller.bytes(samples.subarray(3));
+  await page.settle();
+  assert.equal(audio.sources.length, 3);
+  assert.deepEqual([...audio.sources[2].buffer.getChannelData(0)], [-1, 0.25], "a split sample was garbled");
+  assert.equal(audio.sources[2].startedAt, 0.8 + 1 / 24000, "the next piece did not follow on without a gap");
+
+  // `playing` is when speech is due, not when the piece was queued. `#3398`: the timer only
+  // wakes the page, and the audio clock reaching the first sample is what announces it, so the
+  // clock moves with the wakeup — a piece arriving after it had would really be an underrun,
+  // which is why the split sample above arrives first.
   page.setClock(tappedAt + 840);
+  audio.currentTime = 0.8;
   assert.equal(page.expireTimers(800), 1, "nothing waited for the first sample to reach the speaker");
   await page.settle();
   // The very first sample is loud, so speech begins exactly when playback does. `#191
@@ -3613,12 +3623,6 @@ test("a prepared read PLAYS AS IT ARRIVES, rather than after the ~225 KB an <aud
     tap_to_audible_ms: 840,
     tap_to_speech_ms: 840,
   }]);
-
-  stream.controller.bytes(samples.subarray(3));
-  await page.settle();
-  assert.equal(audio.sources.length, 3);
-  assert.deepEqual([...audio.sources[2].buffer.getChannelData(0)], [-1, 0.25], "a split sample was garbled");
-  assert.equal(audio.sources[2].startedAt, 0.8 + 1 / 24000, "the next piece did not follow on without a gap");
 
   stream.controller.drop();
   await page.settle();
@@ -3653,13 +3657,14 @@ test("a streamed read reports when SPEECH began, after the silence it opens with
   stream.controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(250).fill(20))));
   await page.settle();
   page.setClock(tappedAt + 840);
+  page.audio.currentTime = 0.8;
   assert.equal(page.expireTimers(800), 1, "nothing waited for the first sample to reach the speaker");
   await page.settle();
   assert.deepEqual(page.speechTimingCalls, [], "the report went before speech could be timed");
 
-  // Then speech, 0.25 s into the stream, arriving 60 ms after the first sample began to play.
-  page.setClock(tappedAt + 600);
-  page.audio.currentTime = 0.56;
+  // Then speech, 0.25 s into the stream, arriving as the first sample begins to play. `#3398`:
+  // the wall and audio clocks stay where the wakeup left them — this used to rewind both,
+  // because the timer alone had been enough to announce `playing`.
   stream.controller.bytes(pcm(20, 20, 0x2000, 0x2000));
   await page.settle();
   assert.equal(page.speechTimingCalls.length, 1, "speech arrived and nothing was reported");
@@ -3679,6 +3684,7 @@ test("...and a read that stays quiet still reports, without a speech time, after
   await page.settle();
   page.audioStreams[0].controller.bytes(joined(wavHeader(1000, 1), pcm(1, 2, 3)));
   await page.settle();
+  page.audio.currentTime = 0.8;
   page.expireTimers(800);
   await page.settle();
   assert.deepEqual(page.speechTimingCalls, []);

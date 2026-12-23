@@ -106,8 +106,11 @@ use crate::config::Config;
 use crate::heading::HeadingTags;
 use crate::model::{ChannelInfo, MentionName, Message};
 
+mod document_blocks;
 pub mod highlight;
 pub mod references;
+
+pub use document_blocks::document_source_blocks;
 
 /// How one provider writes message text, where that differs from GitHub-flavoured Markdown.
 ///
@@ -1701,6 +1704,11 @@ fn has_code_block<'a>(root: &'a AstNode<'a>) -> bool {
 // reads from the HTML it rendered, in order, or the message is one block. The page checks the
 // same against the kinds it is sent, and highlights the whole body when they differ. A mismatch
 // costs the highlight its precision, never the read.
+//
+// A document is none of this. The reader draws it with a block model of its own, at any size, so
+// its spoken blocks come from that model instead ([`document_source_blocks`],
+// `#3398 highlighted-paragraph-hold`); this cut is for what chat rendering draws, a channel
+// message or a Discuss summary.
 
 /// What one block of a drawn body is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -1725,8 +1733,9 @@ pub enum BlockKind {
 pub struct SourceBlock {
     /// The element the page draws it as.
     pub kind: BlockKind,
-    /// The text it was drawn from: a slice of what was parsed, never anything the page sent, less
-    /// a list item's bullet.
+    /// The text it was drawn from, never anything the page sent, less a list item's bullet: a
+    /// slice of what was parsed for a message, and for a document the lines the reader drew it
+    /// from ([`document_source_blocks`] says what each kind keeps of them).
     pub source: String,
 }
 

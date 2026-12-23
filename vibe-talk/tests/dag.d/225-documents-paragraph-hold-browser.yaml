@@ -1,0 +1,19 @@
+steps:
+  # `#3398 highlighted-paragraph-hold` (owner P0, ui-rules R11/R12): a lit paragraph deep in
+  # a huge document keeps its pixel through the notice going, a changed copy, the 900px
+  # measure and a 150% root font, and a wheel and a touch drag both leave the reader put.
+  - group: check
+    job: documents-paragraph-hold-browser
+    desc: the lit paragraph in a huge document holds its exact pixel through the fetching notice going, a changed copy replacing the body, the 900px reading measure both ways and a 150% root font, with theme and text size as no-move controls, jumps from either fold and into a paragraph taller than the port, and a wheel and a touch drag that nothing later undoes, against the real server in current Chromium at 1100x800 and 393x852 (#3398)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/documents_paragraph_hold_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 90
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

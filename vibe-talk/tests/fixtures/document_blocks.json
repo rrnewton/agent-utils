@@ -1,0 +1,252 @@
+{
+  "about": "#3398 highlighted-paragraph-hold: the cut a document is drawn and spoken in, held from both sides. The page test (tests/js/view/documents-blocks.test.mjs) cuts each case with documentReadBlocks and finds each marker in that block's text, and counts the drawn blocks too; the Rust test (src/render/document_blocks.rs) cuts it with document_source_blocks and finds each marker in that block's source. A rule is no block. A marker is null only where a block draws no words at all, which still counts as a block. Markers sit late in a block where that is what proves the block held together.",
+  "cases": [
+    {
+      "name": "a heading glued to prose stays its own block",
+      "markdown": "# mGlueHead Title\nmGlueProse directly under it.\n## mGlueNext Next ##\nmGlueTail after that.\n",
+      "blocks": [
+        { "kind": "heading", "marker": "mGlueHead" },
+        { "kind": "paragraph", "marker": "mGlueProse" },
+        { "kind": "heading", "marker": "mGlueNext" },
+        { "kind": "paragraph", "marker": "mGlueTail" }
+      ]
+    },
+    {
+      "name": "a loose list ends at each blank line",
+      "markdown": "- mLooseA first\n\n- mLooseB second\n\n  mLooseTail indented after a blank line\n",
+      "blocks": [
+        { "kind": "item", "marker": "mLooseA" },
+        { "kind": "item", "marker": "mLooseB" },
+        { "kind": "paragraph", "marker": "mLooseTail" }
+      ]
+    },
+    {
+      "name": "a lazy continuation ends a list and a quote",
+      "markdown": "- mLazyItem item\nmLazyProse at the left margin\n- mLazyNext next item\n\n> mLazyQuote quoted\nmLazyAfter not quoted\n",
+      "blocks": [
+        { "kind": "item", "marker": "mLazyItem" },
+        { "kind": "paragraph", "marker": "mLazyProse" },
+        { "kind": "item", "marker": "mLazyNext" },
+        { "kind": "quote", "marker": "mLazyQuote" },
+        { "kind": "paragraph", "marker": "mLazyAfter" }
+      ]
+    },
+    {
+      "name": "an indented continuation joins its item",
+      "markdown": "- first wrapping\n  over two lines\n\tand a tabbed line mContA\n- second\n  • typed under it mContB\n",
+      "blocks": [
+        { "kind": "item", "marker": "mContA" },
+        { "kind": "item", "marker": "mContB" }
+      ]
+    },
+    {
+      "name": "a nested list is flat items, and the other kind starts a list",
+      "markdown": "- mNestOuter outer\n  - mNestInner inner\n    1. mNestNumbered numbered\n  - mNestBack back\n- mNestOuter2 outer two\n",
+      "blocks": [
+        { "kind": "item", "marker": "mNestOuter" },
+        { "kind": "item", "marker": "mNestInner" },
+        { "kind": "item", "marker": "mNestNumbered" },
+        { "kind": "item", "marker": "mNestBack" },
+        { "kind": "item", "marker": "mNestOuter2" }
+      ]
+    },
+    {
+      "name": "ordered markers, tasks, and marker edges that open nothing",
+      "markdown": "2) mOrdA second\n3. mOrdB third\n- [ ] mTaskOpen open\n- [x] mTaskDone done\n\n1234567890. mTenDigits not an item\n\n####### mSevenHashes not a heading\n\n#mNoSpace not a heading\n",
+      "blocks": [
+        { "kind": "item", "marker": "mOrdA" },
+        { "kind": "item", "marker": "mOrdB" },
+        { "kind": "item", "marker": "mTaskOpen" },
+        { "kind": "item", "marker": "mTaskDone" },
+        { "kind": "paragraph", "marker": "mTenDigits" },
+        { "kind": "paragraph", "marker": "mSevenHashes" },
+        { "kind": "paragraph", "marker": "mNoSpace" }
+      ]
+    },
+    {
+      "name": "a block of its own ends a list even indented",
+      "markdown": "- mItemBlock item\n  ## mItemHead heading ends the list\n  > mItemQuote quoted\n",
+      "blocks": [
+        { "kind": "item", "marker": "mItemBlock" },
+        { "kind": "heading", "marker": "mItemHead" },
+        { "kind": "quote", "marker": "mItemQuote" }
+      ]
+    },
+    {
+      "name": "a tilde fence is prose, as the reader draws it",
+      "markdown": "~~~text\ncode mTilde inside\n~~~\n\nmTildeAfter after.\n",
+      "blocks": [
+        { "kind": "paragraph", "marker": "mTilde" },
+        { "kind": "paragraph", "marker": "mTildeAfter" }
+      ]
+    },
+    {
+      "name": "a four-backtick fence closes at the first three backticks",
+      "markdown": "````text\nmFourCode inside\n```\nmFourMid between\n````\n",
+      "blocks": [
+        { "kind": "code", "marker": "mFourCode" },
+        { "kind": "paragraph", "marker": "mFourMid" },
+        { "kind": "code", "marker": null }
+      ]
+    },
+    {
+      "name": "an unterminated fence runs to the end",
+      "markdown": "```rust\nlet answer = 42;\nmUnterm to the end",
+      "blocks": [
+        { "kind": "code", "marker": "mUnterm" }
+      ]
+    },
+    {
+      "name": "backticks inside a code line close nothing, and a closing fence draws nothing",
+      "markdown": "```text\nlet x = 1; ``` mCodeInline still code\n``` trailing words drawn nowhere\nmCodeAfter after.\n",
+      "blocks": [
+        { "kind": "code", "marker": "mCodeInline" },
+        { "kind": "paragraph", "marker": "mCodeAfter" }
+      ]
+    },
+    {
+      "name": "a link reference is drawn, so it is a block",
+      "markdown": "Read [the guide][guide] mLinkUse now.\n\n[guide]: https://example.com/guide mRefDef\n",
+      "blocks": [
+        { "kind": "paragraph", "marker": "mLinkUse" },
+        { "kind": "paragraph", "marker": "mRefDef" }
+      ]
+    },
+    {
+      "name": "typed bullets are one drawn paragraph",
+      "markdown": "Typed list follows.\n• first\n• last mTypedLast\n",
+      "blocks": [
+        { "kind": "paragraph", "marker": "mTypedLast" }
+      ]
+    },
+    {
+      "name": "a table whose rows do not match its header",
+      "markdown": "| Name | Count |\n| --- | --- |\n| alpha | 2 | extra |\n| mTableShort |\nTail mTableTail has no pipe.\n",
+      "blocks": [
+        { "kind": "table", "marker": "mTableShort" },
+        { "kind": "paragraph", "marker": "mTableTail" }
+      ]
+    },
+    {
+      "name": "tables without outer pipes, over a quote, and over one separator cell",
+      "markdown": "Name | Count\n--- | ---\nmTableBare | 3\n\n> quoted | piped\n| --- | --- |\n| mTableQuote | 4 |\n\na | b\n---\nmTableSingle | x\n",
+      "blocks": [
+        { "kind": "table", "marker": "mTableBare" },
+        { "kind": "table", "marker": "mTableQuote" },
+        { "kind": "table", "marker": "mTableSingle" }
+      ]
+    },
+    {
+      "name": "piped prose over no separator is a paragraph",
+      "markdown": "a | b\nnot a separator mPipeTail\n",
+      "blocks": [
+        { "kind": "paragraph", "marker": "mPipeTail" }
+      ]
+    },
+    {
+      "name": "a table, quote and fence glued to prose each start a block",
+      "markdown": "mGluePara prose\nName | Count\n--- | ---\nmGluedTable | 1\n> mGluedQuote quoted\n```\nmGluedCode code\n```\nmGluedTail tail\n",
+      "blocks": [
+        { "kind": "paragraph", "marker": "mGluePara" },
+        { "kind": "table", "marker": "mGluedTable" },
+        { "kind": "quote", "marker": "mGluedQuote" },
+        { "kind": "code", "marker": "mGluedCode" },
+        { "kind": "paragraph", "marker": "mGluedTail" }
+      ]
+    },
+    {
+      "name": "rules draw no spoken block",
+      "markdown": "above mRuleA\n---\nbetween mRuleB\n***\nbelow mRuleC\n___\n",
+      "blocks": [
+        { "kind": "paragraph", "marker": "mRuleA" },
+        { "kind": "paragraph", "marker": "mRuleB" },
+        { "kind": "paragraph", "marker": "mRuleC" }
+      ]
+    },
+    {
+      "name": "a setext underline and front matter are prose and rules",
+      "markdown": "Title mSetext\n===\n\n---\ntitle: mYaml\n---\nbody mYamlBody\n",
+      "blocks": [
+        { "kind": "paragraph", "marker": "mSetext" },
+        { "kind": "paragraph", "marker": "mYaml" },
+        { "kind": "paragraph", "marker": "mYamlBody" }
+      ]
+    },
+    {
+      "name": "a blank quoted line holds a quote together, a blank line does not",
+      "markdown": "> first\n>\n> still the first mQuoteA\n\n> second quote mQuoteB\n",
+      "blocks": [
+        { "kind": "quote", "marker": "mQuoteA" },
+        { "kind": "quote", "marker": "mQuoteB" }
+      ]
+    },
+    {
+      "name": "indentation alone makes no code, and a heading or item may be indented",
+      "markdown": "    four spaces is prose mIndentCode\n\n   ## heading mIndentHead\n\n\t- item mIndentItem\n",
+      "blocks": [
+        { "kind": "paragraph", "marker": "mIndentCode" },
+        { "kind": "heading", "marker": "mIndentHead" },
+        { "kind": "item", "marker": "mIndentItem" }
+      ]
+    },
+    {
+      "name": "nothing but blanks and rules",
+      "markdown": "  \n\n---\n***\n\t\n",
+      "blocks": []
+    },
+    {
+      "name": "blocks that draw no words still count",
+      "markdown": "```\n```\n>\n\nmEmptyAfter after\n",
+      "blocks": [
+        { "kind": "code", "marker": null },
+        { "kind": "quote", "marker": null },
+        { "kind": "paragraph", "marker": "mEmptyAfter" }
+      ]
+    },
+    {
+      "name": "CRLF, a lone carriage return, and a NUL",
+      "markdown": "# mCrlfHead\r\nprose mCrlf\u0000Para\r- mCrlfItem\r\n",
+      "blocks": [
+        { "kind": "heading", "marker": "mCrlfHead" },
+        { "kind": "paragraph", "marker": "mCrlfPara" },
+        { "kind": "item", "marker": "mCrlfItem" }
+      ]
+    },
+    {
+      "name": "the page's own whitespace, not the server language's",
+      "markdown": "#\ufeffmFeffHead heading\n\n#\u0085mNelPara not a heading\n\n\ufeffmFeffPara after a byte order mark\n\n- item mSpaceItem\n\u00a0mNbspTail not indented\n\n# separated\u2028tail\nstill the same paragraph mLineSepEnd\n",
+      "blocks": [
+        { "kind": "heading", "marker": "mFeffHead" },
+        { "kind": "paragraph", "marker": "mNelPara" },
+        { "kind": "paragraph", "marker": "mFeffPara" },
+        { "kind": "item", "marker": "mSpaceItem" },
+        { "kind": "paragraph", "marker": "mNbspTail" },
+        { "kind": "paragraph", "marker": "mLineSepEnd" }
+      ]
+    },
+    {
+      "name": "prose ends at a heading-shaped line holding a line separator, which is prose itself",
+      "markdown": "Prose before it mSepBefore ends here.\n# separated\u2028tail\nstill the same paragraph mSepAfter\n",
+      "blocks": [
+        { "kind": "paragraph", "marker": "mSepBefore" },
+        { "kind": "paragraph", "marker": "mSepAfter" }
+      ]
+    }
+  ],
+  "generated": {
+    "about": "One section, repeated with {n} as a three-digit count from 000 and joined by join, which makes a document comfortably over 16 KiB: the size at which the channel renderer stops parsing and the server used to fall back to blank-line runs, hundreds of blocks behind the drawn body. The section glues its kinds together with no blank lines, and its closing paragraph glues to the next heading. Both tests expand it from this file, so neither side owns a second copy of the document.",
+    "repeat": 80,
+    "join": "\n",
+    "section": "# Section {n} mGenHead{n}x\nProse directly under the heading, with enough words that the whole document is a long one and not a toy, ending mGenProse{n}x.\n- the first item of the section mGenItemA{n}x\n- the second item, wrapping\n  onto a continuation line that belongs to it mGenItemB{n}x\n> a quoted line mGenQuote{n}x\n```text\nsample output for section {n} mGenCode{n}x\n```\n| Name | Count |\n| --- | --- |\n| mGenTable{n}x | {n} |\nClosing prose for the section mGenTail{n}x.",
+    "blocks": [
+      { "kind": "heading", "marker": "mGenHead{n}x" },
+      { "kind": "paragraph", "marker": "mGenProse{n}x" },
+      { "kind": "item", "marker": "mGenItemA{n}x" },
+      { "kind": "item", "marker": "mGenItemB{n}x" },
+      { "kind": "quote", "marker": "mGenQuote{n}x" },
+      { "kind": "code", "marker": "mGenCode{n}x" },
+      { "kind": "table", "marker": "mGenTable{n}x" },
+      { "kind": "paragraph", "marker": "mGenTail{n}x" }
+    ]
+  }
+}
