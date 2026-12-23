@@ -1242,9 +1242,15 @@ test("`#2285 vibe-talk-labels-browser-tapped-message-jumps`: a tapped row keeps 
   assert.equal(row.getBoundingClientRect().top, seen, "reclaiming the room moved the row");
 });
 
-test("`#3400 document-bookmarks`: head room accounts for the room it drops, the margin its padding releases, and where it really stands", () => {
+test("`#3400 document-bookmarks`: head room accounts for the room it drops, the margin its padding releases, and where it really stands, and each pane keeps rooms of its own", () => {
   const { createScrollKeeping } = CHANNEL_VIEW;
   const px = (value) => parseFloat(value) || 0;
+  // Containment by the parent chain, as the DOM has it: a fake whose scroller
+  // claims to contain everything can't tell one pane or column from another.
+  const within = (root, node) => {
+    for (let at = node; at; at = at.parentElement || at.parentNode) if (at === root) return true;
+    return false;
+  };
   // A scroller with boxes: unlike the `#2285` fake above, rects follow the padding and
   // the scroll, a list can stand well below the head, and a hidden list draws nothing.
   // The fake with one list at the top is what hid all three faults here.
@@ -1258,9 +1264,9 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
       set scrollTop(value) { state.top = Math.min(Math.max(value, 0), Math.max(0, area.scrollHeight - 500)); },
       getBoundingClientRect: () => ({ top: 0, bottom: 500, height: 500 }),
       addEventListener: (type, fn) => { handlers[type] = fn; },
-      contains: () => true,
+      contains: (node) => within(area, node),
     };
-    const els = { "discord-log": { children: [] }, "pinned-log": { children: [] }, "scroll-area": area,
+    const els = { "discord-log": { id: "discord-log", children: [] }, "pinned-log": { id: "pinned-log", children: [] }, "scroll-area": area,
       "load-older": { hidden: true, getBoundingClientRect: () => ({ top: 0, bottom: 0 }) }, transcript: { children: [] } };
     const keep = createScrollKeeping({
       el: (id) => els[id], onMain: () => true, currentView: () => "discord", channelView: () => "main", pinnedOnly: () => false,
@@ -1275,23 +1281,35 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
   {
     const { handlers, state, area, keep } = rig();
     let headingLine = 48, itemLine = 0, hidden = false;
+    // The document and the channel stand in panes of their own, the scroller's
+    // own children, and only the shown pane draws a box.
+    const docPane = { style: { minHeight: "" }, children: [], parentElement: area, parentNode: area,
+      contains: (node) => within(docPane, node),
+      getBoundingClientRect: () => hidden ? { top: 0, bottom: 0, height: 0 }
+        : { top: -state.top, bottom: 2000 - state.top, height: 2000 } };
+    const chanPane = { style: { minHeight: "" }, children: [], parentElement: area, parentNode: area,
+      contains: (node) => within(chanPane, node),
+      getBoundingClientRect: () => !hidden ? { top: 0, bottom: 0, height: 0 }
+        : { top: -state.top, bottom: 900 - state.top, height: 900 } };
     const body = { style: { paddingTop: "", paddingBottom: "" }, children: [],
-      contains: (el) => el === ul,
+      parentElement: docPane, parentNode: docPane, contains: (node) => within(body, node),
       getBoundingClientRect: () => hidden ? { top: 0, bottom: 0, height: 0 }
         : { top: 50 - state.top, bottom: 2000 - state.top, height: 1950 } };
-    const ul = { style: { paddingTop: "", paddingBottom: "" }, children: [], contains: () => false,
-      parentNode: body,
+    const ul = { style: { paddingTop: "", paddingBottom: "" }, children: [],
+      parentElement: body, parentNode: body, contains: (node) => within(ul, node),
       getBoundingClientRect: () => hidden ? { top: 0, bottom: 0, height: 0 }
         : ({ top: 180 + px(body.style.paddingTop) + headingLine - state.top,
         bottom: 900 - state.top, height: 720 }) };
-    const chan = { style: { paddingTop: "", paddingBottom: "" }, children: [], contains: () => false,
-      getBoundingClientRect: () => ({ top: -state.top, bottom: 900 - state.top, height: 900 }) };
-    const heading = { parentNode: body, getAttribute: () => null,
+    const chan = { style: { paddingTop: "", paddingBottom: "" }, children: [],
+      parentElement: chanPane, parentNode: chanPane, contains: (node) => within(chan, node),
+      getBoundingClientRect: () => !hidden ? { top: 0, bottom: 0, height: 0 }
+        : { top: -state.top, bottom: 900 - state.top, height: 900 } };
+    const heading = { parentNode: body, parentElement: body, getAttribute: () => null,
       getBoundingClientRect: () => { const t = 100 + px(body.style.paddingTop) + headingLine - state.top; return { top: t, bottom: t + 30 }; } };
-    const item = { parentNode: ul, getAttribute: () => null,
+    const item = { parentNode: ul, parentElement: ul, getAttribute: () => null,
       getBoundingClientRect: () => { const t = 200 + px(body.style.paddingTop) + headingLine + px(ul.style.paddingTop) + itemLine - state.top; return { top: t, bottom: t + 20 }; } };
     let chanShift = 0;
-    const chanRow = { parentNode: chan, getAttribute: () => null,
+    const chanRow = { parentNode: chan, parentElement: chan, getAttribute: () => null,
       getBoundingClientRect: () => { const t = 300 + px(chan.style.paddingTop) + chanShift - state.top; return { top: t, bottom: t + 40 }; } };
 
     // A clear at the head pads the body; the next clear, in the list below, has to
@@ -1338,7 +1356,7 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
     // Opening a document takes its predecessor's room, and only that room.
     keep.clearRoomsIn(body);
     assert.equal(keep.headRoom(area), 0, "the predecessor's room still stands over the document");
-    state.top = 0; chanShift = -30;
+    hidden = true; state.top = 0; chanShift = -30;
     keep.holdRowAt(area, chanRow, -30);
     keep.clearRoomsIn(body);
     assert.equal(keep.headRoom(area), 30, "the reader spent a channel list's room");
@@ -1352,13 +1370,18 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
     let shift = 0, hidden = false;
     // The small correction stands in a list that fits the screen, as a search's
     // substitute card can: the scroller's height follows the list and its floor,
-    // so the excess scroll has nowhere to go until a floor makes room for it.
-    const list = { style: { paddingTop: "", paddingBottom: "", minHeight: "" }, children: [],
-      contains: () => false, parentNode: area, parentElement: area,
+    // so the excess scroll has nowhere to go until a floor makes room for it. The
+    // floor stands on the pane, not the list, as it does on the page.
+    const pane = { style: { minHeight: "" }, children: [], parentNode: area, parentElement: area,
+      contains: (node) => within(pane, node),
       getBoundingClientRect: () => hidden ? { top: 0, bottom: 0, height: 0 }
-        : { top: 20 - state.top, bottom: 20 + Math.max(400, px(list.style.minHeight)) - state.top,
-            height: Math.max(400, px(list.style.minHeight)) } };
-    if (need === 2) state.height = () => Math.max(500, 20 + Math.max(400, px(list.style.minHeight)));
+        : { top: -state.top, bottom: Math.max(420, px(pane.style.minHeight)) - state.top,
+            height: Math.max(420, px(pane.style.minHeight)) } };
+    const list = { style: { paddingTop: "", paddingBottom: "" }, children: [],
+      contains: (node) => within(list, node), parentNode: pane, parentElement: pane,
+      getBoundingClientRect: () => hidden ? { top: 0, bottom: 0, height: 0 }
+        : { top: 20 - state.top, bottom: 420 - state.top, height: 400 } };
+    if (need === 2) state.height = () => Math.max(500, 420, px(pane.style.minHeight));
     const row = { parentNode: list, parentElement: list, getAttribute: () => null,
       getBoundingClientRect: () => { const p = px(list.style.paddingTop);
         const t = 100 + p + (p > 0 ? 12 : 0) + shift - state.top; return { top: t, bottom: t + 40 }; } };
@@ -1370,19 +1393,194 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
     assert.equal(keep.headRoom(area), room, "the room recorded isn't the displacement it made");
     assert.equal(state.top, scroll);
     if (need === 2) {
-      assert.ok(px(list.style.minHeight) > 400, "no floor made the excess scroll reachable");
+      assert.ok(px(pane.style.minHeight) > 420, "no floor made the excess scroll reachable");
       // Hidden, the floor isn't another view's to trim or clear: its scroll and
       // a deliberate write to its foot both used to lose the parked place.
-      const floor = list.style.minHeight;
+      const floor = pane.style.minHeight;
       hidden = true;
       state.height = () => 3000;
       state.top = 200;
       handlers.scroll();
       keep.toFoot(area);
       keep.clearTapRooms();
-      assert.equal(list.style.minHeight, floor, "a hidden floor was trimmed or cleared away");
+      assert.equal(pane.style.minHeight, floor, "a hidden floor was trimmed or cleared away");
+      assert.equal(keep.holdsRoom(area), false, "a hidden floor counted in the shown view's foot");
       assert.equal(keep.headRoom(area), room, "a hidden head room was cleared away");
     }
+  }
+
+  // Two panes in the one scroller, each needing a room of the kind the other
+  // already holds. Guarding the clears wasn't enough while the keeper held one
+  // floor, one head room and one foot room for the page: a filter change
+  // sparing the hidden document could spend its place in the same breath, by
+  // needing a room for the row it placed. The shown pane's geometry decides
+  // the scrollHeight, as a `display: none` pane contributes nothing to it.
+  const shared = () => {
+    const base = rig();
+    const { state, area } = base;
+    const view = { shown: "docs", heights: { docs: 600, chan: 3000 }, panes: {} };
+    const content = (name) => view.heights[name]
+      + px(view.panes[name].list.style.paddingTop) + px(view.panes[name].list.style.paddingBottom);
+    const heightOf = (name) => Math.max(content(name), px(view.panes[name].pane.style.minHeight));
+    const make = (name) => {
+      const one = { shift: 0 };
+      const drawn = () => view.shown === name;
+      one.pane = { style: { minHeight: "" }, children: [], parentElement: area, parentNode: area,
+        contains: (node) => within(one.pane, node),
+        getBoundingClientRect: () => drawn() ? { top: -state.top, bottom: heightOf(name) - state.top, height: heightOf(name) }
+          : { top: 0, bottom: 0, height: 0 } };
+      one.list = { style: { paddingTop: "", paddingBottom: "" }, children: [],
+        parentElement: one.pane, parentNode: one.pane, contains: (node) => within(one.list, node),
+        getBoundingClientRect: () => drawn() ? { top: 50 - state.top, bottom: content(name) - state.top, height: content(name) - 50 }
+          : { top: 0, bottom: 0, height: 0 } };
+      one.row = { parentNode: one.list, parentElement: one.list, getAttribute: () => null, nextElementSibling: null,
+        getBoundingClientRect: () => { if (!drawn()) return { top: 0, bottom: 0, height: 0 };
+          const t = 100 + px(one.list.style.paddingTop) + one.shift - state.top; return { top: t, bottom: t + 40, height: 40 }; } };
+      one.list.children = [one.row];
+      view.panes[name] = one;
+      return one;
+    };
+    const docs = make("docs"), chan = make("chan");
+    state.height = () => Math.max(500, heightOf(view.shown));
+    return { ...base, view, docs, chan };
+  };
+
+  // A floor each. The hidden one doesn't count at the shown view's foot while
+  // it waits, the shown hold doesn't evict it, and trimming takes only the
+  // floor that's drawn.
+  {
+    const { handlers, state, area, keep, view, docs, chan } = shared();
+    state.top = 100; docs.shift = 50;
+    keep.holdRowAt(area, docs.row, 50);
+    assert.equal(state.top, 150);
+    assert.equal(docs.pane.style.minHeight, "650px");
+    view.shown = "chan"; view.heights.chan = 400; state.top = 0;
+    assert.equal(keep.holdsRoom(area), false, "a hidden floor vetoed the channel's foot keepers");
+    assert.equal(keep.footRoom(area), 0);
+    chan.shift = 50;
+    keep.holdRowAt(area, chan.row, 50);
+    assert.equal(chan.row.getBoundingClientRect().top, 100, "the channel's row didn't keep its top");
+    assert.equal(chan.pane.style.minHeight, "550px");
+    assert.equal(docs.pane.style.minHeight, "650px", "a channel floor evicted the hidden document's");
+    assert.equal(keep.holdsRoom(area), true, "the shown floor doesn't count at its own foot");
+    state.top = 0;
+    handlers.scroll();
+    assert.equal(chan.pane.style.minHeight, "", "the drawn floor wasn't trimmed at the head");
+    assert.equal(docs.pane.style.minHeight, "650px", "trimming reached the hidden floor");
+    view.shown = "docs"; state.top = 150;
+    assert.equal(docs.row.getBoundingClientRect().top, 0, "the document didn't come back to its parked place");
+    assert.equal(keep.holdsRoom(area), true);
+  }
+
+  // Head room each, reclaimed, cleared on open and cleared for a placement
+  // one pane at a time. `headRoom` is the record, drawn or not, so it sums
+  // what the scroller's panes hold.
+  {
+    const { handlers, state, area, keep, view, docs, chan } = shared();
+    docs.shift = -48;
+    keep.holdRowAt(area, docs.row, -48);
+    view.shown = "chan"; state.top = 0; chan.shift = -30;
+    keep.holdRowAt(area, chan.row, -30);
+    assert.equal(chan.list.style.paddingTop, "30px");
+    assert.equal(docs.list.style.paddingTop, "48px", "channel head room evicted the hidden document's");
+    assert.equal(keep.headRoom(area), 78);
+    state.top = 100;
+    handlers.scroll();
+    assert.equal(state.top, 70, "reclaim didn't move the place up by the drawn room alone");
+    assert.equal(chan.list.style.paddingTop, "", "the drawn room wasn't reclaimed off the top");
+    assert.equal(docs.list.style.paddingTop, "48px", "reclaim reached the hidden room");
+    state.top = 0;
+    keep.holdRowAt(area, chan.row, -30);
+    keep.clearRoomsIn(docs.list);
+    assert.equal(docs.list.style.paddingTop, "", "opening a document left its predecessor's room");
+    assert.equal(chan.list.style.paddingTop, "30px", "opening a document spent the channel's room");
+    view.shown = "docs"; state.top = 0;
+    keep.holdRowAt(area, docs.row, -48);
+    view.shown = "chan"; state.top = 0;
+    assert.equal(keep.clearTapRooms(area), 30, "a placement's clear answered another pane's room too");
+    assert.equal(chan.list.style.paddingTop, "");
+    assert.equal(docs.list.style.paddingTop, "48px", "a placement's clear took the hidden room");
+    keep.toFoot(area);
+    assert.equal(docs.list.style.paddingTop, "48px", "a write to the channel's foot took the hidden room");
+  }
+
+  // Foot room each. A hidden one carries a number, so it's the case where
+  // containment did real harm: the shown view read that much nearer its foot
+  // than it was. The reader's own scroll takes back only what's drawn.
+  {
+    const { handlers, state, area, keep, view, docs, chan } = shared();
+    view.shown = "chan"; view.heights.docs = 3000;
+    keep.captureScroll();
+    state.top = 2500;
+    keep.preservingScrollAt(area, chan.row, chan.row.getBoundingClientRect().top - 50, () => {});
+    assert.equal(chan.list.style.paddingBottom, "51px");
+    assert.equal(keep.footRoom(area), 51);
+    view.shown = "docs"; state.top = 300;
+    assert.equal(keep.footRoom(area), 0, "hidden foot room shortened the shown view's foot");
+    assert.equal(keep.holdsRoom(area), false, "hidden foot room vetoed the shown view's keepers");
+    state.top = 2500;
+    keep.preservingScrollAt(area, docs.row, docs.row.getBoundingClientRect().top - 40, () => {});
+    assert.equal(docs.list.style.paddingBottom, "41px");
+    assert.equal(chan.list.style.paddingBottom, "51px", "a document hold evicted the hidden channel's foot room");
+    assert.equal(keep.footRoom(area), 41, "the foot counted another pane's room in its number");
+    handlers.wheel();
+    state.top = 2400;
+    handlers.scroll();
+    assert.equal(docs.list.style.paddingBottom, "", "the reader's scroll left the drawn foot room");
+    assert.equal(chan.list.style.paddingBottom, "51px", "the reader's scroll took the hidden foot room");
+    view.shown = "chan";
+    assert.equal(keep.footRoom(area), 51);
+  }
+
+  // The other column is another scroller, drawn at the same time: its room
+  // neither evicts this one's nor answers for it, and a clear that names an
+  // area leaves it alone. One that names none is a filter change placing
+  // every column, so it takes what's drawn in each.
+  {
+    const { state, area, keep, docs } = shared();
+    let sideTop = 0;
+    const side = { clientHeight: 500, scrollHeight: 3000,
+      get scrollTop() { return sideTop; },
+      set scrollTop(value) { sideTop = Math.min(Math.max(value, 0), 2500); },
+      getBoundingClientRect: () => ({ top: 0, bottom: 500, height: 500 }),
+      addEventListener: () => {}, contains: (node) => within(side, node) };
+    const pane = { style: { minHeight: "" }, children: [], parentElement: side, parentNode: side,
+      contains: (node) => within(pane, node),
+      getBoundingClientRect: () => ({ top: -sideTop, bottom: 3000 - sideTop, height: 3000 }) };
+    const list = { style: { paddingTop: "", paddingBottom: "" }, children: [],
+      parentElement: pane, parentNode: pane, contains: (node) => within(list, node),
+      getBoundingClientRect: () => ({ top: 50 - sideTop, bottom: 3000 - sideTop, height: 2950 }) };
+    const row = { parentNode: list, parentElement: list, getAttribute: () => null,
+      getBoundingClientRect: () => { const t = 100 + px(list.style.paddingTop) - sideTop; return { top: t, bottom: t + 40 }; } };
+    docs.shift = -48;
+    keep.holdRowAt(area, docs.row, -48);
+    keep.holdRowAt(side, row, -30);
+    assert.equal(keep.headRoom(area), 48, "the other column's room answered for this one");
+    assert.equal(keep.headRoom(side), 30);
+    assert.equal(docs.list.style.paddingTop, "48px", "the other column evicted this column's room");
+    assert.equal(state.top, 0);
+    assert.equal(keep.clearTapRooms(area), 48);
+    assert.equal(list.style.paddingTop, "30px", "a clear naming one area took the other column's room");
+    assert.equal(keep.clearTapRooms(), 30);
+    assert.equal(list.style.paddingTop, "");
+  }
+
+  // A host with no layout to ask keeps the old behaviour, deliberately rather
+  // than by accident: a row with no parent chain to its scroller names no
+  // pane, so that scroller holds one shared set, and a box that can't be read
+  // counts as drawn, so a deliberate clear there takes what it would have.
+  {
+    const { area, keep } = rig();
+    area.contains = () => true;
+    const lists = [0, 1].map(() => ({ style: { paddingTop: "", paddingBottom: "" }, children: [] }));
+    const rows = lists.map((list) => ({ parentNode: list, getAttribute: () => null }));
+    keep.holdRowAt(area, rows[0], -48);
+    assert.equal(keep.headRoom(area), 48);
+    keep.holdRowAt(area, rows[1], -30);
+    assert.equal(lists[0].style.paddingTop, "", "the shared set kept two head rooms");
+    assert.equal(lists[1].style.paddingTop, "30px");
+    lists[1].getBoundingClientRect = () => { throw new Error("no layout"); };
+    assert.equal(keep.clearTapRooms(area), 30, "an unreadable box didn't count as drawn");
   }
 });
 

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.18.4 — 2026-12-23
+
+Each pane keeps rooms of its own now, so a channel filter change that needs room for the row it places no longer spends a parked document's place in the same breath, and the other column can't evict this one's room either. A hidden room also stops counting at the shown view's foot: parking a short document won't stop the channel following its newest line through ordinary chrome changes, and room left past another view's foot won't make the view you're looking at read nearer its own. (#3400 document-bookmarks)
+
 ## 0.18.3 — 2026-12-23
 
 A hidden document keeps the room it was parked in now, whatever another view does in the shared scroller: a channel scroll, a filter change, or an arrival following the channel's foot no longer trims or clears a floor nobody can see, so you come back to the place you left rather than a foot that moved. A search that shortens the thread list to one screen also holds its substitute card exactly, since the floor makes the correction's excess scroll reachable instead of letting it clamp. (#3400 document-bookmarks)

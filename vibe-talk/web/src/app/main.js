@@ -3732,10 +3732,12 @@ function landSearchEntry() {
     // land on, and the row they land on is then held where it landed, so the search's own line
     // and chips changing height move nothing (no restore or keeper follows the foot from it).
     // Where the list now fits (the landing left it at its head), the row at its head is the one
-    // held; on a longer list, the newest row the reader was taken to.
-    scrollKeeping.clearTapRooms();
-    scrollToNewest();
+    // held; on a longer list, the newest row the reader was taken to. The
+    // clear names this list's area (`#3400`): this landing places one column,
+    // so the other column's drawn room isn't its to take.
     const area = el("scroll-area");
+    scrollKeeping.clearTapRooms(area);
+    scrollToNewest();
     const shown = [...visibleList().children].filter((row) => row.getAttribute("data-search") !== null &&
       !(/** @type {any} */ (row)).hidden && !String(row.className).split(/\s+/).includes("search-hidden"));
     const top = area.getBoundingClientRect().top;
