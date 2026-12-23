@@ -1488,6 +1488,81 @@ async fn document_speech_prepare_mints_a_ticket_from_cached_content() {
     assert_eq!(body["error"], "unknown_speech_block", "{body}");
 }
 
+/// `#3398 highlighted-paragraph-hold`: a block the reader drew but the speech
+/// rules have nothing to say for keeps its element in the prepared read. The
+/// shared cutter fixture stops at the cut itself, so this is what pins the
+/// rest of the endpoint's path — the pieces, the speech rules, the described
+/// blocks and the ticket. Dropping the empty fence anywhere along it would
+/// leave the paragraph after it naming element 1, and the light would land
+/// on the fence the reader drew there.
+#[tokio::test]
+async fn document_speech_prepare_keeps_an_empty_fences_element() {
+    let (app, github, tickets, _elevenlabs) = speech_harness();
+    github.put(
+        KEY,
+        "First paragraph of the report says hello to the reader.\n\n\
+         ```\n```\n\n\
+         Second paragraph of the report says goodbye to the reader.\n",
+        "v1",
+    );
+    cache_report(&app).await;
+
+    let uri = format!("/api/v1/documents/{}/speech/prepare", encoded(KEY));
+    let (status, body) = call(
+        &app,
+        "POST",
+        &uri,
+        Some(READ_TOKEN),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let blocks = body["prepared"][0]["blocks"]
+        .as_array()
+        .expect("blocks listed");
+    assert_eq!(blocks.len(), 3, "{body}");
+    for (block, (kind, spoken, element)) in blocks.iter().zip([
+        ("paragraph", true, 0),
+        ("code", false, 1),
+        ("paragraph", true, 2),
+    ]) {
+        assert_eq!(block["kind"], kind, "{body}");
+        assert_eq!(block["spoken"], spoken, "{body}");
+        assert_eq!(block["element"], element, "{body}");
+        assert_eq!(block["piece"], 0, "{body}");
+        assert_eq!(block["pieces"], 1, "{body}");
+    }
+    assert_eq!(blocks[1]["chars"], 0, "{body}");
+    for at in [0, 2] {
+        assert!(
+            blocks[at]["chars"].as_u64().expect("chars") > 0,
+            "block {at} says nothing: {body}"
+        );
+    }
+
+    // The ticket holds the same three in the same order, so `?block=2` is the
+    // paragraph the description calls element 2 and not the fence.
+    let url = body["prepared"][0]["url"].as_str().expect("url");
+    let ticket = url.strip_prefix("/api/v1/speech/").expect("ticket url");
+    let prepared = tickets.claim(ticket).expect("the minted ticket is held");
+    assert_eq!(prepared.blocks.len(), 3, "{:?}", prepared.blocks);
+    assert!(
+        prepared.blocks[0].contains("First paragraph"),
+        "{:?}",
+        prepared.blocks
+    );
+    assert!(
+        prepared.blocks[1].trim().is_empty(),
+        "{:?}",
+        prepared.blocks
+    );
+    assert!(
+        prepared.blocks[2].contains("Second paragraph"),
+        "{:?}",
+        prepared.blocks
+    );
+}
+
 /// `#1530 discuss-summary-cloud-read-404`: a Discuss summary read hands the
 /// shared owner a `discuss:` key, which is not a Documents key at all. The
 /// server saved that summary in the scope's Discuss record, so preparing its

@@ -37,6 +37,8 @@ export interface DocumentsReaderDependencies {
   api(path: string, options?: { method?: string; body?: unknown }): Promise<unknown>;
   /** Bring an element into view through the scroll owner (`#1251 scroll-single-owner`). */
   intoView(element: Element, block: string, inline?: string): void;
+  /** Move the shared scroller by a measured delta, through the scroll owner (`#1251`). */
+  nudge(scroller: HTMLElement, delta: number): void;
   byId(id: string): HTMLElement;
   /**
    * Read one document aloud through the page's shared read-aloud owner
@@ -524,6 +526,30 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    * document's first draw, and any start that isn't a body tap do.
    */
   let tappedBlock: { key: string; block: number } | null = null;
+  // The lit paragraph's hold (`#3398 highlighted-paragraph-hold`, R12):
+  // where the block a report just landed stands on the screen, kept there
+  // through whatever layout does next — the fetching notice going, a
+  // changed copy replacing the body, an error box, a banner over the
+  // scroller, a width or root-font reflow. `top` is the viewport top the
+  // landing left it at, since the screen is where the reader's eye is; a
+  // scroller-relative place would let a banner carry the paragraph down
+  // with the scroller. `seen` and `at` are the block's top and the
+  // scroller's place as the hold last left them, which is what tells a
+  // reader's scroll from a layout move by shape alone, with no clock.
+  // They're kept apart from `top` because a foot clamp can leave the block
+  // short of where it belongs: the shape must be judged from where things
+  // actually stand, while a later arrival that makes room again still
+  // owes the reader the original pixel. `followPaused` is the reader
+  // having scrolled away: reports go on lighting blocks, but nothing
+  // scrolls and nothing holds until a reported block stands in view again
+  // or the reader starts a read themselves.
+  let paragraphHold: {
+    key: string; block: number; target: HTMLElement; top: number; seen: number; at: number;
+  } | null = null;
+  let followPaused = false;
+  let holdResize: ResizeObserver | null = null;
+  let holdMutation: MutationObserver | null = null;
+  let holdScrollWired = false;
   // Held first paint (`#2852`): which open is newest and the key it names,
   // so a superseded local read or behind fetch paints nothing; the one
   // fetch in flight per key, joined by a second open of that key; and a
@@ -1283,10 +1309,30 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     } catch {
       root = null;
     }
-    if (root !== null && typeof root.getBoundingClientRect === "function" &&
-        typeof el.getBoundingClientRect === "function") {
+    const band = root === null ? null : viewBand(root);
+    const box = spanOf(el);
+    if (band !== null && box !== null) {
+      if (box.top >= band.top && box.bottom <= band.foot) return;
+      // A paragraph taller than the port can never stand wholly clear, and
+      // one already covering the band is as much in view as it gets: the
+      // nearest landing would only move the reader within it, on every
+      // report, for nothing (`#3398`).
+      if (box.top <= band.top && box.bottom >= band.foot) return;
+    }
+    deps.intoView(el, "nearest");
+  }
+
+  /**
+   * The band the reader actually sees of `root`: its box, less the room its
+   * scroll padding keeps at the foot for the chips and a desk's floating
+   * read strip. Null where the scroller reports no usable box.
+   */
+  function viewBand(root: HTMLElement): { top: number; foot: number } | null {
+    try {
+      if (typeof root.getBoundingClientRect !== "function") return null;
       const view = root.getBoundingClientRect();
-      const box = el.getBoundingClientRect();
+      if (!view || !Number.isFinite(view.top) || !Number.isFinite(view.bottom)) return null;
+      if (view.bottom <= view.top) return null;
       let foot = view.bottom;
       try {
         const room = typeof getComputedStyle === "function"
@@ -1295,9 +1341,258 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       } catch {
         // No computed style on this host: the scroller's own foot is the view's.
       }
-      if (box.top >= view.top && box.bottom <= foot) return;
+      return foot > view.top ? { top: view.top, foot } : null;
+    } catch {
+      return null;
     }
-    deps.intoView(el, "nearest");
+  }
+
+  /**
+   * Whether any of `el` stands in the band the reader sees, or null where
+   * neither box can be measured. A block hiding under the read strip alone
+   * isn't in view, since the band already leaves the strip's room out.
+   */
+  function blockInView(el: HTMLElement): boolean | null {
+    let root: HTMLElement;
+    try {
+      root = deps.byId("scroll-area");
+    } catch {
+      return null;
+    }
+    if (!root) return null;
+    const band = viewBand(root);
+    const box = spanOf(el);
+    if (band === null || box === null) return null;
+    return box.bottom > band.top && box.top < band.foot;
+  }
+
+  /**
+   * The held block as it stands now, or null where nothing is held, its
+   * read or document has gone, or it can't be measured. A layout condition
+   * re-finds it by index, since a redraw may have replaced its node; only
+   * the target and the scroller are ever measured either way, and walking
+   * the drawn blocks reads no boxes, so a huge document costs a DOM walk
+   * per arrival and not a layout of the whole thing. A scroll asks far too
+   * often for even that walk, so it reads the node the hold already names,
+   * which the last condition to replace it also refreshed.
+   */
+  function heldBlock(refind: boolean): {
+    hold: NonNullable<typeof paragraphHold>; area: HTMLElement; target: HTMLElement; top: number;
+  } | null {
+    const hold = paragraphHold;
+    if (hold === null || !readingActive || currentDoc === null) return null;
+    if (currentDoc.key !== hold.key || readKey !== hold.key) return null;
+    let body: HTMLElement;
+    let area: HTMLElement;
+    try {
+      body = deps.byId("doc-body");
+      area = deps.byId("scroll-area");
+    } catch {
+      return null;
+    }
+    if (!body || !area || !Number.isFinite(area.scrollTop)) return null;
+    const target = refind || hold.target.isConnected === false
+      ? documentBlocks(body)[hold.block] as HTMLElement | undefined : hold.target;
+    if (target === undefined) return null;
+    hold.target = target;
+    const span = spanOf(target);
+    // A hidden pane measures nothing usable, so a read playing on under
+    // another view is neither corrected nor mistaken for a reader's scroll
+    // by whatever that view does to the shared scroller.
+    return span === null ? null : { hold, area, target, top: span.top };
+  }
+
+  /**
+   * Whether the scroller and the block went opposite ways by the same
+   * amount, which is the shape of a scroll (the jump anchor's test,
+   * `jumpanchor.ts`, and no clock anywhere in it). Summing the two moves
+   * cancels the scroll and leaves the layout's own shift, so a sum of
+   * nothing means layout didn't move the paragraph itself: the reader
+   * scrolled, an outline jump did, or the browser clamped at the foot,
+   * which imitates a reader's scroll exactly and needs `footClamp` below
+   * to tell it apart. Any layout move of the paragraph leaves its shift
+   * in the sum, even where a page act scrolled as well, as a banner's
+   * `holdingReader` does over a hidden transcript.
+   */
+  function cancellingMove(
+    hold: NonNullable<typeof paragraphHold>, area: HTMLElement, top: number,
+  ): boolean {
+    const scrollDelta = area.scrollTop - hold.at;
+    const blockDelta = top - hold.seen;
+    return Math.abs(scrollDelta) > 0.5 && Math.abs(blockDelta) > 0.5
+      && Math.abs(scrollDelta + blockDelta) <= 1;
+  }
+
+  /**
+   * Whether a cancelling move is the browser clamping at the foot: the
+   * document shrank below the lit paragraph, or the window grew taller,
+   * without moving anything above it, so the scroller came back up and
+   * the paragraph went down the screen by exactly as much. That mustn't
+   * pause following — nobody scrolled away, and a tall next paragraph
+   * may never stand in the band to resume it.
+   *
+   * Ending at the maximum (within the pixel `scrollHeight`'s rounding
+   * costs) after coming back up is what tells it apart, in the scroll
+   * listener as well as in the observers. A reader who scrolled up from
+   * the foot ends below the maximum, and one who scrolled down to the
+   * foot went the other way; coming back up onto the maximum can only
+   * mean the maximum shrank since the hold last looked, because the
+   * place it remembers was a real scroll position then. A clamp raises
+   * a scroll event too, and that event can beat the size report to it
+   * (a taller window), so both paths have to ask or the listener breaks
+   * the hold before the observer ever sees the shape. A host that
+   * doesn't report the scroller's dimensions can't show a foot at all,
+   * and its cancelling moves stay scrolls.
+   */
+  function footClamp(hold: NonNullable<typeof paragraphHold>, area: HTMLElement): boolean {
+    if (area.scrollTop >= hold.at) return false;
+    if (!Number.isFinite(area.scrollHeight) || !Number.isFinite(area.clientHeight)) return false;
+    return Math.abs(area.scrollTop - Math.max(0, area.scrollHeight - area.clientHeight)) <= 1;
+  }
+
+  /** Light the held block where a redraw replaced its node and took the light with it. */
+  function lightHeldBlock(target: HTMLElement): void {
+    if (litElement === target) return;
+    clearReadingLight();
+    target.setAttribute(READING_BLOCK_ATTRIBUTE, "current");
+    litElement = target;
+  }
+
+  /** The reader moved: the hold goes, and following pauses with it. */
+  function breakParagraphHold(): void {
+    paragraphHold = null;
+    followPaused = true;
+  }
+
+  /**
+   * Put the lit paragraph back on the pixel its landing left it at, with
+   * one measured delta through the scroll owner. The block comes back by
+   * index because a changed copy detaches its node whole; where that
+   * redraw also cleared the light, the light goes back on the new copy's
+   * block here instead of waiting for a later segment to report it, since
+   * the voice is still saying it. Growth below the block drifts it by
+   * nothing, so it costs one measurement and no write.
+   *
+   * A drift of half a pixel or less is left alone, which is where the
+   * owner's own `writeDelta` stops too (R11: the browser lands a scroll
+   * write on a whole pixel, so half a pixel is as exact as a correction
+   * gets). A clamp at either end doesn't loop, because a scroll write
+   * resizes nothing and mutates nothing — only a new condition asks again,
+   * and by then the document may have the room the paragraph needs.
+   */
+  function correctParagraphHold(): void {
+    const standing = heldBlock(true);
+    if (standing === null) return;
+    const { hold, area, target, top } = standing;
+    const cancelling = cancellingMove(hold, area, top);
+    const clamped = cancelling && footClamp(hold, area);
+    if (cancelling && !clamped) {
+      breakParagraphHold();
+      return;
+    }
+    lightHeldBlock(target);
+    if (clamped) {
+      // A pure foot clamp (`footClamp`): there's no room to put the
+      // paragraph back without inventing some, so the hold simply
+      // stands — the relight above included, since the copy that shrank
+      // below it may have replaced its node too. `hold.top` keeps the
+      // pixel the landing chose, while the memory moves to where things
+      // actually stand, so a later condition judges its shape from
+      // there and retries the pixel, clamped again until there's room.
+      hold.at = area.scrollTop;
+      hold.seen = top;
+      return;
+    }
+    const drift = top - hold.top;
+    if (Math.abs(drift) > 0.5 && typeof deps.nudge === "function") deps.nudge(area, drift);
+    hold.at = area.scrollTop;
+    hold.seen = spanOf(target)?.top ?? top;
+  }
+
+  /**
+   * A scroll of the shared scroller: the reader's own breaks the hold the
+   * moment it lands, rather than at whatever arrival comes next. Every
+   * other scroll is left for the observers, and the hold's memory isn't
+   * refreshed here — a slow drag reports a pixel at a time, and the shape
+   * only shows because the moves add up against where the hold left them.
+   * The one exception is a foot clamp, whose scroll event can arrive
+   * before any observer does (`footClamp`): the memory moves to the
+   * clamped place there, which hides no drag, since a hand leaving the
+   * foot afterwards ends below the maximum and breaks the hold as usual.
+   */
+  function onHoldScroll(): void {
+    const standing = heldBlock(false);
+    if (standing === null) return;
+    const { hold, area, target, top } = standing;
+    if (!cancellingMove(hold, area, top)) return;
+    if (!footClamp(hold, area)) {
+      breakParagraphHold();
+      return;
+    }
+    lightHeldBlock(target);
+    hold.at = area.scrollTop;
+    hold.seen = top;
+  }
+
+  /**
+   * Stand the hold's watch, once: the conditions that can move a document
+   * under a lit paragraph, and the scroll that says the reader moved. The
+   * body's size covers a reflow and anything arriving in it, the
+   * scroller's covers a rotation and a banner taking a row over it, and
+   * the body's children cover a changed copy that happens to stand the
+   * same height as the one it replaced. Nothing here runs on a clock, and
+   * with nothing held each callback costs a null check, so the watch
+   * stays up rather than being built and dropped per segment.
+   */
+  function watchParagraphHold(body: HTMLElement, area: HTMLElement): void {
+    if (!holdScrollWired && typeof area.addEventListener === "function") {
+      holdScrollWired = true;
+      listening.listen(area, "scroll", () => onHoldScroll(), { passive: true });
+    }
+    if (holdResize === null && typeof ResizeObserver === "function") {
+      try {
+        holdResize = new ResizeObserver(() => correctParagraphHold());
+        holdResize.observe(body);
+        holdResize.observe(area);
+      } catch {
+        holdResize?.disconnect();
+        holdResize = null;
+      }
+    }
+    if (holdMutation === null && typeof MutationObserver === "function") {
+      try {
+        holdMutation = new MutationObserver(() => correctParagraphHold());
+        holdMutation.observe(body, { childList: true, subtree: true });
+      } catch {
+        holdMutation?.disconnect();
+        holdMutation = null;
+      }
+    }
+  }
+
+  /**
+   * Hold `target` where its landing just left it (`#3398`). A host that
+   * can't measure it — no boxes, no scroller, no scroll owner — holds
+   * nothing, exactly as it drew no light in view either.
+   */
+  function armParagraphHold(block: number, target: HTMLElement): void {
+    paragraphHold = null;
+    if (currentDoc === null || typeof deps.nudge !== "function") return;
+    let body: HTMLElement;
+    let area: HTMLElement;
+    try {
+      body = deps.byId("doc-body");
+      area = deps.byId("scroll-area");
+    } catch {
+      return;
+    }
+    if (!body || !area || !Number.isFinite(area.scrollTop)) return;
+    const span = spanOf(target);
+    if (span === null) return;
+    paragraphHold = {
+      key: currentDoc.key, block, target, top: span.top, seen: span.top, at: area.scrollTop,
+    };
+    watchParagraphHold(body, area);
   }
 
   /**
@@ -1322,6 +1617,10 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         // with it (`#1541`), so a later message read keeps its timeline.
         renderNavigator();
       }
+      // No lit paragraph, so nothing to hold. A paused follow stands,
+      // since a jump's rebuild reports a stop on its way and the start
+      // that asked for it already said whether following resumes.
+      paragraphHold = null;
       clearReadingLight();
       return;
     }
@@ -1346,10 +1645,23 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     renderNavigator();
     const target = documentBlocks(body)[block] as HTMLElement | undefined;
     clearReadingLight();
+    paragraphHold = null;
     if (target === undefined) return;
     target.setAttribute(READING_BLOCK_ATTRIBUTE, "current");
     litElement = target;
+    if (followPaused) {
+      // The reader scrolled away, so the voice goes on lighting blocks
+      // without dragging them back at the next boundary (`#3398`).
+      // Following resumes by itself where a reported block stands in view
+      // again, which is the read catching up with the reader or the
+      // reader coming back to it; a block nobody can measure says neither.
+      if (blockInView(target) !== true) return;
+      followPaused = false;
+    }
     if (!tapped) keepBlockInView(target);
+    // Armed after the landing, so the hold keeps the place the landing
+    // chose — a tapped block's included, cut off by an edge or not.
+    armParagraphHold(block, target);
   }
 
   /**
@@ -1383,6 +1695,9 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     // The light's read, named before the ask: a device read reports its
     // first block inside the call (`#1330 doc-read-highlight`).
     readingActive = true;
+    // A read the reader asked for follows again, tap or not (`#3398`):
+    // they named where it starts, so its first report may land there.
+    followPaused = false;
     readKey = currentDoc.key;
     tappedBlock = bodyTap && fromBlock !== null ? { key: currentDoc.key, block: fromBlock } : null;
     // `#2266` step D: the tap's block paints in the navigator at once;
@@ -1467,6 +1782,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   /** Stop this reader's own document's reading, and only its own. */
   function stopOwnReading(): void {
     readingActive = false;
+    paragraphHold = null;
+    followPaused = false;
     if (currentDoc !== null) deps.stopSpeaking?.(currentDoc.key);
   }
 
@@ -1800,8 +2117,10 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       clearReadStartMarker();
       tappedBlock = null;
     } else {
-      // The redraw detached the lit block; the read's next report lights
-      // the new copy's own block. Its place is clamped, never rewound.
+      // The redraw detached the lit block. The hold's mutation watch
+      // re-finds it by index, lights the new copy's block and puts it back
+      // on its pixel (`#3398`); with no hold standing, the read's next
+      // report lights it. Its place is clamped, never rewound.
       clearReadingLight();
       navBlock = Math.max(0, Math.min(navBlock, (navBlocks?.length ?? 1) - 1));
     }
@@ -2009,8 +2328,11 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     // open's own document is drawn, so a failed load cannot leave the
     // previous document's kind over whatever stands in the reader.
     drawKind(null);
-    // A new open carries no reading light from the last document (`#1330`).
+    // A new open carries no reading light from the last document (`#1330`),
+    // and no hold or paused follow with it.
     clearReadingLight();
+    paragraphHold = null;
+    followPaused = false;
     readingActive = false;
     readKey = null;
     entries = [];
@@ -2225,6 +2547,13 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     takeDocumentEvent,
     unmount(): void {
       clearReadingLight();
+      paragraphHold = null;
+      followPaused = false;
+      holdResize?.disconnect();
+      holdResize = null;
+      holdMutation?.disconnect();
+      holdMutation = null;
+      holdScrollWired = false;
       closeOutline(false);
       stopWatching();
       wired = false;

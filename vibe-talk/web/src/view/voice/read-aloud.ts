@@ -2069,22 +2069,39 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       }
     };
     /**
-     * Say `playing` in `inMs`, or, when the reader paused the audio clock in between, when the clock
-     * reaches `due`. `#376 read-aloud-blocks`: the highlight follows the voice, not the wall clock.
+     * Say `playing` when the audio clock reaches `due` at the speaker. `#376 read-aloud-blocks`:
+     * the highlight follows the voice, not the wall clock.
+     *
+     * `#3398 highlighted-paragraph-hold`. The timer is only a wakeup, and no wakeup decides the
+     * outcome: every check recomputes what's left from `context.currentTime`, because a pause
+     * can begin and end before a timer fires, or hold the clock while it fires — and the drained
+     * cascade schedules segments arbitrarily far ahead, so trusting the wall clock could light
+     * one minutes early. `outputLatency` is reread each time too, since the route to the speaker
+     * can change under a read; a rise pushes the announcement back, while a fall can only leave
+     * it to the wakeup already armed, never make it early. A held clock doesn't advance, and
+     * nor does one the browser names as anything but running — suspended, or Safari's
+     * `interrupted`, which freezes `currentTime` with no hold or suspension to see — so those
+     * cases poll at a bounded 250 ms instead of arming a timer for time the clock isn't keeping,
+     * which a segment a few milliseconds from due would otherwise rearm every few milliseconds,
+     * and they don't announce until the read is going again. A context that names no state at all
+     * isn't read as stopped, since nothing would ever name it running either: its clock decides,
+     * exactly as a running one's does. A closed one is given up instead of polled, because it
+     * never resumes (see `readAloudAudioContext`) and this player's samples won't sound on it.
+     * A held read's recovery, or the next read, is what makes a fresh context.
      */
     const announceAt = (due: number, inMs: number) => {
-      let held = false;
       const check = () => {
-        if (over || readerIntent.held()) { if (!over) setTimeout(check, 250); return; }
-        if (context.state === "suspended") {
-          held = true;
+        const remainingMs = (due + (context.outputLatency || 0) - context.currentTime) * 1000;
+        if (over) return;
+        // The DOM type promises a state, but a context without one hands back nothing here.
+        const state = context.state as string | undefined;
+        if (state === "closed") return;
+        if (readerIntent.held() || (state && state !== "running")) {
           setTimeout(check, 250);
           return;
         }
-        const left = held ? Math.round((due - context.currentTime) * 1000) : 0;
-        held = false;
-        if (left > 20) {
-          setTimeout(check, left);
+        if (remainingMs > 0) {
+          setTimeout(check, Math.max(1, Math.round(remainingMs)));
           return;
         }
         emit("playing");
@@ -4797,8 +4814,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
             recoverable: true, retried: true, outcome: "recovered",
           });
         }
-        // This part is the one being heard now: the highlight moves to it.
-        if (nowPlaying !== null && nowPlaying!.id === id && nowPlaying!.segment! !== at) {
+        // This part is the one being heard now: the highlight moves to it. Only forwards
+        // (`#3398 highlighted-paragraph-hold`): one ticket's segments start in order, and a jump,
+        // recovery or retry restarts under a new ticket with its target as the first segment, so
+        // a late `playing` from an earlier part has nothing to pull the light back to. Its timing
+        // below is still recorded.
+        if (nowPlaying !== null && nowPlaying!.id === id && at > (nowPlaying!.segment ?? -1)) {
           nowPlaying = { ...nowPlaying!, segment: at };
           showReadingPosition();
         }

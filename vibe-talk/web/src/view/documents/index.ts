@@ -270,6 +270,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     api: deps.api,
     byId: deps.byId,
     intoView: deps.intoView,
+    nudge: deps.nudge,
     readDocument: deps.readDocument,
     stopSpeaking: deps.stopSpeaking,
     star: {

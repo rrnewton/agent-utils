@@ -7,6 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { moduleForTests } from "../../../web/build.mjs";
 
@@ -142,4 +143,50 @@ test("documents blocks: addresses are spoken as what they are, never in full (#2
 test("documents blocks: a rule draws nothing spoken", () => {
   const blocks = blocksOf("Above.\n\n---\n\nBelow.\n");
   assert.deepEqual(blocks.map((b) => b.text), ["Above.", "Below."]);
+});
+
+// `#3398 highlighted-paragraph-hold`: the server cuts a document with this
+// model too (`document_source_blocks` in src/render/document_blocks.rs), at
+// any size, instead of handing it to the channel renderer, which past
+// 16 KiB answers blank-line runs. One fixture holds both cuts, so a change
+// here that the server does not make is red on one side or the other. The
+// drawn count is asserted beside it, because element N being drawn block N
+// is the whole point.
+const FIXTURE = JSON.parse(
+  readFileSync(new URL("../../fixtures/document_blocks.json", import.meta.url), "utf8"));
+
+/** Hold one document to the fixture's kinds, each block's marker, and the drawn count. */
+function checkFixture(name, markdown, expected) {
+  const blocks = blocksOf(markdown);
+  assert.deepEqual(blocks.map((b) => b.kind), expected.map((b) => b.kind), `${name}: the kinds differ`);
+  expected.forEach((wanted, at) => {
+    if (wanted.marker === null) {
+      assert.equal(blocks[at].text, "", `${name} block ${at} was to draw no words`);
+    } else {
+      assert.ok(blocks[at].text.includes(wanted.marker),
+        `${name} block ${at} does not hold ${wanted.marker}: ${JSON.stringify(blocks[at].text)}`);
+    }
+  });
+  assert.equal(drawnWords(markdown).length, blocks.length,
+    `${name}: the drawn body holds a different number of blocks than the model`);
+}
+
+test("documents blocks: the shared cases the server is cut by too (#3398 highlighted-paragraph-hold)", () => {
+  assert.ok(FIXTURE.cases.length >= 20, "the fixture lost its cases");
+  for (const one of FIXTURE.cases) checkFixture(one.name, one.markdown, one.blocks);
+});
+
+test("documents blocks: a document past 16 KiB keeps every drawn block (#3398 highlighted-paragraph-hold)", () => {
+  // The reported case, expanded from the fixture exactly as the Rust test
+  // expands it: the section glues its kinds together with no blank lines,
+  // which is what a blank-line cut could not see at all.
+  const { repeat, join, section, blocks } = FIXTURE.generated;
+  const expand = (text, at) => text.replaceAll("{n}", String(at).padStart(3, "0"));
+  const markdown = Array.from({ length: repeat }, (_, at) => expand(section, at)).join(join);
+  assert.ok(new TextEncoder().encode(markdown).length > 16 * 1024,
+    "the generated document is not past the bound this case is about");
+  const expected = Array.from({ length: repeat }, (_, at) =>
+    blocks.map((b) => ({ kind: b.kind, marker: expand(b.marker, at) }))).flat();
+  assert.equal(blocksOf(markdown).length, repeat * blocks.length);
+  checkFixture("generated", markdown, expected);
 });

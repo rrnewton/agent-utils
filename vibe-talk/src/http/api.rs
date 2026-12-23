@@ -10675,8 +10675,9 @@ fn spoken_blocks(
     )
 }
 
-/// [`spoken_blocks`] for text that is not a channel message: a cached document's
-/// Markdown, with no mentions to name. `#1039 documents-read-parity`.
+/// [`spoken_blocks`] for text chat rendering drew that is not a channel message: a Discuss
+/// summary, with no mentions to name. `#1039 documents-read-parity`. A document is not this,
+/// because the reader drew it with its own block model ([`prepare_document_speech`]).
 fn spoken_blocks_for(
     content: &str,
     markup: crate::render::Markup,
@@ -10685,8 +10686,27 @@ fn spoken_blocks_for(
     zone: &crate::clock::Zone,
     hosts: &[String],
 ) -> Vec<SpokenBlock> {
+    spoken_source_blocks(
+        crate::render::source_blocks(content, markup, mentions),
+        mentions,
+        now,
+        zone,
+        hosts,
+    )
+}
+
+/// Cut `blocks` into pieces and say each one, as [`spoken_blocks`] describes. The blocks arrive
+/// already cut by whoever drew them, which is the only thing a document and a message disagree
+/// about (`#3398 highlighted-paragraph-hold`): the pieces, the speech rules and the ticket are
+/// the same for both. A block with nothing to say keeps its element, since the page drew one.
+fn spoken_source_blocks(
+    blocks: Vec<crate::render::SourceBlock>,
+    mentions: &[crate::model::MentionName],
+    now: i64,
+    zone: &crate::clock::Zone,
+    hosts: &[String],
+) -> Vec<SpokenBlock> {
     use crate::render::BlockKind;
-    let blocks = crate::render::source_blocks(content, markup, mentions);
     // `read-chunk-balance`: a message that is one block is cut finer than a block of a longer one.
     let alone = blocks.len() == 1;
     let cut: Vec<(BlockKind, Vec<String>)> = blocks
@@ -12826,14 +12846,28 @@ pub async fn prepare_document_speech(
             expires_in_seconds: crate::speech_tickets::TICKET_TTL.as_secs(),
         }));
     }
-    let blocks = spoken_blocks_for(
-        &content,
-        crate::render::Markup::default(),
-        &[],
-        now,
-        &state.config.timezone,
-        &state.config.speakable.internal_link_hosts,
-    );
+    // `#3398 highlighted-paragraph-hold`: a document is cut with the reader's own block model,
+    // at any size, so element N is drawn block N. It used to go through the channel renderer,
+    // which past 16 KiB answers blank-line runs and left a long read hundreds of blocks behind
+    // the body. A Discuss summary keeps that cut, because chat rendering is what drew it.
+    let blocks = if discuss.is_some() {
+        spoken_blocks_for(
+            &content,
+            crate::render::Markup::default(),
+            &[],
+            now,
+            &state.config.timezone,
+            &state.config.speakable.internal_link_hosts,
+        )
+    } else {
+        spoken_source_blocks(
+            crate::render::document_source_blocks(&content),
+            &[],
+            now,
+            &state.config.timezone,
+            &state.config.speakable.internal_link_hosts,
+        )
+    };
     let preparation_ms = millis(preparation_began.elapsed());
     let described = blocks
         .iter()
