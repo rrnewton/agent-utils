@@ -7,6 +7,18 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.0] - 2026-12-22
+
+### Added
+
+- Tab gardening turns itself on. A successful start, adopt, or coordinator designation installs the tab-only timer when the duty is on, nobody pinned an opt-out, and no runner exists, going through the same dry-run safety gate as `tabs enable --timer`. A pin, an off duty, a healthy runner, and any keeper or foreground presence all stay untouched, and a host without systemd or a census that isn't safe warns in the report instead of failing the start. The agent watcher also tells the coordinator once about a standing `hygiene-daemon-dead` problem, since tabs otherwise drift until somebody runs the check by hand.
+
+## [0.49.6] - 2026-12-22
+
+### Fixed
+
+- A tabs dry run names the order moves a pass takes, because the pass reconciles order before the planner and the listing used to report only planner actions. Enabling through the keeper now names the timer route too, since forcing it would drop hand-added unit lines.
+
 ## [0.49.5] - 2026-12-21
 
 ### Fixed

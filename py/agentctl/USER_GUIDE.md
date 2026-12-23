@@ -3248,6 +3248,21 @@ record with no viewer tab behaves as before.
 
 Turn tab gardening on with one command:
 
+With the Rust edition you usually don't need that command, since the Python edition reports gardening state but never installs a runner. A start, an adopt, or a coordinator
+designation ensures gardening when it succeeds: with the duty on, no pin
+and no runner of any kind, agentctl installs and starts the tab-only timer
+through the same dry-run safety gate, and the report names the unit under
+`tab_hygiene_default`. A pin or an off duty stays respected, a healthy
+runner needs nothing, and anything else — a keeper or foreground watch
+present, a host without systemd, a census that isn't safe — leaves the
+existing state alone and warns instead of failing the start, because an
+automatic path must never disable a keeper or rewrite boot listings. That
+covers a fresh registry at its first agent and an older one at its next
+start. The agent watcher also escalates a standing `hygiene-daemon-dead`
+problem to the coordinator once, with the fix `tabs check` would print, so
+a runner that stops later doesn't wait for somebody to notice the drift.
+A failed or blocked attempt is remembered for an hour, so a runner that recovers on its own may still draw the cached warning until `tabs enable` clears it or the entry ages out. `AGENTCTL_TABS_DEFAULT_TIMER=0` turns the automatic timer off.
+
 ```sh
 agentctl --registry ~/project/.agentctl adv ops tabs enable
 ```

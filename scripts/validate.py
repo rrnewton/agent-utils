@@ -2730,6 +2730,7 @@ def run(
         scratch.append(registry_base)
         env["AGENTCTL_REGISTRY"] = str(registry_base / "registry")
     env.setdefault("AGENTCTL_LAYOUT_AUTO_MIGRATE", "0")
+    env.setdefault("AGENTCTL_TABS_DEFAULT_TIMER", "0")
     if coverage_dir is not None:
         env[CROSS_COVERAGE_ENV] = str(coverage_dir)
     if pytest_root is not None:

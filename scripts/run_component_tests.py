@@ -706,6 +706,7 @@ def _run_component(
         registry = tempfile.mkdtemp(prefix="agent-utils-component-agentctl-")
         environment["AGENTCTL_REGISTRY"] = registry
     environment.setdefault("AGENTCTL_LAYOUT_AUTO_MIGRATE", "0")
+    environment.setdefault("AGENTCTL_TABS_DEFAULT_TIMER", "0")
     returncode = 1
 
     def _on_term(signum: int, _frame: object) -> None:

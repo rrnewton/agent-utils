@@ -432,6 +432,7 @@ def _isolate_agentctl_registry() -> None:
             except (ValueError, OSError):
                 pass  # Not the main thread: sessionfinish still applies.
     os.environ.setdefault("AGENTCTL_LAYOUT_AUTO_MIGRATE", "0")
+    os.environ.setdefault("AGENTCTL_TABS_DEFAULT_TIMER", "0")
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
@@ -1019,6 +1020,7 @@ def _guarded_environment(base: dict[str, str], directory: Path) -> dict[str, str
     # unless the caller already chose a registry.
     environment.setdefault("AGENTCTL_REGISTRY", str(directory / "agentctl-registry"))
     environment.setdefault("AGENTCTL_LAYOUT_AUTO_MIGRATE", "0")
+    environment.setdefault("AGENTCTL_TABS_DEFAULT_TIMER", "0")
     if "GIT_CONFIG_GLOBAL" not in environment:
         sentinel = directory / "global-gitconfig"
         if not sentinel.exists():
