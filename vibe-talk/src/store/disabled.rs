@@ -385,6 +385,10 @@ impl StateStore for DisabledStore {
         refuse()
     }
 
+    async fn transcript_thread_ids(&self, _: &ChannelId) -> Result<Vec<String>, StoreError> {
+        refuse()
+    }
+
     async fn thread_pins(&self, _: &ChannelId) -> Result<ThreadPins, StoreError> {
         refuse()
     }

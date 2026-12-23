@@ -4736,3 +4736,36 @@ test("`#3359 vibe-talk-mode-popup`: ^ and c over the covered cards do nothing, a
     page.el("side-cards").children.filter((li) => li.hasAttribute("data-selected")).map((li) => li.getAttribute("data-id")),
     before.selected, "a redraw of the covered cards moved their selection");
 });
+
+test("`#3401 bridge-warnings-auto-read`: a warning-root thread folds as read, and an unread reply keeps it unread", async () => {
+  const data = unpackData();
+  // Both roots are held alarms the server marked, with its stored Done fact still false.
+  for (const [index, summary] of [[0, data.threads[0]], [4, data.threads[1]]]) {
+    data.messages[index] = {
+      ...data.messages[index],
+      content: "[agentctl chat bridge] WARNING: _1 of your messages to coord5 has not reached it_",
+      noise: true,
+      bridge_warning: true,
+      thread: { ...data.messages[index].thread, root_done: false, unread_count: index === 0 ? 0 : 1, unread_exact: true },
+    };
+    summary.root = data.messages[index];
+    summary.root_done = false;
+    summary.unread_count = index === 0 ? 0 : 1;
+    summary.unread_exact = true;
+  }
+  const page = newPage();
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  page.messages = data.messages;
+  forwardTimeline(page);
+  // Every reply of the first thread read; the second keeps its fresh answer as the control.
+  for (const id of ["701", "702", "703", "705", "706"]) page.dealtWith.add(id);
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await pickThread(page, "threads");
+  await page.settle();
+  assert.equal(cardRow(page, data.threads[0].id).hasAttribute("data-thread-read"), true,
+    "root_done: false kept a warning-root thread unread, so Fold and Hide read can't take it");
+  assert.equal(cardRow(page, data.threads[1].id).hasAttribute("data-thread-read"), false,
+    "an unread reply didn't keep its warning-root thread unread");
+});

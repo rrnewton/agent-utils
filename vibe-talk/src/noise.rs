@@ -221,7 +221,7 @@ impl Matcher {
 /// enumeration costs is stated plainly: a new warning family, or a family whose wording
 /// changes, stays unread until its pattern joins the list. That's the direction this module
 /// already fails in. A warning too long for one post splits besides, and only its first piece
-/// carries the tag, so a long cleared draft's later quoted chunks stay unread.
+/// carries the tag, so a split cleared draft's lead and/or quoted chunks may stay unread.
 ///
 /// Shape alone never decides it. [`NoiseFilter`] also requires the bridge's account — the channel
 /// provider's `coding_agent_user_ids` when the operator named them, the provider's own bot flag
@@ -302,7 +302,7 @@ const BRIDGE_WARNINGS: &[(&str, &str)] = &[
     ("goal not applied", r"Did not apply `.+?` in .+?: (?s:.+)_?"),
     (
         "repoint refused",
-        r"repoint to .+? refused, still typing into .+?: .+ \(asked by .+?\)_?",
+        r"repoint to .+? refused, still typing into .+?: (?s:.+) \(asked by .+?\)_?",
     ),
     (
         "approval answer not taken",
@@ -511,6 +511,9 @@ pub struct NoiseFilter {
     /// agent's own transcript text with no label on purpose, posted through the bridge's
     /// account, so the label argument the patterns rest on doesn't hold inside one.
     transcripts: HashSet<String>,
+    /// Accounts the owner explicitly classified as something else; the bot fallback never
+    /// readmits one.
+    excluded: HashSet<String>,
 }
 
 impl NoiseFilter {
@@ -531,6 +534,7 @@ impl NoiseFilter {
             bridge_accounts: Some(HashSet::new()),
             bot_fallback: true,
             transcripts: HashSet::new(),
+            excluded: HashSet::new(),
         }
     }
 
@@ -557,6 +561,13 @@ impl NoiseFilter {
     #[must_use]
     pub fn with_transcripts(mut self, threads: HashSet<String>) -> Self {
         self.transcripts = threads;
+        self
+    }
+
+    /// The same filter, knowing the accounts the owner classified as something else.
+    #[must_use]
+    pub fn with_excluded(mut self, excluded: HashSet<String>) -> Self {
+        self.excluded = excluded;
         self
     }
 
@@ -627,6 +638,9 @@ impl NoiseFilter {
     /// the account the agents post through, so this can't tell the bridge from an agent — the
     /// shape and the transcript class do that, and this is what keeps everybody else out.
     fn bridge_author(&self, author_id: &UserId, author_is_bot: bool) -> bool {
+        if self.excluded.contains(author_id.as_str()) {
+            return false;
+        }
         match &self.bridge_accounts {
             None => false,
             Some(accounts) if accounts.is_empty() => self.bot_fallback && author_is_bot,
@@ -688,31 +702,31 @@ pub async fn filter_for(state: &AppState, channel: &ChannelId) -> NoiseFilter {
     let mut accounts: HashSet<String> = provider
         .map(|provider| provider.coding_agent_user_ids.iter().cloned().collect())
         .unwrap_or_default();
+    let mut excluded = HashSet::new();
     for (account, bucket) in &choice.identities {
         if bucket == "coder" {
             accounts.insert(account.clone());
         } else {
             accounts.remove(account);
+            excluded.insert(account.clone());
         }
     }
     let bot_fallback = provider.is_some_and(|provider| {
         matches!(provider.kind, crate::config::ProviderKind::Discord(_))
             && !provider.coding_agents_named_only()
     });
-    let transcripts = state
-        .store
-        .transcript_threads()
-        .await
-        .map(|rows| {
-            rows.into_iter()
-                .filter(|row| row.channel == *channel)
-                .map(|row| row.thread_id)
-                .collect()
-        })
-        .unwrap_or_default();
+    let transcripts = match state.store.transcript_thread_ids(channel).await {
+        Ok(ids) => ids.into_iter().collect(),
+        Err(StoreError::Unavailable(_)) => HashSet::new(),
+        Err(error) => {
+            tracing::warn!(%error, "could not read the transcript threads; treating nothing as noise");
+            return NoiseFilter::nothing();
+        }
+    };
     NoiseFilter::new(&rules, &exempt)
         .with_bridge_authors(&accounts.into_iter().collect::<Vec<_>>(), bot_fallback)
         .with_transcripts(transcripts)
+        .with_excluded(excluded)
 }
 
 #[cfg(test)]
@@ -1179,6 +1193,11 @@ mod tests {
             "[agentctl chat bridge] WARNING: _The following text was left in the input box and \
              cleared out automatically after not changing for 30 minutes:_\n\n> a draft second \
              line\n>\n> fourth",
+            "[agentctl chat bridge] WARNING: _May have been delivered: this message was retired \
+             by operator at Wed 12-23 9:14 AM ET: stale after the rename_ _Its prompt may have \
+             reached lane-old; check there before sending it again._",
+            "[agentctl chat bridge] WARNING: _repoint to coord2 refused, still typing into \
+             coordinator: line one\nline two (asked by ops)_",
             "[agentctl chat bridge] WARNING: _the chat provider lost events in a gap (line one\n\
              line two). The bridge to coord kept running; your messages from 2026-12-23 09:10 ET \
              to 2026-12-23 09:14 ET are being picked up from the channel's history and delivered._",

@@ -177,6 +177,7 @@ export function mergedEditCopy(held: Message, edit: Message): Message {
     spoken_content: edit.spoken_content,
     edited_timestamp: edit.edited_timestamp ?? held.edited_timestamp,
     noise: edit.noise,
+    bridge_warning: edit.bridge_warning,
     observed_ms: typeof edit.observed_ms === "number" ? edit.observed_ms : held.observed_ms,
     ...(Array.isArray(edit.reactions) ? { reactions: edit.reactions } : {}),
     ...(!threadOf(held) && threadOf(edit) ? { thread: edit.thread } : {}),
