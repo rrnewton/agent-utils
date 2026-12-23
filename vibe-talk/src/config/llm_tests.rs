@@ -110,6 +110,48 @@ fn the_catchup_window_defaults_to_150_and_zero_is_refused() {
 }
 
 #[test]
+fn daily_summaries_are_off_by_default_and_their_bounds_are_refused_by_name() {
+    // `#3233`: naming channels is the opt-in, asking a coding agent is a
+    // separate one, and neither bound can be configured away.
+    let plain = load("").expect("valid").summaries;
+    assert!(plain.daily_channels.is_empty());
+    assert_eq!(plain.daily_max_messages, DEFAULT_DAILY_MAX_MESSAGES);
+    assert_eq!(plain.daily_glossary_terms, DEFAULT_DAILY_GLOSSARY_TERMS);
+    assert!(!plain.daily_ask_coding_agent);
+    let named = load(
+        "daily_channels = [\" lead \", \"*team*\"]\ndaily_max_messages = 250\n\
+         daily_glossary_terms = 0\ndaily_ask_coding_agent = true\n",
+    )
+    .expect("valid")
+    .summaries;
+    assert_eq!(
+        named.daily_channels,
+        vec!["lead".to_owned(), "*team*".to_owned()]
+    );
+    assert_eq!(named.daily_max_messages, 250);
+    assert_eq!(named.daily_glossary_terms, 0);
+    assert!(named.daily_ask_coding_agent);
+    for (extra, field) in [
+        ("daily_channels = [\" \"]\n", "summaries.daily_channels"),
+        ("daily_max_messages = 0\n", "summaries.daily_max_messages"),
+        (
+            "daily_max_messages = 2001\n",
+            "summaries.daily_max_messages",
+        ),
+        (
+            "daily_glossary_terms = 11\n",
+            "summaries.daily_glossary_terms",
+        ),
+        (
+            "daily_ask_coding_agent = true\n",
+            "summaries.daily_ask_coding_agent",
+        ),
+    ] {
+        assert_eq!(invalid_field(load(extra)), field, "{extra}");
+    }
+}
+
+#[test]
 fn per_channel_glossaries_parse_and_an_empty_rule_is_refused() {
     // `vibe-talk-discuss-glossary-per-channel` (#2069).
     let cfg = load(

@@ -696,6 +696,21 @@ enabled = true
 # catchup_window_messages = 150  # how many of a channel's newest messages one Discuss
 #                                  # (catch-up) read covers; not in the summary cache key
 #
+# Daily Discuss summaries (#3233). Off until daily_channels names a channel. Each named
+# channel then gets at most one summary call per 24 hours over the prior day; a failed
+# attempt still uses that day's turn, so nothing retries in a storm. A success becomes
+# the channel's current Discuss summary, with the old one kept in its timeline, and the
+# job never marks anything read. Entries are channel ids or * patterns matched against
+# the id and configured label. Unknown terms go through the cache-and-documents glossary
+# lookup first, capped by daily_glossary_terms, and learned definitions join later
+# warm-ups while daily summaries are enabled. daily_ask_coding_agent is separate and off
+# by default because it posts unattended in the bot's name: at most one batched question
+# per writable channel per day, with the reply extracted on a later run.
+# daily_channels = []
+# daily_max_messages = 500    # 1 to 2000 messages read from the cache for one summary
+# daily_glossary_terms = 3    # 0 to 10 unknown terms tried per channel per day
+# daily_ask_coding_agent = false
+#
 # WTF lookup log (#2232): every WTF? lookup appends one JSON line (the selection, each search and
 # its hit count, candidate ids, the answer or the kind of miss, timings; never a token) under
 # <state>/wtf-lookups/, one 0600 file per UTC day in a 0700 directory, at most 2 MiB a day and 30

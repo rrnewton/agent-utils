@@ -1,9 +1,9 @@
 ---
 title: 'vibe-talk-glossary-calibration: the unknown-terms cycle and its cost'
 status: open
-priority: 1
+priority: 0
 issue_type: feature
-assignee: vt-snippet030
+assignee: mu-daily
 created_at: 2026-12-16T23:21:53.188986791+00:00
 updated_at: 2026-12-17T20:30:00+00:00
 ---
@@ -39,3 +39,11 @@ Residue, in order:
 3. Two clauses from the owner's original message that didn't make it into this issue: interviewing the coding agent for definitions ("wtf is phase 3b"), where option A asks the model instead, and plan-slug plus "slug + phase" hygiene. Neither has a home elsewhere that I found.
 
 #1394 stays open for the broader design beside this.
+
+## Daily summaries, built but not enabled
+
+The owner picked the daily version on 2026-12-23 and widened it in the same request: every summary should separate product changes from ops and infrastructure churn, in freeform prose, because the voice agent had been mixing disk and test stories into the product one. Daily summaries treat the coding agents' own reports as input, cover the prior 24 hours whether the owner read them or not, and populate the Discuss timeline on their own. An unknown term gets a deeper search first, then a question to the coding agent where that switch is on, and a learned definition joins later warm-ups.
+
+The job is bounded in the places that matter. `[summaries] daily_channels` is empty by default, each named channel gets at most one summary call per 24 hours, and the attempt is filed before the model is asked so a failure can't retry in a storm. The message and glossary caps are validated config, failures stand in `daily-summaries/state.json` beside the store with counts on `/healthz`, and nothing marks a message read. Asking a coding agent needs `daily_ask_coding_agent` on top of the channel list, since it posts unattended in the bot's name; one batched question per channel stands at a time.
+
+This commit doesn't enable a channel or restart anything. The live channels and their exact config receipt still need the lead's approval. Plan-slug hygiene also remains separate work, and learned definitions are marked unreviewed in the warm-up rather than waiting in a draft file the owner didn't ask this version for.

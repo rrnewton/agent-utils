@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.0 — 2026-12-23
+
+Discuss, the voice agent, and the terse message and thread summaries now separate product changes from ops and infrastructure churn, so a disk, build, or gate story can't pose as progress. Naming channels in `[summaries] daily_channels` also turns on one unattended daily Discuss summary per channel, with a bounded glossary cycle for unknown terms and a separate switch before it asks the coding agent anything. The job is off until a channel is named, and the upgrade enables nothing by itself. (#3233 vibe-talk-glossary-calibration)
+
 ## 0.19.6 — 2026-12-23
 
 Autoplay comes back out of a thread it opened. It hears the thread's unread replies as one unit, whichever way the sweep outside it runs, then returns to the root or card it left from and carries on the same way, so threads and plain messages beyond the first one aren't left behind a status line saying nothing is unread. The banner after a thread counts the list behind it, Back at a thread's first reply reaches the older unread outside it, and a thread that arrives already read — or holding only your own replies, which go read — doesn't strand the sweep inside it. (#3416 reverse-autoplay-unread)
