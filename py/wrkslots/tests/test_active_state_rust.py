@@ -57,6 +57,7 @@ def test_rust_adapter_build_is_checked_once_per_session(
     binary = tmp_path / "explicit-target" / "release" / "wrkslotsd"
     binary.parent.mkdir(parents=True)
     binary.touch()
+    binary.chmod(0o755)
     builds: list[list[str]] = []
 
     def build(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -110,6 +111,7 @@ def test_build_step_builds_the_adapter_and_names_it(
     binary = tmp_path / "release" / "wrkslotsd"
     binary.parent.mkdir(parents=True)
     binary.touch()
+    binary.chmod(0o755)
     builds: list[list[str]] = []
 
     def build(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:

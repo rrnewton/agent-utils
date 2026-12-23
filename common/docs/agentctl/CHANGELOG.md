@@ -16,6 +16,27 @@ again.
 
 ## [Unreleased]
 
+## [0.51.16] - 2026-12-24
+
+### Fixed
+
+- An empty or malformed embedded commit is absence rather than a
+  commit (#3415 build-stamped-cli). The stamped checkout build blanks
+  the provenance names it owns instead of dropping them, because
+  an unforced `[env]` entry in a Cargo home config only fills in a
+  name the environment doesn't carry at all, and Cargo passes the
+  inherited environment to rustc. A forced entry still wins even
+  for an owned name, so this reader has to judge malformed values
+  as well as empty ones.
+  Reading that empty string as a commit would have printed a bare
+  `commit` line, put `""` in the capabilities document and refused
+  every state change for a binary that supposedly came from nowhere,
+  so the commit and fingerprint now have to be exact lowercase
+  hexadecimal and the dirty flag stands only beside a named commit.
+  A build that really names its commit reports exactly what it did
+  before, and the Python edition's version moves with the Rust one's
+  because the editions agree.
+
 ## [0.51.15] - 2026-12-24
 
 ### Fixed

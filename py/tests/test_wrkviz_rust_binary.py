@@ -61,6 +61,7 @@ def test_builds_a_private_locked_job_capped_target_once_per_process(
     binary = tmp_path / "release" / "wrkvizd"
     binary.parent.mkdir(parents=True)
     binary.touch()
+    binary.chmod(0o755)
     builds: list[tuple[list[str], dict[str, str]]] = []
 
     def build(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -131,6 +132,7 @@ def test_build_step_builds_the_executable_and_names_it(
     binary = tmp_path / "release" / "wrkvizd"
     binary.parent.mkdir(parents=True)
     binary.touch()
+    binary.chmod(0o755)
     _fake_cargo(
         monkeypatch,
         lambda command, **kwargs: subprocess.CompletedProcess(command, 0, _artifact(binary)),

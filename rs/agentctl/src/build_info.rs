@@ -3,7 +3,8 @@
 //!
 //! The source fingerprint, commit, and dirty flag are the values `AGENTCTL_SOURCE_FP`,
 //! `AGENTCTL_SOURCE_COMMIT`, and `AGENTCTL_SOURCE_DIRTY` held when the binary was built (see
-//! `build.rs`); each is null for a build that named none. The first line of `--version` never
+//! `build.rs`); each is null for a build that named none, an empty or malformed embedded
+//! value included. The first line of `--version` never
 //! changes; a build that names its commit adds `commit ...` (and `source_fp ...`) lines after it.
 
 use serde_json::{json, Value};
@@ -16,14 +17,57 @@ use std::sync::OnceLock;
 /// Implementation edition of this binary.
 pub(crate) const EDITION: &str = "rust";
 
+/// An embedded hexadecimal value of exactly `length` characters, or absence.
+///
+/// The stamped checkout build blanks the provenance names it owns rather
+/// than dropping them, because an unforced `[env]` entry in a Cargo
+/// home config only fills in a name the environment doesn't carry at
+/// all, and Cargo passes the inherited environment to rustc. A forced
+/// entry still wins even for an owned name. An
+/// empty commit therefore reaches `option_env!` on a perfectly ordinary build, and
+/// reading it as a commit would print a bare `commit` line and then refuse every
+/// state change for a binary that supposedly came from nowhere.
+const fn embedded_hex(value: Option<&str>, length: usize) -> Option<&str> {
+    let Some(value) = value else { return None };
+    let bytes = value.as_bytes();
+    if bytes.len() != length {
+        return None;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if !byte.is_ascii_digit() && !matches!(byte, b'a'..=b'f') {
+            return None;
+        }
+        index += 1;
+    }
+    Some(value)
+}
+
+/// The dirty flag that belongs to a named commit, and nothing without one.
+const fn embedded_dirty<'a>(commit: Option<&str>, dirty: Option<&'a str>) -> Option<&'a str> {
+    let (Some(_), Some(value)) = (commit, dirty) else {
+        return None;
+    };
+    let bytes = value.as_bytes();
+    if bytes.len() == 1 && (bytes[0] == b'0' || bytes[0] == b'1') {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 /// Source fingerprint the binary was built from, when the build named one.
-pub(crate) const SOURCE_FINGERPRINT: Option<&str> = option_env!("AGENTCTL_BUILD_SOURCE_FP");
+pub(crate) const SOURCE_FINGERPRINT: Option<&str> =
+    embedded_hex(option_env!("AGENTCTL_BUILD_SOURCE_FP"), 64);
 
 /// Git commit the binary was built from, when the build named one.
-pub(crate) const SOURCE_COMMIT: Option<&str> = option_env!("AGENTCTL_BUILD_SOURCE_COMMIT");
+pub(crate) const SOURCE_COMMIT: Option<&str> =
+    embedded_hex(option_env!("AGENTCTL_BUILD_SOURCE_COMMIT"), 40);
 
 /// `"1"` when the build's checkout had uncommitted tracked changes, `"0"` when clean.
-pub(crate) const SOURCE_DIRTY: Option<&str> = option_env!("AGENTCTL_BUILD_SOURCE_DIRTY");
+pub(crate) const SOURCE_DIRTY: Option<&str> =
+    embedded_dirty(SOURCE_COMMIT, option_env!("AGENTCTL_BUILD_SOURCE_DIRTY"));
 
 /// Names the source checkout whose HEAD the caller's team pins (set in the team env file).
 pub(crate) const CHECKOUT_ENV: &str = "AGENT_UTILS_CHECKOUT";
@@ -536,6 +580,38 @@ mod tests {
         assert_eq!(
             version_lines("1.2.3", Some(commit), Some("1"), Some(&fingerprint)),
             format!("1.2.3\ncommit {commit} (dirty)\nsource_fp {fingerprint}")
+        );
+    }
+
+    #[test]
+    fn an_empty_or_malformed_embedded_value_is_absence() {
+        // The stamped build sets these names and empties them, so an
+        // ordinary checkout binary really does carry `Some("")` here.
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(embedded_hex(Some(commit), 40), Some(commit));
+        let upper = "A".repeat(40);
+        let not_hex = "g".repeat(40);
+        for value in [
+            None,
+            Some(""),
+            Some("abc"),
+            Some(upper.as_str()),
+            Some(not_hex.as_str()),
+        ] {
+            assert_eq!(embedded_hex(value, 40), None, "{value:?}");
+        }
+        assert_eq!(embedded_hex(Some(commit), 64), None);
+        assert_eq!(embedded_dirty(Some(commit), Some("1")), Some("1"));
+        assert_eq!(embedded_dirty(Some(commit), Some("0")), Some("0"));
+        for dirty in [None, Some(""), Some("yes")] {
+            assert_eq!(embedded_dirty(Some(commit), dirty), None);
+            assert_eq!(embedded_dirty(None, dirty), None);
+        }
+        assert_eq!(embedded_dirty(None, Some("1")), None);
+        // And the surfaces agree: no commit line, and no staleness refusal.
+        assert_eq!(
+            version_lines("1.2.3", embedded_hex(Some(""), 40), None, None),
+            "1.2.3"
         );
     }
 

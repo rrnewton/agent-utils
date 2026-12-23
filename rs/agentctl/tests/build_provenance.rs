@@ -5,6 +5,25 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
+/// An embedded value the binary would believe: exact lowercase hexadecimal.
+///
+/// The stamped checkout build blanks these owned names so an unforced
+/// `[env]` entry in a Cargo home config can't fill them in, though a
+/// forced entry still wins, which means `Some("")` is what an ordinary
+/// build carries.
+fn embedded(value: Option<&str>, length: usize) -> Option<&str> {
+    value.filter(|value| {
+        value.len() == length
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    })
+}
+
+fn commit() -> Option<&'static str> {
+    embedded(option_env!("AGENTCTL_BUILD_SOURCE_COMMIT"), 40)
+}
+
 #[test]
 fn capabilities_report_the_build_edition_and_fingerprint() {
     let home = std::env::temp_dir().join(format!("agentctl-provenance-{}", std::process::id()));
@@ -22,9 +41,13 @@ fn capabilities_report_the_build_edition_and_fingerprint() {
         document["build"],
         json!({
             "edition": "rust",
-            "source_fp": option_env!("AGENTCTL_BUILD_SOURCE_FP"),
-            "commit": option_env!("AGENTCTL_BUILD_SOURCE_COMMIT"),
-            "dirty": option_env!("AGENTCTL_BUILD_SOURCE_DIRTY").map(|value| value == "1"),
+            "source_fp": embedded(option_env!("AGENTCTL_BUILD_SOURCE_FP"), 64),
+            "commit": commit(),
+            "dirty": commit().and(
+                option_env!("AGENTCTL_BUILD_SOURCE_DIRTY")
+                    .filter(|value| matches!(*value, "0" | "1"))
+                    .map(|value| value == "1")
+            ),
         })
     );
 }
@@ -34,7 +57,7 @@ fn version_lines_are_unchanged() {
     // The crate version, not a literal: the shape is what's pinned here,
     // and a literal went stale on the 0.42.1 bump (#3165) because the
     // version checker compares manifests and never reads test pins.
-    if option_env!("AGENTCTL_BUILD_SOURCE_COMMIT").is_some() {
+    if commit().is_some() {
         // A build that names its commit adds provenance lines; the first line still matches.
         let output = Command::new(env!("CARGO_BIN_EXE_agentctl"))
             .arg("--version")
