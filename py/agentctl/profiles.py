@@ -685,6 +685,38 @@ def validate_raw_harness_arguments(
         )
 
 
+def raw_resume_selector(harness: str, argv: tuple[str, ...] | list[str]) -> bool:
+    """Whether raw ``argv`` picks an existing conversation (owner 358 review).
+
+    ``resume ID`` for Codex and Muse, Claude's ``--resume``/``--continue``,
+    and the agy and Pi selectors. Pi's ``--no-session`` isn't one, because
+    an ephemeral run is fresh, and Claude's ``--session-id`` isn't either,
+    since agentctl assigns it for new conversations. Freshness and the
+    structured-resume conflict share this, as they do in Rust.
+    """
+    arguments = tuple(argv)
+    keys = [item.split("=", 1)[0] for item in arguments]
+    return (
+        harness in ("codex", "muse") and "resume" in arguments
+    ) or (
+        harness == "claude" and any(
+            _value_option(item, "-r", "--resume") or item in ("-c", "--continue")
+            for item in arguments
+        )
+    ) or (
+        harness == "agy" and any(
+            key in ("--conversation", "--resume", "--continue", "-r", "-c")
+            for key in keys
+        )
+    ) or (
+        harness == "pi" and any(
+            key in ("--session", "--session-id", "--continue", "-c",
+                    "--resume", "-r", "--fork")
+            for key in keys
+        )
+    )
+
+
 def validate_structured_harness_argument_conflicts(
     harness: str, argv: tuple[str, ...] | list[str], *, label: str,
     structured_model: bool = False, structured_effort: bool = False,
@@ -722,22 +754,12 @@ def validate_structured_harness_argument_conflicts(
             f"{label} cannot combine structured model or reasoning effort "
             "with a raw Codex profile selector"
         )
-    duplicate_resume = (
-        harness in ("codex", "muse") and "resume" in arguments
-    ) or (
-        harness == "pi" and any(
-            item.split("=", 1)[0] in (
-                "--session", "--session-id", "--continue", "-c",
-                "--resume", "-r", "--fork", "--no-session",
-            )
-            for item in arguments
-        )
-    ) or (
-        harness == "claude" and any(
-            _value_option(item, "-r", "--resume")
-            or item in ("-c", "--continue")
-            for item in arguments
-        )
+    # Pi's --no-session conflicts with a structured resume even
+    # though it resumes nothing, so the conflict adds it back. The
+    # agy selectors join here too; Rust always refused them.
+    duplicate_resume = raw_resume_selector(harness, arguments) or (
+        harness == "pi"
+        and any(item.split("=", 1)[0] == "--no-session" for item in arguments)
     )
     if structured_resume and duplicate_resume:
         raise AgentDeliveryError(

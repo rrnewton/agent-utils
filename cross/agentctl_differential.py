@@ -761,6 +761,20 @@ def _agent_orientation(harness: Harness, report: Report) -> None:
             for root in (resumed.python_root, resumed.rust_root)),
         "a resumed conversation was taught again")
 
+    # Owner 358 review: a raw selector without --resume launches the
+    # old conversation in both editions, so it teaches nothing either.
+    raw = harness.case("primary-agent-orientation-raw-resume", state=quiet)
+    _pair(harness, report, raw, "primary/orientation/raw-resume-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--harness-arg=resume", "--harness-arg=raw-conversation",
+        "--brief", "carry on", *_COMMON))
+    report.require(
+        "primary/orientation/raw-resume-bare",
+        all(_state(root).get("submitted") == ["carry on"]
+            and _queue_texts(root, "worker", "inbox") == []
+            for root in (raw.python_root, raw.rust_root)),
+        "a conversation resumed through raw arguments was taught again")
+
     slashed = harness.case("primary-agent-orientation-slash", state=quiet)
     _pair(harness, report, slashed, "primary/orientation/slash-start", (
         "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",

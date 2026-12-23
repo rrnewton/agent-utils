@@ -2118,8 +2118,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // what they queued before.
         let brief_id = match options.brief.as_deref().filter(|text| !text.is_empty()) {
             Some(text) => {
-                let orientation =
-                    (!resumed).then(|| self.orientation_for_record(&record, &record.name, false));
+                // Raw selectors resume too (owner 358 review).
+                let orientation = (!resumed
+                    && !crate::profiles::raw_resume_selector(&options.harness, &options.arguments))
+                .then(|| self.orientation_for_record(&record, &record.name, false));
                 let slash = orientation
                     .as_ref()
                     .filter(|_| crate::orientation::slash_brief(text));

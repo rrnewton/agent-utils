@@ -16061,7 +16061,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // The orientation therefore reflects the manager and settings
         // as of the cap check rather than as of the launch.
         let composed = options.brief.as_deref().map(|brief| {
-            let orientation = options.resume.is_none().then(|| {
+            // A raw selector resumes just as --resume does (owner
+            // 358 review), so freshness turns on both; harness_args
+            // is the caller's own, before agentctl renders anything.
+            let orientation = (options.resume.is_none()
+                && !crate::profiles::raw_resume_selector(&options.harness, &options.harness_args))
+            .then(|| {
                 self.orientation_text(
                     agent_name,
                     self.prepared_manager_edge().as_ref(),

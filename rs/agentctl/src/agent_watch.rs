@@ -6148,16 +6148,32 @@ fn denial_fingerprint(denial: &crate::harness_tui::Denial) -> String {
 }
 
 /// What the refused agent reads next (#2421): what was refused, that
-/// nothing ran, and to carry on another way.
-fn denial_note(agent: &str, denial: &crate::harness_tui::Denial, waited: f64) -> String {
+/// nothing ran, and to carry on another way. The verdict word is the
+/// watcher's own (owner 358 review): with exactly two markers the
+/// second means blocked, while any other count carries no such
+/// order, so the note names the set instead of guessing.
+fn denial_note(
+    agent: &str,
+    denial: &crate::harness_tui::Denial,
+    waited: f64,
+    markers: &[String],
+) -> String {
     let waited = crate::turn_state::format_age(waited.max(0.0));
+    let verdict = match markers {
+        [only] => only.clone(),
+        [_, blocked] => blocked.clone(),
+        _ => format!(
+            "the verdict prefix that means you can't go further (one of: {})",
+            markers.join(", ")
+        ),
+    };
     format!(
         "[agentctl daemon] {agent}: your harness asked a person to approve a call and nobody \
          answers approval prompts for managed agents, so agentctl refused it after {waited} \
          (policy: never wait on an approval prompt; never approve one). Refused: {}. Nothing ran. \
          Do not retry the same call. Carry on another way that needs no approval (for rm: literal \
          absolute paths, or ${{VAR:?}} on every variable); if you cannot, end your turn with \
-         BLOCKED: and exactly what you need.",
+         {verdict} and exactly what you need.",
         denial.prompt
     )
 }
@@ -6263,7 +6279,7 @@ fn sweep_permission_denials(
                 let note_id = format!("agent-watch-deny-{agent}-{fingerprint}-{since:.0}");
                 row["note"] = match notifier.notify(
                     agent,
-                    &denial_note(agent, &denial, now - since),
+                    &denial_note(agent, &denial, now - since, &options.markers),
                     &note_id,
                 ) {
                     Ok(outcome) => json!(outcome),
@@ -14651,6 +14667,39 @@ mod tests {
             "never a question: {:?}",
             notifier.alarms
         );
+    }
+
+    #[test]
+    fn the_denial_note_speaks_in_the_configured_verdict_words() {
+        // Owner 358 review: a registry teaching FINISHED:/STUCK:
+        // mustn't get a note telling the lane to say BLOCKED:, which
+        // its watcher wouldn't recognize. Other counts name the set.
+        for (markers, wanted) in [
+            (vec!["FINISHED:", "STUCK:"], "with STUCK: and exactly"),
+            (vec!["ONLY:"], "with ONLY: and exactly"),
+            (vec!["A:", "B:", "C:"], "one of: A:, B:, C:) and exactly"),
+        ] {
+            let passes = (0..2)
+                .map(|_| vec![claude_at("lane", HOOK_SCREEN)])
+                .collect();
+            let mut probe = PolicyProbe::new(passes, crate::profiles::PermissionPolicy::default());
+            let mut notifier = RecordingNotifier {
+                deny_ok: true,
+                ..RecordingNotifier::default()
+            };
+            let mut state = WatchState::default();
+            let mut options = options();
+            options.markers = markers.iter().map(|m| (*m).to_owned()).collect();
+            watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+            watch_agents_once(&mut probe, &mut notifier, &mut state, 1_060.0, &options);
+            let note = notifier
+                .sent
+                .iter()
+                .find(|(to, _, id)| to == "lane" && id.starts_with("agent-watch-deny-lane-"))
+                .expect("a note to the refused agent");
+            assert!(note.1.contains(wanted), "{markers:?}: {}", note.1);
+            assert!(!note.1.contains("BLOCKED:"), "{markers:?}: {}", note.1);
+        }
     }
 
     #[test]

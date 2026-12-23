@@ -81,6 +81,7 @@ from agentctl.profiles import (
     strip_codex_mcp_disables,
     strip_mcp_config,
     with_strict_mcp,
+    raw_resume_selector,
     validate_structured_harness_argument_conflicts,
     LaunchEnv,
     launch_env_for_registry,
@@ -7119,7 +7120,11 @@ class ManagedAgents:
                     # the cap check rather than as of the launch.
                     composed: tuple[str, str | None, str | None] | None = None
                     if brief is not None:
-                        taught = None if resume is not None else self._start_orientation(name)
+                        # A raw selector resumes just as resume does
+                        # (owner 358 review), so it teaches nothing.
+                        taught = (None if resume is not None
+                                  or raw_resume_selector(harness, list(harness_args))
+                                  else self._start_orientation(name))
                         slash = taught is not None and orientation.slash_brief(brief)
                         composed = (
                             brief if taught is None or slash

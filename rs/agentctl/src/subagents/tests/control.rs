@@ -2623,6 +2623,50 @@ fn a_fresh_start_is_taught_once_and_a_resumed_one_is_not() {
 }
 
 #[test]
+fn a_raw_resume_selector_gets_no_orientation() {
+    // Owner 358 review: raw `resume ID` is allowed and launches the
+    // old conversation, so it suppresses teaching as --resume does.
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                brief: Some("carry on".to_owned()),
+                harness_args: vec!["resume".to_owned(), "raw-conversation".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["carry on"]);
+    assert!(
+        queued_texts(&fixture, "worker")
+            .iter()
+            .all(|(phase, _)| !phase.starts_with("inbox")),
+        "no teaching stands pending"
+    );
+    for (harness, argv, resumes) in [
+        ("codex", &["resume", "x"][..], true),
+        ("muse", &["resume", "x"][..], true),
+        ("claude", &["--resume=x"][..], true),
+        ("claude", &["--session-id=x"][..], false),
+        ("agy", &["--conversation=x"][..], true),
+        ("pi", &["--session=x"][..], true),
+        ("pi", &["--no-session"][..], false),
+        ("codex", &["--yolo"][..], false),
+    ] {
+        let argv: Vec<String> = argv.iter().map(|v| (*v).to_owned()).collect();
+        assert_eq!(
+            crate::profiles::raw_resume_selector(harness, &argv),
+            resumes,
+            "{harness} {argv:?}"
+        );
+    }
+}
+
+#[test]
 fn a_slash_brief_travels_bare_with_the_orientation_queued_behind_it() {
     let fixture = Fixture::new();
     fixture.start(Some("/compact\n".to_owned()));

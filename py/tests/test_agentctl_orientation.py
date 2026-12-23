@@ -289,6 +289,30 @@ def test_a_resumed_or_briefless_interactive_start_gets_nothing(
     assert _queue_documents(manager, "worker", "inbox") == []
 
 
+def test_a_raw_resume_selector_gets_no_orientation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Owner 358 review: `resume ID` without --resume is allowed, and
+    # it launches the old conversation, so a brief mustn't reteach it.
+    from agentctl.profiles import raw_resume_selector
+
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path),
+                  harness_args=("resume", "raw-conversation"), brief="carry on")
+    assert fake.submitted == ["carry on"]
+    assert _queue_documents(manager, "worker", "inbox") == []
+    for harness, argv, resumes in [
+        ("codex", ["resume", "x"], True), ("muse", ["resume", "x"], True),
+        ("claude", ["--resume=x"], True), ("claude", ["-c"], True),
+        ("claude", ["--session-id=x"], False),
+        ("agy", ["--conversation=x"], True), ("agy", ["--continue"], True),
+        ("pi", ["--session=x"], True), ("pi", ["--fork=x"], True),
+        ("pi", ["--no-session"], False), ("codex", ["--yolo"], False),
+        ("muse", ["--resume"], False),
+    ]:
+        assert raw_resume_selector(harness, argv) is resumes, (harness, argv)
+
+
 def test_a_slash_brief_travels_bare_with_the_orientation_queued_behind_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
