@@ -7,18 +7,39 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.4] - 2026-12-23
+
+### Fixed
+
+- The published Python package's new docstrings stand alone again
+  (#3412 agentctl-muse-settings-notice). The whole-plan farm run's two
+  stack-owned reds were one cause: `absorb` explained itself by naming
+  the other edition, which the package checker refuses in public
+  documentation, and a scan past its first stop found
+  `pending_retryable` doing the same. Each now states its own rule —
+  what either probe settled stays settled while the later probe decides
+  what still waits, and only a readiness timeout or held work earns
+  another probe. The 0.50.3 entries below also name their scope
+  precisely now, since that fix reads broader than the loops it changed
+  if you take it alone. No behaviour changed, and the base's two
+  pre-existing type errors stay untouched.
+
 ## [0.50.3] - 2026-12-23
 
 ### Fixed
 
 - A slash command in front of ordinary work no longer restores the
-  whole-budget wait on a foreign draft, the defect the delta review
-  reproduced with a fake clock (#3412 agentctl-muse-settings-notice).
-  The composer-occupied ending fires only on a staged pane, so it now
-  covers every readiness look a probe serving a real budget makes, in
-  both editions — the slash the rule cut to a probe and the recheck
-  after a yield included — while a genuine zero budget and a direct
-  call keep probe wording, and only a working pane still holds a slash.
+  whole-budget wait on a foreign draft where the composer-occupied
+  ending applies, the defect the delta review reproduced with a fake
+  clock (#3412 agentctl-muse-settings-notice). The ending fires only
+  on a staged pane, so it now covers every readiness look in the loops
+  that carry it — Python's managed send and drain, and Rust's
+  single-prompt watcher drain (`drain_one`) — the slash the rule cut to
+  a probe and the recheck after a yield included. A genuine zero
+  budget and a direct call keep probe wording, only a working pane
+  still holds a slash, and Rust's ordinary send and plain drain keep
+  the behaviour they had before this stack, where a foreign draft can
+  still hold those two for their budget.
   Every locked attempt also seeds the record identity it answered for,
   so a record replaced during the first attempt earns an attempt at the
   first gate sample instead of waiting for housekeeping, and staged or

@@ -109,12 +109,12 @@ class QueueResult:
     reclassified: tuple[str, ...] = ()
 
     def absorb(self, later: QueueResult) -> QueueResult:
-        """This result with a later probe of the same drain folded in, exactly
-        as the Rust edition's ``absorb`` does it: what either probe settled
-        stays settled, while the later probe decides what still waits and why
-        it stopped. Proof can arrive between probes, so an item an earlier
-        probe quarantined and this one reclassified isn't retained in
-        ``failed/`` any more and that earlier copy leaves the list; what the
+        """This result with a later probe of the same drain folded in: what
+        either probe settled stays settled, while the later probe decides
+        what still waits and why it stopped. Proof can arrive between
+        probes, so an item an earlier probe quarantined and this one
+        reclassified isn't retained in ``failed/`` any more and that
+        earlier copy leaves the list; what the
         later probe itself quarantined stays, duplicate identifier or not.
         The outcome is recomputed rather than kept from either probe, because
         a clean later attempt must not report delivered beside a quarantine
@@ -3892,7 +3892,12 @@ def classify_blocked(detail: str) -> str:
 
 
 def pending_retryable(detail: str) -> bool:
-    """Whether a blocked detail is a wait, not an ending, as the Rust edition judges it."""
+    """Whether a blocked detail names a readiness wait rather than an ending.
+
+    Only two details count: a pane that didn't become idle or done within
+    its budget, and work that stayed held for the drain. Anything else
+    ends the wait instead of earning another probe.
+    """
     return "did not become idle/done within" in detail or "stayed held for the drain" in detail
 
 
