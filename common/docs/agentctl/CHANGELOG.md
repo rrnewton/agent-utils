@@ -17,6 +17,16 @@ again.
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-29
+
+### Added
+
+- The typed-assignments seam the clean-environment eval asked for (#3402 suite10-typed-assignments). Agentctl resolves its harness from `PATH` before the fixed install locations, which stay as the fallback a unit with a bare `PATH` depends on, and a backend or harness that isn't there refuses a start by name before any record, pane or slot query, so `list` and `doctor` don't trip over a lane nothing could have started. A host with no `systemctl` at all launches a headless wrapper detached and says so in `wrapper_launch`, while a manager that should answer and doesn't still refuses; `--pinned` and a profile's `pinned` reach headless lanes; and a bare revive of an archived lane names `revive --archived` instead of calling the lane unknown. Real registries from three released binaries read in place, and reporting shows core work arriving unknown rather than finished.
+
+### Changed
+
+- `list` and `status` say nothing about tab gardening on a host with no `systemctl`, no foreground watch and no pin. An ordinary start still carries the automatic tab timer's warning where no `systemctl` stands, since a visible degraded state beats promised silence.
+
 ## [0.58.1] - 2026-12-29
 
 ### Fixed

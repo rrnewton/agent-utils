@@ -1,0 +1,27 @@
+{
+  "schema": "mb-assignment-observation/1",
+  "observation_id": "obs-2c174df392fcb81fa0f8affa0c8faafcab53d3dea20ccf86ac9f008cf7a145e7",
+  "op_id": "op-capacity2-sample-3",
+  "op_fingerprint": "915e989532d90ddce8e69993381bb5da079bf071d484d03ab17390a9d955650a",
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-capacity2-worker",
+    "agent_generation_digest": "sha256:capacity2-worker-20261223"
+  },
+  "observer": "other-lane",
+  "recorded_at": "2026-12-23T19:28:00.135106549Z",
+  "supersedes": "obs-8e316fbbfefab22bde7e54b598a1552d6a1ad1bfa8f4f6bfd23eee9ba6d7fb52",
+  "observation": {
+    "kind": "capacity",
+    "payload": {
+      "store_partition": "team-prototype",
+      "idle_partition": "team-prototype",
+      "idle_lanes": 0,
+      "total_lanes": 1,
+      "source": "self-report:suite10-capacity2-worker from mb assignment list/ready",
+      "ready": [],
+      "note": "correction: fixtures2 had already finished when sample 2 was recorded, so only capacity2 is a live dispatched worker lane, claimed working, 0 ready; lanes outside dispatched assignments aren't visible to this observer. No attention or handoff entry today: coordinator minutes for the host-failure re-dispatch weren't measured by this observer, and nothing crossed partitions, so neither was invented"
+    }
+  },
+  "hash": "cf79856dfd668353a6b5f64f53eba41ea12347fc0f477177cf16589a37fc1ee8"
+}

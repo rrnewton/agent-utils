@@ -338,6 +338,10 @@ pub enum UnitProbe {
     Inactive,
     /// The probe could not run or could not be read.
     Unknown(String),
+    /// `systemctl` isn't installed (#3402). Distinct from a probe
+    /// that ran and failed, because an ordinary command owes an
+    /// absent tool no line while a failing one may need a person.
+    ToolMissing,
 }
 
 /// The watch health facts runner detection reads.
@@ -689,11 +693,21 @@ fn detect_runner_inner(
     timeout: Duration,
     warn: bool,
 ) -> RunnerFacts {
-    let keeper = is_active(host, KEEPER_UNIT, timeout);
     let timer_name = timer_unit(registry);
-    let timer = is_active(host, &timer_name, timeout);
-    let keeper_enabled = is_enabled(host, KEEPER_UNIT, timeout);
-    let timer_enabled = is_enabled(host, &timer_name, timeout);
+    // No systemctl means no unit probe can run, so none is attempted:
+    // four spawns that can only fail would tax every list and status
+    // on a host that never had systemd (#3402).
+    let (keeper, timer, keeper_enabled, timer_enabled) =
+        if host.program_missing(&crate::restore::systemctl_program()) {
+            (UnitProbe::ToolMissing, UnitProbe::ToolMissing, None, None)
+        } else {
+            (
+                is_active(host, KEEPER_UNIT, timeout),
+                is_active(host, &timer_name, timeout),
+                is_enabled(host, KEEPER_UNIT, timeout),
+                is_enabled(host, &timer_name, timeout),
+            )
+        };
     // The keeper's ExecStart is read while it runs and while it is
     // enabled for boot: which registry it serves (and the state
     // directory its health lands in) decides boot presence too.
@@ -1155,7 +1169,8 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
     if let Some(foreground) = &facts.foreground {
         return foreground_verdict(facts, foreground, last_pass);
     }
-    if matches!(facts.keeper, UnitProbe::Unknown(_)) || matches!(facts.timer, UnitProbe::Unknown(_))
+    if matches!(facts.keeper, UnitProbe::Unknown(_) | UnitProbe::ToolMissing)
+        || matches!(facts.timer, UnitProbe::Unknown(_) | UnitProbe::ToolMissing)
     {
         let reason = match (&facts.keeper, &facts.timer) {
             (UnitProbe::Unknown(detail), _) => {
@@ -1164,7 +1179,7 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
             (_, UnitProbe::Unknown(detail)) => {
                 format!("the timer unit cannot be probed: {detail}")
             }
-            _ => unreachable!("an unknown probe was matched"),
+            _ => "systemctl is not installed, so no systemd runner can be probed".to_owned(),
         };
         return RunnerVerdict {
             state: "unknown",
@@ -1327,6 +1342,30 @@ pub fn status_object(registry: &Path, facts: &RunnerFacts, verdict: &RunnerVerdi
 #[must_use]
 pub fn off_warning(verdict: &RunnerVerdict) -> Option<&'static str> {
     (verdict.state == "off").then_some(OFF_WARNING)
+}
+
+/// The `tab_hygiene` object an ordinary command carries, when it
+/// carries one (#3402).
+///
+/// `list` and `status` say nothing about gardening on a host with no
+/// `systemctl`, no foreground watch and no pin: there is no runner
+/// anybody configured, only a tool that isn't there, and section 8.3
+/// doesn't give machine-readable output a pass on that. Asking by
+/// name still gets the whole answer, since `tabs check` judges these
+/// same facts and names the missing tool as its unproven reason. A
+/// pin, a foreground watch, or a probe that ran and failed all keep
+/// their object, because each of those is a fact about this registry.
+#[must_use]
+pub fn ordinary_status_object(
+    registry: &Path,
+    facts: &RunnerFacts,
+    verdict: &RunnerVerdict,
+) -> Option<Value> {
+    let absent_tool_only = facts.keeper == UnitProbe::ToolMissing
+        && facts.timer == UnitProbe::ToolMissing
+        && facts.foreground.is_none()
+        && verdict.state == "unknown";
+    (!absent_tool_only).then(|| status_object(registry, facts, verdict))
 }
 
 /// Detect and judge one registry's gardening state in one call.
@@ -1742,7 +1781,7 @@ fn runner_json(facts: &RunnerFacts, verdict: &RunnerVerdict, registry: &Path) ->
     let active = |probe: &UnitProbe| match probe {
         UnitProbe::Active => json!(true),
         UnitProbe::Inactive => json!(false),
-        UnitProbe::Unknown(_) => Value::Null,
+        UnitProbe::Unknown(_) | UnitProbe::ToolMissing => Value::Null,
     };
     json!({
         "state": verdict.state,
@@ -3160,8 +3199,8 @@ fn default_blocked(facts: &RunnerFacts) -> bool {
         || (facts.keeper_enabled == Some(true) && facts.keeper_serves != Some(false))
         || facts.keeper_enabled.is_none()
         || facts.timer_enabled.is_none()
-        || matches!(facts.keeper, UnitProbe::Unknown(_))
-        || matches!(facts.timer, UnitProbe::Unknown(_))
+        || matches!(facts.keeper, UnitProbe::Unknown(_) | UnitProbe::ToolMissing)
+        || matches!(facts.timer, UnitProbe::Unknown(_) | UnitProbe::ToolMissing)
         || facts.restore_units.iter().any(|unit| unit == KEEPER_UNIT)
 }
 
@@ -4144,6 +4183,39 @@ mod tests {
         assert_eq!(verdict.state, "unknown");
         assert!(verdict.unknown_reason.is_some());
         assert_eq!(off_warning(&verdict), None);
+        // A probe that ran and failed keeps its ordinary object.
+        assert!(ordinary_status_object(registry, &unknown, &verdict).is_some());
+    }
+
+    /// #3402: no systemctl is silence for list and status, and a named
+    /// unproven reason for whoever asks about gardening itself.
+    #[test]
+    fn an_absent_systemctl_is_silent_until_somebody_asks() {
+        let registry = Path::new("/reg");
+        let mut absent = facts();
+        absent.keeper = UnitProbe::ToolMissing;
+        absent.timer = UnitProbe::ToolMissing;
+        let verdict = runner_verdict(&absent, registry);
+        assert_eq!(verdict.state, "unknown", "{verdict:?}");
+        assert_eq!(ordinary_status_object(registry, &absent, &verdict), None);
+        assert_eq!(off_warning(&verdict), None);
+        assert!(
+            verdict
+                .unknown_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("systemctl is not installed")),
+            "{verdict:?}"
+        );
+        // A pin and a foreground watch are facts about this registry,
+        // so both still speak on the same host.
+        let mut pinned = absent.clone();
+        pinned.pin = PinState::Present("manual layout".to_owned());
+        let verdict = runner_verdict(&pinned, registry);
+        assert!(ordinary_status_object(registry, &pinned, &verdict).is_some());
+        absent.foreground = Some(live_foreground());
+        let verdict = runner_verdict(&absent, registry);
+        assert_eq!(verdict.state, "on", "{verdict:?}");
+        assert!(ordinary_status_object(registry, &absent, &verdict).is_some());
     }
 
     fn live_foreground() -> ForegroundFacts {

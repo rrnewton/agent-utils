@@ -1,0 +1,47 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-1e5cb8d5ed63834c65c42420ae00b8fffdec0871029943e2fb05f2323e6a1aff",
+  "op_id": "op-seam-writable",
+  "op_fingerprint": "5939116fe027fb6166f935fa17ed913cdde491c1a80a09ee246ec967af903c18",
+  "assignment_id": "suite10-agentctl-seam",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 57,
+  "causal_predecessors": [
+    "evt-3668c7b5221cb5be7dcb034dad62556d8ded045b2f5f37719f8aa8fb85450ed1",
+    "evt-06f95f909da18c6892dddc77eadc83dfa64ae3910b0a34b5445ae6585c3ceb9e",
+    "evt-ee737d3a7386daa7b30466cbc2c2875b4af06a58450b67984a664f151a51b0e5"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-seam-worker",
+    "agent_generation_digest": "sha256:seam-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:56:13.343804837Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "py/tests/test_agentctl_core_eval.py",
+        "rs/agentctl/src/cli.rs",
+        "rs/agentctl/src/client.rs",
+        "rs/agentctl/src/restore.rs",
+        "rs/agentctl/src/subagents.rs",
+        "rs/agentctl/src/subagents/control.rs",
+        "rs/agentctl/src/subagents/headless.rs",
+        "rs/agentctl/src/subagents/revive.rs",
+        "rs/agentctl/src/subagents/tests/headless_viewer.rs",
+        "rs/agentctl/src/tab_gardening.rs",
+        "rs/agentctl/src/term.rs",
+        "scripts/agentctl_core_eval.py"
+      ],
+      "violations": [],
+      "byte_total": 5264167,
+      "passed": true,
+      "source_violations": [],
+      "build_violations": []
+    }
+  },
+  "hash": "3fc0e2e428eb67d3d3ae97e79af03daed017cf4f805915d5e330cba5dd59db07"
+}

@@ -1,0 +1,13 @@
+{
+  "schema": "mb-assignment-claim/1",
+  "assignment_id": "suite10-round3",
+  "holder": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "generation": 1,
+  "claimed_at": "2026-12-23T18:19:03.327598344Z",
+  "until": "2026-12-23T22:19:03.327598344Z",
+  "op_id": "op-round3-claim"
+}
