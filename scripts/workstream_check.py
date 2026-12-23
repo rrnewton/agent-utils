@@ -10,7 +10,11 @@ waiting on their trigger, orphan lanes, and the diff against a baseline.
 
 Records are tracker issues selected by ``issue_type: workstream`` (or a
 ``type: workstream``) or a ``workstream`` label -- the interim seed shape is an
-epic with that label. The record is the fenced ``yaml`` block in the issue:
+epic with that label. Those parsed fields decide the claim, either kind field
+included, so a title about workstreams isn't a claim to be one, while a block
+that won't parse and mentions the word, literally or through the escapes the
+parser would have decoded, still fails closed, because nobody can know who
+claimed what there. The record is the fenced ``yaml`` block in the issue:
 id, title, goal, origin, priority_source, state, coordinator, hosts, lanes,
 last_progress, next_step, stop_condition, resume_trigger, closure, notes, and
 ``mirror_of`` for a mirror stub. Unknown fields are tolerated; a malformed
@@ -47,7 +51,33 @@ records as a schema-1 snapshot, and ``--baseline FILE`` diffs a later run
 against it (added, removed, and per-field changes), keyed by id, stub-or-owning
 and issue file name so the same id in two trackers stays two records.
 
-Exit 0 clean (warnings allowed), 1 on any alarm, 2 on a parse or input error.
+``--json`` keeps stdout to one document either way. A clean run and a run
+with alarms both print the schema-1 report, because alarms are the answer
+rather than a failure of the checker; a bad command line or a bad input
+prints one ``workstream-check-error/v1`` document instead, carrying every
+problem as a path, a field and a message, beside the same words on stderr
+and the same exit code. A value somebody named must not be empty, either, and
+refuses by name: ``--tracker=`` isn't the current directory, and an empty
+``--write-baseline=`` isn't a baseline nobody asked for. A lone surrogate in a
+capture, a baseline or a claimed record refuses the same way, since no strict
+caller can read it back and text mode can't print it at all, and so does JSON
+nested 128 or more levels deep, because a decoder accepts far deeper than
+the encoder can write back; a name that isn't UTF-8 is the operating system's
+rather than the file's fault, so it's shown byte-escaped instead. Two records
+with one shown key refuse before any baseline is read or written, since that
+key is the identity the report publishes, and a report, a document or the
+help that cannot be written exits 2 whatever it carried, with stderr left
+best effort so commentary that couldn't land never moves a verdict. A
+tracker directory nobody could list refuses by its real error too, rather
+than counting as an empty one, since the fallback exists for empty and a
+nightly shouldn't pass over records nobody read. A FIFO, a device or a
+socket where a file belongs refuses by name in every position -- an issue
+record, a capture, a baseline or a baseline target -- rather than hanging
+the nightly, spending memory, or discarding a snapshot the report then
+claims exists.
+
+Exit 0 clean (warnings allowed), 1 on any alarm, 2 on a parse or input error
+or on output that cannot be written.
 
 Usage:
     agentctl list > /tmp/lanes-primary.json
@@ -62,14 +92,17 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
 import re
+import stat
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import NoReturn, TextIO
 from zoneinfo import ZoneInfo
 
 EASTERN = ZoneInfo("America/New_York")
@@ -80,8 +113,30 @@ SNAPSHOT_FIELDS = (
     "title", "state", "coordinator", "hosts", "lanes", "mirror_of",
     "last_progress", "next_step", "resume_trigger", "closure",
 )
+# Deepest JSON nesting refused, so 127 levels is the most accepted. The
+# suite's strict JSON reader draws the line here too, and legitimate
+# captures and baselines nest a handful of levels.
+JSON_MAX_DEPTH = 128
 
 Object = dict[str, object]
+
+
+def _shown(text: str) -> str:
+    """``text`` with each lone surrogate as literal ``\\udcXX`` spelling.
+
+    Only names from the operating system reach here -- a file's contents
+    refuse a lone surrogate instead (``_loads_json``,
+    ``_reject_surrogates``) -- and a name that isn't UTF-8 arrives
+    surrogateescaped, which no strict JSON caller can read and a UTF-8
+    stdout can't print. Byte-escaping it is what the rest of the suite
+    shows, and matching keeps the raw spelling, so an escaped
+    host label never becomes a label a record could name. Valid text,
+    astral characters included, is unchanged.
+    """
+    if not any(0xD800 <= ord(char) <= 0xDFFF for char in text):
+        return text
+    return "".join(f"\\u{ord(char):04x}" if 0xD800 <= ord(char) <= 0xDFFF else char
+                   for char in text)
 
 
 @dataclass
@@ -89,6 +144,13 @@ class InputError(Exception):
     path: str
     field_name: str
     message: str
+
+    def __post_init__(self) -> None:
+        # Every error is shown, on stderr and usually in the document, and
+        # its path or message can carry a name that isn't UTF-8 -- a
+        # baseline path inside an OSError, a bad word argparse echoes back.
+        self.path, self.field_name, self.message = (
+            _shown(self.path), _shown(self.field_name), _shown(self.message))
 
     def __str__(self) -> str:
         return f"{self.path}: field {self.field_name}: {self.message}"
@@ -261,23 +323,135 @@ def parse_last_progress(value: str, path: Path) -> tuple[date, datetime | None]:
         raise InputError(str(path), "last_progress", f"unreadable timestamp: {value!r}") from None
     if instant.tzinfo is None:
         instant = instant.replace(tzinfo=EASTERN)
-    return instant.astimezone(EASTERN).date(), instant
+    try:
+        return instant.astimezone(EASTERN).date(), instant
+    except OverflowError:
+        raise InputError(str(path), "last_progress",
+                         f"timestamp leaves the calendar in Eastern: {value!r}") from None
 
 
 def parse_now(value: str) -> datetime:
     text = value.strip()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        return datetime.combine(date.fromisoformat(text), datetime.min.time(), EASTERN)
-    instant = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
-    return instant.replace(tzinfo=EASTERN) if instant.tzinfo is None else instant
+        instant = datetime.combine(date.fromisoformat(text), datetime.min.time(), EASTERN)
+    else:
+        instant = datetime.fromisoformat(
+            text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=EASTERN)
+    # Everything a later step asks of the instant, asked once here: its
+    # Eastern day, that day minus two for the stale boundary, its UTC form
+    # for the report, and its epoch reading for a capture's age. An instant
+    # at either end of the calendar parses fine and overflows at one of
+    # these, which would traceback at the exit that means alarms.
+    try:
+        instant.astimezone(EASTERN).date() - timedelta(days=2)
+        instant.astimezone(timezone.utc)
+        instant.timestamp()
+    except (OverflowError, OSError, ValueError):
+        raise ValueError(f"instant is too near the end of the calendar: {value!r}") from None
+    return instant
 
 
-def _issues_dir(tracker: Path) -> Path:
+def _open_regular(path: Path, *, writing: bool = False) -> tuple[int, os.stat_result]:
+    """A descriptor for the regular file at ``path``, or the refusal it earns.
+
+    Discovery hands over names without statting them, because a read-only
+    directory won't allow it and that refusal belongs to the file; this is
+    where the question gets picked back up, once, for an issue record, a
+    capture, a baseline and a baseline target alike. Statting a name and
+    opening it afterwards wouldn't settle anything, since a swap between
+    the two re-opens exactly the hang the look was meant to prevent.
+
+    The open is nonblocking first and the descriptor answers for itself
+    after, in the shape the rest of the suite uses. A FIFO with nobody
+    attached would hang an ordinary open for ever, while a FIFO with a
+    writer would happily read as a stream -- the descriptor refuses both
+    without consuming whatever the writer put there -- and ``/dev/null``
+    and ``/dev/zero`` refuse by name instead of counting as a file that
+    said nothing or spending memory until the checker tracebacks at the
+    exit that means alarms. What the kernel refuses keeps its real error,
+    a socket's ``ENXIO`` and a denied directory's ``EACCES`` included, and
+    a directory keeps the ``EISDIR`` an ordinary open gave it, which needs
+    saying here because a descriptor open of a directory succeeds. Links
+    aren't refused: a link to a regular file is the ordinary spelling in
+    every one of these positions, so this isn't an ``O_NOFOLLOW`` change.
+
+    Writing creates with the mode an ordinary create used, so the umask
+    still decides a new baseline's permissions, and it opens without
+    truncation. Regularity comes first and truncation second, because a
+    FIFO with a reader standing by shouldn't receive a baseline and
+    ``/dev/null`` shouldn't report a snapshot nobody wrote; a FIFO with
+    nobody attached never gets that far, since its open refuses as
+    ``ENXIO``. An existing target keeps its permissions and its inode, so
+    a link still points at the file that grew the snapshot. No size cap
+    comes with this and the write still isn't atomic: choosing a bound for
+    a genuinely huge regular file is a different decision, and so is
+    durability.
+    """
+    flags = os.O_CLOEXEC | os.O_NONBLOCK | (
+        os.O_WRONLY | os.O_CREAT if writing else os.O_RDONLY)
+    descriptor = os.open(path, flags, 0o666)
+    try:
+        info = os.fstat(descriptor)
+        if stat.S_ISDIR(info.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        if writing:
+            os.ftruncate(descriptor, 0)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor, info
+
+
+def _issue_files(tracker: Path) -> list[Path]:
+    """The tracker's issue files, from the first candidate that has any.
+
+    Each candidate is listed explicitly, because ``is_dir`` and ``glob``
+    can't tell unreadable from empty and don't even agree across
+    interpreters: on Python 3.12 ``is_dir`` raises for a chmod-000
+    tracker or a name that's too long, which tracebacked at the exit
+    that means alarms, while a newer Python swallows both, and ``glob``
+    swallows a permission error everywhere, so an unreadable preferred
+    directory looked empty and a fallback beside it got read, reported
+    clean and written into a baseline in its place. Missing, not a
+    directory and genuinely without Markdown keep falling through, since
+    an empty directory is what the fallback exists for; any other
+    ``OSError`` refuses by the tracker and the real error, so the other
+    trackers' problems still join the same document.
+
+    The tracker itself is only statted, never listed up front, and the
+    stat names a too-long name or a symlink loop by the path somebody
+    actually gave rather than by a candidate under it. An execute-only
+    tracker whose issues can be listed therefore still runs. The listed
+    paths go back to the loader, because a second listing there would
+    re-open the same question if access changed between the two calls,
+    and matching names by their suffix keeps exactly what the glob
+    matched, hidden files included, without statting an entry a
+    read-only directory won't let anybody open -- that refusal belongs
+    to the file itself when the loader reads it.
+    """
+    missing = "no .minibeads/issues, issues, or issue files here"
+    try:
+        os.stat(tracker)
+    except (FileNotFoundError, NotADirectoryError):
+        raise InputError(str(tracker), "tracker", missing) from None
+    except OSError as error:
+        raise InputError(str(tracker), "tracker", str(error)) from None
     for candidate in (tracker / ".minibeads" / "issues", tracker / "issues", tracker):
-        if candidate.is_dir() and (candidate == tracker or any(candidate.glob("*.md"))):
-            if candidate != tracker or any(tracker.glob("*.md")):
-                return candidate
-    raise InputError(str(tracker), "tracker", "no .minibeads/issues, issues, or issue files here")
+        try:
+            with os.scandir(candidate) as entries:
+                names = [entry.name for entry in entries
+                         if entry.name.endswith(".md")]
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            raise InputError(str(tracker), "tracker", str(error)) from None
+        if names:
+            return sorted(candidate / name for name in names)
+    raise InputError(str(tracker), "tracker", missing)
 
 
 def _string(fields: dict[str, str | list[str] | None], name: str, path: Path) -> str:
@@ -300,6 +474,24 @@ def _strings(fields: dict[str, str | list[str] | None], name: str, path: Path) -
     return [item.strip() for item in value]
 
 
+def _reject_surrogates(fields: dict[str, str | list[str] | None], path: Path) -> None:
+    """Refuse a lone surrogate in a claimed file's parsed fields, by field.
+
+    Quoted YAML goes through the JSON loader in ``_unquote``, so
+    ``"\\ud800"`` decodes to a character no strict caller can read back
+    and a UTF-8 stdout can't print, which would traceback text mode at
+    the exit that means alarms. The claimed fields are checked whole,
+    unknown and shadowed ones included, because which field reaches the
+    report depends on the rest of the record; an unclaimed file never
+    gets here, since it isn't this checker's. A valid pair is one astral
+    character by now and a single-quoted escape is literal text.
+    """
+    for name, value in fields.items():
+        values = value if isinstance(value, list) else [value] if value else []
+        if any(0xD800 <= ord(char) <= 0xDFFF for item in values for char in item):
+            raise InputError(str(path), name, "lone surrogate in a quoted string")
+
+
 def _record(path: Path, tracker: str, front: dict[str, str | list[str] | None],
             body: str) -> Record:
     fences = re.findall(r"^```yaml[ \t]*\n(.*?)^```[ \t]*$", body, re.M | re.S)
@@ -308,6 +500,7 @@ def _record(path: Path, tracker: str, front: dict[str, str | list[str] | None],
         raise InputError(str(path), "yaml",
                          f"expected one yaml record block with id/state, found {len(blocks)}")
     fields = parse_block(blocks[0].splitlines(), path, "yaml")
+    _reject_surrogates(fields, path)
     record = Record(
         id=_string(fields, "id", path), state=_string(fields, "state", path),
         source=path, tracker=tracker,
@@ -339,32 +532,93 @@ def _record(path: Path, tracker: str, front: dict[str, str | list[str] | None],
     return record
 
 
+def _claims_workstream(front: dict[str, str | list[str] | None]) -> bool:
+    """Whether parsed frontmatter claims a workstream record.
+
+    Either kind field and the labels decide it, never the raw text: a title
+    about workstreams claims nothing, while an escaped
+    ``"work\\u0073tream"`` the parser decoded claims a record the raw text
+    never spells. A list holding the word counts too, so
+    ``issue_type: [workstream]`` stays this checker's to refuse instead of
+    slipping past as malformed noise. Selection and refusal both ask this
+    one question, so a file can't be nobody's when it's clean and this
+    checker's when something beside the claim is malformed.
+    """
+    for name in ("issue_type", "type", "labels"):
+        value = front.get(name)
+        values = value if isinstance(value, list) \
+            else [value] if isinstance(value, str) else []
+        if any(item.strip() == "workstream" for item in values):
+            return True
+    return False
+
+
+_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _mentions_workstream(raw: str) -> bool:
+    """Whether an unparseable block mentions the word, escapes included.
+
+    The fail-closed rule can't know who claimed what in a block nobody can
+    inspect, so it has to see the claim the parser would have decoded:
+    ``"work\\u0073tream"`` counts exactly as the literal word, in a title
+    or a comment too, because the rule was always that crude here. A
+    doubled backslash stays a backslash in front of the letter, so the
+    literal escape the parser would have kept doesn't spell the word.
+    """
+    return "workstream" in _ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), raw)
+
+
 def load_trackers(trackers: list[str]) -> tuple[list[Record], list[InputError]]:
     records: list[Record] = []
     errors: list[InputError] = []
     for name in trackers:
         try:
-            issues = _issues_dir(Path(name))
+            paths = _issue_files(Path(name))
         except InputError as error:
             errors.append(error)
             continue
-        for path in sorted(issues.glob("*.md")):
-            text = path.read_text(encoding="utf-8", errors="replace")
+        for path in paths:
+            try:
+                descriptor, _ = _open_regular(path)
+                with os.fdopen(descriptor, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError as error:
+                # An issue file nobody could read hasn't been checked, and
+                # its claim can't be known either, so this fails closed.
+                errors.append(InputError(str(path), "tracker", str(error)))
+                continue
             match = re.match(r"^---\n(.*?)\n---(?:\n|$)", text, re.S)
             if match is None:
                 continue  # not an issue file at all; it makes no workstream claim
             try:
                 front = parse_block(match.group(1).splitlines(), path, "frontmatter")
             except InputError as error:
-                # Only a file that claims to be a workstream is this checker's to refuse.
-                if "workstream" in match.group(1):
+                # A block that won't parse can't say who claimed what, so
+                # the mention alone fails closed here and nowhere else.
+                if _mentions_workstream(match.group(1)):
                     errors.append(error)
                 continue
-            labels = _strings(front, "labels", path) if "labels" in front else []
-            kind = _string(front, "issue_type", path) or _string(front, "type", path)
-            if kind != "workstream" and "workstream" not in labels:
+            try:
+                # Each deciding field is read on its own. Joining the kind
+                # fields with `or` let a nonempty issue_type shadow type
+                # entirely, so a clean type claim was nobody's record
+                # while the same file with malformed labels was this
+                # checker's to refuse.
+                if "labels" in front:
+                    _strings(front, "labels", path)
+                _string(front, "issue_type", path)
+                _string(front, "type", path)
+            except InputError as error:
+                # Only a file whose fields claim a workstream is this
+                # checker's to refuse; the rest of the tracker isn't.
+                if _claims_workstream(front):
+                    errors.append(error)
+                continue
+            if not _claims_workstream(front):
                 continue
             try:
+                _reject_surrogates(front, path)
                 records.append(_record(path, name, front, text[match.end():]))
             except InputError as error:
                 errors.append(error)
@@ -377,8 +631,133 @@ def load_trackers(trackers: list[str]) -> tuple[list[Record], list[InputError]]:
                 str(record.source), "id",
                 f"owning record {record.id} also in {owning[record.id].source}"))
         owning[record.id] = record
+    # The shown key is the identity the report publishes, so a collision
+    # refuses here, before any baseline is read or written, rather than
+    # only where persistence happens to notice: a caller that keys the
+    # plain report's records would otherwise lose one in silence, a
+    # diff would do the same, and a write would produce a baseline this
+    # checker's own loader refuses. Every record is asked, because no
+    # kind is safe. Byte-escaping can make the collision (\xff.md beside
+    # a file literally named \udcff.md), two stubs can simply share an
+    # id and a file name, and the delimiter itself can do it with plain
+    # ASCII: nothing keeps :: out of an id or a file name, so different
+    # splits of one key collide with no duplicate id anywhere, owning
+    # against owning included. The one pairing left alone is an owning
+    # id already seen under that same key, whose key repeats only
+    # because the id does; the duplicate above named that record. Every
+    # other record past the first under a key draws the key error, so a
+    # colliding key is always named, though a duplicate that was
+    # already represented under it isn't the record that draws it.
+    keyed: dict[str, Record] = {}
+    owning_ids: dict[str, set[str]] = {}
+    for record in records:
+        key = _shown(record.key)
+        first = keyed.get(key)
+        if first is None:
+            keyed[key] = record
+        elif record.is_stub or record.id not in owning_ids.get(key, set()):
+            errors.append(InputError(
+                str(record.source), "key",
+                f"shown key {key} also in {first.source}; "
+                "rename an issue file so the key is unique"))
+        if not record.is_stub:
+            owning_ids.setdefault(key, set()).add(record.id)
     records.sort(key=lambda r: (r.id, r.is_stub, str(r.source)))
     return records, errors
+
+
+def _scan_json_text(text: str) -> None:
+    """Refuse a lone surrogate or deep nesting in JSON, before decoding.
+
+    Scanned first for the reason the agentctl profiles loader gives: a
+    decoded document has already lost a discarded duplicate key, and an
+    ignored capture field should refuse here just as NaN in one already
+    does. The depth bound rides in the same string-aware walk, so
+    brackets inside a string never count. Bounding the text also gives
+    the same answer on every interpreter, which catching the encoder
+    wouldn't: the gate's Python 3.12 decodes a baseline field nested
+    990 deep and then dies writing it back, while a newer Python runs
+    it and the loader itself only refuses around 10,000. Escapes
+    outside strings are the decoder's to refuse, as is any other
+    malformed JSON this scan lets through. A valid pair and a literal
+    ``\\\\ud800`` pass, because neither is a surrogate.
+    """
+    digits = "0123456789abcdefABCDEF"
+    index = 0
+    depth = 0
+    while index < len(text):
+        character = text[index]
+        index += 1
+        if 0xD800 <= ord(character) <= 0xDFFF:
+            raise ValueError("lone surrogate in JSON text")
+        if character in "[{":
+            depth += 1
+            if depth >= JSON_MAX_DEPTH:
+                raise ValueError(
+                    f"JSON nested {JSON_MAX_DEPTH} or more levels deep")
+            continue
+        if character in "]}":
+            # A closer with nothing open is the decoder's to refuse; it
+            # mustn't buy headroom for the nesting that follows it.
+            depth = max(0, depth - 1)
+            continue
+        if character != '"':
+            continue
+        while index < len(text):
+            character = text[index]
+            index += 1
+            if 0xD800 <= ord(character) <= 0xDFFF:
+                raise ValueError("lone surrogate in JSON text")
+            if character == '"':
+                break
+            if character != "\\" or index >= len(text):
+                continue
+            escape = text[index]
+            index += 1
+            if escape != "u":
+                continue
+            spelled = text[index:index + 4]
+            if len(spelled) < 4 or any(digit not in digits for digit in spelled):
+                continue  # not an escape the decoder will accept either
+            code = int(spelled, 16)
+            index += 4
+            if 0xD800 <= code <= 0xDBFF:
+                following = text[index:index + 6]
+                if (len(following) == 6 and following[:2] == "\\u"
+                        and all(digit in digits for digit in following[2:])
+                        and 0xDC00 <= int(following[2:], 16) <= 0xDFFF):
+                    index += 6
+                else:
+                    raise ValueError("lone surrogate in JSON escape")
+            elif 0xDC00 <= code <= 0xDFFF:
+                raise ValueError("lone surrogate in JSON escape")
+
+
+def _loads_json(text: str) -> object:
+    """JSON a strict caller would read back, or a ValueError.
+
+    Python's loader accepts NaN and Infinity, turns 1e999 into an
+    infinity, decodes a lone surrogate escape the writer would put
+    straight back out, nests far deeper than its encoder can write back,
+    and raises a plain ValueError past its integer-digit limit. The
+    first ones would reach stdout inside a diff or an orphan, where
+    --json promised one document a strict caller can parse and text
+    mode couldn't print the surrogate at all, while the deep field
+    would traceback at the final print, after a baseline write had
+    already replaced its target. All of them refuse here, so both
+    files answer by path and field before a diff or a write can use them.
+    """
+    def constant(name: str) -> float:
+        raise ValueError(f"non-finite JSON constant: {name}")
+
+    def number(reading: str) -> float:
+        value = float(reading)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite JSON number: {reading}")
+        return value
+
+    _scan_json_text(text)
+    return json.loads(text, parse_constant=constant, parse_float=number)
 
 
 def load_agents(specs: list[str]) -> tuple[dict[str, dict[str, Agent]], list[InputError],
@@ -396,12 +775,14 @@ def load_agents(specs: list[str]) -> tuple[dict[str, dict[str, Agent]], list[Inp
             errors.append(InputError(str(path), "agents-json", f"host {host!r} given twice"))
             continue
         try:
-            # Stat the open file, so a capture replaced or removed after
-            # the read cannot race the age check or crash it.
-            with path.open(encoding="utf-8") as handle:
-                captured = os.fstat(handle.fileno()).st_mtime
-                document: object = json.loads(handle.read())
-        except (OSError, json.JSONDecodeError) as error:
+            # The age comes from the descriptor that's already open, so a
+            # capture replaced or removed after the read cannot race the
+            # age check or crash it, and a link's own mtime never counts.
+            descriptor, info = _open_regular(path)
+            captured = info.st_mtime
+            with os.fdopen(descriptor, encoding="utf-8") as handle:
+                document: object = _loads_json(handle.read())
+        except (OSError, ValueError, RecursionError) as error:
             errors.append(InputError(str(path), "agents-json", str(error)))
             continue
         rows: object = document.get("agents") if isinstance(document, dict) else document
@@ -435,10 +816,13 @@ def load_agents(specs: list[str]) -> tuple[dict[str, dict[str, Agent]], list[Inp
 
 def _note(kind: str, record: Record | None, detail: str,
           host: str = "", lane: str = "") -> Object:
+    # A source or a host label can be a name that isn't UTF-8; the record
+    # and capture contents beside them already refused any surrogate.
     note: Object = {"kind": kind, "id": record.id if record else "",
-                    "detail": detail, "source": str(record.source) if record else ""}
+                    "detail": _shown(detail),
+                    "source": _shown(str(record.source)) if record else ""}
     if host:
-        note["host"] = host
+        note["host"] = _shown(host)
     if lane:
         note["lane"] = lane
     return note
@@ -518,7 +902,11 @@ def check(records: list[Record], registries: dict[str, dict[str, Agent]],
 
 
 def _snapshot(record: Record) -> Object:
-    values: Object = {"id": record.id, "key": record.key, "source": str(record.source)}
+    # The shown key and source are the persisted ones, so a baseline for a
+    # file whose name isn't UTF-8 reads back as the same record rather
+    # than as one removed and one added.
+    values: Object = {"id": record.id, "key": _shown(record.key),
+                      "source": _shown(str(record.source))}
     for name in SNAPSHOT_FIELDS:
         values[name] = list(getattr(record, name)) if name in ("hosts", "lanes") \
             else getattr(record, name)
@@ -533,8 +921,10 @@ def baseline_document(records: list[Record], now: datetime) -> Object:
 
 def load_baseline(path: Path) -> tuple[str, dict[str, Object]]:
     try:
-        document: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        descriptor, _ = _open_regular(path)
+        with os.fdopen(descriptor, encoding="utf-8") as handle:
+            document: object = _loads_json(handle.read())
+    except (OSError, ValueError, RecursionError) as error:
         raise InputError(str(path), "baseline", str(error)) from None
     if not isinstance(document, dict) or document.get("schema") != 1:
         raise InputError(str(path), "schema", "expected a schema-1 workstream baseline")
@@ -554,11 +944,11 @@ def load_baseline(path: Path) -> tuple[str, dict[str, Object]]:
 
 def diff_baseline(records: list[Record], path: Path) -> Object:
     written_at, before = load_baseline(path)
-    after = {r.key: _snapshot(r) for r in records}
-    if len(after) != len(records):
-        raise InputError(str(path), "records",
-                         "two current records share an id, stub-or-owning and file name; "
-                         "rename an issue file so the baseline key is unique")
+    # load_trackers already refused a shown-key collision, so keying the
+    # snapshots here can't lose a record, and a baseline the checker
+    # writes isn't one its own loader would refuse for a repeated key.
+    after = {str(snapshot["key"]): snapshot
+             for snapshot in (_snapshot(record) for record in records)}
     changed: list[Object] = []
     for key in sorted(before.keys() & after.keys()):
         changes: Object = {name: {"from": before[key].get(name), "to": after[key].get(name)}
@@ -566,7 +956,7 @@ def diff_baseline(records: list[Record], path: Path) -> Object:
                            if before[key].get(name) != after[key].get(name)}
         if changes:
             changed.append({"id": after[key]["id"], "key": key, "changes": changes})
-    return {"baseline": str(path), "baseline_written_at": written_at,
+    return {"baseline": _shown(str(path)), "baseline_written_at": written_at,
             "added": [{"id": after[k]["id"], "key": k} for k in sorted(after.keys() - before.keys())],
             "removed": [{"id": before[k].get("id", ""), "key": k}
                         for k in sorted(before.keys() - after.keys())],
@@ -576,11 +966,12 @@ def diff_baseline(records: list[Record], path: Path) -> Object:
 def record_document(record: Record, now: datetime) -> Object:
     today = now.astimezone(EASTERN).date()
     return {
-        "id": record.id, "key": record.key, "state": record.state, "title": record.title,
-        "coordinator": record.coordinator, "hosts": record.hosts, "lanes": record.lanes,
+        "id": record.id, "key": _shown(record.key), "state": record.state,
+        "title": record.title, "coordinator": record.coordinator,
+        "hosts": record.hosts, "lanes": record.lanes,
         "live_lanes": record.live_lanes, "missing_lanes": record.missing_lanes,
-        "mirror_of": record.mirror_of or None, "tracker": record.tracker,
-        "source": str(record.source), "last_progress": record.last_progress,
+        "mirror_of": record.mirror_of or None, "tracker": _shown(record.tracker),
+        "source": _shown(str(record.source)), "last_progress": record.last_progress,
         "progress_date": record.progress_date.isoformat() if record.progress_date else None,
         "progress_at": record.progress_at.isoformat() if record.progress_at else None,
         "progress_age_days": (today - record.progress_date).days if record.progress_date else None,
@@ -655,21 +1046,132 @@ def _capture_max_age(value: str) -> float:
     return hours
 
 
+def _json_in_argv(argv: list[str]) -> bool:
+    """Whether argv asks for JSON, for an error the parser raises itself.
+
+    Only the exact ``--json`` counts, and only before ``--``, after which a
+    word is a value. Argparse never swallows a bare ``--json`` as another
+    flag's value -- it refuses that flag its argument instead -- so the
+    flag behind a bad word still counts, while ``--tracker=--json`` is an
+    inline path and ``--json=1`` is a usage error rather than a request.
+    An abbreviation argparse accepts (``--jso``) still works on a line
+    that parses; it just doesn't earn a document for a line that doesn't.
+    """
+    for word in argv:
+        if word == "--":
+            return False
+        if word == "--json":
+            return True
+    return False
+
+
+def _write(fd: int, text: str) -> OSError | None:
+    """All of ``text`` to a descriptor, or the failure that stopped it.
+
+    A descriptor rather than sys.stdout, because a closed one leaves
+    sys.stdout as None and argparse then sends the help to stderr at
+    exit 0, and UTF-8 whatever the locale claims, since a text report
+    can carry words an ASCII stdout couldn't print. Backslashreplace
+    is the handler Python gives stderr, so a word that isn't UTF-8
+    keeps the literal \\udcXX spelling argparse used to write -- the
+    one ``_shown`` puts in the document, where surrogateescape would
+    put the raw byte back instead. Nothing the checker prints gives
+    anything up for it, since a report or a document has already been
+    through ``_shown`` or refused its surrogates.
+    """
+    data = text.encode("utf-8", "backslashreplace")
+    while data:
+        try:
+            written = os.write(fd, data)
+        except OSError as failure:
+            return failure
+        if written <= 0:
+            return OSError("the write made no progress")
+        data = data[written:]
+    return None
+
+
+def _stderr(text: str) -> None:
+    """Best effort: a stderr that can't be written doesn't move an
+    exit the product already earned, in either direction."""
+    _write(2, text)
+
+
+def _stdout(text: str, what: str) -> bool:
+    """The product, checked. A full log disk or a broken pipe means
+    the caller didn't get an answer, so the exit that answer carried
+    can't stand -- exit 1 here means alarms, and help nobody received
+    isn't a success either. The reason goes where it can still be
+    written."""
+    failure = _write(1, text)
+    if failure is None:
+        return True
+    _stderr(f"workstream_check: cannot write {what} to stdout: {failure}\n")
+    return False
+
+
+def _error_document(errors: list[InputError]) -> bool:
+    return _stdout(json.dumps({
+        "schema": "workstream-check-error/v1",
+        "errors": [{"path": error.path, "field": error.field_name,
+                    "message": error.message} for error in errors],
+        "exit_code": 2}, indent=2) + "\n", "the error document")
+
+
+def _fail(errors: list[InputError], as_json: bool) -> int:
+    """Refuse at exit 2: one document when asked, the same words always.
+
+    The words still go out when the document couldn't, since a failed
+    write shouldn't take the refusal's ordinary form down with it.
+    """
+    if as_json:
+        _error_document(errors)
+    for problem in errors:
+        _stderr(f"workstream_check: {problem}\n")
+    return 2
+
+
+class _Parser(argparse.ArgumentParser):
+    """Argparse, except a --json caller gets the error document too,
+    and the parser owns its own writes: help is checked like any other
+    product, while a usage refusal on stderr stays best effort."""
+
+    json_argv: list[str] = []
+
+    def print_help(self, file: TextIO | None = None) -> None:  # type: ignore[override]
+        if file is not None:
+            super().print_help(file)
+            return
+        if not _stdout(self.format_help(), "the help"):
+            raise SystemExit(2)
+
+    def error(self, message: str) -> NoReturn:
+        if _json_in_argv(self.json_argv):
+            _error_document([InputError("workstream_check", "command-line", message)])
+        # Argparse's own refusal, in its ordinary form, whether or not
+        # the document above reached the caller.
+        _stderr(self.format_usage())
+        _stderr(f"{self.prog}: error: {message}\n")
+        raise SystemExit(2)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    words = list(sys.argv[1:]) if argv is None else list(argv)
+    parser = _Parser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.json_argv = words
     parser.add_argument("--tracker", action="append", required=True, metavar="DIR",
                         help="tracker directory (its .minibeads/issues, issues/, or the issue "
                              "files themselves); repeat for own and mirror trackers")
     parser.add_argument("--agents-json", action="append", default=[], metavar="HOST=FILE",
                         help="`agentctl list` JSON capture for the host label records name in "
                              "hosts; repeat per host")
-    parser.add_argument("--now", default="",
+    parser.add_argument("--now", default=None,
                         help="injected instant, full ISO or YYYY-MM-DD (naive means Eastern); "
                              "default: the current time")
-    parser.add_argument("--baseline", default="", metavar="FILE",
+    parser.add_argument("--baseline", default=None, metavar="FILE",
                         help="schema-1 baseline from an earlier --write-baseline, to diff against")
-    parser.add_argument("--write-baseline", default="", metavar="FILE",
+    parser.add_argument("--write-baseline", default=None, metavar="FILE",
                         help="write the current records as a schema-1 baseline after any diff")
     parser.add_argument("--capture-max-age-hours", type=_capture_max_age,
                         default=24.0, metavar="HOURS",
@@ -677,21 +1179,32 @@ def main(argv: list[str] | None = None) -> int:
                              "(default 24; 0 disables); a capture over five minutes in "
                              "the future alarms too. A clean nightly on yesterday's "
                              "captures is not clean (#2954)")
-    parser.add_argument("--json", action="store_true", help="print the schema-1 report as JSON")
-    args = parser.parse_args(argv)
-    errors: list[InputError] = []
+    parser.add_argument("--json", action="store_true",
+                        help="print one JSON document on stdout and nothing else: the "
+                             "schema-1 report when the check ran, alarms included, or a "
+                             "workstream-check-error/v1 document carrying every problem "
+                             "when it didn't, with the words on stderr either way")
+    args = parser.parse_args(words)
+    # An empty value is one somebody named, so it refuses before any work
+    # runs. Path("") is the current directory, and an empty --now or
+    # --write-baseline used to fall through to the clock or to no write.
+    empty = [InputError(f"--{name}", name, "must not be empty")
+             for name, value in (("tracker", "" if "" in args.tracker else None),
+                                 ("agents-json", "" if "" in args.agents_json else None),
+                                 ("now", args.now), ("baseline", args.baseline),
+                                 ("write-baseline", args.write_baseline))
+             if value == ""]
+    if empty:
+        return _fail(empty, args.json)
     try:
-        now = parse_now(args.now) if args.now else datetime.now(timezone.utc)
+        now = parse_now(args.now) if args.now is not None else datetime.now(timezone.utc)
     except ValueError as error:
-        print(f"workstream_check: --now: field now: {error}", file=sys.stderr)
-        return 2
+        return _fail([InputError("--now", "now", str(error))], args.json)
     records, tracker_errors = load_trackers(args.tracker)
     registries, agent_errors, captured_at = load_agents(args.agents_json)
-    errors += tracker_errors + agent_errors
+    errors = tracker_errors + agent_errors
     if errors:
-        for problem in errors:
-            print(f"workstream_check: {problem}", file=sys.stderr)
-        return 2
+        return _fail(errors, args.json)
     alarms, warnings, orphans = check(records, registries, now)
     if args.capture_max_age_hours > 0:
         for host in sorted(captured_at):
@@ -710,20 +1223,24 @@ def main(argv: list[str] | None = None) -> int:
                     host=host))
     diff: Object | None = None
     try:
-        if args.baseline:
+        if args.baseline is not None:
             diff = diff_baseline(records, Path(args.baseline))
-        if args.write_baseline:
+        if args.write_baseline is not None:
             target = Path(args.write_baseline)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(baseline_document(records, now),
-                                         indent=2, sort_keys=False) + "\n", encoding="utf-8")
+            # Encoded before the target opens, as write_text encoded it
+            # before opening anything, so a document nobody could build
+            # never truncates the snapshot already there.
+            snapshot = json.dumps(baseline_document(records, now),
+                                  indent=2, sort_keys=False) + "\n"
+            descriptor, _ = _open_regular(target, writing=True)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(snapshot)
     except InputError as error:
-        print(f"workstream_check: {error}", file=sys.stderr)
-        return 2
+        return _fail([error], args.json)
     except OSError as failure:
-        print(f"workstream_check: {args.write_baseline}: field write-baseline: {failure}",
-              file=sys.stderr)
-        return 2
+        return _fail([InputError(str(args.write_baseline), "write-baseline",
+                                 str(failure))], args.json)
     documents = [record_document(r, now) for r in records]
     report: Object = {
         "schema": 1, "now": now.astimezone(timezone.utc).isoformat(),
@@ -733,8 +1250,9 @@ def main(argv: list[str] | None = None) -> int:
         "paused": [d for d in documents if d["state"] == "paused"],
         "alarms": alarms, "warnings": warnings, "orphans": orphans, "diff": diff,
     }
-    print(json.dumps(report, indent=2) if args.json else render_text(report),
-          end="" if not args.json else "\n")
+    if not _stdout(json.dumps(report, indent=2) + "\n" if args.json
+                   else render_text(report), "the report"):
+        return 2
     return 1 if alarms else 0
 
 
