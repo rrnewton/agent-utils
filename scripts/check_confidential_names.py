@@ -35,8 +35,25 @@ secrecy against a determined reader. Adding a name means computing its
 digest locally (`digest_of` below) and pasting only the hex.
 
 Usage:
-    python3 scripts/check_confidential_names.py [--base REF]
+    python3 scripts/check_confidential_names.py [--base REF] [--extra-names FILE]
     python3 scripts/check_confidential_names.py --self-test
+
+Filenames and link targets are scanned beside contents, whatever a
+link resolves to on this machine, and a hit shows the path with the
+matched token replaced, since printing it back would publish the name
+in the log. The base gets the same treatment in the range and error
+lines, because a branch name can arrive through `$VALIDATE_BASE` or a
+ticket that nobody typed beside the check. One bad byte no longer
+exempts a file, and a file the checker can't read fails by name rather
+than passing as clean. A named private file has to earn its place
+too: one alphanumeric token per line, at least one of them, outside
+the repository, because a
+hyphen-joined line could never match the token scan it was meant to
+feed.
+
+Exit codes: 0 no file, filename, link target or landing message
+matches a digest (or the self-test passed), 1 the check failed, 2 a
+bad command line, which does no work.
 """
 
 from __future__ import annotations
@@ -45,6 +62,7 @@ import argparse
 import hashlib
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -52,7 +70,14 @@ from pathlib import Path
 # Also loaded by path in tests, not only through its own directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from check_client_names import LandingRangeError, clean_git_env, landing_range  # noqa: E402
+from check_client_names import (  # noqa: E402
+    LandingRangeError,
+    _error_text,
+    _git,
+    clean_git_env,
+    landing_range,
+    scanned_texts,
+)  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -89,17 +114,35 @@ def matched_digests(text: str, digests: frozenset[str]) -> set[str]:
     return {digest_of(token) for token in set(tokens_of(text))} & digests
 
 
+def _shown(name: str, digests: frozenset[str]) -> str:
+    """Text with every matched token replaced, so no output names it."""
+    return re.sub(
+        r"[A-Za-z0-9]+",
+        lambda match: ("<confidential>" if digest_of(match.group(0)) in digests
+                       else match.group(0)),
+        name,
+    )
+
+
 def file_hits(names: list[str], root: Path, digests: frozenset[str]) -> list[str]:
     """`path:line: matches confidential digest <prefix>` lines, naming nothing."""
     hits: list[str] = []
     for name in names:
-        try:
-            text = (root / name).read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
-            continue  # binary or unreadable: no token can hide in it as text
+        shown = _shown(name, digests)
+        for digest in sorted(matched_digests(name, digests)):
+            hits.append(f"{shown}: filename matches confidential digest {digest[:12]}")
+        text, link = scanned_texts(root / name, shown, "check-confidential-names")
+        # The target git would publish, judged beside the contents and
+        # never shown: a clean file outside the tree, ignored output
+        # present during the run and an empty directory all used to wave
+        # the token in that text through.
+        for digest in sorted(matched_digests(link or "", digests)):
+            hits.append(f"{shown}: link target matches confidential digest {digest[:12]}")
+        if text is None:
+            continue
         for number, line in enumerate(text.splitlines(), start=1):
             for digest in sorted(matched_digests(line, digests)):
-                hits.append(f"{name}:{number}: matches confidential digest {digest[:12]}")
+                hits.append(f"{shown}:{number}: matches confidential digest {digest[:12]}")
     return hits
 
 
@@ -113,18 +156,67 @@ def message_hits(messages: tuple[tuple[str, str], ...] | list[tuple[str, str]], 
 
 
 def extra_digests(path: Path | None) -> frozenset[str]:
-    """Digests from a private names file (never printed), or none."""
+    """Digests from a private names file (never printed), or none.
+
+    A named file is the caller's word, so it has to be a readable regular
+    file outside the repository holding at least one name, and every
+    name has to be the one alphanumeric token the scan can match. The
+    old reader hashed whole lines, which meant a hyphen-joined name was
+    accepted and then could never fire, while an empty or comments-only
+    file quietly added nothing. Errors name the line number and never
+    the line, the path, or a name.
+    """
     if path is None:
         return frozenset()
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        info = path.stat()
     except OSError as error:
-        raise SystemExit(f"check-confidential-names: cannot read extra-names file: {error}")
-    found = {
-        digest_of(line.strip())
-        for line in lines
-        if line.strip() and not line.strip().startswith("#")
-    }
+        raise SystemExit(
+            f"check-confidential-names: cannot read extra-names file: {_error_text(error)}")
+    if not stat.S_ISREG(info.st_mode):
+        raise SystemExit(
+            "check-confidential-names: the extra-names file is not a regular file")
+    resolved = path.resolve()
+    if resolved == REPO_ROOT or REPO_ROOT in resolved.parents:
+        raise SystemExit(
+            "check-confidential-names: the extra-names file lives inside the "
+            "repository; keep private names outside it")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as error:
+        raise SystemExit(
+            f"check-confidential-names: cannot read extra-names file: {_error_text(error)}")
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise SystemExit(
+                "check-confidential-names: the extra-names file is not a regular file")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 1 << 20):
+            chunks.append(chunk)
+    except OSError as error:
+        raise SystemExit(
+            f"check-confidential-names: cannot read extra-names file: {_error_text(error)}")
+    finally:
+        os.close(descriptor)
+    try:
+        lines = b"".join(chunks).decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        raise SystemExit(
+            "check-confidential-names: the extra-names file is not UTF-8 text")
+    found: set[str] = set()
+    for number, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if re.fullmatch(r"[A-Za-z0-9]+", line) is None:
+            raise SystemExit(
+                f"check-confidential-names: extra-names line {number} is not one "
+                "alphanumeric token, so the scan could never match it; name "
+                "the token itself")
+        found.add(digest_of(line))
+    if not found:
+        raise SystemExit(
+            "check-confidential-names: the extra-names file holds no names")
     return frozenset(found)
 
 
@@ -139,8 +231,10 @@ def repo_files() -> list[str]:
         ("git", "ls-files", "-z"),
         ("git", "ls-files", "--others", "--exclude-standard", "-z"),
     ):
-        done = subprocess.run(argv, cwd=REPO_ROOT, capture_output=True, text=True, check=False,
-                           env=clean_git_env())
+        try:
+            done = _git(*argv[1:])
+        except LandingRangeError as error:
+            raise SystemExit(f"check-confidential-names: {error}")
         if done.returncode != 0:
             raise SystemExit(
                 f"check-confidential-names: `{' '.join(argv)}` failed:\n{done.stderr.strip()}"
@@ -279,20 +373,40 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.self_test and (args.base is not None or args.extra_names is not None):
+        named = "--base" if args.base is not None else "--extra-names"
+        parser.error(f"{named} only applies to the check itself, not --self-test; "
+                     "a line that contradicts itself does no work")
     if args.self_test:
         return self_test()
 
-    extra_path = args.extra_names or os.environ.get(ENV_EXTRA_NAMES)
+    # An empty named file counts as named, as an empty --base does: it is
+    # a mistake to report rather than a default to guess around.
+    extra_path = (args.extra_names if args.extra_names is not None
+                  else os.environ.get(ENV_EXTRA_NAMES))
+    if extra_path is not None and not extra_path:
+        source = "--extra-names" if args.extra_names is not None else f"${ENV_EXTRA_NAMES}"
+        print(f"check-confidential-names: FAIL {source} is empty; name a private "
+              "file outside the repository, or leave it unset", file=sys.stderr)
+        return 1
     digests = DIGESTS | extra_digests(Path(extra_path) if extra_path else None)
 
     # The range first, and printed either way, as the client checker does:
     # hashing every token in the tree is the expensive half of this check.
+    # The digests are known by now, so the base is scrubbed before
+    # `landing_range` quotes it, and both finished lines are scrubbed
+    # again for whatever else they name. An unknown argument isn't
+    # scrubbed on top of this: the caller's own argv is already in the
+    # calling log, while a base can arrive from the environment.
     try:
-        landing = landing_range(args.base)
+        landing = landing_range(args.base,
+                                shown=lambda name: _shown(name, digests))
     except LandingRangeError as error:
-        print(f"check-confidential-names: FAIL {error}", file=sys.stderr)
+        print(_shown(f"check-confidential-names: FAIL {error}", digests),
+              file=sys.stderr)
         return 1
-    print(landing.describe("check-confidential-names"), flush=True)
+    print(_shown(landing.describe("check-confidential-names"), digests),
+          flush=True)
     names = repo_files()
     hits = file_hits(names, REPO_ROOT, digests)
     hits += message_hits(landing.messages, digests)

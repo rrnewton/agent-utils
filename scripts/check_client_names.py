@@ -39,17 +39,34 @@ example, its test and two README passages once named all three; describe "a vend
 managed runtime" instead. See `#366 public-internal-names`.
 
 Usage:
-    python3 scripts/check_client_names.py
+    python3 scripts/check_client_names.py [--base REF]
     python3 scripts/check_client_names.py --self-test
+    python3 scripts/check_client_names.py --drift-report
+
+Filenames and link targets are scanned beside contents, because a
+clean file under a scrubbed name still publishes that name, and so does
+the target text git would publish for a link, whatever that target
+happens to resolve to on this machine. A file the checker can't read
+fails the check by name rather than passing as clean: a tracked file
+replaced by a FIFO used to hang the scan, and an unreadable one read as
+empty. A missing tracked file is a deletion and a directory is a
+submodule, so those two stay skipped.
+
+Exit codes: 0 the tree and the landing messages name no consuming
+project (or the self-test passed, or the drift report printed), 1 the
+check failed, 2 a bad command line, which does no work.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import os
 import re
+import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -142,6 +159,79 @@ ALLOWED: dict[str, str] = {
 }
 
 
+def _error_text(error: OSError) -> str:
+    """An OSError without its filename, which may itself carry a name."""
+    if error.errno is not None and error.strerror:
+        return f"[Errno {error.errno}] {error.strerror}"
+    return error.strerror or str(error)
+
+
+def scanned_texts(path: Path, name: str,
+                  checker: str) -> tuple[str | None, str | None]:
+    """`(contents, link text)` for `name`, each None where there's none.
+
+    Missing is a deletion and a directory is a submodule; everything else
+    has to be readable, because "couldn't read it" answering clean is the
+    one answer a checker shouldn't give. The open doesn't block, so a
+    tracked file replaced by a FIFO refuses by name instead of hanging
+    the gate, and bad bytes decode as replacements, since every pattern
+    the checkers look for is distinctive ASCII and one latin-1 byte must
+    not exempt a file.
+
+    A link answers for its target text beside whatever it resolves to,
+    and the two stay separate texts rather than one glued together. Git
+    would publish that target text as the link's blob whether the target
+    is a clean file outside the tree, ignored generated output that's
+    present during the run, something under `.git/`, an empty directory,
+    or nothing at all, so the same committed link can't change verdicts
+    with whatever happens to exist on the machine. Only a regular file
+    has contents beside it: a link to a directory or a dangling link
+    carries the target text alone. Keeping them apart also leaves the
+    contents' line numbers true and stops a pattern from wrapping over
+    a boundary that isn't in either text.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, None
+    except OSError as error:
+        raise SystemExit(f"{checker}: {name}: can't be scanned: {_error_text(error)}")
+    if stat.S_ISDIR(info.st_mode):
+        return None, None
+    link: str | None = None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            link = os.readlink(path)
+            target = path.stat()
+        except FileNotFoundError:
+            return None, link  # dangling, unless the link itself just went
+        except OSError as error:
+            raise SystemExit(f"{checker}: {name}: can't be scanned: {_error_text(error)}")
+        if stat.S_ISDIR(target.st_mode):
+            return None, link
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, link
+    except OSError as error:
+        raise SystemExit(f"{checker}: {name}: can't be scanned: {_error_text(error)}")
+    try:
+        opened = os.fstat(descriptor)
+        if stat.S_ISDIR(opened.st_mode):
+            return None, link
+        if not stat.S_ISREG(opened.st_mode):
+            raise SystemExit(
+                f"{checker}: {name}: not a regular file, so it can't be scanned")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 1 << 20):
+            chunks.append(chunk)
+    except OSError as error:
+        raise SystemExit(f"{checker}: {name}: can't be scanned: {_error_text(error)}")
+    finally:
+        os.close(descriptor)
+    return b"".join(chunks).decode("utf-8", errors="replace"), link
+
+
 def repo_files(root: Path = REPO_ROOT) -> list[str]:
     """Every tracked file, PLUS untracked files git is not ignoring.
 
@@ -154,7 +244,10 @@ def repo_files(root: Path = REPO_ROOT) -> list[str]:
         ("git", "ls-files", "-z"),
         ("git", "ls-files", "--others", "--exclude-standard", "-z"),
     ):
-        done = subprocess.run(argv, cwd=root, capture_output=True, text=True, check=False, env=clean_git_env())
+        try:
+            done = _git(*argv[1:], root=root)
+        except LandingRangeError as error:
+            raise SystemExit(f"check-client-names: {error}")
         if done.returncode != 0:
             raise SystemExit(
                 f"check-client-names: `{' '.join(argv)}` failed:\n{done.stderr.strip()}"
@@ -163,25 +256,37 @@ def repo_files(root: Path = REPO_ROOT) -> list[str]:
     return sorted(names)
 
 
-def _matches(path: Path, prose: bool = False, exempt_host: bool = False) -> tuple[list[tuple[int, str]], list[tuple[int, str]], list[tuple[int, str]]]:
+def _carries_scrubbed(text: str, name: str) -> bool:
+    """Whether a filename or a link target carries a scrubbed name.
+
+    The link's own name decides prose against code, as it does for the
+    contents, so a short hostname is fine in a markdown link and banned
+    in a script's. Neither text earns an exemption: an allowlisted path
+    is permitted to define the prohibition in its contents, not to
+    publish a name in the blob git stores for a link.
+    """
+    return bool(FORBIDDEN.search(text) or INTERNAL.search(text)
+                or SCRUBBED_EVERYWHERE.search(text)
+                or (not _is_prose(name) and CODE_ONLY.search(text)))
+
+
+def _matches(text: str, prose: bool = False,
+             exempt_host: bool = False) -> tuple[list[tuple[int, str]], list[tuple[int, str]], list[tuple[int, str]]]:
     """(client hits, internal hits, host-class hits), each `(line number, line)`.
 
     Split by pattern, not by line: an allowlisted file that defines client
     names can still be caught carrying a hostname on the same line.
-    Decoding replaces bad bytes, since every pattern is distinctive ASCII
-    and one latin-1 byte must not exempt a file.
     """
-    try:
-        text = path.read_bytes().decode("utf-8", errors="replace")
-    except OSError:
-        return [], [], []
     host_patterns = [] if exempt_host else [SCRUBBED_EVERYWHERE] + ([] if prose else [CODE_ONLY])
     lines = text.split("\n")
+    starts = [0]
+    for line in lines[:-1]:
+        starts.append(starts[-1] + len(line) + 1)
     def collect(patterns: list[re.Pattern[str]]) -> list[tuple[int, str]]:
         found: set[tuple[int, str]] = set()
         for pattern in patterns:
             for match in pattern.finditer(text):
-                number = text.count("\n", 0, match.start()) + 1
+                number = bisect.bisect_right(starts, match.start())
                 found.add((number, lines[number - 1].strip()))
         return sorted(found)
     return collect([FORBIDDEN]), collect([INTERNAL]), collect(host_patterns)
@@ -192,11 +297,19 @@ def violations(names: list[str], root: Path) -> tuple[list[str], list[str]]:
     hits: list[str] = []
     exercised: set[str] = set()
     for name in names:
-        if SCRUBBED_EVERYWHERE.search(name) or (not _is_prose(name) and CODE_ONLY.search(name)):
+        if _carries_scrubbed(name, name):
             hits.append(f"{name}: filename carries a scrubbed name")
-        client, internal, host = _matches(
-            root / name, prose=_is_prose(name),
-            exempt_host=name == "scripts/check_client_names.py")
+        text, link = scanned_texts(root / name, name, "check-client-names")
+        if link is not None and _carries_scrubbed(link, name):
+            # The target itself isn't shown: it can hold newlines and
+            # other controls, and the reader doesn't need it to fix the
+            # link. The client hits below stay contents-only, so a link
+            # also can't exercise a path's exemption on its behalf.
+            hits.append(f"{name}: link target carries a scrubbed name")
+        client, internal, host = (
+            _matches(text, prose=_is_prose(name),
+                     exempt_host=name == "scripts/check_client_names.py")
+            if text is not None else ([], [], []))
         if name in ALLOWED and client:
             exercised.add(name)
             client = []
@@ -223,20 +336,22 @@ def drift_counts(names: list[str], root: Path) -> dict[str, dict[str, int]]:
     """Occurrences per drift class per area, historical areas included."""
     counts = {cls: {"code": 0, "prose": 0, "issues": 0, "dated-docs": 0} for cls in DRIFT_CLASSES}
     for name in names:
-        try:
-            text = (root / name).read_bytes().decode("utf-8", errors="replace")
-        except OSError:
+        text, link = scanned_texts(root / name, name, "check-client-names")
+        if text is None and link is None:
             continue
         area = _area(name)
         for cls, pattern in DRIFT_CLASSES.items():
-            counts[cls][area] += len(pattern.findall(text))
+            counts[cls][area] += (len(pattern.findall(name))
+                                  + len(pattern.findall(text or ""))
+                                  + len(pattern.findall(link or "")))
     return counts
 
 
 def drift_report(names: list[str], root: Path) -> str:
     """The weekly drift report: one markdown table a scheduler can post.
 
-    Occurrences, not lines; areas match enforcement (scripts under dated
+    Occurrences in filenames, link targets and contents, not lines;
+    areas match enforcement (scripts under dated
     docs are code), and the checker itself is counted, so its own pattern
     definitions show up rather than hiding behind a clean zero. The weekly
     CI job posts this table; short hostnames may grow in prose and issues,
@@ -272,8 +387,21 @@ def clean_git_env() -> dict[str, str]:
 
 
 def _git(*argv: str, root: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(("git", *argv), cwd=root, capture_output=True, text=True,
-                          check=False, env=clean_git_env())
+    """Git with a clean environment, its bytes decoded losslessly.
+
+    Paths keep their raw bytes through surrogateescape, so a name that
+    isn't UTF-8 can still be opened, and a commit message with a bad
+    byte reaches the patterns instead of crashing the decode.
+    """
+    try:
+        done = subprocess.run(("git", *argv), cwd=root, capture_output=True,
+                              check=False, env=clean_git_env())
+    except OSError as error:
+        raise LandingRangeError(f"git can't run: {_error_text(error)}")
+    return subprocess.CompletedProcess(
+        done.args, done.returncode,
+        done.stdout.decode("utf-8", errors="surrogateescape"),
+        done.stderr.decode("utf-8", errors="replace"))
 
 
 #: The remote mains a checker may judge against when nobody named a base,
@@ -340,7 +468,8 @@ def _range_from(base: str, base_sha: str, merge_base: str, head: str,
     return LandingRange(base, base_sha, merge_base, tuple(messages))
 
 
-def landing_range(explicit: str | None, root: Path = REPO_ROOT) -> LandingRange:
+def landing_range(explicit: str | None, root: Path = REPO_ROOT,
+                  shown: Callable[[str], str] | None = None) -> LandingRange:
     """Messages in `merge-base(base, HEAD)..HEAD`, for both name checkers.
 
     `--base` wins, then `$VALIDATE_BASE`. A named base is the caller's
@@ -361,7 +490,18 @@ def landing_range(explicit: str | None, root: Path = REPO_ROOT) -> LandingRange:
     candidate, or merge bases that don't compare (HEAD merges histories
     the candidates each see half of), also raises: the caller names a
     base instead of the checker inventing one.
+
+    `shown` rewrites a base name wherever this function puts one where
+    somebody could print it, the range it returns and the errors it
+    raises included, while git still sees the name as supplied. The
+    confidential checker passes its token scrub there: a branch name can
+    arrive through `$VALIDATE_BASE` or a ticket that nobody typed beside
+    the check, so the log mustn't publish what the scan would refuse in
+    a file. Scrubbing before the name is quoted matters, because the
+    escape in a repr can glue a letter onto the token and hide it from
+    a scrub of the finished line.
     """
+    show: Callable[[str], str] = shown if shown is not None else lambda name: name
     head = _commit_sha("HEAD", root)
     if head is None:
         raise LandingRangeError("HEAD doesn't name a commit")
@@ -371,14 +511,14 @@ def landing_range(explicit: str | None, root: Path = REPO_ROOT) -> LandingRange:
         base_sha = _commit_sha(named, root)
         if base_sha is None:
             raise LandingRangeError(
-                f"{source} {named!r} doesn't name a commit; pass a base that "
+                f"{source} {show(named)!r} doesn't name a commit; pass a base that "
                 "resolves, such as a freshly fetched origin/main")
         merge_base = _merge_base(base_sha, head, root)
         if merge_base is None:
             raise LandingRangeError(
-                f"{source} {named!r} shares no history with HEAD, so there's "
+                f"{source} {show(named)!r} shares no history with HEAD, so there's "
                 "no landing range to judge")
-        return _range_from(named, base_sha, merge_base, head, root)
+        return _range_from(show(named), base_sha, merge_base, head, root)
 
     comparable: list[tuple[str, str, str]] = []
     for candidate in BASE_CANDIDATES:
@@ -391,7 +531,7 @@ def landing_range(explicit: str | None, root: Path = REPO_ROOT) -> LandingRange:
     if not comparable:
         raise LandingRangeError(
             "no base candidate resolves and shares history with HEAD (tried "
-            + ", ".join(BASE_CANDIDATES)
+            + ", ".join(show(name) for name in BASE_CANDIDATES)
             + "); pass --base REF so the messages are judged against a real main")
     # Keep a candidate only when no other merge base descends from its own.
     maximal = [entry for entry in comparable
@@ -400,10 +540,10 @@ def landing_range(explicit: str | None, root: Path = REPO_ROOT) -> LandingRange:
     if len({entry[2] for entry in maximal}) != 1:
         raise LandingRangeError(
             "the base candidates give merge bases that don't compare ("
-            + ", ".join(f"{name} at {mb[:12]}" for name, _sha, mb in maximal)
+            + ", ".join(f"{show(name)} at {mb[:12]}" for name, _sha, mb in maximal)
             + "); pass --base REF to say which main this lands on")
     base, base_sha, merge_base = maximal[0]
-    return _range_from(base, base_sha, merge_base, head, root)
+    return _range_from(show(base), base_sha, merge_base, head, root)
 
 
 def self_test() -> int:
@@ -640,6 +780,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test and args.drift_report:
         parser.error("--self-test and --drift-report are mutually exclusive")
+    if args.base is not None and (args.self_test or args.drift_report):
+        mode = "--self-test" if args.self_test else "--drift-report"
+        parser.error(f"--base only applies to the check itself, not {mode}; "
+                     "a line that contradicts itself does no work")
     if args.self_test:
         return self_test()
     names = repo_files()

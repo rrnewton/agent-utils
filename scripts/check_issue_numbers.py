@@ -27,12 +27,29 @@ lands.
 Usage:
     python3 scripts/check_issue_numbers.py [--base REF]
     python3 scripts/check_issue_numbers.py --self-test
+
+A named base has to name a commit that shares history with HEAD, empty
+included, because `--base=` used to fall through to a remote ref nobody
+asked for. The checker judges this repository whatever git variables
+the caller exported, a touched issue it can't read fails by name
+instead of reading as a deletion, and a number the base itself files
+twice is reported rather than settled by whichever file came last.
+Paths ride through `-z` whole, newline and bytes that aren't UTF-8
+included, and base blobs are read by the object name the listing gave,
+so an odd filename can't hide an issue or break the batch framing it
+would otherwise be typed into.
+
+Exit codes: 0 no touched number collides with the base (or the
+self-test passed), 1 the check failed, 2 a bad command line, which
+does no work.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -41,8 +58,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ISSUES = ".minibeads/issues"
 
 #: `.minibeads/issues/<prefix>-<N>.md` with a purely numeric N. The hex-suffixed
-#: legacy files (agent-utils-f0a72c.md) are not in the numeric space.
-ISSUE_FILE = re.compile(r"^\.minibeads/issues/.+-(\d+)\.md$")
+#: legacy files (agent-utils-f0a72c.md) are not in the numeric space. The
+#: prefix may hold anything a filename may, a newline and bytes that
+#: aren't UTF-8 included, while `\Z` keeps a name that merely ends in
+#: `.md` before a trailing newline out of the space.
+ISSUE_FILE = re.compile(r"\A\.minibeads/issues/.+-(\d+)\.md\Z", re.DOTALL)
 SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 TITLE = re.compile(r"^title:\s*'(.*)'\s*$|^title:\s*\"(.*)\"\s*$|^title:\s*(\S.*)$")
 BASE_CANDIDATES = ("github/main", "origin/main")
@@ -118,10 +138,32 @@ def violations(
     return hits
 
 
+def _clean_git_env() -> dict[str, str]:
+    """The caller's environment without git location/config variables."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def _error_text(error: OSError) -> str:
+    if error.errno is not None and error.strerror:
+        return f"[Errno {error.errno}] {error.strerror}"
+    return error.strerror or str(error)
+
+
 def _git(*argv: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    done = subprocess.run(
-        ("git", *argv), cwd=REPO_ROOT, capture_output=True, text=True, check=False
-    )
+    try:
+        raw = subprocess.run(
+            ("git", *argv), cwd=REPO_ROOT, capture_output=True, check=False,
+            env=_clean_git_env(),
+        )
+    except OSError as error:
+        raise SystemExit(f"check-issue-numbers: git can't run: {_error_text(error)}")
+    done = subprocess.CompletedProcess(
+        raw.args, raw.returncode,
+        raw.stdout.decode("utf-8", errors="surrogateescape"),
+        raw.stderr.decode("utf-8", errors="replace"))
     if check and done.returncode != 0:
         raise SystemExit(
             f"check-issue-numbers: `git {' '.join(argv)}` failed:\n{done.stderr.strip()}"
@@ -129,13 +171,25 @@ def _git(*argv: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return done
 
 
+def _commit(ref: str) -> str | None:
+    """The commit `ref` names, or None for a tree, a blob, an empty
+    string, or a name git would read as an option."""
+    if not ref or ref.startswith("-"):
+        return None
+    done = _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+    sha = done.stdout.strip()
+    return sha if done.returncode == 0 and sha else None
+
+
 def resolve_base(explicit: str | None) -> str:
-    if explicit:
-        if _git("rev-parse", "--verify", explicit, check=False).returncode == 0:
+    if explicit is not None:
+        if _commit(explicit) is not None:
             return explicit
-        raise SystemExit(f"check-issue-numbers: base ref {explicit!r} does not resolve")
+        raise SystemExit(
+            f"check-issue-numbers: --base {explicit!r} doesn't name a commit; "
+            "pass a base that resolves, such as a freshly fetched origin/main")
     for candidate in BASE_CANDIDATES:
-        if _git("rev-parse", "--verify", candidate, check=False).returncode == 0:
+        if _commit(candidate) is not None:
             return candidate
     raise SystemExit(
         "check-issue-numbers: no base ref resolves (tried "
@@ -153,16 +207,38 @@ def base_issue_files(
     read every wanted blob through one `git cat-file --batch` process.
     """
 
-    listing = _git("ls-tree", "-r", "--name-only", base, "--", ISSUES).stdout
-    wanted: list[tuple[int, str]] = []
-    for path in listing.splitlines():
+    # The listing carries each blob's object name beside its path, and
+    # the batch below is fed those names alone. Typing `<base>:<path>`
+    # into a newline-framed batch couldn't survive the paths `-z` had
+    # just delivered whole: a path that isn't UTF-8 died on the encode,
+    # and a newline in one would have split it into two requests.
+    listing = _git("ls-tree", "-r", "-z", base, "--", ISSUES).stdout
+    wanted: list[tuple[int, str, str]] = []
+    for entry in listing.split("\0"):
+        if not entry:
+            continue
+        meta, tab, path = entry.partition("\t")
+        fields = meta.split()
+        if not tab or len(fields) != 3 or not re.fullmatch(r"[0-9a-f]+", fields[2]):
+            raise SystemExit(
+                "check-issue-numbers: git ls-tree answered with an entry "
+                "this checker can't read, so the base can't be judged")
         match = ISSUE_FILE.match(path)
         if match is None:
             continue
         number = int(match.group(1))
         if numbers is not None and number not in numbers:
             continue
-        wanted.append((number, path))
+        wanted.append((number, path, fields[2]))
+    by_number: dict[int, list[str]] = {}
+    for number, path, _oid in wanted:
+        by_number.setdefault(number, []).append(path)
+    for number, paths in sorted(by_number.items()):
+        if len(paths) > 1:
+            raise SystemExit(
+                f"check-issue-numbers: the base itself files issue #{number} "
+                f"twice ({', '.join(paths)}), so a collision with it can't be "
+                "judged; renumber one of them on main first")
     if not wanted:
         return {}
     proc = subprocess.Popen(
@@ -170,11 +246,12 @@ def base_issue_files(
         cwd=REPO_ROOT,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
+        env=_clean_git_env(),
     )
     assert proc.stdin is not None and proc.stdout is not None
     out: dict[int, tuple[str, str | None, str | None]] = {}
-    for number, path in wanted:
-        proc.stdin.write(f"{base}:{path}\n".encode())
+    for number, path, oid in wanted:
+        proc.stdin.write(f"{oid}\n".encode("ascii"))
         proc.stdin.flush()
         header = proc.stdout.readline().decode("utf-8", "replace").split()
         if len(header) < 3 or header[1] != "blob":
@@ -188,26 +265,77 @@ def base_issue_files(
     return out
 
 
+def _issue_text(path: Path, name: str) -> str | None:
+    """A touched issue's text, or None where the change deleted it.
+
+    A deletion claims no number, but a directory, a FIFO or an
+    unreadable file at an issue path isn't a deletion, and reading it
+    as one let the number through unjudged. Bad bytes decode as
+    replacements rather than tracebacking, since the title and the
+    filing stamp are ASCII either way.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise SystemExit(
+            f"check-issue-numbers: {name}: can't be read: {_error_text(error)}")
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            path.stat()
+        except FileNotFoundError:
+            raise SystemExit(
+                f"check-issue-numbers: {name}: a dangling link, so the issue "
+                "it files can't be judged")
+        except OSError as error:
+            raise SystemExit(
+                f"check-issue-numbers: {name}: can't be read: {_error_text(error)}")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise SystemExit(
+            f"check-issue-numbers: {name}: can't be read: {_error_text(error)}")
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise SystemExit(
+                f"check-issue-numbers: {name}: not a regular file, so the "
+                "issue it files can't be judged")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 1 << 20):
+            chunks.append(chunk)
+    except OSError as error:
+        raise SystemExit(
+            f"check-issue-numbers: {name}: can't be read: {_error_text(error)}")
+    finally:
+        os.close(descriptor)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def changed_issue_files(base: str) -> dict[str, tuple[str | None, str | None]]:
-    merge_base = _git("merge-base", base, "HEAD").stdout.strip() or base
+    found = _git("merge-base", base, "HEAD", check=False)
+    merge_base = found.stdout.strip()
+    if found.returncode != 0 or not merge_base:
+        raise SystemExit(
+            f"check-issue-numbers: base {base!r} shares no history with "
+            "HEAD, so there's no change to judge")
     changed: dict[str, str | None] = {}
     for argv in (
-        ("diff", "--no-renames", "--name-only", f"{merge_base}...HEAD"),
-        ("diff", "--no-renames", "--name-only", "HEAD"),
+        ("diff", "--no-renames", "-z", "--name-only", f"{merge_base}...HEAD"),
+        ("diff", "--no-renames", "-z", "--name-only", "HEAD"),
+        ("ls-files", "--others", "--exclude-standard", "-z"),
     ):
-        for path in _git(*argv).stdout.splitlines():
+        for path in _git(*argv).stdout.split("\0"):
             if ISSUE_FILE.match(path):
                 changed.setdefault(path, "")
-    for path in _git("ls-files", "--others", "--exclude-standard").stdout.splitlines():
-        if ISSUE_FILE.match(path):
-            changed.setdefault(path, "")
     out: dict[str, tuple[str | None, str | None]] = {}
     for path in changed:
-        local = REPO_ROOT / path
         # A deletion (or the old side of an in-change rename) claims no number:
         # it leaves the number free, it does not file under it.
-        if local.is_file():
-            text = local.read_text(encoding="utf-8")
+        text = _issue_text(REPO_ROOT / path, path)
+        if text is not None:
             out[path] = (slug_of(text), created_of(text))
     return out
 
@@ -263,7 +391,8 @@ def self_test() -> int:
 
         def git(*argv: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
-                ("git", *argv), cwd=root, capture_output=True, text=True, check=True
+                ("git", *argv), cwd=root, capture_output=True, text=True, check=True,
+                env=_clean_git_env(),
             )
 
         git("init", "-q", "-b", "main")
@@ -330,7 +459,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="target main ref (default: first of github/main, origin/main)")
     parser.add_argument("--self-test", action="store_true", help="check the guard offline, then exit")
     args = parser.parse_args(argv)
-
+    if args.self_test and args.base is not None:
+        parser.error("--base only applies to the check itself, not --self-test; "
+                     "a line that contradicts itself does no work")
     if args.self_test:
         return self_test()
 

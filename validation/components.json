@@ -469,6 +469,7 @@
       "test_files": [
         "py/tests/test_agent_log_archive_fetcher.py",
         "py/tests/test_case_timings.py",
+        "py/tests/test_check_cli_residue.py",
         "py/tests/test_ci_plan.py",
         "py/tests/test_dag_partition.py",
         "py/tests/test_editions.py",

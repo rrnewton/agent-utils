@@ -11,9 +11,12 @@ tool:
 * ``FAIL``          -- a Rust-primary tool did not run, or a Python-primary
   tool *did* run (the PATH scrub leaked an interpreter).
 
-Exit status is 1 on any FAIL and 0 otherwise, so the meter doubles as a
-regression gate: the day a Rust tool secretly grows a Python dependency, this
-goes red. The agentctl subcommands the editions model records as
+The meter doubles as a regression gate: the day a Rust tool secretly grows
+a Python dependency, this goes red. It judges the dispatchers with no
+interpreter, engine override or interpreter variable in reach, since an
+absolute `$AGENT_UTILS_PYTHON` used to hand the Python edition straight
+back through the scrub, and the editions model has to name every
+dispatched tool exactly once rather than metering whatever rows parsed. The agentctl subcommands the editions model records as
 python-primary are listed as ``needs-python`` without being executed (one of
 them starts a server). This is the campaign's progress meter
 (#542 rust-primary-rust-only-check); run it in a container from
@@ -28,6 +31,17 @@ Usage:
     python3 scripts/check_rust_only.py
     python3 scripts/check_rust_only.py --self-test
     python3 scripts/check_rust_only.py --functional [--bin-dir DIR]
+
+Only the default binary directory may skip the functional smoke. A
+directory somebody named, with `--bin-dir` or `$BIN_DIR`, has to hold
+every release binary, because falling through to another directory or
+to a skip answered a question nobody asked.
+
+Exit codes: 0 every dispatched tool matched its edition (or the
+self-test passed, or the default functional binaries aren't built and
+the smoke skipped by name), 1 the check failed, 2 a bad command line,
+which does no work. A functional smoke that runs answers with its own
+exit, mapped above 128 where a signal ended it.
 """
 
 from __future__ import annotations
@@ -35,6 +49,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -46,18 +61,27 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PROBE_ARGS = ("--help",)
 
 
+_INTERPRETER = re.compile(
+    r"(?:python|pypy)(?:[0-9]+(?:\.[0-9]+)*)?(?:[a-z]|-(?:config|dbg))?")
+
+
 def is_python_name(name: str) -> bool:
-    """Interpreter names the scrub removes: python, python3, python3.12, ..."""
-    if name == "python":
-        return True
-    return name.startswith("python") and (name == "python3" or name[6:].replace(".", "").isdigit() or name.startswith("python3."))
+    """Interpreter names the scrub removes: python, python3.12,
+    python3.12-config, pypy3, and their kin, never pythonic."""
+    return _INTERPRETER.fullmatch(name) is not None
 
 
 def scrubbed_path(source_path: str, shim_dir: Path) -> str:
-    """A PATH of symlinks to everything on `source_path` except interpreters."""
+    """A PATH of symlinks to everything on `source_path` except interpreters.
+
+    Only absolute entries count, since an empty or relative one names
+    wherever the caller happened to stand, and a name is claimed only
+    once its link stands, so a broken first entry can't shadow a working
+    command further along the path.
+    """
     seen: set[str] = set()
     for directory in source_path.split(os.pathsep):
-        if not directory:
+        if not directory or not Path(directory).is_absolute():
             continue
         try:
             entries = sorted(Path(directory).iterdir())
@@ -66,48 +90,129 @@ def scrubbed_path(source_path: str, shim_dir: Path) -> str:
         for entry in entries:
             if entry.name in seen or is_python_name(entry.name):
                 continue
-            seen.add(entry.name)
-            target = shim_dir / entry.name
             try:
-                if entry.is_symlink() or entry.is_file():
-                    target.symlink_to(entry.resolve() if entry.is_symlink() else entry)
+                if not entry.is_file():
+                    continue
+                (shim_dir / entry.name).symlink_to(entry.resolve())
             except OSError:
                 continue
+            seen.add(entry.name)
     return str(shim_dir)
 
 
 def editions_rows(tsv_text: str) -> list[tuple[str, str, str]]:
+    """The editions model, judged whole before anything runs.
+
+    A line that doesn't parse, a primary that isn't an edition, or a
+    tool named twice used to be skipped or metered twice, so the meter
+    could go green over a model it hadn't read.
+    """
     rows: list[tuple[str, str, str]] = []
-    for line in tsv_text.splitlines():
+    seen: set[str] = set()
+    for number, line in enumerate(tsv_text.splitlines(), start=1):
+        if not line.strip():
+            continue
         parts = line.split("\t")
-        if len(parts) >= 3:
-            rows.append((parts[0], parts[1], parts[2]))
+        if len(parts) not in (3, 4) or not parts[0] or not parts[2]:
+            raise SystemExit(
+                f"check-rust-only: validation/editions.tsv line {number} "
+                "isn't a tool, a primary edition and a mirror state")
+        name, primary, state = parts[0], parts[1], parts[2]
+        if "/" in name or name in (".", ".."):
+            raise SystemExit(
+                f"check-rust-only: validation/editions.tsv line {number} "
+                f"names {name!r}, which isn't a tool name")
+        if primary not in ("rust", "python"):
+            raise SystemExit(
+                f"check-rust-only: {name} is {primary!r}-primary in "
+                "validation/editions.tsv, which isn't an edition")
+        if name in seen:
+            raise SystemExit(
+                f"check-rust-only: validation/editions.tsv names {name} twice")
+        seen.add(name)
+        rows.append((name, primary, state))
+    if not rows:
+        raise SystemExit("check-rust-only: validation/editions.tsv holds no tools")
     return rows
+
+
+def _read_model(path: Path, what: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise SystemExit(f"check-rust-only: {what} can't be read: {error}")
+
+
+def _subcommand_lines(root: Path) -> list[str]:
+    """The python-primary subcommands, from a model judged for shape."""
+    try:
+        document: object = json.loads(
+            _read_model(root / "validation" / "editions.json",
+                        "validation/editions.json"))
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"check-rust-only: validation/editions.json: {error}")
+    if not isinstance(document, dict) or not isinstance(document.get("tools"), list):
+        raise SystemExit(
+            "check-rust-only: validation/editions.json doesn't hold a tools list")
+    lines: list[str] = []
+    for tool in document["tools"]:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            raise SystemExit(
+                "check-rust-only: validation/editions.json holds a tool "
+                "without a name")
+        subcommands = tool.get("subcommands", [])
+        if not isinstance(subcommands, list):
+            raise SystemExit(
+                f"check-rust-only: {tool['name']} subcommands isn't a list")
+        for item in subcommands:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise SystemExit(
+                    f"check-rust-only: {tool['name']} holds a subcommand "
+                    "without a name")
+            lines.append(
+                f"needs-python {tool['name']} {item['name']} (subcommand)")
+    return lines
 
 
 def probe_tools(root: Path, *, environ: Mapping[str, str]) -> tuple[list[str], list[str]]:
     """Run the meter against `root`; return (report lines, failures)."""
-    rows = editions_rows((root / "validation" / "editions.tsv").read_text(encoding="utf-8"))
-    dispatched = {
-        path.name
-        for path in (root / "common" / "bin").iterdir()
-        if path.is_symlink() and path.name != "engine-resolver"
-    }
+    rows = editions_rows(_read_model(root / "validation" / "editions.tsv",
+                                     "validation/editions.tsv"))
+    try:
+        dispatched = {
+            path.name
+            for path in (root / "common" / "bin").iterdir()
+            if path.is_symlink() and path.name != "engine-resolver"
+        }
+    except OSError as error:
+        raise SystemExit(f"check-rust-only: common/bin can't be read: {error}")
+    if not dispatched:
+        raise SystemExit("check-rust-only: common/bin dispatches no tools")
+    subcommands = _subcommand_lines(root)
     lines: list[str] = []
     failures: list[str] = []
+    for name in sorted(dispatched - {row[0] for row in rows}):
+        failures.append(
+            f"FAIL {name}: dispatched from common/bin, but "
+            "validation/editions.tsv doesn't name it")
+        lines.append(failures[-1])
     ok = 0
     for name, primary, _state in rows:
         if name not in dispatched:
             continue
-        result = subprocess.run(
-            [str(root / "common" / "bin" / name), *PROBE_ARGS],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            env=dict(environ),
-            check=False,
-            timeout=600,
-        )
+        try:
+            result = subprocess.run(
+                [str(root / "common" / "bin" / name), *PROBE_ARGS],
+                cwd=root,
+                capture_output=True,
+                env=dict(environ),
+                check=False,
+                timeout=600,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            failures.append(f"FAIL {name}: the probe couldn't run: {error}")
+            lines.append(failures[-1])
+            continue
         if primary == "rust":
             if result.returncode == 0:
                 ok += 1
@@ -121,19 +226,7 @@ def probe_tools(root: Path, *, environ: Mapping[str, str]) -> tuple[list[str], l
                 lines.append(failures[-1])
             else:
                 lines.append(f"needs-python {name}")
-    document: object = json.loads((root / "validation" / "editions.json").read_text(encoding="utf-8"))
-    if isinstance(document, dict):
-        tools = document.get("tools")
-        if isinstance(tools, list):
-            for tool in tools:
-                if not isinstance(tool, dict):
-                    continue
-                subcommands = tool.get("subcommands")
-                if not isinstance(subcommands, list):
-                    continue
-                for item in subcommands:
-                    if isinstance(item, dict) and isinstance(item.get("name"), str):
-                        lines.append(f"needs-python {tool.get('name')} {item['name']} (subcommand)")
+    lines.extend(subcommands)
     total = sum(1 for name, _p, _s in rows if name in dispatched)
     rust_primary = sum(1 for name, primary, _s in rows if name in dispatched and primary == "rust")
     lines.append(
@@ -143,16 +236,30 @@ def probe_tools(root: Path, *, environ: Mapping[str, str]) -> tuple[list[str], l
     return lines, failures
 
 
+def _probe_environ(shim: Path) -> dict[str, str]:
+    """No engine override and no interpreter by another name.
+
+    The resolver honours per-tool *_ENGINE switches and an absolute
+    $AGENT_UTILS_PYTHON, either of which would judge a different dispatch
+    than the default one the meter claims.
+    """
+    environ = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.endswith("_ENGINE")
+        and not key.startswith("PYTHON")
+        and key not in ("AGENT_UTILS_PYTHON", "CI_HUB_PYTHON",
+                        "WRKSLOTS_PYTHON_BIN", "VIRTUAL_ENV", "BASH_ENV", "ENV")
+    }
+    environ["PATH"] = scrubbed_path(os.environ.get("PATH", ""), shim)
+    return environ
+
+
 def run_check(root: Path = REPO_ROOT) -> int:
     with tempfile.TemporaryDirectory(prefix="agent-utils-rust-only-") as directory:
         shim = Path(directory) / "bin"
         shim.mkdir()
-        environ = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in ("DAGRUN_ENGINE", "AGENT_UTILS_ENGINE", "CI_HUB_PYTHON")
-        }
-        environ["PATH"] = scrubbed_path(os.environ.get("PATH", ""), shim)
+        environ = _probe_environ(shim)
         lines, failures = probe_tools(root, environ=environ)
     print("\n".join(lines))
     if failures:
@@ -190,8 +297,7 @@ def _self_test() -> int:
         )
         with tempfile.TemporaryDirectory() as shim_dir:
             shim = Path(shim_dir)
-            environ = dict(os.environ)
-            environ["PATH"] = scrubbed_path(os.environ.get("PATH", ""), shim)
+            environ = _probe_environ(shim)
             if (shim / "python3").exists():
                 failures.append("scrubbed PATH still contains python3")
             lines, found = probe_tools(root, environ=environ)
@@ -203,7 +309,13 @@ def _self_test() -> int:
             failures.append(f"sandbox meter: subcommand line missing from {lines}")
     # The functional host mode must skip (exit 0), never fail, when no
     # release binaries have been built.
-    if run_functional(root) != 0:
+    saved_bin = os.environ.pop("BIN_DIR", None)
+    try:
+        skipped = run_functional(root)
+    finally:
+        if saved_bin is not None:
+            os.environ["BIN_DIR"] = saved_bin
+    if skipped != 0:
         failures.append("functional mode: expected a named skip (exit 0) with no built binaries")
     if failures:
         print("\n".join(failures), file=sys.stderr)
@@ -231,34 +343,47 @@ def run_functional(root: Path = REPO_ROOT, *, bin_dir: Path | None = None) -> in
     environment-dependent steps in the DAG yet; that gap is recorded on
     #2131. Exit status is the smoke's own: 1 on any real flow failure.
     """
-    candidates = []
-    if bin_dir is not None:
-        candidates.append(bin_dir)
-    env_bin = os.environ.get("BIN_DIR")
-    if env_bin:
-        candidates.append(Path(env_bin))
-    candidates.append(root / "rs" / "target" / "release")
     smoke = root / "validation" / "rust-only" / "smoke.sh"
     fixtures = root / "validation" / "rust-only" / "fixtures"
-    for candidate in candidates:
-        missing = [name for name in FUNCTIONAL_BINARIES if not (candidate / name).is_file()]
-        if missing:
-            continue
-        print(f"functional smoke: running {smoke} against {candidate}")
-        env = dict(os.environ)
-        env["BIN_DIR"] = str(candidate)
-        env["SMOKE_FIXTURES"] = str(fixtures)
+    named = bin_dir if bin_dir is not None else (
+        Path(os.environ["BIN_DIR"]) if "BIN_DIR" in os.environ else None)
+    source = "--bin-dir" if bin_dir is not None else "$BIN_DIR"
+    candidate = named if named is not None else root / "rs" / "target" / "release"
+    missing = [name for name in FUNCTIONAL_BINARIES
+               if not (candidate / name).is_file()
+               or not os.access(candidate / name, os.X_OK)]
+    if missing:
+        if named is not None:
+            print(
+                f"check-rust-only: {source} {candidate} doesn't hold every "
+                f"release binary (missing or not executable: "
+                f"{', '.join(missing)}); a named directory doesn't fall "
+                "through to another one or to a skip", file=sys.stderr)
+            return 1
+        print(
+            "SKIP functional smoke: release binaries not built in "
+            + str(candidate)
+            + " (build with `cargo build --release --locked --workspace --manifest-path rs/Cargo.toml`, "
+            "or run the hermetic podman build from validation/rust-only/Containerfile)"
+        )
+        return 0
+    if not smoke.is_file():
+        print(f"check-rust-only: {smoke} is missing, so the functional "
+              "smoke can't run", file=sys.stderr)
+        return 1
+    print(f"functional smoke: running {smoke} against {candidate}")
+    env = dict(os.environ)
+    env["BIN_DIR"] = str(candidate)
+    env["SMOKE_FIXTURES"] = str(fixtures)
+    try:
         result = subprocess.run(
             ["sh", str(smoke)], cwd=root, env=env, check=False, timeout=600,
         )
-        return result.returncode
-    print(
-        "SKIP functional smoke: release binaries not built in any of "
-        + ", ".join(str(c) for c in candidates)
-        + " (build with `cargo build --release --locked --workspace --manifest-path rs/Cargo.toml`, "
-        "or run the hermetic podman build from validation/rust-only/Containerfile)"
-    )
-    return 0
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"check-rust-only: the functional smoke couldn't run: {error}",
+              file=sys.stderr)
+        return 1
+    return result.returncode if result.returncode >= 0 else 128 - result.returncode
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -270,12 +395,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="run the #2131 functional smoke against built release binaries; "
         "skips by name (exit 0) when they are absent",
     )
-    parser.add_argument("--bin-dir", type=Path, default=None, help="release binary directory for --functional")
+    parser.add_argument("--bin-dir", default=None, metavar="DIR",
+                        help="release binary directory for --functional; a named "
+                        "directory must hold every binary and never skips")
     args = parser.parse_args(argv)
+    if args.self_test and (args.functional or args.bin_dir is not None):
+        named = "--functional" if args.functional else "--bin-dir"
+        parser.error(f"{named} doesn't apply to --self-test; a line that "
+                     "contradicts itself does no work")
+    if args.bin_dir is not None and not args.functional:
+        parser.error("--bin-dir only applies to --functional")
+    if args.bin_dir is not None and not args.bin_dir:
+        parser.error("--bin-dir is empty; name a release binary directory")
     if args.self_test:
         return _self_test()
     if args.functional:
-        return run_functional(bin_dir=args.bin_dir)
+        return run_functional(
+            bin_dir=Path(args.bin_dir) if args.bin_dir is not None else None)
     return run_check()
 
 

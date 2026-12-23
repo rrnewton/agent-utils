@@ -32,13 +32,25 @@ identity-bound and accepted; a `pidfd_open` of a refused target is refused.
 Usage:
     python3 scripts/check_signal_targets.py
     python3 scripts/check_signal_targets.py --self-test
+
+The scan judges this repository whatever git variables the caller
+exported, because an ambient `GIT_DIR` used to point it at somebody
+else's tree and answer clean. A file it can't read fails by name, one
+bad byte doesn't exempt a file, and Python that mentions a send but
+doesn't parse is a violation of its own rather than a skip, since the
+syntax error was hiding exactly the send beside it.
+
+Exit codes: 0 every send names a recorded process (or the self-test
+passed), 1 the check failed, 2 a bad command line, which does no work.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import os
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -56,6 +68,7 @@ KIND_PARENT = "parent"
 KIND_PID1 = "pid-1"
 KIND_BROADCAST = "broadcast"
 KIND_EXTERNAL = "external-pid"
+KIND_UNPARSEABLE = "unparseable"
 
 
 @dataclass(frozen=True)
@@ -66,6 +79,8 @@ class Violation:
     text: str
 
     def describe(self) -> str:
+        if self.kind == KIND_UNPARSEABLE:
+            return f"{self.path}:{self.line}: {self.kind}: {self.text}"
         return f"{self.path}:{self.line}: {self.kind}: signal target not recorded: {self.text}"
 
 
@@ -561,8 +576,14 @@ class _PythonScanner:
 def scan_python_text(text: str, path: str) -> list[Violation]:
     try:
         tree = ast.parse(text, filename=path)
-    except SyntaxError:
-        return []
+    except SyntaxError as error:
+        # Only files that mention kill or pidfd reach here, so a syntax
+        # error isn't an innocent template: it's a send the checker
+        # couldn't judge, and it used to pass in silence.
+        return [Violation(
+            path, error.lineno or 1, KIND_UNPARSEABLE,
+            "Python that mentions a signal send doesn't parse, so its "
+            f"sends can't be judged: {error.msg}")]
     scanner = _PythonScanner(path)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "os":
@@ -699,26 +720,111 @@ def scan_text(text: str, path: str) -> list[Violation]:
     return []
 
 
+def _clean_git_env() -> dict[str, str]:
+    """The caller's environment without git location/config variables."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def _error_text(error: OSError) -> str:
+    if error.errno is not None and error.strerror:
+        return f"[Errno {error.errno}] {error.strerror}"
+    return error.strerror or str(error)
+
+
+def _scanned_text(path: Path, name: str) -> str | None:
+    """The text to judge, or None for a deletion or a submodule.
+
+    Everything else has to be readable. The open doesn't block, so a
+    tracked file replaced by a FIFO refuses by name instead of hanging
+    the gate, and bad bytes decode as replacements rather than
+    exempting the file that carries them.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise SystemExit(
+            f"check-signal-targets: {name}: can't be scanned: {_error_text(error)}")
+    if stat.S_ISDIR(info.st_mode):
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = path.stat()
+        except FileNotFoundError:
+            return os.readlink(path)
+        except OSError as error:
+            raise SystemExit(
+                f"check-signal-targets: {name}: can't be scanned: {_error_text(error)}")
+        if stat.S_ISDIR(target.st_mode):
+            return None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise SystemExit(
+            f"check-signal-targets: {name}: can't be scanned: {_error_text(error)}")
+    try:
+        opened = os.fstat(descriptor)
+        if stat.S_ISDIR(opened.st_mode):
+            return None
+        if not stat.S_ISREG(opened.st_mode):
+            raise SystemExit(
+                f"check-signal-targets: {name}: not a regular file, so it "
+                "can't be scanned")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 1 << 20):
+            chunks.append(chunk)
+    except OSError as error:
+        raise SystemExit(
+            f"check-signal-targets: {name}: can't be scanned: {_error_text(error)}")
+    finally:
+        os.close(descriptor)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def repo_files() -> list[str]:
     names: set[str] = set()
     for argv in (
         ("git", "ls-files", "-z"),
         ("git", "ls-files", "--others", "--exclude-standard", "-z"),
     ):
-        done = subprocess.run(argv, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+        try:
+            done = subprocess.run(argv, cwd=REPO_ROOT, capture_output=True,
+                                  check=False, env=_clean_git_env())
+        except OSError as error:
+            raise SystemExit(f"check-signal-targets: git can't run: {_error_text(error)}")
         if done.returncode != 0:
-            raise SystemExit(f"check-signal-targets: `{' '.join(argv)}` failed:\n{done.stderr.strip()}")
-        names.update(name for name in done.stdout.split("\0") if name)
+            raise SystemExit(f"check-signal-targets: `{' '.join(argv)}` failed:\n"
+                             + done.stderr.decode("utf-8", errors="replace").strip())
+        names.update(name for name in
+                     done.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+                     if name)
     return sorted(names)
 
 
 def load_allowlist(path: Path = ALLOWLIST_PATH) -> list[AllowEntry]:
+    text = _scanned_text(path, str(path))
+    if text is None:
+        raise SystemExit(f"check-signal-targets: cannot read {path}: it isn't a file")
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as error:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
         raise SystemExit(f"check-signal-targets: cannot read {path}: {error}") from error
+    if set(raw) - {"allow"}:
+        raise SystemExit(
+            "check-signal-targets: the allowlist holds keys besides 'allow': "
+            + ", ".join(sorted(set(raw) - {"allow"})))
+    allowed = raw.get("allow", [])
+    if not isinstance(allowed, list):
+        raise SystemExit("check-signal-targets: 'allow' must be a list of tables")
     entries: list[AllowEntry] = []
-    for index, item in enumerate(raw.get("allow", [])):
+    seen: set[tuple[str, str]] = set()
+    for index, item in enumerate(allowed):
         if not isinstance(item, dict):
             raise SystemExit(f"check-signal-targets: allow[{index}] must be a table")
         file = item.get("file")
@@ -729,6 +835,19 @@ def load_allowlist(path: Path = ALLOWLIST_PATH) -> list[AllowEntry]:
                 f"check-signal-targets: allow[{index}] needs non-empty file, pattern and reason"
             )
         assert isinstance(file, str) and isinstance(pattern, str) and isinstance(reason, str)
+        if set(item) - {"file", "pattern", "reason"}:
+            raise SystemExit(
+                f"check-signal-targets: allow[{index}] holds keys besides "
+                "file, pattern and reason")
+        if Path(file).is_absolute() or ".." in Path(file).parts:
+            raise SystemExit(
+                f"check-signal-targets: allow[{index}] file {file} isn't a "
+                "path inside the repository")
+        if (file, pattern) in seen:
+            raise SystemExit(
+                f"check-signal-targets: allow[{index}] repeats an earlier "
+                "entry, so neither one can go stale on its own")
+        seen.add((file, pattern))
         if not (REPO_ROOT / file).is_file():
             raise SystemExit(f"check-signal-targets: allow[{index}] names missing file {file}")
         entries.append(AllowEntry(file, pattern, reason))
@@ -755,10 +874,8 @@ def apply_allowlist(
 def check_repo() -> int:
     violations: list[Violation] = []
     for name in repo_files():
-        path = REPO_ROOT / name
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+        text = _scanned_text(REPO_ROOT / name, name)
+        if text is None:
             continue
         violations.extend(scan_text(text, name))
     entries = load_allowlist()
