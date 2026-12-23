@@ -1378,8 +1378,9 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     ))
 }
 
-/// Which of `messages` the user has marked read on this server: Done on the voice page, or their
-/// own, as the page shows them ([`ops::dismissed_within`]). A store that cannot say marks none.
+/// Which of `messages` count as read: Done on the voice page or their own
+/// ([`ops::dismissed_within`]), plus the bridge's own warnings (`#3401`), which never become
+/// stored Done marks. A store that cannot say marks no dismissals.
 /// `#649 voice-agent-tools` item 7.
 async fn read_set(
     state: &AppState,

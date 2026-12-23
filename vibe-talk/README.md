@@ -8667,12 +8667,12 @@ brings back everything it caught.
 server holds a built-in library of the warning families the bridge posts, each judged as a whole
 message by its author and shape together: the owner's Settings choice first, then the channel
 provider's `coding_agent_user_ids`, and no guess at all on Slack. A real reply posted under a
-warning line, an approval request, a watcher alarm, a transcript trace entry and anybody quoting
+warning line, an approval request, a watcher alarm, a classed transcript trace and anybody quoting
 a warning all stay unread. On the page a warning is dimmed, folded with the read messages and
 skipped by autoplay in either direction, and *Not noise* brings one back. Everything an agent
 reads keeps it, though, labelled read, because a warning is useful information where a
 placeholder is nothing. A warning too long for one post splits, and only its first piece carries
-the tag, so a long cleared draft's later quoted chunks stay unread.
+the tag, so a split cleared draft's lead and/or quoted chunks may stay unread.
 
 What "read" means here, concretely: `/count`
 and `/digest` skip placeholders and say how many; the agent's `digest_channel`, `read_page` and
