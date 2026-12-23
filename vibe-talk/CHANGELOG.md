@@ -18,6 +18,22 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.17.3 — 2026-12-23
+
+The Not noise rescue typechecks, and the documented limits say classed traces and split drafts plainly. (#3401 bridge-warnings-auto-read)
+
+## 0.17.2 — 2026-12-23
+
+Every read set and thread card agrees a bridge warning is read, so a warning-root thread folds and hides as a thread. (#3401 bridge-warnings-auto-read)
+
+## 0.17.1 — 2026-12-23
+
+Converted Slack warnings match the shape vibe-talk stores, warnings stay available to agents labelled read instead of disappearing like placeholders, and classed transcript traces and push snippets aren't judged as warnings. (#3401 bridge-warnings-auto-read)
+
+## 0.17.0 — 2026-12-23
+
+The chat bridge's own warnings count as read the moment they arrive, so Fold read folds them away and autoplay never reads one aloud in either direction. Each warning stays visible in its thread, dimmed, and "Not noise" brings one back. The server holds a built-in library of the bridge's warning families and requires the bridge's account as well as the exact shape, which is what keeps a real reply posted under a warning line, an approval request waiting for an answer, and anybody quoting a warning unread. Nothing is recorded per message, so a held-messages alarm stays read after its resolved line lands under it and an edit out of the shape brings a message back. (#3401 bridge-warnings-auto-read)
+
 ## 0.16.1 — 2026-12-22
 
 The edge-space search keeps its meaning at the surfaces around it. Picking dates, or `--since` in the search command, no longer swallows the date into an unclosed phrase or makes it an alternative after a stray OR, and the Documents reader reads a block across its inline markup, so bold inside "refused" can't invent the boundary the search rejected. Both search commands explain the rule in their help. (#3364 search-spaces)

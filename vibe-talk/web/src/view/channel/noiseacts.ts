@@ -8,7 +8,7 @@ import type { ChannelStore } from "../../core/channels/index.ts";
 import type { Message } from "../../contract/index.ts";
 
 /** A message whose noise verdict this owner may clear. */
-interface NoiseMessage { id: unknown; noise?: boolean }
+interface NoiseMessage { id: unknown; noise?: boolean; bridge_warning?: boolean }
 
 /** What tallying and rescuing noise asks of the page. */
 export interface NoiseActsDependencies {
@@ -68,7 +68,7 @@ export function createNoiseActs(deps: NoiseActsDependencies): NoiseActs {
     // Every column's copies: the message's verdict is not one column's. `#229 desktop-two-column`.
     deps.eachColumn(() => copies.push(...deps.timelineRows().messages, ...[...deps.el("discord-log").children].flatMap(deps.rowMessages)));
     for (const message of copies) {
-      if (rescued.has(String(message.id))) message.noise = false;
+      if (rescued.has(String(message.id))) { message.noise = false; message.bridge_warning = false; }
     }
     if (deps.providerFacts.threading()) deps.eachColumn(() => deps.guardQuietly(deps.refreshAfterInboxChange)());
     else await deps.refreshAfterInboxChange();

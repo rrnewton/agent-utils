@@ -2411,8 +2411,8 @@
 
                   <section class="settings-group">
                     <div class="group-head">
-                      <h3 title="A message whose whole text is one of these is marked read the moment it arrives."><button class="fold-toggle" id="fold-auto-read" type="button" aria-expanded="false" aria-controls="fold-auto-read-body">Mark-read automatically</button></h3>
-                      <button class="help-link" id="help-link-auto-read" type="button" data-help="auto-read" aria-label="About marking messages read automatically" title="A message whose whole text is one of these is marked read the moment it arrives.">?</button>
+                      <h3 title="A message whose whole text is one of these, or one of the chat bridge's own warnings, is marked read the moment it arrives."><button class="fold-toggle" id="fold-auto-read" type="button" aria-expanded="false" aria-controls="fold-auto-read-body">Mark-read automatically</button></h3>
+                      <button class="help-link" id="help-link-auto-read" type="button" data-help="auto-read" aria-label="About marking messages read automatically" title="A message whose whole text is one of these, or one of the chat bridge's own warnings, is marked read the moment it arrives.">?</button>
                     </div>
                     <div class="fold-body" id="fold-auto-read-body" hidden="until-found">
                       <!--
@@ -4002,6 +4002,16 @@
                 merely starts with the rule is a real message and is not matched. To match how a
                 message starts instead, end the rule with <code>*</code>, as in
                 <code>Thinking*</code>.
+              </p>
+              <p class="hint">
+                The chat bridge's own warnings count as read too, and those aren't rules you edit
+                here. A warning that a message hasn't reached an agent, that a reply wasn't
+                captured, or that the provider lost events stays visible in its thread, while
+                Fold read folds it away with the read messages round it and autoplay skips it in
+                either direction. The server is careful about what qualifies: the warning has
+                to come from the bridge's account and match one of its known warnings whole, so
+                a real reply posted under a warning line, an approval request waiting for your
+                answer, and anybody quoting a warning all stay unread.
               </p>
               <p class="hint">
                 Nothing is recorded per message: the rules are checked against each message as it

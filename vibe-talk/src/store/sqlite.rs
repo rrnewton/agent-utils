@@ -3664,6 +3664,20 @@ impl StateStore for SqliteStore {
         .await
     }
 
+    async fn transcript_thread_ids(&self, channel: &ChannelId) -> Result<Vec<String>, StoreError> {
+        let channel = channel.as_str().to_owned();
+        self.with_connection(move |connection| {
+            let mut statement = connection
+                .prepare("SELECT thread_id FROM thread_class WHERE channel_id = ?1")
+                .map_err(backend)?;
+            let rows = statement
+                .query_map([channel], |row| row.get::<_, String>(0))
+                .map_err(backend)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+        })
+        .await
+    }
+
     async fn thread_pins(&self, channel: &ChannelId) -> Result<ThreadPins, StoreError> {
         let channel = channel.clone();
         self.with_connection(move |connection| {
@@ -6191,8 +6205,17 @@ mod tests {
                 .expect("version");
             assert_eq!(version, i64::try_from(MIGRATIONS.len()).expect("small"));
         }
+        store
+            .set_thread_class(&ChannelId("C2".to_owned()), "elsewhere", &class)
+            .await
+            .expect("another channel");
+        assert_eq!(
+            store.transcript_thread_ids(&channel).await.expect("scoped"),
+            vec!["1700.0001".to_owned()],
+            "`#3401`: the noise filter's query is this channel's alone"
+        );
         let rows = store.transcript_threads().await.expect("index");
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].thread_id, "1700.0001");
         assert_eq!(rows[0].class.day, "2026-11-15");
         // Only the owner's override replaces a class.

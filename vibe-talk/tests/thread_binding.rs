@@ -671,6 +671,7 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
         spoken_content: String::new(),
         content_html: String::new(),
         noise: false,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),

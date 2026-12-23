@@ -243,7 +243,10 @@ pub struct Message {
     /// which is most chat. Filled only on the routes the page reads.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content_html: String,
-    /// Whether the owner's noise rules call this message read already. `#196 auto-read-noise`.
+    /// Whether this message counts as read already on the page: the owner's noise rules
+    /// (`#196 auto-read-noise`), or the chat bridge's own warnings
+    /// (`#3401 bridge-warnings-auto-read`, which [`Message::bridge_warning`] tells apart,
+    /// because a warning stays available to an agent as context where a placeholder doesn't).
     ///
     /// DECIDED BY THIS SERVER EVERY TIME the message is served, from its current text, by
     /// [`crate::noise::NoiseFilter::mark`]; it is never stored and never trusted from whoever
@@ -254,6 +257,13 @@ pub struct Message {
     /// and it is the server's. Absent means `false`, which is also what an older server meant.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub noise: bool,
+    /// Whether [`Message::noise`] is true because this is one of the chat bridge's own
+    /// warnings (`#3401 bridge-warnings-auto-read`), rather than a placeholder the owner's
+    /// rules caught. The page spends the two alike; everything a model reads doesn't, since
+    /// a warning is useful information labelled read and a placeholder is nothing. Decided
+    /// on every serve with `noise`, never stored. Absent means false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bridge_warning: bool,
     /// The hashtag labels of this message (`#1825 vibe-talk-hashtag-labels`), derived by
     /// [`crate::labels::extract_hashtags`] from `content` EVERY TIME the message is served
     /// (in [`crate::ops::stamp`], as `noise` is decided) — never stored and never trusted
@@ -481,6 +491,13 @@ pub struct Reaction {
 }
 
 impl Message {
+    /// A placeholder the owner's rules caught, as against a bridge warning: what everything
+    /// a model reads leaves out (`#3401 bridge-warnings-auto-read`).
+    #[must_use]
+    pub fn placeholder(&self) -> bool {
+        self.noise && !self.bridge_warning
+    }
+
     /// The time label to render: the spoken form when it has been stamped, else the raw instant.
     ///
     /// Never blank, and never invented. A message that reached a renderer unstamped is a bug in
@@ -663,6 +680,7 @@ mod tests {
             spoken_content: String::new(),
             content_html: String::new(),
             noise: false,
+            bridge_warning: false,
             labels: Vec::new(),
             plain_labels: Vec::new(),
             manual_labels: Vec::new(),

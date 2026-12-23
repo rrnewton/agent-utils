@@ -1000,6 +1000,9 @@ fn thread_facts_holds_every_reply_of_a_thread_longer_than_a_page() {
             );
             row.author = format!("author-{}", i % 3);
             row.author_id = crate::model::UserId(format!("U-{}", i % 3));
+            // `#3401 bridge-warnings-auto-read`: the count judges a warning by its author too,
+            // so the held reply has to carry the flag the file already held.
+            row.author_is_bot = i % 3 == 0;
             row
         })
         .collect();
@@ -1014,6 +1017,10 @@ fn thread_facts_holds_every_reply_of_a_thread_longer_than_a_page() {
     assert_eq!(facts[0].replies.len(), 120);
     assert_eq!(facts[0].replies[0].id.as_str(), "r1", "oldest first");
     assert_eq!(facts[0].replies[119].id.as_str(), "r120");
+    assert!(
+        facts[0].replies[2].author_is_bot && !facts[0].replies[3].author_is_bot,
+        "a held reply lost whether its author is a bot"
+    );
     let (count, latest) = fx.cache.thread_totals(&fx.chan).served().expect("served");
     assert_eq!(count, 1);
     assert_eq!(latest, Some(T0 + STEP + 120));

@@ -1576,6 +1576,17 @@ impl StateStore for FakeStore {
         Ok(rows)
     }
 
+    async fn transcript_thread_ids(&self, channel: &ChannelId) -> Result<Vec<String>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        Ok(state
+            .thread_classes
+            .keys()
+            .filter(|(held, _)| held == channel.as_str())
+            .map(|(_, thread)| thread.clone())
+            .collect())
+    }
+
     async fn thread_pins(&self, channel: &ChannelId) -> Result<ThreadPins, StoreError> {
         let mut state = self.lock();
         armed(&mut state)?;

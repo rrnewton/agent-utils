@@ -93,6 +93,7 @@ fn message(id: &str) -> Message {
         spoken_content: String::new(),
         content_html: String::new(),
         noise: false,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),
@@ -143,6 +144,7 @@ fn threaded_message(id: &str) -> Message {
         // `#196 auto-read-noise`: present on one sample and absent on the other, so the
         // generated validators are proven against both.
         noise: true,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),

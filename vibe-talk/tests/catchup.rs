@@ -52,6 +52,7 @@ fn message(seq: i64, thread: Option<(&str, bool)>, noise: bool) -> Message {
         spoken_content: String::new(),
         content_html: String::new(),
         noise,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),
@@ -1835,4 +1836,43 @@ async fn a_followup_find_over_a_long_gap_stays_bounded_and_still_reaches_the_ask
         answer.contains(&format!("m=discord:{WRITE_CHANNEL}:{target_id}")),
         "the answer does not link the asker's message: {answer}"
     );
+}
+
+#[tokio::test]
+async fn a_discuss_tool_calls_a_bridge_warning_read() {
+    // `#3401`: Discuss tools bypass the context builder, so the fetch's own read set has to
+    // carry the warning or read_page and find_message call it unread.
+    let mut warning = message(0, None, false);
+    warning.author = "bridge".to_owned();
+    warning.author_is_bot = true;
+    warning.content = "[agentctl chat bridge] WARNING: _1 of your messages to coord5 has not \
+                       reached it, the oldest sent 5 min ago (20:40 ET, \"message a\"). \
+                       Why: request remains pending. This notice is updated in place in 5 \
+                       min unless they are delivered; `agentctl chat alarm ack` silences it \
+                       until the held messages or the reason change._"
+        .to_owned();
+    let id = warning.id.clone();
+    let backend = backend_with(vec![warning]);
+    let (state, _store, _summarizer, _dir) =
+        cached_state(&testing::config_toml(), backend.clone()).await;
+    fill(&state, TimelineView::Flat, None).await;
+    for (name, arguments) in [
+        ("read_page", json!({ "channel_id": WRITE_CHANNEL })),
+        (
+            "find_message",
+            json!({ "channel_id": WRITE_CHANNEL, "query": "messages to coord5 has not reached" }),
+        ),
+        (
+            "read_message",
+            json!({ "channel_id": WRITE_CHANNEL, "message_id": id.as_str() }),
+        ),
+    ] {
+        let text = vibe_talk::mcp::protocol::execute_discuss_tool(&state, name, &arguments)
+            .await
+            .expect(name);
+        assert!(
+            text.contains(id.as_str()) && text.contains("| read") && !text.contains("| unread"),
+            "{name}: {text}"
+        );
+    }
 }

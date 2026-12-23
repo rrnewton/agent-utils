@@ -520,6 +520,13 @@ pub struct ThreadFactReply {
     pub author: String,
     /// That author's id.
     pub author_id: crate::model::UserId,
+    /// Whether the provider flagged the author as a bot. The summary's unread count judges noise
+    /// from these rows, and a bridge warning needs its author as well as its shape
+    /// (`#3401 bridge-warnings-auto-read`), so the one path that dropped the author now carries
+    /// it — the column was in the file all along.
+    pub author_is_bot: bool,
+    /// Whether the copy holds only a snippet of the text, which the count must not judge whole.
+    pub content_partial: bool,
     /// When it was written, in Unix milliseconds (provider time).
     pub created_ms: i64,
     /// Its raw body. UNTRUSTED.

@@ -56,6 +56,9 @@ pub struct DigestEntry {
     /// holds none, finds a reply by id only within its thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    /// Whether this is a bridge warning, which counts as read (`#3401`). Absent means false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bridge_warning: bool,
 }
 
 /// Condense a message body to at most `max_chars` characters of speakable text.
@@ -101,6 +104,7 @@ pub fn digest_entry(message: &Message, max_chars: usize) -> DigestEntry {
         summary,
         full_length: message.content.chars().count(),
         thread_id: message.reply_thread().map(str::to_owned),
+        bridge_warning: message.bridge_warning,
     }
 }
 
@@ -208,6 +212,7 @@ mod tests {
             spoken_content: String::new(),
             content_html: String::new(),
             noise: false,
+            bridge_warning: false,
             labels: Vec::new(),
             plain_labels: Vec::new(),
             manual_labels: Vec::new(),

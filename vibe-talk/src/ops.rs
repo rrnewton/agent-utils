@@ -1080,6 +1080,9 @@ pub async fn held_message(
         .into_values()
         .collect();
     stamp(state, &mut held);
+    crate::noise::filter_for(state, &channel.id)
+        .await
+        .mark(&mut held);
     Ok(held.pop())
 }
 
@@ -4528,9 +4531,10 @@ pub struct Digest {
 
 /// One speakable line per recent message. Read scope.
 ///
-/// A message the owner's noise rules call read gets no line: a digest is what the agent reads to
+/// A placeholder the owner's noise rules call read gets no line: a digest is what the agent reads to
 /// find out what is there, and nine `Working…` lines out of fifty are exactly the noise the owner
-/// asked to stop hearing. [`Digest::noise`] says how many were left out.
+/// asked to stop hearing. [`Digest::noise`] says how many were left out. A bridge warning keeps
+/// its line (`#3401`): it's useful information the agent may be asked about.
 ///
 /// # Errors
 ///
@@ -4559,7 +4563,7 @@ pub async fn digest(
     };
     let oldest = window.messages.first().map(|m| m.id.clone());
     let (noise, kept): (Vec<Message>, Vec<Message>) =
-        window.messages.into_iter().partition(|m| m.noise);
+        window.messages.into_iter().partition(|m| m.placeholder());
     Ok(Digest {
         channel: window.channel,
         entries: summary::digest(&kept, width),
@@ -5226,20 +5230,24 @@ fn window_activity(
             .first()
             .and_then(message_ms)
             .is_some_and(|ms| ms < since_ms);
-    let newest = messages.iter().rev().find(|m| !m.noise).and_then(|m| {
-        message_ms(m).map(|at_ms| Newest {
-            at_ms,
-            entry: summary::digest_entry(m, DEFAULT_SUMMARY_CHARS),
-        })
-    });
+    let newest = messages
+        .iter()
+        .rev()
+        .find(|m| !m.placeholder())
+        .and_then(|m| {
+            message_ms(m).map(|at_ms| Newest {
+                at_ms,
+                entry: summary::digest_entry(m, DEFAULT_SUMMARY_CHARS),
+            })
+        });
     // A message whose time cannot be read is kept, as a time-range page keeps it: dropping it
     // would make the channel sound quieter than it is.
     let (noise, mut kept): (Vec<Message>, Vec<Message>) = messages
         .into_iter()
         .filter(|m| message_ms(m).is_none_or(|ms| ms >= since_ms))
-        .partition(|m| m.noise);
+        .partition(|m| m.placeholder());
     if unread_only {
-        kept.retain(|m| !read_ids.contains(&m.id));
+        kept.retain(|m| !read_ids.contains(&m.id) && !m.bridge_warning);
     }
     let skip = kept.len().saturating_sub(usize::from(lines));
     let owners = kept
@@ -5255,7 +5263,7 @@ fn window_activity(
         newest,
         read: kept[skip..]
             .iter()
-            .filter(|m| read_ids.contains(&m.id))
+            .filter(|m| read_ids.contains(&m.id) || m.bridge_warning)
             .map(|m| m.id.clone())
             .collect(),
         messages: kept.into_iter().skip(skip).collect(),
@@ -6430,7 +6438,7 @@ pub async fn count_within(
                     }
                     None => false,
                 };
-                let noise = in_span.iter().filter(|m| filter.is_noise(m)).count();
+                let noise = in_span.iter().filter(|m| filter.is_placeholder(m)).count();
                 drop(refresh_behind(state, caller, &channel.id));
                 crate::cache_first::note(crate::cache_first::Source::CacheFirst);
                 return Ok(MessageCount {
@@ -6509,7 +6517,7 @@ pub async fn count_within(
                 .collect(),
         };
         let kept = in_range.len();
-        let placeholders = in_range.iter().filter(|m| filter.is_noise(m)).count();
+        let placeholders = in_range.iter().filter(|m| filter.is_placeholder(m)).count();
         counted += kept - placeholders;
         noise += placeholders;
         oldest_seen = Some(oldest.id.clone());
@@ -6611,7 +6619,11 @@ async fn count_range(
         if let Some(oldest) = read.messages.first() {
             oldest_seen = Some(oldest.id.clone());
         }
-        let placeholders = read.messages.iter().filter(|m| filter.is_noise(m)).count();
+        let placeholders = read
+            .messages
+            .iter()
+            .filter(|m| filter.is_placeholder(m))
+            .count();
         counted += read.messages.len() - placeholders;
         noise += placeholders;
         if read.exhausted {
@@ -6711,9 +6723,11 @@ pub async fn resolve(
     };
     stamp(state, &mut messages);
     // `#196 auto-read-noise`. A placeholder is never the message somebody is describing, and one
-    // that happened to share a word with the description would be a confident wrong answer.
+    // that happened to share a word with the description would be a confident wrong answer. A
+    // bridge warning plainly can be the message described (`#3401`), so it stays searchable.
     let noise = crate::noise::filter_for(state, &info.id).await;
-    messages.retain(|message| !noise.is_noise(message));
+    noise.mark(&mut messages);
+    messages.retain(|message| !message.placeholder());
     let max_alternatives = usize::from(max_alternatives.unwrap_or(3)).min(10);
     let resolution = retrieval::resolve(state.ranker.as_ref(), &messages, query, max_alternatives);
     let searched = messages.len();
@@ -8882,14 +8896,14 @@ pub fn reply_dismissals(
 pub struct CatchupFetch {
     /// The channel read, as configured here.
     pub channel: ChannelInfo,
-    /// The window's messages, oldest first, noise excluded.
+    /// The window's messages, oldest first, placeholders excluded and bridge warnings kept.
     pub messages: Vec<Message>,
-    /// Which of `messages` the owner has read (dismissed, or his own settled read).
+    /// Which of `messages` count as read (dismissed, his own settled read, or a bridge warning).
     pub read: std::collections::HashSet<MessageId>,
     /// Whether a walk bound ([`MAX_RECAP_PAGES`], [`MAX_RECAP_MESSAGES`]) cut the window
     /// short of what was asked for.
     pub truncated: bool,
-    /// Messages the owner's noise rules call read, hidden from `messages` and counted here.
+    /// Placeholders the owner's rules call read, hidden from `messages` and counted here.
     pub noise_hidden: usize,
     /// Whether filling a thread's missing older pages stopped on a refused or
     /// failed timeline read (`#1761`): the window then covers only what is held,
@@ -9082,15 +9096,27 @@ pub async fn catchup_fetch_filled(
     // window oldest-first however the walk was paged, as in `recap`.
     held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     held.dedup_by(|next, kept| next.id == kept.id);
-    let noise_hidden = held.iter().filter(|message| message.noise).count();
-    let mut messages: Vec<Message> = held.into_iter().filter(|message| !message.noise).collect();
+    let noise_hidden = held.iter().filter(|message| message.placeholder()).count();
+    let mut messages: Vec<Message> = held
+        .into_iter()
+        .filter(|message| !message.placeholder())
+        .collect();
     if messages.len() > target {
         messages = messages.split_off(messages.len() - target);
     }
-    let read = dismissed_within(state, caller, &channel.id, &messages)
-        .await?
-        .into_iter()
-        .collect();
+    let mut read: std::collections::HashSet<MessageId> =
+        dismissed_within(state, caller, &channel.id, &messages)
+            .await?
+            .into_iter()
+            .collect();
+    // `#3401`: the fetch's own read set carries warnings, so Discuss tools and the
+    // staleness count agree with the context builder rather than each deciding again.
+    read.extend(
+        messages
+            .iter()
+            .filter(|message| message.bridge_warning)
+            .map(|message| message.id.clone()),
+    );
     Ok(CatchupFetch {
         channel,
         messages,
@@ -9506,8 +9532,11 @@ async fn recap_visible(
 > {
     held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     held.dedup_by(|next, kept| next.id == kept.id);
-    let noise = held.iter().filter(|message| message.noise).count();
-    let visible: Vec<Message> = held.into_iter().filter(|message| !message.noise).collect();
+    let noise = held.iter().filter(|message| message.placeholder()).count();
+    let visible: Vec<Message> = held
+        .into_iter()
+        .filter(|message| !message.placeholder())
+        .collect();
     let own = crate::own_read::settle(state, caller, &channel.id, &visible).await;
     let mut dismissed: std::collections::HashSet<MessageId> =
         match state.store.dismissals(&channel.id).await {
@@ -9537,7 +9566,7 @@ fn thread_context_from(
 ) -> crate::recap::ThreadContext {
     all.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     all.dedup_by(|next, kept| next.id == kept.id);
-    all.retain(|message| !message.noise);
+    all.retain(|message| !message.placeholder());
     // Only a walk that reached the thread's start may call its oldest message the root.
     let Some(root) = all.first().cloned().filter(|_| !walk_truncated) else {
         return crate::recap::ThreadContext {
@@ -10285,7 +10314,7 @@ fn assemble_recap(
     }
     let done = visible
         .iter()
-        .filter(|message| dismissed.contains(&message.id))
+        .filter(|message| dismissed.contains(&message.id) || message.bridge_warning)
         .count();
     let counts = crate::recap::RecapCounts {
         done,
@@ -11904,7 +11933,15 @@ fn apply_thread_fact(
                 .filter(|reply| {
                     !marks.contains(reply.id.as_str())
                         && !reply.content.trim().is_empty()
-                        && !noise.is_noise_parts(&reply.id, &reply.content)
+                        && !noise.is_noise_parts(&crate::noise::Parts {
+                            id: &reply.id,
+                            author_id: &reply.author_id,
+                            author_is_bot: reply.author_is_bot,
+                            thread_id: Some(&fact.thread_id),
+                            transcript: summary.class.is_some(),
+                            partial: reply.content_partial,
+                            content: &reply.content,
+                        })
                 })
                 .count() as u64,
         );
@@ -12530,6 +12567,8 @@ mod tests {
                 id: crate::model::MessageId(format!("r{i}")),
                 author: format!("author-{}", i % 10),
                 author_id: crate::model::UserId(format!("U-{}", i % 10)),
+                author_is_bot: false,
+                content_partial: false,
                 created_ms: 1_790_812_800_000 + i * 1000,
                 content: if i == 120 {
                     "latest words here".to_owned()
@@ -12599,6 +12638,8 @@ mod tests {
                     id: crate::model::MessageId("r1".to_owned()),
                     author: "ada".to_owned(),
                     author_id: crate::model::UserId("U-ada".to_owned()),
+                    author_is_bot: false,
+                    content_partial: false,
                     created_ms: 1_790_812_800_000,
                     content: "first".to_owned(),
                 },
@@ -12606,6 +12647,8 @@ mod tests {
                     id: crate::model::MessageId("r2".to_owned()),
                     author: "grace".to_owned(),
                     author_id: crate::model::UserId("U-grace".to_owned()),
+                    author_is_bot: false,
+                    content_partial: false,
                     created_ms: 1_790_812_900_000,
                     content: "latest reply words".to_owned(),
                 },
@@ -12630,6 +12673,117 @@ mod tests {
     }
 
     #[test]
+    fn a_bridge_warning_among_held_replies_is_not_unread_and_a_reply_under_one_is() {
+        // `#3401 bridge-warnings-auto-read`: this is the one counting path that used to drop the
+        // author, so it gets its own case. The card judges a held reply on the evidence the
+        // thread itself uses, which is why the same warning quoted by a person still counts.
+        let warning = "[agentctl chat bridge] WARNING: _coordinator wrote a reply to your \
+                       message (reply ID 001) 7 min ago, but the bridge did not capture it, \
+                       so it was not posted. coordinator has been asked to send it again._";
+        let reply = |id: &str, author: &str, bot: bool, at: i64, content: &str| {
+            crate::cache::ThreadFactReply {
+                id: crate::model::MessageId(id.to_owned()),
+                author: author.to_owned(),
+                author_id: crate::model::UserId(format!("U-{author}")),
+                author_is_bot: bot,
+                content_partial: false,
+                created_ms: at,
+                content: content.to_owned(),
+            }
+        };
+        let mut summary = summary("t", "2026-10-01T00:00:00Z", 3);
+        let fact = crate::cache::ThreadFact {
+            thread_id: "t".to_owned(),
+            replies: vec![
+                reply("r1", "bridge", true, 1_790_812_800_000, warning),
+                reply("r2", "ada", false, 1_790_812_900_000, warning),
+                reply(
+                    "r3",
+                    "bridge",
+                    true,
+                    1_790_813_000_000,
+                    "[coordinator] [agentctl chat bridge] WARNING: missed when printed, \
+                     posted from the transcript 3 min later\nthe gate is green",
+                ),
+            ],
+        };
+        let noise = crate::noise::NoiseFilter::new::<&str>(&[], &[])
+            .with_bridge_authors(&["U-bridge"], false);
+        apply_thread_fact(
+            &mut summary,
+            &fact,
+            Some(&std::collections::HashSet::new()),
+            &noise,
+        );
+        assert_eq!(
+            summary.unread_count,
+            Some(2),
+            "the quotation and the real reply count; the bridge's warning doesn't"
+        );
+        assert!(summary.unread_exact);
+    }
+
+    #[test]
+    fn a_warning_root_stays_its_threads_root_in_a_recap() {
+        // `#3401`: dropping noise first presented the first reply as the root of a held-alarm
+        // thread. A placeholder still goes; a warning is the thread's opening.
+        let held = |id: &str, at: i64, content: &str, warning: bool| {
+            let mut message = crate::cache::fixtures::message(id, "bridge", content, at);
+            message.noise = warning;
+            message.bridge_warning = warning;
+            message
+        };
+        let context = thread_context_from(
+            vec![
+                held(
+                    "1",
+                    1_798_000_000_000,
+                    "[agentctl chat bridge] WARNING: held",
+                    true,
+                ),
+                held("2", 1_798_000_060_000, "the first reply", false),
+            ],
+            i64::MAX,
+            false,
+        );
+        assert_eq!(context.root.expect("root").id.as_str(), "1");
+        assert_eq!(context.opening.len(), 1);
+        // The counts use the same predicate as the DONE tag, or a warning-only window renders
+        // DONE 0 over a DONE line.
+        let recap = assemble_recap(
+            crate::model::ChannelInfo {
+                id: crate::model::ChannelId("111".to_owned()),
+                label: "team".to_owned(),
+                writable: true,
+                alias: None,
+                added: false,
+                provider: None,
+                write_source: None,
+            },
+            0,
+            i64::MAX,
+            vec![held(
+                "1",
+                1_798_000_000_000,
+                "[agentctl chat bridge] WARNING: held",
+                true,
+            )],
+            std::collections::HashSet::new(),
+            None,
+            0,
+            false,
+            false,
+            None,
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            (recap.counts.done, recap.counts.unread, recap.counts.noise),
+            (1, 0, 0)
+        );
+    }
+
+    #[test]
     fn thread_facts_are_a_floor_when_not_every_reply_is_held() {
         // Held 2 of an exact 5: the count is real but not whole, so it is not exact.
         let mut summary = summary("t", "2026-10-01T00:00:00Z", 5);
@@ -12639,6 +12793,8 @@ mod tests {
                 id: crate::model::MessageId("r1".to_owned()),
                 author: "ada".to_owned(),
                 author_id: crate::model::UserId("U-ada".to_owned()),
+                author_is_bot: false,
+                content_partial: false,
                 created_ms: 1_790_812_800_000,
                 content: "hi".to_owned(),
             }],
