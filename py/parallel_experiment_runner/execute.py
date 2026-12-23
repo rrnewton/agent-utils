@@ -105,14 +105,30 @@ def _contained_reexec_argv(
 
 
 def resolve_cgroup_manager(allow_failure: bool) -> tuple[CgroupManager | None, int]:
+    """Establish containment, printing the refusal the way this tool always has."""
+    manager, code, error = _resolve_cgroup_manager(allow_failure)
+    if error is not None:
+        print(f"{PROG}: {error}", file=sys.stderr)
+    return manager, code
+
+
+def _resolve_cgroup_manager(
+    allow_failure: bool,
+) -> tuple[CgroupManager | None, int, str | None]:
     """Establish the two-level cgroup-v2 RESOURCE CONTAINMENT for a sweep (mirrors ``dagrun``'s
     CLI bring-up).
 
+    The refusal comes back as a message rather than going straight to stderr,
+    because the CLI owes a ``--json`` caller the same words in a document and
+    can't recover them from a stream somebody else printed to. Progress and
+    warnings still print here, where they happen.
+
     This is a resource box, not a security sandbox: it defends against a BUG in our own code
     (leak memory, run forever, fork bomb) via cgroup CPU-time / memory / PID caps, and does NOT
-    reach for seccomp or user-namespace isolation. Returns ``(manager, 0)`` when containment is
-    active, ``(None, 0)`` for an intentional UNCONTAINED run (``allow_failure``), or ``(None, 3)``
-    when containment is REQUIRED but unavailable and the caller must exit 3. Containment is ON BY
+    reach for seccomp or user-namespace isolation. Returns ``(manager, 0, None)`` when
+    containment is active, ``(None, 0, None)`` for an intentional UNCONTAINED run
+    (``allow_failure``), or ``(None, 3, message)`` when containment is REQUIRED but
+    unavailable and the caller must exit 3. Containment is ON BY
     DEFAULT: an uncontained sweep is the very failure mode this tool exists to prevent, so it
     happens only with an explicit opt-out.
     """
@@ -130,20 +146,18 @@ def resolve_cgroup_manager(allow_failure: bool) -> tuple[CgroupManager | None, i
                 "CPU-time/memory/PID caps + setsid-proof teardown).",
                 file=sys.stderr,
             )
-            return manager, 0
+            return manager, 0, None
         if allow_failure:
             print(
                 f"{PROG}: warning: inside a scope but per-worker cgroup setup failed; running "
                 "best-effort UNCONTAINED (--allow-cgroup-failure).",
                 file=sys.stderr,
             )
-            return None, 0
-        print(
-            f"{PROG}: ERROR: inside a managed scope but per-worker cgroups could not be set up; "
-            "re-run with --allow-cgroup-failure to run UNCONTAINED.",
-            file=sys.stderr,
+            return None, 0, None
+        return None, 3, (
+            "ERROR: inside a managed scope but per-worker cgroups could not be set up; "
+            "re-run with --allow-cgroup-failure to run UNCONTAINED."
         )
-        return None, 3
     # OUTER process (not yet in a scope): re-exec into a fresh transient scope. We do NOT try to
     # "reap abandoned prior-run scopes" here — reproduction (a consuming repository's CI, five
     # abandonment scenarios) showed abandonment strands NOTHING: a SIGKILLed launcher's direct
@@ -160,7 +174,7 @@ def resolve_cgroup_manager(allow_failure: bool) -> tuple[CgroupManager | None, i
             "running UNCONTAINED (process-group teardown only, no per-worker caps).",
             file=sys.stderr,
         )
-        return None, 0
+        return None, 0, None
     argv = _contained_reexec_argv(sys.argv[1:])
     reexeced_or_skipped = cg.reexec_in_scope(argv, memory_max=None, naming=naming)
     detail = (
@@ -168,13 +182,11 @@ def resolve_cgroup_manager(allow_failure: bool) -> tuple[CgroupManager | None, i
         if reexeced_or_skipped
         else "cgroup-v2 + a working systemd --user scope are unavailable"
     )
-    print(
-        f"{PROG}: ERROR: resource containment could not be established: {detail}. Containing every "
+    return None, 3, (
+        f"ERROR: resource containment could not be established: {detail}. Containing every "
         "worker is this tool's primary purpose; re-run with --allow-cgroup-failure to run "
-        "UNCONTAINED.",
-        file=sys.stderr,
+        "UNCONTAINED."
     )
-    return None, 3
 
 
 def _row_float(row: Mapping[str, object], key: str) -> float | None:

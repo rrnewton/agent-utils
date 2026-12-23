@@ -214,7 +214,58 @@ Run `parallel-experiment-runner run --help` for the full list. The important one
 | `--detached-resource-report` | per-seed report path containing `{seed}` for a child outside the worker cgroup |
 | `--detached-unit-prefix` | ownership prefix required before a reported unit may be cleaned up |
 | `--work-dir` / `--log-dir` / `--profile-store` | where logs + samples live |
-| `--format` | `human` (default) or `json` |
+| `--json` | one JSON document on stdout and nothing else there (see below) |
+
+## JSON, refusals and exit status
+
+`--json` stands before or after `run` or `plan-round`, and stdout then carries one document
+and nothing else. Progress, containment notices and the scheduler's status lines go to stderr
+in that mode, since a sweep that printed its summary in front of the document wasn't machine
+readable at all. Text mode hasn't moved: every line still lands where it landed before.
+`--format json` remains a hidden alias for scripts that carry it, and the sweep keeps its exact
+keys, with no wrapper or schema field added. A plan prints
+`parallel-experiment-runner-plan-round/v1`, naming the resolved width, the limiting dimension,
+the slot counts and the first round's seeds and steps. It doesn't name each worker's command or
+environment, because the text drawing never showed those and a format flag shouldn't widen what
+a plan gives away.
+
+A refusal answers `parallel-experiment-runner-error/v1` on stdout, with the command, the message
+and the exit code, while the words still go to stderr. That covers the parser's own usage errors,
+a spec or line the runner won't accept, and containment that couldn't be established. Only the
+exact `--json` or `--format json` before the workload earns a document, since everything after
+`--` is the workload's own argv. The guides are text, so `--json quickstart` refuses, and
+`--help` and `--version` stay text beside the flag. An unexpected failure gets no document,
+because dressing a traceback up as a refusal would claim more than the runner knows.
+
+| exit | meaning |
+| --- | --- |
+| 0 | a plan, a box too small for one worker included, or a sweep with no breach |
+| 1 | a worker breached a cap; the sweep is still the report |
+| 2 | a line or spec the runner refuses, before anything is boxed |
+| 3 | containment was required and couldn't be established |
+
+The line is judged before containment starts, which matters most for the caps. A size that
+doesn't parse refuses by name (`--memory`, `--disk`, the `--slice-*` sizes and
+`--memory-reserve`), because it used to read exactly like an omitted cap, so `--memory bogus`
+ran every worker with no memory cap and said nothing. A spec file's caps refuse the same way,
+by field name, because that's the same failure through the other door: `worker_limits` carries
+plain numbers, so `"memory_bytes": "4G"` copied across from the flag, a number you merely
+quoted, a boolean, a fraction, an envelope that isn't a mapping and a field name outside the
+six the model has all refuse rather than dropping the cap they meant to set. An integral float
+such as `4e9` passes, while an omitted limit and an explicit `null` both stay unset. A hit regex
+compiles up front too, instead of after a round of workers has run, `--max-concurrency` takes at
+least 1, a lane the model refuses answers exit 2 rather than a traceback, a malformed YAML spec
+refuses like a malformed JSON one, and a detached report path that's already there, or that two
+seeds would share, refuses before boxing instead of inside the first round. `--spec` beside a
+workload after `--` refuses as well, since the file already names the command and running its
+command while dropping yours would sweep something nobody asked for, and an empty `--spec ''`
+names no file. The spec still overrides inline flags, as its help says.
+
+There's no `adv` tier here, because two working commands don't hide the daily one, and there's
+no project to discover: `--spec` always spells the file out, and `--work-dir` says where logs
+and samples live. `plan-round` is the dry run, so `run` needs no `--dry-run` of its own. It uses
+the declared per-worker caps, though, so it can't promise the widths a calibration ramp will
+measure.
 
 ## Detached child resource reports
 

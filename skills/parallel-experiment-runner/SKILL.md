@@ -28,7 +28,7 @@ The CLI is the source of truth for usage — do not rely on this file for detail
 
 - `parallel-experiment-runner quickstart` — self-contained getting-started tour.
 - `parallel-experiment-runner --help` — commands and flags.
-- `parallel-experiment-runner --userguide` — the full user guide (complete reference).
+- `parallel-experiment-runner userguide` — the full user guide (complete reference).
 
 Canonical commands:
 
@@ -41,3 +41,5 @@ Key rules: `--cpu-timeout` is a CPU-SECOND budget (omit = UNSET; never derive it
 at ~3× the CPU budget, not a hardcoded default. Give at least one `--identity K=V` for reusable
 cost estimates (no identity ⇒ ephemeral, not persisted). Containment is on by default; the run
 refuses (exit 3) rather than run uncontained unless `--allow-cgroup-failure` is given.
+
+`--json` stands before or after `run` or `plan-round` and puts one document on stdout alone, with progress on stderr and a refusal answered in the same form; everything after `--` belongs to the workload. A cap that doesn't parse refuses at exit 2 before anything is boxed, from a flag or a spec file alike (a spec carries plain numbers, so `"memory_bytes": "4G"` refuses), so never treat a size typo as an omitted cap.

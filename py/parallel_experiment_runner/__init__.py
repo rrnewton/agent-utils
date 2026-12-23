@@ -47,6 +47,6 @@ The programmatic entry point is :func:`execute.run_sweep`; the CLI is :func:`cli
 
 from __future__ import annotations
 
-__version__: str = "0.3.2"
+__version__: str = "0.4.0"
 
 __all__ = ["__version__"]
