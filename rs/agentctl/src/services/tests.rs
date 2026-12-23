@@ -2736,30 +2736,40 @@ fn the_bridge_must_run_with_the_snapshots_plugin_home() {
     );
 }
 
+/// Every Git command a fixture runs, with auto-maintenance off. A
+/// commit otherwise detaches `git maintenance run --auto`, and that
+/// child's `maintenance.lock` can outlive the fixture that made the
+/// repository: the status case then finds the lock standing in its
+/// first inventory and gone from its second, and it blames status
+/// for a write the fixture's own Git made. `gc.auto=0` doesn't stop
+/// the modern spelling on its own, so both settings ride here.
+fn fixture_git(checkout: &Path, args: &[&str], email: &str, name: &str) -> String {
+    let output = std::process::Command::new("git")
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+        .arg("-C")
+        .arg(checkout)
+        .args(args)
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "user.email")
+        .env("GIT_CONFIG_VALUE_0", email)
+        .env("GIT_CONFIG_KEY_1", "user.name")
+        .env("GIT_CONFIG_VALUE_1", name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?}: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
 /// A real checkout with two commits: OLD, then NEW touching the crate.
 fn turnover_checkout(base: &Path) -> (PathBuf, String, String) {
     let checkout = base.join("checkout");
     fs::create_dir_all(checkout.join("rs/agentctl")).unwrap();
-    let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&checkout)
-            .args(args)
-            .env("GIT_CONFIG_COUNT", "2")
-            .env("GIT_CONFIG_KEY_0", "user.email")
-            .env("GIT_CONFIG_VALUE_0", "turnover@test")
-            .env("GIT_CONFIG_KEY_1", "user.name")
-            .env("GIT_CONFIG_VALUE_1", "turnover")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {:?}: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
-    };
+    let git = |args: &[&str]| fixture_git(&checkout, args, "turnover@test", "turnover");
     git(&["init", "--quiet"]);
     fs::write(checkout.join("rs/agentctl/code.rs"), "old\n").unwrap();
     fs::write(checkout.join("README.md"), "one\n").unwrap();
@@ -6076,24 +6086,7 @@ fn refresh_defers_a_service_whose_turn_falls_inside_the_window() {
 // and another host's units all stay outside it.
 
 fn team_git(checkout: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(checkout)
-        .args(args)
-        .env("GIT_CONFIG_COUNT", "2")
-        .env("GIT_CONFIG_KEY_0", "user.email")
-        .env("GIT_CONFIG_VALUE_0", "team-pin@test")
-        .env("GIT_CONFIG_KEY_1", "user.name")
-        .env("GIT_CONFIG_VALUE_1", "team-pin")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {:?}: {}",
-        args,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    fixture_git(checkout, args, "team-pin@test", "team-pin")
 }
 
 /// A harness repository whose committed tree pins `commit` at
@@ -8007,6 +8000,20 @@ fn a_needs_reload_or_busy_headless_skip_holds_current() {
         "what moved is named: {}",
         report.text
     );
+}
+
+#[test]
+fn fixture_git_starts_no_auto_maintenance() {
+    // A commit would otherwise detach `git maintenance run --auto`,
+    // whose lock can still be standing when the status case below
+    // inventories the tree and gone by the time it looks again.
+    let temporary = temporary("fixture-git");
+    team_git(&temporary.0, &["init", "--quiet"]);
+    assert_eq!(
+        team_git(&temporary.0, &["config", "--get", "maintenance.auto"]),
+        "false"
+    );
+    assert_eq!(team_git(&temporary.0, &["config", "--get", "gc.auto"]), "0");
 }
 
 #[test]

@@ -2155,7 +2155,10 @@ mod tests {
         )
         .unwrap();
         let git = |args: &[&str]| {
+            // Auto-maintenance off, as in the services fixtures: a
+            // detached child's lock shouldn't outlive this fixture.
             let output = std::process::Command::new("git")
+                .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
                 .arg("-C")
                 .arg(&source)
                 .args(args)
