@@ -1623,8 +1623,8 @@ def selection_for(
                 continue
             if path_separate:
                 # Classified to a separate suite with no component lane of its
-                # own (the frozen planner Python edition): no DAG node runs
-                # it, so it owes only the always-on hygiene group.
+                # own: no DAG node runs it, so it owes only the always-on
+                # hygiene group.
                 continue
             # Fail safe. A path nobody has classified is a path nobody has reasoned about.
             for group in sorted(ALL_GROUPS):
@@ -3933,9 +3933,25 @@ def self_test() -> int:
     )
     expect(
         ["py/tests/test_planner_cli.py"],
-        set(),
-        "a frozen planner separate test is classified to its frozen suite and selects no running lane",
+        {PYTHON},
+        "an archived but still executed Python planner test selects its component lane and the merge queue behind it",
+        {"planner", "merge-queue"},
     )
+    # No live suite is frozen, so that selection gets a synthetic manifest
+    # rather than losing its test along with its example.
+    frozen_manifest = Manifest(
+        manifest.components,
+        {**manifest.separate_test_files, "py/tests/test_frozen_example.py": "frozen-example"},
+    )
+    frozen_groups, _, frozen_components, _ = selection_for(
+        ["py/tests/test_frozen_example.py"], manifest=frozen_manifest
+    )
+    if set(frozen_groups) != set(ALWAYS) or frozen_components:
+        failures.append(
+            "a frozen separate test is classified to its frozen suite and selects "
+            f"no running lane; got groups={sorted(frozen_groups)} "
+            f"components={sorted(frozen_components)}"
+        )
     expect(["scripts/something_new.py"], set(ALL_GROUPS), "an unclassified script must select EVERYTHING")
     expect(["brand_new_toplevel/x"], set(ALL_GROUPS), "an unclassified top level must select EVERYTHING")
     expect(["AGENTS.md.generated"], set(ALL_GROUPS), "an exact-file exemption must not bleed into a prefix")

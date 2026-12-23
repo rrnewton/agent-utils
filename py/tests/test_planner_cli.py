@@ -736,6 +736,7 @@ def test_empty_values_split_by_flag_kind_beside_help(
         ("graph", "--format"),
         ("plan", "--format"),
         ("clusters", "--format"),
+        ("status", "--format"),
         ("plan", "--conflict-detector"),
         ("plan", "--priority-source"),
     )
@@ -761,6 +762,7 @@ def test_empty_values_split_by_flag_kind_beside_help(
         "--landing-context",
         "--flaky-signatures",
         "--priority-cmd",
+        "--priority-label-pattern",
         "--archive-dir",
     ):
         for tail in ([flag, ""], [f"{flag}="]):

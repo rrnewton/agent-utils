@@ -355,6 +355,7 @@ fn empty_values_refuse_beside_help_except_for_gh_cmd_alone() {
         (&["graph"], "--format"),
         (&["plan"], "--format"),
         (&["clusters"], "--format"),
+        (&["status"], "--format"),
         (&["plan"], "--conflict-detector"),
         (&["plan"], "--priority-source"),
         (&["plan"], "--repo"),
@@ -369,6 +370,7 @@ fn empty_values_refuse_beside_help_except_for_gh_cmd_alone() {
         (&["plan"], "--landing-context"),
         (&["plan"], "--flaky-signatures"),
         (&["plan"], "--priority-cmd"),
+        (&["plan"], "--priority-label-pattern"),
         (&["plan"], "--archive-dir"),
     ];
     for (command, flag) in named {

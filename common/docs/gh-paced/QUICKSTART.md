@@ -70,12 +70,12 @@ budget is used up, printing a loud warning line on stderr. It also:
   and an indented code block pay the furniture price, as `Log: {"a":1,} was
   in the middle.` does on the api routes, where an assignment introduces the
   container; the same `Log:` body runs as an issue, and a fenced one runs
-  everywhere. A number outside the finite range refuses alone, in an
-  opening or mismatched container (`[{] 1e999]`, apostrophes and addresses
-  beside it included) or bracketed in a JSON string, where a sentence, a
-  fence, an example under a heading or `{"a":"1e999"}` mentioning one
-  doesn't; marked wide text decodes whole, while unmarked bytes keep their
-  pattern, with a route on it —
+  everywhere. A number outside the finite range refuses alone, in an opening
+  or mismatched container (`[{] 1e999]`, ranges, money, elisions, apostrophes
+  and addresses beside it included) or bracketed in a JSON string, where a
+  sentence, a fence, an example under a heading or `{"a":"1e999"}` mentioning
+  one doesn't; marked wide text decodes whole, while unmarked bytes are wide
+  when at least half their units carry the pattern —
   whether they come from an argument, a file, stdin, one of gh's ordinary
   aliases (which gh-paced expands itself, so gh never sees the alias name, as
   long as gh's `config.yml` is not rewritten while the call runs; a shell
@@ -219,8 +219,9 @@ the line at exit 2 instead of printing help, and an unknown flag, an extra word
 and a value its type or choices refuse answer the same way in either order. The
 shapes still differ, in both directions. An explicitly empty typed flag exits 2
 beside help in both editions and spellings, while string flags split:
-`--gh-cmd ""` prints help in both, and `--repo ""`, `--net-wrapper ""` and
-`--gate-check ""` print help in Python and exit 2 in Rust. Rust's flat parser
+`--gh-cmd ""` prints help in both, and `--repo ""`, `--net-wrapper ""`,
+`--gate-check ""` and `--priority-label-pattern ""` print help in Python and
+exit 2 in Rust. Rust's flat parser
 takes every flag anywhere, so `status --help --batch`,
 `graph --help --warn-threshold 3`, `--help=foo` and `--batch=foo` print help
 there and exit 2 in Python, while `-hh` goes the other way and Python's
@@ -242,14 +243,31 @@ either order and edition, Python's spelling having flipped from help, while
 `--userguide` against help doesn't settle alike — Python's help wins, Rust's
 guide wins, and `--userguide --bogus` exits 2 in both. Rust always prints the
 same general help where Python's is per-subcommand, and the version line means
-ordinary help moved across the release in Rust's every help and Python's
-top-level one, although Python's five subcommand helps were byte-identical.
-Shipped tests pin that parser table in both editions now, the
-flags the table leaves to its rule included, with a recorder showing what a
-live plan actually sent where a flag-shaped word is a value. Rust's own
-behaviour didn't move apart from that version string and its embedded guide. Its `--net-wrapper`
-in both editions stands in front of live calls and the priority command but never
-local git, and Python wrkviz's `GhApiTransport(gh=...)` resolves a bare first word at
+ordinary help isn't byte-stable across a release: in the comparison that
+caught this, Python's top-level help differed in exactly that one line, at a
+width the guide states exactly, and its five subcommand helps were
+byte-identical.
+Shipped tests pin that parser table in both editions now,
+`--priority-label-pattern` and `status --format` in both spellings and the
+flags the table leaves to its rule included, with no other value flag outside
+the lists and a recorder showing what a live plan actually sent where a
+flag-shaped word is a value. The planner's Python suite runs in the graph now,
+as `python.planner.test` beside tick-hub's node: the edition stays archived,
+but a gate runs its 157 tests, where the farm used to build and package that
+planner while running none of them. Rust's own behaviour didn't move apart
+from that version string, its embedded guide and those tests. Its
+`--net-wrapper` in both editions stands in front of live calls and the
+priority command but never local git, and the wrapper's own arguments stay
+verbatim after the value is split into words. The splitting itself isn't the
+same in the two editions, and the parser table doesn't cover it: Rust's
+`shell_words` treats `#` as a comment and keeps a trailing backslash behind a
+word, where Python's `shlex` keeps the `#` words and refuses the escape, and a
+carriage return separates words only in Python. `# only` is the sharpest case,
+since Rust reads no wrapper at all and runs the plan while Python tries to
+spawn `#` and fails at exit 2; quotes, escapes, empty words, unicode and
+newlines inside quotes arrive as the same argv in both, an unclosed quote
+refuses at exit 2 in both, and whitespace alone means no wrapper in both.
+Beside that, Python wrkviz's `GhApiTransport(gh=...)` resolves a bare first word at
 construction, an empty command raising there, then judges its `GhCommand` again at
 the spawn, as every Python *GitHub* transport does — dagrun's artifacts backend and
 the planner's host beside it — since a cleared `argv` list used to run a planted
@@ -282,7 +300,8 @@ bare-git limit is retired. A relative entry is anchored to the parent's
 directory without resolving symlinks or folding `..`, which is what lets
 `codex`, `git`, `hg` and `zstd` symlinked to one dispatching shim run under
 their own names in Python's generic seats. As spelled carries pathlib's
-small print, though: a leading `./` and duplicate slashes drop, and the
+small print, though: pathlib drops any `.` component and collapses repeated
+slashes apart from exactly two at the front of an absolute entry, and the
 parent's directory is the kernel's physical one, so a process that arrived
 through a symlinked directory anchors to the target, while `..` really is
 kept for the kernel to walk. Shipped tests pin a symlink loop yielding in
@@ -303,10 +322,11 @@ zstd decoder and the model backends, whose defaults are bare `codex`, `claude` a
 `webbrowser` picks it from `$BROWSER` or its own search. Rust wrkviz didn't move
 with it: its stamp is compiled in, but it still spawns bare `zstd`, `xdg-open` and
 `kill`, runs its backends and `git init` as spelled, and finds hg or sl with a
-`which` that reads an empty entry as the working directory. Nothing else about
-Rust wrkviz moved, apart from the version string and the embedded guide it
-prints, and Rust dagrun and the Rust planner didn't move apart from theirs
-either. Python dagrun's git
+`which` that reads an empty entry as the working directory. Dagrun and wrkviz
+didn't move this round at all — no code, guide or test of theirs was touched,
+only a changelog correction each — and the Rust planner's production didn't
+move apart from its version string and embedded guide, its parser tests beside
+them. Python dagrun's git
 stamps resolve the same way its git backend does, its perf-row `_git_sha` included,
 while Rust dagrun's version stamps are compiled in and its perf-row `git_sha()`
 still spawns bare `"git"`. Dagrun outside sync and those stamps still spawns bare
@@ -402,8 +422,15 @@ reach well past plugins and hooks now: a directory of scripts, binaries,
 runtimes, compilers, packages, vendors, code, tools or trust anchors goes in
 either number, as a directory or a home, with interpreters, executables,
 handlers, loaders, gems, wheels, drivers, providers, backends, engines,
-kernels, notebooks, transpilers, linkers and assemblers beside them, while
-transcripts and manuscripts aren't scripts. That's beside preload
+kernels, notebooks, transpilers, linkers and assemblers beside them, and apps,
+programs, software, services, installs, venvs, classes, jars, functions,
+macros, keys, secrets and credentials joined them in either number too. An
+indexed directory or home counts (`GEMS_DIR2`, `TOOL_HOME2`), as bare `TOOLS`,
+`GEMS` and `CODE` and the `_TOOLS`, `_CODE` and `_GEMS` endings do, while
+transcripts and manuscripts aren't scripts and a short glued owner still
+answers whole or not at all, so `ACMEBIN_DIR` and its kin stay. It remains
+the named families plus the shapes, honestly, rather than every stack anybody
+might install, beside preload
 and startup shapes, `SHELL`, the whole
 `LD_`/`DYLD_` loader family and the
 shell startup files; `GH_DEBUG` and the browser and pager programs go too. A prepared
@@ -454,8 +481,9 @@ prefix, with only the benign side spelled out as whole ordinary words.
 `api2`) therefore refuse, while `identity_provider_url`,
 `access_control_list`, `concert_hall` and `vaulting` run, as indexed benign
 names do in every route — `vault2_name`, `api2_url`, `code_signing_name`,
-`signing2_name` and `acmevault2_name` — where `vault2_hex` and
-`code_signing_hex` still refuse. The price is that
+`signing2_name`, `acmevault2_name`, `session2_count`, `secret2_name` and
+`auth2_status` among them, with `signingDepartment` beside them — where
+`vault2_hex` and `code_signing_hex` still refuse. The price is that
 `code_signing2` refuses with the rest, although `code_signing` itself runs. A
 benign modifier names its word rather than the
 material behind it, so it doesn't keep its word benign with material behind it
@@ -465,9 +493,10 @@ benign lists are the only escape, so `hash_key`, `config_key`, `calling_code: 44
 fourteen stems and thirty-eight metadata words run. That metadata now covers
 `oauth`, `jwt`, `signature`, providers, rates and `sessions_per_day`-shaped units,
 so `oauth_provider` and `sessions_per_day` run beside `apikey_name` and
-`credential_id`. That's not a promise that no unenumerated variant exists, since
-the stems and owners are still a vocabulary and raw fullwidth keys and a literal
-`\u0074oken=` in plain text run; what closes is the unknown modifier, material
+`credential_id`. That's not a promise that no unenumerated variant exists,
+since the stems and owners are still a vocabulary, raw fullwidth keys run, and
+a literal `\u0074oken:` travels in a field file and stays in a searched audit;
+what closes is the unknown modifier, material
 tail, glued tail and glued prefix or index around a known word. An unlisted
 benign compound beside one — `promo_code`, `login_redirect_url`, `key_text` —
 refuses as the price, and whole ordinary words means the reader's list rather
@@ -478,16 +507,36 @@ for the credential scan, the override scan and the scrubber alike, taking spaces
 quotes off first, because the quote in `"token": "…"` and the space in `token = "…"` used
 to empty the key. What stands in a field value then decides the reading rather than whether
 it holds whitespace. JSON keeps every duplicate key, so `{"token":"…","token":""}` doesn't
-read as a body with no token, while a typed `false` or `null` and `{"token":false}` carry no
-material and run and a number can be a PIN, while a raw `-f token=expired` still
-refuses by name. Bytes that read as a loose JSON document and don't parse — depth,
+read as a body with no token, while a typed `false` or `null` and
+`{"token":false}` carry no material and run and a number can be a PIN, while a
+raw `-f token=expired` still refuses by name. A container holding nothing
+material is empty in the spellings strict JSON wouldn't read too — `[null,]`,
+`{x:false}`, `{x=null}` and `['expired',]` run — and at any depth, since one
+forward pass with an explicit stack settles it where its material token stands
+rather than recursing level by level or hiding behind a depth bound. `{x}` and
+`[x: null]` stay material, as a number, a mismatched close or any other token
+does wherever it stands, and a container the empty reading didn't excuse is
+material: `token=(null]` refuses on the api routes where it ran, `[null
+/*x*/,null]` refuses everywhere where a field file already did, and a
+reference is asked first, so `{{ env.TOKEN }}` still runs. A target's bound
+still governs its own route there, so material past 1,024 bytes in an endpoint
+keeps the price named below. Bytes that read as a loose JSON document and don't parse — depth,
 NDJSON, JSON5 comments and unquoted keys, UTF-16 or UTF-32 in either endianness,
 a mark, a number outside the finite `f64` range — refuse as uninspectable, clean
-contents included. `#`, `;`, `--` and `<!-- -->` comments count in front of a
-document beside `//` and `/* */`, although a comment alone doesn't turn a
-plain container into one, so `# Title` with `[1]` behind it runs without a
-blank line, and a `#` line with a blank line behind it is a heading, so clean
-JSON under one runs beside it. An integer the parser
+contents included. The markers in front of a document and between documents
+are the whole list — `//`, `#`, `;`, `%`, `--` tight or document-marked, and
+the `/* */`, `<!-- -->` and `(* *)` blocks — while inside a container only
+`//` and `/* */` comment. A carriage return ends a line comment in every
+marker the way a newline does, CRLF counts once and two carriage returns are a
+blank line, and furniture or a second document behind any of them keep
+refusing. A comment alone doesn't turn a plain container into a document all
+the same, so `# Title` with `[1]` behind it runs without a blank line. Only
+`#` and an HTML comment keep the heading bargain: a `#` line with a blank line
+behind it is a heading, so clean JSON under one runs, while a blank line
+behind `%` or `(* *)` doesn't free the document under it, exactly as one
+behind `//` never did. That blank line is ASCII spacing, so `# t` over a line
+holding only a non-breaking space over `[1e999]` refuses, and a control byte
+isn't spacing in the byte-level shape reading, so `\x01[1e999]` travels. An integer the parser
 can hold runs exactly as written, 30 digits and `1e308` included, while `2e308` and
 four hundred nines refuse beside `1e999`; an integer's edge is the parser's range
 rather than the mathematical one, so `17976931348623156 * 10^292` runs while
@@ -496,17 +545,20 @@ matches serde there now, so that sliver answers the same alone, in `[x,…]`,
 behind a tail or mismatched bracket and bracketed in a JSON string, where a
 new reader had quietly made it depend on the route. A byte-order mark names
 the encoding, so marked UTF-16 and UTF-32 in both endiannesses decode whole
-however many units don't fit the ASCII pattern, and the decoded text meets
-the same questions as UTF-8: a marked payload refuses the way its UTF-8
-spelling does, while two CJK characters in front of `[1e999]` travel the way
-words in front of a container do. Unmarked bytes keep their pattern, with a
-route on it. One unit that doesn't fit doesn't hide an escaped run, and two
-zero-width spaces with the first among them hide an escaped run, `{"a":1,}`
-or `[1e999]` from an issue body in unmarked UTF-16 in either endianness,
-while a field file and `--input` still refuse the same bytes at 64; a single
-zero-width space first hid the container and the number from an issue but not
-the escaped run. Unmarked UTF-32 with two zero-width spaces hid all three
-payloads on both routes tried, so the encodings don't answer alike.
+however many units don't fit the ASCII pattern, with the shared spacing
+definition in both decoders: spacing is spacing and a word is a word in every
+encoding, so two zero-width spaces won't shelter a container and two CJK
+characters in front of `[1e999]` are prose in front of one. Decoded text isn't
+UTF-8 in every shape all the same, since a marked wide nested-null field file
+still refuses at 64, as it did before, where the UTF-8 spelling runs. Unmarked
+bytes are wide text when at least half their units carry the pattern, and no
+unit gets a vote of its own beyond that count, the first included, so the
+zero-width spelling no longer hides an escaped run, `{"a":1,}` or `[1e999]`
+from an issue while a field file sees it. What the count leaves is the limit:
+bytes whose units mostly don't fit — a mostly CJK document, sparse binary —
+aren't read as wide text at all, and unmarked UTF-32 with zero-width spacing
+in front of a broken document answers 65 from the content guard rather than
+64.
 Shape turns on furniture, and punctuation
 inside a bracket isn't furniture: `[2024-01-01] ERROR…`, `[10:30] …`, `[1.2.3] …`,
 `[::1] …`, `[100%] …`, `[3/4] …`, `[1] First…`, `[true story]`, `{} is what the API
@@ -515,15 +567,20 @@ stay Markdown, as `[] # no labels came back`, `{} # empty result from the API`
 and `[1] /* unterminated` do, with only a comment on either side or both. A
 comment around one plain container is a label on it however loose the
 container is, so `{'a': 1} # the dict it printed`, `['bug','ui'] # the
-labels`, `{3:2} # aspect ratio` and `[NaN]`, `[+1]` or `[01]` with a `#`,
-`//`, `/* */` or `<!-- -->` label run as an issue body and on the api routes
-alike, while furniture, a second document of any shape and a container
-nobody labelled or closed keep refusing. A number behind a label answers at
-the content guard rather than the shape reader beside that, so `[1e999] # a
-note` refuses at 65 on an api route where it refused at 64 before. Freeing
-the label didn't inspect a loose container's strings as strings, either, so
-`['[1e999]'] # note` travels where the strict `["[1e999]"] # note` refuses,
-although a token in the container or its label still refuses on an api route.
+labels`, `{3:2} # aspect ratio` and `[NaN]`, `[+1]` or `[01]` with a label in
+any marker run as an issue body and on the api routes alike — `{'a':1} %
+note`, `{'a':1}(*tight*)`, `[1] % [2]` and `[1] (* [2] *)` among them, tight
+and spaced — while furniture, a second document of any shape (`[1] % c` over
+`[2]` included) and a container nobody labelled or closed keep refusing. A
+number behind a label answers at the content guard rather than the shape
+reader beside that, so `[1e999] # a note` refuses at 65 on an api route where
+it refused at 64 before, and a label frees the shape rather than a credential
+in the comment. A loose container's strings aren't inspected as strings, with
+one exception that isn't about the container at all: a quoted value behind a
+name is a value the line reader introduces, so `{'a':'[1e999]'} # note` and
+`{'a':'[1,2,]'} # note` refuse on the api routes where the loose array
+`['[1e999]'] # note` travels and the strict `["[1e999]"] # note` refuses, and
+a token in the container or its label still refuses on an api route.
 Ordinary prose doesn't pay a shape price beyond that furniture, but it isn't
 a promise that prose never pays. The price is paid only where a
 double-quoted key and its separator, a comment inside the container, a trailing
@@ -536,24 +593,37 @@ pasted `x = {'a': 1}` or `y = [1,2,]` refuse at 64 as a field file,
 `--input` and a JSON body string, while the same bodies run as an issue,
 `the log said {"a":1,} in the middle` runs everywhere for want of an
 assignment, and `y = {"a": 1}` and `x = {'a': 1} # the dict` run. A fenced
-example is prose however its lines are introduced, so a fenced `Log:` line
-and a fenced Python snippet run everywhere, although a credential in the
-fence still refuses on the api routes and an escaped credential key there
-travels whether a name introduces it or not. Fences read the way Markdown
-writes them — at most three spaces, three or more backticks or tildes, a
-closer in the same character at least as long with nothing behind it, and an
-unclosed fence running to the end — with one edge worth knowing: a fence
-indented four spaces at the very start of a field value or a JSON string
-reads as a fence, because those readers trim the value first, where
-`--input` keeps the indented reading. An indented block on its own isn't
-prose, because four spaces and a tab are JSON spacing, so an indented
-`{"a":1,}`, `[1e999]` and whole `{'a':1}` refuse (64 on the api routes, 65
-as an issue), while indented text after a paragraph runs. A heading shelters
-more than clean JSON beside that: `# t` with a blank line in front of
-`[1e999]` or `["[1e999]"]`, and `> ["[1e999]"]` or `- ["[1e999]"]`, travel
-as an issue, a field file, `--input` and a JSON body string alike, where the
-`//`, `/* */`, `;` and `--` spellings of the same blank line refuse at 65 and
-an escaped run under a heading still refuses wherever it stands. A whole
+example is prose however its lines are introduced, so a fenced `Log:` line and
+a fenced Python snippet run everywhere, although a credential in the fence
+still refuses on the api routes. A strict container a line opens with answers
+for its strings wherever the line stands — in a fence, under a heading, behind
+a paragraph, quoted or listed, a second container behind the first included —
+because no assignment has to introduce it for anyone to find it. Only a
+container that parses answers that way, and only the shape stands down inside
+a fence or under a heading, so a fenced `{"a":1,}` runs while `["[1e999]"]`
+and a stringified token there don't on the api routes. The bare escaped string
+keeps its named limit, so `"{\"token\": \"…\"}"` on its own in a fence still
+runs, and a container spread over several lines, whose string stands on a line
+of its own, isn't read this way. A fence is read the way Markdown writes one —
+at most three spaces, three or more backticks or tildes, a closer in the same
+character at least as long with nothing behind it, and an unclosed fence
+running to the end — in a blockquote or a list item as readily as at the start
+of a line, nested quotes and lists included, and its closer has to stand at
+the same quote depth and within the list's indent. A pasted margin of other
+spacing counts where spaces would, so the non-breaking-space fence runs on
+`--input` too, with one older edge worth knowing: a fence indented four spaces
+at the very start of a field value or a JSON string reads as a fence, because
+those readers trim the value first, where `--input` keeps the indented
+reading. An indented block on its own isn't prose, because a tab and four
+spaces are still an indented block rather than a fence, so an indented
+`{"a":1,}`, `[1e999]` and whole `{'a':1}` refuse (64 on the api routes, 65 as
+an issue), while indented text after a paragraph runs. A heading frees the
+shape and the number under it, not the strings of a strict container on the
+api routes: `# t` with a blank line in front of `[1e999]` runs, while the same
+heading over `["[1e999]"]` exits 64 there and the body runs, which is also
+what `Log:` and the whole input always did. The other markers' blank lines
+don't free the document under them, and an escaped run under a heading still
+refuses wherever it stands. A whole
 input that's one container is a document however its keys are joined, so
 `{count: 2}`, `{data-x: 1}`, `{'a': 1}` and `{3:2}` refuse while the same
 containers closing into prose or carrying a label run, and comments alone
@@ -578,22 +648,55 @@ prose doesn't pay for the inspection; a run split across two strings or joined
 with a `+` isn't one run. A number outside the finite range refuses when it stands
 alone as the whole source or inside the container a source opens with,
 mismatched brackets included (`[{] 1e999]`), while a number in a sentence or a
-fenced example runs. An apostrophe isn't a quote and an address isn't a
-comment beside that, so `[don't, 1e999, can't]`, `[https://example.com,
-1e999]`, `[//cdn.example.com, 1e999]` and `[a//b, 1e999]` refuse for the
-number on every write route, while a number genuinely inside a string or a
-real `//` or block comment beside a value still runs. Quotes need the
-boundaries a string token is written with — curly quotes nest, a Python
-prefix counts as the string it is, and backticks keep their reading across
-lines — and the walk reads an address rather than skipping it, so a number
-in its path and a marker in a path answer too. The walk asks the shared
-comment reader only about `//` and `/* … */`, since those are the comments a
-container can hold, so `[1 # 1e999]` refuses in its `;`, `%`, `--`,
-`<!-- -->` and `(* *)` spellings as well. Its prices are plain: a string
-written tight against letters isn't a string token here, so `['1e999'ms]`
-and `['users' 1e999']` refuse for a number somebody meant as text, and the
-bare `["/*", /* 1e999 */ 1]` refuses for its content shape rather than the
-number, since the walk finds no number in it and the prose spelling runs. A string's contents aren't numbers on their own, so
+fenced example runs. Two dots are a range or an ellipsis rather than a
+fraction, and a dollar sign is money, so `[x, 1..1e999]`, `[...1e999]`,
+`..1e999`, `a..1e999`, `1..-1e999` and `[costs $1e999]` in its `$$`, `$-` and
+`$.5e999` spellings refuse where `x.1e999`, `v1..v2` and `1.2.3` run, with the
+parser's integer sliver answering behind both and its neighbour below the
+range still running. Hex, binary, octal and underscore-separated literals
+answer beside decimal — `1_000e999` refuses, `1e999_ms` stays a word, and
+`0b1010` and `1_000` stay ordinary — and a word character in any script makes
+a number part of that word on either side, so `1e999µs` is a duration the way
+`1e999ms` is. An apostrophe isn't a quote at either end beside that, and an
+address isn't a comment. Where an elision stands in front of a plural
+possessive — `[x, 'tis, 1e999, users']`, `[rock 'n roll, 1e999, dogs']`,
+`'cause`, `'90s` and the curly spellings among them — the reader doesn't pair
+the two, because no string stands there, while neither end decides alone, so
+`'tis 1e999 today'` and `'the 1e999 users'` stay strings somebody quoted and
+`u's` and `f's` are words where `u'bug'` is still a string. `[don't, 1e999,
+can't]`, `[https://example.com, 1e999]`, `[//cdn.example.com, 1e999]` and
+`[a//b, 1e999]` refuse for the number, while a number genuinely inside a
+string or a real `//` or block comment beside a value still runs. A
+protocol-relative authority answers as an authority, in every spelling one
+takes: an international or percent-encoded host (`//café.com`, `//中文.com`),
+userinfo, a port, a trailing dot, an underscore, a bracketed IPv6 host, a
+path, query or fragment, slashes past the second, and a bare intranet host
+standing as a list's item. A run of slashes is one marker or one path however
+long it is, so `[a///b, 1e999]` doesn't hide the number and `$TOKEN///old`
+joins the glued bargain below rather than commenting. A balanced bracket pair
+belongs to an address's path, which keeps a parenthesised title such as
+`Token_(computing)#See_also`, an IPv6 host, a URI template and a comma inside
+the pair inside one address, while an unmatched close is still the delimiter
+prose put around one. Quotes need the boundaries a string token is written
+with — curly quotes nest, a Python prefix counts as the string it is, and
+backticks keep their reading across lines — and the walk reads an address
+rather than skipping it, so a number in its path and a marker in a path answer
+too. Inside a container the walk asks the shared reader only about `//` and
+`/* … */`, since those are the comments a container can hold; its opening
+position takes the whole marker list named above, so `[1 # 1e999]` refuses in
+its `;`, `%`, `--`, `<!-- -->` and `(* *)` spellings as well. Its prices sit
+where the ambiguity does. A single-quoted phrase that opens with an elision
+and closes on a plural refuses, an elision the reader's list doesn't know can
+still pair with a possessive, and a comment written tight in front of a comma
+looks exactly like a bare host standing as an item, so `[x,//note,1e999]`
+refuses at 65 where a spaced `// note` and a plain `//note` with words behind
+it still comment. A quote or an angle bracket ends an address, since no
+address spells those unencoded, so `[https://e.com/'a'/*,1e999]` runs; a
+string written tight against letters isn't a string token here, so
+`['1e999'ms]` and `['users' 1e999']` refuse for a number somebody meant as
+text, and the bare `["/*", /* 1e999 */ 1]` refuses for its content shape
+rather than the number, since the walk finds no number in it and the prose
+spelling runs. A string's contents aren't numbers on their own, so
 `{"a":"1e999"}` runs, but a string that opens as a container answers for its
 numbers, so `{"body":"[1e999] is what it returned"}` refuses. Two refusals get
 wider there: a number behind a mismatched container, since nobody can name
@@ -617,10 +720,11 @@ looked past (`token=""FAKE-…`) and an undefined YAML alias refusing by referen
 References and reports run beside them — `token: ${{ secrets.GITHUB_TOKEN }}`,
 in quoted flow as readily as a block, `$TOKEN`, `Token: expired`, YAML
 `False`/`no`/`off`, and a Python `KeyError:` traceback, although
-`key_error_data` still refuses. That traceback carries a price worth naming:
-`KeyError: 'FAKE-…'` travels and remains in a searched audit, because a
-hash-shaped cache key such as `KeyError: 'abc123456'` can't be told from a
-secret somebody named one with. Command substitution stays expressly priced
+`key_error_data` still refuses. Error labels carry that price generally, not
+`KeyError:` alone: `ValueError:`, `Error:` and `KeyError:` all travel and stay
+in a searched audit, because a hash-shaped cache key such as `KeyError:
+'abc123456'` can't be told from a secret somebody named one with.
+`TokenError:` and `AuthError:` refuse, which is where the bargain stops. Command substitution stays expressly priced
 beside it, since `export TOKEN=$(gh auth token)` refuses in a field. The Actions `id-token` permission is
 value-aware, so `id-token: write` runs in a field file, a raw body, a JSON
 mapping and a JSON string while `id-token: hunter`, a shaped comment beside
@@ -630,11 +734,24 @@ than its first line, so `{"id-token":"write\nFAKE-…"}` refuses through
 direction: `curl -H "Authorization: Bearer $TOKEN" …` runs, `Basic $CREDENTIALS`
 and `Token {{ env.TOKEN }}` beside it, while a shaped value behind that scheme
 refuses. A reference beside an address runs too, so `Bearer $TOKEN
-https://api.example.com/x?sha=abc123456`, a bare `?per_page=100` and
-`token: $TOKEN https://example.com/docs#rotation` run in a field, and a
-quoted scheme concatenated to a code expression —
-`{'Authorization': 'Bearer ' + os.environ['TOKEN']}` — runs everywhere, where
-`+ "hunter"` stays material. A raw `--input` body isn't a place for prose,
+https://api.example.com/x?sha=abc123456`, a bare `?per_page=100`, `token:
+$TOKEN https://example.com/docs#rotation` and a parenthesised Wikipedia title
+behind a reference or a status word run in a field, and a quoted scheme
+concatenated to a code expression — `{'Authorization': 'Bearer ' +
+os.environ['TOKEN']}` — runs everywhere, where `+ "hunter"` stays material.
+Template literals and f-strings joined the concatenations that run: `` `Bearer
+${process.env.TOKEN}` ``, `f"Bearer {os.environ['TOKEN']}"`, `'Bearer ' +
+vault.read('token')` and `'Basic ' + base64.b64encode(creds)` run, while a
+shaped literal inside the call refuses, and neither `process.env['TOKEN']`
+alone nor `vault.read('x')` is a token value this reader accepts. Neither are
+`${TOKEN#prefix}`, `${TOKEN:0:4}` or `${TOKEN:-$OTHER}`, which refuse at 64
+although the first holds no comment span. A Windows `%TOKEN%` isn't a comment
+at either percent, so `token: %TOKEN%, sha: abc123456` runs, and listed
+programs carry their ordinary arguments beside a key now: `python3 --version`
+and `python3 script.py`, `curl --http1.1` and `--tlsv1.3`, `docker run
+python:3.12`, `node:20` and `ubuntu:22.04`, `ubuntu22`, `ssh -o
+StrictHostKeyChecking=no host`, `make --jobs=4` and `gpg --keyserver hkps://…`
+run where `token: $TOKEN python3 FAKE-…` refuses. A raw `--input` body isn't a place for prose,
 though, so `token: $TOKEN https://example.com/docs` refuses there although
 the field file and inline spellings run, and quoted-key JSONC such as
 `{"x":1, /*b*/ "sha":"abc123456"}` remains uninspectable content. Angle brackets, an error message and a template don't excuse a shaped
@@ -644,17 +761,20 @@ remain the named price, as a password that's really `expired` does. Furniture
 doesn't end the value question, because a per-line index reads comment spans
 beside the assignments a separator introduces, so a comment hasn't introduced
 a field in any marker. One reader draws that boundary for the call, both
-scrubbers and the number walk: a block marker (`/*`, `<!--`, `(*`) opens a
-comment wherever it stands outside an address, and a line marker (`#`, `//`,
-`%`, `--`, `;`) opens one unless the punctuation is plainly doing another job
-where it stands. Those jobs are an address, from a scheme's `://` to whatever
-ends it, a marker glued to a word character on both sides (`a//b`,
-`${TOKEN#prefix}`; `$` isn't a word character), a long flag on a line that
-names a known program — curl, git, docker, python3, cargo and their kin, with
-the guide naming the list — and a tight `;` that introduces an assignment,
-although a spaced `;` is an INI comment whatever follows. A block ends at its
-first closer, a line comment at its newline or carriage return, and nothing
-knows what a quote is. Tight markers therefore refuse and scrub clean:
+scrubbers and the number walk, its opening position included: a block marker
+(`/*`, `<!--`, `(*`) opens a comment wherever it stands outside an address,
+and a line marker (`#`, `//`, `%`, `--`, `;`) opens one unless the punctuation
+is plainly doing another job where it stands. Those jobs are an address, from
+a scheme's `://` to whatever ends it, a marker glued to a word character on
+both sides (`a//b`, `${TOKEN#prefix}`; `$` isn't a word character), a run of
+slashes standing as one marker or one path, `--` behind a known program on its
+line — curl, git, docker, python3, cargo and their kin, with the guide naming
+the list — and a tight `;` that introduces an assignment, although a spaced
+`;` is an INI comment whatever follows. The order is the rule for a flag: `--`
+is a flag only where a known program stands in front of it on the line, so a
+flag in front of `curl` is still a comment although the line names curl. A
+block ends at its first closer, a line comment ends at its newline or carriage
+return in every marker, and nothing knows what a quote is. Tight markers therefore refuse and scrub clean:
 `}/* old, x: FAKE-… */`, a bare `}# FAKE-…`, `$TOKEN// old, x: …`, `%% old,`,
 `--- old,` and `expired)#`, as a field file, raw `--input` and inline alike,
 beside `token: expired # rotated, old: FAKE-…`, `id-token: write # old, x:
@@ -679,7 +799,18 @@ comments, so `token: expired 100% done, sha: abc123456`, `token: $TOKEN
 src/*.rs, sha: abc123456`, `token: $TOKEN mytool --url
 https://api.example.com/x?sha=abc123456`, `token: $TOKEN C#, sha: abc123456`
 and `--- {token: expired, sha: abc123456}` refuse, while a listed program's
-flags run. A shaped word behind a comma and a colon in a header refuses, and
+flags run. The neighbours the exact rule predicts belong here too, since
+nobody priced them for a round. A tight semicolon cut doesn't recognise
+`;sha->`, `;sha:=`, `;café=` or `;@scope=`, so those shapes refuse at 64
+beside a credential, while `;2fa=` is a credential key anyway; `f(*args)`,
+`print(*args)` and `(*p).x` run bare, and `f(*args)` with a shaped field
+behind it refuses; a fragment assignment such as `#sha=abc123456` refuses
+where query and matrix parameters run; `https://[2001:db8::1]/x` refuses on
+its own shaped atoms beside a token, where `https://[::1]/x#frag, sha:
+abc123456` runs; and `//café.com/x?sha=abc123456` beside a reference refuses,
+although the parenthesised Wikipedia title above runs behind a reference and a
+status word alike. A shaped word behind a comma and a colon in a header
+refuses, and
 `NOTE: "# abc123456"` beside a token in a flow refuses because the comment
 reader doesn't know quotes. Only a shaped word counts in a comment or under a
 status, a plain word there travels, a commit hash beside a credential key
@@ -712,46 +843,114 @@ A callback URL's userinfo and any named auth scheme — Negotiate, NTLM and a
 Digest read whole in any parameter order, a shaped descriptive pair such as
 `qop=FAKE-…` beside `response=` included — refuse, `git@` and
 `x-access-token@` excepted. `basic checks`, `oauth flows`, `jwt tokens` and
-`x: basic checks` run in a field and the audit, because capitalisation is the
-line for every scheme in the named set the guide lists whole — bearer, basic,
-token, negotiate, ntlm, digest, oauth, jwt, kerberos and their kin: a
-lowercase scheme from that set carrying a plain word travels, a shaped or
-base64 value or a capitalised scheme refuses however plain, `token\thunter`
-keeps refusing, and a real header knows no prose. A Digest realm on its own still doesn't answer,
+`x: basic checks` run in a field and the audit, and so do the more canonical
+spellings one character from them: `oauth 2.0 flows`, `kerberos 5 tickets`,
+`ntlm v2 hashes`, `basic 401 errors`, `digest sha-256`, `oauth flows:`, `jwt
+tokens/claims`, `basic (checks)`, `basic checks—fast` and `basic café`.
+Capitalisation draws most of the line for every scheme in the named set the
+guide lists whole — bearer, basic, token, negotiate, ntlm, digest, oauth, jwt,
+kerberos and their kin, since headers write `Basic` and sentences don't — and
+the word behind a lowercase scheme draws the rest: lowercase letters in any
+script joined by the punctuation prose joins them by, a number of at most four
+digits, a dotted release, `v2` or `sha-256` is prose, where six digits, a long
+run or capitals with a separator aren't. A lowercase scheme from that set
+carrying a plain word therefore travels in a field (`basic hunter` runs), a
+shaped or base64 mixed-case value refuses (`oauth 2.0 FAKE-…`, `oauth
+dXNlcjpwYXNz`), a capitalised scheme refuses however plain (`Basic 401
+errors`, and `x: Token hunter` or `note: Token tomorrow` behind a colon or
+`=`), `token\thunter` keeps refusing, and a real header knows no prose, so
+`Accept: oauth 2.0 flows` refuses. A scheme in text answers for the spacing
+behind it and the line its value stands on beside that. Spacing in the gap can
+hold newlines, a prose noun in the gap included, so `Bearer%0A…` and a scheme
+with its value on the next line refuse in a field or raw input, while the
+question stops at that line: `oauth 2.0 flows` over a commit hash runs, and
+`Bearer $TOKEN` over a `sha:` line runs. A backslash continues the line the
+way a shell writes one, and a comma continues a paired value, so a folded
+Digest answers whole in the call and the scrubber alike, where an ordinary
+comma in prose doesn't earn the continuation. Two prices follow, and they're
+the ordinary ones: a bare shaped word on the line under a finished scheme
+value travels, as a bare shaped word anywhere in prose does, and a Digest
+whose comma folds onto a `sha:` line refuses, because the comma says the pairs
+continue. A Digest realm on its own still doesn't answer,
 however it's spelled. An empty `Authorization:` or `X-HTTP-Method-Override:`
 runs where a nonempty one refuses. A shaped or quoted
 credential doesn't travel for standing in a sentence, although plain words around a
 plain word run and an unquoted passphrase on one line can't be told from notes; the same
-value continuing on indented lines doesn't travel. An escaped stringified
+value continuing on indented lines doesn't travel. A bare escaped stringified
 credential under a heading or a fence travels with the audit clean, although
-the plain object there refuses on an api route — clean JSON under a heading is
-prose on a body, title, gist, workflow or recover route, so it doesn't refuse
-there. Gh's own search commands never refuse a credential at all: the query
-travels, a named one runs scrubbed, and a bare shaped comment remains in the
-searched audit. The SEARCH class also covers `gh api` on `search/...`,
-though, and there the same named credential refuses at 64 in the endpoint, in
-a `-f q=` field and in `--input`, as it does in a GraphQL search variable,
-while the bare comment on the REST route runs scrubbed. One parameter value
+the plain object there and a strict container holding that string refuse on an
+api route — clean JSON under a heading is prose on a body, title, gist,
+workflow or recover route, so it doesn't refuse there. An escaped named
+credential in free text needs its route beside that:
+`["{\"token\":\"FAKE-…\"}"] # note` refuses an api route, while the same text
+as a search query keeps the value in a searched audit, and a literal
+`\u0074oken:` travels in a field file and stays in a searched audit too. Gh's
+own search commands never refuse a credential at all: the query travels, a
+named one runs scrubbed, and a bare shaped comment remains in the searched
+audit. The SEARCH class also covers `gh api` on `search/...`, though, and
+there the same named credential refuses at 64 in the endpoint, in a `-f q=`
+field and in `--input`, as it does in a GraphQL search variable, while the
+bare comment on the REST route runs scrubbed. The shipped credential tests
+carry `search issues`; the other search commands and the API search spellings
+answer through probes, so a route somebody adds there won't be noticed by the
+suite. One parameter value
 isn't a config line, either, so an endpoint, header or positional value reads
 through decoded `%0A`, `%0D` and literal newlines: `user?token=expired%0A…`
 and plain `expired%0Ahunter` refuse, a real `&sha=` still ends the value, and
 `user?q=hello%0Aworld` runs, although a spaced `;` after a decoded newline is
-still a comment and `user?token=expired%0A;sha=abc123456` refuses. Config
-lines keep their first line. The strict scans trim a value's opening spacing
-and then examine its first 1,024 bytes, beginning with the first byte that
-isn't spacing; spaces before the value don't spend the bound, a decoded
-newline inside it doesn't end the value, and material whose first byte is the
-1,025th or later travels in an endpoint. Config lines and the scrubber have
-no such bound any more, since the old 2,048- and 8,192-byte caps are gone.
+still a comment and `user?token=expired%0A;sha=abc123456` refuses. Spacing
+isn't pricing's alone beside that, because one spacing definition serves the
+classifier, the credential readers, both scrubbers, the loose reader and the
+wide decoders, the Mongolian range U+180B–U+180F included. A scheme separated
+from its value by a zero-width space, a bidi embedding or a Hangul blank
+therefore refuses where a space would and doesn't stay in the audit either,
+and it wasn't always one definition: the scrubber knew White_Space alone for a
+round, which let six invisible characters put a value the call refused into
+the log. Encoded spacing answers the same way, since the header's scheme
+readers see the decoded value the named scans see, so `Bearer%20…`, `%09`,
+`%0A` and `%0D` refuse where a literal newline always did, a whole-text scheme
+in a field or raw input refuses across its decoded newline, and an unnamed
+scheme in an endpoint query is scanned too, so `user?x=Bearer …` refuses where
+`user?x=oauth%20flows` runs. Config lines keep the line their value stands on,
+folded pairs and backslash continuations aside. The strict scans' 1,024-byte
+bound is a limit of the call itself, and its routes are worth naming, because
+an earlier version of this page let it read as the endpoint's alone. Only a
+target is bounded — every place read as one, an api endpoint and the clone,
+homepage, gist and `search/issues` targets among them, so the bound stays
+there — while headers, a
+clone branch and positionals are unbounded, and a field file, raw input and an
+inline field meet other readers beside it and refuse at every length. The
+strict scans trim a value's opening spacing and then examine its first 1,024
+bytes, beginning with the first byte that isn't spacing; spaces before the
+value don't spend the bound, a decoded newline inside it doesn't end the
+value, and material whose first byte is the 1,025th or later travels in a
+target. The turn counts bytes rather than characters, and a character whose
+first byte stands inside the bound is inside it whole, so an `é` whose first
+byte is the 1,024th and a `€` starting at the 1,023rd refuse, where an `é`
+starting at the 1,025th travels. Config lines and the scrubber have no such
+bound any more, since the old 2,048- and 8,192-byte caps are gone.
 `_method=expired DELETE` travels only in data and `_method="" # DELETE` in
 data, raw `--input` and a note header; a direct field, an endpoint or a
 direct JSON, TOML or XML key carrying either refuses, and the pricing
 paragraph below states the route matrix. Shipped tests pin the escaped limit
-and the shape joins on the title, gist, workflow, recover and stdin routes as
-well as on api data — thirteen routes in all — and the credential joins split
-there on purpose, refusing where api data stands and travelling where prose
-does. A gist edit, a release's notes, a secret or variable value and the
-editor route aren't in that table, so those joins rest on probes there. The honest claim is that api data
+on the five api routes and one named set of shape and credential joins on the
+title, gist, workflow, recover and stdin routes as well as on api data —
+thirteen routes in all, five api and eight prose — and the credential joins
+split there on purpose, refusing where api data stands and travelling where
+prose does. The set is the plain container with a comment, the quoted Actions
+step, furniture, NDJSON, a mismatched bracket, a comment comma and a shaped
+flow literal, beside the joins the table gained this round: a loose
+container's label, a fenced `Log:` line and a closed block between fields run
+everywhere, `[don't, 1e999, can't]` refuses at 65 everywhere, and the unfenced
+`Log:` line and a shaped word behind a tight marker pay the api price while
+prose carries them with the audit clean. This round's newest neighbours —
+ranges, elisions and hosts, the marker, fence and wide spellings, scheme
+spacing and the bound's routes — answer through unit tests over field files
+and body strings plus probes that crossed the routes, so the table shouldn't
+be read as covering every join this page names. A gist edit, a release's
+notes, a secret or variable value, an alias's or extension's positional text
+and the editor route aren't in that table, so those joins rest on probes
+there. The honest claim is that api data
 refuses in the spellings the readers know, not that prose can't carry a credential, and
 issue and pull-request body files meet only the content guard. Raw `--input` text stays
 stricter than a field value on purpose, since that file is the request itself. The costs are
@@ -767,7 +966,11 @@ parameter refuses in the pattern too. A token shaped exactly like an email's loc
 (`FAKE-SYNTH-123456@intranet`) and a token-only authority inside the regex run, because
 nothing in either value can tell them from what the flag names. A clone flag's URL value is a
 target — a bare `secret@evil.example/o/r` included, `foo@bar/baz` not — while
-its branch or filter answers only for a credential. Credential `get`, `store` and `erase` read the
+its branch or filter answers only for a credential, and the proper clone
+branch through `-- --branch` refuses. Flag values nobody modelled as a target
+travel beside that, and this round didn't widen to a flag inventory: `pr
+create --head token=FAKE-…` and a `--label` carrying one reach gh with the
+value in hand and the audit clean. Credential `get`, `store` and `erase` read the
 whole request — cased or duplicate keys, content after the blank line, malformed
 or non-UTF-8 lines, CRLF and EOF alike — and only a clean one is replayed byte
 for byte, so storing a password through git can't run through the pacer. The
@@ -917,9 +1120,12 @@ A same-host target spelled with a port in a positional, a repository value or
 a `--hostname` outside `api` and `attestation` reaches for the fake placeholder
 and fails authentication rather than sending the real token; those two commands
 are exempt, because the wrapper rewrites their hostname. The audit log scrubs
-credentials in URLs, headers and body fields over-approximately, with the call's own
-key grammar and readers: every named auth scheme with Digest pairs in any order,
-a shaped descriptive pair included, a shaped word in a trailing comment — a
+credentials in URLs, headers and body fields over-approximately, with the
+call's own key grammar, readers and spacing definition, a percent-decoded pass
+included, so the six invisible characters that leaked a refused value for a
+round don't any more: every named auth scheme with Digest pairs in any order,
+a folded Digest whole because both scrubber sites take the call's span, a
+shaped descriptive pair included, a shaped word in a trailing comment — a
 comma inside it, a flow mapping in front of it, a block comment closing lines
 later and thousands of words of comment included, since the scrubber's old cap
 is gone — or behind a redaction marker, a GraphQL default feeding a credential
@@ -931,10 +1137,12 @@ element however it's printed, a `--preview` value whole, `--json=…` and an enc
 nothing. It records a parent by pid, program and directory rather than by its
 arguments. Free text you typed as free text — a query, a label, a branch, a path, a
 caller tag inside its charset — still stands as you spelled it where nothing
-names a credential in it, as raw fullwidth keys and a literal `\u0074oken=` do.
-Gh's own search commands never refuse a credential, so a named one or a
-comment comma there runs scrubbed while a bare shaped comment remains in the
-searched audit in full; don't put secrets there. An api search route is api
+names a credential in it, as raw fullwidth keys do, while a literal
+`\u0074oken:` travels in a field file and stays in a searched audit and error
+labels such as `ValueError:` and `KeyError:` stay there too. Gh's own search
+commands never refuse a credential, so a named one or a comment comma there
+runs scrubbed while a bare shaped comment and an escaped named credential in a
+search query remain in the searched audit in full; don't put secrets there. An api search route is api
 data beside that, so a named credential refuses there and the bare comment
 runs scrubbed.
 
@@ -1008,10 +1216,13 @@ reading only as the whole line. An endpoint gets two readings beside the fields 
 inputs, because neither can do the other's job. The standard one splits the raw query
 and fragment on `&` before decoding each key and value, so a comma between operations
 and an escaped separator inside a string don't truncate a document at its mutation. The
-decoded superset reads every assignment anywhere on the whole endpoint, a colon
-assigning beside an `=` unless it's doing a colon's ordinary job, so a matrix suffix, a pipe,
-`%00`, a control character or a double escape can't hide a parameter from pricing, an
-admin entry or an override check. A valued parameter answers at any `=`; a valueless
+decoded superset reads every assignment anywhere on the whole endpoint, a
+colon assigning beside an `=` unless it's doing a colon's ordinary job, so a
+matrix suffix, a pipe, `%00`, a control character or a double escape can't
+hide a parameter from pricing, an admin entry or an override check. That
+endpoint rule isn't the whole colon answer, though, since a body string
+charges a colon inside an open bracket through its glued value, as the
+bracketed-time paragraph below says. A valued parameter answers at any `=`; a valueless
 one is narrower, behind `? # & ; , |`, whitespace or the punctuation a suffix hangs off
 a segment with, never behind a slash or a dot. One name reader judges a field, an input
 key at any depth and an endpoint parameter, so `Query=`, `'query '=`, `a.query=`,
@@ -1032,12 +1243,38 @@ query-shaped key in the variables does write, `{"query":123}` as uninspectable b
 name, as a 200-deep clean input writes for depth. A body string isn't a
 parameter list, and an assignment in one doesn't inherit the sentence in front
 of it as its name, so valueless names there are skipped in every shape and free
-text before a qualifier is ordinary data: `q=query.py is:issue`,
-`q=repo:o/r slow query`, a version, a bracket tag, an `@` mention,
+text before a qualifier is ordinary data: `q=query.py is:issue`, `q=repo:o/r
+slow query`, a version, a bracket tag, a bracketed log time, an `@` mention,
 `Fix the query. status: open` and `query.x is:issue` read, and the filename
 search paginated and slurped reads at cost 10 and runs at the default budgets
 with ten read tokens really charged, a pasted non-breaking space in it
-included. Assignments still price, because the assignment carries its
+included. A bracketed log time and a bracketed IPv6 literal are ordinary data
+too, although they weren't for one round: the name reader joins `query [12`
+for the same reason it joins `query [x]`, so `q=query [12:30] is:issue` and
+`q=query [::1] is:issue` priced as nested queries and pagination refused both
+at 75, where `query 12:30 is:issue` and `query ::1 is:issue` read at ten. A
+colon inside a bracket its own word opened hasn't reached the end of a
+bracketed name, so it answers through the value glued to it instead, and a
+digit colon the name reader joined (`query .12:30`) answers the same way.
+`[16:9]`, `[1:2:3]`, `[2020-01-01T00:00:00Z]`, `[fe80::1ff:fe23:4567:890a]`,
+`[C:\x]`, `[perf:slow]`, `[bug:123]` and `[src/main.rs:12]` read on every body
+route, paginated and slurped at the default budgets included. The colon keeps
+its assignment, because `:mutation{y}` needs one to exist, so `[12:mutation]`,
+`[::mutation]`, `[perf: mutation]` and `.12:mutation` still write, while a
+mutation behind whitespace is another search term and `query [12:30]
+a=mutation{y}` reads the way its unbracketed control always did; admin fields
+and the override check see exactly the parameters they saw before. The prices
+are exact too. A bracket closed before the colon names a nested component even
+where the component is digits, so `query [x]:1`, `query [12]:1` and `query[
+12]:1` write whatever their values say, `query[12:30]` with no space still
+writes because a word that itself carries `query` didn't move, and `query
+]12:30` and `query [a]/12:30` write, since a closing bracket in the word is
+what keeps `query [12]:1` nested. `query [12:30]=1` reads now, because the
+colon resets the hard segment, while every `=` neighbour, real keys and
+endpoints didn't loosen, and an ordinary colon can't supply the query a
+request was missing. The mutation fuzz, differential and route counts behind
+that are probes rather than shipped tests; the shipped evidence is the
+bracketed pair at the default budgets beside the family in classification. Assignments still price, because the assignment carries its
 contiguous name, extended across whitespace only inside a name, and the
 segment answers wherever the narrow key isn't already nested, so an
 unreadable narrow key can't discard a name nobody looked at.
@@ -1052,14 +1289,23 @@ opening one however many words stand between them, while a readable word still
 disconnects it: `query a .x=1`, `query a [x]=1` and `query é .x=1` read beside
 a benign query, as `query. x=1` and `query/ x=1` do, because a space after the
 joining punctuation is a sentence or a path. A colon doesn't assign where it's
-doing a colon's ordinary job, bracketed name included, so
-`query[x]://mutation{y}` and `query.py:8443/x` read where `query.py:12`
-writes, a known scheme keeps its colon even half-spelled, and an empty name
+doing a colon's ordinary job at a scheme, two slashes or digits that end at a
+slash, bracketed name included, so `query[x]://mutation{y}` and
+`query.py:8443/x` read where `query.py:12` writes and a known scheme keeps its
+colon even half-spelled. A colon inside an open bracket above is a different
+question, since it keeps its assignment and only the charging changes. An
+empty name
 right behind another assignment character isn't read again, which leaves
-`a::mutation` reading where `::mutation` writes. An assignment with no
-readable name answers through the value glued to it, so `!!!=mutation{y}`, a
-bare `=mutation{y}`, `:mutation{y}` and `é=mutation{y}` write beside a benign
-query, while `!!!=1`, `=1`, a divider of `=` signs and `count -= 1` stay data.
+`a::mutation` reading where `::mutation` writes. An assignment in a body
+string whose segment holds no ASCII letters or digits at all answers through
+the value glued to it, so `!!!=mutation{y}`, a bare `=mutation{y}`,
+`:mutation{y}`, `..:mutation{y}`, `é=mutation{y}` and a fullwidth
+`ｑｕｅｒｙ=mutation{y}` write beside a benign query, while `!!!=1`, `=1` and a
+divider of `=` signs stay data. The segment is the boundary rather than the
+narrow key, because a readable word in it is a name however little the key
+says: `a=1 !!!=mutation{y}`, `is:issue !!!=mutation{y}`, `slow
+..=mutation{y}`, `slow _=mutation{y}` and `count -=mutation` all read at cost
+1.
 An empty or unreadable real key — a field, a key at the top of an input, or a
 name on the endpoint — stays uninspectable, while the variables spellings
 above stay data, since a request's own keys are the ones whose meaning the
@@ -1070,8 +1316,14 @@ Whitespace here isn't ASCII whitespace. The Unicode White_Space property, 25
 characters from the non-breaking and em spaces to the line and paragraph
 separators, separates words exactly as a space does, and so do the zero-width,
 bidi and blank characters pasted text carries although Unicode won't call them
-whitespace, a byte-order mark and a soft hyphen included; the guide names the
-set exactly. A letter or a digit in any alphabet stays itself, and every other
+whitespace, a byte-order mark, a soft hyphen and the Mongolian vowel separator
+and the free variation selectors around it (U+180B–U+180F) included; the guide
+names the set exactly, 523 code points in the union. That set isn't pricing's
+alone, since the one spacing definition above serves the classifier, the
+credential readers, both scrubbers, the loose reader and the wide decoders.
+The byte-level shape reading keeps single-byte controls out on purpose,
+because a CJK unit's bytes are controls as readily as `\x01` is, which is why
+that control travels in front of a container. A letter or a digit in any alphabet stays itself, and every other
 non-ASCII mark reads as soft punctuation, so an em dash or an emoji between
 `query` and `x` carries a document the way `query!x` does. Compatibility and
 lookalike spellings aren't folded: a fullwidth dot is soft punctuation, a
@@ -1080,7 +1332,8 @@ fullwidth `＝` or `：` isn't an assignment at all, `ｑｕｅｒｙ.x=1` reads
 letter in the word says something else. A non-breaking space in an endpoint
 value separates parameters the way an escaped space always did beside that, so
 `hooks?name=x<NBSP>y` names a valueless `y` a restricted entry refuses. A
-nested name writes whatever its value says on every route tried, and three
+nested name writes whatever its value says on every route tried, the bracketed
+and digit colons above aside, and three
 disagreements remain with reasons: punctuation hanging off the word is a
 document in a field and a body string where an endpoint and a non-string JSON
 value fail closed, an unreadable name with nothing in its value stays data
@@ -1118,45 +1371,126 @@ and the depth of a binary search rather than its square, in the shapes timed,
 although that isn't a claim that it's fast: the 120 KB `a=` case that took
 11 s and nearly 7 GB answered in 13 ms at 8 MB in release on a hot machine.
 One long unbroken atom behind thousands of `${x:?` openings was the square the
-shipped shape list hid, and two smaller ones sat beside it in repeated token
-fields and clean Digest pairs. The index answers a clipped range once now —
-exact ranges only, so queries clipping different long atoms don't share an
-answer — and integrating the shapes exposed four more squares outside the
-counter, in a line with no spacing, the endpoint scrubber behind `12:30;` or
-`a=1;` repeated, a container full of addresses, and a block comment that never
-closes or closes hugely later. Release timings on the combined binary, host
-load 48 rising to 65 on 316 threads, put the long atom at 0.060 s for 160 KB
-and 0.214 s for 900 KB, the `${x:?` body at 0.487 s for 950 KB, prose at
-0.779 s, braces at 0.071 s, and credential-dense fields at 0.165, 0.315 and
-0.586 s as they grew from 240 to 900 KB, with tight semicolon parameters,
-blocks between fields and addresses in brackets each roughly doubling when the
-body doubled. An endpoint of `12:30;` repeated 8,000 times classifies in 18 ms
-where it had taken about a second, although a long bracketed name keeps a
-large constant at about 380 ms for 8,000 brackets, so it isn't cheap. The
-shipped tests assert examined work rather than a clock, and a bound rather
-than any measured constant: the variable sweep asserts sixteen times the
-length and measures 11.00 units per byte for a closed `${x:?` body at 80 KB,
-12.60 at 950 KB, and 7.50, 7.90 and 8.30 for the long atom at 10, 40 and
-160 KB. One line's index asserts 64 times the length, with token fields,
-Digest pairs and comment cuts at about 44.6, 12.0 and 34.5 per byte and
-prose, braces, flow, addresses and block comments between 6.50 and 9.91. The
+shipped shape list hid one round, with repeated token fields, clean Digest
+pairs and four more squares outside the counter beside it — a line with no
+spacing, the endpoint scrubber behind `12:30;` or `a=1;` repeated, a container
+full of addresses, and a block comment that never closes or closes hugely
+later. The index answers a clipped range once — exact ranges only, so queries
+clipping different long atoms don't share an answer. The next round hid a hang
+in the same gap, and it's worth keeping here because it's the clearest example
+of why a counter's scope matters: a closed `[null,` repeated 180 times is
+1,266 bytes, and it timed out past 60 seconds where 20 levels answered. A
+depth bound wouldn't have settled that reader, since a failed nested attempt
+would still have been retried level by level and a deep empty value would have
+refused where its shallow spelling runs, so the empty reading finds the
+container once, gives strict JSON its say once, and then judges the whole
+container in one forward pass with an explicit stack. Marked UTF-16 token
+fields and nested curly quotes were quadratic beside it. The shape reader
+decodes a wide spelling only as far as the reading needs now, starting at 128
+bytes and growing by fours; the same square in UTF-8, where every assignment
+inside a comment label or a block comment searched for the same newline or
+closer again, closed with it; and curly quotes match in one stack pass per
+line. Two join fixes belong with those, because a cache can be fast and wrong.
+The block-closer cache keeps each closer beside the place its search started,
+and only a search that started at or before the cursor answers, since
+borrowing a far closer swallowed a second document in `a: /* b: [1] /*x*/ [1]
+/*y*/`. A long closed block on a wide line is closed rather than priced too:
+suffixes of one line share its one decoding, with identity, width, endianness,
+alignment and length proved before anything borrows it, and that shape went
+from 2.724 s to 0.037 s at 176 KB in release, doubling to 0.064 s at 352 KB.
+
+Release timings are the whole wrapper, fake included, and the shapes they name
+are what they cover; a shape nobody timed isn't covered by them. This round's
+set, at load 48 to 50 on 316 threads, puts the 180-level nested null at 0.022
+s and running, 16,000 levels at 112 KB at 0.021 s, pure brackets at 0.014 s
+for 32,000 and 0.020 s for 64,000, marked UTF-16 token fields at 0.069 s for
+480 KB where they took 6.5 s, the same line in UTF-8 at 0.164 s for 240 KB,
+wide benign text at 0.032 s for 160 KB, curly openers with one closer at 0.021
+s and curly groups at 0.017 s, and the UTF-8 comment-label and unclosed-block
+lines at 0.015 s and 0.018 s. Doubling stayed flat to linear in every row, and
+the wrapper's own start-up is most of what's left. The earlier timed set
+stands by its own shapes rather than by the readers that changed: at load 48
+rising to 65 it put the long atom at 0.060 s for 160 KB and 0.214 s for 900
+KB, the `${x:?` body at 0.487 s for 950 KB, prose at 0.779 s, braces at 0.071
+s, and credential-dense fields at 0.165, 0.315 and 0.586 s as they grew from
+240 to 900 KB, with tight semicolon parameters, blocks between fields and
+addresses in brackets each roughly doubling when the body doubled, and
+`12:30;` repeated 8,000 times classifying in 18 ms. A long bracketed name
+keeps a large constant at 382 ms for 8,000 brackets, so linear isn't a claim
+that it's cheap. None of those repetitions is hot-host evidence, since the
+host wasn't above 75% CPU.
+
+The shipped tests assert examined work rather than a clock, and a bound rather
+than any measured constant; separate work tests charge the empty-value
+nesting, the number walk's string scans, numbers and shared passes, and the
+shape reader's decodes and readings, with the wide test replaying the benign
+suffixes of a 4,000-assignment line and the closed block in both spellings.
+The variable sweep asserts sixteen times the length and measures 11.02 units
+per byte for a closed `${x:?` body at 80 KB, 12.60 at 950 KB, and 7.50, 7.90
+and 8.30 for the long atom at 10, 40 and 160 KB. One line's index asserts 64
+times the length, with token fields at 44.19 per byte (120 KB), tight tokens
+at 46.61 (56 KB), Digest pairs at 11.82 (16,000 pairs, 176 KB), comment cuts
+at 34.13 (84 KB), blocks between fields at 21.96 (180 KB), tight semicolon
+parameters at 26.51 (288 KB), the comment chain at 9.00 (96 KB), late tight `=` at 36.79 (76 KB) and many addresses at 7.69 (156 KB). Braces, prose, flow
+mappings, assignments, shaped atoms, quotes, brackets, block comments, many
+comment spans, URLs, deep nesting and token-comment lines measure between 6.50
+and 9.01 at their shipped sizes, quotes at the low end and many comment spans
+at the high one. That's the whole set the range covers; a shorter list isn't
+the same measurement, which an earlier version of these documents let a reader
+assume by giving one range over different lists in different places, and the
+sets differed rather than either number being shown false. The line-index
 counter covers the index build, its queries and each credential field's
-bounded prefix; it doesn't see the value, scheme or spaced-name readers or
-the rest of a whole call, which is exactly where those four squares were
-hiding, so its numbers aren't a claim about a call's total work and the
-timings carry that part. "Read once" is one classification rather than a call
-beside that, since an ordinary call that reaches its snapshot classifies
-twice, a local call, a refused alias or a call refused before its snapshot
-once, and a line carrying `git-credential` as its own argument four times
-where it reaches a snapshot and three where it's local or refused first. A
-call refused before the wrapper exists at all — a bad account or host, nesting
-past the depth limit, a non-UTF-8 `GH_PACED_REAL_GH`, `GH_PACED_DEPTH` or
-`GH_PACED_INFLIGHT_CHAIN`, a real gh that can't be resolved, or an unreadable
-config or state directory — classifies zero times, or once with
-`git-credential` standing as its own argument. Shipped tests pin the wrapper's
-counts, the early check and that zero separately; the whole-call sums follow
-from those pieces, since no shipped test observes the composition in one
-process and pinning it would take production instrumentation. A method override refuses in the spellings
+bounded prefix. It doesn't see the scheme and spaced-name line readers, the
+value questions beside their trailing queries, or anything a whole call does
+around one line's index; the empty nesting, the walk's scans and the shape
+decoding are charged by their own work tests rather than by that counter, so
+its numbers still aren't a claim about a call's total work. Four squares were
+hiding in that gap one round and a hang was hiding in it the next, which is
+the honest reason to name the gap rather than lean on the numbers.
+
+No shipped test asserts a clock for the readers, and the suite's fixed windows
+are gone rather than named. The 100 ms late-signal loop, the header block, the
+stopped reader's test window and the stalled stderr synchronize on events now
+— the reap and the late-signal loop itself, a reader standing in the pushback
+hook, a blocked writer, a write that's in flight — and the library lease child
+lives until the test kills it. Widening each one past its old expiry in a
+scratch copy passed six cli tests and the lease test, and a mutant that
+disables the rescan still turns the stopped reader and the unread page red at
+1,200 s and 900 s banners while the header block passes, as it should. Five
+late-signal sites carry six tests, with the stopped reader's late half a
+seventh neighbour that still sends a single TERM, since delivery there is
+stalled indefinitely; the header block and the unread page send one TERM each
+now too, after waiting until gh-paced is provably in its late-signal loop,
+which reads `/proc`'s wait channel, so a kernel that answers 0 there would
+fail those tests loudly after 300 s rather than flake. The real-time shapes
+left are worth listing rather than summarising: the slow-consumer test still
+sleeps four seconds on purpose, since reading late is the behaviour and a late
+gh makes that proof weaker rather than red, the stdout-steps tests still write
+chunks a second apart, and the stopped reader keeps its three-second hook
+waits because a hook wait shorter than the idle cutoff would never stop it,
+although the test no longer has to arrive inside them. A few walls stay
+generous rather than tight beside those — capture interrupts at ten and twenty
+seconds, the unknown-403 wait at thirty, the zombie poll at ten, cooldown
+assertions allowing a hundred seconds of drift, and release files expiring
+after ten minutes against 300 s polls.
+
+"Read once" is one classification rather than a call beside that, since an
+ordinary call that reaches its snapshot classifies twice, a local call, a
+refused alias or a call refused before its snapshot once, and a line carrying
+`git-credential` as its own argument four times where it reaches a snapshot
+and three where it's local or refused first. A call refused before the wrapper
+exists at all — a bad account or host, nesting past the depth limit, a
+non-UTF-8 `GH_PACED_REAL_GH`, `GH_PACED_DEPTH` or `GH_PACED_INFLIGHT_CHAIN`, a
+real gh that can't be resolved, or an unreadable config or state directory —
+classifies zero times, or once with `git-credential` standing as its own
+argument. Shipped tests pin the wrapper's counts and the early credential
+check separately, an expanded alias at two and a refused alias at one
+included, beside an alias whose expansion can't be made at one and exit 64, an
+unreadable configuration at one and exit 78, and a call refused before the
+wrapper exists at zero, or once with `git-credential` on the line; a shell
+alias isn't pinned, because its count isn't named here. The whole-call sums
+follow from those pieces, since no shipped test observes the composition in
+one process and pinning it would take production instrumentation. A method override refuses in the spellings
 the readers know, in a header, a field, any endpoint parameter or a body file,
 XML and colon assignments included, since server support is unverified and
 `-X` says it plainly; an empty `X-HTTP-Method-Override:` asks for nothing and

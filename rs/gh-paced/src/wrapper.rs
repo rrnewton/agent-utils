@@ -3274,7 +3274,7 @@ mod tests {
         let clock = FakeClock::new(1_791_126_252.0);
         let fake = FakeGh;
         let alive = |_: &Holder| true;
-        let run = |name: &str, args: &[&str]| {
+        let run_with = |name: &str, args: &[&str], gh_aliases: crate::alias::GhAliases| {
             let state = dir.join(name);
             std::fs::create_dir_all(&state).unwrap();
             let mut w = Wrapper {
@@ -3300,7 +3300,7 @@ mod tests {
                 pid: 4242,
                 start_ticks: 1,
                 nonce: format!("{name:0>16}"),
-                gh_aliases: crate::alias::GhAliases::default(),
+                gh_aliases,
                 alias_note: None,
                 editor_guard_env: Vec::new(),
                 body_bytes_used: 0,
@@ -3313,6 +3313,26 @@ mod tests {
             reset_classify_calls();
             let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
             (w.run(&args), classify_calls())
+        };
+        let run =
+            |name: &str, args: &[&str]| run_with(name, args, crate::alias::GhAliases::default());
+        // Synthetic aliases through the wrapper's own loader, in a
+        // configuration directory of this test's making.
+        let aliases = |name: &str, config: &str| {
+            let cfg = dir.join(format!("{name}-cfg"));
+            std::fs::create_dir_all(&cfg).unwrap();
+            std::fs::write(cfg.join("config.yml"), config).unwrap();
+            let cfg = cfg.to_string_lossy().into_owned();
+            let data = dir
+                .join(format!("{name}-data"))
+                .to_string_lossy()
+                .into_owned();
+            let env = move |k: &str| match k {
+                "GH_CONFIG_DIR" => Some(cfg.clone()),
+                "XDG_DATA_HOME" => Some(data.clone()),
+                _ => None,
+            };
+            crate::alias::GhAliases::load(&env)
         };
         // A snapshot: the pre-snapshot reading and the reading of
         // the copy gh will run, and no credential check, because
@@ -3348,6 +3368,35 @@ mod tests {
         assert_eq!(
             run("holds", &["api", "repos/o/git-credential"]),
             (Outcome::Exit(0), 2)
+        );
+        // An expanded alias classifies like the call it expands to,
+        // because the reading that showed the expansion is the
+        // pre-snapshot one: two where it reaches its snapshot, and
+        // one where that first reading refuses it. A refused alias
+        // classifies once, to redact its banner, whether the
+        // expansion itself can't be made or the configuration
+        // can't be read at all.
+        let ordinary = aliases(
+            "ordinary",
+            "aliases:\n  up: api repos/o/r\n  bad: api repos/o/r --bogus-flag-xyz\n  \
+             need: issue comment $2\n",
+        );
+        assert_eq!(
+            run_with("alias", &["up"], ordinary.clone()),
+            (Outcome::Exit(0), 2)
+        );
+        assert_eq!(
+            run_with("aliasbad", &["bad"], ordinary.clone()),
+            (Outcome::Exit(EXIT_USAGE), 1)
+        );
+        assert_eq!(
+            run_with("aliasneed", &["need", "7"], ordinary),
+            (Outcome::Exit(EXIT_USAGE), 1)
+        );
+        let unreadable = aliases("unreadable", "aliases:\n  up: !!str pr list\n");
+        assert_eq!(
+            run_with("aliascfg", &["up"], unreadable),
+            (Outcome::Exit(EXIT_CONFIG), 1)
         );
     }
 }

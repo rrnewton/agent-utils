@@ -3213,14 +3213,16 @@ fn read_small(path: &str) -> Option<String> {
 
 /// Spacing Unicode doesn't call whitespace, but pasted text carries
 /// anyway: zero-width and bidi format characters, a byte-order
-/// mark, a soft hyphen, variation selectors, tag characters and the
+/// mark, a soft hyphen, variation selectors (the Mongolian free
+/// variation selectors around the vowel separator included), tag
+/// characters and the
 /// blanks that render as nothing. `char::is_whitespace` is the
 /// Unicode White_Space property beside them — a non-breaking space,
 /// the em, thin, ideographic, narrow non-breaking, ogham and medium
 /// mathematical spaces, a next-line, and the line and paragraph
 /// separators included — and controls answer the way they already
 /// did in ASCII.
-fn unicode_spacing(c: char) -> bool {
+pub(crate) fn unicode_spacing(c: char) -> bool {
     c.is_whitespace()
         || c.is_control()
         || matches!(
@@ -3235,7 +3237,7 @@ fn unicode_spacing(c: char) -> bool {
                 | '\u{08e2}'
                 | '\u{115f}'..='\u{1160}'
                 | '\u{17b4}'..='\u{17b5}'
-                | '\u{180e}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{202a}'..='\u{202e}'
                 | '\u{2060}'..='\u{2064}'
@@ -4142,6 +4144,57 @@ fn body_glued_value<'a>(
     &parameters.text[start..end]
 }
 
+/// Whether a colon that made a body-string name nested answers
+/// through its glued value alone, because the colon is doing one of
+/// its ordinary jobs in the name's last word rather than assigning
+/// to the nested name in front of it.
+///
+/// The name reader joins `query [12` and `query [perf` for the same
+/// reason it joins `query [x]`: the word behind the space starts
+/// with the punctuation that joins one component to the next. A
+/// colon standing inside a bracket its own word opened hasn't
+/// reached the end of a bracketed name, though; `[12:30]`,
+/// `[fe80::1]`, `[C:\x]`, `[perf:slow]` and `[src/main.rs:12]` are
+/// how a time, an address, a path and a tag are normally written,
+/// and their closed neighbours before a colon (`query [x]:1`,
+/// `query [12]:1`) keep writing. The word, and not the narrow key,
+/// settles the bracket, since a slash or an `@` stops the narrow
+/// key inside `[a/b:c]` where a dot doesn't.
+///
+/// Beside that, a digit narrow key that names no field, which is
+/// [`colon_field`]'s answer for it, covers the unbracketed
+/// spellings the name reader joined the same way, `query .12:30`
+/// and `query /12:30` included. Digits have to stand there: an
+/// empty name or punctuation alone behind a nested name
+/// (`query[ x ] -:1`, `query[ x ] (:1`) isn't a colon's ordinary
+/// job, whatever [`colon_field`] says about it. A closing bracket
+/// in the word takes the digit answer back too, because
+/// `query [12]:1` and `query[ 12]:1` name a nested digit component
+/// however little the narrow key says. A word that itself carries
+/// `query` never answers this way, so `[qu!ery:1]`,
+/// `[src/query.py:12]` and a bracket glued to the word in front
+/// (`query/[x:1]`) stay nested, and a spaced bracket whose colon
+/// does name a field (`query[ is:issue`, `nested[ query:1`,
+/// `query [qu ery:1]`) keeps the stated unconditional join. The
+/// caller scans the glued value either way, so `[12:mutation]`,
+/// `[perf: mutation]` and `.12:mutation` still write.
+fn body_colon_answers_through_value(name: &str, narrow_key: &str) -> bool {
+    let word = name
+        .rsplit(|c: char| c.is_ascii() && soft_separator(c as u8))
+        .next()
+        .unwrap_or("");
+    if matches!(query_key(word), QueryKey::Document | QueryKey::Nested) {
+        return false;
+    }
+    let inside_bracket = word
+        .rfind('[')
+        .is_some_and(|open| word.rfind(']').is_none_or(|close| close < open));
+    inside_bracket
+        || (!colon_field(narrow_key)
+            && narrow_key.bytes().any(|b| b.is_ascii_digit())
+            && !word.contains(']'))
+}
+
 /// A field or input key through [`query_key`], with its percent
 /// escapes off first the way the credential check reads a key, so
 /// `%71uery` doesn't answer differently in a field and in the URL
@@ -4548,12 +4601,14 @@ enum SupersetRoute {
 /// for want of the bracket in front of the space. The segment's own
 /// name therefore answers wherever the narrow key isn't already
 /// nested: a nested name wins over a document one, and an unreadable
-/// narrow key takes the name it actually carries. Where no readable
-/// name stands at all — `!!!=mutation{y}`, a bare `=mutation{y}` or
-/// `:mutation{y}`, `..:mutation{y}` — the
-/// glued value answers for the mutation, because an assignment
-/// nobody can name might be the document. One whose value says
-/// nothing of the kind stays data in a body string (`!!!=1`, `=1`,
+/// narrow key takes the name it actually carries. Where the
+/// segment holds no ASCII letters or digits at all —
+/// `!!!=mutation{y}`, a bare `=mutation{y}` or `:mutation{y}`,
+/// `..:mutation{y}` — the glued value answers for the mutation,
+/// because an assignment nobody can name might be the document. A
+/// readable word in the segment is a name, so `slow
+/// ..=mutation{y}`, `a=1 !!!=mutation{y}` and `count -=mutation`
+/// read. One whose value says nothing of the kind stays data in a body string (`!!!=1`, `=1`,
 /// `_=1`, a divider of `=` signs, `count -= 1`), which is the price
 /// of not charging ordinary code and prose for a key only a
 /// parameter list could really carry.
@@ -4642,6 +4697,23 @@ fn superset_graphql_documents(
                 } else {
                     (QueryKey::Document, true)
                 }
+            } else if kind == QueryKey::Nested
+                && route == SupersetRoute::BodyString
+                && parameter
+                    .rest
+                    .as_ref()
+                    .is_some_and(|rest| parameters.text.as_bytes()[rest.start - 1] == b':')
+                && body_colon_answers_through_value(name, parameters.key(parameter))
+            {
+                // A bracketed time or address isn't a nested query,
+                // and neither is a digit colon the name reader joined
+                // to the word in front. The colon keeps its
+                // assignment, since `:mutation{y}` needs one to
+                // exist; only its glued value can charge for it, the
+                // way an unreadable assignment already answers.
+                // Endpoints, real keys and `=` don't come here.
+                docs.mutation |= contains_word(body_glued_value(parameters, parameter), "mutation");
+                (QueryKey::Other, false)
             } else {
                 if kind == QueryKey::Other
                     && route == SupersetRoute::BodyString
@@ -4650,8 +4722,8 @@ fn superset_graphql_documents(
                             && !name.bytes().any(|b| b.is_ascii_alphanumeric())))
                 {
                     // The word in the words before an unrelated
-                    // assignment, or no readable name at all: either
-                    // way the glued value is what can answer. Each
+                    // assignment, or a segment with no ASCII letters
+                    // or digits in it: either way the glued value is what can answer. Each
                     // one ends at the whitespace the next such
                     // assignment needs in front of it, so scanning
                     // them one by one stays linear where keeping a
@@ -9430,6 +9502,14 @@ mod tests {
             ("query[ x ]:mutation{y}", Class::Write),
             ("!!!=1", Class::Read),
             ("query. x=1", Class::Read),
+            // A bracketed time or address is ordinary on every
+            // route, paginated included, while a mutation glued to
+            // its colon and a bracket closed before one still
+            // write.
+            ("query [::1] is:issue", Class::Read),
+            ("query [12:30] is:issue", Class::Read),
+            ("query [12:mutation]", Class::Write),
+            ("query [x]:1", Class::Write),
         ]
         .iter()
         .enumerate()
@@ -9645,12 +9725,59 @@ mod tests {
             "query . x=1",
             "count -= 1",
             "count -=mutation",
+            // A readable word in the segment is a name, so these
+            // aren't the unreadable family however little the
+            // narrow key says.
+            "a=1 !!!=mutation{y}",
+            "is:issue !!!=mutation{y}",
+            "slow ..=mutation{y}",
+            "slow _=mutation{y}",
             "a <= b",
             "===",
             "_=1",
             "12:30 is:issue",
             "query 12:30 is:issue",
             "::1 is:issue",
+            // The same colons inside brackets, which is how a log
+            // time and an IPv6 literal are normally written. The
+            // narrow key often names a field here (`[fe80`,
+            // `[perf`, `[C`), so the bracket its own word opened is
+            // what settles those, and a digit colon the name reader
+            // joined covers the unbracketed spellings beside them.
+            "query [::1] is:issue",
+            "query [12:30] is:issue",
+            "query [16:9] is:issue",
+            "query [1:2:3] is:issue",
+            "query [2020-01-01T00:00:00Z] is:issue",
+            "query [T00:00] is:issue",
+            "query [2001:db8::1] is:issue",
+            "query [fe80::1ff:fe23:4567:890a] is:issue",
+            "query [::ffff:192.168.0.1] is:issue",
+            r"query [C:\x] is:issue",
+            "query [perf:slow] is:issue",
+            "query [bug:123] is:issue",
+            "query [src/main.rs:12] is:issue",
+            "query [a/b:c] is:issue",
+            "query [a@b:c] is:issue",
+            "query.py [::1] is:issue",
+            "qu ery [::1] is:issue",
+            "query - [12:30] is:issue",
+            "query _ [12:30] is:issue",
+            "query [perf: slow] is:issue",
+            "query [perf :slow] is:issue",
+            "query [ ::1 ] is:issue",
+            "query [[12:30]] is:issue",
+            "query [a][b:c] is:issue",
+            "query [::1]:8080 is:issue",
+            "query [12:30] mutation",
+            "query [::1] timeout=mutation",
+            "query [12:30] a=mutation{y}",
+            "query .12:30 is:issue",
+            "query /12:30 is:issue",
+            "query @12:30 is:issue",
+            r"query \12:30 is:issue",
+            "query ..12:30 is:issue",
+            "query[ 1:2",
             "{x=mutation",
             "12:mutation",
             "query is:issue a=mutation{y}",
@@ -9682,10 +9809,79 @@ mod tests {
                 1,
             );
         }
-        for text in ["query. x=mutation{y}", "query. x=;mutation", "query.py:12"] {
+        // The hostile neighbours in both directions. A mutation
+        // glued to an ordinary colon still writes through its
+        // value, a bracket closed before the colon names a nested
+        // component even where the component is digits, a word
+        // that itself carries `query` stays nested, and a spaced
+        // bracket whose colon names a field keeps its join. `=`
+        // didn't move at all.
+        for text in [
+            "query. x=mutation{y}",
+            "query. x=;mutation",
+            "query.py:12",
+            "query [12:mutation]",
+            "query [::mutation]",
+            "query [perf:mutation]",
+            "query [perf: mutation]",
+            "query [a/b:mutation]",
+            "query .12:mutation",
+            "query [12:30],mutation",
+            "query [12:30]=mutation{y}",
+            "query[ 1:mutation]",
+            "query [x]:1",
+            "query [x ]:1",
+            "query [12]:1",
+            "query[ 12]:1",
+            "query [0]:1",
+            "query [x].y:1",
+            "query [[x]:1",
+            "query .x:1",
+            "query /x:1",
+            "query .perf:slow",
+            "query ]12:30 is:issue",
+            "query[ x ] -:1",
+            "query[ x ] (:1",
+            "query[12:30]",
+            "query[::1] is:issue",
+            "query [query:1]",
+            "query [qu!ery:1]",
+            "query [src/query.py:12]",
+            "query/[x:1]",
+            "query [qu ery:1]",
+            "query[ label:bug",
+            "query [x]=1",
+            "query [12]=1",
+            "query .12=1",
+            "query [x=1] is:issue",
+        ] {
             let field = format!("q={text}");
             priced(
                 &["api", "graphql", "-f", search, "-f", &field],
+                Class::Write,
+                1,
+            );
+        }
+        // An ordinary colon can't supply the query a request was
+        // missing, and it doesn't loosen a real key or an endpoint,
+        // where the text really is a name or a parameter list.
+        for field in ["x=query [12:30]", "x=query [12:query{y}]"] {
+            priced(&["api", "graphql", "-f", field], Class::Write, 1);
+        }
+        for field in ["query [12=1", "query [::1=1", "query [perf=1"] {
+            priced(
+                &["api", "graphql", "-f", search, "-f", field],
+                Class::Write,
+                1,
+            );
+        }
+        for endpoint in [
+            "graphql;query [::1] is:issue",
+            "graphql;query [12:30]",
+            "graphql?query=query{x}&q=query+[::1]",
+        ] {
+            priced(
+                &["api", "-X", "GET", endpoint, "-f", "query=query{x}"],
                 Class::Write,
                 1,
             );
@@ -9718,6 +9914,11 @@ mod tests {
                 Class::Write,
             ),
             (format!("query{} ]=1", "[a".repeat(20_000)), Class::Write),
+            (
+                format!("query {}is:issue", "[12:30] ".repeat(10_000)),
+                Class::Read,
+            ),
+            (format!("query [{}:1]", "a/".repeat(20_000)), Class::Read),
         ] {
             let field = format!("q={text}");
             priced(&["api", "graphql", "-f", search, "-f", &field], class, 1);
@@ -9791,6 +9992,13 @@ mod tests {
             '\u{ad}',
             '\u{61c}',
             '\u{180e}',
+            // The Mongolian free variation selectors around it
+            // render as nothing, so they separate words the same
+            // way and keep every hostile join below.
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
             '\u{34f}',
             '\u{200e}',
             '\u{202b}',

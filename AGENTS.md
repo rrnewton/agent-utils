@@ -97,29 +97,48 @@ empty-quoted comment spelling in data, raw input and a note header, since `DELET
 isn't shaped like a credential, where a direct field, an endpoint or a direct JSON,
 TOML or XML key refuses either spelling. An endpoint, header or positional value
 reads through decoded newlines, since one parameter value isn't a config line, and
-the strict scans trim its opening spacing and then examine its first 1,024 bytes,
-beginning with the first byte that isn't spacing; spaces before the value don't spend
-the bound, a decoded newline inside it doesn't end the value, and material whose
-first byte is the 1,025th or later travels in an endpoint. Config lines keep their
-first line, the scrubber reads the line whole, and that bound belongs to the strict
-scans only. `KeyError: 'FAKE-…'` travels and remains in a searched audit beside
-those, because a hash-shaped cache key can't be told from a secret somebody named
-one with, and a comment marker glued to a word on both sides belongs to that word,
+only a target carries the strict scans' 1,024-byte bound — every place read
+as one, an api endpoint and the clone, homepage, gist and `search/issues`
+targets among them, where a header,
+a clone branch and a positional don't have it any more. The strict scans trim a
+target value's opening spacing and then examine its first 1,024 bytes, beginning
+with the first byte that isn't spacing; spaces before the value don't spend the
+bound, a decoded newline inside it doesn't end the value, the turn counts bytes so
+a character starting inside the bound counts whole, and material whose first byte
+is the 1,025th or later travels in a target. One spacing definition serves the
+classifier, the credential readers, both scrubbers, the shape reader and the wide
+decoders beside that, so a zero-width space, a bidi embedding or a Hangul blank
+between a scheme and its value refuses where a space would and doesn't stay in the
+audit, and the header's scheme readers see the decoded value, so `Bearer%20…`
+refuses where a literal newline always did. Error labels travel and remain in a
+searched audit beside those — `KeyError:`, `ValueError:` and `Error:` alike,
+because a hash-shaped cache key can't be told from a secret somebody named one
+with, where `TokenError:` and `AuthError:` refuse — and a comment marker glued to a
+word on both sides belongs to that word,
 so `$TOKEN//old, x: FAKE-…` runs under its own later name where a tight `}/*`,
 `$TOKEN//` or `}#` refuses with the audit clean. A lowercase
 scheme carrying a plain word in a field travels too, for every scheme the reader
 knows rather than nine of them, although a shaped or base64 value behind it and a
-capitalised scheme however plain refuse. An escaped stringified credential under a
-heading or inside a fence travels in its escaped spelling, where the plain object
-there refuses on an api route — clean JSON under a heading is prose on a body,
-title, gist, workflow or recover route, and a heading also shelters numbers and
-strings — and a comment on a later line after
+capitalised scheme however plain refuse, a capitalised `Token` behind a colon or
+`=` included, while ordinary scheme prose runs for its word shape as well as its
+case, so `oauth 2.0 flows`, `kerberos 5 tickets` and `basic 401 errors` run in a
+field where a header stays strict. An escaped stringified credential standing
+alone under a heading or inside a fence travels in its escaped spelling, where a
+strict container a line opens with answers for its strings wherever the line
+stands now and the plain object there refuses on an api route — clean JSON under a
+heading is prose on a body, title, gist, workflow or recover route, and a heading
+shelters the shape and the number under it rather than a strict container's
+strings on an api route — and a comment on a later line after
 a named field ended the credential key's wait isn't that key's comment, so its
 shaped word travels. A Digest realm alone still doesn't answer, however it's
 spelled. Gh's own search commands never refuse a credential, either: the query travels,
 and what the audit keeps is the separate question the bare-comment limit above
 answers, where the API search routes in the same SEARCH class refuse a named
-credential at 64 and scrub the bare comment. Don't
+credential at 64 and scrub the bare comment. An escaped named credential in free
+text and a literal `\u0074oken:` also stay in a searched audit, although the
+escaped container refuses an api route, and flag values nobody modelled as a
+target, such as `pr create --head token=FAKE-…` or a label, travel with the audit
+clean where the proper clone branch through `-- --branch` refuses. Don't
 put a secret in any of those places and expect the pacer to have stopped it.
 
 Outside those named places, the honest claim is narrower than this paragraph first
@@ -134,12 +153,23 @@ the way it briefly did, either: punctuation inside a bracket isn't document
 furniture, so a log date opening an issue body runs, and a plain container with only
 a comment around it runs too however loose it is, `[] # no labels came back`,
 `{'a': 1} # the dict it printed` and a title comment over `[1]` included, although
-a loose container's strings aren't inspected as strings, while `{"a":1} is what came
+a loose array's strings aren't inspected as strings, although a quoted value
+behind a name in a loose mapping is a value the line reader introduces and
+refuses on an api route, while `{"a":1} is what came
 back`, furniture a document really carries, and an escaped run wherever it stands
 still pay their stated prices. A fenced example is prose however its lines are
-introduced, so a fenced `Log:` line runs with a credential in the fence still
-refusing on the api routes; unfenced, `Log:` and a pasted Python snippet pay api
-prices an issue doesn't. Quoted
+introduced, in a blockquote or a list item as readily as at the start of a line,
+so a fenced `Log:` line runs with a credential in the fence still refusing on the
+api routes; unfenced, `Log:` and a pasted Python snippet pay api prices an issue
+doesn't. Ranges, dollar amounts, an elision in front of a plural possessive and
+an international or bare intranet protocol-relative address don't shelter an
+out-of-range number either, and the shape reader knows the whole comment marker
+list in front of a document, carriage returns included, although a control byte
+such as `\x01` before a container still travels, a tight `//note,` reads as the
+address it looks like, and an elision the reader's list doesn't know can still
+pair with a possessive. Unmarked wide bytes are text when at least half their
+units carry the pattern, so two zero-width spaces won't shelter a container in
+any route, while bytes whose units mostly don't fit aren't read as wide text. Quoted
 YAML flow isn't all readable as config, though. A quoted variable reference standing
 whole as a mapping value reads as config, canonical Actions steps included, while
 clean flow without a reference, a reference in an array, a complex expression and
@@ -150,9 +180,14 @@ ASCII, so `q=query.py is:issue` reads paginated and slurped at the default budge
 with a pasted non-breaking space in it, although compatibility and lookalike
 spellings aren't folded, a space before `]` doesn't hide a nested mutation,
 `{"!!!":1}` in the variables stays data, `query.py:12` still writes and a valueless
-`query` on the endpoint writes beside it. The child environment takes directories
-of scripts, binaries, runtimes, compilers, packages, vendors, code, tools and trust
-anchors in either number beside that, where `SOURCE_DIR`, `BUILD_DIR` and
+`query` on the endpoint writes beside it. A bracketed log time reads the same way,
+so `query [12:30] is:issue` and `query [::1] is:issue` run paginated at the
+default budgets, while `query[12:30]` with no space is a bracketed name and still
+writes. The child environment takes directories
+of scripts, binaries, runtimes, compilers, packages, vendors, code, tools, trust
+anchors, apps, programs, software, services, installs, venvs, classes, jars,
+functions, macros, keys, secrets and credentials in either number beside that,
+indexed and bare suffix shapes included, where `SOURCE_DIR`, `BUILD_DIR` and
 `TARGET_DIR` stay, because choosing where a checkout sits doesn't choose what code
 runs. A tool an agent invokes
 can still get there another way, though. Rust dagrun's sync backends and the Rust
@@ -165,8 +200,9 @@ wrapper and `bash` get the nonempty-entry resolution without the identity judgme
 loses the name it dispatches on, since canonicalizing turns `git` into the one binary
 behind it. Python's generic resolver doesn't do that any more. It keeps the entry's
 file as spelled, anchoring a relative entry to the parent's directory without
-resolving symlinks or folding `..` away — pathlib drops a leading `./` and duplicate
-slashes, and the parent's directory is the kernel's physical one, although the file
+resolving symlinks or folding `..` away — pathlib drops any `.` component and
+collapses repeated slashes apart from exactly two at the front of an absolute
+entry, and the parent's directory is the kernel's physical one, although the file
 and its basename don't move — so dagrun's stamps, `_git_sha` and sync
 git, the planner's stamp, the wrapper and git its host spawns, the git inside its
 network wrapper and its priority wrapper and `bash`, and wrkviz's stamp,

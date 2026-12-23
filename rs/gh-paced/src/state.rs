@@ -1132,11 +1132,14 @@ mod tests {
             "pid 0 is ignored when a lease exists"
         );
         // A child that inherits the descriptor keeps the lease after this process lets go.
+        // The child lives until the test kills it, as the descendant test's does: a
+        // two-second sleep asked the host to schedule this thread inside two seconds, which
+        // a machine above 75% CPU doesn't promise, and the guard above can't help there.
         // SAFETY: duplicating a descriptor this test owns, without close-on-exec.
         let inherited = unsafe { libc::dup(lease.fd()) };
         assert!(inherited >= 0);
         let mut child = std::process::Command::new("sleep")
-            .arg("2")
+            .arg("300")
             .spawn()
             .expect("spawn sleep");
         // SAFETY: closing the duplicate in this process; the child keeps its own copy.
@@ -1145,8 +1148,10 @@ mod tests {
         }
         let name = lease.name.clone();
         drop(lease);
-        assert!(lease_held(&dir, &name), "the child still holds it");
+        let held_by_child = lease_held(&dir, &name);
+        child.kill().expect("kill the lease child");
         child.wait().expect("wait");
+        assert!(held_by_child, "the child still holds it");
         assert!(
             !lease_held(&dir, &name),
             "released when the last holder exits"

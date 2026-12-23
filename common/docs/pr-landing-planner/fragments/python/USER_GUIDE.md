@@ -180,7 +180,23 @@ recorder shows what a live plan in the other edition actually sent where a
 flag-shaped word is a value, since `pr list --repo --help` reached the fake,
 an executable literally named `--help` received the `pr list`, and
 `--version` as a `--gh-cmd` value refused by name before anything spawned.
-Neither edition's table pins the version number itself.
+Neither edition's table pins the version number itself. The string flags include `--priority-label-pattern` and the table carries
+`status --format` beside graph, plan and clusters, each in both spellings;
+those rows were missing for one round although both parsers already followed
+the rule exactly. The planner's Python suite runs in the validation graph now,
+as `python.planner.test`. The edition stays archived,
+but both editions carry the same identity and parser behaviour, and the farm
+used to build, type-check and package the Python planner while running none
+of its 157 tests, so a green farm wouldn't have noticed if Python's parser
+moved. Splitting that value isn't the same in the two editions, and the parser
+table doesn't cover it: this edition's `shlex` keeps the `#` words and refuses a
+trailing escape, where the other edition's `shell_words` treats `#` as a comment
+and keeps a trailing backslash behind a word, and a carriage return separates
+words only here. `# only` is the sharpest case, since this edition tries to spawn
+`#` and fails at exit 2 while the other reads no wrapper at all and runs the
+plan. Quotes, escapes, empty words, unicode and newlines inside quotes arrive as
+the same argv in both, an unclosed quote refuses at exit 2 in both, and
+whitespace alone means no wrapper in both.
 
 Every Python *GitHub* transport that shares this resolver judges its
 `GhCommand` again at the spawn seat, this planner's host included, so every host spawn here judges the cached command again before gh's own

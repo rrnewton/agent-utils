@@ -671,10 +671,10 @@ mod tests {
         // G1: replaces the differential `version` byte-equality case and the
         // Rust half of guide:py/rs (compare_package_guides). The literal
         // golden fails if the version bumps without updating this test.
-        assert_eq!(VERSION, "0.10.1");
+        assert_eq!(VERSION, "0.10.2");
         let (code, version, _) = invoke(&["--version"]);
         assert_eq!(code, 0);
-        assert!(version.starts_with("pr-landing-planner 0.10.1\ncommit "));
+        assert!(version.starts_with("pr-landing-planner 0.10.2\ncommit "));
         let (code, guide, _) = invoke(&["--userguide"]);
         assert_eq!(code, 0);
         assert!(guide.len() > 500, "guide too short: {}", guide.len());

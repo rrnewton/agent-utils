@@ -99,7 +99,7 @@ EXPECTED_COMPONENTS = frozenset(
 )
 
 RUST_ONLY_COMPONENTS = frozenset(
-    {"agent-teams", "agent-usage", "change-classifier", "dirsize", "farmd", "gh-paced", "merge-queue", "planner"}
+    {"agent-teams", "agent-usage", "change-classifier", "dirsize", "farmd", "gh-paced", "merge-queue"}
 )
 
 
@@ -161,7 +161,7 @@ def _repo_relative_path(value: str, where: str, *, directory_allowed: bool) -> s
     return value
 
 
-def _component(value: object, name: str) -> Component:
+def _component(value: object, name: str, *, historical: bool = False) -> Component:
     raw = _object_mapping(value, f"components.{name}")
     expected = {"source_prefixes", "reverse_dependencies", "test_files"}
     if set(raw) != expected:
@@ -176,9 +176,16 @@ def _component(value: object, name: str) -> Component:
         f"components.{name}.reverse_dependencies",
         allow_empty=True,
     )
+    # Another tree's component may hold no tests where today's
+    # holds some: the planner's Python suite was frozen as
+    # separate files until it gained a lane, so judging that
+    # tree by today's rust-only list made its own manifest
+    # unloadable and every commit plan behind it a refusal. The
+    # inventory below still has to classify every test that tree
+    # carried, which is the part that keeps this honest.
     tests = _string_list(
         raw["test_files"], f"components.{name}.test_files",
-        allow_empty=name in RUST_ONLY_COMPONENTS,
+        allow_empty=historical or name in RUST_ONLY_COMPONENTS,
     )
     for index, prefix in enumerate(prefixes):
         _repo_relative_path(
@@ -272,11 +279,13 @@ def load_manifest_at(text: str, tree_paths: frozenset[str], *, source: str) -> M
             if prefix.endswith("/") else prefix in tree_paths
         ),
         discovered=discovered,
+        historical=True,
     )
 
 
 def _parse_manifest(
-    text: str, *, source: str, exists: Callable[[str], bool], discovered: frozenset[str]
+    text: str, *, source: str, exists: Callable[[str], bool], discovered: frozenset[str],
+    historical: bool = False,
 ) -> Manifest:
     try:
         raw_value: object = json.loads(text)
@@ -300,7 +309,8 @@ def _parse_manifest(
     if tuple(raw_components) != tuple(sorted(raw_components)):
         raise ManifestError("manifest.components must be sorted by component name")
     components = {
-        name: _component(raw_components[name], name) for name in sorted(raw_components)
+        name: _component(raw_components[name], name, historical=historical)
+        for name in sorted(raw_components)
     }
 
     raw_separate = _object_mapping(raw["separate_test_files"], "manifest.separate_test_files")
@@ -355,8 +365,8 @@ def separate_suites_for_paths(
 
     Separate files are classified inventory, not component tests. A live suite
     runs through its own DAG node, selected via the owning component's source
-    prefixes; a suite with no DAG node (the frozen planner Python edition)
-    runs nowhere. Either way the file is classified, so the validation planner
+    prefixes; a suite with no DAG node runs nowhere, which is a shape
+    the manifest allows and the self-test builds synthetically. Either way the file is classified, so the validation planner
     must not treat it as an unknown path that selects everything.
     """
 
@@ -554,10 +564,11 @@ def _exercise_inventory_guards(manifest: Manifest, discovered: frozenset[str]) -
         (("py/dagrun/io.py",), {"dagrun", "experiment-runner"}),
         (("rs/dagrun/src/io.rs",), {"dagrun", "experiment-runner"}),
         # The archived but still executed Python tick-hub suite is ordinary
-        # component ownership (#2943 tick-hub-python-suite-in-dag).
+        # component ownership (#2943 tick-hub-python-suite-in-dag), and the
+        # planner's is too: both editions carry the same identity and parser
+        # behaviour, so its tests can't run nowhere.
         (("py/tests/test_tickhub_cli.py",), {"tick-hub"}),
-        # A frozen separate file owns no component: no DAG node runs it.
-        (("py/tests/test_planner_cli.py",), set()),
+        (("py/tests/test_planner_cli.py",), {"planner", "merge-queue"}),
         # A live separate file still routes to its DAG node's component.
         (("py/tests/test_packaging_infrastructure.py",), {"repository-infrastructure"}),
         (("brand-new-tool/source.py",), set()),
@@ -569,15 +580,25 @@ def _exercise_inventory_guards(manifest: Manifest, discovered: frozenset[str]) -
                 f"expected {sorted(expected)}, got {sorted(actual)}"
             )
 
-    frozen_planner = separate_suites_for_paths(
-        ("py/tests/test_planner_cli.py",), manifest
+    # No live suite is frozen now, so the shape gets a synthetic manifest:
+    # a separate file no DAG node runs owns no component and still answers
+    # with its suite's name.
+    frozen_manifest = Manifest(
+        manifest.components,
+        {**manifest.separate_test_files, "py/tests/test_frozen_example.py": "frozen-example"},
     )
-    if frozen_planner != {
-        "py/tests/test_planner_cli.py": "planner-frozen-python-edition"
-    }:
+    frozen_components, _because = components_for_paths(
+        ("py/tests/test_frozen_example.py",), frozen_manifest
+    )
+    if frozen_components:
         raise AssertionError(
-            f"frozen planner separate-suite routing mismatch: {frozen_planner}"
+            f"a frozen separate file owned a component: {sorted(frozen_components)}"
         )
+    frozen = separate_suites_for_paths(
+        ("py/tests/test_frozen_example.py",), frozen_manifest
+    )
+    if frozen != {"py/tests/test_frozen_example.py": "frozen-example"}:
+        raise AssertionError(f"frozen separate-suite routing mismatch: {frozen}")
     live = separate_suites_for_paths(
         ("py/tests/test_packaging_infrastructure.py",), manifest
     )

@@ -385,6 +385,24 @@ steps:
     cpu_timeout: 900
     hint: *python_test_hint
 
+  # The planner's Python edition stays archived in validation/editions.json,
+  # for the reason tick-hub's does above, and it needs the same node. Both
+  # editions were edited for the same identity and parser behaviour, and the
+  # guides say shipped tests pin the parser table in both; without this step
+  # the farm built and packaged the Python planner while running none of its
+  # 157 tests, so a parser change there couldn't turn a gate red. The whole
+  # suite runs, not only the parser file, and the shared component boundary
+  # selects it for Rust planner changes too.
+  - group: planner
+    job: test
+    desc: pr-landing-planner Python tests
+    cmd: python3 scripts/run_component_tests.py --component planner -- -q
+    jobs_flag: ""
+    labels: [validation-workspace, validation-python-component-tests, component-planner]
+    timeout: 7200
+    cpu_timeout: 900
+    hint: *python_test_hint
+
   # Sixteen shards (was eight), balanced by recorded family durations
   # (`scripts/pytest_shard_weights.json`, regenerated with `scripts/case_timings.py weights`):
   # on 2026-11-18 a shard died at its 2400 CPU-s cap at ~48% with no failing test, on this

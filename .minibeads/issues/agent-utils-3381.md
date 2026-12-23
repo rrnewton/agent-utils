@@ -1350,7 +1350,7 @@ Correction, because that audit claim wasn't true: it missed a background helper
 that writes `bg-end` before it exits and then asks a single sweep to remove the
 directory, and starting from production's five one-shot lock probes found a
 third family, in which a probe races an expiry rather than a release, and a
-fourth shape, five late-signal tests whose single signal could go to a zombie.
+fourth shape, five late-signal sites carrying six tests, with the stopped-reader late test a seventh neighbour; four fixed windows and a 100 ms loop remained beside them until 0.13.0.
 Bounded polling wasn't needing nothing either, since gh-paced polls an account
 lock only within the bound a test chose. The next round synchronizes on the exit
 and the reap and gives lock holders a child of their own; the counts above stay
@@ -1413,9 +1413,9 @@ around one plain container is a label however loose the container is, so `{'a':
 and `[NaN]`, `[+1]`, `[.5]`, `[0x10]`, `[01]` or `[Infinity]` with a label run
 as an issue and on the api routes, while furniture, NDJSON, scalar seconds, a
 second document behind a comment, an unclosed or whole loose container and a
-credential in the comment keep refusing. A loose container's strings aren't
-inspected as strings, since nobody can hand back a parsed container that didn't
-parse — `['[1e999]'] # note` travels where the strict spelling refuses, as a
+credential in the comment keep refusing. A loose array's strings aren't
+inspected as strings (the review of 0.12.0 narrowed that sentence, since a
+quoted value behind a name in a loose mapping meets the line reader) — `['[1e999]'] # note` travels where the strict spelling refuses, as a
 prose tail already answered — and a number behind a label refuses at 65 on an
 api route where it refused at 64, because the content guard owns it now. An
 apostrophe isn't a quote and an address isn't a comment, so `[don't, 1e999,
@@ -1430,7 +1430,9 @@ in its path refuses, and `#`, `;`, `%`, `--`, `<!-- -->` and `(* *)` inside a
 bracket aren't comments. A fenced example is prose however its lines are
 introduced, so a fenced `Log:` line and a fenced Python snippet run everywhere
 while a credential in the fence still refuses on the api routes in its
-container, under its own name, in a scheme and in a plain container's string; an
+container, under its own name and in a scheme — a bare plain container's
+stringified token still travelled in 0.12.0, and blockquote and list fences
+kept the api price, whatever this paragraph first implied; an
 escaped credential key in a fence travels, and a fence indented four spaces at
 the very start of a field value or JSON string reads as a fence where `--input`
 keeps the indented reading. An example under a heading shelters numbers and
@@ -1442,10 +1444,11 @@ snippet runs, and four spaces are still JSON spacing beside an indented loose
 container with a label running. Marked wide text meets the same questions as
 UTF-8, so two CJK characters in front of `[1e999]` travel the way words do and a
 marked payload that opens as one refuses; unmarked, two zero-width spaces with
-the first among them hide an escaped run, `{"a":1,}` or `[1e999]` from an issue
-in UTF-16 where the api routes refuse at 64, unmarked UTF-32 hid all three on
-both routes tried, and one zero-width space first hid the containers but not the
-escaped run from an issue.
+the first among them hid an escaped run, `{"a":1,}` or `[1e999]` from an issue
+in UTF-16 in 0.12.0, and that route split belonged to zero-width spaces rather
+than to two nonfitting units generally, since two CJK characters or two emoji
+hid the payload on the api routes too. Since 0.13.0 the pattern counts units
+and gives the first no vote of its own.
 
 The credential index and the number walk share `CommentReader`, which is why a
 tight marker can't leak in one place and refuse in another. A block marker opens
@@ -1463,21 +1466,25 @@ parameter value reads through decoded `%0A`, `%0D`, literal newlines and
 carriage returns, `id-token=write%0A…` included, while config lines keep their
 first line; the strict scans trim opening spacing and examine the first 1,024
 bytes from the first byte that isn't spacing, so material whose first byte is
-the 1,025th or later travels in an endpoint and a spaced `;` after a decoded
-newline is still a comment. A closed block between fields runs in every
+the 1,025th or later travelled wherever the strict named scan answered alone —
+a header, a clone branch and `search/issues` included, although the guide
+called the bound the endpoint's, and a character straddling the turn dropped
+out whole. Since 0.13.0 only a target carries the bound and its turn counts
+bytes. A spaced `;` after a decoded newline is still a comment. A closed block between fields runs in every
 separator and closing lines later, a shaped word inside the block still refuses,
 quoted-key JSONC remains uninspectable, and own-name bargains reach a URL query
-and a plain word behind a closed block. Capitalisation draws the scheme line for
-the whole scheme set rather than nine names, the bearer scrubber takes the same
+and a plain word behind a closed block. Capitalisation drew most of the scheme line for
+the whole scheme set rather than nine names, although a digit still decided
+the rest in 0.12.0, so `oauth 2.0 flows` and `python3 --version` refused, the bearer scrubber takes the same
 list minus `token`, and a scheme inside a reference, a quoted scheme
 concatenated to code and indexed benign names run, `signing_department` and `identity_team` with them where `certificate_renewal` still carries the word list's price, although raw `--input` isn't
 a place for prose and command substitution stays priced. Three safe-direction
 sentences were corrected rather than defended: a line or HTML comment inside a
 quoted-reference flow runs (a `/* … */` block there still refuses at 64 as a field file, since a comment inside the container is furniture), a bare `${TOKEN:?required, x: FAKE-…}` runs with a
 clean audit where the `token:` spelling refuses, and a shaped literal under a
-later name of its own runs and remains in the audit. `KeyError: 'FAKE-…'`
-travels and remains in a searched audit as a named price, since a hash-shaped
-cache key can't be told from it. The child environment takes scripts, binaries,
+later name of its own runs and remains in the audit. Error labels travel and remain in a searched audit as a named price —
+`KeyError:` was the only one this paragraph named, and `ValueError:` and
+`Error:` do the same — since a hash-shaped cache key can't be told from one. The child environment takes scripts, binaries,
 runtimes, compilers, packages, vendors, code, tools, trust anchors and their kin
 in either number, glued as readily as separated, where `SOURCE_DIR`, `BUILD_DIR`
 and `TARGET_DIR` stay because choosing where a checkout sits doesn't choose what
@@ -1490,7 +1497,9 @@ punctuation-only words stand transparent in a name, a closing bracket carries
 its opening one however many words stand between them, and a colon assigns
 unless it's a scheme, `//` or digits ending at a slash, while admin fields
 remain a separate question so times, `hooks;:x` and an IPv6 literal stay
-ordinary. An assignment with no readable name answers through its glued value,
+ordinary. An assignment in a segment with no ASCII letters or digits answers through its
+glued value ("no readable name" was the narrow key's wording, and the segment
+is the boundary),
 so `!!!=mutation{y}` and a bare `=mutation{y}` write where `!!!=1` and `count -=
 1` stay data; `{"!!!":1}`, `{"":1}` and `{"é":1}` in the variables stay data
 too, since a request's own keys are the ones whose meaning the wrapper has to
@@ -1528,7 +1537,11 @@ atom at 10, 40 and 160 KB, where it measured 504.70 to 2,004.70 before, and 5.20
 is gone since boundary searches are charged. One line's index asserts 64, with
 credential-dense fields at 44.59, comment cuts at 34.46, blocks between fields
 at 22.44, tight semicolon parameters at 27.11, Digest pairs at 12.00 and
-ordinary shapes between 6.67 and 9.91. In release at host load 48 rising to 65
+one set of ordinary shapes between 6.67
+and 9.91, where the guide's 6.50 covered a different set; neither measurement
+was shown false, and nothing told a reader the sets differed. A 1,266-byte
+nested-null value also hung the api reader in this release, beside wide and
+curly-quote squares, since the timed set held no empty nested value. In release at host load 48 rising to 65
 on 316 threads the long atom took 0.060s at 160 KB and 0.214s at 900 KB, the
 shipped body 0.487s at 950 KB, credential-dense fields 0.586s at 900 KB, and
 `12:30;` repeated 8,000 times 18 ms; a long bracketed name still costs about 382
@@ -1538,11 +1551,15 @@ and shipped tests pin the wrapper's counts and the early check separately rather
 than the composition in one process, which would take production
 instrumentation. The snapshot audit started from production's five one-shot lock
 probes and found the background helper, an expiry family and five late-signal
-tests; observers synchronize on the exit and the reap now, lock holders live in
-a child of their own for bounded waits, and the slow consumer and stdout-steps
-shapes remain real-time on purpose or unredesigned. Shipped tests pin the
+sites carrying six tests, with the stopped-reader late test a seventh neighbour
+that still sends a single signal; observers synchronize on the exit and the reap
+now and lock holders live in a child of their own for bounded waits, although
+four fixed windows and a 100 ms loop remained beside the slow consumer and
+stdout steps until 0.13.0 redesigned them. Shipped tests pin the
 planner parser table in both editions, the resolver loop and `..`, the escaped
-limit and the shape and credential joins on thirteen routes, where a gist edit,
+limit and one set of shape and credential joins on thirteen routes — the table
+held the previous round's joins, and the Python planner's parser table ran in
+no validation lane at all — where a gist edit,
 release notes, a secret or variable value, alias and extension positionals and
 the editor remain probe-only, a gist edit refusing at 65 for every case probed.
 
@@ -1550,12 +1567,14 @@ No resolver code moved, and its inventories got exact instead. Rust dagrun's
 sync resolver canonicalizes dagrun's `git`, `gh` and `unzip`, the Rust planner's
 host resolver canonicalizes its `gh`, `git`, wrapper and `bash`, Rust `perf` and
 `wprof` are canonicalized in both forms beside a bare `b3sum` where Python
-splits the other way, and “as spelled” carries pathlib's small print: a leading
-`./` and duplicate slashes drop, and the parent's directory is the kernel's
-physical one. The planner's parser didn't change, only its shipped evidence did,
+splits the other way, and “as spelled” carries pathlib's small print: pathlib
+drops any `.` component and collapses repeated slashes apart from exactly two
+at the front of an absolute entry (the condensed sentence here was wrong at
+both edges), and the parent's directory is the kernel's physical one. The planner's parser didn't change, only its shipped evidence did,
 and a few units were wrong beside it — the embedded guide grew from 20,903 to
 22,136 bytes rather than the character counts, and Python's top-level help is
-1,603 bytes only at `COLUMNS` of 100 or wider, 1,635 at 80. This round takes
+1,603 bytes from `COLUMNS=92` onwards, 1,620 between 86 and 91 and 1,635 at
+the default 80, so the width this paragraph first gave overshot again. This round takes
 gh-paced 0.12.0 beside dagrun 0.33.1, the planner 0.10.1 and wrkviz 0.9.1.
 Gh-paced's minor is plain because refusals moved both ways; the other three are
 patches because production behaviour didn't move apart from embedded guides and
@@ -1592,6 +1611,161 @@ inference: whether GitHub would honour a nested name with spaces, a non-breaking
 space as a word break, JSON5, wide bytes, a matrix parameter or a colon
 assignment isn't something a fake can confirm, and the observations cover what
 the fake received, the exit, the cost, the timing and the audit record.
+
+The review of 0.12.0 watched the shared boundary that round turned on really
+hold, and then found the neighbours one character away in the readers beside it.
+One of them wasn't a refusal at all: a 1,266-byte nested-null value hung the api
+reader past three minutes. Beside the hang, invisible and encoded spacing let a
+scheme travel or stay in the audit, the 1,024-byte bound belonged to more than
+endpoints and its turn wasn't byte-exact, a bracketed log time priced as a
+nested query, and ranges, dollar amounts, elisions and international addresses
+sheltered a number the guide said refuses. This round fixes those readers and
+names the prices that stay, and integrating the slices exposed five joins no
+slice could see on its own.
+
+Ordinary work gets its cases back first. `oauth 2.0 flows` is a more canonical
+spelling than the `oauth flows` the last round set out to free, so
+capitalisation draws most of the scheme line and the word behind a lowercase
+scheme draws the rest: a word in any script, a number of at most four digits, a
+dotted release, `v2` and `sha-256` all read as prose, while a shaped or base64
+value, a capitalised scheme however plain — `Token` behind a colon or `=`
+included — and any scheme in a header keep refusing. Listed programs keep their
+ordinary arguments beside that, since `python3 --version`, `curl --http1.1`,
+`docker run python:3.12`, `ubuntu22`, `ssh -o StrictHostKeyChecking=no` and a
+keyserver address run, and neither percent of a Windows `%TOKEN%` is a comment
+any more. A fence in a blockquote or a list item is still a fence, with its
+closer at the same quote depth and within the list's indent, and a pasted margin
+of other spacing counts where spaces would. A bracketed log time and a bracketed
+IPv6 literal read at the default budgets, although they weren't ordinary data
+for one round: the name reader joins `query [12` for the same reason it joins
+`query [x]`, so a colon inside a bracket its own word opened answers through the
+value glued to it instead, and a digit colon the name reader joined answers the
+same way. The colon keeps its assignment, because `:mutation{y}` needs one to
+exist, so `[12:mutation]` still writes, a bracket closed before the colon names
+a nested component even where the component is digits, and `query[12:30]` with
+no space, `query ]12:30` and `query [a]/12:30` keep writing as the prices they
+are.
+
+The hang sets the round's size, and a depth bound wouldn't have settled it. When
+a nested attempt failed, the old reader read `[null` as a nonmaterial word and
+tried the next level, whose own failure retried every level under it, so the
+empty-value reader now finds the container once, gives strict JSON its say once,
+and judges the whole container in one forward pass with an explicit stack. A
+material token settles it where it stands at any depth, the closed spelling that
+crosses 1,024 bytes costs its length, and emptiness in the spellings strict JSON
+wouldn't read — `[null,]`, `{x: false}`, `{x=null}`, `['expired',]` — runs
+beside its strict neighbours. Integrating that pass exposed its caller throwing
+the answer away, though, since a plain token nested in `[null,[null,hunter]]`
+ran in a header and on a target; a container the empty reading didn't excuse is
+material now, with a reference asked first, so `token=(null]` refuses on the api
+routes and `[null /*x*/,null]` refuses everywhere. The two squares beside the
+hang went the same way rather than getting names. The shape reader decodes a
+wide spelling only as far as the reading needs and suffixes of one wide line
+share the line's one decoding where identity, width, endianness and alignment
+all prove it, the walk matches a line's curly quotes in one stack pass, and a
+cached block closer keeps the place its search started, because borrowing a far
+closer swallowed a second document. In release at load 48 to 50, the 180-level
+hang took 0.022s, pure brackets at 64,000 took 0.020s, marked UTF-16 token
+fields at 480 KB took 0.069s where they took 6.5, and 32,000 curly openers with
+one closer took 0.021s. Shipped tests assert work bounds for those shapes and
+never a clock.
+
+Spacing is one definition now, which is the fix I'd weight most after the hang.
+The classifier, the credential readers, both scrubbers, the loose reader and
+both wide decoders share the pasted-text set, the Mongolian vowel separator and
+the free variation selectors around it (U+180B–U+180F) included, so a spelling
+the call refuses doesn't land in the log for being spelled with a zero-width
+space. The header's scheme readers see the decoded value the named scans see, an
+unnamed scheme in an endpoint query is scanned, and the whole-text scheme
+question stops at the value's line — a backslash continues that line and a comma
+continues a paired value, so a folded Digest answers whole in the call and the
+audit alike, while a bare shaped word on the line under a finished scheme
+travels the way a bare shaped word anywhere in prose does. The bound got its
+routes in the same pass. Only a target carries it, every place read as one,
+an api endpoint and the clone, homepage, gist and `search/issues` targets
+among them, where a
+header, a clone branch and a positional lost it; the turn counts bytes, so an
+`é` whose first byte is the 1,024th refuses where the plain shaped word in that
+position does, and material whose first byte is the 1,025th or later still
+travels in a target.
+
+The number walk and the shape reader learned the same boundaries beside that.
+Two dots are a range rather than a fraction and a dollar sign is money, hex,
+binary, octal and underscore-separated literals answer beside decimal, and a
+word character in any script makes a number part of that word. An elision in
+front of a plural possessive isn't a string, although neither end decides alone,
+so `'tis 1e999 today'` stays a quotation and a quotation that really does open
+with an elision and close on a plural pays for that. An authority answers as an
+authority in every spelling one takes, a run of slashes is one marker or one
+path however long it is, and a balanced bracket pair belongs to an address's
+path. The markers in front of a document and between documents are the shared
+boundary's whole list now, a carriage return ends a line comment in every
+marker, and only `#` and an HTML comment keep the heading bargain. A strict
+container a line opens with answers for its strings wherever the line stands,
+which is what the fenced bare container needed, and unmarked wide bytes are text
+when at least half their units carry the pattern, with no unit getting a vote of
+its own. What stays is named rather than smoothed over: a loose mapping's quoted
+value meets the line reader where a loose array's strings aren't inspected, `--`
+is a flag only behind a known program already on the line, a tight `//note,`
+reads as the address it looks like, a control byte before a container travels,
+error labels travel and remain in a searched audit, an escaped named credential
+in free text stays in one too, and flag values nobody modelled as a target
+travel with the audit clean.
+
+The evidence sentences moved as much as the readers did, because several of them
+read wider than the suite. Every fixed test window the review named is gone
+rather than named — the 100 ms loop, the header block, the stopped reader's
+window and the stalled stderr synchronize on events, and the lease child lives
+until the test kills it — and a mutant that disables the rescan still turns the
+stopped reader and unread page red, so the redesigns didn't buy robustness by
+passing for the wrong reason. The slow consumer and the stdout steps really are
+the real-time shapes left, with the stopped reader's three-second hook waits
+standing because they're the behaviour under test. Both parser tables gained
+`--priority-label-pattern` and `status --format` in both spellings, the
+thirteen-route table gained this round's joins beside the set it already held,
+and the planner's Python suite runs in the validation graph now as
+`python.planner.test`: the edition stays archived, but a farm run used to build
+and package it while running none of its 157 tests. That wiring exposed a join
+of its own, since taking the planner out of the Rust-only list made the previous
+commit's manifest unloadable, so another tree is judged by that tree while
+today's manifest stays strict.
+
+This is #3381 gh-identity, taking gh-paced 0.13.0 beside the planner 0.10.2.
+Gh-paced's minor below 1.0 is plain because refusals moved both ways again. The
+planner takes a patch because its production behaviour didn't move apart from
+the version string, the guide it embeds and the tests it ships, and a patch
+carries the corrected guide rather than leaving new text under the old number.
+Dagrun 0.33.1 and wrkviz 0.9.1 stay where they are, because nothing here touches
+their code, their embedded guides or their tests — only a corrections paragraph
+in each changelog — and neither the version rule nor the check asks for a bump
+over a changelog correction.
+
+The issue stays open, because full validate and the farm aren't claimed here.
+Verification of the integrated tree was hermetic and fake-only, reran after the
+document and version edits rather than carried forward: recorder fakes with
+synthetic values, a clean environment, a fake HOME, no gh on `PATH`, no gh
+configuration or credentials and no network, with Cargo locked and offline.
+Gh-paced passed 273 library, 135 cli, 9 conformance, 11 gh-team and 32 replay
+tests, the planner passed 71 library tests plus 4 parser-table tests, wrkviz
+passed 48, and dagrun's `sync::` filter passed 6 with 546 filtered out. Nine
+Python files passed 243 tests under a hostile ambient account, which still isn't
+the Python suite, and the planner component passed its 157 through the component
+runner. Formatting, clippy with denied warnings across the four packages and all
+targets, and strict mypy on the touched Python files were clean. The document
+checks were clean with ef07641e5d0b, the commit this sits on, as their base and
+the round squashed the way it lands, rerunning the renderer refreshed 0 files,
+and the standalone spot checks ran offline, although the cross differentials
+still cover dagrun alone and the full standalone subset didn't run. The combined
+decisive probe gave 102 checks with no mismatch. Host load ran about 36 to 56 on
+316 threads through the final run and up to about 103 earlier, so
+repetitions shouldn't be read as hot-host evidence and the widened-window probes
+carry that argument instead. Full validate and the farm haven't run, and nothing
+here claims them. Front-end acceptance stays inference: whether GitHub would
+honour a nested name with spaces, a non-breaking space as a word break, JSON5,
+wide bytes, a matrix parameter, a colon assignment or an international
+protocol-relative host isn't something a fake can confirm, and the observations
+cover what the fake received, the exit, the cost, the timing and the audit
+record.
 
 ## Terms
 

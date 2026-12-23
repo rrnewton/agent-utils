@@ -49,7 +49,9 @@ still yields. Local git never meets the network wrapper. `net()` is the one plac
 that knows a host call carries one, resolving the inner program before it
 prepends the wrapper, while the spawn below it resolves only the first word it
 was handed and leaves subcommands, wrapper arguments and everything after them
-verbatim. That distinction is the fix for a real regression: an earlier round
+verbatim, although splitting the wrapper value into words in the first place
+isn't the same in the two editions, as the `--net-wrapper` row below states.
+That distinction is the fix for a real regression: an earlier round
 guessed the inner program from the wrapper's length, so with any
 `--net-wrapper` configured an unwrapped `git rev-parse …` looked for `rev-parse`
 on `PATH`, usually refusing and otherwise rewriting the subcommand to whatever
@@ -172,7 +174,23 @@ recorder shows what a live plan here actually sent where a flag-shaped word
 is a value, since `pr list --repo --help` reached the fake, an executable
 literally named `--help` received the `pr list`, and `--version` as a
 `--gh-cmd` value refused by name before anything spawned. Neither edition's
-table pins the version number itself.
+table pins the version number itself. The string flags include `--priority-label-pattern` and the table carries
+`status --format` beside graph, plan and clusters, each in both spellings;
+those rows were missing for one round although both parsers already followed
+the rule exactly. The other edition's suite runs in the validation graph now,
+in its own node. The edition stays archived,
+but both editions carry the same identity and parser behaviour, and the farm
+used to build, type-check and package that edition while running none
+of its 157 tests, so a green farm wouldn't have noticed if that parser
+moved. Splitting that value isn't the same in the two editions, and the parser
+table doesn't cover it: this edition's `shell_words` treats `#` as a comment
+and keeps a trailing backslash behind a word, where the other edition's `shlex`
+keeps the `#` words and refuses the escape, and a carriage return separates
+words only there. `# only` is the sharpest case, since this edition reads no
+wrapper at all and runs the plan while the other tries to spawn `#` and fails at
+exit 2. Quotes, escapes, empty words, unicode and newlines inside quotes arrive
+as the same argv in both, an unclosed quote refuses at exit 2 in both, and
+whitespace alone means no wrapper in both.
 
 A missing `gh` stops collection at exit 2 and names the program; enrichment alone degrades, holding
 the pull request as review-evidence-unavailable, if `gh` stops resolving or vanishes
@@ -242,7 +260,7 @@ Common collection flags include:
 | `--remote NAME` | Remote to fetch; default `origin`. |
 | `--conflict-detector merge-tree` | Exact merge conflict detection; the default. |
 | `--conflict-detector file-overlap` | Faster conservative fallback. |
-| `--net-wrapper PREFIX` | Optional command prefix for gh, the git fetch and the priority command. Local git never meets it, and the wrapper's own arguments stay verbatim. |
+| `--net-wrapper PREFIX` | Optional command prefix for gh, the git fetch and the priority command. Local git never meets it, and the wrapper's own arguments stay verbatim after the value is split into words. The splitting itself isn't the same in the two editions, and the parser table doesn't cover it; the installation section above states this edition's rule and where the other one differs. |
 | `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. The whole value is one program name and isn't split, a bare one still has to resolve in a nonempty `PATH` entry, and an explicitly empty value refuses at the first gh call rather than selecting another command, so help and a fixture plan still answer where the parser accepts the flag, while help waits for the whole line, so a value missing at the end of the line refuses at exit 2 even beside `--help`, as an unknown flag nobody consumed as a value, an extra word and a value its type or choices refuse do. Whether a flag-shaped next word counts as a value depends on the edition's parser shape, though. Whitespace isn't trimmed or split, so an executable literally named a space runs while a nonempty entry holds it. `--version` is immediate only where a parser recognizes it, and "Parser shapes" in the installation section gives the exact spellings and exits. It bypasses the default GitHub command selection and identity, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment, although the ambient variables still travel. |
 
 Content-identity checks fail closed if the fetched head differs from host

@@ -2971,12 +2971,17 @@ const MAX_JSON_STRING_DEPTH: usize = 16;
 /// At least half the units have to carry it — a nonzero byte where
 /// the character belongs and zeroes elsewhere — so ordinary
 /// binary with a stray zero near the front doesn't become text.
-/// The first unit may miss it when every other unit keeps it,
-/// because a zero-width space or a letter in front of a wide
-/// payload shouldn't hide the units behind it; two units that
-/// don't fit, with the first among them, still hide an unmarked
-/// payload, since nothing in such bytes says they're text rather
-/// than binary.
+/// No unit gets a vote of its own beyond that count, the first
+/// included: a zero-width space, a CJK word or an emoji in front
+/// of a wide payload shouldn't hide the units behind it, and the
+/// route a payload took shouldn't decide whether anyone saw it.
+/// What the count leaves is the honest limit. Bytes whose units
+/// mostly don't fit — a mostly CJK document, sparse binary —
+/// aren't read as wide text, and a non-ASCII prefix is still a
+/// prefix, so two CJK characters in front of `[1e999]` are words
+/// in front of a container where two zero-width spaces are
+/// spacing. Spacing units decode as spacing in either spelling,
+/// by the identity readers' own list.
 fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
     for (mark, width, little) in [
         (&[0xff, 0xfe, 0, 0][..], 4usize, true),
@@ -3000,9 +3005,7 @@ fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
                     }
                     match scalar {
                         1..=0x7f => scalar as u8,
-                        0xfeff | 0x00a0 | 0x1680 | 0x2000..=0x200b | 0x202f | 0x205f | 0x3000 => {
-                            b' '
-                        }
+                        _ if crate::identity::spacing_scalar(scalar) => b' ',
                         _ => b'?',
                     }
                 })
@@ -3028,14 +3031,34 @@ fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
             };
             let chunks: Vec<&[u8]> = bytes.chunks(width).collect();
             let fitted = chunks.iter().filter(|chunk| unit(chunk).is_some()).count();
-            if fitted * 2 < chunks.len() || (unit(chunks[0]).is_none() && fitted + 1 < chunks.len())
-            {
+            if fitted * 2 < chunks.len() {
                 continue;
             }
             return Some(
                 chunks
                     .iter()
-                    .map(|chunk| unit(chunk).unwrap_or(b'?'))
+                    .map(|chunk| {
+                        unit(chunk).unwrap_or_else(|| {
+                            // A unit off the pattern still says
+                            // what it is where the width and the
+                            // zero position name an endianness, so
+                            // spacing in front of a payload doesn't
+                            // become a word that shelters it.
+                            if chunk.len() < width || !(at == 0 || at == width - 1) {
+                                return b'?';
+                            }
+                            let mut scalar = 0u32;
+                            for (i, b) in chunk.iter().enumerate() {
+                                let shift = if at == 0 { i } else { width - 1 - i } * 8;
+                                scalar |= u32::from(*b) << shift;
+                            }
+                            if crate::identity::spacing_scalar(scalar) {
+                                b' '
+                            } else {
+                                b'?'
+                            }
+                        })
+                    })
                     .collect(),
             );
         }
@@ -5962,9 +5985,10 @@ mod tests {
                         "marked {width} little={little} {text:?}"
                     );
                 }
-                // The unmarked limit, pinned rather than implied: one
-                // unit that doesn't fit doesn't hide a payload, and
-                // two with the first among them still do.
+                // The unmarked pattern counts units and gives the
+                // first no vote of its own, so a CJK word in front
+                // of an escaped payload doesn't hide it on any
+                // route.
                 let one = encode(&format!("缓{esc}"), width, little, false);
                 assert!(matches!(
                     evaluate(&body, &cfg, Some(&one)),
@@ -5972,11 +5996,51 @@ mod tests {
                 ));
                 let two = encode(&format!("缓存{esc}"), width, little, false);
                 assert!(
-                    matches!(evaluate(&body, &cfg, Some(&two)), Verdict::Allow { .. }),
+                    matches!(evaluate(&body, &cfg, Some(&two)), Verdict::Refuse(_)),
                     "unmarked {width} little={little}"
                 );
+                // Spacing is spacing and a word is a word, in any
+                // encoding and with or without a mark: two
+                // zero-width spaces or a line separator in front of
+                // a container don't shelter it, while two CJK
+                // characters there are prose the UTF-8 spelling
+                // already ran.
+                for mark in [false, true] {
+                    for text in [
+                        "\u{200b}\u{200b}[1e999]".to_string(),
+                        "\u{200b}\u{200b}{\"a\":1,}".into(),
+                        "\u{2028}[1e999]".into(),
+                        "\u{200c}[1e999]".into(),
+                        format!("🔑🔑{esc}"),
+                    ] {
+                        let bytes = encode(&text, width, little, mark);
+                        assert!(
+                            matches!(evaluate(&body, &cfg, Some(&bytes)), Verdict::Refuse(_)),
+                            "{width} little={little} mark={mark} {text:.40}"
+                        );
+                    }
+                    for text in ["缓存[1e999]", "缓存失效了, sadly.", "🔑🔑 the keys rotated"]
+                    {
+                        let bytes = encode(text, width, little, mark);
+                        assert!(
+                            matches!(evaluate(&body, &cfg, Some(&bytes)), Verdict::Allow { .. }),
+                            "{width} little={little} mark={mark} {text:?}"
+                        );
+                    }
+                }
             }
         }
+        // Sparse binary whose units mostly don't fit isn't wide
+        // text, however many zeroes it carries.
+        let binary: Vec<u8> = (0..512u32)
+            .flat_map(|n| [(n % 251) as u8, (n % 241) as u8, 0, 0])
+            .collect();
+        assert!(
+            wide_text(&binary).is_none() || {
+                let text = wide_text(&binary).unwrap();
+                !crate::identity::looks_like_json(&text)
+            }
+        );
     }
 
     /// Every copy of an api input or field answers, not only the
