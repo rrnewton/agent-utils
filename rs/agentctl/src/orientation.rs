@@ -12,38 +12,116 @@ use std::path::Path;
 use crate::profiles::{setting_value, SettingValue};
 
 /// The `settings.json` key that sets the verdict words a registry
-/// teaches and watches for: a list of non-empty strings. With exactly
-/// two, the order is finished, then blocked. Absent or unusable is
-/// the `DONE:` / `BLOCKED:` default.
+/// teaches and watches for: 1 to 16 markers, each 1 to 64 bytes
+/// (see [`validate_markers`]). With exactly two, the order is
+/// finished, then blocked. Absent or unusable is the `DONE:` /
+/// `BLOCKED:` default.
 pub(crate) const DONE_MARKERS_KEY: &str = "done_markers";
+
+/// Most verdict words a registry may set.
+pub(crate) const MAX_MARKERS: usize = 16;
+/// Most bytes one verdict word may hold. Sixteen of these keep the
+/// rendered orientation near a kilobyte, clear of both the typed
+/// prompt limit and the turnover journal bound.
+pub(crate) const MAX_MARKER_BYTES: usize = 64;
 
 /// The verdict words when the registry doesn't set its own.
 pub(crate) fn default_markers() -> Vec<String> {
     vec!["DONE:".to_owned(), "BLOCKED:".to_owned()]
 }
 
-/// The registry's verdict words from `settings.json`, read tolerantly
-/// like the other keys: anything that isn't a non-empty list of
-/// non-empty strings is the default, because a damaged settings file
-/// must never stop a start or a help command.
-pub(crate) fn markers(registry: &Path) -> Vec<String> {
+/// Why `markers` can't be verdict words, when it can't. The rule
+/// mirrors what the parsers strip, because a marker they strip away
+/// can never match: interactive verdicts strip leading whitespace
+/// and one reply bullet, the headless one also `*`, `_` and `#`, and
+/// the queue's text rule escapes control and direction characters in
+/// the taught text while a watcher would keep the raw bytes. So: 1
+/// to 16 markers, no duplicates, each 1 to 64 bytes with no leading
+/// or trailing whitespace, no control or direction character
+/// anywhere (tabs and newlines included), and a first character that
+/// isn't whitespace, `*`, `_`, `#` or a reply bullet. A marker
+/// that's a prefix of another still matches, so it isn't refused.
+/// The Python edition holds the same rule, and the pinned
+/// `--done-marker` flag takes it too, as a usage error rather than a
+/// fallback.
+pub(crate) fn validate_markers(markers: &[String]) -> Result<(), String> {
+    if markers.is_empty() || markers.len() > MAX_MARKERS {
+        return Err(format!(
+            "it must hold 1 to {MAX_MARKERS} markers, got {}",
+            markers.len()
+        ));
+    }
+    for (index, marker) in markers.iter().enumerate() {
+        let at = format!("marker {}", index + 1);
+        if marker.is_empty() || marker.len() > MAX_MARKER_BYTES {
+            return Err(format!(
+                "{at} must be 1 to {MAX_MARKER_BYTES} bytes, got {}",
+                marker.len()
+            ));
+        }
+        if markers[..index].contains(marker) {
+            return Err(format!("{at} duplicates an earlier marker"));
+        }
+        if marker.trim() != marker {
+            return Err(format!("{at} has leading or trailing whitespace"));
+        }
+        if marker.chars().any(|character| {
+            character.is_control() || agent_queue::text::is_direction_control(character)
+        }) {
+            return Err(format!("{at} holds a control or direction character"));
+        }
+        // The whitespace test is redundant after the trim test above;
+        // it stays so this list reads as the whole first-character
+        // rule in one place.
+        if marker.chars().next().is_some_and(|first| {
+            first.is_whitespace() || matches!(first, '*' | '_' | '#' | '◆' | '●' | '⏺' | '•')
+        }) {
+            return Err(format!(
+                "{at} starts with whitespace, *, _, # or a reply bullet, \
+                 which the verdict parsers strip"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The registry's verdict words from `settings.json`, with a warning
+/// for the caller to print when a present value can't be used. A
+/// missing file or key, and a damaged file too, is the default
+/// without comment — damaged-file silence is what keeps the editions
+/// identical, since the Python reader can't tell damaged from
+/// absent — because a damaged settings file must never stop a start
+/// or a help command. A present-but-unusable value (not a list of
+/// strings [`validate_markers`] accepts) is the default whole, with
+/// the warning naming why: teaching words nothing listens for must
+/// never fail silently.
+pub(crate) fn markers(registry: &Path) -> (Vec<String>, Option<String>) {
     let SettingValue::Value(value) = setting_value(registry, DONE_MARKERS_KEY) else {
-        return default_markers();
+        return (default_markers(), None);
+    };
+    let unusable = |problem: String| {
+        (
+            default_markers(),
+            Some(format!(
+                "{DONE_MARKERS_KEY} in {} is unusable: {problem}; \
+                 using DONE: and BLOCKED:",
+                registry.join(crate::profiles::SETTINGS_FILE).display()
+            )),
+        )
     };
     let Some(items) = value.as_array() else {
-        return default_markers();
+        return unusable("it must be a list of strings".to_owned());
     };
-    let markers: Option<Vec<String>> = items
+    let Some(markers) = items
         .iter()
-        .map(|item| {
-            item.as_str()
-                .filter(|marker| !marker.is_empty())
-                .map(str::to_owned)
-        })
-        .collect();
-    match markers {
-        Some(markers) if !markers.is_empty() => markers,
-        _ => default_markers(),
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect::<Option<Vec<String>>>()
+    else {
+        return unusable("it must be a list of strings".to_owned());
+    };
+    match validate_markers(&markers) {
+        Ok(()) => (markers, None),
+        Err(problem) => unusable(problem),
     }
 }
 
@@ -255,6 +333,75 @@ mod tests {
     }
 
     #[test]
+    fn a_slash_brief_travels_bare_in_every_form_the_harness_acts_on() {
+        // The Python edition pins the same table; Rust's trim() set is
+        // the contract, so \x1c stays (Python's strip() would eat it)
+        // and a non-breaking space goes.
+        for (brief, slash) in [
+            ("/goal fix the parser", true),
+            ("/goal\tfix the parser", true),
+            ("/compact", true),
+            ("/compact\n", true),
+            ("  /goal fix it", true),
+            ("\t/goal fix it", true),
+            ("\u{a0}/goal fix it", true),
+            ("/goal fix it\nand then ship it", false),
+            ("/goal fix it\r\nmore", false),
+            ("\u{1c}/goal fix it", false),
+            ("/tmp/build.log shows it", false),
+            ("fix /goal later", false),
+            ("", false),
+            ("/", false),
+        ] {
+            assert_eq!(slash_brief(brief), slash, "{brief:?}");
+        }
+    }
+
+    #[test]
+    fn markers_the_parsers_could_never_match_are_refused_with_a_reason() {
+        let words = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(validate_markers(&words(&["DONE:", "BLOCKED:"])).is_ok());
+        assert!(validate_markers(&words(&["ONLY:"])).is_ok());
+        // A prefix of another marker still matches.
+        assert!(validate_markers(&words(&["BLOCKED", "BLOCKED:"])).is_ok());
+        assert!(validate_markers(&["X".repeat(64)]).is_ok());
+        assert!(validate_markers(&(0..16).map(|n| format!("M{n}:")).collect::<Vec<_>>()).is_ok());
+        for bad in [
+            words(&[]),
+            (0..17).map(|n| format!("M{n}:")).collect(),
+            words(&[""]),
+            vec!["X".repeat(65)],
+            // 64 bytes is bytes, not characters.
+            vec!["\u{e9}".repeat(33)],
+            words(&["DONE:", "DONE:"]),
+            words(&[" ", "DONE:"]),
+            words(&[" DONE:"]),
+            words(&["DONE: "]),
+            words(&["\u{a0}DONE:"]),
+            words(&["DONE:\u{a0}"]),
+            words(&["DO\nNE:"]),
+            words(&["DO\tNE:"]),
+            words(&["DONE:\u{1b}"]),
+            words(&["DONE:\u{202e}"]),
+            words(&["DONE:\u{2066}"]),
+            words(&["*DONE:"]),
+            words(&["_DONE:"]),
+            words(&["#DONE:"]),
+            words(&["\u{25c6}DONE:"]),
+            words(&["\u{25cf}DONE:"]),
+            words(&["\u{23fa}DONE:"]),
+            words(&["\u{2022}DONE:"]),
+        ] {
+            assert!(validate_markers(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn done_markers_come_from_settings_and_fall_back_tolerantly() {
         let root = std::env::temp_dir().join(format!(
             "agentctl-orientation-{}-{}",
@@ -266,22 +413,39 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let write = |text: &str| std::fs::write(root.join("settings.json"), text).unwrap();
-        assert_eq!(markers(&root), default_markers());
+        assert_eq!(markers(&root), (default_markers(), None));
         write(r#"{"done_markers": ["FINISHED:", "STUCK:"]}"#);
-        assert_eq!(markers(&root), ["FINISHED:", "STUCK:"]);
+        assert_eq!(
+            markers(&root),
+            (vec!["FINISHED:".to_owned(), "STUCK:".to_owned()], None)
+        );
         write(r#"{"done_markers": ["A:", "B:", "C:"]}"#);
-        assert_eq!(markers(&root), ["A:", "B:", "C:"]);
+        assert_eq!(markers(&root).0, ["A:", "B:", "C:"]);
+        // Present but unusable: the default whole, with a warning
+        // naming the key, so the drift isn't silent. One bad word
+        // poisons the set rather than teaching half of it.
         for invalid in [
             r#"{"done_markers": []}"#,
             r#"{"done_markers": ["", "B:"]}"#,
             r#"{"done_markers": "DONE:"}"#,
             r#"{"done_markers": [1]}"#,
-            r#"{"done_markers": null}"#,
-            "{}",
-            "not json",
+            r#"{"done_markers": ["DONE:", "DONE:"]}"#,
+            r#"{"done_markers": ["FINISHED:", " STUCK:"]}"#,
+            r#"{"done_markers": ["*DONE:"]}"#,
+            "{\"done_markers\": [\"DO\\nNE:\"]}",
         ] {
             write(invalid);
-            assert_eq!(markers(&root), default_markers(), "{invalid}");
+            let (words, warning) = markers(&root);
+            assert_eq!(words, default_markers(), "{invalid}");
+            let warning = warning.unwrap_or_else(|| panic!("no warning for {invalid}"));
+            assert!(warning.contains("done_markers"), "{warning}");
+            assert!(warning.contains("using DONE: and BLOCKED:"), "{warning}");
+        }
+        // Absent and damaged stay silent, which is the parity the
+        // Python reader can hold.
+        for silent in [r#"{"done_markers": null}"#, "{}", "not json", "[1, 2]"] {
+            write(silent);
+            assert_eq!(markers(&root), (default_markers(), None), "{silent}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

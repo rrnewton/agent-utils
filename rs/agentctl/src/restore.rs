@@ -4126,6 +4126,11 @@ fn recover_agent<A: ManagedApi + ?Sized>(
                     "queued_archived": result["queued_archived"].as_array().map_or(0, Vec::len),
                     "queued_uncertain": result["queued_uncertain"].as_array().map_or(0, Vec::len),
                     "queued_pending": result["queued_pending"].as_array().map_or(0, Vec::len),
+                    // An auto-fresh revive rides this row too, so its
+                    // teaching's actual state and any drain error surface
+                    // here rather than hiding in queue counts.
+                    "orientation": result.get("orientation").cloned().unwrap_or(Value::Null),
+                    "queued_drain_error": result.get("queued_drain_error").cloned().unwrap_or(Value::Null),
                 }),
                 Err(error) => {
                     json!({"name": name, "action": "refused", "reason": error.to_string()})
@@ -4232,6 +4237,10 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
             .map(|session| format!(" ({session})"))
             .unwrap_or_default()
     );
+    // An ordinary send, deliberately: the teaching's barrier orders
+    // this warning after it, but nothing puts the warning ahead of the
+    // carried queue, whose items were queued long before it. The same
+    // holds for the resume briefs and catch-up prompts below.
     let prompted = manager.send_identified(
         name,
         &prompt,
@@ -4269,6 +4278,17 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
             eprintln!("agentctl: lineage of {name} not recorded: {error}");
         }
     }
+    // Rejudged after the warning's drain, which may have landed it.
+    let mut orientation = result.get("orientation").cloned().unwrap_or(Value::Null);
+    if let Some(id) = orientation["message_id"].as_str().map(str::to_owned) {
+        if let Ok((receipt, _)) = manager.receipt(name, &id) {
+            orientation["state"] = receipt["state"].clone();
+            orientation["delivered"] = json!(receipt["state"] == "delivered");
+            if receipt["state"] != "delivered" && receipt["reason"].is_string() {
+                orientation["reason"] = receipt["reason"].clone();
+            }
+        }
+    }
     json!({
         "name": name,
         "action": "revived-fresh",
@@ -4281,9 +4301,24 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
         "session": session,
         "reason": reason,
         "warning": warning,
+        "orientation": orientation,
+        "queued_drain_error": result.get("queued_drain_error").cloned().unwrap_or(Value::Null),
         "first_prompt": match prompted {
             Ok(queued) => json!(queued)["outcome"].clone(),
-            Err(error) => json!(format!("not queued: {error}")),
+            Err(error) => {
+                // Pending behind the barrier isn't unqueued, and the
+                // distinction matters to whoever reads the boot log.
+                let state = manager
+                    .receipt(name, &format!("restore-fresh-{}", &session[..8.min(session.len())]))
+                    .ok()
+                    .and_then(|(receipt, _)| receipt["state"].as_str().map(str::to_owned));
+                json!(match state.as_deref() {
+                    Some("pending" | "held" | "inflight") => {
+                        format!("queued and {}: {error}", state.unwrap_or_default())
+                    }
+                    _ => format!("not queued: {error}"),
+                })
+            }
         },
     })
 }
@@ -7305,6 +7340,10 @@ pub fn restore<A: ManagedApi + ?Sized>(
     }
     // The "I'm back" summary to every bridge registry and each revived agent's
     // catch-up prompt, queued without blocking (#746 restore-im-back).
+    // These are ordinary prompts, as the fresh warning is: a fresh
+    // lane's barrier puts them after its teaching, but they may sit
+    // behind the queue the revive carried, and no order here claims
+    // otherwise.
     report["im_back"] = if !options.dry_run && herdr_ready && coordinator_ok {
         json!(crate::restore_notice::after_restore(
             client,

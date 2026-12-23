@@ -1139,55 +1139,115 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record.lifecycle = "running".to_owned();
         self.save(&record)?;
 
+        // Two stages fail differently here, and the wording keeps
+        // them apart. A workspace-policy refusal is definite,
+        // because nothing was sent. A send error isn't: after the
+        // tool ran, `cloud_send_record`'s own error says the input
+        // may or may not have been delivered and prints the retry
+        // under its idempotency key, so the outer sentence must not
+        // claim it wasn't delivered — an operator who believed that
+        // and resent by hand, rather than with the printed key,
+        // would teach the agent twice.
         let mut deferred = None;
         if let Some(brief) = goal_brief.filter(|_| verified) {
             // The viewer start can take seconds; recheck placement immediately before delivery,
             // exactly as an ordinary send does. The orientation follows
             // only a goal that actually landed: a refused policy or a
             // failed goal sends no teaching after it.
-            let delivered = self
-                .cloud_workspace_policy(&record)
-                .and_then(|()| self.cloud_send_record(&record, brief, None));
-            match delivered {
-                Ok(_) => {
+            match self.cloud_workspace_policy(&record) {
+                Err(error) => {
+                    deferred = Some(format!(
+                        "session {session} is running and attached, but its /goal brief was not delivered: the workspace policy refused it before anything was sent: {error}"
+                    ));
+                }
+                Ok(()) => match self.cloud_send_record(&record, brief, None) {
+                    Ok(_) => {
+                        if let Err(error) = self.cloud_send_record(
+                            &record,
+                            orientation.as_deref().expect("a brief brings one"),
+                            None,
+                        ) {
+                            deferred = Some(format!(
+                                "session {session} is running and attached and its /goal brief was delivered, but sending the orientation after it didn't succeed: {error}"
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        deferred = Some(format!(
+                            "session {session} is running and attached, but sending its /goal brief didn't succeed, and no orientation followed it: {error}"
+                        ));
+                    }
+                },
+            }
+        } else if slash_brief && verified {
+            // The slash brief rode --prompt bare; its orientation is
+            // the next input, under the same placement recheck an
+            // ordinary send gets.
+            match self.cloud_workspace_policy(&record) {
+                Err(error) => {
+                    deferred = Some(format!(
+                        "session {session} is running and attached and its slash brief was its first input, but the orientation after it was not delivered: the workspace policy refused it before anything was sent: {error}"
+                    ));
+                }
+                Ok(()) => {
                     if let Err(error) = self.cloud_send_record(
                         &record,
                         orientation.as_deref().expect("a brief brings one"),
                         None,
                     ) {
                         deferred = Some(format!(
-                            "session {session} is running and attached and its /goal brief was delivered, but the orientation after it was not: {error}"
+                            "session {session} is running and attached and its slash brief was its first input, but sending the orientation after it didn't succeed: {error}"
                         ));
                     }
                 }
-                Err(error) => {
-                    deferred = Some(format!(
-                        "session {session} is running and attached, but its /goal brief was not delivered: {error}"
-                    ));
-                }
-            }
-        } else if slash_brief && verified {
-            // The slash brief rode --prompt bare; its orientation is
-            // the next input, under the same placement recheck an
-            // ordinary send gets.
-            let delivered = self.cloud_workspace_policy(&record).and_then(|()| {
-                self.cloud_send_record(
-                    &record,
-                    orientation.as_deref().expect("a brief brings one"),
-                    None,
-                )
-            });
-            if let Err(error) = delivered {
-                deferred = Some(format!(
-                    "session {session} is running and attached and its slash brief was its first input, but the orientation after it was not delivered: {error}"
-                ));
             }
         }
         if !verified {
-            let brief = if options.brief.is_some() {
-                "the brief was NOT queued, and neither was its orientation; "
+            // Exit 9 verifies no node clause; it says nothing about
+            // a prompt create already carried, so each brief shape
+            // gets the claim the code can actually make. Only a goal
+            // was genuinely withheld. A slash or ordinary brief rode
+            // --prompt and may already be running, so those cases
+            // send the operator to the tab and offer no send command:
+            // that invitation is how the work would run twice.
+            let (brief, next) = if leading_goal {
+                (
+                    "its /goal brief was withheld, because a goal only travels to a verified session, and no orientation was sent; ".to_owned(),
+                    format!(
+                        "inspect it with `{}`, deliver work with `{}`, or retire it with `{}`",
+                        self.agentctl_command(&["status", agent_name]),
+                        self.agentctl_command(&["send", agent_name, "--file", "PROMPT"]),
+                        self.agentctl_command(&["stop", agent_name]),
+                    ),
+                )
+            } else if slash_brief {
+                (
+                    "its slash brief rode --prompt into create and may already be running; its orientation was not sent. Look at the attached tab before sending anything, because sending the brief again could run it twice; ".to_owned(),
+                    format!(
+                        "inspect it with `{}`, or retire it with `{}`",
+                        self.agentctl_command(&["status", agent_name]),
+                        self.agentctl_command(&["stop", agent_name]),
+                    ),
+                )
+            } else if options.brief.is_some() {
+                (
+                    "its brief, with its orientation above it, rode --prompt into create, and exit 9 doesn't say whether the session took it, so the work may or may not be running. Look at the attached tab before sending anything, because sending the brief again could run it twice; ".to_owned(),
+                    format!(
+                        "inspect it with `{}`, or retire it with `{}`",
+                        self.agentctl_command(&["status", agent_name]),
+                        self.agentctl_command(&["stop", agent_name]),
+                    ),
+                )
             } else {
-                ""
+                (
+                    String::new(),
+                    format!(
+                        "inspect it with `{}`, deliver work with `{}`, or retire it with `{}`",
+                        self.agentctl_command(&["status", agent_name]),
+                        self.agentctl_command(&["send", agent_name, "--file", "PROMPT"]),
+                        self.agentctl_command(&["stop", agent_name]),
+                    ),
+                )
             };
             let note = record
                 .agentcloud
@@ -1195,10 +1255,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .and_then(|cloud| cloud.create_note.clone())
                 .map_or_else(String::new, |note| format!(" ({note})"));
             deferred = Some(format!(
-                "agentcloudctl create exited 9: session {session} exists but its node clause is UNVERIFIED{note}; {brief}the agentterm tab is attached. Do not start it again: inspect it with `{}`, deliver work with `{}`, or retire it with `{}`",
-                self.agentctl_command(&["status", agent_name]),
-                self.agentctl_command(&["send", agent_name, "--file", "PROMPT"]),
-                self.agentctl_command(&["stop", agent_name]),
+                "agentcloudctl create exited 9: session {session} exists but its node clause is UNVERIFIED{note}; {brief}the agentterm tab is attached. Do not start it again: {next}"
             ));
         }
         if let Some(message) = deferred {
@@ -3188,6 +3245,13 @@ if [ "$verb" = send ] && [ -n "${AGENTCLOUD_SESSION_ID:-}" ]; then
     exit 1
   fi
 fi
+if [ -f "$dir/responses/$verb.exit-second" ]; then
+  count=$(ls "$dir/calls" | grep -c -- "-$verb$" || true)
+  if [ "$count" -ge 2 ]; then
+    echo "agentcloudctl: the service didn't answer" >&2
+    exit "$(cat "$dir/responses/$verb.exit-second")"
+  fi
+fi
 [ -f "$dir/responses/$verb.stdout" ] && cat "$dir/responses/$verb.stdout"
 [ -f "$dir/responses/$verb.sleep" ] && sleep "$(cat "$dir/responses/$verb.sleep")"
 [ -f "$dir/responses/$verb.stderr" ] && cat "$dir/responses/$verb.stderr" >&2
@@ -3632,6 +3696,10 @@ exit 0
 
     #[test]
     fn unverified_create_keeps_the_session_attached_but_fails_loudly() {
+        // An ordinary brief rode --prompt, orientation above it, and
+        // exit 9 says nothing about whether the session took it.
+        // The old wording claimed neither was queued and offered a
+        // send, which is how the work would run twice.
         let fixture = Fixture::new();
         fixture.respond(
             "create",
@@ -3640,13 +3708,132 @@ exit 0
             Some(9),
         );
         let message = fixture.start(Some("task")).unwrap_err().to_string();
-        assert!(message.contains("UNVERIFIED"));
-        assert!(message.contains("brief was NOT queued, and neither was its orientation"));
-        assert!(message.contains("Do not start it again"));
+        assert!(message.contains("UNVERIFIED"), "{message}");
+        assert!(message.contains("may or may not be running"), "{message}");
+        assert!(
+            message.contains("Look at the attached tab before sending anything"),
+            "{message}"
+        );
+        assert!(!message.contains("NOT queued"), "{message}");
+        assert!(!message.contains("deliver work with"), "{message}");
+        assert!(message.contains("Do not start it again"), "{message}");
         let record = fixture.record();
         assert_eq!(record["lifecycle"], "running");
         assert_eq!(record["agentcloud"]["verified"], false);
         assert_eq!(fixture.herdr.commands.lock().unwrap().len(), 1);
+        // The prompt really did ride create, which is the point.
+        assert!(fixture.calls()[0].contains(&"--prompt".to_owned()));
+
+        // A goal is the one definite case: it was withheld, so the
+        // send command is safe to offer.
+        let fixture = Fixture::new();
+        fixture.respond("create", Some(&format!("{SESSION}\n")), None, Some(9));
+        let message = fixture
+            .start(Some("/goal finish the migration"))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("was withheld"), "{message}");
+        assert!(message.contains("no orientation was sent"), "{message}");
+        assert!(message.contains("deliver work with"), "{message}");
+        assert!(!fixture.calls()[0].contains(&"--prompt".to_owned()));
+        assert!(!fixture.verbs().iter().any(|verb| verb == "send"));
+
+        // A slash brief may already be running bare; only its
+        // orientation definitely wasn't sent.
+        let fixture = Fixture::new();
+        fixture.respond("create", Some(&format!("{SESSION}\n")), None, Some(9));
+        let message = fixture.start(Some("/help")).unwrap_err().to_string();
+        assert!(
+            message.contains("slash brief rode --prompt into create and may already be running"),
+            "{message}"
+        );
+        assert!(
+            message.contains("its orientation was not sent"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Look at the attached tab before sending anything"),
+            "{message}"
+        );
+        assert!(!message.contains("deliver work with"), "{message}");
+        assert!(!fixture.verbs().iter().any(|verb| verb == "send"));
+
+        // No brief at all keeps the old next steps.
+        let fixture = Fixture::new();
+        fixture.respond("create", Some(&format!("{SESSION}\n")), None, Some(9));
+        let message = fixture.start(None).unwrap_err().to_string();
+        assert!(message.contains("deliver work with"), "{message}");
+        assert!(!message.contains("brief"), "{message}");
+    }
+
+    #[test]
+    fn a_cloud_send_that_didnt_succeed_never_claims_nothing_arrived() {
+        // After the tool ran, the inner error says the input may or
+        // may not have been delivered and prints the idempotent
+        // retry. The outer sentence used to say "was not delivered",
+        // inviting a hand resend that teaches the agent twice. A
+        // policy refusal stays definite, and its test is
+        // `a_deferred_startup_goal_rechecks_the_workspace_policy`.
+        let check = |message: &str| {
+            assert!(
+                message.contains("may or may not have been delivered"),
+                "{message}"
+            );
+            assert!(message.contains("--message-id"), "{message}");
+            assert!(message.contains("idempotency key"), "{message}");
+            assert!(!message.contains("was not delivered"), "{message}");
+            assert!(!message.contains("after it was not:"), "{message}");
+        };
+        // The slash brief's orientation.
+        let fixture = Fixture::new();
+        fixture.respond("send", None, Some("orchestrator unavailable\n"), Some(1));
+        let message = fixture.start(Some("/help")).unwrap_err().to_string();
+        assert!(
+            message.contains("sending the orientation after it didn't succeed"),
+            "{message}"
+        );
+        check(&message);
+        // The goal itself, with no teaching after it.
+        let fixture = Fixture::new();
+        fixture.respond("send", None, Some("orchestrator unavailable\n"), Some(1));
+        let message = fixture
+            .start(Some("/goal finish the migration"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("sending its /goal brief didn't succeed"),
+            "{message}"
+        );
+        check(&message);
+        assert_eq!(
+            fixture
+                .verbs()
+                .iter()
+                .filter(|verb| *verb == "send")
+                .count(),
+            1,
+            "no orientation follows a failed goal"
+        );
+        // The goal landed and only its orientation didn't succeed.
+        let fixture = Fixture::new();
+        fs::write(fixture.root.join("tools/responses/send.exit-second"), "1").unwrap();
+        let message = fixture
+            .start(Some("/goal finish the migration"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("/goal brief was delivered, but sending the orientation"),
+            "{message}"
+        );
+        check(&message);
+        assert_eq!(
+            fixture
+                .verbs()
+                .iter()
+                .filter(|verb| *verb == "send")
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -5803,12 +5990,35 @@ exit 0
             message.contains("/goal brief was not delivered"),
             "{message}"
         );
+        assert!(
+            message.contains("before anything was sent"),
+            "a policy refusal is the definite stage: {message}"
+        );
         assert!(message.contains("\"elsewhere\""), "{message}");
         assert!(
             !fixture.verbs().iter().any(|verb| verb == "send"),
             "the goal, or its orientation, was delivered to a misplaced agent"
         );
         assert_eq!(fixture.record()["lifecycle"], "running");
+
+        // The slash orientation takes the same recheck, with the
+        // same definite wording: its brief was the first input, and
+        // nothing else was sent.
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        *fixture.herdr.relabel_on_command.lock().unwrap() = Some("elsewhere".to_owned());
+        let message = fixture
+            .manager()
+            .with_project_workspace(Some("subagents"))
+            .start("sub-worker", &fixture.root, fixture.options(Some("/help")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("orientation after it was not delivered"),
+            "{message}"
+        );
+        assert!(message.contains("before anything was sent"), "{message}");
+        assert!(!fixture.verbs().iter().any(|verb| verb == "send"));
     }
 
     #[test]

@@ -629,7 +629,11 @@ fn classify(path: &Path, document: &Map<String, Value>) -> ItemClass {
 
 /// Whether an item may join a combined turn-boundary prompt (#1479). A
 /// turnover handoff must reach the new session as its own first input, and a
-/// slash command opens a harness menu: both always go alone.
+/// slash command opens a harness menu: both always go alone. So does an
+/// item carrying a `delivery_order` (owner 358): it never starts or joins
+/// a batch, because a combined input would put other work in the same
+/// turn as the teaching a barrier was meant to put first, or ahead of
+/// the slash an `after` waits for.
 fn is_batchable(path: &Path, document: &Map<String, Value>) -> bool {
     let text = document
         .get("text")
@@ -645,7 +649,78 @@ fn is_batchable(path: &Path, document: &Map<String, Value>) -> bool {
     let handoff = queue::message_id_from_path(path)
         .is_ok_and(|identifier| identifier.starts_with("turnover-"))
         || sender == "agentctl-turnover";
-    !handoff && !text.trim_start().starts_with('/')
+    !handoff && !text.trim_start().starts_with('/') && !document.contains_key(queue::DELIVERY_ORDER)
+}
+
+/// A malformed barrier head: the standing items back, its path, and
+/// why its order can't be read.
+type MalformedHead = (Vec<selection::PendingItem>, PathBuf, String);
+
+/// The pending items a scan may offer selection, under the queue's
+/// delivery orders (owner 358), plus a malformed head to file first
+/// when one stands. `items` is live and in queue order, dead items
+/// already filed, so a dependency that's processed, failed,
+/// cancelled, expired, superseded or missing simply isn't here and
+/// releases its dependent, exactly as a pane drain reads it.
+///
+/// A barrier in flight holds everything pending, and a pending
+/// barrier leaves only the lowest-sequence one (ties in queue
+/// order), owner and urgent work included: selection then writes it
+/// alone at a boundary, and writes nothing mid-turn while it waits
+/// for one. An `after` item is held only while its dependency is
+/// pending or in flight, so ordinary work may still pass a held
+/// slash and only its teaching can't. That bound is worth stating
+/// plainly: an owner item that arrives before the wrapper's first
+/// pickup can still run before the brief, as it always could, but
+/// the orientation can never run before the slash it follows, and a
+/// non-slash brief carries no barrier at all. A malformed order
+/// counts as a barrier head for the others; the caller files it
+/// invalid at its own turn and asks again, so nothing behind it
+/// types first and it isn't ignored either. An ambiguous in-flight
+/// barrier, held for wrapper-start recovery, therefore holds the
+/// queue until that restart quarantines it, which its receipt names.
+fn ordered_pending(
+    items: Vec<selection::PendingItem>,
+    inflight: &[(String, Map<String, Value>)],
+) -> std::result::Result<Vec<selection::PendingItem>, MalformedHead> {
+    let rank = |document: &Map<String, Value>| match queue::delivery_order(document) {
+        Some(Err(_)) => Some((0u8, 0u32)),
+        Some(Ok(queue::DeliveryOrder::Barrier { sequence })) => Some((1, sequence)),
+        _ => None,
+    };
+    if inflight
+        .iter()
+        .any(|(_, document)| rank(document).is_some())
+    {
+        return Ok(Vec::new());
+    }
+    let head = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, document))| rank(document).map(|rank| (rank, index)))
+        .min()
+        .map(|(_, index)| index);
+    if let Some(head) = head {
+        if let Some(Err(why)) = queue::delivery_order(&items[head].1) {
+            let path = items[head].0.clone();
+            return Err((items, path, why));
+        }
+        return Ok(items.into_iter().nth(head).into_iter().collect());
+    }
+    let standing: HashSet<String> = items
+        .iter()
+        .filter_map(|(path, _)| queue::message_id_from_path(path).ok())
+        .chain(inflight.iter().map(|(id, _)| id.clone()))
+        .collect();
+    Ok(items
+        .into_iter()
+        .filter(|(_, document)| {
+            !matches!(
+                queue::delivery_order(document),
+                Some(Ok(queue::DeliveryOrder::After { id })) if standing.contains(&id)
+            )
+        })
+        .collect())
 }
 
 /// The text handed to the harness for one item: its stored text under the queue's text rule,
@@ -1691,7 +1766,50 @@ impl Wrapper {
                 .entry(identifier)
                 .or_insert(self.boundary);
         }
-        Ok(items)
+        // Delivery orders last, over the live list (owner 358): a
+        // held normal keeps the age remembered above, and a
+        // dependency this scan filed dead releases its dependent in
+        // this same scan. A malformed head files invalid here and
+        // the gate asks again, so the queue behind it proceeds.
+        let inflight: Vec<(String, Map<String, Value>)> =
+            queue::json_paths(&self.directories.inflight)?
+                .into_iter()
+                .filter_map(|path| {
+                    Some((
+                        queue::message_id_from_path(&path).ok()?,
+                        queue::load_message(&path).ok()?,
+                    ))
+                })
+                .collect();
+        loop {
+            match ordered_pending(items, &inflight) {
+                Ok(eligible) => return Ok(eligible),
+                Err((standing, path, why)) => {
+                    items = standing
+                        .into_iter()
+                        .filter(|(candidate, _)| candidate != &path)
+                        .collect();
+                    let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+                    if path.exists() {
+                        let error = format!(
+                            "invalid delivery_order: {why}; the prompt was never typed, \
+                             and nothing behind it typed first"
+                        );
+                        let identifier = queue::quarantine_raw(
+                            &path,
+                            &self.directories.failed,
+                            "invalid_message",
+                            &error,
+                        )?;
+                        self.emit(
+                            "error",
+                            Some(&identifier),
+                            json!({"class": "invalid_message", "queue_id": identifier, "message": error}),
+                        )?;
+                    }
+                }
+            }
+        }
     }
 
     fn maybe_deliver(&mut self) -> Result<()> {
@@ -1743,7 +1861,11 @@ impl Wrapper {
         // vanished, was set aside, or left the consume map, in which
         // case the next `pending()` files the raw-slash or invalid file
         // that `consume_item` refused, and a non-mandatory batch answers
-        // false only when every member settled that way. Busy cannot
+        // false only when every member settled that way. A claim-time
+        // delivery-order hold is the one false that settles nothing
+        // itself: the barrier or dependency that arrived during
+        // selection is exactly what the rescan then offers or files,
+        // so the loop still moves. Busy cannot
         // change inside the loop, because harness lines are read by the
         // same thread between ticks.
         loop {
@@ -1790,6 +1912,14 @@ impl Wrapper {
         let queue_id = queue::message_id_from_path(path)?;
         if self.consume.contains_key(&queue_id) {
             self.consume_item(path, &queue_id)?;
+            return Ok(false);
+        }
+        // The decisive delivery-order check (owner 358): selection
+        // read a snapshot, and a barrier or a dependency can arrive
+        // between that scan and this claim. The pane drain's own
+        // gate judges it, so the two drainers can't read the field
+        // differently at the moment that counts.
+        if crate::agent::delivery_order_hold(&self.queue_root, &queue_id, &document).is_some() {
             return Ok(false);
         }
         let filename = path.file_name().expect("queued path has a file name");
@@ -1894,6 +2024,18 @@ impl Wrapper {
         mandatory_head: bool,
     ) -> Result<bool> {
         let lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+        // As in `deliver`, before any member moves: a barrier that
+        // arrived during selection holds the whole group, and the
+        // rescan offers the barrier instead.
+        if group.iter().any(|(path, document)| {
+            path.exists()
+                && queue::message_id_from_path(path).is_ok_and(|identifier| {
+                    crate::agent::delivery_order_hold(&self.queue_root, &identifier, document)
+                        .is_some()
+                })
+        }) {
+            return Ok(false);
+        }
         let uuid = self
             .config
             .adapter

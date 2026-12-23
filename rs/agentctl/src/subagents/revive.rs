@@ -1757,11 +1757,22 @@ pub(super) struct Journal {
 }
 
 /// The outcome of carrying one archived queue into its new generation (#1413).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct QueueCarry {
     carried: Vec<Value>,
     archived: Vec<Value>,
     uncertain: Vec<Value>,
+}
+
+/// What a finished revive queue work left in the new queue, durable before
+/// its journal went (owner 358): the fresh start it recognised, the
+/// teaching and notice it queued as barriers, and the carry it made. The
+/// caller drains once and judges all of it from the queue's actual state,
+/// so nothing here claims a delivery.
+struct FinishedQueue {
+    fresh: Option<FreshStart>,
+    orientation: Option<(String, Option<String>)>,
+    carry: QueueCarry,
 }
 
 pub(super) fn token(value: &str) -> bool {
@@ -6574,6 +6585,73 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok((answer, judged))
     }
 
+    /// The whole first prompt a replace queues: the sender header, the
+    /// preamble, the orientation under the new name, the handoff and the
+    /// task, with their headings. The plan and the real run compose
+    /// through here, so a dry run can never approve bytes the run would
+    /// refuse. `record` supplies only the edge and token the orientation
+    /// reads, which a target clone and the standing record share.
+    fn replace_first_prompt(
+        &self,
+        record: &AgentRecord,
+        name: &str,
+        harness: &str,
+        from: &str,
+        from_session: Option<&str>,
+        options: &ReplaceOptions,
+    ) -> String {
+        let mut text = format!(
+            "{}\n[agentctl replace] You are {}, starting a fresh {harness} \
+             session for a new task. Your previous {from} conversation{} \
+             ended and did not carry over, and neither did its chat \
+             bindings or children. Background shells, monitors, \
+             crons and goals from before are gone.",
+            options.sender_header,
+            options.new_name.as_deref().unwrap_or(name),
+            from_session
+                .map(|session| format!(" ({session})"))
+                .unwrap_or_default()
+        );
+        // Owner 358: the orientation rides this journalled prompt, under
+        // the sender header it already opens with and taught under the
+        // new name, since the rename happens after the revive. A crash
+        // rerun reuses the prior journal's text whole, so nobody is
+        // taught twice, and the generic revive path is suppressed for a
+        // replace.
+        text.push_str(&format!(
+            "\n\n{}",
+            self.orientation_for_record(
+                record,
+                options.new_name.as_deref().unwrap_or(name),
+                false,
+            )
+        ));
+        if let Some(handoff) = &options.handoff {
+            text.push_str(&format!(
+                "\n\n## Handoff from the previous session\n\n{}",
+                handoff.trim_end()
+            ));
+        }
+        text.push_str(&format!("\n\n## Your task\n\n{}", options.brief));
+        text
+    }
+
+    /// The exact refusal the enqueue would apply to a replace's composed
+    /// first prompt, with the collapsed-paste warning beside it. Brief
+    /// plus handoff isn't the text that queues, and measuring that subset
+    /// missed near-limit prompts until the session had already exited.
+    fn check_replace_prompt(prompt: &str) -> std::result::Result<(), String> {
+        if let Some(refusal) =
+            agent::enqueue_refusal(prompt, false, Some(agent::MAX_TYPED_PROMPT_BYTES))
+        {
+            return Err(refusal);
+        }
+        if let Ok(Some(warning)) = agent::prompt_size_check(prompt) {
+            eprintln!("agentctl replace: {warning}");
+        }
+        Ok(())
+    }
+
     /// Plan a replace, changing nothing.
     pub fn replace_plan(&self, name: &str, options: &ReplaceOptions) -> Result<Value> {
         let record = self.load(name)?;
@@ -6628,6 +6706,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(effort) = &options.effort {
             crate::profiles::validate_effort(&harness, effort)?;
         }
+        // The identical bytes the run would journal, checked with the
+        // identical refusal, so the plan can't approve a replace that
+        // the run refuses at its first step.
+        let from_session = record
+            .effective_native_session()
+            .map(|n| n.value)
+            .or_else(|| record.session_value.clone());
+        Self::check_replace_prompt(&self.replace_first_prompt(
+            &record,
+            name,
+            &harness,
+            &record.harness,
+            from_session.as_deref(),
+            options,
+        ))
+        .map_err(fail)?;
         let waiting = self.replace_waiting(&record, None)?;
         if !waiting.is_empty() && options.pending == ReplacePending::Refuse {
             return Err(self.pending_refusal(name, &waiting));
@@ -7252,6 +7346,77 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // a reused shell can't receive those values (#1139). Everything
         // else stays in the recorded pane, and that stays proved.
         let require_reuse = target.environment_names.is_empty();
+        let switch = json!({"from": from, "from_session": from_session,
+            "harness": target.harness, "profile": profile_name, "session": fresh});
+        let brief_id = prior
+            .as_ref()
+            .and_then(|doc| doc["replace"]["message_id"].as_str().map(str::to_owned))
+            .or_else(|| {
+                replace.map(|options| {
+                    options
+                        .message_id
+                        .clone()
+                        .unwrap_or_else(|| format!("replace-{}", &fresh[..8.min(fresh.len())]))
+                })
+            });
+        let first_prompt = prior
+            .as_ref()
+            .and_then(|doc| doc["replace"]["brief"].as_str().map(str::to_owned))
+            .or_else(|| {
+                replace.map(|options| {
+                    self.replace_first_prompt(
+                        &target,
+                        name,
+                        &target.harness,
+                        &from,
+                        from_session.as_deref(),
+                        options,
+                    )
+                })
+            });
+        // The composed prompt is judged before anything changes, with
+        // the exact refusal its enqueue would apply. Composition used
+        // to sit below the side effects, so a near-limit brief lost a
+        // forced lane its turn and its queue, exited the session, may
+        // have recycled the slot, and only then refused at the queue,
+        // with every rerun refusing the same journalled text.
+        if let Some(prompt) = &first_prompt {
+            let already_queued = brief_id.as_ref().is_some_and(|id| {
+                self.queue(name)
+                    .is_ok_and(|queue| agent::message_state(&queue, id).is_ok_and(|s| s.is_some()))
+            });
+            if !already_queued {
+                if let Err(refusal) = Self::check_replace_prompt(prompt) {
+                    let phase = prior
+                        .as_ref()
+                        .and_then(|doc| doc["phase"].as_str())
+                        .unwrap_or_default();
+                    return Err(fail(
+                        if prior.is_some() && !matches!(phase, "planned" | "exiting" | "") {
+                            format!(
+                                "the journalled first prompt can never be queued: {refusal}. \
+                             The old session has already exited and the replace journal \
+                             stands at {}, so no rerun with this brief can finish it; \
+                             recover the lane by hand from that journal (a shorter task \
+                             needs a fresh lane or a hand-edited journal, never a rerun \
+                             that pretends nothing changed)",
+                                journal_path.display()
+                            )
+                        } else if prior.is_some() {
+                            format!(
+                                "the journalled first prompt can never be queued: {refusal}. \
+                             The session hasn't exited, and the standing journal at {} \
+                             carries this same brief, so finish or discard that replace \
+                             before starting a shorter one",
+                                journal_path.display()
+                            )
+                        } else {
+                            refusal
+                        },
+                    ));
+                }
+            }
+        }
         // Only now, with the profile, model, effort, trust and launch
         // plan all proved, does anything change (#3137 review).
         if let (Some(options), None) = (replace, &prior) {
@@ -7308,63 +7473,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
             }
         }
-        let switch = json!({"from": from, "from_session": from_session,
-            "harness": target.harness, "profile": profile_name, "session": fresh});
-        let brief_id = prior
-            .as_ref()
-            .and_then(|doc| doc["replace"]["message_id"].as_str().map(str::to_owned))
-            .or_else(|| {
-                replace.map(|options| {
-                    options
-                        .message_id
-                        .clone()
-                        .unwrap_or_else(|| format!("replace-{}", &fresh[..8.min(fresh.len())]))
-                })
-            });
-        let first_prompt = prior
-            .as_ref()
-            .and_then(|doc| doc["replace"]["brief"].as_str().map(str::to_owned))
-            .or_else(|| {
-                replace.map(|options| {
-                    let mut text = format!(
-                        "{}\n[agentctl replace] You are {}, starting a fresh {} \
-                         session for a new task. Your previous {from} conversation{} \
-                         ended and did not carry over, and neither did its chat \
-                         bindings or children. Background shells, monitors, \
-                         crons and goals from before are gone.",
-                        options.sender_header,
-                        options.new_name.as_deref().unwrap_or(name),
-                        target.harness,
-                        from_session
-                            .as_deref()
-                            .map(|s| format!(" ({s})"))
-                            .unwrap_or_default()
-                    );
-                    // Owner 358: the orientation rides this journalled
-                    // prompt, under the sender header it already opens
-                    // with and taught under the new name, since the
-                    // rename happens after the revive. A crash rerun
-                    // reuses the prior journal's text whole, so nobody
-                    // is taught twice, and the generic revive path is
-                    // suppressed for a replace below.
-                    text.push_str(&format!(
-                        "\n\n{}",
-                        self.orientation_for_record(
-                            &target,
-                            options.new_name.as_deref().unwrap_or(name),
-                            false,
-                        )
-                    ));
-                    if let Some(handoff) = &options.handoff {
-                        text.push_str(&format!(
-                            "\n\n## Handoff from the previous session\n\n{}",
-                            handoff.trim_end()
-                        ));
-                    }
-                    text.push_str(&format!("\n\n## Your task\n\n{}", options.brief));
-                    text
-                })
-            });
         // Built at each write, because the exit's wait can cancel
         // arrivals and its before-exit hook judges the slot plan: the
         // `exiting` journal has to carry both.
@@ -7569,9 +7677,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 self.await_harness_gone(name, &id)?;
             }
             // The brief queues now, with the old harness gone and before
-            // the revive. Revive carries pending items with their ids and
-            // order and drains them itself, so the brief lands first and a
-            // message arriving during the relaunch lands behind it.
+            // the revive, and queue_first has already cancelled whatever
+            // arrived during the exit. The revive carries and drains it,
+            // but the brief carries no barrier: an owner prompt arriving
+            // during the relaunch still goes first, as it always has.
             if let Some(options) = replace {
                 if !options.keep_checkout && record.slot.is_some() && recycled.is_none() {
                     let plan = slot_plan.borrow().clone();
@@ -7712,6 +7821,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .map(|s| format!(" ({s})"))
                     .unwrap_or_default()
             );
+            let notice_id = format!("harness-switch-{}", &fresh[..8.min(fresh.len())]);
             if let Err(e) = self.send_identified(
                 name,
                 &brief,
@@ -7719,10 +7829,60 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     ready_timeout: Duration::from_secs(60),
                     ..DrainOptions::default()
                 },
-                Some(&format!("harness-switch-{}", &fresh[..8.min(fresh.len())])),
+                Some(&notice_id),
                 None,
             ) {
-                notes.push(format!("handoff notice not queued: {e}"));
+                // A notice pending behind the teaching's barrier is
+                // queued, and saying otherwise invites a duplicate.
+                // The queue itself decides which words are true.
+                let state = self
+                    .queue(name)
+                    .ok()
+                    .and_then(|queue| agent::receipt(&queue, &notice_id).ok())
+                    .map(|(receipt, _)| receipt);
+                notes.push(match state.as_ref().and_then(|r| r["state"].as_str()) {
+                    Some("pending" | "held" | "inflight") => format!(
+                        "the handoff notice ({notice_id}) is queued and {} ({}); it \
+                         drains after the teaching, and may sit behind the carried \
+                         queue: {e}",
+                        state.as_ref().unwrap()["state"]
+                            .as_str()
+                            .unwrap_or_default(),
+                        state.as_ref().unwrap()["reason"]
+                            .as_str()
+                            .unwrap_or("the pane wouldn't take it yet"),
+                    ),
+                    Some("unknown") | None => format!("handoff notice not queued: {e}"),
+                    Some(other) => {
+                        format!("the handoff notice ({notice_id}) is {other}: {e}")
+                    }
+                });
+            }
+        }
+        // An undelivered teaching keeps the journal, judged after the
+        // handoff send because that send's own drain may have delivered
+        // it. Success here used to delete the only record that a fresh
+        // conversation still hadn't been taught.
+        if let Some(id) = result["orientation"]["message_id"]
+            .as_str()
+            .map(str::to_owned)
+        {
+            if let Ok(queue) = self.queue(name) {
+                if let Ok((receipt, _)) = agent::receipt(&queue, &id) {
+                    result["orientation"]["state"] = receipt["state"].clone();
+                    result["orientation"]["delivered"] = json!(receipt["state"] == "delivered");
+                    if receipt["state"] != "delivered" {
+                        notes.push(format!(
+                            "the fresh conversation's orientation ({id}) is {}, not \
+                             delivered ({}); nothing behind its barrier types first, \
+                             and this journal stands until a rerun or a drain lands it",
+                            receipt["state"].as_str().unwrap_or("unknown"),
+                            receipt["reason"]
+                                .as_str()
+                                .unwrap_or("the pane wouldn't take it yet"),
+                        ));
+                    }
+                }
             }
         }
         if let Some(id) = &brief_id {
@@ -8309,9 +8469,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }),
             Err(error) => json!({"error": error.to_string()}),
         };
-        // The restart completed: the journal's work is done. A journal
-        // left by an interrupted run is consumed above.
-        let _ = fs::remove_file(&journal_path);
+        // The journal goes below, once the re-arm notice has had its
+        // drain and the teaching's actual state is known.
         let restart_journal = if resumed && prior_phase.as_deref() == Some("exiting") {
             "resumed-exiting"
         } else if resumed {
@@ -8408,6 +8567,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )
             .map(|_| true)
             .unwrap_or(false);
+        // A fresh mark's teaching, rejudged after every drain this
+        // restart made. Undelivered, it becomes a note and the restart
+        // journal stands, because deleting it would leave a fresh
+        // conversation that looks finished and hasn't been taught.
+        let mut orientation = result.get("orientation").cloned().unwrap_or(Value::Null);
+        let mut notes_out: Vec<String> = Vec::new();
+        if let Some(id) = orientation["message_id"].as_str().map(str::to_owned) {
+            if let Ok(queue) = self.queue(agent_name) {
+                if let Ok((receipt, _)) = agent::receipt(&queue, &id) {
+                    orientation["state"] = receipt["state"].clone();
+                    orientation["delivered"] = json!(receipt["state"] == "delivered");
+                    if receipt["state"] != "delivered" {
+                        notes_out.push(format!(
+                            "the fresh conversation's orientation ({id}) is {}, not \
+                             delivered ({}); nothing behind its barrier types first, \
+                             and the restart journal stands until a drain lands it",
+                            receipt["state"].as_str().unwrap_or("unknown"),
+                            receipt["reason"]
+                                .as_str()
+                                .unwrap_or("the pane wouldn't take it yet"),
+                        ));
+                    }
+                }
+            }
+        }
+        if notes_out.is_empty() {
+            let _ = fs::remove_file(&journal_path);
+        }
         Ok(json!({
             "name": agent_name,
             "action": "restarted",
@@ -8434,6 +8621,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "queued_delivered": result["queued_delivered"],
             "queued_archived": result["queued_archived"],
             "drain": drain_report,
+            "orientation": orientation,
+            "notes": notes_out,
             "peers": peers,
         }))
     }
@@ -8620,7 +8809,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // riding the revive — says yes.
         orient_fresh: bool,
     ) -> Result<Value> {
-        let (mut result, fresh) = self.revive_once(
+        let (mut result, finished) = self.revive_once(
             agent_name,
             dry_run,
             expected_token,
@@ -8629,121 +8818,158 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             recorded_only,
             planned,
             own_journal,
+            orient_fresh,
         )?;
-        if let Some(fresh) = fresh.filter(|_| orient_fresh && !dry_run) {
-            // Before the carry, while the new queue is still empty:
-            // carried items keep their old queued_at, so anything
-            // queued beside them would be typed last and the old
-            // work would reach the fresh conversation untaught. The
-            // ids derive from the fresh session, so a rerun queues
-            // nothing twice. Durability has one honest hole here —
-            // finish_revive already removed the journal, so a crash
-            // between it and this send loses the orientation and the
-            // carry alike, and no rerun revisits either; the journal
-            // field covers every interruption before that point.
-            let record = self.load(agent_name);
-            let suffix = &digest(fresh.session.as_bytes())[..16];
-            let mut orientation = serde_json::Map::new();
-            let send = |text: &str, id: String| {
-                self.send_identified(
-                    agent_name,
-                    text,
-                    DrainOptions {
-                        ready_timeout: Duration::from_secs(60),
-                        deliver_while_working: true,
-                        ..DrainOptions::default()
-                    },
-                    Some(&id),
-                    None,
-                )
-                .map(|queue| (id, queue))
-            };
-            match record {
-                Ok(record) => {
-                    let text = self.orientation_for_record(&record, &record.name, false);
-                    match send(&text, format!("orientation-{suffix}")) {
-                        Ok((id, queue)) => {
-                            orientation.insert("message_id".into(), json!(id));
-                            orientation
-                                .insert("delivered".into(), json!(queue.delivered.contains(&id)));
-                            orientation.insert("pending".into(), json!(queue.pending));
-                        }
-                        Err(error) => {
-                            orientation.insert("error".into(), json!(error.to_string()));
-                        }
-                    }
+        let Some(finished) = finished.filter(|_| !dry_run) else {
+            return Ok(result);
+        };
+        // The teaching, its notice and the carry are already durable:
+        // finish_revive queued and carried them under the locks, before
+        // the journal went. All that's left here is one drain and an
+        // honest report of where each item stands. A paused record
+        // doesn't drain, because the managed drain refuses one; its
+        // barrier waits in the queue and orders everything behind it
+        // whenever someone resumes the lane.
+        let carry = finished.carry;
+        let carried_ids: Vec<String> = carry
+            .carried
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        result["queued_carried"] = json!(carry.carried);
+        result["queued_archived"] = json!(carry.archived);
+        result["archived_prompts"] = result["queued_archived"].clone();
+        result["queued_uncertain"] = json!(carry.uncertain);
+        let paused = self.load(agent_name).is_ok_and(|record| record.paused);
+        let mut delivered: Vec<String> = Vec::new();
+        let mut drain_error: Option<String> = None;
+        if paused {
+            result["queued_drain"] = json!({
+                "delivered": [],
+                "pending": self.queue(agent_name).ok()
+                    .and_then(|queue| agent_queue::queue::pending_identifiers(&queue).ok())
+                    .unwrap_or_default(),
+                "outcome": "paused",
+                "detail": "the agent is paused, so nothing drained; the queue waits, \
+                           ordered, until it resumes",
+            });
+        } else if !carried_ids.is_empty() || finished.orientation.is_some() {
+            match self.drain(
+                agent_name,
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(60),
+                    deliver_while_working: true,
+                    ..DrainOptions::default()
+                },
+            ) {
+                Ok(queue) => {
+                    delivered = queue
+                        .delivered
+                        .iter()
+                        .filter(|id| carried_ids.contains(id))
+                        .cloned()
+                        .collect();
+                    result["queued_drain"] = json!({
+                        "delivered": queue.delivered,
+                        "pending": queue.pending,
+                        "cancelled": queue.cancelled,
+                        "quarantined": queue.quarantined,
+                        "blocked": queue.blocked,
+                        "outcome": format!("{:?}", queue.outcome),
+                    });
                 }
                 Err(error) => {
-                    orientation.insert("error".into(), json!(error.to_string()));
+                    drain_error = Some(error.to_string());
+                    result["queued_drain_error"] = json!(error.to_string());
                 }
             }
-            if let Some(notice) = &fresh.notice {
-                // The auto-fresh explanation the old plan set as a
-                // brief nothing sent, now actually delivered, right
-                // behind the orientation and ahead of the old queue.
-                match send(notice, format!("fresh-notice-{suffix}")) {
-                    Ok((id, queue)) => {
-                        orientation.insert("notice_message_id".into(), json!(id));
-                        orientation.insert(
-                            "notice_delivered".into(),
-                            json!(queue.delivered.contains(&id)),
-                        );
-                    }
-                    Err(error) => {
-                        orientation.insert("notice_error".into(), json!(error.to_string()));
+        }
+        // Queued delivered and pending are read from the queue, not from
+        // the drain's lists alone: a bare drain or an earlier interrupted
+        // attempt may have settled an item, and a filed item isn't
+        // pending however the drain that filed it reported.
+        let queue = self.queue(agent_name).ok();
+        let state_of = |id: &str| {
+            queue
+                .as_ref()
+                .and_then(|queue| agent::receipt(queue, id).ok().map(|(receipt, _)| receipt))
+        };
+        if let Some(queue) = &queue {
+            delivered = carried_ids
+                .iter()
+                .filter(|id| {
+                    matches!(
+                        agent::message_state(queue, id),
+                        Ok(Some(agent::QueueMessageState::Processed))
+                    )
+                })
+                .cloned()
+                .collect();
+        }
+        result["queued_pending"] = json!(carried_ids
+            .iter()
+            .filter(|id| {
+                queue.as_ref().is_some_and(|queue| {
+                    matches!(
+                        agent::message_state(queue, id),
+                        Ok(Some(
+                            agent::QueueMessageState::Pending | agent::QueueMessageState::Inflight
+                        ))
+                    )
+                })
+            })
+            .collect::<Vec<_>>());
+        result["queued_delivered"] = json!(delivered);
+        if let Some((id, notice)) = finished.orientation {
+            let mut orientation = serde_json::Map::new();
+            let receipt = state_of(&id);
+            let state = receipt
+                .as_ref()
+                .and_then(|receipt| receipt["state"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned());
+            orientation.insert("message_id".into(), json!(id));
+            orientation.insert("state".into(), json!(state));
+            orientation.insert("delivered".into(), json!(state == "delivered"));
+            if state != "delivered" {
+                if let Some(reason) = receipt
+                    .as_ref()
+                    .and_then(|receipt| receipt["reason"].as_str())
+                {
+                    orientation.insert("reason".into(), json!(reason));
+                }
+                if paused {
+                    orientation.insert(
+                        "detail".into(),
+                        json!(
+                            "queued as a barrier; the agent is paused, so it drains \
+                               first whenever the lane resumes"
+                        ),
+                    );
+                } else if let Some(error) = &drain_error {
+                    orientation.insert("error".into(), json!(error));
+                }
+            }
+            if let Some(notice) = notice {
+                let receipt = state_of(&notice);
+                let state = receipt
+                    .as_ref()
+                    .and_then(|receipt| receipt["state"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                orientation.insert("notice_message_id".into(), json!(notice));
+                orientation.insert("notice_state".into(), json!(state));
+                orientation.insert("notice_delivered".into(), json!(state == "delivered"));
+                if state != "delivered" {
+                    if let Some(reason) = receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt["reason"].as_str())
+                    {
+                        orientation.insert("notice_reason".into(), json!(reason));
                     }
                 }
             }
             result["orientation"] = Value::Object(orientation);
         }
-        if let Some(archive) = result["archive"].as_str().filter(|_| !dry_run) {
-            match self.carry_over_queue(agent_name, Path::new(archive)) {
-                Ok(carry) => {
-                    let carried_ids: Vec<String> = carry
-                        .carried
-                        .iter()
-                        .filter_map(|row| row["id"].as_str().map(str::to_owned))
-                        .collect();
-                    result["queued_carried"] = json!(carry.carried);
-                    result["queued_archived"] = json!(carry.archived);
-                    result["archived_prompts"] = result["queued_archived"].clone();
-                    result["queued_uncertain"] = json!(carry.uncertain);
-                    let mut delivered: Vec<String> = Vec::new();
-                    if !carried_ids.is_empty() {
-                        match self.drain(
-                            agent_name,
-                            DrainOptions {
-                                ready_timeout: Duration::from_secs(60),
-                                deliver_while_working: true,
-                                ..DrainOptions::default()
-                            },
-                        ) {
-                            Ok(queue) => {
-                                delivered = queue
-                                    .delivered
-                                    .into_iter()
-                                    .filter(|id| carried_ids.contains(id))
-                                    .collect();
-                                result["queued_drain"] = json!({
-                                    "delivered": delivered,
-                                    "pending": queue.pending,
-                                    "cancelled": queue.cancelled,
-                                    "quarantined": queue.quarantined,
-                                    "outcome": format!("{:?}", queue.outcome),
-                                });
-                            }
-                            Err(error) => result["queued_drain_error"] = json!(error.to_string()),
-                        }
-                    }
-                    result["queued_delivered"] = json!(delivered);
-                    result["queued_pending"] = json!(carried_ids
-                        .into_iter()
-                        .filter(|id| !delivered.contains(id))
-                        .collect::<Vec<_>>());
-                }
-                Err(error) => result["archived_prompts_error"] = json!(error.to_string()),
-            }
-        }
+        let _ = finished.fresh;
         Ok(result)
     }
 
@@ -9117,7 +9343,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         recorded_only: bool,
         planned: Option<&str>,
         own_journal: bool,
-    ) -> Result<(Value, Option<FreshStart>)> {
+        orient_fresh: bool,
+    ) -> Result<(Value, Option<FinishedQueue>)> {
         name(agent_name)?;
         if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
             return Err(fail("startup timeout must be between 0 and 300 seconds"));
@@ -9368,7 +9595,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 _ => None,
             };
             let Some(abandoned) = abandoned else {
-                return self.finish_revive(&mut journal, &old);
+                return self.finish_revive(&mut journal, &old, orient_fresh);
             };
             // The attempt is out of the way: revive again from the start, under fresh locks.
             drop((pane, queue, _identity, _name));
@@ -9381,6 +9608,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 recorded_only,
                 planned,
                 own_journal,
+                orient_fresh,
             )?;
             result["abandoned_candidate"] = abandoned;
             return Ok((result, fresh));
@@ -9645,19 +9873,39 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         journal.phase = "ready".to_owned();
         self.write_revive_journal(Some(&before), &mut journal)?;
         checkpoint("ready")?;
-        self.finish_revive(&mut journal, &record)
+        self.finish_revive(&mut journal, &record, orient_fresh)
     }
 
     /// Carry the archived queue into the new generation (#1413): pending items move with
     /// their ids and `queued_at` order, expired or cancelled items are set aside in the new
     /// `cancelled/` with their reason, in-flight items (outcome unknown) are quarantined in
     /// the new `failed/` as possibly submitted, and already-failed items stay failed.
-    fn carry_over_queue(&self, agent_name: &str, archive: &Path) -> Result<QueueCarry> {
+    ///
+    /// The caller still holds the old queue's locks, and the new queue's
+    /// delivery lock stands for the whole carry, so no drain can read a
+    /// half-copied item. A rerun after a crash finds its own earlier
+    /// carry standing and reports it as carried again, rather than
+    /// calling it a duplicate and losing it from the drain's account.
+    /// `fresh` says the new conversation isn't the old one: its pending
+    /// delivery-order items are set aside as superseded, because the old
+    /// teaching mustn't hold or teach this conversation, while a resumed
+    /// conversation keeps them, since it still hasn't been taught. A
+    /// dependent whose slash was processed before the carry keeps its
+    /// order whole; processed items don't carry, and a missing dependency
+    /// releases it.
+    fn carry_over_queue(
+        &self,
+        agent_name: &str,
+        archive: &Path,
+        fresh: bool,
+        orientation_id: Option<&str>,
+    ) -> Result<QueueCarry> {
         use agent_queue::queue::QueueDirectories;
         let old_root = archive.join("queue");
         let old = QueueDirectories::new(&old_root);
         let new_root = self.queue(agent_name)?;
         let new = agent_queue::queue::prepare(&new_root)?;
+        let _delivery = agent::lock_managed_queue(&new_root)?;
         let now = agent_queue::queue::unix_seconds();
         let mut carry = QueueCarry::default();
         let row = |document: &serde_json::Map<String, Value>, id: &str, lane: &str| {
@@ -9685,7 +9933,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 let target = new.failed.join(format!("{id}.json"));
                 if !target.exists() {
-                    fs::copy(&path, &target).map_err(|error| fail(error.to_string()))?;
+                    agent::atomic_json(&target, &Value::Object(document.clone()))?;
                     let sidecar = PathBuf::from(format!("{}.error", path.display()));
                     if sidecar.exists() {
                         let _ = fs::copy(
@@ -9712,7 +9960,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 };
                 let target = new.failed.join(format!("{id}.json"));
                 if !target.exists() {
-                    fs::copy(&path, &target).map_err(|error| fail(error.to_string()))?;
+                    agent::atomic_json(&target, &Value::Object(document.clone()))?;
                     agent_queue::queue::failed_metadata(
                         &target,
                         "possibly_submitted",
@@ -9798,6 +10046,48 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     carry.archived.push(archived_row);
                     continue;
                 }
+                if fresh && document.contains_key(agent_queue::queue::DELIVERY_ORDER) {
+                    // The old conversation's teaching, or a malformed
+                    // order beside it. This conversation gets its own
+                    // (or a replace's journalled first prompt), so the
+                    // old item is set aside by name instead of holding
+                    // the new queue behind a barrier nobody minted for it.
+                    agent_queue::queue::prepare_lane(&new_root, &new.cancelled)?;
+                    let detail = match orientation_id {
+                        Some(new_teaching) => format!(
+                            "superseded by {new_teaching}: a fresh conversation gets its \
+                             own teaching, so the old delivery order doesn't hold it"
+                        ),
+                        None => "superseded by the fresh conversation's own first \
+                                 prompt, so the old delivery order doesn't hold it"
+                            .to_owned(),
+                    };
+                    let mut aside = document.clone();
+                    aside.insert("delivery_state".to_owned(), json!("cancelled"));
+                    aside.insert("cancel_reason".to_owned(), json!("superseded"));
+                    aside.insert("cancel_detail".to_owned(), json!(detail.clone()));
+                    if let Some(new_teaching) = orientation_id {
+                        aside.insert(
+                            agent_queue::queue::SUPERSEDED_BY.to_owned(),
+                            json!(new_teaching),
+                        );
+                    }
+                    aside.insert("cancelled_at".to_owned(), json!(now));
+                    aside.insert("archived_by_revive".to_owned(), json!(true));
+                    let target = new.cancelled.join(format!("{id}.json"));
+                    if !target.exists()
+                        && agent_queue::queue::message_state(&new_root, id)
+                            .map(|state| state.is_none())
+                            .unwrap_or(false)
+                    {
+                        agent::atomic_json(&target, &Value::Object(aside))?;
+                    }
+                    let mut archived_row = row(&document, id, lane);
+                    archived_row["reason"] = json!("superseded");
+                    archived_row["detail"] = json!(detail);
+                    carry.archived.push(archived_row);
+                    continue;
+                }
                 let target_directory = if lane == "inbox.v2" {
                     agent_queue::queue::prepare_lane(&new_root, &new.inbox_v2)?;
                     &new.inbox_v2
@@ -9805,19 +10095,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     &new.inbox
                 };
                 let target = target_directory.join(format!("{id}.json"));
-                if target.exists()
-                    || agent_queue::queue::message_state(&new_root, id)
-                        .is_ok_and(|state| state.is_some())
-                {
-                    let mut archived_row = row(&document, id, lane);
-                    archived_row["reason"] = json!("duplicate");
-                    archived_row["detail"] = json!(
-                        "the new queue already holds this id; the archived copy was not replayed"
-                    );
-                    carry.archived.push(archived_row);
-                    continue;
+                match agent_queue::queue::message_state(&new_root, id) {
+                    // This carry's own earlier attempt, found by a rerun
+                    // after a crash inside the journal, or an item a bare
+                    // drain already settled: it's carried either way, and
+                    // the report judges it from where it stands.
+                    Ok(Some(
+                        agent_queue::queue::MessageState::Pending
+                        | agent_queue::queue::MessageState::Inflight
+                        | agent_queue::queue::MessageState::Processed,
+                    )) => {
+                        carry.carried.push(row(&document, id, lane));
+                        continue;
+                    }
+                    Ok(Some(_)) => {
+                        let mut archived_row = row(&document, id, lane);
+                        archived_row["reason"] = json!("duplicate");
+                        archived_row["detail"] = json!(
+                            "the new queue already holds this id settled; the archived \
+                             copy was not replayed"
+                        );
+                        carry.archived.push(archived_row);
+                        continue;
+                    }
+                    _ => {}
                 }
-                fs::copy(&path, &target).map_err(|error| fail(error.to_string()))?;
+                if !target.exists() {
+                    agent::atomic_json(&target, &Value::Object(document.clone()))?;
+                }
                 carry.carried.push(row(&document, id, lane));
             }
         }
@@ -9833,7 +10138,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 let target = new.cancelled.join(format!("{id}.json"));
                 if !target.exists() {
                     agent_queue::queue::prepare_lane(&new_root, &new.cancelled)?;
-                    fs::copy(&path, &target).map_err(|error| fail(error.to_string()))?;
+                    agent::atomic_json(&target, &Value::Object(document.clone()))?;
                 }
                 let mut archived_row = row(&document, id, "cancelled");
                 archived_row["reason"] = document
@@ -10084,7 +10389,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         journal: &mut Journal,
         old: &AgentRecord,
-    ) -> Result<(Value, Option<FreshStart>)> {
+        orient_fresh: bool,
+    ) -> Result<(Value, Option<FinishedQueue>)> {
         let (_, stopped) = stopped_artifact(&self.registry, journal)?;
         let mut active_path = self.directory(&journal.name)?;
         let archive_path = self
@@ -10376,6 +10682,96 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         {
             return Err(fail("revive journal changed before cleanup completion"));
         }
+        // A journal an older build wrote names no fresh start, but
+        // its stopped record still carries an explicit mark; only an
+        // old auto-fresh attempt stays unrecognised, as it was.
+        let fresh = journal.fresh.clone().or_else(|| {
+            fresh_revive(old).map(|(session, reason)| FreshStart {
+                session,
+                reason,
+                notice: None,
+                unknown: Default::default(),
+            })
+        });
+        // The queue work, inside the journal and under the locks the
+        // caller still holds (owner 358). Queueing the teaching after
+        // the journal went lost it to any crash or slow pane in
+        // between, and a send couldn't queue it at all for a paused
+        // lane; carrying out there had the same hole, with no lock on
+        // either queue. Here an enqueue or carry failure propagates
+        // and leaves the journal standing, so the rerun finishes the
+        // work instead of finding nothing to revisit. The new queue's
+        // binding and delivery locks are taken while the old pane lock
+        // stands, which can't cycle: the lifecycle lock excludes every
+        // managed drain of either queue, and a bare drain yields its
+        // pane when delivery is held.
+        let mut orientation: Option<(String, Option<String>)> = None;
+        if let Some(fresh_start) = fresh.as_ref().filter(|_| orient_fresh) {
+            let suffix = &digest(fresh_start.session.as_bytes())[..16];
+            let id = format!("orientation-{suffix}");
+            let notice_id = fresh_start
+                .notice
+                .as_ref()
+                .map(|_| format!("fresh-notice-{suffix}"));
+            let text = self.orientation_for_record(&candidate, &candidate.name, false);
+            let stamps = |sequence: u32| {
+                let mut stamps = self.enqueue_stamps(&candidate);
+                stamps.delivery_order =
+                    Some(agent_queue::queue::DeliveryOrder::Barrier { sequence });
+                // Agentctl's own words carry no sender, rather than
+                // borrowing the shell that ran the restore.
+                stamps.sender_agent = None;
+                stamps.no_derived_sender = true;
+                stamps
+            };
+            let orientation_stamps = stamps(0);
+            let notice_stamps = stamps(1);
+            let mut items = vec![agent::InternalQueueItem {
+                id: &id,
+                text: &text,
+                stamps: &orientation_stamps,
+            }];
+            if let (Some(notice), Some(notice_id)) =
+                (fresh_start.notice.as_deref(), notice_id.as_deref())
+            {
+                // The auto-fresh explanation, right behind the
+                // teaching. Both are barriers, because carried items
+                // keep their old queued_at and timestamps would type
+                // the old work into an untaught conversation.
+                items.push(agent::InternalQueueItem {
+                    id: notice_id,
+                    text: notice,
+                    stamps: &notice_stamps,
+                });
+            }
+            agent::queue_internal_items(
+                &self.target(&candidate)?,
+                &self.queue(&candidate.name)?,
+                &items,
+            )
+            .map_err(|error| {
+                fail(format!(
+                    "the fresh conversation's teaching couldn't be queued, so the \
+                     revive journal stands for a rerun: {error}"
+                ))
+            })?;
+            orientation = Some((id, notice_id));
+            checkpoint("orientation-queued")?;
+        }
+        let carry = self
+            .carry_over_queue(
+                &journal.name,
+                &archive_path,
+                fresh.is_some(),
+                orientation.as_ref().map(|(id, _)| id.as_str()),
+            )
+            .map_err(|error| {
+                fail(format!(
+                    "the old queue couldn't be carried, so the revive journal stands \
+                     for a rerun: {error}"
+                ))
+            })?;
+        checkpoint("queue-carried")?;
         let file_name = CString::new(format!("{}.json", journal.old_token))
             .map_err(|_| fail("invalid revive journal name"))?;
         if unsafe { libc::unlinkat(root.file.as_raw_fd(), file_name.as_ptr(), 0) } != 0 {
@@ -10433,18 +10829,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Err(error) => json!({"owed": error.to_string()}),
             };
         }
-        // A journal an older build wrote names no fresh start, but
-        // its stopped record still carries an explicit mark; only an
-        // old auto-fresh attempt stays unrecognised, as it was.
-        let fresh = journal.fresh.clone().or_else(|| {
-            fresh_revive(old).map(|(session, reason)| FreshStart {
-                session,
-                reason,
-                notice: None,
-                unknown: Default::default(),
-            })
-        });
-        Ok((result, fresh))
+        Ok((
+            result,
+            Some(FinishedQueue {
+                fresh,
+                orientation,
+                carry,
+            }),
+        ))
     }
 
     /// Snapshot names and tokens, then recover independent eligible generations in order.

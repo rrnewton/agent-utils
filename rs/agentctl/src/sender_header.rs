@@ -151,7 +151,7 @@ pub fn validate_raw_slash(text: &str) -> Result<String, String> {
 
 /// Whether `text` is shaped as a harness slash command: one line holding,
 /// after any spaces or tabs, `/`, an ASCII letter, then ASCII letters, digits, `_`, `:` or `-`,
-/// and then nothing or a space and arguments. A path such as `/tmp/build.log` or a second line
+/// and then nothing or a space or tab and arguments. A path such as `/tmp/build.log` or a second line
 /// is not one. The shape alone authorizes nothing (#2838): an ordinary message
 /// of this shape is stamped, and a bare one needs [`RawSlashProvenance`].
 #[must_use]
@@ -163,7 +163,7 @@ pub fn is_slash_command(text: &str) -> bool {
     let Some(command) = line.strip_prefix('/') else {
         return false;
     };
-    let name_end = command.find(' ').unwrap_or(command.len());
+    let name_end = command.find([' ', '\t']).unwrap_or(command.len());
     let name = &command[..name_end];
     name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
         && name
@@ -468,6 +468,7 @@ mod tests {
             "/compact \u{1b}[33m",
             "/compact \u{7f}",
             "/compact a\tb",
+            "/goal\tfix the parser",
             "/compact \u{7}",
             "/compact \u{202a}x\u{202c}",
             "/compact \u{202e}x",

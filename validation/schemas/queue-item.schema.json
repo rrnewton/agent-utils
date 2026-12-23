@@ -20,6 +20,49 @@
         }
       ]
     },
+    "DeliveryOrder": {
+      "description": "A delivery order a drainer enforces, however the item arrived.\n\nTimestamps cannot express either case. A fresh conversation's teaching\nis queued after the work carried over beside it was, so queue order\ntypes it last, and the carried items name nothing that could hold them.\nA slash brief's teaching names the brief, but ordinary work may pass a\nheld slash, so the teaching needs a dependency of its own rather than a\nplace in line. The gate therefore lives in the drain, rechecked at\nclaim time; this crate only defines and validates the field.",
+      "oneOf": [
+        {
+          "description": "While any barrier is pending or inflight, only the lowest-sequence\nbarrier may type (ties in queue order) and everything else is held,\nowner and urgent work included.",
+          "properties": {
+            "kind": {
+              "const": "barrier",
+              "type": "string"
+            },
+            "sequence": {
+              "description": "Barriers type in this order: a revive's orientation is 0 and\nits auto-fresh notice is 1.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "sequence"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Held only while the named item is pending or inflight. A processed,\nfailed, cancelled, expired, superseded or missing dependency all\nrelease it, because teaching a fresh lane beats wedging it; a\nbarrier holds it like anything else.",
+          "properties": {
+            "id": {
+              "description": "The message identifier that must settle first.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "after",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "DeliveryState": {
       "description": "Delivery state recorded on an item as it moves through the queue.",
       "oneOf": [
@@ -166,6 +209,17 @@
         "number",
         "null"
       ]
+    },
+    "delivery_order": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeliveryOrder"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "How a drainer must order this item against the rest of its queue:\na barrier only the lowest sequence of which may type, or a\ndependency on one named item. Writers put it on an ordinary\n`inbox/` item; a drainer older than the field ignores it."
     },
     "delivery_proof": {
       "description": "What kind of proof filed the item processed (#3160\ndelivered-transcript-proof): `harness_transcript` when the harness's\nown record names the prompt, `screen` when the composer was checked\nand the prompt left it, and `lifecycle` when the pane only reported\nworking. Absent on records older drainers wrote.",

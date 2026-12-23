@@ -511,10 +511,15 @@ def parser() -> argparse.ArgumentParser:
         "the brief, naming the agent, who it answers to, the verdict words it may claim, and how "
         "to message other agents (`agentctl orientation` prints the same text). A resumed "
         "conversation and a start with no brief get nothing, later sends never repeat it, and a "
-        "single-line slash brief such as /goal travels bare with the orientation following as its "
-        "own message. The verdict words are done_markers in REGISTRY/settings.json, a list of "
-        "non-empty strings (default [\"DONE:\", \"BLOCKED:\"]; with exactly two the order is "
-        "finished, then blocked, and an unusable value keeps the default)."
+        "single-line slash brief such as /goal travels bare with the orientation ordered after it "
+        "as its own message; both queue before either drains, so a brief left pending keeps its "
+        "teaching beside it. The exact text that will queue is checked against the 120 KiB typed "
+        "limit before the record exists, a resumed brief included. The verdict words are "
+        "done_markers in REGISTRY/settings.json (1 to 16 markers of 1 to 64 bytes each, no "
+        "duplicates, no leading or trailing whitespace, no control or direction character, and no "
+        "first character the verdict parsers strip (whitespace, *, _, # or a reply bullet); with "
+        "exactly two the order is finished, then blocked; absent is DONE: and BLOCKED:, and a "
+        "present but unusable value is the default whole with a warning)."
         "\n\nDirect-report cap: direct_report_cap in REGISTRY/settings.json bounds one manager's live "
         "(running or starting) effective direct reports (a JSON integer from 0 to 1000000; default 8 "
         "when absent or null, 0 turns the cap off, and an unusable value warns and uses 8). A warning "
@@ -705,7 +710,7 @@ def parser() -> argparse.ArgumentParser:
     status_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in the launch spec (default: flag names only, values elided)")
     status_command.add_argument("--message", metavar="MESSAGE_ID",
-        help="print only the definite state of this queued prompt (what `agentctl adv delivery receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874)")
+        help="print only the definite state of this queued prompt (what `agentctl adv delivery receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/held/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874)")
     _json_argument(status_command, "the status with schema agentctl-status/v1 in place of the "
                    "record's storage schema, or a --message receipt with agentctl-receipt/v1")
     send = command("send", "Submit follow-up work; uncertain delivery is retained for inspection. In a slot box, send relays to the host. Every prompt opens with its sender header: a message starting with / is delivered as attributed text unless sent with --raw-slash by a positively proven sender (the Rust edition only; this edition refuses --raw-slash) (#2838).",
@@ -729,10 +734,13 @@ def parser() -> argparse.ArgumentParser:
         "with whether it reached the pane, or set aside. It reads the agent's interactive queue without changing it "
         "and prints one JSON document: agent, message_id, sender, recipient_agent, recipient_token (a sha256:<12 hex> "
         "marker of the recipient generation, never the raw token), state, pane, and resend, which says what the sender "
-        "should do. `agentctl status NAME --message ID` prints the same document with the same exit status, and a stopped "
-        "agent's prompts answer from its archive record. Exit 0 delivered, 75 pending or inflight, 76 failed, "
-        "65 cancelled, 1 unknown. A turn-runner lane's numbered turns and a Rust wrapper or cloud record aren't "
-        "covered by this reader, because neither holds an interactive queue directory here.",
+        "should do. A prompt a delivery order holds behind a barrier or the brief it follows, or one behind an "
+        "incomplete rename or revive, reads held with the reason named. `agentctl status NAME --message ID` prints "
+        "the same document with the same exit status, and a stopped agent's prompts answer from its newest archive "
+        "record. Exit 0 delivered, 75 pending, held or inflight, 76 failed, 65 cancelled, 1 unknown. This edition "
+        "refuses a harness-wrapper or agentcloud lane by name, because its journal isn't an interactive queue "
+        "directory and the Rust agentctl reads it, and it refuses a turn-runner lane differently, since its turns "
+        "are numbered and carry no message id; tmux records hold a queue and answer normally.",
         "agentctl adv delivery receipt reviewer 01796601875304671607-3287431", named=True)
     receipt.add_argument("message_id", metavar="MESSAGE_ID",
         help="queue message ID the send printed (its message_id), or the --message-id it was given")
@@ -1036,11 +1044,15 @@ def parser() -> argparse.ArgumentParser:
         metavar="NAME", help="signal to send: TERM, KILL, INT, HUP, QUIT, USR1, USR2 or CONT (default: TERM)")
     command("orientation", "Print the one-time orientation a fresh conversation gets, for the calling agent. "
         "It names the agent where agentctl can tell who called (the ancestry-proved caller, else "
-        "AGENTCTL_AGENT when a record answers to it), who it answers to (its recorded manager, else the designated coordinator), the verdict "
+        "AGENTCTL_AGENT when a record answers to it), who it answers to (the nearest reachable agent up its recorded "
+        "chain, else the designated coordinator where it's reachable too), the verdict "
         "words it may claim, and how to message other agents; an unknown caller gets the same text with blanks "
-        "rather than an error. The verdict words are done_markers in REGISTRY/settings.json, a list of non-empty "
-        "strings (default [\"DONE:\", \"BLOCKED:\"]; with exactly two the order is finished, then blocked, and "
-        "an unusable value keeps the default). Nothing routine repeats this text: a fresh brief carries it once, "
+        "rather than an error, and every record class counts, so a headless coordinator can be named and a cloud "
+        "caller gets the cloud paragraph. The verdict words are done_markers in REGISTRY/settings.json (1 to 16 "
+        "markers of 1 to 64 bytes each, no duplicates, no leading or trailing whitespace, no control or direction "
+        "character, and no first character the verdict parsers strip (whitespace, *, _, # or a reply bullet); with "
+        "exactly two the order is finished, then blocked; absent is DONE: and BLOCKED:, and a present but unusable "
+        "value is the default whole with a warning). Nothing routine repeats this text: a fresh brief carries it once, "
         "resumed conversations and ordinary sends don't, and this command is how an agent reads it again. It reads "
         "only, so it migrates and writes nothing, a registry that doesn't exist yet included.",
         "agentctl orientation")

@@ -170,6 +170,12 @@ pub struct QueueItem {
     /// when it was set aside with reason `superseded`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+    /// How a drainer must order this item against the rest of its queue:
+    /// a barrier only the lowest sequence of which may type, or a
+    /// dependency on one named item. Writers put it on an ordinary
+    /// `inbox/` item; a drainer older than the field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_order: Option<crate::queue::DeliveryOrder>,
     /// Why the item was set aside, when it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<CancelReason>,
@@ -239,6 +245,7 @@ impl QueueItem {
             not_after: None,
             supersede_key: None,
             superseded_by: None,
+            delivery_order: None,
             cancel_reason: None,
             cancel_detail: None,
             cancelled_at: None,

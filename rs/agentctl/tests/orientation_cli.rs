@@ -161,3 +161,54 @@ fn a_pinned_done_marker_warns_that_the_registry_owns_the_words() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("--done-marker overrides"), "{stderr}");
 }
+
+#[test]
+fn unusable_words_warn_from_settings_and_refuse_when_pinned() {
+    let scratch = Scratch::new("unusable");
+    let registry = scratch.root.join("registry");
+    fs::create_dir_all(registry.join("agents")).unwrap();
+    // A present but unusable key: the default whole on stdout, the
+    // warning on stderr, exit 0 — the drift isn't silent, and a help
+    // command still never fails.
+    fs::write(
+        registry.join("settings.json"),
+        r#"{"done_markers": ["FINISHED:", " STUCK:"]}"#,
+    )
+    .unwrap();
+    let output = scratch.run("registry", &["orientation"], None);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), BLANK);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("done_markers"), "{stderr}");
+    assert!(stderr.contains("using DONE: and BLOCKED:"), "{stderr}");
+    // The watcher logs the same warning at the top of its pass.
+    let state = scratch.root.join("state").to_string_lossy().into_owned();
+    let watch = |extra: &[&str]| {
+        let mut args = vec![
+            "watch-agents",
+            "--once",
+            "--check-only",
+            "--coordinator",
+            "coordinator",
+            "--state-dir",
+            &state,
+        ];
+        args.extend_from_slice(extra);
+        scratch.run("registry", &args, None)
+    };
+    let output = watch(&[]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("done_markers"), "{stderr}");
+    // Pinned words the parsers couldn't match are a usage error (2),
+    // never a fallback, and nothing starts.
+    for pinned in [
+        vec!["--done-marker", "*DONE:"],
+        vec!["--done-marker", "DONE:", "--done-marker", "DONE:"],
+        vec!["--done-marker", " DONE:"],
+    ] {
+        let output = watch(&pinned);
+        assert_eq!(output.status.code(), Some(2), "{pinned:?} {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(stderr.contains("--done-marker is unusable"), "{stderr}");
+    }
+}

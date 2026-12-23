@@ -947,10 +947,9 @@ fn prove_request(root: &Path, identifier: &str, nonce: &str) -> Result<()> {
 /// truncated or replaced body under the nonce-derived identifier is
 /// refused although the handoff file's digest was verified. The name it
 /// opens with may be the canonical one or a kept old one an older build
-/// fed it under, it may carry the journalled orientation or be an
-/// older build's prompt with none, a long prompt may be that build's
-/// digestless shape, and
-/// the queue's one text transform of such a prompt is the shown-controls
+/// fed it under, and it takes exactly one of the three shapes a
+/// build writes (below). The queue's one text transform of such a
+/// prompt is the shown-controls
 /// rule (its first line is the sender header, so no deferred opening can
 /// stand in it), applied here as the enqueue applied it.
 fn prove_prompt(
@@ -966,18 +965,40 @@ fn prove_prompt(
     let digest = field(journal, "handoff_sha256");
     // The journalled orientation, never a fresh render: a manager
     // or a settings file that changed between feeding and the rerun
-    // must not refuse the prompt this turnover queued. `None` beside
-    // it is the legacy shape an older build fed.
+    // must not refuse the prompt this turnover queued. Three shapes
+    // exist, and they're listed rather than crossed, because the
+    // cross also accepted a long oriented prompt with no digest,
+    // which no build writes:
+    //
+    // 1. this build's, the journalled orientation with a digest;
+    // 2. the previous build's, no orientation with a digest;
+    // 3. an older one's still, no orientation and no digest.
+    //
+    // The legacy shapes stay even under a journal that already
+    // recorded an orientation. That case is reachable honestly:
+    // this build journals the words, crashes before the enqueue, an
+    // older build reruns the turnover and queues its own untaught
+    // prompt, and then a current build has to prove it. A prompt
+    // whose orientation somebody stripped by hand produces identical
+    // bytes beside an identical journal, so the proof can't tell the
+    // two apart without new provenance, and refusing the legacy
+    // shape would trade a real downgrade-and-return path for
+    // protection against someone editing a queue file they own.
     let orientation = journal.get("orientation").and_then(Value::as_str);
+    let shapes: [(Option<&str>, Option<&str>); 3] = [
+        (orientation, Some(digest)),
+        (None, Some(digest)),
+        (None, None),
+    ];
     prove_queue_text(root, identifier, "handoff prompt", &|text| {
         names.iter().any(|name| {
-            [orientation, None].into_iter().any(|orientation| {
-                [Some(digest), None].into_iter().any(|digest| {
-                    &*crate::agent::with_shown_note(
-                        &prompt_text(name, orientation, old, &body, &path, digest),
-                        Some(identifier),
-                    ) == text
-                })
+            // With no journalled words shape 1 is shape 2; the
+            // duplicate costs one comparison.
+            shapes.iter().any(|(orientation, digest)| {
+                &*crate::agent::with_shown_note(
+                    &prompt_text(name, *orientation, old, &body, &path, *digest),
+                    Some(identifier),
+                ) == text
             })
         })
     })
@@ -2615,6 +2636,24 @@ mod tests {
             Some(&"a".repeat(64)),
         ));
         assert!(prove_prompt(&root, &identifier, &journal, handoff, &names).is_err());
+        // The three shapes, long, under a journalled orientation: a
+        // downgrade that queued either legacy shape still proves,
+        // while the oriented-but-digestless cross no build writes
+        // doesn't.
+        let handoff = "x".repeat(INLINE_HANDOFF_BYTES + 1);
+        for (words, digest) in [
+            (Some(orientation.as_str()), Some("a".repeat(64))),
+            (None, Some("a".repeat(64))),
+            (None, None),
+        ] {
+            put(&stored("to-turn", words, &handoff, digest.as_deref()));
+            prove_prompt(&root, &identifier, &journal, &handoff, &names).unwrap();
+        }
+        put(&stored("to-turn", Some(&orientation), &handoff, None));
+        assert!(
+            prove_prompt(&root, &identifier, &journal, &handoff, &names).is_err(),
+            "no build writes an oriented prompt without a digest"
+        );
         fs::remove_dir_all(directory).unwrap();
 
         assert_eq!(

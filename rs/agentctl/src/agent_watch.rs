@@ -151,6 +151,13 @@ pub struct WatchAgentsOptions {
     pub dead: Duration,
     /// Line prefixes that count as a verdict, such as `DONE:` and `BLOCKED:`.
     pub markers: Vec<String>,
+    /// The registry `markers` came from, when they did: the loop
+    /// re-reads its `done_markers` at the top of every pass, so a
+    /// settings change reaches the running watcher instead of
+    /// drifting from what new lanes are taught. `None` pins
+    /// `markers` for the run — a `--done-marker` command line, or a
+    /// test that hands its words in directly.
+    pub markers_from: Option<PathBuf>,
     /// Minimum seconds between two messages to the coordinator; notices batch and wait.
     pub min_notice_interval: Duration,
     /// Where `agent-watch-state.json` and `agent-watch.json` are written
@@ -9345,6 +9352,29 @@ pub(crate) fn watch_agents_progress_path(state_dir: &Option<PathBuf>) -> Option<
     Some(directory.join(crate::restore::PASS_PROGRESS_FILE))
 }
 
+/// Re-read the registry's `done_markers` into `options`, when the
+/// words came from a registry at all, and answer the warning to log:
+/// only a warning that differs from the last one, so an unusable key
+/// is named once rather than on every pass, and named again when it
+/// changes or comes back. Refreshing at the loop top, rather than
+/// inside a pass, gives the pass and the quick checks after it one
+/// consistent set. A pending digest line recorded under the old
+/// words gets its urgency rejudged under the new ones when it
+/// flushes; journalling the marker set per notice isn't worth it.
+fn refresh_markers(
+    options: &mut WatchAgentsOptions,
+    last_warning: &mut Option<String>,
+) -> Option<String> {
+    let registry = options.markers_from.as_ref()?;
+    let (markers, warning) = crate::orientation::markers(registry);
+    options.markers = markers;
+    if warning == *last_warning {
+        return None;
+    }
+    *last_warning = warning.clone();
+    warning
+}
+
 /// Run the agent watch: one pass with `once`, otherwise forever, one pass per interval.
 pub fn watch_agents(
     probe: &mut dyn Probe,
@@ -9392,10 +9422,19 @@ pub fn watch_agents(
         .as_ref()
         .map(|(state_path, _)| load_state(state_path))
         .unwrap_or_default();
+    // Owned, because the verdict words re-read each pass (see
+    // `refresh_markers`); one clone at startup, whatever the step
+    // history weighs.
+    let mut owned = options.clone();
+    let mut markers_warning: Option<String> = None;
     // Episode rows already written to the log, as (agent, kind, detail, owed)
     // signatures, so an unchanged episode is logged once, not on every pass (#932).
     let mut logged_episodes: BTreeMap<(String, String, String, bool), ()> = BTreeMap::new();
     loop {
+        if let Some(warning) = refresh_markers(&mut owned, &mut markers_warning) {
+            log(warning);
+        }
+        let options = &owned;
         let now = clock.now();
         progress.begin(now);
         let mut session_follows = Vec::new();
@@ -12092,6 +12131,7 @@ mod tests {
             stall: Duration::from_secs(1800),
             dead: Duration::from_secs(300),
             markers: vec!["DONE:".to_owned(), "BLOCKED:".to_owned()],
+            markers_from: None,
             min_notice_interval: Duration::ZERO,
             state_dir: None,
             landing_queue: None,
@@ -19245,6 +19285,128 @@ mod tests {
             (0, vec![900]),
             "a check-only watcher sends nothing between passes"
         );
+    }
+
+    #[test]
+    fn the_loop_re_reads_the_registrys_words_between_passes() {
+        // Owner 358 review: the watcher read done_markers once at
+        // startup, so editing the words taught new lanes one set
+        // while the running watcher listened for the old one. The
+        // real loop runs here over a temporary registry whose
+        // settings change in the sleep between two passes.
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-watch-markers-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = root.join("registry");
+        fs::create_dir_all(&registry).unwrap();
+        let settings = registry.join("settings.json");
+        fs::write(&settings, r#"{"done_markers": ["DONE:", "BLOCKED:"]}"#).unwrap();
+        let sent: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+        struct SharedNotifier(Rc<RefCell<Vec<(String, String)>>>);
+        impl Notifier for SharedNotifier {
+            fn notify(&mut self, to: &str, text: &str, _id: &str) -> Result<String> {
+                self.0.borrow_mut().push((to.to_owned(), text.to_owned()));
+                Ok("pending".to_owned())
+            }
+        }
+        // The clock ends the watch after the second pass, and its
+        // first sleep is where the operator edits the settings —
+        // having first proved the pass under the old words sent
+        // nothing about a verdict in the new ones.
+        struct EditingClock {
+            now: Cell<f64>,
+            settings: PathBuf,
+            sent: Rc<RefCell<Vec<(String, String)>>>,
+            sleeps: Cell<usize>,
+        }
+        impl Clock for EditingClock {
+            fn now(&self) -> f64 {
+                self.now.get()
+            }
+            fn sleep(&self, duration: Duration) {
+                if self.sleeps.get() == 0 {
+                    assert!(
+                        self.sent.borrow().is_empty(),
+                        "the old words must not report FINISHED:: {:?}",
+                        self.sent.borrow()
+                    );
+                    fs::write(
+                        &self.settings,
+                        r#"{"done_markers": ["FINISHED:", "STUCK:"]}"#,
+                    )
+                    .unwrap();
+                }
+                self.sleeps.set(self.sleeps.get() + 1);
+                self.now.set(self.now.get() + duration.as_secs_f64());
+            }
+            fn terminated(&self) -> bool {
+                self.now.get() >= 1_120.0
+            }
+        }
+        let screen = "◆ finished the thing\nFINISHED: the thing is complete\n❯\n";
+        let mut probe = ScriptedProbe(vec![
+            vec![observation("lane", "idle", Some(screen))],
+            vec![observation("lane", "idle", Some(screen))],
+        ]);
+        let mut notifier = SharedNotifier(Rc::clone(&sent));
+        let clock = EditingClock {
+            now: Cell::new(1_000.0),
+            settings: settings.clone(),
+            sent: Rc::clone(&sent),
+            sleeps: Cell::new(0),
+        };
+        let mut options = options();
+        options.once = false;
+        options.interval = Duration::from_secs(60);
+        options.state_dir = Some(root.join("state"));
+        options.markers_from = Some(registry.clone());
+        options.no_bridge_alerts = true;
+        let report = watch_agents(&mut probe, &mut notifier, &clock, &options).unwrap();
+        assert_eq!(clock.sleeps.get(), 2, "exactly two passes ran");
+        assert_eq!(report["episodes"][0]["kind"], "child-done", "{report}");
+        let sent = sent.borrow();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].1.contains("FINISHED: the thing is complete"),
+            "{}",
+            sent[0].1
+        );
+        drop(sent);
+
+        // The refresh itself: an unusable key warns once per change,
+        // and a pinned watcher (no registry) never follows the file.
+        options.markers_from = Some(registry);
+        let mut last = None;
+        assert_eq!(refresh_markers(&mut options, &mut last), None);
+        assert_eq!(options.markers, ["FINISHED:", "STUCK:"]);
+        fs::write(&settings, r#"{"done_markers": ["*DONE:"]}"#).unwrap();
+        let warning = refresh_markers(&mut options, &mut last).expect("warned");
+        assert!(warning.contains("done_markers"), "{warning}");
+        assert_eq!(options.markers, ["DONE:", "BLOCKED:"]);
+        assert_eq!(
+            refresh_markers(&mut options, &mut last),
+            None,
+            "not every pass"
+        );
+        fs::write(&settings, r#"{"done_markers": ["ONLY:"]}"#).unwrap();
+        assert_eq!(refresh_markers(&mut options, &mut last), None);
+        fs::write(&settings, r#"{"done_markers": ["*DONE:"]}"#).unwrap();
+        assert!(
+            refresh_markers(&mut options, &mut last).is_some(),
+            "it came back"
+        );
+        options.markers_from = None;
+        options.markers = vec!["PINNED:".to_owned()];
+        assert_eq!(refresh_markers(&mut options, &mut last), None);
+        assert_eq!(options.markers, ["PINNED:"]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

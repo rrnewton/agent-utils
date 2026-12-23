@@ -207,9 +207,12 @@ class Sessions(ManagedAgents):
                 # carries the orientation once. It's composed after
                 # the purpose and cap read the pristine brief, and a
                 # single-line slash brief travels bare with the
-                # orientation sent as the next turn below. A start
-                # with no brief sends nothing here either, because an
-                # orientation alone would run a turn nobody asked for.
+                # orientation as the next turn in the same start RPC:
+                # the worker queues both before it launches anything,
+                # so a queueing failure can't leave a live worker
+                # recorded as a failed launch. A start with no brief
+                # sends nothing here either, because an orientation
+                # alone would run a turn nobody asked for.
                 # herdr-subagents reaches the worker directly and
                 # stays untaught; it has no registry to resolve a
                 # manager or verdict words from.
@@ -220,6 +223,7 @@ class Sessions(ManagedAgents):
                                             model=model, backend=backend,
                                             brief=brief if taught is None or slash or brief is None
                                             else orientation.with_brief(taught, brief),
+                                            follow_up=taught if slash else None,
                                             harness_args=list(arguments))
                     self._sync_worker_record(record, response, save=False)
                     if record.session_value is not None:
@@ -240,11 +244,9 @@ class Sessions(ManagedAgents):
                             raise AgentDeliveryError(
                                 f"native session is already registered as {owner.name!r}{detail}"
                             )
-                    if slash:
-                        assert taught is not None
-                        # Only after the bare slash brief and identity
-                        # check stand, as the second numbered turn.
-                        self._worker(record, "send", text=taught, model=None)
+                    # The identity check runs after both turns stand,
+                    # which is harmless: a conflict stops the worker,
+                    # and only Muse preassigns a session id at all.
                     record.lifecycle = "running"
                     self._save(record)
                 except (HerdrRunError, OSError, ValueError) as exc:

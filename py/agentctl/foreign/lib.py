@@ -2594,9 +2594,23 @@ def bring_up_agent(
     mode: Optional[str] = None,
     purpose: str = "development",
     harness_args: Sequence[str] = (),
+    follow_up: Optional[str] = None,
 ) -> UpResult:
-    """Validate policy and launch a named worker, optionally enqueueing its first task."""
+    """Validate policy and launch a named worker, optionally enqueueing its first task.
+
+    ``follow_up`` queues as the turn right after ``brief``, in this
+    same call and before anything launches. A slash brief's
+    orientation needs that shape: sent as a second RPC after the
+    start, its failure left a live worker recorded as a failed
+    launch, and sequence order alone couldn't help a turn that never
+    queued. The runner's queue needs no ordering field of its own,
+    because it takes numbered turns in sequence and nothing passes
+    a slash turn.
+    """
     harness = require_supported_harness(harness)
+    if follow_up is not None and brief is None:
+        raise AgentOperationError(
+            "follow_up_without_brief", "a follow-up turn needs the brief it follows")
     if any(not isinstance(item, str) or not item or "\0" in item for item in harness_args):
         raise AgentOperationError(
             "invalid_harness_arguments",
@@ -2662,6 +2676,35 @@ def bring_up_agent(
         )
 
     ensure_agent_dirs(valid_name)
+    # Both turns stand before the runner exists, so it can't start
+    # turn zero while the orientation is still being written, and a
+    # queueing failure is a start that never launched rather than a
+    # live worker wearing a failed record. A failure here or in the
+    # launch takes the registry row and the turns this call wrote
+    # back out together, because a later start under this name must
+    # not inherit another attempt's work.
+    queued: list[int] = []
+
+    def unwound() -> None:
+        for seq in queued:
+            (inbox_dir(valid_name) / _msg_filename(seq)).unlink(missing_ok=True)
+        with registry_lock() as agents:
+            agents.pop(valid_name, None)
+
+    queued_turn: Optional[int] = None
+    try:
+        if brief is not None:
+            queued_turn = enqueue_message(valid_name, brief, model=None)
+            queued.append(queued_turn)
+            if follow_up is not None:
+                queued.append(enqueue_message(valid_name, follow_up, model=None))
+    except Exception as exc:
+        unwound()
+        raise AgentOperationError(
+            "brief_queue_failed",
+            f"failed to queue the first turns for {valid_name!r} before launching "
+            f"it, so nothing is running: {exc}",
+        ) from exc
     try:
         if mode == TUI_MODE:
             target, pane_id, probe = _launch_herdr_tui(valid_name, str(root), model, bypass_permissions=bypass_permissions)
@@ -2670,8 +2713,7 @@ def bring_up_agent(
             pane_id = None
             probe = None
     except Exception as exc:
-        with registry_lock() as agents:
-            agents.pop(valid_name, None)
+        unwound()
         raise AgentOperationError(
             f"{backend}_launch_failed",
             f"failed to launch {backend} presentation for {valid_name!r}: {exc}",
@@ -2686,11 +2728,8 @@ def bring_up_agent(
                 rec.runner_started_at = None if probe.pid is None else pid_start_time(probe.pid)
                 rec.status = "idle" if probe.status in ("idle", "done") else "busy"
 
-    queued_turn: Optional[int] = None
-    if brief is not None:
-        queued_turn = enqueue_message(valid_name, brief, model=None)
-        if mode == TUI_MODE:
-            _deliver_tui_messages(read_registry()[valid_name])
+    if brief is not None and mode == TUI_MODE:
+        _deliver_tui_messages(read_registry()[valid_name])
     write_event("agent_up", valid_name, preview=last_message_preview(valid_name))
     rec = read_registry()[valid_name]
     return UpResult(agent=_agent_status(rec), queued_turn=queued_turn, gc_notes=notes)

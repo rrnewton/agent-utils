@@ -2802,6 +2802,280 @@ fn pending_files_every_dead_item_before_scheduling() {
     assert_eq!(wrapper.normal_seen_at.len(), 2);
 }
 
+/// Plant one queue item in `lane`, as its writer would.
+fn plant_ordered(fixture: &Fixture, lane: queue::Lane, id: &str, text: &str, extra: Value) {
+    queue::enqueue_into(
+        &fixture.queue(),
+        lane,
+        Some(id),
+        true,
+        &Blocking,
+        |identifier| {
+            let mut item = json!({"id": identifier, "text": text, "queued_at": 0,
+                              "delivery_attempts": 0, "from": "agentctl",
+                              "priority": "normal", "deliver": "turn-boundary"});
+            if let (Some(item), Some(extra)) = (item.as_object_mut(), extra.as_object()) {
+                item.extend(extra.clone());
+            }
+            item
+        },
+    )
+    .unwrap();
+}
+
+/// One idle delivery through the real scan, selection and claim,
+/// settled to `processed/` as a started turn settles it: the ids the
+/// harness was handed, in order, or `None` when nothing may go.
+fn drive_idle(wrapper: &mut Wrapper) -> Option<Vec<String>> {
+    let pending = wrapper.pending().unwrap();
+    let state = SelectionState {
+        boundary: wrapper.boundary,
+        urgent_only_boundaries: 0,
+        turn_mid_urgent_starts: 0,
+    };
+    let delivered = match select_idle(pending, state, &wrapper.normal_seen_at)? {
+        Selection::Single((path, document)) => wrapper.deliver(&path, document).unwrap(),
+        Selection::Combined {
+            items,
+            mandatory_head,
+        } => wrapper.deliver_batch(items, mandatory_head).unwrap(),
+    };
+    assert!(delivered, "a selected item was refused at claim");
+    let current = wrapper.current.take().expect("a current input");
+    let mut ids = vec![current.queue_id.clone()];
+    ids.extend(current.batch.iter().map(|member| member.queue_id.clone()));
+    for path in std::iter::once(current.inflight)
+        .chain(current.batch.into_iter().map(|member| member.inflight))
+    {
+        let filename = path.file_name().unwrap().to_owned();
+        transition(&path, &wrapper.directories.processed.join(filename)).unwrap();
+    }
+    wrapper.boundary += 1;
+    Some(ids)
+}
+
+#[test]
+fn an_after_item_never_runs_before_the_slash_it_follows() {
+    // Owner 358: the pair as the start queues it — orientation first
+    // in inbox/ with its `after`, the bare slash beside it — and an
+    // owner item that arrived before the wrapper's first pickup. The
+    // owner may still run before the brief, as owner work always
+    // could; the teaching can never run before the slash, and it
+    // runs alone when it does.
+    let fixture = Fixture::new("ordered-after", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::Inbox,
+        "orientation-1",
+        "You are agent, an agent managed through agentctl.",
+        json!({"queued_at": 1, "delivery_order": {"kind": "after", "id": "brief-1"}}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "brief-1",
+        "/goal finish it",
+        json!({"queued_at": 2}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "owner-1",
+        "owner note",
+        json!({"queued_at": 3, "from": "owner"}),
+    );
+    let mut wrapper = bare_wrapper(&fixture);
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["owner-1".to_owned()]));
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["brief-1".to_owned()]));
+    assert_eq!(
+        drive_idle(&mut wrapper),
+        Some(vec!["orientation-1".to_owned()])
+    );
+    assert_eq!(drive_idle(&mut wrapper), None);
+
+    // A dependency this scan files dead releases its dependent in
+    // the same scan, and a missing one (a crash mid-pair) releases
+    // it too: teaching a fresh lane beats wedging it.
+    for case in ["tombstoned", "missing", "inflight"] {
+        let fixture = Fixture::new(&format!("ordered-{case}"), "normal");
+        plant_ordered(
+            &fixture,
+            queue::Lane::Inbox,
+            "orientation-1",
+            "teaching",
+            json!({"queued_at": 1, "delivery_order": {"kind": "after", "id": "brief-1"}}),
+        );
+        if case != "missing" {
+            plant_ordered(
+                &fixture,
+                queue::Lane::InboxV2,
+                "brief-1",
+                "/goal finish it",
+                json!({"queued_at": 2}),
+            );
+        }
+        if case == "tombstoned" {
+            plant_tombstone(&fixture, "brief-1");
+        }
+        if case == "inflight" {
+            let directories = prepare(&fixture.queue()).unwrap();
+            transition(
+                &directories.inbox_v2.join("brief-1.json"),
+                &directories.inflight.join("brief-1.json"),
+            )
+            .unwrap();
+        }
+        let mut wrapper = bare_wrapper(&fixture);
+        if case == "inflight" {
+            assert_eq!(drive_idle(&mut wrapper), None, "{case}");
+        } else {
+            assert_eq!(
+                drive_idle(&mut wrapper),
+                Some(vec!["orientation-1".to_owned()]),
+                "{case}"
+            );
+        }
+    }
+
+    // Never in a batch, from either side of the ordinary work.
+    let fixture = Fixture::new("ordered-batch", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n1",
+        "one",
+        json!({"queued_at": 1}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::Inbox,
+        "orientation-1",
+        "teaching",
+        json!({"queued_at": 2, "delivery_order": {"kind": "after", "id": "gone-1"}}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n2",
+        "two",
+        json!({"queued_at": 3}),
+    );
+    let mut wrapper = bare_wrapper(&fixture);
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["n1".to_owned()]));
+    assert_eq!(
+        drive_idle(&mut wrapper),
+        Some(vec!["orientation-1".to_owned()])
+    );
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["n2".to_owned()]));
+}
+
+#[test]
+fn a_barrier_holds_owner_work_and_a_malformed_one_files_invalid() {
+    let fixture = Fixture::new("ordered-barrier", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "owner-1",
+        "owner urgent",
+        json!({"queued_at": 1, "from": "owner", "priority": "urgent", "deliver": "now"}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::Inbox,
+        "notice-1",
+        "fresh notice",
+        json!({"queued_at": 2, "delivery_order": {"kind": "barrier", "sequence": 1}}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::Inbox,
+        "orientation-1",
+        "teaching",
+        json!({"queued_at": 3, "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    );
+    let mut wrapper = bare_wrapper(&fixture);
+    // Mid-turn nothing goes: the barrier waits for a boundary and
+    // the urgent owner item can't pass it.
+    let pending = wrapper.pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(select_busy(
+        pending,
+        SelectionState {
+            boundary: wrapper.boundary,
+            urgent_only_boundaries: 0,
+            turn_mid_urgent_starts: 0,
+        },
+        &wrapper.normal_seen_at,
+    )
+    .is_none());
+    assert_eq!(
+        drive_idle(&mut wrapper),
+        Some(vec!["orientation-1".to_owned()])
+    );
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["notice-1".to_owned()]));
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["owner-1".to_owned()]));
+
+    // Malformed counts as the head, files invalid at its own turn,
+    // and only then does the queue behind it proceed. Planted by
+    // hand, since enqueue refuses the shape.
+    let fixture = Fixture::new("ordered-malformed", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n1",
+        "one",
+        json!({"queued_at": 2}),
+    );
+    let directories = prepare(&fixture.queue()).unwrap();
+    atomic_json(
+        &directories.inbox.join("bad-1.json"),
+        &json!({"id": "bad-1", "text": "teaching", "queued_at": 1, "delivery_attempts": 0,
+                "delivery_order": {"kind": "barrier", "sequence": "0"}}),
+    )
+    .unwrap();
+    let mut wrapper = bare_wrapper(&fixture);
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["n1".to_owned()]));
+    assert_eq!(fixture.state("bad-1"), Some(queue::MessageState::Failed));
+    let sidecar = fs::read_to_string(fixture.queue().join("failed/bad-1.json.error")).unwrap();
+    assert!(sidecar.contains("invalid delivery_order"), "{sidecar}");
+
+    // The claim is decisive: a barrier that arrives between the
+    // scan and the claim refuses the ordinary item and the batch
+    // alike, and the rescan offers the barrier.
+    let fixture = Fixture::new("ordered-claim", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n1",
+        "one",
+        json!({"queued_at": 1}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n2",
+        "two",
+        json!({"queued_at": 2}),
+    );
+    let mut wrapper = bare_wrapper(&fixture);
+    let snapshot = wrapper.pending().unwrap();
+    plant_ordered(
+        &fixture,
+        queue::Lane::Inbox,
+        "orientation-1",
+        "teaching",
+        json!({"queued_at": 3, "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    );
+    assert!(!wrapper
+        .deliver(&snapshot[0].0, snapshot[0].1.clone())
+        .unwrap());
+    assert!(!wrapper.deliver_batch(snapshot, false).unwrap());
+    assert_eq!(
+        drive_idle(&mut wrapper),
+        Some(vec!["orientation-1".to_owned()])
+    );
+}
+
 #[test]
 fn a_dead_mandatory_head_writes_nothing_and_a_dead_backlog_member_is_skipped() {
     // #2834 Slice D I2: the delivery race, direct, with no harness

@@ -2638,6 +2638,133 @@ fn a_slash_brief_travels_bare_with_the_orientation_queued_behind_it() {
 }
 
 #[test]
+fn a_slash_brief_and_its_teaching_stay_durable_on_a_working_pane() {
+    // MUST 2: the old start sent the slash first and queued the
+    // teaching after it, so a working pane lost the teaching to the
+    // error. Both items now queue before anything drains, and only
+    // the brief drains, so the start still fails while the queue
+    // keeps the pair in order.
+    let fixture = Fixture::new();
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    let error = fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                brief: Some("/goal finish this task\n".to_owned()),
+                harness_args: vec!["--yolo".to_owned()],
+                delivery: DrainOptions {
+                    ready_timeout: Duration::ZERO,
+                    ..DrainOptions::default()
+                },
+                ..StartOptions::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!error.is_empty());
+    let queue = fixture.manager().queue("worker").unwrap();
+    let pending: Vec<Value> = fs::read_dir(queue.join("inbox"))
+        .unwrap()
+        .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
+        .collect();
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    let brief = pending
+        .iter()
+        .find(|item| {
+            item["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("brief-"))
+        })
+        .expect("brief item");
+    let teaching = pending
+        .iter()
+        .find(|item| {
+            item["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("orientation-"))
+        })
+        .expect("orientation item");
+    assert_eq!(
+        teaching["delivery_order"],
+        json!({"kind": "after", "id": brief["id"].as_str().unwrap()})
+    );
+    assert!(teaching.get("sender_agent").is_none(), "{teaching}");
+    assert!(!queue.join("inbox.v2").exists(), "ordinary inbox");
+    assert_eq!(
+        agent::receipt(&queue, teaching["id"].as_str().unwrap())
+            .unwrap()
+            .0["state"],
+        "held"
+    );
+    // The pane frees. A later ordinary drain types the slash and
+    // then its teaching, in one drain.
+    *fixture.client.status.lock().unwrap() = None;
+    fixture
+        .manager()
+        .drain("worker", DrainOptions::default())
+        .unwrap();
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        ["/goal finish this task".to_owned(), taught("worker", None)]
+    );
+}
+
+#[test]
+fn a_near_limit_start_refuses_before_the_name_is_taken() {
+    // The composed prompt is what's measured: a brief that fits alone
+    // can refuse with its teaching, and it must refuse while no
+    // record exists. A resumed brief takes the same preflight.
+    for (label, resume, brief_len) in [
+        ("fresh", None, agent::MAX_TYPED_PROMPT_BYTES - 200),
+        (
+            "resumed",
+            Some("worker-conversation"),
+            agent::MAX_TYPED_PROMPT_BYTES + 1,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let brief = "x".repeat(brief_len);
+        if resume.is_none() {
+            assert!(
+                agent::enqueue_refusal(&brief, false, Some(agent::MAX_TYPED_PROMPT_BYTES))
+                    .is_none(),
+                "the brief alone fits"
+            );
+        }
+        let error = fixture
+            .manager()
+            .start(
+                "worker",
+                &fixture.root,
+                StartOptions {
+                    workspace_id: Some("workspace".to_owned()),
+                    resume: resume.map(str::to_owned),
+                    brief: Some(brief),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("limit for one typed prompt"),
+            "{label}: {error}"
+        );
+        assert!(
+            fixture.manager().load("worker").is_err(),
+            "{label}: no record stands"
+        );
+        assert!(
+            !fixture.root.join("registry/agents/worker").exists(),
+            "{label}: the name is still free"
+        );
+    }
+}
+
+#[test]
 fn a_hand_written_brief_header_still_stamps_its_sender() {
     let fixture = Fixture::new();
     let brief = "[from coord-hand via agentctl \u{b7} reply: agentctl send coord-hand]\nReview the parser change\n";
@@ -2703,6 +2830,147 @@ fn the_designated_coordinator_answers_when_no_edge_does() {
     }
 }
 
+/// Point `name`'s recorded manager edge at `agent`/`token`.
+fn teach_edge(fixture: &Fixture, name: &str, agent: &str, token: &str) {
+    let mut document = record(fixture, name);
+    document["managed_by"] = json!({
+        "agent": agent, "registry": canonical_registry(fixture),
+        "token": token, "proof": "assigned",
+    });
+    agent::atomic_json(
+        &agent_directory(fixture, name).join("agent.json"),
+        &document,
+    )
+    .unwrap();
+}
+
+fn teach_lifecycle(fixture: &Fixture, name: &str, lifecycle: &str) {
+    let manager = fixture.manager();
+    let mut record = manager.load(name).unwrap();
+    record.lifecycle = lifecycle.to_owned();
+    manager.save(&record).unwrap();
+}
+
+#[test]
+fn the_orientation_names_someone_who_can_be_messaged() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let coordinator = register(&fixture, "coordinator", 88);
+    let lead = register(&fixture, "lead", 99);
+    let mid = register(&fixture, "mid", 77);
+    register(&fixture, "worker", 66);
+    manager.coordinator_set("coordinator").unwrap();
+    teach_edge(&fixture, "worker", "mid", &mid);
+    teach_edge(&fixture, "mid", "lead", &lead);
+    let worker = || fixture.manager().load("worker").unwrap();
+    // A live direct manager, paused included: paused is still the
+    // organizational truth, so reachability stays lifecycle only.
+    assert_eq!(
+        manager.orientation_for_record(&worker(), "worker", false),
+        taught("worker", Some("mid"))
+    );
+    let mut paused = manager.load("mid").unwrap();
+    paused.paused = true;
+    manager.save(&paused).unwrap();
+    assert_eq!(
+        manager.orientation_for_record(&worker(), "worker", false),
+        taught("worker", Some("mid"))
+    );
+    // A launch-failed manager can't be messaged, so the walk takes
+    // the nearest reachable agent above it, not the coordinator.
+    teach_lifecycle(&fixture, "mid", "launch_failed");
+    assert_eq!(
+        manager.orientation_for_record(&worker(), "worker", false),
+        taught("worker", Some("lead"))
+    );
+    let _ = coordinator;
+    // No reachable chain at all: the coordinator answers, until the
+    // coordinator itself can't be reached, when nobody is honest.
+    teach_lifecycle(&fixture, "lead", "stopped");
+    assert_eq!(
+        manager.orientation_for_record(&worker(), "worker", false),
+        taught("worker", Some("coordinator"))
+    );
+    teach_lifecycle(&fixture, "coordinator", "stopped");
+    assert_eq!(
+        manager.orientation_for_record(&worker(), "worker", false),
+        taught("worker", None)
+    );
+}
+
+#[test]
+fn a_self_edge_never_teaches_a_replace_its_old_name() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    register(&fixture, "coordinator", 88);
+    let token = register(&fixture, "old-name", 66);
+    manager.coordinator_set("coordinator").unwrap();
+    teach_edge(&fixture, "old-name", "old-name", &token);
+    let old = manager.load("old-name").unwrap();
+    // The name filter alone would pass this: the lane is taught as
+    // new-name while the record, and its self-edge, still say
+    // old-name. The token is what catches it.
+    assert_eq!(
+        manager.orientation_for_record(&old, "new-name", false),
+        taught("new-name", Some("coordinator"))
+    );
+    // Former tokens count as itself too, on the edge and on the
+    // designation side of the walk.
+    let mut document = record(&fixture, "old-name");
+    document["former_tokens"] = json!(["old-former"]);
+    agent::atomic_json(
+        &agent_directory(&fixture, "old-name").join("agent.json"),
+        &document,
+    )
+    .unwrap();
+    teach_edge(&fixture, "old-name", "old-name", "old-former");
+    let edge = crate::subagents::control::Edge {
+        agent: "old-name".to_owned(),
+        registry: canonical_registry(&fixture),
+        token: "old-former".to_owned(),
+        proof: "assigned".to_owned(),
+        unknown: Default::default(),
+    };
+    assert_eq!(
+        manager.orientation_manager("new-name", Some(&edge), Some("old-former")),
+        Some("coordinator".to_owned())
+    );
+    assert_eq!(
+        manager.orientation_manager("new-name", Some(&edge), Some(&token)),
+        Some("coordinator".to_owned())
+    );
+    // A coordinator whose former token is the lane's own isn't its
+    // manager either.
+    let mut document = record(&fixture, "coordinator");
+    document["former_tokens"] = json!(["coord-former"]);
+    agent::atomic_json(
+        &agent_directory(&fixture, "coordinator").join("agent.json"),
+        &document,
+    )
+    .unwrap();
+    assert_eq!(
+        manager.orientation_manager("coord-new", None, Some("coord-former")),
+        None
+    );
+}
+
+#[test]
+fn an_unreadable_registry_gets_blanks_from_the_orientation_command() {
+    let fixture = Fixture::new();
+    register(&fixture, "coordinator", 88);
+    register(&fixture, "broken", 77);
+    fs::write(agent_directory(&fixture, "broken").join("agent.json"), b"{").unwrap();
+    // The checked caller errors rather than answering from a partial
+    // registry; the help text maps that to blanks, environment word
+    // included, because it must never fail.
+    let manager = fixture.manager();
+    assert!(manager.caller_agent_checked(None).is_err());
+    assert_eq!(
+        manager.orientation_for_caller(Some("coordinator")),
+        crate::orientation::render(None, None, &crate::orientation::default_markers(), false)
+    );
+}
+
 #[test]
 fn custom_done_markers_teach_the_registrys_words() {
     let fixture = Fixture::new();
@@ -2727,7 +2995,7 @@ fn custom_done_markers_teach_the_registrys_words() {
     );
     assert_eq!(
         crate::orientation::markers(&registry(&fixture)),
-        ["FINISHED:", "STUCK:"]
+        (vec!["FINISHED:".to_owned(), "STUCK:".to_owned()], None)
     );
 }
 
@@ -2760,16 +3028,50 @@ fn a_headless_brief_carries_its_orientation_in_its_own_item() {
     );
     assert_eq!(started["purpose"], "Fix the parser", "{started}");
 
-    // A slash brief queues bare first; the orientation follows.
+    // A slash brief and its orientation queue whole before any
+    // wrapper exists, orientation first in ordinary inbox/ with an
+    // `after` naming the brief's deterministic id, so the wrapper
+    // can't run the teaching ahead of the command and a crash
+    // mid-pair leaves teaching rather than an untaught slash. The
+    // orientation is agentctl's own words, so it doesn't borrow the
+    // shell that started the lane.
     let fixture = Fixture::new();
-    fixture
+    let started = fixture
         .manager()
         .start_headless("worker", &fixture.root, headless(Some("/compact"), None))
         .unwrap();
-    let queued = queued_texts(&fixture, "worker");
-    assert_eq!(queued.len(), 2, "{queued:?}");
-    assert_eq!(queued[0].1, "/compact");
-    assert_eq!(queued[1].1, taught("worker", None));
+    let queue = fixture.manager().queue("worker").unwrap();
+    let documents = |phase: &str| -> Vec<Value> {
+        fs::read_dir(queue.join(phase))
+            .map(|entries| {
+                entries
+                    .map(|entry| {
+                        serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let teaching = documents("inbox");
+    let briefs = documents("inbox.v2");
+    assert_eq!(teaching.len(), 1, "{teaching:?}");
+    assert_eq!(briefs.len(), 1, "{briefs:?}");
+    assert_eq!(briefs[0]["text"], "/compact");
+    assert_eq!(briefs[0]["id"], started["brief_message_id"]);
+    assert!(
+        briefs[0]["id"].as_str().unwrap().starts_with("brief-"),
+        "{briefs:?}"
+    );
+    assert_eq!(teaching[0]["text"], taught("worker", None));
+    assert_eq!(
+        teaching[0]["delivery_order"],
+        json!({"kind": "after", "id": briefs[0]["id"]})
+    );
+    assert_eq!(teaching[0]["from"], "agentctl");
+    assert!(
+        teaching[0]["queued_at"].as_f64().unwrap() <= briefs[0]["queued_at"].as_f64().unwrap(),
+        "the orientation was written first"
+    );
 
     // Resumed and brief-less headless starts queue what they always did.
     let fixture = Fixture::new();

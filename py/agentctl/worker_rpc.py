@@ -50,7 +50,8 @@ def dispatch(request: dict[str, object]) -> dict[str, object]:
             harness=get_str(request, "harness", "start"),
             model=_optional_text(request, "model"), brief=_optional_text(request, "brief"),
             backend=get_str(request, "backend", "start"), mode="headless",
-            harness_args=_string_array(request, "harness_args"))
+            harness_args=_string_array(request, "harness_args"),
+            follow_up=_optional_text(request, "follow_up"))
     elif action == "status":
         result = lib.status_snapshot(name, run_gc=False)
     elif action == "send":

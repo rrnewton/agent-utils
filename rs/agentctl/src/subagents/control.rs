@@ -3131,12 +3131,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// Whom an orientation says `agent` answers to (owner 358): the
-    /// recorded `managed_by` edge when a record of this registry still
-    /// answers to it, else the designated coordinator unless that is
-    /// the agent itself (`own_token` catches a coordinator about to be
-    /// renamed, whose designation still names its old name), else
-    /// nobody. Reads only, and an unreadable registry answers nobody
-    /// rather than refusing, because a help text must never fail.
+    /// nearest reachable agent up the recorded `managed_by` chain,
+    /// else the designated coordinator when it's reachable too, else
+    /// nobody. Reachable is `controller_of`'s sense — the record says
+    /// running or starting — because naming a launch-failed manager
+    /// in preference to someone live teaches the lane to message an
+    /// agent that can't be messaged, while a paused manager is still
+    /// the organizational truth and stays named. The agent itself
+    /// ends the walk, by name or by token (`own_token` through
+    /// `answers_to`, former tokens included): a replace teaches
+    /// under the new name while the record still carries the old
+    /// one, so a self-edge must not teach the new name that it
+    /// answers to the old, and a coordinator about to be renamed
+    /// isn't its own manager either. `controller_of` itself can't
+    /// serve here, since a start's agent may have no record yet and
+    /// a replace's name is one no node carries; the designated
+    /// fallback also differs, because a watcher notice has to go
+    /// somewhere while an orientation can honestly name no one.
+    /// Reads only, and an unreadable registry answers nobody rather
+    /// than refusing, because a help text must never fail.
     pub(super) fn orientation_manager(
         &self,
         agent: &str,
@@ -3146,17 +3159,42 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let records = self.readable_records().unwrap_or_default();
         let nodes = Self::control_nodes(&records);
         let registry = PathBuf::from(self.registry_text());
-        if let Some(manager) = edge
-            .and_then(|edge| resolve(&nodes, &registry, edge))
-            .map(|node| node.name.clone())
-            .filter(|manager| manager != agent)
-        {
-            return Some(manager);
+        let is_self = |node: &ControlNode| {
+            node.name == agent || own_token.is_some_and(|token| node.answers_to(token))
+        };
+        let mut seen = BTreeSet::new();
+        let mut next = edge.and_then(|edge| resolve(&nodes, &registry, edge));
+        for _ in 0..MAX_DEPTH {
+            let Some(node) = next else { break };
+            if is_self(node) || !seen.insert(node.name.clone()) {
+                break;
+            }
+            if node.reachable {
+                return Some(node.name.clone());
+            }
+            next = node
+                .managed_by
+                .as_ref()
+                .and_then(|edge| resolve(&nodes, &registry, edge));
         }
         let (_, designated) = self.designated_record(&records).ok().flatten()?;
         let designated = designated?;
-        (designated.name != agent && Some(designated.token.as_str()) != own_token)
-            .then_some(designated.name)
+        (matches!(designated.lifecycle.as_str(), "running" | "starting")
+            && designated.name != agent
+            && !own_token.is_some_and(|token| designated.answers_to(token)))
+        .then_some(designated.name)
+    }
+
+    /// This registry's verdict words, with an unusable `done_markers`
+    /// warned about on standard error: the one helper every
+    /// orientation this manager renders reads through, so no caller
+    /// can drop the warning.
+    fn orientation_markers(&self) -> Vec<String> {
+        let (markers, warning) = crate::orientation::markers(&self.registry);
+        if let Some(warning) = warning {
+            eprintln!("agentctl: {warning}");
+        }
+        markers
     }
 
     /// The orientation for `agent`, rendered with this registry's
@@ -3172,7 +3210,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         crate::orientation::render(
             Some(agent),
             manager.as_deref(),
-            &crate::orientation::markers(&self.registry),
+            &self.orientation_markers(),
             cloud,
         )
     }
@@ -3195,15 +3233,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// The orientation `agentctl orientation` prints for whoever
-    /// called: the ancestry-proved agent, else `$AGENTCTL_AGENT` when
-    /// a record answers to it (the headless wrapper sets it), else
-    /// blanks. Nothing here writes or migrates the registry, and an
-    /// unknown caller still gets the whole text.
+    /// called: the checked caller (a relay proof only where that
+    /// exact generation still stands in this registry, else the
+    /// ancestry-proved agent), else `$AGENTCTL_AGENT` when a record
+    /// answers to it (the headless wrapper sets it), else blanks. An
+    /// error from the checked lookup — an unreadable record, an
+    /// ambiguous pin — is blanks too, never a failure and never the
+    /// environment's word over a registry that couldn't be read
+    /// whole. Nothing here writes or migrates the registry.
     pub(crate) fn orientation_for_caller(&self, env_agent: Option<&str>) -> String {
+        let blanks = || crate::orientation::render(None, None, &self.orientation_markers(), false);
+        let proved = match self.caller_agent_checked(None) {
+            Ok(proved) => proved,
+            Err(_) => return blanks(),
+        };
         let records = self.readable_records().unwrap_or_default();
-        let proved = self.caller_edge().map(|edge| edge.agent);
-        let caller = match &proved {
-            Some(name) => Some(name.clone()),
+        let caller = match proved {
+            Some(name) => Some(name),
             None => env_agent
                 .filter(|candidate| {
                     name(candidate).is_ok()
@@ -3212,17 +3258,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .map(str::to_owned),
         };
         let Some(caller) = caller else {
-            return crate::orientation::render(
-                None,
-                None,
-                &crate::orientation::markers(&self.registry),
-                false,
-            );
+            return blanks();
         };
         match records.iter().find(|record| record.name == caller) {
             Some(record) => self.orientation_for_record(record, &caller, record.is_cloud()),
-            // A relay proof can name an agent this registry no longer
-            // holds; the name still stands, with no edge to read.
+            // The record vanished between the checked read and this
+            // one; the name still stands, with no edge to read.
             None => self.orientation_text(&caller, None, None, false),
         }
     }

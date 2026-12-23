@@ -120,6 +120,14 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
                           # pending item a start status can carry, and
                           # its queueing time is each root's own clock.
                           else 0 if key == "oldest_pending_queued_at_millis" and isinstance(item, int)
+                          # A receipt's two clock readings are each
+                          # root's own, so masking just those lets the
+                          # whole document compare across editions
+                          # instead of a few fields (owner 358). A
+                          # null deadline stays null: an ordering item
+                          # having none is the claim, not a clock.
+                          else 0 if key in ("queued_at", "deadline")
+                          and isinstance(item, (int, float)) and not isinstance(item, bool)
                           else "<ET>" if key == "until_et"
                           else "<PROCESS_IDENTITY>" if key == "custom_process_identity"
                           # Each edition's fixture runs its own harness process: only its
@@ -709,8 +717,11 @@ def _agent_orientation(harness: Harness, report: Report) -> None:
         _pair(harness, report, case, "primary/orientation/queue-only", (
             "send", "worker", "parked", "--message-id", "parked-1",
             "--queue-only", *_COMMON))
-        receipts = harness.invoke(case, (
-            "adv", "delivery", "receipt", "worker", "parked-1", *_COMMON))
+        # Both spellings through _pair, so the editions' whole
+        # documents compare (only the two clock readings are masked)
+        # rather than each edition merely agreeing with itself.
+        receipts = _pair(harness, report, case, "primary/orientation/receipt-editions", (
+            "adv", "delivery", "receipt", "worker", "parked-1", *_COMMON), 75)
         statuses = harness.invoke(case, (
             "status", "worker", "--message", "parked-1", *_COMMON))
         report.require(
@@ -722,8 +733,10 @@ def _agent_orientation(harness: Harness, report: Report) -> None:
                     and cast(dict[str, object], _json(outcome)).get("agent") == "worker"
                     for outcome in receipts),
             f"adv delivery receipt isn't the status --message reader: {receipts!r}")
-        versioned = harness.invoke(case, (
-            "adv", "delivery", "receipt", "worker", "never-sent", "--json", *_COMMON))
+        _pair(harness, report, case, "primary/orientation/receipt-never-sent", (
+            "adv", "delivery", "receipt", "worker", "never-sent", *_COMMON), 1)
+        versioned = _pair(harness, report, case, "primary/orientation/receipt-json-editions", (
+            "adv", "delivery", "receipt", "worker", "never-sent", "--json", *_COMMON), 1)
         report.require(
             "primary/orientation/receipt-json",
             all(outcome.returncode == 1 and not outcome.stderr
@@ -773,6 +786,97 @@ def _agent_orientation(harness: Harness, report: Report) -> None:
             and _senders(root) == ["coord-hand"]
             for root in (headed.python_root, headed.rust_root)),
         "a hand-written brief header lost its sender stamp under the orientation")
+
+    # The pane refuses the slash, which is where ordering used to
+    # invert: the start fails pending with both items durable, an
+    # ordinary follow-up still passes the slash, and only the slash's
+    # own teaching waits. An always-ready fixture can't see any of it.
+    pending = harness.case("primary-agent-orientation-pending",
+                           state={**quiet, "status": "working"})
+    _pair(harness, report, pending, "primary/orientation/pending-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--brief", "/compact", "--ready-timeout", "0", *_COMMON), 75)
+
+    def _pair_documents(root: Path) -> dict[str, dict[str, object]]:
+        queue = root / "registry/agents/worker/queue/inbox"
+        return {str(document["id"]): document for document in
+                (json.loads(path.read_text(encoding="utf-8"))
+                 for path in queue.glob("*.json"))} if queue.exists() else {}
+
+    def _standing(root: Path) -> bool:
+        documents = _pair_documents(root)
+        briefs = [key for key in documents if key.startswith("brief-")]
+        taught = [key for key in documents if key.startswith("orientation-")]
+        if len(documents) != 2 or len(briefs) != 1 or len(taught) != 1:
+            return False
+        return (briefs[0].removeprefix("brief-") == taught[0].removeprefix("orientation-")
+                and documents[briefs[0]].get("text") == "/compact"
+                and documents[taught[0]].get("text") == _ORIENTATION_WORKER
+                and documents[taught[0]].get("delivery_order")
+                == {"kind": "after", "id": briefs[0]}
+                and "sender_agent" not in documents[taught[0]]
+                and _state(root).get("submitted") == [])
+
+    report.require(
+        "primary/orientation/pending-pair-durable",
+        all(_standing(root) for root in (pending.python_root, pending.rust_root)),
+        "a slash brief left pending didn't keep its ordered teaching beside it")
+    # The queues themselves compare whole, identifiers and clocks aside.
+    report.require(
+        "primary/orientation/pending-queue-identical",
+        _queue_snapshot(pending.python_root, "registry/agents/worker/queue")
+        == _queue_snapshot(pending.rust_root, "registry/agents/worker/queue"),
+        "the pending pair's queue documents diverged across editions")
+    # A held receipt in each edition, under that root's own identifier.
+    held = []
+    for command, root in ((harness.python, pending.python_root),
+                          (harness.rust, pending.rust_root)):
+        taught = next(key for key in _pair_documents(root)
+                      if key.startswith("orientation-"))
+        held.append(harness._invoke_one(command, root, (
+            "adv", "delivery", "receipt", "worker", taught, *_COMMON)))
+    report.require(
+        "primary/orientation/receipt-held",
+        all(outcome.returncode == 75 for outcome in held)
+        and _json(held[0]) == _json(held[1])
+        and isinstance(_json(held[0]), dict)
+        and cast(dict[str, object], _json(held[0])).get("state") == "held"
+        and cast(dict[str, object], _json(held[0])).get("deadline") is None
+        and "held by delivery order" in str(
+            cast(dict[str, object], _json(held[0])).get("reason")),
+        f"the held receipts diverged: {held!r}")
+    _pair(harness, report, pending, "primary/orientation/pending-followup", (
+        "send", "worker", "meanwhile, check the logs", "--message-id", "followup-1",
+        "--queue-only", *_COMMON))
+    drained = harness.invoke(pending, ("drain", "worker", "--ready-timeout", "0", *_COMMON))
+    report.require(
+        "primary/orientation/pending-ordinary-passes",
+        all(outcome.returncode == 75 for outcome in drained)
+        and all(_submitted(root) == ["meanwhile, check the logs"]
+                and len(_pair_documents(root)) == 2
+                for root in (pending.python_root, pending.rust_root)),
+        f"ordinary work didn't pass alone, or the teaching jumped the slash: {drained!r}")
+    _change(pending, {"status": "idle", "screen": ""})
+    _pair(harness, report, pending, "primary/orientation/pending-drain", (
+        "drain", "worker", *_COMMON))
+    report.require(
+        "primary/orientation/pending-order",
+        all(_submitted(root) == ["meanwhile, check the logs", "/compact",
+                                 _ORIENTATION_WORKER]
+            for root in (pending.python_root, pending.rust_root)),
+        "the slash didn't type before its own orientation")
+
+    # A tab after the command is still a command in both editions.
+    tabbed = harness.case("primary-agent-orientation-tab", state=quiet)
+    _pair(harness, report, tabbed, "primary/orientation/tab-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--brief", "/goal\tfix the parser", *_COMMON))
+    report.require(
+        "primary/orientation/tab-goal-bare",
+        all(_state(root).get("submitted") == ["/goal\tfix the parser"]
+            and _queue_texts(root, "worker", "inbox") == [_ORIENTATION_WORKER]
+            for root in (tabbed.python_root, tabbed.rust_root)),
+        "prose above a tab goal turned a working goal into ordinary text")
 
 
 def _adv_orientation(harness: Harness, report: Report) -> None:

@@ -17,6 +17,7 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -152,6 +153,320 @@ class _ArtifactTooLarge(AgentDeliveryError):
 
 _MESSAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
 _U64_MAX = (1 << 64) - 1
+
+#: Item field: how a drain must order this item against the rest of
+#: its queue. Writers put it on an ordinary ``inbox/`` item, never
+#: ``inbox.v2/``, so every current drainer of either edition can see
+#: and honour it; a drainer older than the field ignores it, which is
+#: the named cost of a rollback.
+DELIVERY_ORDER = "delivery_order"
+
+
+@dataclass(frozen=True)
+class DeliveryBarrier:
+    """Only the lowest-sequence barrier may type while any stands.
+
+    A revive's orientation is sequence 0 and its auto-fresh notice is
+    1. Everything else is held, owner work included, because the work
+    carried beside the teaching names nothing that could hold it and
+    its older ``queued_at`` would otherwise type it first.
+    """
+
+    sequence: int
+
+
+@dataclass(frozen=True)
+class DeliveryAfter:
+    """Held only while ``id`` is pending or inflight.
+
+    A processed, failed, cancelled, expired, superseded or missing
+    dependency all release it, because teaching a fresh lane beats
+    wedging it on a crash mid-pair or a processed item a carry didn't
+    bring. A barrier holds it like anything else.
+    """
+
+    id: str
+
+
+#: The one typed form an enqueue accepts; there's no free-form fields
+#: dict, because the queue document stays closed.
+DeliveryOrder = DeliveryBarrier | DeliveryAfter
+
+
+def _parsed_delivery_order(
+    document: dict[str, object],
+) -> tuple[DeliveryOrder | None, str | None]:
+    """``(order, problem)`` for a document, mirroring the queue crate exactly.
+
+    Both are ``None`` when the field is absent. Anything present that
+    isn't exactly one of the two shapes is malformed in the same
+    words, extra keys, a fractional or oversized sequence, an ``id``
+    that isn't a valid message identifier, and an item waiting on
+    itself included, because a drain has to file such an item invalid
+    at its own turn instead of guessing what its writer meant.
+    ``null`` is present, so it's malformed rather than absent.
+    """
+    if DELIVERY_ORDER not in document:
+        return None, None
+    value = document[DELIVERY_ORDER]
+    if not isinstance(value, dict):
+        return None, "delivery_order must be an object"
+    kind = value.get("kind")
+    if kind == "barrier":
+        if set(value) != {"kind", "sequence"}:
+            return None, "delivery_order barrier must carry exactly kind and sequence"
+        sequence = value["sequence"]
+        if type(sequence) is not int or not 0 <= sequence < (1 << 32):
+            return None, "delivery_order barrier sequence must be a whole number that fits u32"
+        return DeliveryBarrier(sequence), None
+    if kind == "after":
+        if set(value) != {"kind", "id"}:
+            return None, "delivery_order after must carry exactly kind and id"
+        identifier = value["id"]
+        if not isinstance(identifier, str):
+            return None, "delivery_order after id must be a string"
+        if _MESSAGE_ID.fullmatch(identifier) is None:
+            return None, (
+                "delivery_order after id: message id must be 1-255 ASCII letters, "
+                "digits, dots, underscores, or hyphens and must start with a letter "
+                "or digit")
+        if document.get("id") == identifier:
+            return None, "delivery_order after names the item itself, so it could never settle"
+        return DeliveryAfter(identifier), None
+    if isinstance(kind, str):
+        return None, f"delivery_order kind {json.dumps(kind, ensure_ascii=False)} is not barrier or after"
+    return None, "delivery_order kind must be barrier or after"
+
+
+def _delivery_order_document(order: DeliveryOrder, identifier: str) -> dict[str, object]:
+    """The exact JSON of ``order``, refused here when it couldn't be read back."""
+    if isinstance(order, DeliveryBarrier):
+        document: dict[str, object] = {"kind": "barrier", "sequence": order.sequence}
+    elif isinstance(order, DeliveryAfter):
+        document = {"kind": "after", "id": order.id}
+    else:
+        raise AgentDeliveryError("delivery_order must be a DeliveryBarrier or DeliveryAfter")
+    _parsed, problem = _parsed_delivery_order({"id": identifier, DELIVERY_ORDER: document})
+    if problem is not None:
+        raise AgentDeliveryError(f"queued message {identifier}: {problem}")
+    return document
+
+
+@dataclass(frozen=True)
+class _OrderGate:
+    """What a drain may do with one pending prompt: type it, hold it
+    with the reason named, or file it because its own order is
+    malformed and its turn has come."""
+
+    kind: str  # "eligible", "held" or "malformed"
+    detail: str = ""
+
+
+@dataclass
+class _StandingItem:
+    id: str
+    path: str
+    document: dict[str, object]
+    inflight: bool
+
+
+def _queue_order_key(path: str, document: dict[str, object] | None) -> tuple[bool, float, str, int]:
+    """The queue-order key of one item, as the queue crate sorts a lane.
+
+    Items without a finite numeric ``queued_at`` first, then the time,
+    the file name, and ``inbox/`` before ``inbox.v2/``. Barriers tie
+    in queue order rather than in whatever order a selection pass
+    left them.
+    """
+    queued_at = document.get("queued_at") if document is not None else None
+    seconds: float | None = None
+    if isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool):
+        try:
+            value = float(queued_at)
+        except OverflowError:
+            value = math.inf
+        if math.isfinite(value):
+            seconds = 0.0 if value == 0.0 else value
+    return (seconds is not None, seconds or 0.0, os.path.basename(path),
+            int(os.path.basename(os.path.dirname(path)) == "inbox.v2"))
+
+
+def _barrier_rank(document: dict[str, object]) -> tuple[int, int] | None:
+    """How a barrier ranks among barriers, or ``None`` when it isn't one.
+
+    A malformed order ranks ahead of every valid barrier, because it
+    counts as a barrier head for the others and the drain should file
+    it before it trusts any ordering beside it.
+    """
+    order, problem = _parsed_delivery_order(document)
+    if problem is not None:
+        return (0, 0)
+    return (1, order.sequence) if isinstance(order, DeliveryBarrier) else None
+
+
+def _standing_items(root: str, max_artifact_bytes: int | None = None) -> list[_StandingItem]:
+    """Every readable item pending or inflight, pending ones in queue order.
+
+    The file name is the identifier, because that's what a dependency
+    names and what a claim moves. An unreadable item is left out,
+    since the drain quarantines it at its own turn and no order can be
+    read from it meanwhile. ``inbox.v2/`` counts here even though
+    this edition won't drain it, because a receipt has to answer for
+    the queue as the other edition left it.
+    """
+    standing: list[_StandingItem] = []
+    for lane, inflight in (("inbox", False), ("inbox.v2", False), ("inflight", True)):
+        directory = os.path.join(root, lane)
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".json") or _MESSAGE_ID.fullmatch(name[:-5]) is None:
+                continue
+            path = os.path.join(directory, name)
+            try:
+                document = _load(path, max_artifact_bytes=max_artifact_bytes)
+            except (AgentDeliveryError, OSError):
+                continue
+            standing.append(_StandingItem(name[:-5], path, document, inflight))
+    standing.sort(key=lambda item: (item.inflight, _queue_order_key(item.path, item.document)))
+    return standing
+
+
+def _barriers_in_order(standing: list[_StandingItem], inflight: bool) -> list[_StandingItem]:
+    barriers = [item for item in standing
+                if item.inflight == inflight and _barrier_rank(item.document) is not None]
+    barriers.sort(key=lambda item: (_barrier_rank(item.document),
+                                    _queue_order_key(item.path, item.document)))
+    return barriers
+
+
+def _order_hold(identifier: str, what: str) -> str:
+    """What holds a prompt, in words ``classify_blocked`` calls other.
+
+    That wording is deliberate: a gate isn't a busy pane or a held
+    lock, and saying so in those words would make an urgent send in
+    the other edition press Escape on a pane that isn't busy.
+    """
+    return f"held by delivery order: {identifier} waits for {what}"
+
+
+def _delivery_order_gate(
+    root: str, identifier: str, document: dict[str, object],
+    max_artifact_bytes: int | None = None,
+) -> _OrderGate:
+    """Whether ``identifier`` may type now, judged against the standing queue.
+
+    This is the decisive check, and the drain runs it at claim time as
+    well as at selection, because the delivery lock drops during
+    readiness waits and a barrier can arrive, or settle, while a
+    prompt waits. Inflight counts throughout: recovery settles dead
+    claims only at the start of a drain, so a barrier or dependency
+    in flight is a concurrent drain typing it right now, and nothing
+    pending may pass it.
+    """
+    standing = _standing_items(root, max_artifact_bytes)
+    # The caller's copy is the one it would claim, so it stands in for
+    # the file even when an edit landed between the two reads.
+    for item in standing:
+        if item.id == identifier and not item.inflight:
+            item.document = document
+            break
+    else:
+        standing.append(_StandingItem(
+            identifier, os.path.join(root, "inbox", f"{identifier}.json"), document, False))
+
+    def what(item: _StandingItem) -> str:
+        order, _problem = _parsed_delivery_order(item.document)
+        if isinstance(order, DeliveryBarrier):
+            return f"barrier prompt {item.id} (sequence {order.sequence})"
+        return f"prompt {item.id}, whose delivery_order is malformed"
+
+    inflight = _barriers_in_order(standing, True)
+    if inflight:
+        return _OrderGate("held", _order_hold(identifier, what(inflight[0])))
+    pending = _barriers_in_order(standing, False)
+    if pending:
+        if pending[0].id != identifier:
+            return _OrderGate("held", _order_hold(identifier, what(pending[0])))
+        _order, problem = _parsed_delivery_order(document)
+        return _OrderGate("malformed", problem) if problem is not None else _OrderGate("eligible")
+    order, _problem = _parsed_delivery_order(document)
+    if isinstance(order, DeliveryAfter) and any(item.id == order.id for item in standing):
+        return _OrderGate("held", _order_hold(identifier, f"prompt {order.id}"))
+    return _OrderGate("eligible")
+
+
+def _delivery_order_hold(
+    root: str, identifier: str, document: dict[str, object],
+    max_artifact_bytes: int | None = None,
+) -> str | None:
+    """The gate detail for a pending prompt, when one holds it.
+
+    A malformed head answers with its own invalidity, since the next
+    drain files it rather than typing it and a receipt must not
+    promise otherwise.
+    """
+    gate = _delivery_order_gate(root, identifier, document, max_artifact_bytes)
+    if gate.kind == "held":
+        return gate.detail
+    if gate.kind == "malformed":
+        return (f"held by delivery order: {identifier} carries a malformed "
+                f"delivery_order ({gate.detail}), so the next drain files it invalid "
+                "and types nothing behind it first")
+    return None
+
+
+def _delivery_ordered(paths: list[str], max_artifact_bytes: int | None = None) -> list[str]:
+    """``paths`` in an order a drain may take them in.
+
+    Barriers first by sequence and queue order, then the rest as
+    given, except that an ``after`` item never stands ahead of a
+    dependency present beside it. Ordering at selection only saves
+    waits; it can't be the rule itself, because a barrier should
+    release the queue behind it within the same drain and one can
+    arrive while an item waits, so the gate decides again at claim
+    time. A dependency cycle a hand edit wrote keeps its given order
+    here, and the gate then holds every member, which is at least
+    visible in each receipt.
+    """
+    selected: list[tuple[str, str, dict[str, object] | None]] = []
+    for path in paths:
+        try:
+            document: dict[str, object] | None = _load(path, max_artifact_bytes=max_artifact_bytes)
+        except (AgentDeliveryError, OSError):
+            document = None
+        name = os.path.basename(path)
+        selected.append((path, name[:-5] if name.endswith(".json") else "", document))
+    barriers = [item for item in selected
+                if item[2] is not None and _barrier_rank(item[2]) is not None]
+    rest = [item for item in selected if item not in barriers]
+    barriers.sort(key=lambda item: (_barrier_rank(item[2] or {}),
+                                    _queue_order_key(item[0], item[2])))
+    ordered = [item[0] for item in barriers]
+    done = [False] * len(rest)
+    visiting = [False] * len(rest)
+
+    def visit(at: int) -> None:
+        if done[at] or visiting[at]:
+            return
+        visiting[at] = True
+        document = rest[at][2]
+        if document is not None:
+            order, _problem = _parsed_delivery_order(document)
+            if isinstance(order, DeliveryAfter):
+                for dependency, item in enumerate(rest):
+                    if item[1] == order.id:
+                        visit(dependency)
+                        break
+        visiting[at] = False
+        done[at] = True
+        ordered.append(rest[at][0])
+
+    for at in range(len(rest)):
+        visit(at)
+    return ordered
 # Bound diagnostic text before JSON escaping. ASCII control characters can require
 # six serialized bytes per UTF-8 byte, which the reservation envelopes include.
 QUEUE_ERROR_MAX_BYTES = 2000
@@ -1557,7 +1872,8 @@ def enqueue(
     root: str, text: str, *, message_id: str | None = None, max_artifact_bytes: int | None = None,
     atomic_policy: AtomicWritePolicy | None = None,
     recipient_agent: str | None = None, recipient_token: str | None = None,
-    sender_agent: str | None = None,
+    sender_agent: str | None = None, delivery_order: DeliveryOrder | None = None,
+    no_derived_sender: bool = False,
 ) -> str:
     """Persist a prompt, optionally limiting each serialized artifact's UTF-8 bytes.
 
@@ -1569,7 +1885,8 @@ def enqueue(
         return _enqueue(
             root, text, message_id=message_id, serialize=True, max_artifact_bytes=max_artifact_bytes,
             recipient_agent=recipient_agent, recipient_token=recipient_token,
-            sender_agent=sender_agent,
+            sender_agent=sender_agent, delivery_order=delivery_order,
+            no_derived_sender=no_derived_sender,
         )
 
 
@@ -1606,7 +1923,8 @@ def queue_only(
     supersede_key: str | None = None,
     max_artifact_bytes: int | None = None, atomic_policy: AtomicWritePolicy | None = None,
     recipient_agent: str | None = None, recipient_token: str | None = None,
-    sender_agent: str | None = None,
+    sender_agent: str | None = None, delivery_order: DeliveryOrder | None = None,
+    no_derived_sender: bool = False,
 ) -> QueueResult:
     """Queue one prompt and return at once, without draining it (#746 restore-im-back).
 
@@ -1636,7 +1954,8 @@ def queue_only(
             serialize=message_id is not None or supersede_key is not None,
             max_artifact_bytes=max_artifact_bytes,
             recipient_agent=recipient_agent, recipient_token=recipient_token,
-            sender_agent=sender_agent,
+            sender_agent=sender_agent, delivery_order=delivery_order,
+            no_derived_sender=no_derived_sender,
             **enqueue_kwargs,  # type: ignore[arg-type]
         )
         return QueueResult(
@@ -1735,7 +2054,8 @@ def _enqueue(
     max_artifact_bytes: int | None = None,
     deadline_end: float | None = None,
     recipient_agent: str | None = None, recipient_token: str | None = None,
-    sender_agent: str | None = None,
+    sender_agent: str | None = None, delivery_order: DeliveryOrder | None = None,
+    no_derived_sender: bool = False,
 ) -> str:
     identifier, superseded = _enqueue_outcome(
         root, text, message_id=message_id, serialize=serialize,
@@ -1743,7 +2063,8 @@ def _enqueue(
         max_artifact_bytes=max_artifact_bytes,
         deadline_end=deadline_end,
         recipient_agent=recipient_agent, recipient_token=recipient_token,
-        sender_agent=sender_agent,
+        sender_agent=sender_agent, delivery_order=delivery_order,
+        no_derived_sender=no_derived_sender,
     )
     if superseded_out is not None:
         superseded_out.extend(superseded)
@@ -1760,7 +2081,8 @@ def _enqueue_outcome(
     max_artifact_bytes: int | None = None,
     deadline_end: float | None = None,
     recipient_agent: str | None = None, recipient_token: str | None = None,
-    sender_agent: str | None = None,
+    sender_agent: str | None = None, delivery_order: DeliveryOrder | None = None,
+    no_derived_sender: bool = False,
 ) -> tuple[str, list[str]]:
     max_artifact_bytes = _effective_artifact_limit(max_artifact_bytes)
     if not text:
@@ -1769,6 +2091,15 @@ def _enqueue_outcome(
         validate_supersede_key(supersede_key)
         if not serialize:
             raise AgentDeliveryError("supersede key requires a serialized enqueue")
+    if delivery_order is not None and supersede_key is not None:
+        # The order belongs on an ordinary inbox item, where both
+        # editions can drain it. This edition writes no deadline or
+        # raw slash provenance, so a supersede key is the one
+        # combination it can be asked for, and it's refused rather
+        # than quietly filing the teaching where it could never land.
+        raise AgentDeliveryError(
+            "a delivery_order item stays in inbox/: it cannot also carry not_after, "
+            "a supersede key or raw slash provenance")
     _refuse_queue_lanes(root)
     inbox, inflight, processed, failed = _prepare(root)
     identifier = f"{time.time_ns():020d}-{os.getpid()}" if message_id is None else message_id
@@ -1811,9 +2142,17 @@ def _enqueue_outcome(
             document["recipient_agent"] = recipient_agent
         if recipient_token is not None:
             document["recipient_token"] = token_marker(recipient_token)
-        stamped_sender = sender_agent or _stamped_sender(text)
+        # Agentctl's own words mustn't borrow the shell that happened
+        # to queue them, much as a raw slash command's sender is only
+        # ever the explicit one.
+        stamped_sender = sender_agent or (None if no_derived_sender else _stamped_sender(text))
         if stamped_sender is not None:
             document["sender_agent"] = stamped_sender
+        if delivery_order is not None:
+            # A malformed order is refused at enqueue, where its
+            # writer can learn of it; the drain still files one it
+            # finds on disk, because no enqueue check can see those.
+            document[DELIVERY_ORDER] = _delivery_order_document(delivery_order, identifier)
         try:
             _atomic_json_create(
                 path,
@@ -1836,6 +2175,87 @@ def _enqueue_outcome(
             _release_flock(descriptor, took_delivery)
             os.close(descriptor)
     return identifier, superseded
+
+
+@dataclass(frozen=True)
+class InternalQueueItem:
+    """One item of agentctl's own work, queued beside its pair."""
+
+    id: str
+    text: str
+    delivery_order: DeliveryOrder | None = None
+    sender_agent: str | None = None
+    no_derived_sender: bool = False
+
+
+def queue_internal_items(
+    root: str, target: Target, items: Sequence[InternalQueueItem], *,
+    recipient_agent: str | None = None, recipient_token: str | None = None,
+    max_artifact_bytes: int | None = None,
+) -> list[bool]:
+    """Queue agentctl's own items in order, under one delivery lock.
+
+    This bypasses every managed-send gate on purpose, because the
+    caller owns the lifecycle lock and the work must land whatever
+    the record says. An identifier already present in any phase
+    counts as done rather than erroring, since a rerun after a crash
+    must finish what it found instead of wedging on its own earlier
+    write. A write that fails stops the rest and names what already
+    stands, so a pair never reads as wholly queued or wholly absent
+    when it's neither. Answers, per item, whether this call wrote it.
+    """
+    # Everything deterministic is judged before the first write, so
+    # the failures left inside the lock are the I/O ones the message
+    # below describes.
+    for item in items:
+        if not item.text:
+            raise AgentDeliveryError("message must not be empty")
+        if _MESSAGE_ID.fullmatch(item.id) is None:
+            raise AgentDeliveryError(
+                "message id must be 1-255 ASCII letters, digits, dots, underscores, or "
+                "hyphens and must start with a letter or digit")
+        if item.delivery_order is not None:
+            _delivery_order_document(item.delivery_order, item.id)
+    _bind_queue(root, target, max_artifact_bytes=max_artifact_bytes,
+                allow_legacy_workspace_binding=True)
+    directory_identity = _queue_directory_identity(root)
+    lock_path = os.path.join(root, ".delivery.lock")
+    descriptor = _open_private_lock(lock_path, "queue delivery lock")
+    took = False
+    try:
+        took = _acquire_flock_bounded(
+            descriptor, deadline=None, sleep=time.sleep,
+            monotonic=time.monotonic, purpose="queue delivery lock")
+        _verify_queue_lock(root, directory_identity, lock_path, descriptor, "queue delivery lock")
+        written: list[bool] = []
+        standing: list[str] = []
+        for item in items:
+            if _phase_paths(root, item.id):
+                written.append(False)
+                standing.append(item.id)
+                continue
+            # The lock above is the serialization, so the enqueue
+            # takes no second one.
+            try:
+                _enqueue(root, item.text, message_id=item.id, serialize=False,
+                         max_artifact_bytes=max_artifact_bytes,
+                         recipient_agent=recipient_agent, recipient_token=recipient_token,
+                         sender_agent=item.sender_agent,
+                         delivery_order=item.delivery_order,
+                         no_derived_sender=item.no_derived_sender)
+            except AgentDeliveryError as error:
+                raise AgentDeliveryError(
+                    f"queueing {item.id} failed: {error}; "
+                    + ("nothing of this internal work was queued" if not standing else
+                       f"{', '.join(standing)} already stand(s) in the queue, so a rerun "
+                       "finishes the rest rather than queueing anything twice")
+                ) from error
+            written.append(True)
+            standing.append(item.id)
+        return written
+    finally:
+        _release_flock(descriptor, took)
+        os.close(descriptor)
 
 
 def _binding(target: Target) -> dict[str, object]:
@@ -3378,8 +3798,13 @@ def id_still_queued(root: str, message_id: str) -> bool:
     return any(state in ("pending", "inflight") for state, _ in _phase_paths(root, message_id))
 
 
-def _stamped_sender(text: str) -> str | None:
-    """The sender to stamp at enqueue: the prompt's sender header, else $AGENTCTL_AGENT."""
+def header_sender(text: str) -> str | None:
+    """The sender a prompt's own text names, when its header names one.
+
+    A caller that puts framing above a brief reads this from the
+    pristine brief and stamps it explicitly, because the
+    hand-written header no longer stands on the first line.
+    """
     from agentctl import sender_header
 
     lines = text.splitlines()
@@ -3387,6 +3812,14 @@ def _stamped_sender(text: str) -> str | None:
         header = sender_header.parse(lines[0].strip())
         if header is not None and header.sender.strip():
             return header.sender
+    return None
+
+
+def _stamped_sender(text: str) -> str | None:
+    """The sender to stamp at enqueue: the prompt's sender header, else $AGENTCTL_AGENT."""
+    header = header_sender(text)
+    if header is not None:
+        return header
     env = os.environ.get("AGENTCTL_AGENT", "")
     if env and env.strip() == env and not any(c.isspace() for c in env) and "/" not in env and "\\" not in env:
         return env
@@ -3520,12 +3953,26 @@ def receipt_document(
     elif isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool):
         deadline = float(queued_at) + pending_expiry_seconds
     if state == "pending":
+        # A gated prompt is held, not pending: the next drain won't
+        # type it until its barrier or dependency settles, and the
+        # receipt names which. The managed receipt still lets a
+        # journal hold win over this one.
+        gate = _delivery_order_hold(root, message_id, document, max_artifact_bytes)
         receipt.update({
-            "state": "pending", "reason": document.get("delivery_error"),
+            "state": "held" if gate is not None else "pending",
+            "reason": gate if gate is not None else document.get("delivery_error"),
             "blocked_reason": document.get("blocked_reason"),
             "blocked_passes": document.get("blocked_passes"),
-            "queued_at": queued_at, "deadline": deadline,
-            "resend": "no: it is still queued and the next drain types it",
+            "queued_at": queued_at,
+            # The pending bound never ends an ordering item, so it has
+            # no deadline to promise unless its writer set one.
+            "deadline": (float(not_after) / 1000.0
+                         if isinstance(not_after, (int, float))
+                         and not isinstance(not_after, bool) else None)
+            if DELIVERY_ORDER in document else deadline,
+            "resend": ("no: it is held untyped by a delivery order, and a drain types "
+                       "it once that settles" if gate is not None
+                       else "no: it is still queued and the next drain types it"),
         })
         return receipt, RECEIPT_IN_TRANSIT
     if state == "inflight":
@@ -3793,6 +4240,14 @@ def _note_blocked(document: dict[str, object], detail: str, screen_hash: str | N
     previous_passes = document.get("blocked_passes")
     previous_screen = document.get("blocked_screen")
     document["blocked_reason"] = reason
+    if DELIVERY_ORDER in document:
+        # Blocked passes never file an ordering item. The block is a
+        # state of the pane, not of the teaching, and filing it would
+        # release everything behind it untaught; the attempt bound
+        # stays, because attempts are the item's own accounting.
+        document.pop("blocked_passes", None)
+        document.pop("blocked_screen", None)
+        return False
     if reason not in _PERMANENT_BLOCKED:
         document.pop("blocked_passes", None)
         document.pop("blocked_screen", None)
@@ -3875,7 +4330,15 @@ def expire_pending(
                 if float(not_after) <= now_seconds * 1000.0:
                     detail = "expired: not_after passed; never typed"
             queued_at = document.get("queued_at")
-            if detail is None and isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool):
+            # The pending bound never ends an ordering item: a paused
+            # or long-blocked lane would otherwise lose its teaching
+            # after the bound and then drain its queue untaught, which
+            # is the failure the order exists to prevent. Its own
+            # not_after above still ends it, because that deadline was
+            # its writer's explicit word.
+            if (detail is None and DELIVERY_ORDER not in document
+                    and isinstance(queued_at, (int, float))
+                    and not isinstance(queued_at, bool)):
                 waited = now_seconds - float(queued_at)
                 if waited >= bound_seconds:
                     detail = (
@@ -3976,6 +4439,69 @@ def prompt_size_check(text: str) -> str | None:
             "read it whole; consider writing the content to a file and sending a short prompt "
             "that names the file"
         )
+    return None
+
+
+def _shown_text(text: str, message_id: str | None) -> str:
+    """``text`` under the queue's text rule, closing note included (#2804).
+
+    Control and direction characters as ``\\u{hex}`` escapes, line
+    breaks as line feeds, tabs and line feeds kept. This edition's
+    own drain still types the stored text, which predates the
+    orientation work; the refusal below measures the shown text
+    anyway, because a Rust drain usually meets the queue and it's
+    that drain's refusal a start has to predict.
+    """
+    shown: list[str] = []
+    escaped = 0
+    at = 0
+    while at < len(text):
+        character = text[at]
+        at += 1
+        if character == "\r":
+            at += int(at < len(text) and text[at] == "\n")  # \r\n is one break
+            shown.append("\n")
+        elif character in "\x85\u2028\u2029":
+            shown.append("\n")
+        elif character not in "\n\t" and (
+                unicodedata.category(character) == "Cc"
+                or "\u202a" <= character <= "\u202e"
+                or "\u2066" <= character <= "\u2069"):
+            shown.append(f"\\u{{{ord(character):x}}}")
+            escaped += 1
+        else:
+            shown.append(character)
+    result = "".join(shown)
+    if not escaped:
+        return result
+    what = ("1 control or direction character" if escaped == 1
+            else f"{escaped} control or direction characters")
+    note = (f"[agentctl: {what} shown as \\u{{..}} escapes; the exact text is kept "
+            f"with queue message {message_id}]" if message_id is not None
+            else f"[agentctl: {what} shown as \\u{{..}} escapes]")
+    return result + ("" if result.endswith("\n") else "\n") + note
+
+
+def enqueue_refusal(text: str, limit: int | None = MAX_TYPED_PROMPT_BYTES) -> str | None:
+    """Why ``text`` can't be queued for an interactive agent, if it can't.
+
+    The exact refusal the Rust enqueue applies (#2804), sized with
+    the longest message identifier so the check holds whatever
+    identifier the queue gives it: blank, or too large once the text
+    rule has escaped its control characters. Measuring the raw brief
+    instead would miss that expansion, which is how a near-limit
+    brief used to pass a preflight and refuse at the queue.
+    """
+    from agentctl.orientation import RUST_WHITESPACE
+
+    shown = _shown_text(text, "x" * 255)
+    if not shown.strip(RUST_WHITESPACE):
+        return "the prompt text is blank (white space only); nothing was queued"
+    size = len(shown.encode("utf-8"))
+    if limit is not None and size > limit:
+        return (f"the prompt is {size} bytes with its control and direction characters "
+                f"shown as escapes, over the {limit}-byte limit for one typed prompt; "
+                "nothing was queued")
     return None
 
 
@@ -4282,6 +4808,50 @@ def _deliver_one(
     return (bool(proves()) if proves is not None else False), None
 
 
+def _ordinary_queued(document: dict[str, object]) -> bool:
+    """Whether a queued document is ordinary work behind a held slash (#3180).
+
+    An ordering item isn't: the slash's own orientation can't pass it,
+    and a barrier means the slash itself is held, so neither may turn
+    a slash wait into a probe or swell the count status reports.
+    """
+    return (DELIVERY_ORDER not in document and isinstance(document.get("text"), str)
+            and _slash_command(document) is None)
+
+
+def _file_invalid_order(
+    path: str, failed: str, document: dict[str, object], why: str, *,
+    max_artifact_bytes: int | None,
+) -> str:
+    """File a malformed-order head invalid, at its own turn.
+
+    The prompts behind it proceed in this same drain. Nothing of it
+    was typed, so the filing records proven-not, as the Rust
+    ``invalid_message`` filing does, and the field stays on the
+    record for whoever reads the receipt.
+    """
+    detail = (f"invalid delivery_order: {why}; the prompt was never typed, and "
+              "nothing behind it typed first")
+    typing_began = any(field in document for field in
+                       ("typing_began", "paste_started_at", *_WRITTEN_STAMPS))
+    for field in ("possibly_submitted", "inflight_at", "paste_tracking",
+                  "inflight_from", "paste_started_at", "delivery_claimed_at"):
+        document.pop(field, None)
+    document["delivery_error"] = _bounded_error(detail, max_artifact_bytes)
+    document["delivery_failed_at"] = time.time()
+    _record_reach(document, REACHED_PROVEN_NOT,
+                  "nothing was typed into the target pane", "")
+    document.pop("delivery_pane", None)
+    if typing_began:
+        document["typing_began"] = True
+    _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+    failed_path = os.path.join(failed, os.path.basename(path))
+    _transition(path, failed_path, max_artifact_bytes=max_artifact_bytes)
+    _failed_metadata(failed_path, outcome="invalid_message", error=detail,
+                     max_artifact_bytes=max_artifact_bytes)
+    return detail
+
+
 def drain(
     client: HerdrClient,
     target: Target,
@@ -4299,7 +4869,7 @@ def drain(
     deadline: float | None = None,
     pending_expiry: float | None = None, pace_messages: bool = False,
     pacing_budget: int = 12, pacing_state_dir: str | None = None,
-    pacing_recipient: str | None = None,
+    pacing_recipient: str | None = None, stop_after: str | None = None,
 ) -> QueueResult:
     """Drain a queue, optionally sharing a bounded atomic staging domain.
 
@@ -4313,6 +4883,12 @@ def drain(
     Claude Code queues the prompt; one it never accepts is taken back out and stays pending.
     Codex ordinary follow-ups use its working composer by default. Slash commands and unsupported
     harnesses still wait for idle or done.
+
+    With ``stop_after``, the drain stops once that prompt has had its
+    turn, whatever came of it. A slash start uses it for the brief,
+    so the orientation behind a delivered ``/compact`` doesn't hold
+    the start for a full readiness wait; the delivery-order gate,
+    not this bound, is what keeps the pair in order.
     """
     with atomic_write_policy(atomic_policy):
         return _drain(client, target, root, ready_timeout=ready_timeout,
@@ -4323,7 +4899,7 @@ def drain(
                       deliver_while_working=deliver_while_working,
                       deadline=deadline, pending_expiry=pending_expiry, pace_messages=pace_messages,
                       pacing_budget=pacing_budget, pacing_state_dir=pacing_state_dir,
-                      pacing_recipient=pacing_recipient)
+                      pacing_recipient=pacing_recipient, stop_after=stop_after)
 
 
 def _drain(
@@ -4334,6 +4910,7 @@ def _drain(
     deadline: float | None = None, pending_expiry: float | None = None,
     pace_messages: bool = False, pacing_budget: int = 12,
     pacing_state_dir: str | None = None, pacing_recipient: str | None = None,
+    stop_after: str | None = None,
 ) -> QueueResult:
     """Serialize and drain a FIFO; poison prompts are retained in ``failed``.
 
@@ -4359,6 +4936,10 @@ def _drain(
     # The first slash a working pane held while ordinary prompts passed
     # it (#3180): the result names it when nothing later blocked it.
     held_slash: str | None = None
+    # The first prompt a delivery order held, so the result can name
+    # the gate even when a readiness refusal stopped the drain first.
+    held_order: tuple[str, str] | None = None
+    pending_paths: list[str] = []
     descriptor = _open_private_lock(lock_path, "queue delivery lock")
     target_lock: _TargetLock | None = None
     locked_pane_id = ""
@@ -4455,11 +5036,19 @@ def _drain(
             # target or screen that cannot be read leaves filings as they
             # stand and never aborts the drain.
             pass
-        pending_paths = sorted(
+        # This edition has no owner-first order, batching or priority
+        # drain, so the delivery orders apply straight after queue
+        # order. Selection only saves waits; the gate below decides
+        # again at claim time.
+        pending_paths = _delivery_ordered(sorted(
             (os.path.join(inbox, name) for name in os.listdir(inbox) if name.endswith(".json")),
             key=lambda path: _queue_order(path, max_artifact_bytes),
-        )
+        ), max_artifact_bytes)
+        stop_seen = False
         for path in pending_paths:
+            if stop_seen:
+                break
+            stop_seen = os.path.basename(path)[:-5] == stop_after
             _check_artifact_size(path, max_artifact_bytes)
             try:
                 document = _load(path, max_artifact_bytes=max_artifact_bytes)
@@ -4481,6 +5070,25 @@ def _drain(
             if _retired(root, os.path.basename(path)):
                 _set_aside_retired(root, path, document, max_artifact_bytes=max_artifact_bytes)
                 cancelled.append(identifier)
+                continue
+            # The delivery orders, judged before pacing, the attempt
+            # bound or any readiness wait, and keyed by the file name
+            # a dependency names. A held prompt isn't written back,
+            # because its hold is a fact about the queue rather than a
+            # pass it failed, and the next drain derives it again. A
+            # malformed head files invalid here, at its own turn, and
+            # the queue behind it proceeds in this same drain. An
+            # explicit cancellation above still wins over both.
+            gate = _delivery_order_gate(
+                root, os.path.basename(path)[:-5], document, max_artifact_bytes)
+            if gate.kind == "held":
+                if held_order is None:
+                    held_order = (identifier, gate.detail)
+                continue
+            if gate.kind == "malformed":
+                _file_invalid_order(path, failed, document, gate.detail,
+                                    max_artifact_bytes=max_artifact_bytes)
+                quarantined.append(identifier)
                 continue
             if pace_messages:
                 done_documents = []
@@ -4533,7 +5141,10 @@ def _drain(
                         queued = _load(later, max_artifact_bytes=max_artifact_bytes)
                     except (AgentDeliveryError, OSError):
                         return False
-                    return isinstance(queued.get("text"), str) and _slash_command(queued) is None
+                    # Its own orientation doesn't count, or a start
+                    # that used to wait for a slow harness would fail
+                    # pending at once.
+                    return _ordinary_queued(queued)
 
                 ordinary_behind = slash is not None and not (
                     document.get("raw") is True and _is_owner_prompt(identifier, document)
@@ -4681,6 +5292,23 @@ def _drain(
                     document = _load(path, max_artifact_bytes=max_artifact_bytes)
                     attempts = _delivery_attempts(document, path)
                 except AgentDeliveryError:
+                    break
+                # The decisive delivery-order check, under the retaken
+                # lock and on the reloaded document. The lock dropped
+                # during the readiness wait, so a barrier may have
+                # arrived or settled meanwhile, and a concurrent drain
+                # may hold one in flight. A held prompt simply ends
+                # this item's turn; it was never written back.
+                gate = _delivery_order_gate(
+                    root, os.path.basename(path)[:-5], document, max_artifact_bytes)
+                if gate.kind == "held":
+                    if held_order is None:
+                        held_order = (identifier, gate.detail)
+                    break
+                if gate.kind == "malformed":
+                    _file_invalid_order(path, failed, document, gate.detail,
+                                        max_artifact_bytes=max_artifact_bytes)
+                    quarantined.append(identifier)
                     break
                 if attempts >= max_attempts:
                     break
@@ -5010,6 +5638,34 @@ def _drain(
     pending = tuple(name[:-5] for name in sorted(os.listdir(inbox)) if name.endswith(".json"))
     if blocked is None and held_slash is not None and pending:
         blocked = held_slash
+    # Name the gate too. A drain the pane refused at the barrier
+    # never visited the prompts behind it, so the standing queue is
+    # asked once more about the prompts this drain meant to take --
+    # up to ``stop_after``, when one bounded it, because the teaching
+    # behind a start's brief wasn't this drain's work. A slash block
+    # already named keeps its place and gains the gate behind it.
+    held = held_order if held_order is not None and held_order[0] in pending else None
+    if held is None:
+        for path in pending_paths:
+            identifier = os.path.basename(path)[:-5]
+            if identifier in pending:
+                standing: dict[str, object] | None
+                try:
+                    standing = _load(path, max_artifact_bytes=max_artifact_bytes)
+                except (AgentDeliveryError, OSError):
+                    standing = None
+                if standing is not None:
+                    found = _delivery_order_gate(root, identifier, standing, max_artifact_bytes)
+                    if found.kind == "held":
+                        held = (identifier, found.detail)
+                        break
+            if identifier == stop_after:
+                break
+    if held is not None:
+        if blocked is None:
+            blocked = held[1]
+        elif "held by delivery order" not in blocked:
+            blocked = f"{blocked}; {held[1]}"
     outcome = "pending" if blocked is not None else ("possibly_submitted" if quarantined else "delivered")
     return QueueResult("", tuple(delivered), tuple(quarantined), pending, blocked, outcome,
                        cancelled=tuple(cancelled))
@@ -5054,6 +5710,13 @@ def _send(
     recipient_agent = kwargs.pop("recipient_agent", None)
     recipient_token = kwargs.pop("recipient_token", None)
     sender_agent = kwargs.pop("sender_agent", None)
+    delivery_order = kwargs.pop("delivery_order", None)
+    if delivery_order is not None and not isinstance(
+            delivery_order, (DeliveryBarrier, DeliveryAfter)):
+        raise AgentDeliveryError("delivery_order must be a DeliveryBarrier or DeliveryAfter")
+    no_derived_sender = kwargs.pop("no_derived_sender", False)
+    if not isinstance(no_derived_sender, bool):
+        raise AgentDeliveryError("no_derived_sender must be boolean")
     _bind_queue(
         root, target, max_artifact_bytes=max_artifact_bytes,
         allow_legacy_workspace_binding=allow_legacy_workspace_binding,
@@ -5092,6 +5755,7 @@ def _send(
             deadline_end=deadline_end,
             recipient_agent=recipient_agent, recipient_token=recipient_token,  # type: ignore[arg-type]
             sender_agent=sender_agent,  # type: ignore[arg-type]
+            delivery_order=delivery_order, no_derived_sender=no_derived_sender,
             **enqueue_kwargs,  # type: ignore[arg-type]
         )
     except AgentDeliveryError as exc:
@@ -5153,6 +5817,25 @@ def _send(
             superseded=tuple(superseded), cancelled=result.cancelled,
         )
     return _send_outcome(root, identifier, result, max_artifact_bytes=max_artifact_bytes)
+
+
+def drain_queued(
+    client: HerdrClient, target: Target, root: str, identifier: str, **kwargs: object,
+) -> QueueResult:
+    """Drain up to one already-queued prompt and judge that prompt alone.
+
+    The slash start's half of the pair: both items stand durable
+    before anything drains, and this stops after the brief, so the
+    start's timing and outcome stay what they were -- a brief left
+    pending still fails it, with the teaching beside it for a later
+    drain to type in order. The Rust start takes a priority drain of
+    the brief instead, whose closure likewise excludes the dependent.
+    """
+    max_artifact_bytes = kwargs.get("max_artifact_bytes")
+    result = drain(client, target, root, stop_after=identifier, **kwargs)  # type: ignore[arg-type]
+    return _send_outcome(
+        root, identifier, result,
+        max_artifact_bytes=max_artifact_bytes if isinstance(max_artifact_bytes, int) else None)
 
 
 def _answer_existing_id(
@@ -5411,10 +6094,10 @@ def status(
     # which a drain passes, and the reason a drain left when one has.
     if info.status == "working" and os.path.lexists(inbox):
         waiting: list[tuple[str, dict[str, object]]] = []
-        for path in sorted(
+        for path in _delivery_ordered(sorted(
             (os.path.join(inbox, name) for name in os.listdir(inbox) if name.endswith(".json")),
             key=lambda path: _queue_order(path, None),
-        ):
+        )):
             try:
                 document = _load(path)
             except (AgentDeliveryError, OSError):
@@ -5424,8 +6107,7 @@ def status(
             command = _slash_command(document)
             if command is None:
                 continue
-            behind = sum(1 for _, later in waiting[at + 1:]
-                         if isinstance(later.get("text"), str) and _slash_command(later) is None)
+            behind = sum(1 for _, later in waiting[at + 1:] if _ordinary_queued(later))
             if not behind or (document.get("raw") is True
                               and _is_owner_prompt(identifier, document)):
                 continue
@@ -5525,7 +6207,11 @@ def _pacing_due(identifier: str, document: dict[str, object],
     from agentctl import registry_layout  # that module imports this one
     if recipient is None or not registry_layout.is_agent_name(recipient):
         state_dir = None
-    if "stranded_at" in document:
+    if "stranded_at" in document or DELIVERY_ORDER in document:
+        # Delivery recovery, not a new interruption, and agentctl's
+        # own ordering work: both pass and spend no budget. Spacing a
+        # notice behind its orientation would hold the whole queue
+        # for the spacing, since the barrier holds everything else.
         return True
     if _is_owner_prompt(identifier, document):
         if state_dir is not None:
@@ -5591,8 +6277,14 @@ def _is_owner_prompt(identifier: str, document: dict[str, object]) -> bool:
     if isinstance(text, str) and text:
         from agentctl import sender_header
         header = sender_header.parse(text.splitlines()[0] if text.splitlines() else "")
-        return header is not None and header.sender.startswith("human@")
-    return False
+        if header is not None and header.sender.startswith("human@"):
+            return True
+    # The enqueue's stamp, for a brief whose hand-written header no
+    # longer stands on the first line. Whoever could stamp human@
+    # could already write it into the brief, so this grants no new
+    # standing; it only keeps the standing the brief had.
+    sender = document.get("sender_agent")
+    return isinstance(sender, str) and sender.startswith("human@")
 
 
 def read(client: HerdrClient, target: Target, *, lines: int = 500) -> str:

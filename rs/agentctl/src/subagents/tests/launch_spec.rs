@@ -1815,16 +1815,18 @@ fn harness_switch_applies_in_the_same_pane() {
             false,
         )
     );
-    if let Some(notice) = runs
+    // The notice must exist and sit behind the teaching. An if-let
+    // here passed for a notice that never typed at all, which is the
+    // very failure the barrier exists to prevent.
+    let notice = runs
         .iter()
-        .position(|text| text.contains("harness switched"))
-    {
-        let orientation = runs
-            .iter()
-            .position(|text| text.contains("Run agentctl orientation"))
-            .unwrap();
-        assert!(orientation < notice, "{runs:?}");
-    }
+        .position(|text| text.contains("[agentctl harness switch]"))
+        .unwrap_or_else(|| panic!("no switch notice typed: {runs:?}"));
+    let orientation = runs
+        .iter()
+        .position(|text| text.contains("Run agentctl orientation"))
+        .unwrap();
+    assert!(orientation < notice, "{runs:?}");
 }
 
 #[test]
@@ -3897,4 +3899,199 @@ fn a_replace_journal_write_never_becomes_a_stub() {
     let doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(doc["replace"]["brief"], "the brief", "{doc}");
     assert_eq!(doc["replace"]["arrivals_cancelled"][0], "arrival-1");
+}
+
+#[test]
+fn an_oversized_replace_refuses_before_the_journal_the_exit_or_the_queue() {
+    // MUST 3, in both shapes. Brief plus handoff fits alone, so the
+    // old CLI subset check passed it; the composed prompt doesn't.
+    // The forced variant is the expensive one, because the old order
+    // spent the lane's turn and its queue before refusing.
+    for forced in [false, true] {
+        let fixture = if forced {
+            let fixture = Fixture::new();
+            fixture
+                .client
+                .fresh_presentations
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            fixture
+                .manager()
+                .start(
+                    "worker",
+                    &fixture.root,
+                    StartOptions {
+                        harness: "codex".to_owned(),
+                        harness_args: strings(&["--yolo"]),
+                        ..StartOptions::default()
+                    },
+                )
+                .unwrap();
+            for flag in [&fixture.client.started, &fixture.client.exit_to_shell] {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+            *fixture.client.screen.lock().unwrap() =
+                Some("$ sleep 3600\nsome shell output\nesc to interrupt\n".to_owned());
+            *fixture.client.screen_after_escape.lock().unwrap() = Some(
+                "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n"
+                    .to_owned(),
+            );
+            fixture
+        } else {
+            finished_muse("worker")
+        };
+        fixture
+            .manager()
+            .queue_identified("worker", "old work", None, None, Some("old-1"))
+            .unwrap();
+        let before = fixture.manager().load("worker").unwrap();
+        let mut options = replace_options(&"x".repeat(agent::MAX_TYPED_PROMPT_BYTES - 500));
+        options.handoff = Some("h".repeat(100));
+        options.pending = ReplacePending::Cancel;
+        options.force = forced;
+        assert!(
+            agent::enqueue_refusal(
+                &format!("{}{}", options.brief, options.handoff.as_deref().unwrap()),
+                false,
+                Some(agent::MAX_TYPED_PROMPT_BYTES),
+            )
+            .is_none(),
+            "the old subset fits"
+        );
+        // The plan refuses the identical bytes, so a dry run is proof.
+        let plan_error = fixture
+            .manager()
+            .replace_plan("worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            plan_error.contains("limit for one typed prompt"),
+            "{forced}: {plan_error}"
+        );
+        let error = fixture
+            .manager()
+            .replace("worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, plan_error, "{forced}");
+        assert_eq!(
+            fixture.manager().load("worker").unwrap(),
+            before,
+            "{forced}"
+        );
+        assert_eq!(
+            fixture.manager().pending_prompts("worker").unwrap().len(),
+            1,
+            "{forced}: the queue stands"
+        );
+        assert!(
+            !fixture
+                .root
+                .join("registry/.restarts")
+                .join(format!("{}.json", before.token))
+                .exists(),
+            "{forced}: no journal"
+        );
+        assert!(
+            !fixture
+                .client
+                .keys_sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, key)| key == "Escape"),
+            "{forced}: the turn wasn't spent"
+        );
+        assert!(
+            !fixture
+                .client
+                .runs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|run| run == "/exit"),
+            "{forced}: nothing exited"
+        );
+    }
+    // A padded handoff trims into the limit, so the plan passes it
+    // although the old subset check refused it.
+    let fixture = finished_muse("worker");
+    let mut options = replace_options("New work");
+    options.handoff = Some(format!(
+        "the handoff{}",
+        " ".repeat(agent::MAX_TYPED_PROMPT_BYTES)
+    ));
+    fixture.manager().replace_plan("worker", &options).unwrap();
+}
+
+#[test]
+fn a_switch_whose_teaching_hasnt_landed_keeps_its_journal() {
+    // A dialog opens after the launch, so the rerun's drain can't
+    // type the barrier. The handoff notice queues behind it — queued,
+    // not "not queued" — and success doesn't delete the journal.
+    let fixture = Fixture::new();
+    write_profiles(
+        &fixture,
+        &[("claude-fast", "claude", &["--dangerously-skip-permissions"])],
+    );
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "muse".to_owned(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let rule = "─".repeat(40);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "old\n{rule}\n❯\n{rule}\nmodel-a-preview · xhigh · /work · YOLO\n"
+    ));
+    for flag in [
+        &fixture.client.started,
+        &fixture.client.custom_alive,
+        &fixture.client.exit_to_shell,
+    ] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let before = fixture.manager().load("worker").unwrap();
+    let config = fixture.root.join("claude-config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join(".claude.json"),
+        json!({"projects": {before.cwd.clone(): {"hasTrustDialogAccepted": true}}}).to_string(),
+    )
+    .unwrap();
+    crate::subagents::revive::CLAUDE_CONFIG_ROOTS.with(|c| *c.borrow_mut() = Some(vec![config]));
+    let switch = |fixture: &Fixture| {
+        fixture.manager().harness_switch(
+            "worker",
+            "claude-fast",
+            &before.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+    };
+    super::super::revive::fail_once("queue-carried");
+    assert!(switch(&fixture).is_err());
+    *fixture.client.status.lock().unwrap() = Some("blocked".to_owned());
+    let result = switch(&fixture).unwrap();
+    let notes = result["notes"].to_string();
+    assert!(notes.contains("not delivered"), "{result}");
+    assert!(notes.contains("is queued and held"), "{result}");
+    assert!(!notes.contains("handoff notice not queued"), "{result}");
+    assert_eq!(result["orientation"]["delivered"], false, "{result}");
+    let journals: Vec<_> = fs::read_dir(fixture.root.join("registry/.restarts"))
+        .map(|entries| entries.filter_map(|e| e.ok()).collect())
+        .unwrap_or_default();
+    assert_eq!(journals.len(), 1, "the switch journal stands: {result}");
 }

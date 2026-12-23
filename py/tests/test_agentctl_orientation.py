@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+from agentctl import agent as delivery
 from agentctl import cli, orientation
 from agentctl.client import HerdrClient
+from agentctl.errors import AgentDeliveryError, AgentPending, AgentRefused
 from agentctl.sessions import Sessions
 from agentctl.subagents import AgentRecord
 from .test_herdr_subagents import FakeManagedClient, setup
@@ -128,53 +132,109 @@ def test_the_cloud_paragraph_admits_no_watcher_reads_it() -> None:
 def test_done_markers_come_from_settings_and_fall_back_tolerantly(tmp_path: Path) -> None:
     registry = tmp_path / "registry"
     registry.mkdir()
-    assert orientation.markers(registry) == ["DONE:", "BLOCKED:"]
+    assert orientation.markers(registry) == (["DONE:", "BLOCKED:"], None)
     settings = registry / "settings.json"
     for text, expected in (
         ('{"done_markers": ["FINISHED:", "STUCK:"]}', ["FINISHED:", "STUCK:"]),
         ('{"done_markers": ["A:", "B:", "C:"]}', ["A:", "B:", "C:"]),
         ('{"done_markers": ["ONLY:"], "unknown": 1}', ["ONLY:"]),
-        ('{"done_markers": []}', ["DONE:", "BLOCKED:"]),
-        ('{"done_markers": ["", "B:"]}', ["DONE:", "BLOCKED:"]),
-        ('{"done_markers": "DONE:"}', ["DONE:", "BLOCKED:"]),
-        ('{"done_markers": [1]}', ["DONE:", "BLOCKED:"]),
-        ('{"done_markers": null}', ["DONE:", "BLOCKED:"]),
-        ("{}", ["DONE:", "BLOCKED:"]),
-        ("[]", ["DONE:", "BLOCKED:"]),
-        ("not json", ["DONE:", "BLOCKED:"]),
-        # Past the shared 64 KiB settings bound, so unusable whole.
-        ('{"done_markers": ["A:"], "pad": "' + "x" * (64 * 1024) + '"}',
-         ["DONE:", "BLOCKED:"]),
     ):
         settings.write_text(text, encoding="utf-8")
-        assert orientation.markers(registry) == expected, text[:60]
-    assert orientation.markers(tmp_path / "absent") == ["DONE:", "BLOCKED:"]
+        assert orientation.markers(registry) == (expected, None), text[:60]
+    # Present but unusable: the default whole, with a warning naming
+    # the key, so the drift isn't silent. One bad word poisons the
+    # set rather than teaching half of it.
+    for text in (
+        '{"done_markers": []}',
+        '{"done_markers": ["", "B:"]}',
+        '{"done_markers": "DONE:"}',
+        '{"done_markers": [1]}',
+        '{"done_markers": ["DONE:", "DONE:"]}',
+        '{"done_markers": ["FINISHED:", " STUCK:"]}',
+        '{"done_markers": ["*DONE:"]}',
+        '{"done_markers": ["DO\\nNE:"]}',
+    ):
+        settings.write_text(text, encoding="utf-8")
+        words, warning = orientation.markers(registry)
+        assert words == ["DONE:", "BLOCKED:"], text
+        assert warning is not None and "done_markers" in warning, text
+        assert "using DONE: and BLOCKED:" in warning, text
+    # Absent and damaged stay silent, which is the parity both
+    # readers can hold, the oversized file included.
+    for text in (
+        '{"done_markers": null}',
+        "{}",
+        "[]",
+        "not json",
+        '{"done_markers": ["A:"], "pad": "' + "x" * (64 * 1024) + '"}',
+    ):
+        settings.write_text(text, encoding="utf-8")
+        assert orientation.markers(registry) == (["DONE:", "BLOCKED:"], None), text[:60]
+    assert orientation.markers(tmp_path / "absent") == (["DONE:", "BLOCKED:"], None)
+
+
+def test_markers_the_parsers_could_never_match_are_refused_with_a_reason() -> None:
+    # The Rust edition pins this same table.
+    assert orientation.validate_markers(["DONE:", "BLOCKED:"]) is None
+    assert orientation.validate_markers(["ONLY:"]) is None
+    assert orientation.validate_markers(["BLOCKED", "BLOCKED:"]) is None  # a prefix matches
+    assert orientation.validate_markers(["X" * 64]) is None
+    assert orientation.validate_markers([f"M{n}:" for n in range(16)]) is None
+    for bad in (
+        [], [f"M{n}:" for n in range(17)], [""], ["X" * 65],
+        ["\u00e9" * 33],  # 64 bytes is bytes, not characters
+        ["DONE:", "DONE:"], [" ", "DONE:"], [" DONE:"], ["DONE: "],
+        ["\u00a0DONE:"], ["DONE:\u00a0"], ["DO\nNE:"], ["DO\tNE:"],
+        ["DONE:\x1b"], ["DONE:\u202e"], ["DONE:\u2066"],
+        ["*DONE:"], ["_DONE:"], ["#DONE:"],
+        ["\u25c6DONE:"], ["\u25cfDONE:"], ["\u23faDONE:"], ["\u2022DONE:"],
+    ):
+        assert orientation.validate_markers(bad) is not None, bad
 
 
 @pytest.mark.parametrize("brief,slash", [
-    ("/goal finish the parser", True),
-    ("  /compact  ", True),
-    ("/a-b:c_d 1", True),
-    ("/tmp/build.log is the log", False),
-    ("/goal finish\nand then more", False),
-    ("/goal\tfinish", False),
-    ("/1a", False),
-    ("Fix /goal handling", False),
+    # The Rust edition pins this same table. Its trim() set is the
+    # contract, so \x1c stays where Python's strip() would eat it and
+    # a non-breaking space goes.
+    ("/goal fix the parser", True),
+    ("/goal\tfix the parser", True),
+    ("/compact", True),
+    ("/compact\n", True),
+    ("  /goal fix it", True),
+    ("\t/goal fix it", True),
+    ("\u00a0/goal fix it", True),
+    ("/goal fix it\nand then ship it", False),
+    ("/goal fix it\r\nmore", False),
+    ("\x1c/goal fix it", False),
+    ("/tmp/build.log shows it", False),
+    ("fix /goal later", False),
+    ("", False),
     ("/", False),
+    ("/a-b:c_d 1", True),
+    ("/1a", False),
 ])
 def test_a_slash_brief_is_one_command_line(brief: str, slash: bool) -> None:
     assert orientation.slash_brief(brief) is slash
 
 
-def _record(registry: Path, name: str, *, managed_by: dict[str, object] | None = None) -> None:
-    directory = registry / "agents" / name
+def _record(
+    registry: Path, name: str, *, managed_by: dict[str, object] | None = None,
+    lifecycle: str = "running", adapter: str = "herdr", backend: str = "herdr",
+    mode: str = "interactive", created_at: float = 1.0, directory: Path | None = None,
+    identity: object | None = None,
+) -> None:
+    directory = directory or registry / "agents" / name
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     for path in (registry, registry / "agents", directory):
-        os.chmod(path, 0o700)
-    document = AgentRecord(
-        name, f"tok-{name}", "codex", str(registry.parent), 1.0,
-        lifecycle="running", adapter="herdr",
-    ).to_document()
+        if path.exists():
+            os.chmod(path, 0o700)
+    record = AgentRecord(
+        name, f"tok-{name}", "codex", str(registry.parent), created_at,
+        lifecycle=lifecycle, adapter=adapter, backend=backend, mode=mode,
+    )
+    if identity is not None:
+        record.harness_identity = identity  # type: ignore[assignment]
+    document = record.to_document()
     if managed_by is not None:
         document["managed_by"] = managed_by
     path = directory / "agent.json"
@@ -308,15 +368,18 @@ def test_a_turn_runner_brief_carries_it_and_a_slash_brief_splits(
         brief="/goal finish it")
     starts = [options for action, options in calls if action == "start"]
     assert starts[1]["brief"] == "/goal finish it"
-    sends = [options for action, options in calls if action == "send"]
-    assert sends == [{"text": orientation.render("slashed", None, ["DONE:", "BLOCKED:"]),
-                      "model": None}]
+    # The teaching rides the same start RPC, so there's one failure
+    # point and no live worker for a follow-up failure to strand.
+    assert starts[1]["follow_up"] == orientation.render(
+        "slashed", None, ["DONE:", "BLOCKED:"])
+    assert starts[0]["follow_up"] is None
+    assert [action for action, _ in calls if action == "send"] == []
 
     # No brief, no turn: an orientation alone would run work nobody asked for.
     sessions.start_session("quiet", cwd=str(tmp_path), mode="headless", harness="codex")
     starts = [options for action, options in calls if action == "start"]
-    assert starts[2]["brief"] is None
-    assert len([action for action, _ in calls if action == "send"]) == 1
+    assert starts[2]["brief"] is None and starts[2]["follow_up"] is None
+    assert [action for action, _ in calls if action == "send"] == []
 
 
 def test_the_orientation_command_blanks_names_and_writes_nothing(
@@ -391,3 +454,505 @@ def test_the_receipt_command_shares_the_status_message_reader(
     result = sessions.send_session("worker", "parked", message_id="parked-1", queue_only=True)
     # Printed exact commands keep the old spelling, matching Rust.
     assert result["receipt"] == "agentctl receipt worker parked-1"
+
+
+_WORKING = "• Working (2s • esc to interrupt)\n› Ask Codex to do anything\n  GPT · /work"
+_DIALOG = ("Replace goal?\nNew objective: another task\n"
+           "› 1. Replace current goal  Set the new objective and start it now\n"
+           "2. Cancel  Keep the current goal\nPress enter to confirm or esc to go back")
+
+
+def _pane(fake: FakeManagedClient, monkeypatch: pytest.MonkeyPatch, status: str,
+          screen: str = _WORKING, pane: str = "w1:p1") -> None:
+    fake.infos[pane] = replace(fake.infos[pane], status=status)
+    monkeypatch.setattr(fake, "read", lambda *_args, **_kwargs: screen)
+
+
+def _working_after_launch(fake: FakeManagedClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A harness that launches straight into a working pane."""
+    original = fake.start_agent
+
+    def start_agent(name: str, kind: str, pane_id: str, arguments: tuple[str, ...],
+                    *, timeout: float) -> None:
+        original(name, kind, pane_id, arguments, timeout=timeout)
+        fake.infos[pane_id] = replace(fake.infos[pane_id], status="working")
+
+    monkeypatch.setattr(fake, "start_agent", start_agent)
+    monkeypatch.setattr(fake, "read", lambda *_args, **_kwargs: _WORKING)
+
+
+def _queue_path(manager: object, name: str, lane: str, identifier: str) -> Path:
+    return Path(cast(Sessions, manager)._queue(name)) / lane / f"{identifier}.json"
+
+
+def _edit(path: Path, **fields: object) -> None:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document.update(fields)
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def test_a_slash_brief_left_pending_keeps_its_teaching_and_types_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The pane won't take a slash, which is the case an always-ready
+    # fake can't see: the start still fails pending, but both items
+    # stand durable and no later drain can type the teaching first.
+    monkeypatch.setenv("AGENTCTL_AGENT", "coord")
+    manager, fake = setup(tmp_path, monkeypatch)
+    _working_after_launch(fake, monkeypatch)
+    with pytest.raises(AgentPending):
+        manager.start("worker", cwd=str(tmp_path), brief="/goal finish it", ready_timeout=0)
+    inbox = {str(document["id"]): document
+             for document in _queue_documents(manager, "worker", "inbox")}
+    assert len(inbox) == 2 and fake.submitted == []
+    brief_id = next(key for key in inbox if key.startswith("brief-"))
+    taught_id = next(key for key in inbox if key.startswith("orientation-"))
+    # Known before either write, from this generation's token.
+    token = manager.get("worker").token
+    suffix = delivery.token_marker(token).removeprefix("sha256:")
+    assert (brief_id, taught_id) == (f"brief-{suffix}", f"orientation-{suffix}")
+    assert inbox[brief_id]["text"] == "/goal finish it"
+    assert inbox[taught_id]["delivery_order"] == {"kind": "after", "id": brief_id}
+    # Agentctl's own words don't borrow the shell that ran the start.
+    assert "sender_agent" not in inbox[taught_id]
+    assert inbox[brief_id]["sender_agent"] == "coord"
+
+    held, code = manager.receipt("worker", taught_id)
+    assert code == 75 and held["state"] == "held" and held["deadline"] is None
+    assert held["reason"] == f"held by delivery order: {taught_id} waits for prompt {brief_id}"
+    assert manager.receipt("worker", brief_id)[0]["state"] == "pending"
+
+    # Ordinary work still passes a slash a working pane holds (#3180);
+    # only the slash's own orientation can't, and it doesn't swell
+    # the count status reports either.
+    manager.queue_only("worker", "meanwhile, check the logs", message_id="followup-1")
+    block = manager.status("worker")["head_of_line_block"]
+    assert isinstance(block, dict) and block["ordinary_behind"] == 1
+    drained = manager.drain("worker", ready_timeout=30.0)
+    assert drained.delivered == ("followup-1",)
+    assert fake.submitted == ["meanwhile, check the logs"]
+    assert drained.blocked is not None and "held by delivery order" in drained.blocked
+
+    _pane(fake, monkeypatch, "idle")
+    assert manager.drain("worker").delivered == (brief_id, taught_id)
+    assert fake.submitted[1:] == [
+        "/goal finish it", orientation.render("worker", None, ["DONE:", "BLOCKED:"])]
+
+
+def test_a_tab_goal_travels_bare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENTCTL_AGENT", raising=False)
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), brief="/goal\tfix the parser")
+    assert fake.submitted == ["/goal\tfix the parser"]
+    inbox = _queue_documents(manager, "worker", "inbox")
+    assert len(inbox) == 1 and inbox[0]["delivery_order"]["kind"] == "after"  # type: ignore[index]
+
+
+def _queue_ordered(manager: object, name: str, identifier: str, text: str,
+                   order: delivery.DeliveryOrder | None = None) -> None:
+    queue = cast(Sessions, manager)._queue(name)
+    delivery.enqueue(queue, text, message_id=identifier, delivery_order=order,
+                     no_derived_sender=order is not None)
+
+
+def test_a_carried_barrier_holds_older_work_and_survives_a_dialog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # What a Rust fresh revive leaves beside a carried queue: the
+    # teaching is newer than everything it has to precede, and the
+    # pane sits at a dialog. Timestamps alone would type it last.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    now = time.time()
+    chat = "chat-" + "a" * 64
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    _queue_ordered(manager, "worker", chat, "an owner request")
+    _queue_ordered(manager, "worker", "notice-1", "the conversation is fresh",
+                   delivery.DeliveryBarrier(1))
+    _queue_ordered(manager, "worker", "teach-1", "the teaching", delivery.DeliveryBarrier(0))
+    _edit(_queue_path(manager, "worker", "inbox", "old-1"), queued_at=now - 3600)
+    _edit(_queue_path(manager, "worker", "inbox", chat), queued_at=now - 3500)
+    _edit(_queue_path(manager, "worker", "inbox", "teach-1"), queued_at=now - 60)
+    _edit(_queue_path(manager, "worker", "inbox", "notice-1"), queued_at=now - 50)
+
+    held, code = manager.receipt("worker", "old-1")
+    assert code == 75 and held["state"] == "held"
+    assert held["reason"] == (
+        "held by delivery order: old-1 waits for barrier prompt teach-1 (sequence 0)")
+    assert manager.receipt("worker", "teach-1")[0]["state"] == "pending"
+
+    _pane(fake, monkeypatch, "blocked", _DIALOG)
+    for _ in range(delivery.BLOCKED_PASS_BOUND + 1):
+        drained = manager.drain("worker", ready_timeout=0)
+        assert drained.delivered == () and fake.submitted == []
+        # The drain stopped at the barrier and still names the gate.
+        assert drained.blocked is not None and "held by delivery order" in drained.blocked
+    # Settled dialog passes file nothing here, and expiry took nothing.
+    assert sorted(str(document["id"]) for document in _queue_documents(manager, "worker", "inbox")) \
+        == sorted(["old-1", chat, "notice-1", "teach-1"])
+    teach = json.loads(_queue_path(manager, "worker", "inbox", "teach-1").read_text())
+    assert "blocked_passes" not in teach and teach["blocked_reason"] == "dialog_open"
+
+    _pane(fake, monkeypatch, "idle")
+    assert manager.drain("worker").delivered == ("teach-1", "notice-1", "old-1", chat)
+    assert fake.submitted == [
+        "the teaching", "the conversation is fresh", "carried work", "an owner request"]
+
+
+def test_the_claim_gate_holds_work_a_barrier_arrived_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Selection is only a snapshot: the delivery lock drops during
+    # the readiness wait, so a barrier that arrives there still has
+    # to win at claim time.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    arrived: list[bool] = []
+
+    def read(*_args: object, **_kwargs: object) -> str:
+        if not arrived:
+            arrived.append(True)
+            _queue_ordered(manager, "worker", "teach-1", "the teaching",
+                           delivery.DeliveryBarrier(0))
+        return _WORKING
+
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+    monkeypatch.setattr(fake, "read", read)
+    drained = manager.drain("worker", ready_timeout=30.0)
+    assert drained.delivered == () and fake.submitted == []
+    assert drained.blocked == (
+        "held by delivery order: old-1 waits for barrier prompt teach-1 (sequence 0)")
+    assert manager.drain("worker", ready_timeout=30.0).delivered == ("teach-1", "old-1")
+    assert fake.submitted == ["the teaching", "carried work"]
+
+
+def test_a_malformed_order_files_invalid_at_its_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "bad-1", "hand edited")
+    _queue_ordered(manager, "worker", "later-1", "work behind it")
+    _edit(_queue_path(manager, "worker", "inbox", "bad-1"),
+          delivery_order={"kind": "barrier", "sequence": "0"})
+    held, _code = manager.receipt("worker", "later-1")
+    assert held["state"] == "held" and "malformed" in str(held["reason"])
+    assert manager.receipt("worker", "bad-1")[0]["state"] == "held"
+
+    drained = manager.drain("worker")
+    assert drained.quarantined == ("bad-1",) and drained.delivered == ("later-1",)
+    assert fake.submitted == ["work behind it"]
+    failed, code = manager.receipt("worker", "bad-1")
+    assert code == 76 and failed["state"] == "failed"
+    assert "invalid delivery_order" in str(failed["reason"])
+    assert failed["reached_target"] == "proven_not"
+    # The gate's words classify as other, never as a busy pane.
+    assert delivery.classify_blocked(str(held["reason"])) == "other"
+
+
+def test_delivery_order_shapes_and_releases(tmp_path: Path) -> None:
+    # The queue crate pins these same shapes, in these same words.
+    def parsed(order: object) -> object:
+        return delivery._parsed_delivery_order({"id": "teach-1", "delivery_order": order})
+
+    assert parsed({"kind": "barrier", "sequence": 0}) == (delivery.DeliveryBarrier(0), None)
+    assert parsed({"kind": "after", "id": "brief-1"}) == (delivery.DeliveryAfter("brief-1"), None)
+    assert delivery._parsed_delivery_order({"id": "x"}) == (None, None)
+    for bad in (None, "barrier", {"kind": "first"}, {"sequence": 0}, {"kind": "barrier"},
+                {"kind": "barrier", "sequence": 0, "id": "x"},
+                {"kind": "barrier", "sequence": 0.5}, {"kind": "barrier", "sequence": -1},
+                {"kind": "barrier", "sequence": 2**32}, {"kind": "barrier", "sequence": True},
+                {"kind": "after"}, {"kind": "after", "id": "a/b"}, {"kind": "after", "id": ""},
+                {"kind": "after", "id": 7}, {"kind": "after", "id": "brief-1", "sequence": 0},
+                {"kind": "after", "id": "teach-1"}):
+        assert parsed(bad)[1] is not None, bad  # type: ignore[index]
+    with pytest.raises(AgentDeliveryError, match="queued message bad-1"):
+        delivery.enqueue(str(tmp_path / "q"), "teaching", message_id="bad-1",
+                         delivery_order=delivery.DeliveryAfter("bad-1"))
+
+    # A missing dependency releases its dependent, an inflight barrier
+    # holds everything, and a cycle holds every member visibly.
+    queue = str(tmp_path / "q")
+    delivery.enqueue(queue, "teaching", message_id="teach-1",
+                     delivery_order=delivery.DeliveryAfter("gone-1"))
+    assert delivery._delivery_order_hold(queue, "teach-1", delivery._load(
+        str(tmp_path / "q" / "inbox" / "teach-1.json"))) is None
+    delivery.enqueue(queue, "barrier", message_id="bar-1",
+                     delivery_order=delivery.DeliveryBarrier(0))
+    os.replace(tmp_path / "q" / "inbox" / "bar-1.json",
+               tmp_path / "q" / "inflight" / "bar-1.json")
+    hold = delivery._delivery_order_hold(queue, "teach-1", delivery._load(
+        str(tmp_path / "q" / "inbox" / "teach-1.json")))
+    assert hold is not None and "barrier prompt bar-1" in hold
+    # Pacing passes ordering work, and owner standing survives framing.
+    assert delivery._pacing_due(
+        "teach-1", {"delivery_order": {"kind": "barrier", "sequence": 0},
+                    "pacing_tier": "status", "queued_at": 0.0},
+        [{"confirmed_at": 100.0}], 100.0)
+    assert delivery._is_owner_prompt(
+        "brief-1", {"text": "You are w.\n\n[from human@x]", "sender_agent": "human@x"})
+    assert not delivery._is_owner_prompt(
+        "brief-1", {"text": "work", "sender_agent": "human@x", "raw_slash": {}})
+    # The pending bound takes ordinary work past it and never the
+    # teaching, though a writer's own not_after still ends an item.
+    aged = tmp_path / "aged"
+    delivery.enqueue(str(aged), "old", message_id="old-1")
+    delivery.enqueue(str(aged), "teaching", message_id="teach-1",
+                     delivery_order=delivery.DeliveryBarrier(0))
+    delivery.enqueue(str(aged), "bounded", message_id="bounded-1",
+                     delivery_order=delivery.DeliveryBarrier(1))
+    for identifier in ("old-1", "teach-1", "bounded-1"):
+        _edit(aged / "inbox" / f"{identifier}.json", queued_at=0.0)
+    _edit(aged / "inbox" / "bounded-1.json", not_after=1000)
+    assert sorted(delivery.expire_pending(str(aged), 3600.0, 100000.0)) == [
+        "bounded-1", "old-1"]
+    assert (aged / "inbox" / "teach-1.json").exists()
+    # A requeue copies the whole document into the ordinary lane.
+    os.replace(aged / "inbox" / "teach-1.json", aged / "failed" / "teach-1.json")
+    delivery.requeue_failed_id(str(aged), "teach-1")
+    assert json.loads((aged / "inbox" / "teach-1.json").read_text())["delivery_order"] == {
+        "kind": "barrier", "sequence": 0}
+
+
+def _edge(registry: Path, parent: str) -> dict[str, object]:
+    return {"agent": parent, "token": f"tok-{parent}",
+            "registry": os.path.realpath(registry), "proof": "assigned"}
+
+
+def test_the_manager_walk_sees_every_record_and_names_someone_reachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AGENTCTL_AGENT", raising=False)
+    manager, _fake = setup(tmp_path, monkeypatch)
+    registry = manager.registry
+    # Our coordinators run headless, so this is the common case, not
+    # an edge: the old scan dropped the record whole.
+    _record(registry, "coord", adapter="harness-wrapper", mode="headless", backend="none")
+    _designate(registry, "coord")
+    _record(registry, "lieutenant", lifecycle="launch_failed", managed_by=_edge(registry, "coord"))
+    _record(registry, "worker", managed_by=_edge(registry, "lieutenant"))
+    monkeypatch.setenv("AGENTCTL_AGENT", "worker")
+    assert manager.orientation_text() == orientation.render(
+        "worker", "coord", ["DONE:", "BLOCKED:"])
+    # A cycle of unreachable lanes ends the walk at the coordinator.
+    _record(registry, "loopy", lifecycle="launch_failed", managed_by=_edge(registry, "spiral"))
+    _record(registry, "spiral", lifecycle="launch_failed", managed_by=_edge(registry, "loopy"))
+    monkeypatch.setenv("AGENTCTL_AGENT", "spiral")
+    assert "you answer to coord" in manager.orientation_text()
+    # The cloud paragraph is live now that a cloud record can be seen.
+    _record(registry, "cloudy", adapter="agentcloud", backend="none",
+            managed_by=_edge(registry, "coord"))
+    monkeypatch.setenv("AGENTCTL_AGENT", "cloudy")
+    assert manager.orientation_text() == orientation.render(
+        "cloudy", "coord", ["DONE:", "BLOCKED:"], True)
+    # A dead coordinator yields nobody rather than an unreachable name,
+    # while a proved caller stays unfiltered whatever its record says.
+    _record(registry, "coord", lifecycle="stopped", adapter="harness-wrapper",
+            mode="headless", backend="none")
+    monkeypatch.setenv("AGENTCTL_AGENT", "worker")
+    assert manager.orientation_text() == orientation.render(
+        "worker", None, ["DONE:", "BLOCKED:"])
+    assert "you answer to" not in manager._start_orientation("fresh")
+    monkeypatch.setattr(manager, "caller_agent", lambda: "coord")
+    assert "you answer to coord" in manager._start_orientation("fresh")
+
+
+def test_a_wrapper_caller_is_proved_by_ancestry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentctl import sender_header
+    from agentctl.client import CustomProcessIdentity
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(sender_header, "boot_id", lambda: "11111111-2222-3333-4444-555555555555")
+    identity = CustomProcessIdentity(
+        version=1, boot_id="11111111-2222-3333-4444-555555555555", pid=4242, starttime_ticks=99,
+        executable_device=1, executable_inode=2)
+    _record(manager.registry, "coord", adapter="harness-wrapper", mode="headless",
+            backend="none", identity=identity)
+    assert manager._agent_for_links([(4242, 99)]) == "coord"
+    # Two records at the nearest depth prove nobody, as they do in Rust.
+    _record(manager.registry, "other", identity=identity)
+    assert manager._agent_for_links([(4242, 99)]) is None
+
+
+def test_receipts_refuse_what_they_cannot_read_and_hold_what_a_journal_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    registry = manager.registry
+    _record(registry, "wrapper", adapter="harness-wrapper", mode="headless", backend="none")
+    _record(registry, "cloudy", adapter="agentcloud", backend="none")
+    _record(registry, "runner", adapter="turn-runner", mode="headless", backend="tmux")
+    for name in ("wrapper", "cloudy"):
+        with pytest.raises(AgentRefused, match="Rust agentctl") as refused:
+            manager.receipt(name, "any-1")
+        assert refused.value.exit_code == 1
+    with pytest.raises(AgentRefused, match="numbered and carry no message id"):
+        manager.receipt("runner", "any-1")
+    # Tmux holds a queue directory, so it answers normally.
+    _record(registry, "tmuxy", adapter="tmux", backend="tmux")
+    delivery.enqueue(str(registry / "agents" / "tmuxy" / "queue"), "work", message_id="w-1")
+    assert manager.receipt("tmuxy", "w-1")[0]["state"] == "pending"
+
+    # The newest archived generation is the one judged.
+    archive = registry / "archive"
+    _record(registry, "gone", created_at=1.0, directory=archive / "gone-old")
+    delivery.enqueue(str(archive / "gone-old" / "queue"), "old", message_id="w-1")
+    _record(registry, "gone", created_at=2.0, directory=archive / "gone-new",
+            adapter="harness-wrapper", mode="headless", backend="none")
+    with pytest.raises(AgentRefused, match="harness-wrapper"):
+        manager.receipt("gone", "w-1")
+
+    # An incomplete rename holds a queued prompt, journal first even
+    # where a delivery order also holds it, and a record the rename
+    # left mid-rewrite isn't needed to say so.
+    manager.start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "teach-1", "the teaching", delivery.DeliveryBarrier(0))
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    record = manager.get("worker")
+    manager._write_rename_journal({
+        "schema": "agentctl-rename/v1", "token": record.token, "old": "worker",
+        "new": "reviewer", "adapter": record.adapter, "pane_id": record.pane_id,
+        "tab_id": record.tab_id, "terminal_id": record.terminal_id,
+        "workspace_id": record.workspace_id, "journal_id": "0" * 32,
+        "started_at": time.time(),
+    })
+    held, code = manager.receipt("worker", "old-1")
+    assert code == 75 and held["state"] == "held"
+    assert "rename of 'worker' to 'reviewer' is incomplete" in str(held["reason"])
+    assert held["resend"] == (
+        "no: it is held untyped until that completes, then delivered, "
+        "or set aside at the pending bound and told")
+    (registry / "agents" / "worker" / "agent.json").write_text("{", encoding="utf-8")
+    assert manager.receipt("worker", "old-1")[0]["state"] == "held"
+
+
+def test_a_near_limit_brief_refuses_before_the_record_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # New in this edition, for parity: its enqueue never had a typed
+    # limit, so it used to queue a prompt a Rust drain later refused.
+    manager, fake = setup(tmp_path, monkeypatch)
+    limit = delivery.MAX_TYPED_PROMPT_BYTES
+    brief = "x" * (limit - 10)
+    assert delivery.enqueue_refusal(brief) is None  # the brief alone fits
+    with pytest.raises(AgentDeliveryError, match="over the 122880-byte limit"):
+        manager.start("worker", cwd=str(tmp_path), brief=brief)
+    assert not (manager.registry / "agents" / "worker").exists()
+    assert fake.launched == []
+    # A resumed brief takes the same preflight, and escapes count:
+    # measuring the raw text would miss the expansion entirely.
+    with pytest.raises(AgentDeliveryError, match="shown as escapes"):
+        manager.start("again", cwd=str(tmp_path), resume="old-1",
+                      brief="\x1b" * 30000)
+    assert not (manager.registry / "agents" / "again").exists()
+    assert delivery.enqueue_refusal("  \n\t ") is not None
+    assert delivery.enqueue_refusal("\x1c") is None  # shown, so not blank
+
+
+def test_a_revive_carry_copies_the_order_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentctl import revive
+
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    archive = tmp_path / "archive"
+    queue = str(archive / "queue")
+    delivery.enqueue(queue, "carried work", message_id="old-1")
+    delivery.enqueue(queue, "the teaching", message_id="teach-1",
+                     delivery_order=delivery.DeliveryBarrier(0))
+    _edit(archive / "queue" / "inbox" / "old-1.json", queued_at=time.time() - 3600)
+    carried = revive._carry_over_queue(manager, "worker", archive)
+    assert sorted(str(row["id"]) for row in carried["carried"]) == ["old-1", "teach-1"]
+    assert json.loads(_queue_path(manager, "worker", "inbox", "teach-1").read_text())[
+        "delivery_order"] == {"kind": "barrier", "sequence": 0}
+    _pane(fake, monkeypatch, "blocked", _DIALOG)
+    assert manager.drain("worker", ready_timeout=0).delivered == ()
+    _pane(fake, monkeypatch, "idle")
+    assert manager.drain("worker").delivered == ("teach-1", "old-1")
+    assert fake.submitted == ["the teaching", "carried work"]
+
+
+def test_a_turn_runner_pair_that_cannot_queue_never_launches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The worker's own queue, made to fail on the follow-up: nothing
+    # may be running afterwards, and no turn of the attempt stands.
+    from agentctl.foreign import lib
+
+    base = tmp_path / "subagents"
+    monkeypatch.setattr(lib, "BASE", base)
+    monkeypatch.setattr(lib, "STATE", base / "state")
+    monkeypatch.setattr(lib, "ARCHIVE", base / "state" / "_archive")
+    monkeypatch.setattr(lib, "REGISTRY", base / "registry.json")
+    monkeypatch.setattr(lib, "LOCKFILE", base / ".registry.lock")
+    monkeypatch.setattr(lib, "EVENT_LOG", base / "state" / "events.jsonl")
+    monkeypatch.setattr(lib, "EVENT_LOCKFILE", base / "state" / ".events.lock")
+    monkeypatch.setattr(lib, "BACKEND_CONFIG", base / "backend.json")
+    monkeypatch.setattr(lib, "PROJECT_DEFAULTS_CONFIG", base / "project_defaults.json")
+    monkeypatch.setattr(lib, "backend_available", lambda _backend: True)
+    monkeypatch.setattr(lib, "orphan_window_exists", lambda _backend, _name: False)
+    monkeypatch.setattr(lib, "gc", lambda: [])
+    launched: list[object] = []
+
+    def record_launch(*args: object) -> str:
+        launched.append(args)
+        return "original:worker"
+
+    monkeypatch.setattr(lib, "launch_window", record_launch)
+    real_enqueue = lib.enqueue_message
+    calls: list[str] = []
+
+    def flaky(name: str, text: str, model: str | None) -> int:
+        calls.append(text)
+        if len(calls) == 2:
+            raise OSError("the disk said no")
+        return real_enqueue(name, text, model)
+
+    monkeypatch.setattr(lib, "enqueue_message", flaky)
+    with pytest.raises(lib.AgentOperationError, match="nothing is running"):
+        lib.bring_up_agent("worker", cwd=str(tmp_path), brief="/goal finish it",
+                           follow_up="the teaching", backend="tmux", mode="headless")
+    assert launched == [] and lib.read_registry() == {}
+    assert list(lib.inbox_dir("worker").glob("*.json")) == []
+
+    # And the pair that queues stands in sequence before the launch.
+    monkeypatch.setattr(lib, "enqueue_message", real_enqueue)
+    seen: list[list[str]] = []
+
+    def launch(*_args: object) -> str:
+        seen.append([json.loads(path.read_text())["text"]
+                     for path in sorted(lib.inbox_dir("worker").glob("*.json"))])
+        return "original:worker"
+
+    monkeypatch.setattr(lib, "launch_window", launch)
+    lib.bring_up_agent("worker", cwd=str(tmp_path), brief="/goal finish it",
+                       follow_up="the teaching", backend="tmux", mode="headless")
+    assert seen == [["/goal finish it", "the teaching"]]
+
+
+def test_the_attempt_bound_stays_and_an_unusable_key_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "teach-1", "the teaching", delivery.DeliveryBarrier(0))
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    _edit(_queue_path(manager, "worker", "inbox", "teach-1"), delivery_attempts=3)
+    drained = manager.drain("worker", max_attempts=3)
+    # Attempts are the item's own accounting, so the bound keeps it
+    # pending and the work behind it held rather than released.
+    assert drained.delivered == () and fake.submitted == []
+    assert manager.receipt("worker", "old-1")[0]["state"] == "held"
+
+    (manager.registry / "settings.json").write_text(
+        '{"done_markers": ["*DONE:"]}', encoding="utf-8")
+    os.chmod(manager.registry / "settings.json", 0o600)
+    monkeypatch.delenv("AGENTCTL_AGENT", raising=False)
+    assert "DONE:" in manager.orientation_text()
+    assert capsys.readouterr().err.startswith("agentctl: done_markers in ")
+    manager.orientation_text()
+    assert "using DONE: and BLOCKED:" in capsys.readouterr().err

@@ -9445,9 +9445,20 @@ fn an_auto_fresh_muse_lane_is_oriented_and_told_it_started_fresh() {
     // The notice the old plan set as a brief nothing sent: this test
     // fails on the old code for the notice alone.
     let (fixture, mut old) = recoverable("muse", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
     no_sessions(&mut old);
     old.launch_spec = None;
     fixture.manager().save(&old).unwrap();
+    let typed = Arc::new(Mutex::new(Vec::<String>::new()));
+    for hook in [&fixture.client.on_paste, &fixture.client.on_run] {
+        let typed = Arc::clone(&typed);
+        // One list for both transports, in the order they happened.
+        // Concatenating the fake's two vectors would put every paste
+        // ahead of every run whatever the drain actually did.
+        *hook.lock().unwrap() = Some(Box::new(move |text: &str| {
+            typed.lock().unwrap().push(text.to_owned());
+        }));
+    }
     let (_store, _store_guard) = pretend_muse_store(&fixture);
     *fixture.client.muse_editor.lock().unwrap() = Some(
         super::herdr_compatibility::MuseEditor::new("Launch overrides", false, None),
@@ -9470,15 +9481,7 @@ fn an_auto_fresh_muse_lane_is_oriented_and_told_it_started_fresh() {
             .is_some(),
         "{result}"
     );
-    let typed: Vec<String> = fixture
-        .client
-        .literal_pastes
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(_, text)| text.clone())
-        .chain(fixture.client.runs.lock().unwrap().iter().cloned())
-        .collect();
+    let typed = typed.lock().unwrap().clone();
     let orientation_at = typed
         .iter()
         .position(|text| text.contains("Run agentctl orientation to read this again."))
@@ -9487,5 +9490,262 @@ fn an_auto_fresh_muse_lane_is_oriented_and_told_it_started_fresh() {
         .iter()
         .position(|text| text.contains("restarted fresh after an outage"))
         .unwrap_or_else(|| panic!("no auto-fresh notice typed: {typed:?}"));
-    assert!(orientation_at < notice_at, "{typed:?}");
+    let carried_at = typed
+        .iter()
+        .position(|text| text.contains("queued prompt m-1"))
+        .unwrap_or_else(|| panic!("no carried prompt typed: {typed:?}"));
+    assert!(
+        orientation_at < notice_at && notice_at < carried_at,
+        "teaching, then notice, then the old queue: {typed:?}"
+    );
+}
+
+fn queue_old_ordered(fixture: &Fixture, id: &str, text: &str, order: Value) {
+    queue_old_prompt(fixture, id, text);
+    let path = fixture
+        .root
+        .join(format!("registry/agents/worker/queue/inbox/{id}.json"));
+    let mut document = agent::read_private_json(&path).unwrap();
+    document["delivery_order"] = order;
+    agent::atomic_json(&path, &document).unwrap();
+}
+
+#[test]
+fn a_refusing_pane_leaves_the_teaching_barrier_and_the_carried_queue_whole() {
+    // The failure MUST 1 names: the teaching used to go through a
+    // send after the journal, so a pane that wouldn't take it lost it
+    // for good while the carried queue drained untaught. The crash
+    // checkpoint puts the pane in its refusing state for the rerun's
+    // drain alone, as a dialog opening during the launch would.
+    let (fixture, old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    queue_old_ordered(
+        &fixture,
+        "old-teach",
+        "the old conversation's teaching",
+        json!({"kind": "barrier", "sequence": 0}),
+    );
+    fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    super::super::revive::fail_once("queue-carried");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    assert!(journal_path(&fixture, &old).exists(), "the journal stands");
+    *fixture.client.status.lock().unwrap() = Some("blocked".to_owned());
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["orientation"]["state"], "pending", "{result}");
+    assert_eq!(result["orientation"]["delivered"], false, "{result}");
+    assert!(
+        fixture.client.runs.lock().unwrap().is_empty(),
+        "nothing typed past the barrier: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    // The old teaching was set aside by name, so it can't hold this
+    // conversation, and the carried work is held by the new barrier.
+    assert!(queue.join("cancelled/old-teach.json").exists(), "{result}");
+    assert_eq!(agent::receipt(&queue, "m-1").unwrap().0["state"], "held");
+    // The pane frees, and one ordinary drain types teaching first.
+    *fixture.client.status.lock().unwrap() = None;
+    let drained = fixture
+        .manager()
+        .drain("worker", DrainOptions::default())
+        .unwrap();
+    assert_eq!(drained.pending, Vec::<String>::new(), "{drained:?}");
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [orientation_text(), "queued prompt m-1".to_owned()]
+    );
+}
+
+#[test]
+fn a_paused_fresh_lane_gets_its_teaching_queued_and_drains_nothing() {
+    let (fixture, mut old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    old.paused = true;
+    fixture.manager().save(&old).unwrap();
+    fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["orientation"]["state"], "pending", "{result}");
+    assert_eq!(result["queued_drain"]["outcome"], "paused", "{result}");
+    assert!(fixture.client.runs.lock().unwrap().is_empty());
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    let id = result["orientation"]["message_id"].as_str().unwrap();
+    let stored = agent::read_private_json(&queue.join(format!("inbox/{id}.json"))).unwrap();
+    assert_eq!(
+        stored["delivery_order"],
+        json!({"kind": "barrier", "sequence": 0})
+    );
+    assert!(stored.get("sender_agent").is_none(), "{stored}");
+    // Resuming drains the teaching before the carried work.
+    fixture.manager().pause("worker", false).unwrap();
+    fixture
+        .manager()
+        .drain("worker", DrainOptions::default())
+        .unwrap();
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [orientation_text(), "queued prompt m-1".to_owned()]
+    );
+}
+
+#[test]
+fn a_crash_after_the_teaching_queued_finishes_the_same_journal_once() {
+    let (fixture, old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    super::super::revive::fail_once("orientation-queued");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    assert!(journal_path(&fixture, &old).exists(), "the journal stands");
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    let queued = fs::read_dir(queue.join("inbox"))
+        .unwrap()
+        .filter_map(|entry| {
+            entry
+                .ok()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        queued.len(),
+        1,
+        "the teaching alone, before the carry: {queued:?}"
+    );
+    assert!(queued[0].starts_with("orientation-"), "{queued:?}");
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["orientation"]["delivered"], true, "{result}");
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [orientation_text(), "queued prompt m-1".to_owned()],
+        "taught once, carried once"
+    );
+}
+
+#[test]
+fn a_resumed_revive_carries_a_pending_teaching_instead_of_reminting_it() {
+    // A barrier that never landed belongs to this same conversation,
+    // which still hasn't been taught. The revive adds no second one.
+    let (fixture, _old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    queue_old_ordered(
+        &fixture,
+        "orientation-standing",
+        &orientation_text(),
+        json!({"kind": "barrier", "sequence": 0}),
+    );
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert!(result.get("orientation").is_none(), "{result}");
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [orientation_text(), "queued prompt m-1".to_owned()]
+    );
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    assert!(queue.join("processed/orientation-standing.json").exists());
+}
+
+#[test]
+fn an_interrupted_auto_fresh_revive_keeps_its_notice_and_its_order() {
+    // Only the journal knows this revive is auto-fresh, since the old
+    // record carries no mark. A crash after launch mustn't lose the
+    // notice, the teaching, or their order against the old queue.
+    let (fixture, mut old) = recoverable("muse", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    no_sessions(&mut old);
+    old.launch_spec = None;
+    fixture.manager().save(&old).unwrap();
+    let (_store, _store_guard) = pretend_muse_store(&fixture);
+    *fixture.client.muse_editor.lock().unwrap() = Some(
+        super::herdr_compatibility::MuseEditor::new("Launch overrides", false, None),
+    );
+    let typed = Arc::new(Mutex::new(Vec::<String>::new()));
+    for hook in [&fixture.client.on_paste, &fixture.client.on_run] {
+        let typed = Arc::clone(&typed);
+        *hook.lock().unwrap() = Some(Box::new(move |text: &str| {
+            typed.lock().unwrap().push(text.to_owned());
+        }));
+    }
+    super::super::revive::fail_once("launched");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    let journal: Value =
+        serde_json::from_slice(&fs::read(journal_path(&fixture, &old)).unwrap()).unwrap();
+    assert!(journal["fresh"]["notice"].as_str().is_some(), "{journal}");
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["orientation"]["delivered"], true, "{result}");
+    assert_eq!(result["orientation"]["notice_delivered"], true, "{result}");
+    let typed = typed.lock().unwrap().clone();
+    let at = |needle: &str| {
+        typed
+            .iter()
+            .position(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("nothing typed {needle:?}: {typed:?}"))
+    };
+    assert!(
+        at("Run agentctl orientation") < at("restarted fresh after an outage")
+            && at("restarted fresh after an outage") < at("queued prompt m-1"),
+        "{typed:?}"
+    );
+}
+
+#[test]
+fn a_fresh_restart_whose_teaching_hasnt_landed_keeps_its_journal() {
+    // The fresh mark rides the record, and the lane is paused, so the
+    // teaching queues as its barrier and nothing drains. The result
+    // carries its state and the restart journal stands.
+    let (fixture, mut old) = live_muse_worker();
+    old.paused = true;
+    old.extra.insert(
+        "fresh_revive".to_owned(),
+        json!({"schema": "agentctl-fresh-revive/v1", "session": "sess-fresh-358",
+               "reason": "the operator asked for a fresh conversation"}),
+    );
+    fixture.manager().save(&old).unwrap();
+    let result = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["orientation"]["state"], "pending", "{result}");
+    assert_eq!(result["orientation"]["delivered"], false, "{result}");
+    assert!(
+        result["notes"].to_string().contains("not delivered"),
+        "{result}"
+    );
+    assert!(
+        fixture
+            .root
+            .join("registry/.restarts")
+            .join(format!("{}.json", old.token))
+            .exists(),
+        "the restart journal stands: {result}"
+    );
 }

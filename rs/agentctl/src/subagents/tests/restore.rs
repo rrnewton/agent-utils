@@ -6970,6 +6970,44 @@ fn restore_starts_a_claude_agent_fresh_when_its_transcript_is_gone_and_says_so()
             false,
         )
     );
+    // The row names the teaching's actual state, so a boot log can't
+    // read clean over a lane that never got it.
+    assert_eq!(row["orientation"]["state"], "delivered", "{row}");
+    assert_eq!(row["orientation"]["delivered"], true, "{row}");
+}
+
+#[test]
+fn a_paused_fresh_restore_queues_the_teaching_and_says_it_hasnt_landed() {
+    let fixture = Fixture::new();
+    let mut old = dead_claude_agent(&fixture);
+    old.paused = true;
+    fixture.manager().save(&old).unwrap();
+    let claude = fixture.root.join("claude-config");
+    fs::create_dir_all(claude.join("projects")).unwrap();
+    let _roots = pretend_claude_roots(vec![claude]);
+    let host = ScriptedHost::new();
+    let report = restore(
+        &fixture.client,
+        &fixture.root.join("registry"),
+        &host,
+        &config(&fixture, None),
+        &options(None),
+    )
+    .unwrap();
+    let row = &report["agents"][0];
+    assert_eq!(row["action"], "revived-fresh", "{report:#}");
+    assert_eq!(row["orientation"]["state"], "pending", "{row}");
+    assert_eq!(row["orientation"]["delivered"], false, "{row}");
+    assert!(
+        fixture.client.runs.lock().unwrap().is_empty(),
+        "a paused lane drains nothing"
+    );
+    let queue = fixture.manager().queue("lane").unwrap();
+    let id = row["orientation"]["message_id"].as_str().unwrap();
+    assert!(
+        queue.join(format!("inbox/{id}.json")).exists(),
+        "queued as its barrier"
+    );
 }
 
 #[test]

@@ -14,33 +14,111 @@ rather than one per edition.
 """
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 
 from agentctl.profiles import setting_value
 
+#: Rust's ``trim()`` set, the Unicode White_Space property, spelled
+#: out because Python's ``strip()`` also removes ``\x1c``-``\x1f``:
+#: ``"\x1c/goal foo"`` must classify the same in both editions, and a
+#: marker's leading or trailing whitespace must mean the same thing.
+RUST_WHITESPACE = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
 #: The ``settings.json`` key that sets the verdict words a registry
-#: teaches and watches for: a list of non-empty strings. With exactly
-#: two, the order is finished, then blocked. Absent or unusable is
-#: the ``DONE:`` / ``BLOCKED:`` default.
+#: teaches and watches for: 1 to 16 markers, each 1 to 64 bytes (see
+#: :func:`validate_markers`). With exactly two, the order is finished,
+#: then blocked. Absent or unusable is the ``DONE:`` / ``BLOCKED:``
+#: default.
 DONE_MARKERS_KEY = "done_markers"
+
+#: Most verdict words a registry may set.
+MAX_MARKERS = 16
+#: Most bytes one verdict word may hold. Sixteen of these keep the
+#: rendered orientation near a kilobyte, clear of both the typed
+#: prompt limit and the turnover journal bound.
+MAX_MARKER_BYTES = 64
 
 #: The verdict words when the registry doesn't set its own.
 DEFAULT_MARKERS: tuple[str, str] = ("DONE:", "BLOCKED:")
 
 
-def markers(registry: Path) -> list[str]:
-    """The registry's verdict words from ``settings.json``, read tolerantly.
+def validate_markers(words: Sequence[str]) -> str | None:
+    """Why ``words`` can't be verdict words, when they can't.
 
-    Anything that isn't a non-empty list of non-empty strings is the
-    default, because a damaged settings file must never stop a start
-    or a help command.
+    The rule mirrors what the parsers strip, because a marker they
+    strip away can never match: interactive verdicts strip leading
+    whitespace and one reply bullet, the headless one also ``*``,
+    ``_`` and ``#``, and the queue's text rule escapes control and
+    direction characters in the taught text while a watcher would
+    keep the raw bytes. So: 1 to 16 markers, no duplicates, each 1
+    to 64 bytes with no leading or trailing whitespace, no control
+    or direction character anywhere (tabs and newlines included),
+    and a first character that isn't whitespace, ``*``, ``_``, ``#``
+    or a reply bullet. A marker that's a prefix of another still
+    matches, so it isn't refused. The Rust edition holds the same
+    rule in the same words, and its pinned ``--done-marker`` flag
+    takes it too, as a usage error rather than a fallback; this
+    edition has no watcher, so a Python start simply has to teach
+    words that watcher can hear.
+    """
+    if not words or len(words) > MAX_MARKERS:
+        return f"it must hold 1 to {MAX_MARKERS} markers, got {len(words)}"
+    for index, marker in enumerate(words):
+        at = f"marker {index + 1}"
+        size = len(marker.encode("utf-8"))
+        if not marker or size > MAX_MARKER_BYTES:
+            return f"{at} must be 1 to {MAX_MARKER_BYTES} bytes, got {size}"
+        if marker in words[:index]:
+            return f"{at} duplicates an earlier marker"
+        if marker.strip(RUST_WHITESPACE) != marker:
+            return f"{at} has leading or trailing whitespace"
+        if any(unicodedata.category(character) == "Cc"
+               or "\u202a" <= character <= "\u202e"
+               or "\u2066" <= character <= "\u2069" for character in marker):
+            return f"{at} holds a control or direction character"
+        # The whitespace test is redundant after the trim test above;
+        # it stays so this list reads as the whole first-character
+        # rule in one place.
+        if marker[0] in RUST_WHITESPACE or marker[0] in "*_#\u25c6\u25cf\u23fa\u2022":
+            return (f"{at} starts with whitespace, *, _, # or a reply bullet, "
+                    "which the verdict parsers strip")
+    return None
+
+
+def markers(registry: Path) -> tuple[list[str], str | None]:
+    """The registry's verdict words, with a warning for an unusable key.
+
+    A missing file or key, and a damaged file too, is the default
+    without comment -- :func:`agentctl.profiles.setting_value` can't
+    tell damaged from absent, and the Rust edition stays silent
+    there as well, which is what keeps the editions identical --
+    because a damaged settings file must never stop a start or a
+    help command. A value that's present but unusable (not a list of
+    strings :func:`validate_markers` accepts) is the default whole,
+    with the warning naming why, since teaching words nothing
+    listens for must never fail silently. There's no silent wrapper,
+    because a wrapper would invite a caller to drop the warning.
     """
     value = setting_value(registry, DONE_MARKERS_KEY)
-    if not isinstance(value, list) or not value or any(
-            not isinstance(item, str) or not item for item in value):
-        return list(DEFAULT_MARKERS)
-    return [item for item in value if isinstance(item, str)]
+    if value is None:
+        return list(DEFAULT_MARKERS), None
+
+    def unusable(problem: str) -> tuple[list[str], str]:
+        return list(DEFAULT_MARKERS), (
+            f"{DONE_MARKERS_KEY} in {registry / 'settings.json'} is unusable: "
+            f"{problem}; using DONE: and BLOCKED:")
+
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        return unusable("it must be a list of strings")
+    words = [item for item in value if isinstance(item, str)]
+    problem = validate_markers(words)
+    return (words, None) if problem is None else unusable(problem)
 
 
 def render(
@@ -123,15 +201,21 @@ def slash_brief(brief: str) -> bool:
     A single-line slash command (a ``/goal`` brief included) is a
     command only while it stands alone: after any spaces or tabs, ``/``,
     an ASCII letter, then ASCII letters, digits, ``_``, ``:`` or ``-``,
-    and then nothing or a space and arguments. A path such as
+    and then nothing or a space or tab and arguments. The tab matters,
+    because the goal parser accepts ``/goal\\tfix it`` and a brief used
+    to travel bare whatever it held, so prose above that form would
+    turn a working goal into ordinary text. A path such as
     ``/tmp/build.log`` or a second line is not one. The shape matches
-    the Rust edition's ``is_slash_command`` over the trimmed brief.
+    the Rust edition's ``is_slash_command`` over the trimmed brief,
+    trimmed with Rust's own set; widening that predicate didn't widen
+    raw slash, whose control check still refuses a tab.
     """
-    line = brief.strip().lstrip(" \t")
+    line = brief.strip(RUST_WHITESPACE).lstrip(" \t")
     if "\n" in line or "\r" in line or not line.startswith("/"):
         return False
     command = line[1:]
-    name = command.partition(" ")[0]
+    ends = [at for at in (command.find(" "), command.find("\t")) if at >= 0]
+    name = command[:min(ends)] if ends else command
     return bool(name) and name[0].isascii() and name[0].isalpha() and all(
         value.isascii() and (value.isalnum() or value in "_:-") for value in name
     )
