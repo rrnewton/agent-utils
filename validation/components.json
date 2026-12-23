@@ -473,6 +473,7 @@
         "py/tests/test_ci_plan.py",
         "py/tests/test_dag_partition.py",
         "py/tests/test_editions.py",
+        "py/tests/test_embed_userguides_cli.py",
         "py/tests/test_engine_resolver_default.py",
         "py/tests/test_engine_resolver_local_ci_hub_optin.py",
         "py/tests/test_engine_resolver_real_python.py",

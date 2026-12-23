@@ -9,7 +9,7 @@ through the top-level `bin/` command surface while that family is still evolving
 
 | Script | Purpose |
 | --- | --- |
-| `embed_userguides.py` | Render shared documentation and verify package links and standalone prose. |
+| `embed_userguides.py` | Render shared documentation and verify package links and standalone prose. A refresh judges the whole tree before it writes any of it -- a symlinked directory, a missing link target or a destination that isn't a regular file or a symlink refuses with nothing written -- lands each path by rename so a symlink destination goes instead of the file it named, names the paths, directories and any staging file a stopped refresh left, answers an interrupt wherever it lands without a second document, and has to pass its own check before it claims success; a restrictive umask doesn't break a refresh, a render the check can't read counts as stale and is named as unjudged, and a closed stdout refuses before any work; `--json` prints one `embed-userguides/v1` document, stale documents and violations included (#3406). |
 | `check_deps.py` | Smoke every command in a minimal environment to catch import-time dependency failures. |
 | `check_no_any.py` | Reject explicit `typing.Any` use at typed boundaries. |
 | `check_python_packages.py` | Build each wheel and sdist, rebuild from the sdist, then inspect, install, and smoke every Python distribution in isolation. |
