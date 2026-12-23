@@ -593,8 +593,13 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
         # covering it. The steps go through the Next control's own
         # click, which leaves focus where the reader put it.
         page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.3 "]').first.focus()
+        # A scroll the reader chose, well inside what either slice can
+        # hold: the next slice is shorter, so a place at the row's very
+        # end would be clamped by the browser rather than moved by us.
+        page.evaluate("() => { document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = 200; }")
         deliberate_left = page.evaluate(
             "() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
+        check(deliberate_left == 200, f"the premise: the row wouldn't take the scroll: {deliberate_left}")
         for words in (f"Part 13.3.4 opening words of {label}", f"Part 13.3.5 of {label}"):
             lit_at = lit_marker(page)
             page.evaluate("() => document.getElementById('read-next').click()")
