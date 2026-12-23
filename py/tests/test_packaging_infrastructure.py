@@ -944,7 +944,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_frozen_validate_sealed_guard_fd_cannot_open_late_payload",
         "test_frozen_validate_checkout_binds_terminal_record_fields",
         "test_frozen_validate_checkout_recovers_each_durable_crash_boundary",
-        "test_frozen_validate_recovery_refuses_exclusion_identity_tampering",
         "test_frozen_validate_recovery_refuses_absent_fenced_path",
         "test_frozen_validate_recovery_refuses_absent_prepared_path_twice",
         "test_frozen_validate_recovery_refuses_changed_identity_binding",
@@ -1033,6 +1032,25 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The exclusion-identity tampering refusals crash through a real
+    # root-owned guard and resume in forked children, so mapped namespace
+    # root carries them without real sudo (#2685). Pin both mutations by
+    # equality, since each tampers with a different journal field and
+    # losing one shouldn't pass quietly.
+    tampering_prefix = (
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_frozen_validate_recovery_refuses_exclusion_identity_tampering"
+    )
+    tampering_tests = {
+        f"{tampering_prefix}[{mutation}]"
+        for mutation in ("guard-identity", "source-alias")
+    }
+    assert {name for name in mapped if name.startswith(tampering_prefix)} == (
+        tampering_tests
+    )
+    assert not tampering_tests & ordinary
+    assert not tampering_tests & mapped_root
 
     makefile = re.sub(
         r"\s+",
