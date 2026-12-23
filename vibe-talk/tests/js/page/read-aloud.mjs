@@ -6923,30 +6923,41 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
     assert.equal(reported(page).at(-1), null, "a stop in the recovery wait left the surface standing");
   }
   // Machinery asking a last block past the re-ask cap ends the read,
-  // paint and surface together.
+  // through a jump, while its strip stands: paint, flags, surface and
+  // chrome together. A direct ask wouldn't distinguish a teardown from
+  // silence, since its own previous stop already sent the null.
   {
     const page = newPage();
     await signIn(page);
     await showDiscord(page, [message({ content: "a message that is never read" })]);
     const entry = { url: "/api/v1/speech/ticket-for-doc-capped",
       until: { mono: 9007199254740991, wall: 9007199254740991 }, blocks: DOC_KINDS };
-    const ask = () => page.pure("(globalThis.__docReports = globalThis.__docReports || [],"
+    const ask = (block, reason) => page.pure("(globalThis.__docReports = globalThis.__docReports || [],"
       + " readAloudOwner().readDocument({ key: 'capped', title: 'Capped', texts: "
       + JSON.stringify(DOC_BLOCKS) + ", kinds: ['paragraph', 'paragraph', 'paragraph'], entry: "
       + JSON.stringify(entry) + ", onReadingBlock: (block) => { globalThis.__docReports.push(block); } },"
-      + " { part: 0, block: 2, reason: 'resume' }))");
-    for (let tries = 0; tries < 6 && !/too many times/.test(page.el("status").textContent); tries += 1) {
-      await ask();
+      + ` { part: 0, block: ${block}, reason: '${reason}' }))`);
+    for (let tries = 0; tries < 3; tries += 1) {
+      await ask(2, "resume");
       await page.settle();
-      if (playingId(page) !== null) {
-        await page.el("read-aloud-stop").click();
-        await page.settle();
-      }
+      assert.equal(playingId(page), "doc:capped", "the premise: a priming ask didn't play");
+      await page.el("read-aloud-stop").click();
+      await page.settle();
     }
+    // A gesture elsewhere leaves the last block's count alone.
+    await ask(0, "tap");
+    await page.settle();
+    assert.equal(playingId(page), "doc:capped");
+    assert.equal(page.el("read-steer").hidden, false, "the premise: no strip stands");
+    assert.notEqual(reported(page).at(-1), null, "the premise: the surface already went");
+    page.pure("readAloudOwner().jumpReading(2, 'resume')");
+    await page.settle();
     assert.match(page.el("status").textContent, /too many times/, "the cap never arrived");
     assert.equal(playingId(page), null);
-    assert.equal(reported(page).at(-1), null, "a capped read left its surface standing");
-    assert.equal(page.el("read-steer").hidden, true, "a capped read left its painted strip counting");
+    assert.equal(reported(page).at(-1), null, "a capped jump left its surface standing");
+    assert.equal(page.el("read-steer").hidden, true, "a capped jump left its painted strip counting");
+    assert.notEqual(page.el("read-aloud-label").text(), "Pause", "Pause stands over a capped read");
+    assert.equal(page.el("read-aloud-stop").hidden, true, "Stop stands over a capped read");
   }
 });
 

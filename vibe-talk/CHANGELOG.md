@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.17.4 — 2026-12-23
+
+A capped jump takes its strip and chrome with it, Pause and Stop included, since the flags that held them up were the pretence of a rebuild. (#3397 frontier-top-row)
+
 ## 0.17.3 — 2026-12-23
 
 A seek inside a wait keeps its navigator, and a read the re-ask cap refuses ends outright rather than standing painted over nothing. (#3397 frontier-top-row)

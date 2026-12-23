@@ -4677,7 +4677,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         // jump's prefix the flag is still up — and telling the payload
         // alone would leave the painted strip counting nothing.
         jumpPaint = null;
+        // The flags held a place for this read, and they're why the
+        // strip stands: inside a jump's prefix nothing else can drop
+        // them, so Pause and Stop would stay over nothing.
+        readJumpPending = false;
+        readRecovering = false;
         if (payload !== null) clearDocumentSurface(payload);
+        releaseMediaSession();
+        quietReadAloudContext();
         setReadState("ready");
         renderReadSteer();
         deps.setStatus("That read was asked for too many times; tap it to hear it again.");
