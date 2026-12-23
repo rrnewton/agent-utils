@@ -293,8 +293,11 @@ def reclaim(scene: Scene, tapped: str) -> float:
     }""")
     room = float(geometry["room"])
     scene.check(room > 0, "no room stood above the rows to hold the first result low on the screen")
-    past = float(geometry["listTop"]) + room - float(geometry["areaTop"])
-    distance = past + 80
+    # The offset rounds, so the distance minus the room stays whole: Chromium
+    # snaps both the wheel and the reclaim's write to whole pixels on the
+    # desk, and fractional layout on both sides can eat the half-pixel
+    # allowance this scene asserts, while a whole difference makes them cancel.
+    distance = room + round(float(geometry["listTop"]) - float(geometry["areaTop"]) + 80)
     scene.check(float(geometry["scrollTop"]) + distance <= float(geometry["maximum"]),
                 f"the list can't scroll {distance:.0f} px past its room: {geometry}")
     page.evaluate(TRACE_JS, tapped)
