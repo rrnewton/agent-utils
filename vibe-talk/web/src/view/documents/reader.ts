@@ -1020,7 +1020,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   function onNavPointerMove(event: PointerEvent): void {
     if (navDrag === null || !event || !navDragOwns(event)) return;
     if (event.buttons === 0) {
-      onNavPointerUp(event);
+      // A release the page never saw becomes no click, like a cancel.
+      onNavPointerUp(event, true);
       return;
     }
     const dx = event.clientX - navDrag.x;
