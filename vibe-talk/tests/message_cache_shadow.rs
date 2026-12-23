@@ -340,6 +340,7 @@ async fn a_gap_a_suspect_channel_and_a_blocked_one_each_miss() {
         spoken_content: String::new(),
         content_html: String::new(),
         noise: false,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),

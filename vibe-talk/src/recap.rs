@@ -190,7 +190,7 @@ pub struct RecapResponse {
 
 /// Tag `message` with its read state.
 fn tagged(message: Message, dismissed: &HashSet<MessageId>) -> RecapMessage {
-    let done = dismissed.contains(&message.id);
+    let done = dismissed.contains(&message.id) || message.bridge_warning;
     RecapMessage { message, done }
 }
 
@@ -923,6 +923,7 @@ mod tests {
             spoken_content: String::new(),
             content_html: String::new(),
             noise: false,
+            bridge_warning: false,
             labels: Vec::new(),
             plain_labels: Vec::new(),
             manual_labels: Vec::new(),

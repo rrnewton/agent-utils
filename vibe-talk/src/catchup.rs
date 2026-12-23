@@ -196,13 +196,13 @@ pub fn build_context(
     let mut noise_hidden = 0;
     let mut entries: Vec<Entry<'_>> = Vec::with_capacity(messages.len());
     for message in messages {
-        if message.noise {
+        if message.placeholder() {
             noise_hidden += 1;
             continue;
         }
         entries.push(Entry {
             message,
-            read: read.contains(&message.id),
+            read: read.contains(&message.id) || message.bridge_warning,
             owner: owner.is_owner(message.author_id.as_str()),
         });
     }
@@ -304,7 +304,7 @@ pub fn chunk_contexts(
     let mut current: Vec<Message> = Vec::new();
     let mut current_chars = 0_usize;
     for message in messages {
-        if message.noise {
+        if message.placeholder() {
             continue;
         }
         let chars = neutralize(&message.content).chars().count();
@@ -1022,6 +1022,7 @@ mod tests {
             spoken_content: String::new(),
             content_html: String::new(),
             noise: false,
+            bridge_warning: false,
             labels: Vec::new(),
             plain_labels: Vec::new(),
             manual_labels: Vec::new(),
@@ -1133,6 +1134,27 @@ mod tests {
             built.prompt
         );
         assert!(!built.prompt.contains("2001"), "{}", built.prompt);
+        // `#3401`: a bridge warning isn't a placeholder. It stays as context, labelled read,
+        // so the agent can answer why a message didn't reach anybody.
+        let mut warning = message(
+            "2003",
+            "Bot",
+            "U_BOT",
+            "[agentctl chat bridge] WARNING: held",
+        );
+        warning.noise = true;
+        warning.bridge_warning = true;
+        let built = build_context(&[warning], &HashSet::new(), &owner());
+        assert_eq!(
+            (
+                built.window.count,
+                built.window.noise_hidden,
+                built.window.read_count
+            ),
+            (1, 0, 1)
+        );
+        assert!(built.prompt.contains("[READ] [m:2003"), "{}", built.prompt);
+        assert!(built.unread_ids.is_empty());
     }
 
     #[test]

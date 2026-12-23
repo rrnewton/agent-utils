@@ -117,6 +117,7 @@ impl Incoming {
         message.content_html = String::new();
         message.heading = None;
         message.noise = false;
+        message.bridge_warning = false;
         // `#408 copy-upstream-link`: formed when served, from the deployment's current
         // configuration, so a stored one is never read back stale.
         message.upstream_url = None;
@@ -253,6 +254,7 @@ pub(crate) fn reconstruct(
         spoken_content: String::new(),
         content_html: String::new(),
         noise: false,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),
@@ -329,6 +331,7 @@ mod tests {
         message.spoken_content = "hello there".to_owned();
         message.content_html = "<p>hello</p>".to_owned();
         message.noise = true;
+        message.bridge_warning = true;
         message.heading = Some(crate::model::Heading::default());
         let incoming = Incoming::new(message, Scope::Main);
         assert_eq!(

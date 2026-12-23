@@ -51,6 +51,7 @@ fn message(id: &str) -> Message {
         op_key: None,
         observed_ms: None,
         noise: false,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),

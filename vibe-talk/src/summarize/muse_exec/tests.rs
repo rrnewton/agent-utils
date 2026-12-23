@@ -106,6 +106,7 @@ fn message(content: &str) -> crate::model::Message {
         spoken_content: String::new(),
         content_html: String::new(),
         noise: false,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),

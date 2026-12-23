@@ -211,10 +211,17 @@ impl Matcher {
 ///
 /// Every pattern is anchored at both ends and names its family's characteristic tail where the
 /// producer writes one, so substantive text stuck onto a warning stops it matching rather than
-/// riding along. The italics are optional on each line because the bridge leaves a line plain when
-/// an underscore outside a code span would break them. What this costs is stated plainly: a new
-/// warning family, or a family whose wording changes, stays unread until its pattern joins the
-/// list. That's the direction this module already fails in.
+/// riding along, apart from the families whose tail is a free-form reason. The italics are
+/// optional on each line because the bridge leaves a line plain when an underscore outside a
+/// code span would break them. A line break inside a warning may also arrive as a space, and a
+/// quoted draft a blank line down, because a converted Slack post joins a paragraph's lines
+/// and separates its blocks; Discord stores the text as written, and the tests carry both
+/// read-back shapes. The vendor markdown path rebuilds text outside this repository, so it
+/// stays unverified here, though the shapes above are the ones its joins can make. What the
+/// enumeration costs is stated plainly: a new warning family, or a family whose wording
+/// changes, stays unread until its pattern joins the list. That's the direction this module
+/// already fails in. A warning too long for one post splits besides, and only its first piece
+/// carries the tag, so a long cleared draft's later quoted chunks stay unread.
 ///
 /// Shape alone never decides it. [`NoiseFilter`] also requires the bridge's account — the channel
 /// provider's `coding_agent_user_ids` when the operator named them, the provider's own bot flag
@@ -226,7 +233,7 @@ impl Matcher {
 const BRIDGE_WARNINGS: &[(&str, &str)] = &[
     (
         "held messages",
-        r#"[0-9]+ of your messages to .+? (?:has|have) not reached it, the oldest sent [0-9]+ min ago \(.+?\)\. Why: (?s:.+)This notice is updated in place in [0-9]+ min unless they are delivered; `agentctl chat alarm ack` silences it until the held messages or the reason change\._?(?:\n\[agentctl chat bridge\] NOTICE: Resolved .+?: your messages to .+? are being delivered again\. [0-9]+ messages? (?:was|were) held for [0-9]+ min \(first warning .+?, [0-9]+ warning update\(s\)\)\.)?"#,
+        r#"[0-9]+ of your messages to .+? (?:has|have) not reached it, the oldest sent [0-9]+ min ago \(.+?\)\. Why: (?s:.+)This notice is updated in place in [0-9]+ min unless they are delivered; `agentctl chat alarm ack` silences it until the held messages or the reason change\._?(?:(?:\n| )\[agentctl chat bridge\] NOTICE: Resolved .+?: your messages to .+? are being delivered again\. [0-9]+ messages? (?:was|were) held for [0-9]+ min \(first warning .+?, [0-9]+ warning update\(s\)\)\.)?"#,
     ),
     (
         "misroute quarantine",
@@ -242,7 +249,7 @@ const BRIDGE_WARNINGS: &[(&str, &str)] = &[
     ),
     (
         "provider gap",
-        r"the chat provider lost events in a gap \(.+\)\. The bridge to .+? kept running; your messages from .+? are being picked up from the channel's history and delivered\.(?: Anything you sent more than [0-9]+ h before the gap cannot be recovered that way; send it again if it still matters\.)?_?",
+        r"the chat provider lost events in a gap \((?s:.+)\)\. The bridge to .+? kept running; your messages from .+? are being picked up from the channel's history and delivered\.(?: Anything you sent more than [0-9]+ h before the gap cannot be recovered that way; send it again if it still matters\.)?_?",
     ),
     (
         "screen table posted",
@@ -286,13 +293,13 @@ const BRIDGE_WARNINGS: &[(&str, &str)] = &[
     ),
     (
         "retired, not delivered",
-        r"Not delivered: this message was retired by (?s:.+)\n_?It was not typed into .+?; send it again if it still needs an answer\._?",
+        r"Not delivered: this message was retired by (?s:.+)(?:\n| )_?It was not typed into .+?; send it again if it still needs an answer\._?",
     ),
     (
         "retired, may have been delivered",
-        r"May have been delivered: this message was retired by (?s:.+)\n_?Its prompt may have reached .+?; check there before sending it again\._?",
+        r"May have been delivered: this message was retired by (?s:.+)(?:\n| )_?Its prompt may have reached .+?; check there before sending it again\._?",
     ),
-    ("goal not applied", r"Did not apply `.+?` in .+?: .+_?"),
+    ("goal not applied", r"Did not apply `.+?` in .+?: (?s:.+)_?"),
     (
         "repoint refused",
         r"repoint to .+? refused, still typing into .+?: .+ \(asked by .+?\)_?",
@@ -303,7 +310,7 @@ const BRIDGE_WARNINGS: &[(&str, &str)] = &[
     ),
     (
         "cleared draft",
-        r"The following text was left in the input box and cleared out automatically after not changing for [0-9]+ (?:seconds?|minutes?|hours?):_?(?:\n>.*)+",
+        r"The following text was left in the input box and cleared out automatically after not changing for [0-9]+ (?:seconds?|minutes?|hours?):_?(?:\n+>.*)+",
     ),
     (
         "thread note, missing permission",
@@ -316,8 +323,9 @@ const BRIDGE_WARNINGS: &[(&str, &str)] = &[
 ];
 
 /// The tag every pattern in [`BRIDGE_WARNINGS`] opens with: the current one, or the lead the bridge
-/// used before #2817 renamed it. The current body's italics start here, when the line can carry
-/// them.
+/// used before #2817 renamed it, paired with current bodies. Messages actually posted back then
+/// mostly wore older wording too, so the old lead catches little history and doesn't claim to.
+/// The current body's italics start here, when the line can carry them.
 const BRIDGE_WARNING_LEAD: &str =
     r"\A(?:\[agentctl chat bridge\] WARNING: _?|\[chat-bridge WARNING\] )";
 
@@ -452,6 +460,35 @@ pub fn defaults() -> Vec<String> {
         .collect()
 }
 
+/// Which kind of read-already a message is. The page spends the two alike; everything a model
+/// reads doesn't, because a warning is useful information and a placeholder is nothing
+/// (`#3401 bridge-warnings-auto-read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoiseKind {
+    /// A placeholder the owner's rules caught.
+    Placeholder,
+    /// One of the chat bridge's own warnings, by author and shape.
+    BridgeWarning,
+}
+
+/// The parts of a held copy [`NoiseFilter::kind_parts`] judges from.
+pub struct Parts<'a> {
+    /// The message's id, for the owner's exemptions.
+    pub id: &'a MessageId,
+    /// Its author's id.
+    pub author_id: &'a UserId,
+    /// Whether the provider flagged the author as a bot.
+    pub author_is_bot: bool,
+    /// The thread it sits in, when it sits in one.
+    pub thread_id: Option<&'a str>,
+    /// Whether its own copy already carries a transcript class.
+    pub transcript: bool,
+    /// Whether the copy holds only a snippet of the text. A snippet is never judged whole.
+    pub partial: bool,
+    /// Its text, as it reads now.
+    pub content: &'a str,
+}
+
 /// What the owner's rules and the built-in bridge warnings say about one channel's messages,
 /// right now.
 ///
@@ -464,9 +501,16 @@ pub struct NoiseFilter {
     matcher: Matcher,
     exempt: HashSet<String>,
     /// The accounts a bridge warning may come from, or `None` where the library isn't in force
-    /// at all ([`NoiseFilter::nothing`]). An empty set means the operator named no coding-agent
-    /// accounts for this channel's provider, so the provider's own bot flag is what there is.
+    /// at all ([`NoiseFilter::nothing`]).
     bridge_accounts: Option<HashSet<String>>,
+    /// Whether an unnamed bot may stand in where no account is named. Only a Discord-protocol
+    /// provider guesses that way; a Slack workspace's system bots say nothing about who the
+    /// coding agent is (`coding_agents_named_only`), and an unrouted channel guesses least of all.
+    bot_fallback: bool,
+    /// This channel's transcript threads, as the store classed them. A trace entry is the
+    /// agent's own transcript text with no label on purpose, posted through the bridge's
+    /// account, so the label argument the patterns rest on doesn't hold inside one.
+    transcripts: HashSet<String>,
 }
 
 impl NoiseFilter {
@@ -478,21 +522,26 @@ impl NoiseFilter {
 
     /// A filter over explicit rules and exemptions, for callers that already hold both. The
     /// bridge warnings are in force, judged by the bot flag until
-    /// [`NoiseFilter::with_bridge_accounts`] names the accounts.
+    /// [`NoiseFilter::with_bridge_authors`] says who may post them.
     #[must_use]
     pub fn new<S: AsRef<str>>(rules: &[S], exempt: &[MessageId]) -> Self {
         Self {
             matcher: Matcher::new(rules),
             exempt: exempt.iter().map(|id| id.as_str().to_owned()).collect(),
             bridge_accounts: Some(HashSet::new()),
+            bot_fallback: true,
+            transcripts: HashSet::new(),
         }
     }
 
-    /// The same filter, with a bridge warning required to come from one of `accounts` — the
-    /// channel provider's `coding_agent_user_ids`. Naming none leaves the bot flag in charge,
-    /// which is what an operator who named none has said.
+    /// The same filter, with who may post a bridge warning settled: the named `accounts`, and
+    /// whether an unnamed bot may stand in where none are named.
     #[must_use]
-    pub fn with_bridge_accounts<S: AsRef<str>>(mut self, accounts: &[S]) -> Self {
+    pub fn with_bridge_authors<S: AsRef<str>>(
+        mut self,
+        accounts: &[S],
+        bot_fallback: bool,
+    ) -> Self {
         self.bridge_accounts = Some(
             accounts
                 .iter()
@@ -500,67 +549,108 @@ impl NoiseFilter {
                 .filter(|account| !account.is_empty())
                 .collect(),
         );
+        self.bot_fallback = bot_fallback;
         self
     }
 
-    /// Whether this message, as it reads NOW, is noise.
+    /// The same filter, knowing this channel's transcript threads.
     #[must_use]
-    pub fn is_noise(&self, message: &Message) -> bool {
-        self.is_noise_parts(
-            &message.id,
-            &message.author_id,
-            message.author_is_bot,
-            &message.content,
-        )
+    pub fn with_transcripts(mut self, threads: HashSet<String>) -> Self {
+        self.transcripts = threads;
+        self
     }
 
-    /// Whether a message with this `id`, this author and this `content` is noise:
-    /// [`NoiseFilter::is_noise`] for a caller counting held copies it has not built whole
-    /// messages from (`#1986 vibe-talk-one-page-complete-rows`).
-    ///
-    /// The author travels with the parts on purpose. A thread's held replies are counted from
-    /// rows that used to carry the text alone, and a card judged on text alone would leave a
-    /// warning out of its unread count on weaker evidence than the thread itself uses — or, the
-    /// other way, drop a person's quotation from the count while the thread drew it unread.
+    /// Which kind of read-already this message is, as it reads NOW, or `None`.
     #[must_use]
-    pub fn is_noise_parts(
-        &self,
-        id: &MessageId,
-        author_id: &UserId,
-        author_is_bot: bool,
-        content: &str,
-    ) -> bool {
-        !self.exempt.contains(id.as_str())
-            && (self.matcher.matches(content)
-                || (self.bridge_author(author_id, author_is_bot) && is_bridge_warning(content)))
+    pub fn kind(&self, message: &Message) -> Option<NoiseKind> {
+        self.kind_parts(&Parts {
+            id: &message.id,
+            author_id: &message.author_id,
+            author_is_bot: message.author_is_bot,
+            thread_id: message.thread.as_ref().map(|thread| thread.id.as_str()),
+            transcript: message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.class.is_some()),
+            partial: false,
+            content: &message.content,
+        })
+    }
+
+    /// Which kind a held copy is, from its parts: [`NoiseFilter::kind`] for a caller counting
+    /// held copies it has not built whole messages from (`#1986 vibe-talk-one-page-complete-rows`).
+    ///
+    /// The author, the thread and the snippet flag travel with the parts on purpose. A thread's
+    /// held replies are counted from rows that used to carry the text alone, and a card judged on
+    /// text alone would leave a warning out of its unread count on weaker evidence than the thread
+    /// itself uses — or drop a quotation, a trace entry or a push snippet from the count while the
+    /// thread drew it unread.
+    #[must_use]
+    pub fn kind_parts(&self, parts: &Parts<'_>) -> Option<NoiseKind> {
+        if parts.partial || self.exempt.contains(parts.id.as_str()) {
+            return None;
+        }
+        if self.matcher.matches(parts.content) {
+            return Some(NoiseKind::Placeholder);
+        }
+        let transcript = parts.transcript
+            || parts
+                .thread_id
+                .is_some_and(|thread| self.transcripts.contains(thread));
+        (!transcript
+            && self.bridge_author(parts.author_id, parts.author_is_bot)
+            && is_bridge_warning(parts.content))
+        .then_some(NoiseKind::BridgeWarning)
+    }
+
+    /// Whether this message counts as read on the page, either kind.
+    #[must_use]
+    pub fn is_noise(&self, message: &Message) -> bool {
+        self.kind(message).is_some()
+    }
+
+    /// Whether this message is a placeholder: what everything a model reads leaves out, and
+    /// what a count doesn't count. A bridge warning is a real message in both.
+    #[must_use]
+    pub fn is_placeholder(&self, message: &Message) -> bool {
+        self.kind(message) == Some(NoiseKind::Placeholder)
+    }
+
+    /// Whether a held copy counts as read on the page, either kind.
+    #[must_use]
+    pub fn is_noise_parts(&self, parts: &Parts<'_>) -> bool {
+        self.kind_parts(parts).is_some()
     }
 
     /// Whether a warning from this author may be the bridge's: one of the named accounts, or a
-    /// bot where the operator named none. The bridge posts through the account the agents post
-    /// through, so this can't tell the bridge from an agent — the shape does that, and this is
-    /// what keeps everybody else out.
+    /// bot where this provider allows that guess and nobody is named. The bridge posts through
+    /// the account the agents post through, so this can't tell the bridge from an agent — the
+    /// shape and the transcript class do that, and this is what keeps everybody else out.
     fn bridge_author(&self, author_id: &UserId, author_is_bot: bool) -> bool {
         match &self.bridge_accounts {
             None => false,
-            Some(accounts) if accounts.is_empty() => author_is_bot,
+            Some(accounts) if accounts.is_empty() => self.bot_fallback && author_is_bot,
             Some(accounts) => accounts.contains(author_id.as_str()),
         }
     }
 
-    /// Set [`Message::noise`] on every message, in both directions.
+    /// Set [`Message::noise`] and [`Message::bridge_warning`] on every message, in both
+    /// directions.
     ///
     /// Both directions matters: a message pushed by an adapter, or one read back from somewhere
-    /// that already carried the flag, is re-decided here rather than trusted. What a client sent
+    /// that already carried the flags, is re-decided here rather than trusted. What a client sent
     /// is not what this server's rules say.
     pub fn mark(&self, messages: &mut [Message]) {
         for message in messages {
-            message.noise = self.is_noise(message);
+            let kind = self.kind(message);
+            message.noise = kind.is_some();
+            message.bridge_warning = kind == Some(NoiseKind::BridgeWarning);
         }
     }
 }
 
-/// The filter for one channel: the rules in force, that channel's exemptions, and the accounts
-/// its provider names as the coding agents.
+/// The filter for one channel: the rules in force, that channel's exemptions and transcript
+/// threads, and who its provider and the owner's Settings name as the coding agents.
 ///
 /// Never fails. A store that is not configured yields the default rules and no exemptions; a
 /// store that fails yields a filter that calls nothing noise, bridge warnings included, and says
@@ -587,14 +677,42 @@ pub async fn filter_for(state: &AppState, channel: &ChannelId) -> NoiseFilter {
     };
     // The channel's own provider, never the deployment's default: its agent accounts are
     // another service's ids, and judging a Slack channel by a Discord account would leave
-    // every warning unread. A channel no provider holds names none, so the bot flag decides.
-    let accounts = state
+    // every warning unread. The owner's Settings choice beats the configuration, as it does
+    // on the page: an account he called the coding agent counts, and one he called anything
+    // else doesn't, whatever the configuration names.
+    let provider = state
         .providers
         .key_for(channel)
-        .and_then(|key| state.config.provider(&key))
-        .map(|provider| provider.coding_agent_user_ids.clone())
+        .and_then(|key| state.config.provider(&key));
+    let choice = state.own_read.choice(&*state.store).await;
+    let mut accounts: HashSet<String> = provider
+        .map(|provider| provider.coding_agent_user_ids.iter().cloned().collect())
         .unwrap_or_default();
-    NoiseFilter::new(&rules, &exempt).with_bridge_accounts(&accounts)
+    for (account, bucket) in &choice.identities {
+        if bucket == "coder" {
+            accounts.insert(account.clone());
+        } else {
+            accounts.remove(account);
+        }
+    }
+    let bot_fallback = provider.is_some_and(|provider| {
+        matches!(provider.kind, crate::config::ProviderKind::Discord(_))
+            && !provider.coding_agents_named_only()
+    });
+    let transcripts = state
+        .store
+        .transcript_threads()
+        .await
+        .map(|rows| {
+            rows.into_iter()
+                .filter(|row| row.channel == *channel)
+                .map(|row| row.thread_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    NoiseFilter::new(&rules, &exempt)
+        .with_bridge_authors(&accounts.into_iter().collect::<Vec<_>>(), bot_fallback)
+        .with_transcripts(transcripts)
 }
 
 #[cfg(test)]
@@ -621,6 +739,7 @@ mod tests {
             spoken_content: String::new(),
             content_html: String::new(),
             noise: false,
+            bridge_warning: false,
             labels: Vec::new(),
             plain_labels: Vec::new(),
             manual_labels: Vec::new(),
@@ -1021,7 +1140,7 @@ mod tests {
 
         // The operator named them: only those accounts count, bot or not, and another bot
         // posting the same words is a substantive message.
-        let named = NoiseFilter::new::<&str>(&[], &[]).with_bridge_accounts(&["U0BRIDGE"]);
+        let named = NoiseFilter::new::<&str>(&[], &[]).with_bridge_authors(&["U0BRIDGE"], false);
         let mut bridge = message("1", warning);
         bridge.author_id = crate::model::UserId("U0BRIDGE".to_owned());
         assert!(named.is_noise(&bridge));
@@ -1038,8 +1157,129 @@ mod tests {
         // "Not noise" rescues a warning as it rescues a placeholder, an empty rule list leaves
         // the warnings in force, and a store that can't answer calls nothing noise.
         let rescued = NoiseFilter::new::<&str>(&[], &[MessageId("1".to_owned())])
-            .with_bridge_accounts(&["U0BRIDGE"]);
+            .with_bridge_authors(&["U0BRIDGE"], false);
         assert!(!rescued.is_noise(&bridge));
         assert!(!NoiseFilter::nothing().is_noise(&bridge));
+    }
+
+    #[test]
+    fn converted_slack_read_back_matches_as_discord_does() {
+        // Run through the real converter (`chat-subscription-slack::mrkdwn::convert_markdown`):
+        // a paragraph's lines join with a space, and a quoted draft becomes its own block a
+        // blank line down with its lines joined. Discord stores the produced text as written,
+        // which the family fixtures above already carry.
+        let filter = NoiseFilter::new::<&str>(&[], &[]);
+        for converted in [
+            "[agentctl chat bridge] WARNING: _Not delivered: this message was retired by \
+             operator at Wed 12-23 9:14 AM ET: stale_ _It was not typed into lane-old; send it \
+             again if it still needs an answer._",
+            "[agentctl chat bridge] WARNING: Not delivered: this message was retired by \
+             operator at Wed: first_line second line It was not typed into lane-old; send it \
+             again if it still needs an answer.",
+            "[agentctl chat bridge] WARNING: _The following text was left in the input box and \
+             cleared out automatically after not changing for 30 minutes:_\n\n> a draft second \
+             line\n>\n> fourth",
+            "[agentctl chat bridge] WARNING: _the chat provider lost events in a gap (line one\n\
+             line two). The bridge to coord kept running; your messages from 2026-12-23 09:10 ET \
+             to 2026-12-23 09:14 ET are being picked up from the channel's history and delivered._",
+        ] {
+            assert!(
+                filter.is_noise(&message("1", converted)),
+                "converted read-back stayed unread: {converted}"
+            );
+        }
+        let resolved = format!(
+            "{} [agentctl chat bridge] NOTICE: Resolved 20:51 ET: your messages to coord5 are \
+             being delivered again. 1 message was held for 6 min (first warning 20:45 ET, 2 \
+             warning update(s)).",
+            BRIDGE_FIXTURES[0]
+        );
+        assert!(
+            filter.is_noise(&message("2", &resolved)),
+            "the resolved alarm, converted"
+        );
+    }
+
+    #[test]
+    fn a_trace_entry_and_a_snippet_stay_unread() {
+        // A trace entry is the agent's own transcript text with no label, through the bridge's
+        // account, and a long one splits at paragraph breaks — so a quoted warning can stand
+        // whole, free tail and all. The transcript class is what tells it apart.
+        let goal = "[agentctl chat bridge] WARNING: _Did not apply `/goal ship it` in \
+                    coordinator: the question was cancelled, and the gate found a data-loss bug \
+                    in the cache that needs your call today_";
+        let mut traced = message("1", goal);
+        traced.thread = Some(crate::threads::MessageThread {
+            class: Some(crate::transcripts::ThreadClass {
+                agent: "coordinator".to_owned(),
+                team: None,
+                day: "2026-12-23".to_owned(),
+                source: crate::transcripts::ClassSource::Metadata,
+            }),
+            id: "trace-1".to_owned(),
+            root_message_id: None,
+            is_root: false,
+            broadcast: false,
+            reply_count: None,
+            reply_count_exact: false,
+            hue: None,
+            display_name: None,
+            summary: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        });
+        let filter = NoiseFilter::new::<&str>(&[], &[]);
+        assert_eq!(
+            filter.kind(&traced),
+            None,
+            "a trace entry was hidden as a warning"
+        );
+        // The store's class covers a copy that arrived without one, by thread id.
+        let mut bare = traced.clone();
+        bare.thread.as_mut().expect("thread").class = None;
+        let knowing = NoiseFilter::new::<&str>(&[], &[])
+            .with_transcripts(["trace-1".to_owned()].into_iter().collect());
+        assert_eq!(knowing.kind(&bare), None);
+        // A push snippet isn't judged whole, whatever its text satisfies.
+        let id = MessageId("1".to_owned());
+        let author = UserId("9".to_owned());
+        assert_eq!(
+            filter.kind_parts(&Parts {
+                id: &id,
+                author_id: &author,
+                author_is_bot: true,
+                thread_id: None,
+                transcript: false,
+                partial: true,
+                content: BRIDGE_FIXTURES[17],
+            }),
+            None
+        );
+        // An unnamed Slack bot isn't guessed to be the bridge.
+        let slack = NoiseFilter::new::<&str>(&[], &[]).with_bridge_authors::<&str>(&[], false);
+        assert_eq!(slack.kind(&message("3", BRIDGE_FIXTURES[0])), None);
+    }
+
+    #[test]
+    fn the_filter_says_which_kind_it_caught() {
+        let filter = NoiseFilter::new(&["Working…"], &[]);
+        assert_eq!(
+            filter.kind(&message("1", "_Working…_")),
+            Some(NoiseKind::Placeholder)
+        );
+        let mut warning = message("2", BRIDGE_FIXTURES[0]);
+        assert_eq!(filter.kind(&warning), Some(NoiseKind::BridgeWarning));
+        filter.mark(std::slice::from_mut(&mut warning));
+        assert!(warning.noise && warning.bridge_warning && !warning.placeholder());
     }
 }

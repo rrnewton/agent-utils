@@ -35,6 +35,7 @@ pub(crate) fn message(id: &str, author: &str, content: &str, created_ms: i64) ->
         spoken_content: String::new(),
         content_html: String::new(),
         noise: false,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),
