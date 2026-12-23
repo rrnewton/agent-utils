@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.16.7 — 2026-12-23
+
+Focus a press left behind stays leftovers rather than a place, which is what lets the frontier row tell your own walk through it from its own refills. (#3397 frontier-top-row)
+
 ## 0.16.6 — 2026-12-23
 
 Stale focus and a lost drag can't freeze the frontier row, so a cancelled press leaves nothing standing to swallow the next tap. (#3397 frontier-top-row)

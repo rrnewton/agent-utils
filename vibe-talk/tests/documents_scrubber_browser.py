@@ -655,22 +655,25 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
         check(centre_off_by(page) <= 2,
               f"§{number} isn't centred inside its unchanged slice: off by {centre_off_by(page)}px")
 
-    # Focus left on §11 by that press is leftovers, not a place: the
-    # read crossing into §11.1 still centres it. The steps go through
-    # the Next control's own click, so nothing moves focus for us.
-    for words in (f"Part 11 opening words of {label}", f"Part 11.1 of {label}"):
+    # Focus left on §11 by that press is leftovers, not a place, and
+    # it stays leftovers however many boundaries follow: §11.1 centres,
+    # and so does §11.2 after it. The steps go through the Next
+    # control's own click, so nothing moves focus for us.
+    for words in (f"Part 11 opening words of {label}", f"Part 11.1 of {label}",
+                  f"Part 11.1 opening words of {label}", f"Part 11.2 of {label}"):
         lit_at = lit_marker(page)
         page.evaluate("() => document.getElementById('read-next').click()")
         wait_first_lit(page, lit_at, words, f"stepping to {words!r}")
-    check(centre_off_by(page) <= 2,
-          f"stale focus switched centring off at §11.1: off by {centre_off_by(page)}px")
+        if "opening" not in words:
+            check(centre_off_by(page) <= 2,
+                  f"stale focus switched centring off at {words!r}: off by {centre_off_by(page)}px")
 
     # And a reader who scrolls ahead keeps the row: the next block's
     # report, inside the same section, doesn't drag it back.
     page.evaluate("() => { document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = 0; }")
     lit_at = lit_marker(page)
     act("#read-next")
-    wait_first_lit(page, lit_at, f"Part 11.1 opening words of {label}", "stepping inside §11.1")
+    wait_first_lit(page, lit_at, f"Part 11.2 opening words of {label}", "stepping inside §11.2")
     left = page.evaluate("() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
     check(left == 0, f"a block report dragged the top row back to {left}")
 
@@ -679,27 +682,27 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
         # well below the strip still lets it land: capture brings the
         # release home, so the navigator can't freeze on a drag nobody
         # is holding any more.
-        cell = page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 11.2 "]').first
+        cell = page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 12 "]').first
         cell.evaluate("el => el.scrollIntoView({ block: 'nearest', inline: 'center' })")
         box = cell.bounding_box(timeout=20_000)
-        check(box is not None, "section cell 11.2 has no box")
+        check(box is not None, "section cell 12 has no box")
         assert box is not None
         x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
         page.mouse.move(x, y)
         page.mouse.down()
         lit_at = lit_marker(page)
         page.evaluate("() => document.getElementById('read-next').click()")
-        wait_first_lit(page, lit_at, f"Part 11.2 of {label}", "stepping under a held pointer")
+        wait_first_lit(page, lit_at, f"Part 12 of {label}", "stepping under a held pointer")
         current = page.evaluate(
             "() => document.querySelector('#doc-nav .doc-nav-sections [aria-current=\"true\"]')"
             "?.getAttribute('aria-label') || ''")
-        check(str(current).startswith("Read from section 11.1"),
+        check(str(current).startswith("Read from section 11.2"),
               f"the row refilled under a standing pointer: {current!r}")
         page.mouse.move(x - 80, y + 200)
         page.mouse.up()
         page.wait_for_function(
             """() => (document.querySelector('#doc-nav .doc-nav-sections [aria-current="true"]')
-              ?.getAttribute('aria-label') || '').startsWith('Read from section 11.2')""",
+              ?.getAttribute('aria-label') || '').startsWith('Read from section 12 ')""",
             timeout=20_000)
 
 
