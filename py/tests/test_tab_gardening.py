@@ -23,9 +23,12 @@ def _fake_systemctl(
     keeper_state_dir: Path | None = None,
     keeper_enabled: bool = False,
     timer_enabled: bool = False,
+    keeper_token: str | None = None,
 ) -> None:
     script = tmp_path / "systemctl"
-    keeper_active = "active" if keeper else "inactive"
+    keeper_active = keeper_token if keeper_token is not None else (
+        "active" if keeper else "inactive"
+    )
     timer_active = "active" if timer else "inactive"
     keeper_boot = "enabled" if keeper_enabled else "disabled"
     timer_boot = "enabled" if timer_enabled else "disabled"
@@ -542,3 +545,23 @@ def test_foreground_beside_the_keeper_is_a_conflict(
     assert (status["state"], status["via"]) == ("on", "watch"), status
     assert "exactly one runner" in str(status["detail"])
     assert "stop one runner" in str(status["fix"])
+
+
+def test_deactivating_keeper_names_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `deactivating` is unrecognised, so it stays unknown in both
+    # editions and no automatic timer installs beside a keeper
+    # that's shutting down; the detail names the token instead of
+    # claiming systemctl couldn't run.
+    registry = _registry(tmp_path)
+    _fake_systemctl(
+        tmp_path, monkeypatch, registry=registry, keeper_token="deactivating"
+    )
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    status = tab_hygiene_status(registry)
+    assert (status["state"], status["via"]) == ("unknown", "none"), status
+    assert status["detail"] == (
+        "the keeper unit cannot be probed: the unit is deactivating"
+    ), status
+    assert status["fix"] is None

@@ -67,23 +67,46 @@ def _run(argv: list[str]) -> tuple[int | None, str, str]:
 
 
 def _is_active(unit: str) -> tuple[str, str]:
+    """Judge `is-active` by its token (mirrors the Rust
+    `classify_active`): a binary that exists while no user manager
+    answers exits nonzero with nothing on stdout, and that's
+    unproven, never a clean no-runner an automatic install may act
+    on."""
     status, stdout, stderr = _run([_systemctl_program(), "--user", "is-active", unit])
-    if status == 0 and stdout.strip() == "active":
+    if status is not None and stdout.strip() in {"active", "activating", "reloading"}:
         return "active", ""
-    if status is None:
-        return "unknown", stderr.strip() or "systemctl could not run"
-    return "inactive", ""
+    if status is not None and stdout.strip() in {"inactive", "failed"}:
+        return "inactive", ""
+    if stderr.strip():
+        return "unknown", stderr.strip()
+    if stdout.strip():
+        return "unknown", f"the unit is {stdout.strip()}"
+    return "unknown", "systemctl could not run"
 
 
 def _is_enabled(unit: str) -> bool | None:
-    """Whether one unit is systemd-enabled for boot; None only when
-    the probe cannot run at all (mirrors the Rust `is_enabled`)."""
-    status, stdout, _stderr = _run([_systemctl_program(), "--user", "is-enabled", unit])
+    """Whether one unit is systemd-enabled for boot; None when the
+    probe can't prove it either way (mirrors the Rust
+    `classify_enabled`). A missing unit file can't start at boot,
+    while a missing user manager proves nothing."""
+    status, stdout, stderr = _run([_systemctl_program(), "--user", "is-enabled", unit])
     if status is None:
         return None
-    return stdout.strip() in {
-        "enabled", "enabled-runtime", "linked", "linked-runtime", "alias",
-    }
+    token = stdout.strip()
+    if token in {"enabled", "enabled-runtime", "linked", "linked-runtime", "alias"}:
+        return True
+    if token in {
+        "disabled", "masked", "masked-runtime", "static", "indirect",
+        "generated", "transient", "bad", "not-found",
+    }:
+        return False
+    if (
+        not token
+        and "unit file state" in stderr
+        and ("No such file" in stderr or "does not exist" in stderr)
+    ):
+        return False
+    return None
 
 
 def _has_control(text: str) -> bool:

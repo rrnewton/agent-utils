@@ -727,6 +727,7 @@ def _child_environment(**overrides: str) -> dict[str, str]:
         _CHILD_REGISTRIES.append(registry_base)
         env["AGENTCTL_REGISTRY"] = str(registry_base / "registry")
     env.setdefault("AGENTCTL_LAYOUT_AUTO_MIGRATE", "0")
+    env.setdefault("AGENTCTL_TABS_DEFAULT_TIMER", "0")
     return {
         **env,
         "WRKSLOTS_RUST_READERS": "0",
