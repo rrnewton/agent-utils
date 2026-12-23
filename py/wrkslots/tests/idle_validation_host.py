@@ -45,7 +45,7 @@ def whole_host_process_view() -> None:
     """
 
 
-def no_eden_mounts() -> tuple[slotimage.MountEntry, ...]:
+def no_eden_mounts(timeout: float | None = None) -> tuple[slotimage.MountEntry, ...]:
     """A host mount table with no Eden checkout on it.
 
     The cap census reads the real table, so a developer host carrying a

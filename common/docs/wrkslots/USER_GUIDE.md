@@ -4040,6 +4040,48 @@ guessing at another tool's NFS mount. The `eden` status object no
 longer reports a `default_instance_reserve`, since there's no reserve
 left to report.
 
+A managed outer checkout stops counting only when every source agrees
+it's dead (#3382 eden-dead-rows). Its slot's own daemon must list it
+`(not mounted)` with no conflicting claim, the host table must hold no
+mount at its exact point in any filesystem, exactly one active agent
+row of this project and machine must name that state dir and mount,
+the row's exact owner generation must be dead with its heartbeat
+expired, registered liveness must answer dead (one batch call for the
+survivors where a batch authority is configured), and the daemon
+socket must be refused or missing. Anything else counts, which is the
+point: an orphaned state dir, a validate row, another project's row, a
+live or unverifiable agent, a mount that merely probes slowly, and a
+checkout nobody can map all keep holding the cap. The checkout is
+still configured, so this isn't a claim that it costs the host
+nothing; the cap now bounds what can mount and run, and the restart
+verb re-decides it before reviving a daemon the census excluded.
+Status and doctor report `excluded_dead`, `excluded_dead_mounts` and
+`excluded_dead_checkouts` beside the counted mounts, `total` covers
+every checkout the census found, and a cap refusal names the excluded
+rows too, since they're the ones that still want removing.
+
+There's no host-wide lock, so the cap remains advisory against
+concurrent actors. Two projects can spend the same last room, a
+restart can race a create in its own project because restart takes no
+project lock, and the census itself reads the table, `/proc`, daemon
+lists, liveness and sockets at different instants, although the
+socket check comes last and catches an ordinary remount that happens
+before it. The restart fence also prices one checkout while starting
+a daemon mounts every checkout its state dir configures, so a
+multi-checkout row can overshoot even when that checkout had room,
+and a heartbeat that expires during the daemon probe escapes the
+fence on that attempt because the dead-owner precondition was judged
+before it. Real records hold one Eden checkout, and none of this
+turns an advisory cap into a hard one. Create pays a smaller version
+of the same honesty: candidate liveness and then one socket probe at
+a time run under its mutation locks, beside census calls that were
+already there, so a sick host can make create slow even though the
+candidates stay narrow. The next census counts whatever actually
+mounted, but it can't retroactively prevent a temporary excess. The
+other edition has no Eden census at all, so its status and doctor show
+no `eden` section where Python shows one; that's a declared reader gap,
+not a second count.
+
 Restarting dead slot daemons (`wrkslots eden restart-slot-daemons`)
 is a coordinator/restore action, not a lane-shell one. Health is
 proven against the daemon itself: its socket must accept a
@@ -4048,9 +4090,15 @@ stopped daemon reads unhealthy even though its on-disk config still
 answers. Dead daemons are started only through the user manager
 (the slot's own `edenfs@` unit), which puts the mount in the host
 namespace; a lane already running in a box must then be restarted
-to see it. A dry run reports `would-restart` without contacting
-the manager, so its `already-healthy` skips the host-namespace
-mount read and is a socket-level judgement only. A daemon already
+to see it. A dry run reports `would-restart` without starting
+anything or probing the mount through the manager, so its
+`already-healthy` is a socket-level judgement only, although a cap
+census in a coordinator box reads the host table through the manager.
+One shape re-decides the host cap first: a dead agent daemon whose
+checkout the census had stopped counting as proved dead needs room
+before it mounts again, so a full cap refuses that slot alone, dry
+runs included, while a counted or in-image checkout restarts as it
+always did and a healthy daemon never pays for a census. A daemon already
 served by a hand-made unit, a live daemon whose mount does not
 read, an `edenfs@` unit that is active while its daemon does not
 answer, a missing `edenfs@` unit, or an unreachable user manager
@@ -4333,12 +4381,12 @@ this slot's record and record the result against the
 current tip. Salvage that cannot complete, or a checkout
 that changes after salvage, refuses and keeps everything;
 rerun remove so the new state is salvaged. On a deferred
-removal, a fresh agent checkout that wasn't mounted
-before the locks refuses in the locked phase, before any journal, even beside a
-salvaged sibling in a multi-checkout record -- nobody
-enumerated its working copy, and it may have been
-remounted and dirtied meanwhile -- so remount it or
-repair its daemon and rerun. That strictness reaches the
+removal, a fresh agent checkout that wasn't mounted before the locks and
+holds no verified receipt (below) refuses in the locked phase, before
+any journal, even beside a salvaged sibling in a multi-checkout record
+-- nobody enumerated its working copy, and it may have been remounted
+and dirtied meanwhile -- so run `wrkslots eden restart-slot-daemons` for
+the slot or remount it and rerun. That strictness reaches the
 deferred routes only. The inline branch still accepts a
 not-mounted agent checkout, and a salvaged sibling skips
 the handoff tail that would otherwise refuse it, so an
@@ -4353,7 +4401,92 @@ stops, and judges what is present then. A validate
 checkout that Eden already removed — mount absent and
 unlisted by the slot's own instance — finishes on an
 ordinary retry even with no journal; an agent checkout
-in that state finishes only under the journaled intent.
+in that state finishes under the journaled intent, or on
+the verified receipt below.
+
+A reboot is what usually leaves an agent row dead this way, with its
+daemon down, its checkout listed unmounted and real work possibly in
+the overlay, so one explicit remove can revive what it needs to judge
+(#3382 eden-dead-rows). Where the salvage gate passes — the same
+admission, holds included — an unmounted checkout or a daemon that
+doesn't answer gets the slot's own daemon restarted through the
+restart verb's machinery, on the removal's budget and through the user
+manager, and enumeration then runs as it always did, dirty work and
+all. The archive evidence says the restart happened. A restart that
+answers with a failure changes nothing and the checkout keeps today's
+refusal, which names `wrkslots eden restart-slot-daemons`; a live
+daemon whose checkout is unmounted isn't remounted either, since
+restarting a live daemon is a separate decision. Time is less tidy.
+A restart call that hangs raises the removal budget's refusal, so
+that attempt refuses by name and never falls back to a receipt,
+because a hang isn't an answer. A pre-destructive pool that was
+already spent before the restart gets computed stops the restart
+before any call runs instead, and a custody-only receipt can then
+verify without a budgeted call, although the later budgeted probes
+still enforce the pool. Between those two, a sequence that spends
+the slot deadline across slow calls that do answer stops before its
+next call, and a socket connect that times out counts as
+unqueryable; both read as a failed restart rather than a hang, so
+a fully re-verified receipt can still carry that attempt. Batch items,
+retire-pending, private cleanup and validate never restart anything here, because a route that
+selected the slot itself shouldn't start daemons on its own authority.
+The restart verb's cap fence doesn't apply to this internal restart:
+the daemon comes back only so the removal can salvage and delete the
+row. Starting it mounts every checkout its state dir configures,
+though, so a multi-checkout row can sit past the advisory cap until
+the removal finishes, and longer when a later check refuses it.
+
+Where no restart can help, a verified salvage receipt is the one proof
+that stands in for an enumeration nobody can make. Selection belongs
+to the fresh route alone, since recovery's finder can repair the
+damage it skips and a fresh removal can't: candidates compete across
+the explicit and default roots on their recorded time, a finalized
+archive for the row whose receipt won't load refuses by name, and no
+older archive substitutes for a damaged, untimed or ambiguous newest
+one. Differing receipts at the newest time refuse as ambiguous even
+when they share a digest, since custody and parent records sit outside
+it and two archives from one second can preserve different things;
+copies of one preserved receipt are fine, verification bookkeeping
+aside, since verifying a winner rewrites that part and a rerun
+shouldn't refuse an ambiguity the removal itself created. The checkout name is judged
+against the row's own checkouts for the same reason: a known sibling's archive skips, while an empty or
+unknown name refuses, because the writer only archives the row's own
+checkouts and skipping it would hand the removal something older.
+The winner is re-verified in full and bound to the row before
+it's trusted —
+machine, slot, generation, checkout, mount and backing repository,
+the row's head against the receipt's recorded head or source revision,
+one of the gated bases with coordinator authorisation, and a time no
+earlier than the heartbeat plus its time-to-live, boundary included
+because both stamps truncate to seconds — so a damaged archive or a
+receipt for another life of the row refuses by name. Custody-only
+archives qualify. The receipt also can't outlive the judgement that
+admitted it: a gone or unmounted proof needs the current admission's
+gate too, since a release can admit a removal while liveness has
+flipped back to alive, and no re-enumeration stands behind a dead
+checkout the way one stands behind a mounted one. The finish then
+re-probes the checkout and refuses unless it still stands exactly as judged, verifies the receipt
+standalone, and archives the residual plainly: the archive is the
+state at the receipt's time, the owner was proved dead again now, and
+anything a third party changed afterwards isn't in it. This reaches
+an all-Eden row whose `.eden-state` stands, gone or still unmounted
+after a failed restart alike. A gone checkout with no receipt keeps
+refusing, because nothing can prove what it held: the row names a
+backing store and a revision rather than the drafts or dirt the lane
+left.
+
+Neither absent-row verb takes an Eden row. `remove
+--retire-absent-row` refuses one by name, since it runs no census, no
+daemon deregistration and no custody judgement while a mount can still
+be listed outside the slot directory, and `recover-absent-agent-row`
+refuses before its Git ladder rather than asking Git for
+`refs/heads/eden`. An Eden row whose slot directory itself is gone
+stays for the absent-directory slice #3382 records, which needs the
+receipt proof, the daemon unit, bind records and an archive shape of
+its own. Eden removal, its salvage, the restart and the cap census
+stay with Python; the other edition refuses an Eden removal by name and
+shows no cap section, and its configuration documentation for
+`eden_host_cap` matches Python's word for word.
 
 Not every route defers. Clean and salvaged agent
 removals, plain validate, `--validate-complete` and serial

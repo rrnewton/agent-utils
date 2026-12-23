@@ -9,6 +9,7 @@ socket plus the host-namespace mount read, never from ``info`` alone.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from collections.abc import Sequence
@@ -44,6 +45,10 @@ if verb == "socket":
         print("/elsewhere/socket")
         raise SystemExit(0)
     print(config_dir + "/socket")
+    raise SystemExit(0)
+if verb == "list":
+    mount = str(Path(config_dir).parent / "checkout")
+    print(mount if live else mount + " (not mounted)")
     raise SystemExit(0)
 if verb == "info":
     mount = argv[argv.index("info") + 1]
@@ -1316,3 +1321,65 @@ def test_in_image_discovery_mismatch_refuses_restart(
     assert not any(
         call[:3] == ["systemctl", "--user", "start"] for call in manager_calls
     )
+
+
+def _dead_owner_record(root: Path, slot: str) -> wrkslots_cli.ActiveRecord:
+    identity = wrkslots_cli._read_process_identity(os.getpid())
+    return dataclasses.replace(
+        _record(root, slot),
+        owner=dataclasses.replace(identity, boot_id="an-earlier-boot"),
+    )
+
+
+def test_the_restart_fence_redecides_the_cap_for_an_excluded_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A proved-dead checkout stopped counting, so reviving it needs
+    # room (#3382). Under the cap it restarts; at the cap that slot
+    # alone refuses, dry runs included, while a counted dead daemon
+    # beside it still restarts without paying for a census.
+    root = _project(tmp_path, extra_config="eden_host_cap: 1\n")
+    _write_row(root, _dead_owner_record(root, "eden-a"))
+    _write_row(root, _record(root, "eden-b"))
+    dead, counted = _config_dir(root, "eden-a"), _config_dir(root, "eden-b")
+    log, manager = _install_fakes(
+        tmp_path, monkeypatch, {dead: "dead", counted: "dead"}, [root]
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_proc_cmdlines", lambda: [])
+    # eden-b has no owner, so it's counted; the cap is full without eden-a.
+    assert _run(root, "--dry-run") == 3
+    report = json.loads(capsys.readouterr().out)
+    rows = {row["slot"]: row for row in report["eden_daemons"]}
+    assert rows["eden-a"]["status"] == "refused"
+    assert "host cap isn't counting" in rows["eden-a"]["reason"]
+    assert "proved-dead not counted" in rows["eden-a"]["reason"]
+    assert rows["eden-b"]["status"] == "would-restart"
+    assert _manager_starts(manager) == []
+
+    assert _run(root) == 3
+    report = json.loads(capsys.readouterr().out)
+    rows = {row["slot"]: row for row in report["eden_daemons"]}
+    assert rows["eden-a"]["status"] == "refused"
+    assert rows["eden-b"]["status"] == "restarted"
+    assert len(_manager_starts(manager)) == 1
+    # The counted daemon's restart ran no census of its own: every
+    # list belongs to eden-a's fence, which lists both state dirs.
+    assert _eden_verbs(log, counted).count("list") == 2
+
+
+def test_an_excluded_daemon_restarts_under_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _project(tmp_path, extra_config="eden_host_cap: 1\n")
+    _write_row(root, _dead_owner_record(root, "eden-a"))
+    dead = _config_dir(root, "eden-a")
+    _log, manager = _install_fakes(tmp_path, monkeypatch, {dead: "dead"}, [root])
+    monkeypatch.setattr(wrkslots_cli, "_eden_proc_cmdlines", lambda: [])
+    monkeypatch.setattr(
+        wrkslots_cli, "_eden_host_mount_table", lambda timeout=None: ()
+    )
+
+    assert _run(root) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [row["status"] for row in report["eden_daemons"]] == ["restarted"]
+    assert len(_manager_starts(manager)) == 1

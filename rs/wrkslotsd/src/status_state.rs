@@ -8,7 +8,9 @@
 //! host's `/proc`, boot id, and machine id exactly as the existing
 //! reader does. Registry storage inconsistencies and event-derived
 //! owner releases stay with the existing `status` command, so
-//! `storage_inconsistencies` is reported empty. Read-only.
+//! `storage_inconsistencies` is reported empty. There's no Eden census
+//! here either, so this reader shows no `eden` cap section where Python
+//! shows one (#3382 eden-dead-rows). Read-only.
 
 use std::path::Path;
 

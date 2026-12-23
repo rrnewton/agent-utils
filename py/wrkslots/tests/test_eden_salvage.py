@@ -102,6 +102,12 @@ class _RealSlEdenRunner:
         self.calls: list[tuple[str, ...]] = []
         self.live = True
         self.not_mounted = False
+        # A reboot's shape (#3382): the config still lists the
+        # checkout, unmounted, while nothing answers for it. ``gone``
+        # is Eden having taken it, so the list names it in neither form.
+        self.daemon_down = False
+        self.gone = False
+        self.down_lists_plain = False
         self.corrupt_bundle = False
         # Real Eden can leave ``checked_out_revision`` at the base it
         # checked out while ``working_copy_parent`` follows Sapling's
@@ -154,6 +160,10 @@ class _RealSlEdenRunner:
         if argv[0] == "systemctl":
             return (0, "", "")
         rest = list(argv[3:] if len(argv) > 2 and argv[1] == "--config-dir" else argv[1:])
+        if rest[:1] == ["socket"]:
+            return (0, f"{argv[2]}/socket\n", "")
+        if (self.daemon_down or self.gone) and rest[:1] == ["info"]:
+            return (1, "", "daemon does not answer")
         if rest[:1] == ["info"]:
             revision = _run_sl(self.env, "-R", str(self.mount), "log", "-r", ".", "-T", "{node}")
             info: dict[str, str] = {
@@ -174,9 +184,11 @@ class _RealSlEdenRunner:
             shutil.rmtree(self.mount, ignore_errors=True)
             return (0, "", "")
         if rest[:1] == ["list"]:
-            if self.not_mounted and self.live:
+            if self.gone or not self.live:
+                return (0, "", "")
+            if self.not_mounted or (self.daemon_down and not self.down_lists_plain):
                 return (0, f"{self.mount} (not mounted)\n", "")
-            return (0, f"{self.mount}\n" if self.live else "", "")
+            return (0, f"{self.mount}\n", "")
         return (0, "", "")
 
 
@@ -185,6 +197,53 @@ def _install_runner(
 ) -> None:
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
     monkeypatch.setattr(wrkslots_cli, "_eden_bytes_runner", runner.run_bytes)
+
+
+class _FakeUserManager:
+    """The user manager beside a fake daemon (#3382).
+
+    Starting the slot's unit is what brings the daemon and its mount
+    back, and the host probe answers only while it's up, so the
+    restart machinery runs for real against these answers.
+    """
+
+    def __init__(self, runner: _RealSlEdenRunner, *, fail_start: bool = False) -> None:
+        self.runner = runner
+        self.fail_start = fail_start
+        self.calls: list[tuple[str, ...]] = []
+
+    def __call__(
+        self, argv: Sequence[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        self.calls.append(tuple(argv))
+        if argv[:1] == ["systemd-run"]:
+            if self.runner.daemon_down or self.runner.gone:
+                return (1, "", "mount does not read")
+            return (0, f"{self.runner.mount}\n", "")
+        if "show" in argv:
+            return (0, "ActiveState=inactive\nLoadState=loaded\n", "")
+        if "start" in argv:
+            if self.fail_start:
+                return (1, "", "unit failed to start")
+            self.runner.daemon_down = False
+            self.runner.not_mounted = False
+            return (0, "", "")
+        return (0, "", "")
+
+
+def _install_manager(
+    monkeypatch: pytest.MonkeyPatch,
+    runner: _RealSlEdenRunner,
+    *,
+    fail_start: bool = False,
+) -> _FakeUserManager:
+    manager = _FakeUserManager(runner, fail_start=fail_start)
+    monkeypatch.setattr(wrkslots_cli, "_eden_manager_runner", manager)
+    monkeypatch.setattr(
+        wrkslots_cli, "_eden_socket_connect",
+        lambda _path, _timeout: not runner.daemon_down,
+    )
+    return manager
 
 
 class _Fixture:
@@ -2241,7 +2300,7 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
         "`capture-drafts` judgement",
         "thousand changed tracked files",
         "one streamed `sl cat` per changed tracked path",
-        "wasn't mounted before the locks refuses",
+        "wasn't mounted before the locks and holds no verified receipt (below) refuses",
         # The pools split by the journal write, so a kept slot can
         # already have lost its peer copies, and the not-mounted
         # strictness doesn't reach the inline routes.
@@ -3179,3 +3238,484 @@ def test_a_genuine_parent_mismatch_refuses_and_keeps_everything(
     with pytest.raises(wrkslots_cli.Refusal, match="working copy at"):
         args.handler(args)  # type: ignore[attr-defined]
     assert fixture.mount.is_dir() and fixture.receipts() == []
+
+
+# --- dead rows (#3382 eden-dead-rows) -----------------------------------
+# A reboot leaves held and unheld agent rows whose daemons are down, whose
+# checkouts list unmounted, and whose overlays may hold real work. These
+# cases run the restart machinery for real against the fake manager, so
+# dirty work is salvaged by the ordinary gated path rather than trusted.
+
+
+def test_a_dead_daemon_restarts_and_its_dirty_checkout_salvages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path, handoff=False)
+    _install_runner(monkeypatch, fixture.runner)
+    manager = _install_manager(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("draft\\n")
+    draft = fixture.commit("own draft")
+    (fixture.mount / "notes.txt").write_text("untracked work\\n")
+    fixture.make_base_public()
+    fixture.runner.daemon_down = True
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+    assert not fixture.slot_path.exists()
+    assert any("start" in call for call in manager.calls)
+    receipt_path, receipt = _receipt(fixture)
+    assert (receipt_path.parent / "files" / "notes.txt").read_text() == (
+        "untracked work\\n"
+    )
+    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [draft]
+    assert any(
+        "restarted the slot's own dead Eden daemon" in line
+        for line in _archived_validation(fixture)
+    )
+
+
+def test_a_clean_unmounted_checkout_removes_after_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path, handoff=False)
+    _install_runner(monkeypatch, fixture.runner)
+    _install_manager(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    fixture.runner.daemon_down = True
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    assert not fixture.slot_path.exists()
+    assert fixture.receipts() == []
+    validation = _archived_validation(fixture)
+    assert any("restarted the slot's own dead" in line for line in validation)
+    assert any("enumerated clean" in line for line in validation)
+
+
+def test_a_down_daemon_that_lists_plain_restarts_from_enumeration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # ``eden list`` doesn't always carry the suffix for a down daemon, so
+    # enumeration's refusal is the other door into the same restart.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    _install_manager(monkeypatch, fixture.runner)
+    (fixture.mount / "notes.txt").write_text("work\\n")
+    fixture.make_base_public()
+    fixture.runner.daemon_down = True
+    fixture.runner.down_lists_plain = True
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    assert not fixture.slot_path.exists()
+    receipt_path, _doc = _receipt(fixture)
+    assert (receipt_path.parent / "files" / "notes.txt").read_text() == "work\\n"
+
+
+def test_a_failed_restart_keeps_todays_refusal_and_no_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    manager = _install_manager(monkeypatch, fixture.runner, fail_start=True)
+    (fixture.mount / "notes.txt").write_text("work\\n")
+    fixture.make_base_public()
+    fixture.runner.daemon_down = True
+
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(
+        wrkslots_cli.Refusal, match="is not mounted.*restart-slot-daemons"
+    ):
+        args.handler(args)  # type: ignore[attr-defined]
+
+    assert any("start" in call for call in manager.calls)
+    assert wrkslots_cli._outstanding_journals(fixture.config) == []
+    assert fixture.mount.is_dir()
+    assert [row.slot for row in wrkslots_cli._load_active(fixture.config).slots] == [
+        "eden-a"
+    ]
+    assert fixture.receipts() == []
+
+
+def test_held_live_and_ungated_removals_never_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    def trap(*_a: object, **_k: object) -> object:
+        raise AssertionError("a refusal restarted the daemon")
+
+    monkeypatch.setattr(eden, "restart_slot_daemon", trap)
+    # Ungated: no coordinator authorisation at all.
+    fixture = _Fixture(tmp_path / "ungated")
+    _install_runner(monkeypatch, fixture.runner)
+    manager = _install_manager(monkeypatch, fixture.runner)
+    (fixture.mount / "notes.txt").write_text("work\\n")
+    fixture.make_base_public()
+    fixture.runner.daemon_down = True
+    args = fixture.remove_args()
+    with pytest.raises(wrkslots_cli.Refusal, match="restart-slot-daemons"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert manager.calls == [] and fixture.mount.is_dir()
+
+    # Held: the hold is the refusal, in its ordinary site.
+    fixture = _Fixture(tmp_path / "held")
+    _install_runner(monkeypatch, fixture.runner)
+    manager = _install_manager(monkeypatch, fixture.runner)
+    (fixture.mount / "notes.txt").write_text("work\\n")
+    fixture.make_base_public()
+    hold = _cli_args(fixture.root, "hold", "eden-a", "--reason", "keep this work")
+    assert hold.handler(hold) == 0
+    fixture.runner.daemon_down = True
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="is held"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert manager.calls == [] and fixture.mount.is_dir()
+    assert wrkslots_cli._outstanding_journals(fixture.config) == []
+
+    # Live owner: it can remount its own checkout.
+    fixture = _Fixture(tmp_path / "live")
+    _install_runner(monkeypatch, fixture.runner)
+    manager = _install_manager(monkeypatch, fixture.runner)
+    live_record = dataclasses.replace(
+        fixture.record, owner=wrkslots_cli._read_process_identity(os.getpid())
+    )
+    state = wrkslots_cli._load_active(fixture.config)
+    wrkslots_cli._write_active_state(
+        fixture.config, wrkslots_cli._replace_record(state, live_record),
+        action="slot-created", slot="eden-a", evidence={},
+    )
+    (fixture.mount / "notes.txt").write_text("work\\n")
+    fixture.make_base_public()
+    fixture.runner.daemon_down = True
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert manager.calls == [] and fixture.mount.is_dir()
+
+
+def _gone_with_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, custody_only: bool = False
+) -> tuple[_Fixture, Path]:
+    fixture = _Fixture(tmp_path, handoff=False)
+    _install_runner(monkeypatch, fixture.runner)
+    _install_manager(monkeypatch, fixture.runner, fail_start=True)
+    fixture.make_base_public()
+    if custody_only:
+        (fixture.mount / "a.txt").write_text("orphan\\n")
+        fixture.commit("orphan")
+        fixture.sl("goto", fixture.base)
+    else:
+        (fixture.mount / "notes.txt").write_text("work\\n")
+    proof = _salvage_direct(fixture)
+    shutil.rmtree(fixture.mount)
+    fixture.runner.gone = True
+    fixture.runner.daemon_down = True
+    return fixture, proof.archive_dir
+
+
+def test_a_gone_checkout_leaves_on_its_verified_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    for name, custody_only in (("files", False), ("custody", True)):
+        fixture, archive = _gone_with_receipt(
+            tmp_path / name, monkeypatch, custody_only=custody_only
+        )
+        if custody_only:
+            # Custody-only is the claim, so the receipt has to say
+            # so: a classification regression that salvaged a file
+            # or a draft instead would otherwise pass this case
+            # while proving nothing about the receipt-only shape.
+            receipt = cast(
+                "dict[str, object]",
+                json.loads((archive / "receipt.json").read_text()),
+            )
+            assert _rows(receipt, "files") == []
+            assert _rows(receipt, "drafts") == []
+            assert receipt["bundle"] is None
+            assert receipt["working_copy_patch"] is None
+            assert receipt["source_revision"] == receipt["recorded_head"]
+            assert _custody(receipt), receipt
+        args = fixture.remove_args("--coordinator-authorized")
+        assert args.handler(args) == 0, name  # type: ignore[attr-defined]
+        assert not fixture.slot_path.exists(), name
+        validation = _archived_validation(fixture)
+        assert any(str(archive) in line for line in validation), name
+        assert any(
+            "couldn't be re-enumerated" in line for line in validation
+        ), name
+
+
+def test_an_unmounted_checkout_leaves_on_its_receipt_when_restart_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path, handoff=False)
+    _install_runner(monkeypatch, fixture.runner)
+    _install_manager(monkeypatch, fixture.runner, fail_start=True)
+    fixture.make_base_public()
+    (fixture.mount / "notes.txt").write_text("work\\n")
+    proof = _salvage_direct(fixture)
+    fixture.runner.daemon_down = True
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    assert not fixture.slot_path.exists()
+    assert any(
+        str(proof.archive_dir) in line for line in _archived_validation(fixture)
+    )
+
+
+def test_a_gone_checkout_without_a_receipt_refuses_honestly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    _install_manager(monkeypatch, fixture.runner, fail_start=True)
+    fixture.make_base_public()
+    shutil.rmtree(fixture.mount)
+    fixture.runner.gone = True
+    fixture.runner.daemon_down = True
+
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(
+        wrkslots_cli.Refusal, match="gone.*no verified Eden salvage receipt"
+    ):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert wrkslots_cli._outstanding_journals(fixture.config) == []
+    assert fixture.slot_path.is_dir()
+
+
+def test_a_receipt_for_another_life_or_a_damaged_one_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture, archive = _gone_with_receipt(tmp_path / "mismatch", monkeypatch)
+    receipt_path = archive / "receipt.json"
+    intact = receipt_path.read_text()
+    for key, value in (
+        ("machine", "node-b"),
+        ("mount", "/somewhere/else"),
+        ("basis", "operator-word"),
+        ("coordinator_authorized", False),
+        ("recorded_at", "2026-11-15T00:00:30Z"),
+    ):
+        receipt = json.loads(intact)
+        receipt[key] = value
+        receipt_path.write_text(json.dumps(receipt))
+        args = fixture.remove_args("--coordinator-authorized")
+        with pytest.raises(wrkslots_cli.Refusal, match="doesn't bind"):
+            args.handler(args)  # type: ignore[attr-defined]
+        assert fixture.slot_path.is_dir(), key
+        assert wrkslots_cli._outstanding_journals(fixture.config) == [], key
+    receipt_path.write_text(intact)
+    # A row whose head moved after salvage isn't the row the receipt judged.
+    moved = dataclasses.replace(
+        fixture.record,
+        checkouts=(dataclasses.replace(fixture.record.checkouts[0], head="c" * 40),),
+    )
+    state = wrkslots_cli._load_active(fixture.config)
+    wrkslots_cli._write_active_state(
+        fixture.config, wrkslots_cli._replace_record(state, moved),
+        action="slot-created", slot="eden-a", evidence={},
+    )
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="doesn't bind.*head"):
+        args.handler(args)  # type: ignore[attr-defined]
+
+    fixture, archive = _gone_with_receipt(tmp_path / "damaged", monkeypatch)
+    (archive / "files" / "notes.txt").write_text("tampered\\n")
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="verification failed"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert fixture.slot_path.is_dir()
+    assert wrkslots_cli._outstanding_journals(fixture.config) == []
+
+
+def test_a_fresh_receipt_is_the_newest_across_roots_or_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No older archive stands in for a newer state (#3382 review).
+
+    Recovery's finder searches roots in order and skips a receipt
+    that won't load, because a journal pins its record and its
+    enumerated routes can salvage again. A fresh removal has
+    neither, so both habits substituted an older archive for the
+    state the removal was standing on. These are real archives
+    verified in full; only their recorded times move, since two
+    salvages in one test can land in the same second.
+    """
+
+    fixture = _Fixture(tmp_path, handoff=False)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "notes.txt").write_text("old work\\n")
+    old = _salvage_direct(fixture).archive_dir
+    (fixture.mount / "notes.txt").write_text("newer work\\n")
+    newer = _salvage_direct(fixture).archive_dir
+    assert old != newer
+
+    def rewrite(archive: Path, **changes: object) -> None:
+        path = archive / "receipt.json"
+        receipt = json.loads(path.read_text())
+        for key, value in changes.items():
+            if value is None:
+                receipt.pop(key, None)
+            else:
+                receipt[key] = value
+        path.write_text(json.dumps(receipt))
+
+    rewrite(old, recorded_at="2026-11-16T00:00:00Z")
+    rewrite(newer, recorded_at="2026-11-17T00:00:00Z")
+    explicit = tmp_path / "explicit"
+    parent = wrkslots_cli._eden_archive_parent(
+        fixture.config, fixture.record, explicit
+    )
+    parent.mkdir(parents=True)
+    explicit_old = parent / old.name
+    shutil.copytree(old, explicit_old)
+    shutil.rmtree(old)
+
+    def fresh() -> wrkslots_cli._EdenSalvageProof | None:
+        return wrkslots_cli._eden_verified_receipt_proof(
+            fixture.config, fixture.record, fixture.record.checkouts[0],
+            explicit,
+        )
+
+    # The explicit root holds only the old receipt, and it doesn't
+    # win for being searched first.
+    proof = fresh()
+    assert proof is not None and proof.archive_dir == newer
+    assert (newer / "files" / "notes.txt").read_text() == "newer work\\n"
+    intact = (newer / "receipt.json").read_text()
+
+    # A finalized archive whose receipt won't load refuses by name.
+    # Recovery's finder still skips it beside the genuine archive,
+    # which is the repair-friendly half this change leaves alone.
+    damaged = newer.parent / "main-eden-damaged"
+    damaged.mkdir()
+    (damaged / "receipt.json").write_text("{truncated")
+    with pytest.raises(wrkslots_cli.Refusal, match="won't load") as raised:
+        fresh()
+    assert str(damaged) in str(raised.value)
+    assert "no older archive may substitute" in str(raised.value)
+    recovered = wrkslots_cli._find_eden_salvage_proof(
+        fixture.config, fixture.record, fixture.record.checkouts[0],
+        (wrkslots_cli._default_salvage_archive_root(fixture.config),),
+    )
+    assert recovered is not None and recovered.archive_dir == newer
+    shutil.rmtree(damaged)
+    intact = (newer / "receipt.json").read_text()
+
+    # Damage selection can't order or attribute refuses the same
+    # way, and so does a newest receipt naming another generation:
+    # filtering it out would have handed the removal the old one.
+    # An empty or unknown checkout name is the same misplacement in
+    # the one field selection does filter on, so it refuses by name
+    # rather than skipping as a sibling's and letting the old
+    # archive win; the writer only archives the row's own checkouts.
+    for changes, wording in (
+        ({"recorded_at": "not-a-time"}, "no readable recorded_at"),
+        ({"checkout": None}, "doesn't name its checkout"),
+        ({"checkout": ""}, r"doesn't hold \(''\)"),
+        ({"checkout": "zzz-unknown"}, r"doesn't hold \('zzz-unknown'\)"),
+        ({"generation": 2}, "doesn't bind.*generation"),
+    ):
+        rewrite(newer, **changes)
+        with pytest.raises(wrkslots_cli.Refusal, match=wording) as raised:
+            fresh()
+        if "doesn't hold" in wording:
+            assert str(newer) in str(raised.value)
+            assert "no older archive may substitute" in str(raised.value)
+        (newer / "receipt.json").write_text(intact)
+
+    # A known sibling's archive really isn't this checkout's, even
+    # when it's the newest thing standing there, so judging the name
+    # doesn't turn a genuine sibling into a refusal.
+    sibling_archive = newer.parent / "sibling-eden-newest"
+    shutil.copytree(newer, sibling_archive)
+    rewrite(
+        sibling_archive, checkout="sibling",
+        recorded_at="2026-11-18T00:00:00Z",
+    )
+    record = dataclasses.replace(
+        fixture.record,
+        checkouts=fixture.record.checkouts + (
+            dataclasses.replace(
+                fixture.record.checkouts[0], name="sibling",
+                path=fixture.record.checkouts[0].path + "-sibling",
+            ),
+        ),
+    )
+    proof = wrkslots_cli._eden_verified_receipt_proof(
+        fixture.config, record, record.checkouts[0], explicit,
+    )
+    assert proof is not None and proof.archive_dir == newer
+    shutil.rmtree(sibling_archive)
+
+    # Second precision makes differing receipts at the newest time
+    # ambiguous, so the removal won't guess which state came last.
+    rewrite(explicit_old, recorded_at="2026-11-17T00:00:00Z")
+    with pytest.raises(
+        wrkslots_cli.Refusal, match="receipts differ.*won't pick one"
+    ):
+        fresh()
+    rewrite(explicit_old, recorded_at="2026-11-16T00:00:00Z")
+    proof = fresh()
+    assert proof is not None and proof.archive_dir == newer
+
+    # One digest doesn't settle it either, because custody sits
+    # outside the digest: a same-second copy preserving other
+    # custody refuses, while an exact copy of the receipt is one
+    # state in either root.
+    copy = explicit_old.parent / "main-eden-copy"
+    shutil.copytree(newer, copy)
+    receipt = json.loads((copy / "receipt.json").read_text())
+    receipt["unjudged_custody"]["candidates"] = [{
+        "node": "e" * 40, "author": "x", "date": 1, "subject": "s",
+    }]
+    (copy / "receipt.json").write_text(json.dumps(receipt))
+    assert receipt["digest"] == json.loads(intact)["digest"]
+    with pytest.raises(
+        wrkslots_cli.Refusal, match="receipts differ.*won't pick one"
+    ):
+        fresh()
+    # Exact copies whose stored verification is stale stay one
+    # state on the rerun, too. Verifying the winner rewrites its
+    # verification and result, so counting that bookkeeping would
+    # make the second attempt refuse an ambiguity the first one
+    # created; the receipts really do differ on disk by then.
+    stale = json.loads(intact)
+    stale["verification"] = {"files": "verified", "detail": "older level"}
+    stale["result"] = "verified-downgraded"
+    for archive in (newer, copy):
+        (archive / "receipt.json").write_text(json.dumps(stale))
+    proof = fresh()
+    assert proof is not None and proof.archive_dir in {newer, copy}
+    assert (newer / "receipt.json").read_text() != (
+        copy / "receipt.json"
+    ).read_text()
+    proof = fresh()
+    assert proof is not None and proof.archive_dir in {newer, copy}
+    # Custody still refuses beside that rewritten winner.
+    receipt = json.loads((copy / "receipt.json").read_text())
+    receipt["unjudged_custody"]["candidates"] = [{
+        "node": "e" * 40, "author": "x", "date": 1, "subject": "s",
+    }]
+    (copy / "receipt.json").write_text(json.dumps(receipt))
+    with pytest.raises(
+        wrkslots_cli.Refusal, match="receipts differ.*won't pick one"
+    ):
+        fresh()
+    shutil.rmtree(copy)
+    (newer / "receipt.json").write_text(intact)
+
+    # Both stamps truncate to seconds, so a receipt written within
+    # a second of expiry lands exactly on heartbeat plus
+    # time-to-live and counts; one second earlier doesn't.
+    rewrite(explicit_old, recorded_at="2026-11-15T00:00:30Z")
+    rewrite(newer, recorded_at="2026-11-15T00:01:00Z")
+    proof = fresh()
+    assert proof is not None and proof.archive_dir == newer
+    rewrite(newer, recorded_at="2026-11-15T00:00:59Z")
+    with pytest.raises(wrkslots_cli.Refusal, match="falls before"):
+        fresh()

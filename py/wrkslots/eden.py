@@ -188,17 +188,35 @@ def parse_mount_list(stdout: str) -> tuple[str, ...]:
     )
 
 
+@dataclass(frozen=True)
+class ListedCheckout:
+    """One managed checkout as its daemon listed it (#3382 eden-dead-rows).
+
+    ``not_mounted`` keeps the `` (not mounted)`` reading the census
+    used to strip, because it's the only unmounted evidence a census
+    holds without another call. ``ambiguous`` marks a mount two state
+    dirs claim, or one listing in both forms: conflicting claims
+    count, whatever either claim says alone.
+    """
+
+    mount: str
+    state_dir: str
+    not_mounted: bool = False
+    ambiguous: bool = False
+
+
 def checkouts_by_state_dir(
     runner: Runner, config_dirs: Sequence[str]
-) -> tuple[tuple[str, str], ...]:
+) -> tuple[ListedCheckout, ...]:
     """Every Eden mount of the managed state dirs, with the dir that lists it.
 
     Deduplicated by mount path; the first state dir that lists a mount
-    owns it. Fail-closed: a state dir whose daemon cannot be queried
-    raises, so an uncertain count never reads as room under the cap.
-    Only wrkslots-managed state dirs may be queried (#2313): an
-    unmanaged dir raises before any eden call, so the user's default
-    instance is never invoked; callers filter with
+    owns it, and a conflicting claim marks it ambiguous rather than
+    hiding behind the first. Fail-closed: a state dir whose daemon
+    cannot be queried raises, so an uncertain count never reads as
+    room under the cap. Only wrkslots-managed state dirs may be
+    queried (#2313): an unmanaged dir raises before any eden call, so
+    the user's default instance is never invoked; callers filter with
     :func:`split_managed_config_dirs` first.
     """
 
@@ -208,8 +226,8 @@ def checkouts_by_state_dir(
             "refusing to query Eden state dirs wrkslots does not manage: "
             + ", ".join(unmanaged)
         )
-    pairs: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    listed_by_mount: dict[str, ListedCheckout] = {}
+    order: list[str] = []
     for config_dir in managed:
         rc, stdout, stderr = runner(
             ["eden", "--config-dir", config_dir, "list"]
@@ -220,13 +238,26 @@ def checkouts_by_state_dir(
                 f"{stderr.strip() or stdout.strip() or 'eden list failed'}"
             )
         for listed in parse_mount_list(stdout):
-            # A configured but unmounted checkout still counts, under
-            # its own path rather than the rendered suffix.
+            # A configured but unmounted checkout stands under its own
+            # path rather than the rendered suffix, with the suffix
+            # kept as evidence (#3382).
             mount = listed.removesuffix(" (not mounted)")
-            if mount not in seen:
-                seen.add(mount)
-                pairs.append((mount, config_dir))
-    return tuple(pairs)
+            candidate = ListedCheckout(
+                mount=mount,
+                state_dir=config_dir,
+                not_mounted=listed != mount,
+            )
+            previous = listed_by_mount.get(mount)
+            if previous is None:
+                listed_by_mount[mount] = candidate
+                order.append(mount)
+            elif previous != candidate:
+                listed_by_mount[mount] = ListedCheckout(
+                    mount=mount,
+                    state_dir=previous.state_dir,
+                    ambiguous=True,
+                )
+    return tuple(listed_by_mount[mount] for mount in order)
 
 
 def not_mounted_mounts(stdout: str) -> tuple[str, ...]:
@@ -252,7 +283,7 @@ def count_checkouts(runner: Runner, config_dirs: Sequence[str]) -> tuple[str, ..
     Fail-closed and managed-only like :func:`checkouts_by_state_dir`.
     """
 
-    return tuple(mount for mount, _state in checkouts_by_state_dir(runner, config_dirs))
+    return tuple(item.mount for item in checkouts_by_state_dir(runner, config_dirs))
 
 
 @dataclass(frozen=True)
@@ -268,11 +299,21 @@ class HostMount:
 
 @dataclass(frozen=True)
 class CensusCheckout:
-    """One checkout the host cap census found, in either source."""
+    """One checkout the host cap census found, in either source.
+
+    The last three fields carry the evidence a proved-dead exclusion
+    judges (#3382 eden-dead-rows): how the slot's own daemon listed
+    the checkout, and whether the host table holds its exact point
+    in any filesystem. They default to the counted reading, so a
+    checkout built without that evidence counts.
+    """
 
     mount: str
     aliases: tuple[str, ...] = ()
     state_dir: str | None = None
+    listed_not_mounted: bool = False
+    listing_ambiguous: bool = False
+    in_host_table: bool = False
 
 
 def mounted_eden_aliases(
@@ -317,7 +358,7 @@ def mounted_eden_aliases(
     return tuple(tuple(groups[key]) for key in order)
 
 
-def _managed_mount_spelling(mount: str) -> str:
+def managed_mount_spelling(mount: str) -> str:
     """A managed mount under the spelling the host table uses for it.
 
     The kernel names a mount by its real path, while a slot daemon
@@ -339,7 +380,7 @@ def _managed_mount_spelling(mount: str) -> str:
 
 
 def census_checkouts(
-    rows: Sequence[HostMount], managed: Sequence[tuple[str, str]]
+    rows: Sequence[HostMount], managed: Sequence[ListedCheckout]
 ) -> tuple[CensusCheckout, ...]:
     """Every checkout on the host: mounted ones plus managed ones.
 
@@ -354,33 +395,45 @@ def census_checkouts(
     unmounted, and one mounted over NFS, whose table row carries no
     Eden marker. Seeing either would mean reading that instance's
     files or guessing at another tool's NFS mount.
+
+    ``in_host_table`` asks every row, not only the Eden-marked ones
+    (#3382): a managed NFS checkout arrives through its daemon
+    whether it's mounted or not, so the alias groups alone couldn't
+    tell a mounted one from a dead one.
     """
 
+    table_points = {os.path.normpath(row.mount_point) for row in rows}
     checkouts = [
         CensusCheckout(mount=min(aliases, key=lambda p: (len(p), p)),
-                       aliases=aliases)
+                       aliases=aliases, in_host_table=True)
         for aliases in mounted_eden_aliases(rows)
     ]
-    for mount, state_dir in managed:
-        point = _managed_mount_spelling(mount)
+    for listed in managed:
+        point = managed_mount_spelling(listed.mount)
         for index, checkout in enumerate(checkouts):
             if checkout.state_dir is None and point in checkout.aliases:
                 checkouts[index] = CensusCheckout(
                     mount=point, aliases=checkout.aliases,
-                    state_dir=state_dir,
+                    state_dir=listed.state_dir,
+                    listed_not_mounted=listed.not_mounted,
+                    listing_ambiguous=listed.ambiguous,
+                    in_host_table=True,
                 )
                 break
         else:
             checkouts.append(
                 CensusCheckout(mount=point, aliases=(point,),
-                               state_dir=state_dir)
+                               state_dir=listed.state_dir,
+                               listed_not_mounted=listed.not_mounted,
+                               listing_ambiguous=listed.ambiguous,
+                               in_host_table=point in table_points)
             )
     return tuple(checkouts)
 
 
-def partition_census(
+def partition_census_checkouts(
     checkouts: Sequence[CensusCheckout], image_roots: Sequence[str]
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> tuple[tuple[CensusCheckout, ...], tuple[CensusCheckout, ...]]:
     """Split census checkouts into (outer, in-image) (#1566).
 
     A checkout's storage decides: a managed state dir inside an
@@ -404,8 +457,8 @@ def partition_census(
         for root in image_roots
         for spelling in {os.path.normpath(root), os.path.realpath(root)}
     )
-    outer: list[str] = []
-    in_image: list[str] = []
+    outer: list[CensusCheckout] = []
+    in_image: list[CensusCheckout] = []
     for checkout in checkouts:
         state = checkout.state_dir
         by_state = state is not None and any(
@@ -417,26 +470,47 @@ def partition_census(
         by_path = bool(roots) and all(
             any(is_inside(alias, root) for root in roots) for alias in aliases
         )
-        (in_image if by_state or by_path else outer).append(checkout.mount)
+        (in_image if by_state or by_path else outer).append(checkout)
     return tuple(outer), tuple(in_image)
+
+
+def partition_census(
+    checkouts: Sequence[CensusCheckout], image_roots: Sequence[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The mounts of :func:`partition_census_checkouts`, in census order."""
+
+    outer, in_image = partition_census_checkouts(checkouts, image_roots)
+    return (
+        tuple(item.mount for item in outer),
+        tuple(item.mount for item in in_image),
+    )
 
 
 def assert_under_cap(
     mounts: Sequence[str],
     cap: int = HOST_CAP,
     in_image: Sequence[str] = (),
+    excluded_dead: Sequence[str] = (),
 ) -> None:
     """Refuse when the host already holds ``cap`` OUTER checkouts.
 
-    ``mounts`` is the measured outer list, unmanaged clones included;
+    ``mounts`` is the counted outer list, unmanaged clones included;
     ``in_image`` mounts never count against the cap and are named in
-    the refusal so flooding cannot hide behind them (#1566).
+    the refusal so flooding cannot hide behind them (#1566), and the
+    proved-dead checkouts the census excluded are named the same way
+    (#3382), so an operator can see what the count left out and which
+    rows still want removing.
     """
 
     if len(mounts) >= cap:
         extra = (
             f"; in-image not counted: {len(in_image)}: " + ", ".join(in_image)
             if in_image
+            else ""
+        ) + (
+            f"; proved-dead not counted: {len(excluded_dead)}: "
+            + ", ".join(excluded_dead)
+            if excluded_dead
             else ""
         )
         raise EdenError(
@@ -1284,6 +1358,33 @@ def _socket_path(
     return path
 
 
+def daemon_socket_dead(
+    runner: Runner,
+    config_dir: str,
+    mount: str,
+    *,
+    connect: Callable[[str, float], bool] | None = None,
+    deadline: float | None = None,
+) -> bool:
+    """Whether this slot's daemon socket is proved dead (#3382).
+
+    Only a refused or missing socket proves it, exactly as
+    :func:`socket_connect` judges. Anything unqueryable -- no socket
+    path, a path outside the slot's own config dir, a timeout, a
+    permission error -- answers False, because the census that asks
+    this counts what it couldn't prove rather than failing whole.
+    """
+
+    connect_fn = socket_connect if connect is None else connect
+    try:
+        path = _socket_path(runner, config_dir, mount, deadline)
+        return not connect_fn(
+            path, _clipped_timeout(deadline, SOCKET_TIMEOUT_SECONDS, mount)
+        )
+    except (EdenError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _host_mount_ok(
     manager_runner: Runner | None,
     mount: str,
@@ -1387,6 +1488,7 @@ def restart_slot_daemon(
     hand_units: Sequence[str] = (),
     probe_slice: str | None = None,
     deadline: float | None = None,
+    before_start: Callable[[], None] | None = None,
 ) -> str:
     """Restart one slot's Eden daemon when it is dead (#1977, #2758).
 
@@ -1408,8 +1510,15 @@ def restart_slot_daemon(
     matter which shell ran the verb; a hand-made unit already
     serving this state dir, an active unit whose daemon does not
     answer, a missing template unit, or an unreachable manager each
-    refuse this slot. A dry run never contacts the manager. No
-    checkout is created, so the host cap is untouched. Unqueryable
+    refuse this slot. ``before_start`` runs once the probe has proved
+    the daemon down and before either a dry-run verdict or a start
+    (#3382), so the caller can re-decide the host cap for a checkout
+    the census had stopped counting; what it raises refuses this
+    slot. A healthy or unqueryable daemon never reaches it, which is
+    what keeps an ordinary restart from paying for a census. A dry
+    run starts nothing and probes no mount through the manager,
+    though a cap census in a coordinator box reads the host table
+    through it. Unqueryable
     answers refuse rather than start blindly, and every call is
     bounded so a timeout refuses this slot alone. When ``deadline``
     (a ``time.monotonic`` instant) is given, every subprocess and
@@ -1480,6 +1589,8 @@ def restart_slot_daemon(
 
     if probe():
         return "already-healthy"
+    if before_start is not None:
+        before_start()
     if dry_run:
         return "would-restart"
     if manager_runner is None:
