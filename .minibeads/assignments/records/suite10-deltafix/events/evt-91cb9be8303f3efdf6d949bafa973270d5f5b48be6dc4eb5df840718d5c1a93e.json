@@ -1,0 +1,37 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-91cb9be8303f3efdf6d949bafa973270d5f5b48be6dc4eb5df840718d5c1a93e",
+  "op_id": "op-deltafix-claim",
+  "op_fingerprint": "8fda6f44b01bc5e865e9428c1259d67f8b981bced119577a680c8c8712ea34e5",
+  "assignment_id": "suite10-deltafix",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 50,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-deltafix-worker",
+    "agent_generation_digest": "sha256:deltafix-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:34:09.093734439Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "claimed",
+    "payload": {
+      "claim": {
+        "schema": "mb-assignment-claim/1",
+        "assignment_id": "suite10-deltafix",
+        "holder": {
+          "registry": "dev-agent-utils",
+          "lane": "suite10-deltafix-worker",
+          "agent_generation_digest": "sha256:deltafix-worker-20261223"
+        },
+        "generation": 1,
+        "claimed_at": "2026-12-23T18:34:09.093734439Z",
+        "until": "2026-12-23T22:34:09.093734439Z",
+        "op_id": "op-deltafix-claim"
+      },
+      "to_state": "working"
+    }
+  },
+  "hash": "af4f8285751061ffbcf60efa2ad4a542748945e84bbd1801eade83deff71e942"
+}

@@ -1,0 +1,42 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-f0d0e967620c3b745badad7b5cf6eb241e0799a44dd6a214fd905b4d4292bb0c",
+  "op_id": "op-colddelta-ev-human",
+  "op_fingerprint": "095b10fbb098808c20b53f09aa4b6036c2d2a303478b5356f156507e65e72309",
+  "assignment_id": "suite10-colddelta",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 40,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-colddelta-worker",
+    "agent_generation_digest": "sha256:colddelta-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:26:40.644599429Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-c05e3a1f894b",
+        "kind": "validation",
+        "reference": "assignments/scratch/colddelta-scratch/human-now.txt",
+        "text": "Human issues 2985 files hash 6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500 verified before and after probes, byte-identical to human-issues-before.txt."
+      }
+    }
+  },
+  "hash": "1e95e8be1ce857e68aa70247cf4a4dadda73624744181479201c8128df7adc23",
+  "mb_redactions": [
+    {
+      "agent_generation_digest": "sha256:suite10-coord-20261223",
+      "at": "2026-12-23T19:58:07.109843767+00:00",
+      "fields": [
+        "evidence.reference"
+      ],
+      "lane": "mu-suite10",
+      "op_id": "op-redact-round3",
+      "registry": "dev-agent-utils",
+      "unpublished": "asserted-by-coordinator"
+    }
+  ]
+}

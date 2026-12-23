@@ -1,0 +1,52 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-ff0ba9945ea1cf0e69cb4fa30ba1fc415a735fe0dc4370ce4dc9b8ce6ceeab65",
+  "op_id": "op-deltafix-create",
+  "op_fingerprint": "717c143432ea7f24f1acdb2cea82542d4969f7876f20e084a21278f63afb9238",
+  "assignment_id": "suite10-deltafix",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 46,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T18:33:19.651198109Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Fix cold delta must-fixes including plan hang",
+        "parent": "suite10-round3",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "delta-fix"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "ext/minibeads/src",
+            "ext/minibeads/tests",
+            "ext/minibeads/Cargo.toml",
+            "validation/components.json"
+          ]
+        },
+        "allocations": [
+          "deltafix-scratch"
+        ],
+        "dependencies": [
+          "suite10-colddelta"
+        ]
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "dbce3ea08577ff605ac7e1c3032d8d6fe8fa0f34f50156169a4513fa577cc774"
+}

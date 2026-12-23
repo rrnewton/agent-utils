@@ -1,0 +1,97 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-c0ffaabee3aedb3831e782c853df97005fe9e00303dfe8a5f4750196f27fed35",
+  "op_id": "op-colddelta-finish",
+  "op_fingerprint": "e26a1051e5cab68f98cd16d6359f738febee38809d18e91fc4b67c92eb40b101",
+  "assignment_id": "suite10-colddelta",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 42,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-colddelta-worker",
+    "agent_generation_digest": "sha256:colddelta-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:26:43.373727070Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "cold-delta"
+        ],
+        "handoff_ref": "assignments/scratch/colddelta-scratch/handoff-colddelta.md",
+        "validation_refs": [
+          "assignments/scratch/colddelta-scratch/merge/probe.log",
+          "assignments/scratch/colddelta-scratch/unknown/probe_unknown.log",
+          "assignments/scratch/colddelta-scratch/build/probe-filter.log"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "Cold delta review: merge freeze escapes on offset claims, build bound checkable before building, 12 must-fix overall"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "not-applicable",
+          "detail": "no disk declaration on this assignment"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: assignments/scratch/colddelta-scratch/merge/probe.log, assignments/scratch/colddelta-scratch/unknown/probe_unknown.log, assignments/scratch/colddelta-scratch/build/probe-filter.log"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: assignments/scratch/colddelta-scratch/merge/probe.log, assignments/scratch/colddelta-scratch/unknown/probe_unknown.log, assignments/scratch/colddelta-scratch/build/probe-filter.log"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: assignments/scratch/colddelta-scratch/merge/probe.log, assignments/scratch/colddelta-scratch/unknown/probe_unknown.log, assignments/scratch/colddelta-scratch/build/probe-filter.log"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "53933bbdc597790300d5a70b81b01a4f9a259047da4b267ebfcbe4ab59a280c0",
+  "mb_redactions": [
+    {
+      "agent_generation_digest": "sha256:suite10-coord-20261223",
+      "at": "2026-12-23T19:58:07.109843767+00:00",
+      "fields": [
+        "request.handoff_ref",
+        "request.validation_refs[0]",
+        "request.validation_refs[1]",
+        "request.validation_refs[2]",
+        "guards[4].detail",
+        "guards[5].detail",
+        "guards[6].detail"
+      ],
+      "lane": "mu-suite10",
+      "op_id": "op-redact-round3",
+      "registry": "dev-agent-utils",
+      "unpublished": "asserted-by-coordinator"
+    }
+  ]
+}

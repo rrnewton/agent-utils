@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-ebabd2bd175724bf0da848838d42be1abfbd9db66e6de18fff1bf2649a478a8f",
+  "op_id": "op-capacity2-evidence",
+  "op_fingerprint": "63e687e46d247261231d1237f5ac504b889e6f402c6b85b0a7312e8b37fe9df7",
+  "assignment_id": "suite10-capacity2",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 84,
+  "causal_predecessors": [
+    "evt-3e309378307e26e51dc7aa18e05b77fb1abde1655aaf0cb727b0b0e0f569ce38"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-capacity2-worker",
+    "agent_generation_digest": "sha256:capacity2-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T19:29:14.298152696Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-3cf5aef45f81",
+        "kind": "dogfood",
+        "reference": ".minibeads/assignments/observations/",
+        "text": "Two live capacity samples plus one superseded stale sample (fixtures2 had finished between list and sample, which earned supersedes-by-pointer). Counters: capacity/handoffs/attention/ready-to-claim insufficient-data with denominators, duplicate-and-stale crossed at 2 refusals of 14 attempts. Coordinator minutes weren't measured by this observer and nothing crossed partitions, so neither entry was invented. Claim friction: the brief named generation 1, the door recorded stale-claim and the refused op stayed spent, the same trap the seam worker hit. Human hash 6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500 holds. Clap debug stack: the new verbs overflowed a test thread and the base was already past 2 MiB, so the CLI runs on a sized stack."
+      }
+    }
+  },
+  "hash": "ae3f14a962c4cb33f8b3dc6c1e39061ded26923a116d40eef0825bd6c38d2071"
+}

@@ -1,0 +1,52 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-875dd5a63b21c8e25c54d6918059f1eafac2414ae6f0be7780f0979803d512d7",
+  "op_id": "op-fixtures-create",
+  "op_fingerprint": "f77267d23a8f32852aec25d254da99adccd45b12916c3501c6aabcc7b332b785",
+  "assignment_id": "suite10-fixtures",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 63,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T18:57:39.271980393Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Old-record fixtures from real released binaries",
+        "parent": "suite10-round3",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "old-fixtures"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "scripts/agentctl_core_eval.py",
+            "py/tests/test_agentctl_core_eval.py",
+            "rs/agentctl/testdata"
+          ]
+        },
+        "allocations": [
+          "fixtures-scratch"
+        ],
+        "dependencies": [
+          "suite10-agentctl-seam"
+        ]
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "15f1c99099f2c9718ae424bbb5029677f7da2630caba8a84dfaf142f50eb53c4"
+}

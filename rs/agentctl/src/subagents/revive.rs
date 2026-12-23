@@ -27053,7 +27053,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // caller flag let a bare revive or a restore that finished
         // a replace teach it a second time under its old name.
     ) -> CustodyOutcome {
-        self.revive_with_mode_held(
+        let mut outcome = self.revive_with_mode_held(
             agent_name,
             dry_run,
             expected_token,
@@ -27066,7 +27066,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             own_restart,
             None,
             None,
-        )
+        );
+        // #3402: a stopped lane's record is right there in the
+        // archive, so "unknown agent" alone sends somebody looking
+        // for a command agentctl already knows. The flag stays
+        // explicit, because stop was deliberate and a bare revive
+        // in a loop shouldn't resurrect what an operator retired;
+        // naming it costs nothing. The hint stands here, around the
+        // forwarded call, so a severing replace (which calls the
+        // departure wrapper directly) keeps its own behaviour, and
+        // the custody the core captured is named on the hint exactly
+        // as it was on the error it replaces.
+        if matches!(outcome.result, Err(crate::agent::AgentError::UnknownAgent(_)))
+            && newest_archive(&self.registry.join("archive"), agent_name).is_some()
+        {
+            outcome.result = Err(name_retirement_in_error(
+                name_custody_in_error(
+                    fail(format!(
+                        "agent {agent_name:?} has no live record, but stop archived one: \
+                         run `agentctl revive {agent_name} --archived` to restore the newest \
+                         archived generation"
+                    )),
+                    &outcome.unrestored,
+                    &outcome.damage,
+                ),
+                &outcome.retired,
+            ));
+        }
+        outcome
     }
 
     /// [`Self::revive_with_mode`] with a lifecycle lock the caller

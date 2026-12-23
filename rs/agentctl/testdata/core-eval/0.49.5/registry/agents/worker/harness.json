@@ -1,0 +1,11 @@
+{
+  "identity": {
+    "boot_id": "00000000-0000-4000-8000-000000000001",
+    "executable_device": 101,
+    "executable_inode": 1000001,
+    "pid": 4100003,
+    "starttime_ticks": 100001,
+    "version": 1
+  },
+  "schema": "agentctl-headless-harness/v1"
+}

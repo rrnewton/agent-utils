@@ -1,0 +1,50 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-ec36e4c1fc4e43dc2f1c4ed3bd80245ee92847af54b42c1be684949730dd6cbd",
+  "op_id": "op-fixtures2-create",
+  "op_fingerprint": "cc282c22c8642f97cf5e8a252f6125f31b95ca69bcc0355ab39d25c632059f20",
+  "assignment_id": "suite10-fixtures2",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 71,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T19:14:36.054345652Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Old-record fixtures, fresh worker after host failure",
+        "parent": "suite10-round3",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "old-fixtures"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "scripts/agentctl_core_eval.py",
+            "py/tests/test_agentctl_core_eval.py",
+            "rs/agentctl/testdata"
+          ]
+        },
+        "allocations": [
+          "fixtures2-scratch"
+        ],
+        "dependencies": []
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "0b1a953d663bf5690266524033173958a5720c1f8a6db257db6a31abf9ea7d01"
+}
