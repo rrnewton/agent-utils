@@ -212,12 +212,18 @@ pub fn flags(row: &CachedMessage, done: &HashSet<String>, noise: &NoiseFilter) -
     set(FLAG_BOT, message.author_is_bot);
     set(
         FLAG_NOISE,
-        noise.is_noise_parts(
-            &message.id,
-            &message.author_id,
-            message.author_is_bot,
-            &message.content,
-        ),
+        noise.is_noise_parts(&crate::noise::Parts {
+            id: &message.id,
+            author_id: &message.author_id,
+            author_is_bot: message.author_is_bot,
+            thread_id: message.thread.as_ref().map(|thread| thread.id.as_str()),
+            transcript: message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.class.is_some()),
+            partial: row.content_partial,
+            content: &message.content,
+        }),
     );
     set(FLAG_BLANK, is_blank(&message.content));
     set(

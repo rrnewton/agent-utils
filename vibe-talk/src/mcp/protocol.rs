@@ -1258,11 +1258,19 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     // Dropped HERE and not in `ops::page`, which is also what the page draws the channel from and
     // shows a placeholder dimmed. The cursors are untouched: they point into the channel, and a
     // placeholder is as good a place to step back from as any other message.
-    let noise = page.messages.iter().filter(|m| m.noise).count();
-    page.messages.retain(|m| !m.noise);
+    let noise = page.messages.iter().filter(|m| m.placeholder()).count();
+    page.messages.retain(|m| !m.placeholder());
     // `#649 voice-agent-tools` item 7: each message says whether the user marked it read here, and
     // with unread_only the read ones are left out (the cursors still step through all of them).
-    let read = read_set(state, caller, &page.channel.id, &page.messages).await;
+    let mut read = read_set(state, caller, &page.channel.id, &page.messages).await;
+    // A bridge warning counts as read and stays as context (`#3401`): labelled read here,
+    // and left out only where unread_only asked for unread alone.
+    read.extend(
+        page.messages
+            .iter()
+            .filter(|m| m.bridge_warning)
+            .map(|m| m.id.clone()),
+    );
     let unread_only = arg_bool(args, "unread_only");
     let hidden = if unread_only {
         let before = page.messages.len();
@@ -3878,6 +3886,7 @@ mod tests {
             spoken_content: String::new(),
             content_html: String::new(),
             noise: false,
+            bridge_warning: false,
             labels: Vec::new(),
             plain_labels: Vec::new(),
             manual_labels: Vec::new(),
@@ -4083,6 +4092,7 @@ mod tool_cap_tests {
             spoken_content: String::new(),
             content_html: String::new(),
             noise: false,
+            bridge_warning: false,
             labels: Vec::new(),
             plain_labels: Vec::new(),
             manual_labels: Vec::new(),

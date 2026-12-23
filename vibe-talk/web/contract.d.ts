@@ -1952,6 +1952,14 @@ declare namespace VibeTalk {
      */
     author_is_bot: boolean;
     /**
+     * Whether [`Message::noise`] is true because this is one of the chat bridge's own
+     * warnings (`#3401 bridge-warnings-auto-read`), rather than a placeholder the owner's
+     * rules caught. The page spends the two alike; everything a model reads doesn't, since
+     * a warning is useful information labelled read and a placeholder is nothing. Decided
+     * on every serve with `noise`, never stored. Absent means false.
+     */
+    bridge_warning?: boolean;
+    /**
      * Channel the message was read from, in the provider-neutral application namespace.
      */
     channel_id: ChannelId;
@@ -2024,10 +2032,10 @@ declare namespace VibeTalk {
      */
     manual_labels?: string[];
     /**
-     * Whether this message counts as read already: the owner's noise rules
+     * Whether this message counts as read already on the page: the owner's noise rules
      * (`#196 auto-read-noise`), or the chat bridge's own warnings
-     * (`#3401 bridge-warnings-auto-read`). One flag either way, because every surface that
-     * spends it wants the same thing.
+     * (`#3401 bridge-warnings-auto-read`, which [`Message::bridge_warning`] tells apart,
+     * because a warning stays available to an agent as context where a placeholder doesn't).
      *
      * DECIDED BY THIS SERVER EVERY TIME the message is served, from its current text, by
      * [`crate::noise::NoiseFilter::mark`]; it is never stored and never trusted from whoever

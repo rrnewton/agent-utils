@@ -52,6 +52,7 @@ fn message(seq: i64, thread: Option<(&str, bool)>, noise: bool) -> Message {
         spoken_content: String::new(),
         content_html: String::new(),
         noise,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),

@@ -2542,6 +2542,10 @@
           "description": "Whether the chat provider flagged the author as a bot.",
           "type": "boolean"
         },
+        "bridge_warning": {
+          "description": "Whether [`Message::noise`] is true because this is one of the chat bridge's own\nwarnings (`#3401 bridge-warnings-auto-read`), rather than a placeholder the owner's\nrules caught. The page spends the two alike; everything a model reads doesn't, since\na warning is useful information labelled read and a placeholder is nothing. Decided\non every serve with `noise`, never stored. Absent means false.",
+          "type": "boolean"
+        },
         "channel_id": {
           "$ref": "#/$defs/ChannelId",
           "description": "Channel the message was read from, in the provider-neutral application namespace."
@@ -2591,7 +2595,7 @@
           "type": "array"
         },
         "noise": {
-          "description": "Whether this message counts as read already: the owner's noise rules\n(`#196 auto-read-noise`), or the chat bridge's own warnings\n(`#3401 bridge-warnings-auto-read`). One flag either way, because every surface that\nspends it wants the same thing.\n\nDECIDED BY THIS SERVER EVERY TIME the message is served, from its current text, by\n[`crate::noise::NoiseFilter::mark`]; it is never stored and never trusted from whoever\nsent the message. That is what lets an edited placeholder come back as unread, and a\nremoved rule un-hide everything it caught, without a single record having to change.\n\nThe page reads this flag rather than matching the text itself, so there is one predicate\nand it is the server's. Absent means `false`, which is also what an older server meant.",
+          "description": "Whether this message counts as read already on the page: the owner's noise rules\n(`#196 auto-read-noise`), or the chat bridge's own warnings\n(`#3401 bridge-warnings-auto-read`, which [`Message::bridge_warning`] tells apart,\nbecause a warning stays available to an agent as context where a placeholder doesn't).\n\nDECIDED BY THIS SERVER EVERY TIME the message is served, from its current text, by\n[`crate::noise::NoiseFilter::mark`]; it is never stored and never trusted from whoever\nsent the message. That is what lets an edited placeholder come back as unread, and a\nremoved rule un-hide everything it caught, without a single record having to change.\n\nThe page reads this flag rather than matching the text itself, so there is one predicate\nand it is the server's. Absent means `false`, which is also what an older server meant.",
           "type": "boolean"
         },
         "observed_ms": {

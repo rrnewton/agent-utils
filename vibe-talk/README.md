@@ -5621,8 +5621,9 @@ What DONE means here: the per-message mark behind Done/Undo on the page
 (`POST /api/v1/channels/{id}/dismiss` and `/restore`), this server's own record. It is per
 message, never per thread — a root and each reply are marked independently, a reply's mark held
 under its parent channel's id. The per-channel read mark is secondary: shown in the header,
-never used to tag a message. Messages the owner's noise rules call read are counted in the
-header and not listed. The route behind it, `GET /api/v1/channels/{id}/recap`, is read-scope:
+never used to tag a message. Placeholders the owner's
+noise rules call read are counted in the header and not listed, while a bridge warning is listed
+as DONE and stays its thread's root where it is one (`#3401`). The route behind it, `GET /api/v1/channels/{id}/recap`, is read-scope:
 the answering request writes nothing and reads no provider; a backfill-scoped
 caller may schedule one bounded fill walk. With no durable store configured it
 still answers, with every message UNREAD and no read mark.
@@ -8662,9 +8663,20 @@ even by **Clear the backlog**, which sweeps only the messages that wanted attent
 placeholder — so a placeholder later edited into the answer is unread again, and removing a rule
 brings back everything it caught.
 
+**The chat bridge's own warnings count as read too.** `#3401 bridge-warnings-auto-read`. The
+server holds a built-in library of the warning families the bridge posts, each judged as a whole
+message by its author and shape together: the owner's Settings choice first, then the channel
+provider's `coding_agent_user_ids`, and no guess at all on Slack. A real reply posted under a
+warning line, an approval request, a watcher alarm, a transcript trace entry and anybody quoting
+a warning all stay unread. On the page a warning is dimmed, folded with the read messages and
+skipped by autoplay in either direction, and *Not noise* brings one back. Everything an agent
+reads keeps it, though, labelled read, because a warning is useful information where a
+placeholder is nothing. A warning too long for one post splits, and only its first piece carries
+the tag, so a long cleared draft's later quoted chunks stay unread.
+
 What "read" means here, concretely: `/count`
-and `/digest` skip noise and say how many; the agent's `digest_channel`, `read_page` and
-`count_messages` leave it out and say so, and `find_message` never offers one as a match; read-aloud neither prepares it nor relays it into a
+and `/digest` skip placeholders and say how many; the agent's `digest_channel`, `read_page` and
+`count_messages` leave placeholders out and say so, and `find_message` never offers one as a match; read-aloud neither prepares it nor relays it into a
 call; and the page dims it, gives it no unread treatment, and hides it under *Hide read*. A tap on a
 placeholder still reads it aloud — an explicit request is not noise. `/inbox` holds only read marks
 and counts no messages, so it has nothing to skip.

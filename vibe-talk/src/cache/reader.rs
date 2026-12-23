@@ -927,7 +927,7 @@ pub(crate) fn thread_facts(
     };
     let marks = vec!["?"; thread_ids.len()].join(",");
     let sql = format!(
-        "SELECT thread_id, message_id, author, author_id, author_is_bot, created_ms, content
+        "SELECT thread_id, message_id, author, author_id, author_is_bot, created_ms, content, content_partial
          FROM message
          WHERE chan = ? AND thread_id IN ({marks}) AND is_root = 0
          ORDER BY thread_id, created_ms, numeric_id"
@@ -946,6 +946,7 @@ pub(crate) fn thread_facts(
                 author_is_bot: row.get(4)?,
                 created_ms: row.get(5)?,
                 content: row.get(6)?,
+                content_partial: row.get(7)?,
             },
         ))
     })?;

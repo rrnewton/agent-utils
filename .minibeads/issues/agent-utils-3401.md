@@ -57,6 +57,19 @@ and by the provider's own bot flag when nobody did. A warning quoted by a
 person, or posted by some other bot, is a substantive message and stays
 unread.
 
+Warnings aren't placeholders where a model reads them. The filter says
+which kind it caught, so the page spends the two alike while the digest,
+catch-up, recap, counts, `read_page` and `find_message` keep a warning
+labelled read — including as its thread's root. Trace entries stay out
+of the warning half entirely, since they're the agent's own transcript
+text with no label, and a push snippet is never judged whole. Converted
+Slack read-back joins a paragraph's lines and separates its blocks, so
+the patterns and fixtures carry that shape beside Discord's; the vendor
+markdown path rebuilds text outside this repository and stays
+unverified. A warning too long for one post splits, and only its first
+piece carries the tag, so a long cleared draft's later quoted chunks
+stay unread.
+
 Two limits are choices, recorded as choices. NOTICE and ERROR stay
 unread: an approval request wants an answer and a watcher alarm wants a
 person, so widening past WARNING isn't this issue's call to make. And a
