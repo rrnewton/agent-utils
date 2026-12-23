@@ -1,0 +1,31 @@
+{
+  "comment": "What the disposable route runs, pinned. Upgrading any line is a decision with its own evidence, not something that follows rs/farmd as it moves. Verified against the live route on 2026-12-21.",
+  "farmd": {
+    "version": "0.10.0",
+    "commit": "04eb8a210e04f1014eb768dc75ae593cea6673e5",
+    "wire": 2
+  },
+  "image": "localhost/rust-cargo-focused-v6@sha256:9b71a93c036751fab57d119e02d4ebd8ba2f7e074e63d8d16f728db154f8c948",
+  "toolchain": "cargo/rustc 1.97.1",
+  "vendor_manifest_sha256": "d07ac81017888d6dea13781ccd8f5a74ed1adf30d379e7c2b6d3fc2ac4b88b69",
+  "vendor_crates": 196,
+  "leg": {
+    "slots": 1,
+    "cpus": 16,
+    "memory_bytes": 32000000000,
+    "disk_bytes": 24000000000,
+    "pids": 2048,
+    "cpuset": true,
+    "network": "none",
+    "max_attempts": 1,
+    "timeout_secs": 3600,
+    "outputs": ["out/result.txt", "out/cargo.log"]
+  },
+  "worker": {
+    "slots": 1,
+    "cpus": 32,
+    "memory_bytes": 64000000000,
+    "disk_bytes": 60000000000,
+    "governed": false
+  }
+}
