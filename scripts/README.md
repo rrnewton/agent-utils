@@ -17,7 +17,7 @@ through the top-level `bin/` command surface while that family is still evolving
 | `check_rust_packages.py` | Package and inspect each Rust crate in isolation. |
 | `check_standalone.py` | Install one subset of the suite alone, with no other suite command, sibling package, or Herdr visible, and run its quickstart workflow end to end (`--list` names the subsets, `--json` carries the verdict, and a line that contradicts itself installs nothing). |
 | `check_site.py` | Check the public website under `site/`: pages parse, every relative and repository link resolves (including `#fragments` into Markdown headings), nothing loads from another origin, every published file is tracked by git, and asset sizes stay within their caps. `--stage DIR` copies the published files (all but `site/demos/` and `site/README.md`) for the Pages workflow. |
-| `dagrun_profile_chart.py` | Render deterministic, dependency-free SVG speedup and within-step parallelism charts from dagrun model/trace data. |
+| `dagrun_profile_chart.py` | Render deterministic, dependency-free SVG speedup and within-step parallelism charts from dagrun model/trace data. The SVG and its optional CSV land together or not at all, one file can't hold two roles, and `--json` names the outputs and the exact points behind them. |
 | `agent-log-archive/fetch_agent_logs.py` | Strict-typed, non-deleting local/SSH archive fetcher with manifests, metrics, and immutable receipts (`.sh` is its compatibility launcher). |
 | `headless-muse-drill.py` | A disposable live drill for headless Muse (#3091): one throwaway lane in its own registry with Herdr pointed away, echo, a busy-turn interrupt with an input queued behind it, receipts and doctor, then stop. Run it by hand, gate-free; it is not part of validation. |
 | `headless-slot-drill.py` | A disposable live drill for a headless lane's wrkslots slot (#3328): a throwaway project with two slots, one real Muse lane boxed to the first whose agent runs its own write probe, a unit restart, and a keep-slot stop. Run it by hand, gate-free; it is not part of validation. |
@@ -60,9 +60,15 @@ python3 scripts/dagrun_profile_chart.py timeline \
   --csv-out /tmp/dagrun-charts/build-timeline.csv
 ```
 
-The renderer validates the expected model or trace schema before selecting rows. It does not create
-missing output directories. The optional CSV is the exact compact series supplied to the SVG, which
-makes the chart reproducible and easy to inspect without an image viewer.
+The renderer validates the expected model or trace schema before selecting rows, and a later trace
+column can't repeat an earlier name and shadow it. It does not create missing output directories,
+it won't write through a symlink or over its own input, and the SVG and CSV are staged complete
+before either rename happens, so a failure leaves the pair as it was rather than describing two
+different runs, and an interrupt says what the outputs look like wherever it arrived, the
+rollback and the cleanup after a landed chart included. The optional CSV is the exact series
+supplied to the SVG, its floats in the shortest spelling that reads back as itself, which makes
+the chart reproducible and easy to inspect without an image viewer; `--json` prints those same
+points beside the files it wrote.
 
 Publication is ordinary git — `git pull --rebase origin main && git push origin
 main`. `main` is protected server-side by a GitHub ruleset (no deletion, no
