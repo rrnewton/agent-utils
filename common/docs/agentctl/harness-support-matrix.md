@@ -2168,7 +2168,9 @@ help):
    `agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME
    --retire-dead-native --expected-token=sha256:<12 hex>
    --expected-record-sha256=<64 hex> --keep-slot`. It re-proves Herdr
-   reports the agent gone (or the previous-boot proof), archives the
+   reports the agent gone, the previous-boot proof holds, or the pane
+   is proved missing in this boot with its recorded harness generation
+   proved dead and its session unheld, archives the
    pinned record bytes, and closes no pane; an unknown or mismatched
    agent still in the pane refuses identity.
 

@@ -5659,6 +5659,41 @@ class ManagedAgents:
             ))
         return ("applies", None)
 
+    def _current_boot_dead_native(
+        self, record: AgentRecord, named_pane: str,
+    ) -> tuple[str, str | None]:
+        """Current-boot stale-object proof, mirroring the Rust edition.
+
+        The recorded pane is proved missing and the recorded harness
+        generation is itself proved dead. A missing pane alone still
+        proves nothing, and neither does an absent, live or unjudgeable
+        identity; a name at a different live pane refuses, and an
+        unreadable census is unproven.
+        """
+        if not self._recorded_pane_proven_missing(record):
+            return ("not", None)
+        identity = ManagedAgents._liveness_identity(record)
+        checker = getattr(self.client, "process_liveness", None)
+        if identity is None or not callable(checker):
+            return ("not", None)
+        try:
+            if checker(identity) != "dead":
+                return ("not", None)
+        except Exception:
+            return ("not", None)
+        if named_pane == record.pane_id:
+            return ("applies", None)
+        try:
+            in_census = any(item.pane_id == named_pane for item in self.client.panes())
+        except Exception:
+            return ("not", None)
+        if in_census:
+            return ("refuse", (
+                f"the recorded Herdr agent name points at live pane {named_pane}, not the recorded pane {record.pane_id!r}; "
+                "refusing to retire or revive over it — remedy: stop that pane's agent first, or rename it, then retry"
+            ))
+        return ("applies", None)
+
     @staticmethod
     def _live_session_holder_refusal(record: AgentRecord) -> str | None:
         """Refusal when a live process holds the recorded session (#1944 F2)."""
@@ -5781,7 +5816,7 @@ class ManagedAgents:
                 raise AgentDeliveryError(refusal)
             return
         try:
-            self.client.agent_pane(record.name)
+            named_pane = self.client.agent_pane(record.name)
         except HerdrUnavailable as exc:
             if herdr_error_code(str(exc)) == "agent_not_found":
                 return
@@ -5795,6 +5830,18 @@ class ManagedAgents:
                     return
             except Exception:
                 pass
+        # The stale object outlives its pane in this boot too, and Herdr
+        # offers no deletion for it: the recorded generation's own death,
+        # with no live holder of its session, is the proof the refusal
+        # below used to ask the operator for without ever reading it.
+        override, message = self._current_boot_dead_native(record, named_pane)
+        if override == "refuse":
+            raise AgentDeliveryError(message or "the recorded Herdr agent name points at a live pane")
+        if override == "applies":
+            refusal = self._live_session_holder_refusal(record)
+            if refusal is not None:
+                raise AgentDeliveryError(refusal)
+            return
         if self._recorded_pane_missing(record) or self._recorded_pane_gone_entry(record):
             # This caller's exact command -- registry, the Herdr probed,
             # the digest already proved, and --keep-slot when asserted
@@ -5810,7 +5857,7 @@ class ManagedAgents:
                                     f"--expected-token={token_marker(record.token)}"])
                       + "`")
             raise _with_recovery(AgentDeliveryError(
-                f"the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then {retry}{revive} once its process is gone"
+                f"the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death on its own (the recorded harness generation is not proved dead) — remedy: stop the recorded harness process first, then {retry}{revive}; this command re-checks that generation itself"
             ), RecoveryAction("retire-dead-native", name=record.name,
                               token=record.token, record_sha256=record_sha256,
                               keep_slot=keep_slot))
@@ -7880,9 +7927,10 @@ class ManagedAgents:
             "expected_token": marker,
             "expected_record_sha256": digest,
             "command": command,
-            "note": ("succeeds only when Herdr reports the agent gone or the "
-                     "previous-boot proof holds; it archives the record and "
-                     "closes no pane"),
+            "note": ("succeeds only when Herdr reports the agent gone, the "
+                     "previous-boot proof holds, or the recorded pane is proved "
+                     "missing with its harness generation proved dead and its "
+                     "session unheld; it archives the record and closes no pane"),
         }
 
     def _pending_expiry(self) -> float:

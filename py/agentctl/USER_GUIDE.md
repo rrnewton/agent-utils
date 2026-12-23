@@ -6053,10 +6053,12 @@ agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME --retire-dead-native \
   --expected-token=sha256:<12 hex> --expected-record-sha256=<64 hex> --keep-slot
 ```
 
-Case 3 succeeds only when Herdr reports the agent gone or the
-previous-boot proof holds; it archives the pinned record bytes and
-closes no pane. Any record rewrite after the status invalidates the
-digest, so rerun `status` rather than editing the command. An unknown or
+Case 3 succeeds only when Herdr reports the agent gone, the
+previous-boot proof holds, or this boot's stale object names a pane
+proved missing whose recorded harness generation is proved dead with
+its session unheld; it archives the pinned record bytes and closes
+no pane. A missing pane on its own still proves nothing. Any record
+rewrite after the status invalidates the digest, so rerun `status` rather than editing the command. An unknown or
 mismatched agent still present in the pane refuses identity as before:
 no flag closes a pane agentctl cannot prove it owns.
 
@@ -6068,10 +6070,11 @@ coordinator handover made first stays on the new coordinator. It needs
 no hand edit and no weaker proof: case 2 recovers the exact pane at its
 proved idle shell with the token, and case 3 archives the pinned bytes
 only when Herdr reports the agent gone, the previous-boot proof holds,
-or a custom pane is proved a plain shell. The same forms apply without
-`--keep-slot` when no slot is held. A live or unproved agent, a missing
-pane in the current boot with a stale Herdr object included, refuses
-both dead paths and changes nothing.
+the current-boot dead-generation proof above holds, or a custom pane
+is proved a plain shell. The same forms apply without `--keep-slot`
+when no slot is held. A live or unproved agent refuses both dead paths
+and changes nothing; a missing pane in the current boot does too,
+unless its recorded generation is proved dead as above.
 
 `--keep-slot` bypasses only the slot judgement. Every agentctl guard
 still applies: record generation, pending move, coordinator handover,

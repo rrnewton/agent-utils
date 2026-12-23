@@ -7,6 +7,23 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.6] - 2026-12-22
+
+### Fixed
+
+- Dead-native retirement reads the harness death its own remedy used
+  to ask the operator for, in both editions (#1944
+  agentctl-revive-missing-pane-dead-proof). Herdr's stale agent object
+  outlives its pane in this boot too and nothing deletes it, so a
+  record whose pane was proved missing refused forever however dead
+  its harness was. The pane must still be proved missing rather than
+  merely absent from one census, the recorded generation must be
+  valid and proved dead, no live process may hold its session, and
+  the name must not point at a different live pane. A missing pane on
+  its own, a live generation and an unjudgeable identity all keep
+  refusing, and no pane closes. Assembly will renumber this beside
+  the lanes that already spent 0.49.6 in position.
+
 ## [0.49.5] - 2026-12-21
 
 ### Fixed
