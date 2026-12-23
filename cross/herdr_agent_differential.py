@@ -1102,6 +1102,10 @@ def with_case_systemctl(environment: dict[str, str], root: Path) -> dict[str, st
     construction and only a case can put one back.
     """
     environment.setdefault("AGENTCTL_SYSTEMCTL", str(root / "fake-systemctl"))
+    # The automatic tab timer is Rust-only and would act on the fake
+    # manager, so the harness owns its off-switch the way it owns
+    # the manager itself, however the differential was invoked.
+    environment["AGENTCTL_TABS_DEFAULT_TIMER"] = "0"
     environment.setdefault("XDG_STATE_HOME", str(root / "xdg-state"))
     return environment
 

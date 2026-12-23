@@ -5775,6 +5775,117 @@ fn tabs_health_path(state_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// Ensure tab gardening after a command that gives a registry an
+/// agent or its coordinator, and say so in the report and on stderr
+/// when the timer started or couldn't. The hook sits here, after
+/// the manager method returns and its locks drop, because the
+/// enable's census takes its own locks and a hook inside a record
+/// save could deadlock against itself. It never fails the command
+/// that called it: a headless start without Herdr, a host without
+/// systemd and a census that isn't safe all degrade into the
+/// `tab_hygiene_default` object. `AGENTCTL_TABS_DEFAULT_TIMER=0`
+/// turns it off, which is how the test graph keeps fixtures that
+/// spawn the real binary away from a real user manager, exactly as
+/// layout auto-migrate does.
+fn note_default_tab_timer(
+    client: &dyn crate::subagents::ManagedApi,
+    registry: &Path,
+    herdr_bin: &Path,
+    socket: Option<&Path>,
+    document: &mut Value,
+) {
+    if std::env::var("AGENTCTL_TABS_DEFAULT_TIMER").is_ok_and(|value| value == "0")
+        || crate::tab_gardening::read_pin(registry)
+            .display_reason()
+            .is_some()
+    {
+        return;
+    }
+    let config = match crate::restore::RestoreConfig::load_for_watch_quiet(registry) {
+        Ok(config) => config,
+        Err(error) => {
+            let outcome = json!({
+                "state": "degraded",
+                "detail": format!("tab gardening stays off because the watch configuration cannot be read: {error}"),
+                "fix": "fix watch.json or restore.json in the registry, then run agentctl tabs check",
+            });
+            eprintln!(
+                "agentctl: warning: {}",
+                outcome["detail"].as_str().unwrap_or_default()
+            );
+            document["tab_hygiene_default"] = outcome;
+            return;
+        }
+    };
+    if !config.duties.tab_hygiene {
+        return;
+    }
+    let usage = |failure: Failure| match failure {
+        Failure::Usage(message) => message,
+        Failure::Agent(error) => error.to_string(),
+        _ => "the unit paths couldn't be resolved".to_owned(),
+    };
+    let options = default_unit_dest()
+        .and_then(|dest| {
+            Ok(crate::tab_gardening::EnableOptions {
+                timer: true,
+                dest,
+                agentctl: std::env::current_exe()
+                    .map_err(|error| Failure::Usage(error.to_string()))?,
+                herdr: unit_herdr_path(herdr_bin)?,
+                force: false,
+                verify_timeout: Duration::from_secs(120),
+                health_path: tabs_health_path(None),
+                automatic: true,
+                path_error: None,
+            })
+        })
+        .map_err(usage);
+    let outcome = match options {
+        Ok(options) => crate::tab_gardening::ensure_default_timer(
+            client,
+            registry,
+            &config,
+            &crate::restore::SystemHost,
+            socket,
+            &options,
+        ),
+        Err(error) => crate::tab_gardening::ensure_default_timer(
+            client,
+            registry,
+            &config,
+            &crate::restore::SystemHost,
+            socket,
+            &crate::tab_gardening::EnableOptions {
+                timer: true,
+                dest: registry.to_path_buf(),
+                agentctl: PathBuf::new(),
+                herdr: herdr_bin.to_path_buf(),
+                force: false,
+                verify_timeout: Duration::from_secs(120),
+                health_path: tabs_health_path(None),
+                automatic: true,
+                path_error: Some(error),
+            },
+        ),
+    };
+    let Some(outcome) = outcome else {
+        return;
+    };
+    if outcome["state"] == "degraded" {
+        eprintln!(
+            "agentctl: warning: {}",
+            outcome["detail"].as_str().unwrap_or_default()
+        );
+    } else {
+        eprintln!(
+            "agentctl: {}",
+            outcome["detail"].as_str().unwrap_or_default()
+        );
+    }
+    document["tab_hygiene_default"] = outcome;
+}
+
 /// Name journal-bearing bridges unchecked in a tabs check (#3085).
 /// Their targets and bindings ranked nobody, so the order cannot
 /// prove clean while one stands, a complete archive a claim still
@@ -7850,6 +7961,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                             force: enable.force,
                             verify_timeout: Duration::from_secs(enable.verify_timeout_seconds),
                             health_path: tabs_health_path(enable.state_dir.as_deref()),
+                            automatic: false,
+                            path_error: None,
                         },
                     );
                     write_json(&report.document).map_err(Failure::Output)?;
@@ -9181,6 +9294,15 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             if let Some(delegation) = started.get("delegation").cloned() {
                 print_direct_report_warnings(&delegation, "warnings");
             }
+            if !tmux {
+                note_default_tab_timer(
+                    client,
+                    &args.registry,
+                    &args.herdr_bin,
+                    tab_socket,
+                    &mut started,
+                );
+            }
             started
         }
         Commands::Adopt(value) => {
@@ -9205,13 +9327,31 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             );
             print_direct_report_warnings(&result, "direct_report_warnings");
             manager.bring_coordinator_tab_forward(&value.name, tab_socket);
+            if !tmux {
+                note_default_tab_timer(
+                    client,
+                    &args.registry,
+                    &args.herdr_bin,
+                    tab_socket,
+                    &mut result,
+                );
+            }
             result
         }
         Commands::Coordinator(value) => match value.command {
             CoordinatorCommand::Set(agent) => {
-                let report = manager.coordinator_set(&agent.name)?;
+                let mut report = manager.coordinator_set(&agent.name)?;
                 print_direct_report_warnings(&report, "direct_report_warnings");
                 manager.bring_coordinator_tab_forward(&agent.name, tab_socket);
+                if !tmux {
+                    note_default_tab_timer(
+                        client,
+                        &args.registry,
+                        &args.herdr_bin,
+                        tab_socket,
+                        &mut report,
+                    );
+                }
                 report
             }
             CoordinatorCommand::RepairReports(value) => {

@@ -91,7 +91,7 @@ RESERVED_NAMES = ("archive", AGENTS, LOCKS, BRIDGES, ALIASES, "turnover-pins", "
 #: ``.direct_reports.lock`` is the direct-report cap's leaf lock (#3015): taken only
 #: after any lifecycle locks and the identity lock a path already holds, and no
 #: lifecycle, identity, queue, pane, or designation lock is taken inside it.
-FIXED_LOCK_STEMS = ("identity", "coordinator", "restore", "chat_binding", "direct_reports")
+FIXED_LOCK_STEMS = ("identity", "coordinator", "restore", "chat_binding", "direct_reports", "tab-hygiene", "tab-hygiene-default")
 LEGACY_SUPPORT_ENDS = "2026-11-26"
 REMOVAL_ISSUE = "#597 registry-old-layout-removal"
 AUTO_MIGRATE_VARIABLE = "AGENTCTL_LAYOUT_AUTO_MIGRATE"

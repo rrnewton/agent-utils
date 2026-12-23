@@ -63,6 +63,7 @@ mod recovery;
 mod teams;
 use crate::status_requests;
 use crate::subagents::{controller_of, queue_drain_row_ok, ManagedAgents, ManagedApi};
+use crate::tab_gardening::HygieneDead;
 use recovery::recover_due;
 
 /// Schema of the persisted watcher state and of the per-pass report.
@@ -1303,6 +1304,20 @@ struct WatchState {
     /// escalated (#834), the kind of refusal escalated, so one hold is told once.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held_reported: BTreeMap<String, String>,
+    /// The `hygiene-daemon-dead` notice already queued: the
+    /// fingerprint of its evidence, with its growing last-pass ages
+    /// masked, beside who it went to and the queue ID it stands
+    /// under. One runner problem is told once while it stands, a
+    /// coordinator who replaces the recipient hears about it, and a
+    /// proven-healthy pass clears the record and withdraws a copy
+    /// still waiting untyped. The name differs from the bare
+    /// fingerprint an unlanded build wrote, so such a state reads as
+    /// nothing told instead of failing to parse and dropping every
+    /// other memory with it. An older build ignores the field and,
+    /// if it writes the state back, drops it, which only tells a
+    /// standing problem once more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hygiene_daemon_dead_notice: Option<HygieneDaemonDeadNotice>,
     /// Fingerprint of the agent-teams declaration flag set last notified to
     /// the coordinator (#721), so a standing flag is told once, not per pass.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1899,6 +1914,17 @@ pub trait Probe {
     fn designated_coordinator(&mut self) -> Option<String> {
         None
     }
+    /// What runner detection proved for this registry
+    /// ([`crate::tab_gardening::hygiene_daemon_dead`]): the
+    /// `hygiene-daemon-dead` violation `tabs check` would emit, as
+    /// `{"evidence", "fix"}`, a healthy runner (a pin or an off duty
+    /// included, since neither is anything to tell), or a runner or
+    /// duty that cannot be proven. The default has no runner to ask
+    /// about, so it reads healthy rather than holding a remembered
+    /// problem forever.
+    fn hygiene_daemon_dead(&mut self) -> HygieneDead {
+        HygieneDead::Healthy
+    }
     /// Notices agent-teams left on this host when it refused a message as undeliverable, for
     /// teams delivering through this registry (#721), as `(path, notice)`. The default sees
     /// none.
@@ -1989,8 +2015,9 @@ pub trait Notifier {
     /// [`Self::notify`] for a notice that must not wait behind the jam it reports: it waits
     /// for the lifecycle lock at watcher rank, below urgent work and above ordinary work
     /// (#2834 agentctl-delivery-lag). Only this route,
-    /// [`Self::notify_urgent_identified`], and
-    /// [`Self::notify_urgent_expiring`] get that rank; child-done, batch, and
+    /// [`Self::notify_urgent_identified`],
+    /// [`Self::notify_urgent_expiring`], and
+    /// [`Self::notify_urgent_expiring_identified`] get that rank; child-done, batch, and
     /// status notices stay ordinary. The default sends it as any other.
     fn notify_urgent(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String> {
         self.notify(coordinator, text, message_id)
@@ -2040,6 +2067,24 @@ pub trait Notifier {
     ) -> Result<String> {
         let _ = (ttl, supersede_key);
         self.notify_urgent(coordinator, text, message_id)
+    }
+    /// [`Self::notify_urgent_expiring`] naming the exact queue id
+    /// the copy stands under, for a caller that withdraws its
+    /// unread copy later; see [`Self::notify_urgent_identified`].
+    /// The default sends through
+    /// [`Self::notify_urgent_expiring`] and names the asked id.
+    fn notify_urgent_expiring_identified(
+        &mut self,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+        ttl: Option<Duration>,
+        supersede_key: Option<&str>,
+    ) -> Result<(String, String)> {
+        Ok((
+            self.notify_urgent_expiring(coordinator, text, message_id, ttl, supersede_key)?,
+            message_id.to_owned(),
+        ))
     }
     /// Raise one alarm in the owner's chat for a notice no agent can be told (#844
     /// watch-notice-route), under `alarm_id`, and return where it was posted. The default has no
@@ -6792,6 +6837,11 @@ fn watch_agents_once(
     let team_notices = teams::report_team_notices(probe, notifier, now, options);
     let stranded_notices = teams::report_stranded_notices(probe, notifier, now, options);
     let team_pump = teams::drive_team_pump(probe, notifier, state, now, options);
+    // A dead hygiene runner escalates once per problem. Runner
+    // detection reads units and the watch health file, not the
+    // agent listing, so it runs even when the probe failed, the
+    // way bridge alerts do.
+    let tabs_hygiene = report_hygiene_daemon_dead(probe, notifier, state, now, options);
     // Pacing reminders ride the existing digest (#3131). The drains
     // above wrote them under this same resolved state directory, so
     // writer and reader cannot point at different roots.
@@ -6835,6 +6885,22 @@ fn watch_agents_once(
             Some(json!({"agent": row.name, "new_messages": below}))
         })
         .collect();
+    // Activity and tabs hygiene sit outside the report macro: the
+    // nested json! there reached the recursion limit once the
+    // hygiene rows joined it.
+    let activity: Vec<Value> = observations
+        .iter()
+        .map(|row| {
+            let memory = state.agents.get(&row.name);
+            json!({
+                "agent": row.name,
+                "harness": row.harness,
+                "transcript": row.transcript,
+                "still_passes": memory.map_or(0, |memory| memory.still_passes),
+                "still_seconds": memory.map(|memory| (now - memory.moved_at).max(0.0)),
+            })
+        })
+        .collect();
     let mut report = json!({
         "schema": STATE_SCHEMA,
         "checked_at": now,
@@ -6856,7 +6922,10 @@ fn watch_agents_once(
             && hook_confirmations
                 .iter()
                 .all(|row| row["blocked"] != true || row["reported"] == true)
-            && bridge_alerts.as_ref().is_none_or(|(_, ok)| *ok),
+            && bridge_alerts.as_ref().is_none_or(|(_, ok)| *ok)
+            // A standing runner problem is a fault in the team, told
+            // or not, like a blocked coordinator above.
+            && tabs_hygiene.is_empty(),
         "probe_error": probe_error,
         "agents": seen.len(),
         "episodes": episodes,
@@ -6891,25 +6960,14 @@ fn watch_agents_once(
         "auto_interrupts": auto_interrupts,
         "hooks_trust": hooks_trust,
         "permission_denials": permission_denials,
-        "activity": observations
-            .iter()
-            .map(|row| {
-                let memory = state.agents.get(&row.name);
-                json!({
-                    "agent": row.name,
-                    "harness": row.harness,
-                    "transcript": row.transcript,
-                    "still_passes": memory.map_or(0, |memory| memory.still_passes),
-                    "still_seconds": memory.map(|memory| (now - memory.moved_at).max(0.0)),
-                })
-            })
-            .collect::<Vec<_>>(),
+        "activity": activity,
     });
     if let Some((bridge_alerts, _)) = bridge_alerts {
         report["bridge_alerts"] = bridge_alerts;
     }
     report["sender_states"] = json!(sender_states);
     report["health_sweep"] = health;
+    report["tabs_hygiene"] = json!(tabs_hygiene);
     report
 }
 
@@ -7863,6 +7921,213 @@ fn report_held_queues(
     }
     state.held_reported = still;
     rows
+}
+
+/// The `hygiene-daemon-dead` notice already queued, as the state
+/// remembers it: which problem it told, whose queue it waits in,
+/// and the exact queue ID a withdrawal has to name.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct HygieneDaemonDeadNotice {
+    /// The evidence with its growing last-pass ages masked; see
+    /// [`hygiene_evidence_fingerprint`].
+    fingerprint: String,
+    /// Who the notice went to. A coordinator who replaces them
+    /// hasn't been told, so this is part of what counts as told.
+    recipient: String,
+    /// The copy's queue message ID, a `-rN` requeue's included.
+    message_id: String,
+}
+
+/// Take a remembered hygiene notice back out of its recipient's
+/// queue, best-effort: a copy still waiting there is never typed,
+/// and one already typed or being typed is beyond reach. A failure
+/// only logs, the way an ended owner-stuck episode's does, because
+/// the memory has already moved on and no later pass could tell a
+/// stale copy from a live one.
+fn withdraw_hygiene_daemon_dead_notice(
+    notifier: &mut dyn Notifier,
+    notice: &HygieneDaemonDeadNotice,
+) {
+    if let Err(error) = notifier.withdraw(&notice.recipient, &notice.message_id) {
+        log(format_args!(
+            "the hygiene-daemon-dead notice {} could not be withdrawn from {}'s queue: {error}",
+            notice.message_id, notice.recipient
+        ));
+    }
+}
+
+/// The identity of one `hygiene-daemon-dead` problem: its evidence
+/// with every `(last pass Ns ago)` age masked. A stale runner's age
+/// grows on each pass, and the verdict repeats it in the problem
+/// and the detail, so the raw evidence would read as a new problem
+/// every time and the once-only notice would repeat for as long as
+/// nobody fixed it. Everything else is kept, so a different problem
+/// (another runner, a conflict, a duty turned off) still re-notifies.
+fn hygiene_evidence_fingerprint(evidence: &str) -> String {
+    const AGE: &str = "(last pass ";
+    let mut fingerprint = String::with_capacity(evidence.len());
+    let mut rest = evidence;
+    while let Some(start) = rest.find(AGE) {
+        let after_marker = &rest[start + AGE.len()..];
+        let digits: usize = after_marker
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .map(char::len_utf8)
+            .sum();
+        if digits == 0 || !after_marker[digits..].starts_with("s ago)") {
+            fingerprint.push_str(&rest[..start + AGE.len()]);
+            rest = after_marker;
+            continue;
+        }
+        fingerprint.push_str(&rest[..start]);
+        fingerprint.push_str("(last pass stale)");
+        rest = &after_marker[digits + "s ago)".len()..];
+    }
+    fingerprint.push_str(rest);
+    fingerprint
+}
+
+/// Escalate the registry's `hygiene-daemon-dead` violation to the
+/// coordinator, once per problem while it stands. Nobody else
+/// notices a runner that stopped gardening: `tabs check` proves it
+/// on demand, but tabs just drift until a person or the coordinator
+/// happens to run that check, so the watcher carries the same
+/// verdict this pass ([`Probe::hygiene_daemon_dead`]) and tells the
+/// coordinator with the fix the check would print.
+///
+/// The memory follows [`report_held_queues`]: the notice is
+/// recorded only once it's queued, so a failed send is tried again
+/// next pass. Only a proven-healthy pass clears it — a healthy
+/// runner, a pin, or an off duty — and that pass also withdraws a
+/// copy still waiting untyped, which would otherwise deliver its
+/// stale fix whenever the coordinator next drains. An unproven
+/// runner or duty emits no row and leaves the memory standing,
+/// because detection flapping under load must not re-send the same
+/// urgent notice on every cycle, and a problem nobody proved
+/// shouldn't make the pass not-ok either. A check-only pass marks
+/// the row due and leaves the memory and every queue exactly as
+/// they were, cleared or standing alike, because check-only state
+/// is still saved at the end of the pass.
+///
+/// The notice goes to the registry's designated coordinator as it
+/// stands now, else the watcher's configured coordinator, at
+/// watcher rank, and the recipient is part of what counts as told:
+/// a coordinator replaced while the problem stands hasn't heard
+/// about it, so the new one gets the notice and the old one's
+/// waiting copy is withdrawn. It carries no TTL: a once-only
+/// notice must not expire unread behind a busy coordinator, since
+/// no later pass would send it again. Within one queue the
+/// supersede key does the de-duplication a TTL would have,
+/// replacing a still-pending copy when a different problem takes
+/// over; it can't reach another recipient's queue, which is why
+/// the recipient change withdraws by message ID instead. Returns
+/// at most one row, and a standing row keeps the pass not-ok
+/// whether or not it was already told.
+fn report_hygiene_daemon_dead(
+    probe: &mut dyn Probe,
+    notifier: &mut dyn Notifier,
+    state: &mut WatchState,
+    now: f64,
+    options: &WatchAgentsOptions,
+) -> Vec<Value> {
+    let problem = match probe.hygiene_daemon_dead() {
+        // Nothing was proven, so nothing may move: no row, and the
+        // remembered notice stands for the next proven pass.
+        HygieneDead::Unknown => return Vec::new(),
+        HygieneDead::Healthy => {
+            if !options.check_only {
+                if let Some(notice) = state.hygiene_daemon_dead_notice.take() {
+                    // The notice carries no TTL, so a copy still
+                    // waiting would deliver its stale fix on the
+                    // coordinator's next drain.
+                    withdraw_hygiene_daemon_dead_notice(notifier, &notice);
+                }
+            }
+            return Vec::new();
+        }
+        HygieneDead::Problem(problem) => problem,
+    };
+    let evidence = problem["evidence"].as_str().unwrap_or_default().to_owned();
+    let fix = problem["fix"].as_str().unwrap_or_default().to_owned();
+    let fingerprint = hygiene_evidence_fingerprint(&evidence);
+    let mut row = json!({
+        "name": "hygiene-daemon-dead",
+        "evidence": evidence,
+        "fix": fix,
+    });
+    // Who would be told now decides whether it already was, so the
+    // recipient resolves before the memory is read.
+    let recipient = probe
+        .designated_coordinator()
+        .unwrap_or_else(|| options.coordinator.clone());
+    if state
+        .hygiene_daemon_dead_notice
+        .as_ref()
+        .is_some_and(|notice| notice.fingerprint == fingerprint && notice.recipient == recipient)
+    {
+        row["reported"] = json!(true);
+        return vec![row];
+    }
+    row["notice_to"] = json!(recipient);
+    if options.check_only {
+        row["due"] = json!(true);
+        return vec![row];
+    }
+    let text = format!(
+        "[agentctl daemon] tab hygiene has a runner problem (hygiene-daemon-dead): \
+         {evidence}. Fix: {fix}. This won't repeat while the same problem stands."
+    );
+    let text = agent_queue::pane::sanitize_pane_text_with_headers(&text, 1);
+    // The fingerprint names the problem and the pass separates its
+    // episodes, to the millisecond. The hash alone can't be the ID,
+    // because the queue reads a processed ID as already delivered
+    // and a withdrawn one as cancelled, so the same problem
+    // recurring after a healthy pass would never be typed; whole
+    // seconds wouldn't separate two passes in one second either.
+    let message_id = format!(
+        "agent-watch-hygiene-daemon-dead-{:016x}-{}",
+        stable_hash(&fingerprint),
+        (now * 1000.0) as u64
+    );
+    let mut told = Vec::new();
+    let mut errors = Vec::new();
+    match notifier.notify_urgent_expiring_identified(
+        &recipient,
+        &text,
+        &message_id,
+        None,
+        Some("hygiene-daemon-dead"),
+    ) {
+        Ok((outcome, queued_id)) => {
+            // Recorded only now that it's queued, under the exact ID
+            // the copy stands under. A copy waiting in another
+            // recipient's queue goes next: the supersede key only
+            // reached this one, and forgetting the old copy here
+            // would leave it to deliver stale advice after the
+            // problem clears. Sending first means a failed send
+            // keeps the old memory, and its copy, exactly as they
+            // were.
+            let previous = state
+                .hygiene_daemon_dead_notice
+                .replace(HygieneDaemonDeadNotice {
+                    fingerprint,
+                    recipient: recipient.clone(),
+                    message_id: queued_id,
+                });
+            if let Some(previous) = previous.filter(|notice| notice.recipient != recipient) {
+                withdraw_hygiene_daemon_dead_notice(notifier, &previous);
+            }
+            row["reported"] = json!(true);
+            row["outcome"] = json!(outcome);
+            told.push(recipient);
+        }
+        Err(error) => errors.push(json!({"to": recipient, "error": error.to_string()})),
+    }
+    row["told"] = json!(told);
+    if !errors.is_empty() {
+        row["errors"] = json!(errors);
+    }
+    vec![row]
 }
 
 /// What to do about owner requests held for `reason`, as one sentence ending in a space.
@@ -10595,6 +10860,27 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             .flatten()
     }
 
+    fn hygiene_daemon_dead(&mut self) -> HygieneDead {
+        // A registry with no agents has no tabs to garden, so a
+        // missing runner there isn't a problem anyone should hear
+        // about; the first start ensures the timer instead. That's
+        // healthy rather than unknown, because the empty listing was
+        // proven, and a notice still waiting for a registry nobody
+        // is left in should be withdrawn. A listing that couldn't be
+        // read isn't empty, so detection still judges it.
+        if self
+            .registered_names()
+            .is_some_and(|names| names.is_empty())
+        {
+            return HygieneDead::Healthy;
+        }
+        crate::tab_gardening::hygiene_daemon_dead(
+            &self.registry,
+            &crate::restore::SystemHost,
+            crate::restore::default_watch_health_path().as_deref(),
+        )
+    }
+
     fn has_bridge_alert_source(&self) -> bool {
         true
     }
@@ -11370,6 +11656,25 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         supersede_key: Option<&str>,
     ) -> Result<String> {
         self.queue_notice(
+            ManagedAgents::new(self.client, &self.registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
+            coordinator,
+            text,
+            message_id,
+            ttl,
+            supersede_key,
+        )
+    }
+
+    fn notify_urgent_expiring_identified(
+        &mut self,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+        ttl: Option<Duration>,
+        supersede_key: Option<&str>,
+    ) -> Result<(String, String)> {
+        self.queue_notice_identified(
             ManagedAgents::new(self.client, &self.registry)?
                 .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
             coordinator,
@@ -12951,6 +13256,389 @@ mod tests {
             ),
             "input-stalled"
         );
+    }
+
+    /// A probe whose only finding is a scripted runner verdict,
+    /// beside the coordinator the registry designates now.
+    struct HygieneProbe {
+        dead: HygieneDead,
+        designated: Option<String>,
+    }
+
+    impl Probe for HygieneProbe {
+        fn observe(&mut self) -> Result<Vec<Observation>> {
+            Ok(Vec::new())
+        }
+        fn hygiene_daemon_dead(&mut self) -> HygieneDead {
+            self.dead.clone()
+        }
+        fn designated_coordinator(&mut self) -> Option<String> {
+            self.designated.clone()
+        }
+    }
+
+    fn dead_runner(evidence: &str) -> HygieneDead {
+        HygieneDead::Problem(json!({
+            "evidence": evidence,
+            "fix": "run agentctl tabs enable --timer, then rerun agentctl tabs check",
+        }))
+    }
+
+    #[test]
+    fn a_dead_hygiene_runner_is_told_once_until_it_clears_or_changes() {
+        let options = options();
+        let check = WatchAgentsOptions {
+            check_only: true,
+            ..options.clone()
+        };
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        // The verdict's own shape: the problem, then the same words
+        // as the detail, age included both times.
+        let stale = |age: u64| {
+            dead_runner(&format!(
+                "the timer's last pass is stale (last pass {age}s ago); \
+                 the timer's last pass is stale (last pass {age}s ago)"
+            ))
+        };
+        let mut probe = HygieneProbe {
+            dead: stale(1_200),
+            designated: Some("new-coordinator".to_owned()),
+        };
+        // Check-only marks the notice due for the designated
+        // coordinator and records nothing, so the next real pass
+        // still owes it.
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &check);
+        assert_eq!(report["ok"], false, "{report}");
+        let row = &report["tabs_hygiene"][0];
+        assert_eq!(row["name"], "hygiene-daemon-dead", "{report}");
+        assert_eq!(row["due"], true, "{report}");
+        assert_eq!(row["notice_to"], "new-coordinator", "{report}");
+        assert!(notifier.sent.is_empty());
+        assert_eq!(state.hygiene_daemon_dead_notice, None);
+        // A failed send records nothing either: only a queued notice
+        // counts as told.
+        notifier.fail_attempts = 1;
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_100.0, &options);
+        let row = &report["tabs_hygiene"][0];
+        assert_eq!(row["told"], json!([]), "{report}");
+        assert_eq!(row["errors"][0]["to"], "new-coordinator", "{report}");
+        assert!(notifier.sent.is_empty());
+        assert_eq!(state.hygiene_daemon_dead_notice, None);
+        // Queued at last, to the designated coordinator rather than
+        // the configured one, with no TTL to expire unread and the
+        // supersede key that replaces a pending copy.
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_200.0, &options);
+        let row = &report["tabs_hygiene"][0];
+        assert_eq!(row["reported"], true, "{report}");
+        assert_eq!(row["told"], json!(["new-coordinator"]), "{report}");
+        assert_eq!(notifier.sent.len(), 1);
+        let (to, text, _) = &notifier.sent[0];
+        assert_eq!(to, "new-coordinator");
+        assert!(
+            text.contains("tab hygiene has a runner problem (hygiene-daemon-dead)"),
+            "{text}"
+        );
+        assert!(text.contains("last pass 1200s ago"), "{text}");
+        assert!(
+            text.contains("Fix: run agentctl tabs enable --timer"),
+            "{text}"
+        );
+        let (_, ttl, key) = &notifier.expiring[1];
+        assert_eq!(*ttl, None, "a once-only notice must not expire unread");
+        assert_eq!(key.as_deref(), Some("hygiene-daemon-dead"));
+        assert_eq!(
+            state.hygiene_daemon_dead_notice,
+            Some(HygieneDaemonDeadNotice {
+                fingerprint: "the timer's last pass is stale (last pass stale); \
+                              the timer's last pass is stale (last pass stale)"
+                    .to_owned(),
+                recipient: "new-coordinator".to_owned(),
+                message_id: notifier.sent[0].2.clone(),
+            }),
+            "the fingerprint masks the growing ages, beside who was \
+             told and the copy's queue ID"
+        );
+        // The same problem hours later is already told. Its age has
+        // grown in the row, but that alone isn't a new problem, and
+        // the pass stays not-ok while it stands.
+        probe.dead = stale(7_200);
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 8_000.0, &options);
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(report["tabs_hygiene"][0]["reported"], true, "{report}");
+        assert!(
+            report["tabs_hygiene"][0]["evidence"]
+                .as_str()
+                .is_some_and(|evidence| evidence.contains("last pass 7200s ago")),
+            "{report}"
+        );
+        assert_eq!(notifier.sent.len(), 1);
+        // Different evidence is a different problem, told again
+        // under the same supersede key.
+        probe.dead = dead_runner("no keeper or timer is active; no keeper or timer is active");
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 8_100.0, &options);
+        assert_eq!(report["tabs_hygiene"][0]["reported"], true, "{report}");
+        assert_eq!(notifier.sent.len(), 2);
+        assert!(notifier.sent[1].1.contains("no keeper or timer is active"));
+        // A check-only healthy pass leaves the memory standing and
+        // withdraws nothing.
+        probe.dead = HygieneDead::Healthy;
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 8_200.0, &check);
+        assert_eq!(report["tabs_hygiene"], json!([]), "{report}");
+        assert!(state.hygiene_daemon_dead_notice.is_some());
+        assert!(notifier.withdrawn.is_empty(), "{:?}", notifier.withdrawn);
+        // A real healthy pass clears it, withdraws the copy still
+        // waiting, and the pass is ok again. Only the second copy
+        // goes by ID; the first was the supersede key's to replace.
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 8_300.0, &options);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["tabs_hygiene"], json!([]), "{report}");
+        assert_eq!(state.hygiene_daemon_dead_notice, None);
+        assert_eq!(
+            notifier.withdrawn,
+            [("new-coordinator".to_owned(), notifier.sent[1].2.clone())]
+        );
+        // The same problem recurring is a new episode: told again,
+        // under a new ID the queue won't read as already delivered,
+        // and to the configured coordinator now that the registry
+        // designates none.
+        probe.dead = dead_runner("no keeper or timer is active; no keeper or timer is active");
+        probe.designated = None;
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 9_000.0, &options);
+        assert_eq!(
+            report["tabs_hygiene"][0]["told"],
+            json!(["coordinator"]),
+            "{report}"
+        );
+        assert_eq!(notifier.sent.len(), 3);
+        assert_eq!(notifier.sent[2].0, "coordinator");
+        assert_ne!(
+            notifier.sent[2].2, notifier.sent[1].2,
+            "a recurring episode carries a new message ID"
+        );
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 9_100.0, &options);
+        assert_eq!(notifier.sent.len(), 3, "and then once only again");
+    }
+
+    #[test]
+    fn an_unproven_hygiene_runner_neither_resends_nor_clears_a_told_problem() {
+        // Detection flaps when systemctl can't answer under load. If
+        // an unknown pass cleared the memory, the same urgent notice
+        // would go out again on every cycle; if it emitted a row, an
+        // unproven problem would make the pass not-ok.
+        let options = options();
+        let check = WatchAgentsOptions {
+            check_only: true,
+            ..options.clone()
+        };
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut probe = HygieneProbe {
+            dead: HygieneDead::Unknown,
+            designated: None,
+        };
+        // Unknown with nothing remembered is simply silent.
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["tabs_hygiene"], json!([]), "{report}");
+        assert!(notifier.sent.is_empty());
+        assert_eq!(state.hygiene_daemon_dead_notice, None);
+        // The problem is proven and told once.
+        probe.dead = dead_runner("the timer's last pass is stale (last pass 1200s ago); stale");
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_100.0, &options);
+        assert_eq!(notifier.sent.len(), 1);
+        let told = state.hygiene_daemon_dead_notice.clone();
+        assert!(told.is_some());
+        // Unknown passes, real and check-only alike, move nothing:
+        // no row, no withdrawal, and the memory stands as it was.
+        probe.dead = HygieneDead::Unknown;
+        for (now, pass) in [(1_200.0, &options), (1_300.0, &check), (1_400.0, &options)] {
+            let report = watch_agents_once(&mut probe, &mut notifier, &mut state, now, pass);
+            assert_eq!(report["ok"], true, "{report}");
+            assert_eq!(report["tabs_hygiene"], json!([]), "{report}");
+            assert_eq!(state.hygiene_daemon_dead_notice, told);
+        }
+        assert!(notifier.withdrawn.is_empty(), "{:?}", notifier.withdrawn);
+        // The same problem proven again, its age grown, is already
+        // told. The flap cost the coordinator nothing.
+        probe.dead = dead_runner("the timer's last pass is stale (last pass 7200s ago); stale");
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 8_000.0, &options);
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(report["tabs_hygiene"][0]["reported"], true, "{report}");
+        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        // A different problem after the flap still gets told, so the
+        // standing memory isn't a stuck one.
+        probe.dead = dead_runner("no keeper or timer is active; no keeper or timer is active");
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 8_100.0, &options);
+        assert_eq!(notifier.sent.len(), 2);
+    }
+
+    #[test]
+    fn a_replaced_coordinator_is_told_while_the_hygiene_problem_stands() {
+        let options = options();
+        let check = WatchAgentsOptions {
+            check_only: true,
+            ..options.clone()
+        };
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut probe = HygieneProbe {
+            dead: dead_runner("no keeper or timer is active; no keeper or timer is active"),
+            designated: Some("old-coordinator".to_owned()),
+        };
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+        assert_eq!(notifier.sent.len(), 1);
+        assert_eq!(notifier.sent[0].0, "old-coordinator");
+        let told = state.hygiene_daemon_dead_notice.clone();
+        // The registry designates someone else now. The problem
+        // hasn't changed, but the new coordinator hasn't heard
+        // about it, so check-only owes them the notice while it
+        // sends and withdraws nothing itself.
+        probe.designated = Some("new-coordinator".to_owned());
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_100.0, &check);
+        assert_eq!(report["tabs_hygiene"][0]["due"], true, "{report}");
+        assert_eq!(
+            report["tabs_hygiene"][0]["notice_to"], "new-coordinator",
+            "{report}"
+        );
+        assert_eq!(notifier.sent.len(), 1);
+        assert!(notifier.withdrawn.is_empty(), "{:?}", notifier.withdrawn);
+        assert_eq!(state.hygiene_daemon_dead_notice, told);
+        // A failed send to the new coordinator keeps the old memory
+        // and its waiting copy, so the notice isn't lost between
+        // the two queues.
+        notifier.fail_attempts = 1;
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_200.0, &options);
+        assert_eq!(
+            report["tabs_hygiene"][0]["errors"][0]["to"], "new-coordinator",
+            "{report}"
+        );
+        assert_eq!(notifier.sent.len(), 1);
+        assert!(notifier.withdrawn.is_empty(), "{:?}", notifier.withdrawn);
+        assert_eq!(state.hygiene_daemon_dead_notice, told);
+        // Queued for the new coordinator at last, and the old one's
+        // copy is withdrawn in the same pass. The supersede key
+        // couldn't reach that queue, and forgetting it here would
+        // leave a no-TTL copy to deliver stale advice whenever the
+        // old coordinator next drains.
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_300.0, &options);
+        assert_eq!(
+            report["tabs_hygiene"][0]["told"],
+            json!(["new-coordinator"]),
+            "{report}"
+        );
+        assert_eq!(notifier.sent.len(), 2);
+        assert_eq!(notifier.sent[1].0, "new-coordinator");
+        assert_eq!(
+            notifier.withdrawn,
+            [("old-coordinator".to_owned(), notifier.sent[0].2.clone())]
+        );
+        assert_eq!(
+            state
+                .hygiene_daemon_dead_notice
+                .as_ref()
+                .map(|notice| (notice.recipient.as_str(), notice.message_id.as_str())),
+            Some(("new-coordinator", notifier.sent[1].2.as_str()))
+        );
+        // The new coordinator now counts as told, once only.
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_400.0, &options);
+        assert_eq!(report["tabs_hygiene"][0]["reported"], true, "{report}");
+        assert_eq!(notifier.sent.len(), 2);
+        // Designation lapsing to the configured coordinator is a
+        // recipient change too.
+        probe.designated = None;
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_500.0, &options);
+        assert_eq!(notifier.sent.len(), 3);
+        assert_eq!(notifier.sent[2].0, "coordinator");
+        assert_eq!(
+            notifier.withdrawn,
+            [
+                ("old-coordinator".to_owned(), notifier.sent[0].2.clone()),
+                ("new-coordinator".to_owned(), notifier.sent[1].2.clone()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_proven_healthy_pass_withdraws_the_waiting_hygiene_notice() {
+        // The notice has no TTL, so a coordinator who was busy for
+        // the whole episode would otherwise read "run agentctl tabs
+        // enable" long after the timer came back.
+        let options = options();
+        let check = WatchAgentsOptions {
+            check_only: true,
+            ..options.clone()
+        };
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut probe = HygieneProbe {
+            dead: dead_runner("no keeper or timer is active; no keeper or timer is active"),
+            designated: Some("new-coordinator".to_owned()),
+        };
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+        assert_eq!(notifier.sent.len(), 1);
+        assert_eq!(notifier.live().get("new-coordinator"), Some(&1));
+        // Neither an unproven pass nor a check-only healthy one may
+        // take the copy back: the first proved nothing, and the
+        // second must leave every queue as it found it.
+        probe.dead = HygieneDead::Unknown;
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_100.0, &options);
+        probe.dead = HygieneDead::Healthy;
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_200.0, &check);
+        assert!(notifier.withdrawn.is_empty(), "{:?}", notifier.withdrawn);
+        assert!(state.hygiene_daemon_dead_notice.is_some());
+        // The real healthy pass clears the memory and withdraws the
+        // waiting copy from the queue it actually waits in, which
+        // isn't the configured coordinator's.
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_300.0, &options);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["tabs_hygiene"], json!([]), "{report}");
+        assert_eq!(state.hygiene_daemon_dead_notice, None);
+        assert_eq!(
+            notifier.withdrawn,
+            [("new-coordinator".to_owned(), notifier.sent[0].2.clone())]
+        );
+        assert!(notifier.live().is_empty(), "{:?}", notifier.live());
+        // Healthy again withdraws nothing twice.
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_400.0, &options);
+        assert_eq!(notifier.withdrawn.len(), 1);
+        // The same problem recurring is a new episode under a new
+        // ID, never the cancelled one the queue would refuse.
+        probe.dead = dead_runner("no keeper or timer is active; no keeper or timer is active");
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_500.0, &options);
+        assert_eq!(notifier.sent.len(), 2);
+        assert_ne!(notifier.sent[1].2, notifier.sent[0].2);
+    }
+
+    #[test]
+    fn the_hygiene_notice_memory_round_trips_and_an_unlanded_state_still_reads() {
+        let notice = HygieneDaemonDeadNotice {
+            fingerprint: "no keeper or timer is active; no keeper or timer is active".to_owned(),
+            recipient: "new-coordinator".to_owned(),
+            message_id: "agent-watch-hygiene-daemon-dead-0123-456-r1".to_owned(),
+        };
+        let state = WatchState {
+            hygiene_daemon_dead_notice: Some(notice.clone()),
+            ..WatchState::default()
+        };
+        let value = serde_json::to_value(&state).expect("the state serializes");
+        assert_eq!(
+            value["hygiene_daemon_dead_notice"]["recipient"],
+            "new-coordinator"
+        );
+        let read: WatchState = serde_json::from_value(value).expect("and reads back");
+        assert_eq!(read.hygiene_daemon_dead_notice, Some(notice));
+        // Nothing remembered writes no field at all, so an older
+        // build sees the state it always did.
+        let mut value = serde_json::to_value(WatchState::default()).expect("the empty state");
+        assert!(value.get("hygiene_daemon_dead_notice").is_none(), "{value}");
+        // A state an unlanded build wrote, with the bare fingerprint
+        // under the old name, reads as nothing told. Keeping the old
+        // name for the new shape would have failed the whole parse
+        // and dropped every other episode memory with it.
+        value["hygiene_daemon_dead_reported"] = json!("no keeper or timer is active");
+        let read: WatchState = serde_json::from_value(value).expect("the unlanded state reads");
+        assert_eq!(read.hygiene_daemon_dead_notice, None);
     }
 
     /// A probe whose only finding is a scripted wait for the coordinator's lifecycle lock.
