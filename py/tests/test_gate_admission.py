@@ -2909,11 +2909,149 @@ def test_prune_skips_a_target_dir_cargo_is_using(tmp_path: Path) -> None:
     assert (profile / ".fingerprint/gone-0123456789abcdef").is_dir()
 
 
+def _stale_target(top: Path, unit_hash: str = "0123456789abcdef") -> Path:
+    unit = top / f"debug/.fingerprint/gone-{unit_hash}"
+    unit.mkdir(parents=True)
+    _write(top / f"debug/deps/libgone-{unit_hash}.rlib", "x" * 9000)
+    old = time.time() - 7200
+    os.utime(unit, (old, old))
+    return top
+
+
+def test_prune_syncs_only_the_image_filesystems_it_pruned(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3391 gate-prune-sync: the sync exists so an image's journal commits
+    the frees before the prune reads its host allocation, and that is the
+    only case that earns one. A plain target dir has no allocation to read,
+    and an image nothing was removed from has no frees to commit, so neither
+    may drag in a sync — least of all the host-wide one, whose cost is every
+    neighbour's dirty data. The condition is the loop device rather than a
+    resolved allocation, though: an image whose backing file this namespace
+    can't find still holds its frees in a journal. The trim still runs
+    whenever anything went."""
+    gate = _gate_module()
+    plain = _stale_target(tmp_path / "plain/target")
+    image = _stale_target(tmp_path / "image/target")
+    unresolved = _stale_target(tmp_path / "unresolved/target")
+    untouched = tmp_path / "untouched/target"
+    untouched.mkdir(parents=True)
+    images = {image: (tmp_path / "image.img", 4096),
+              untouched: (tmp_path / "untouched.img", 8192)}
+    events: list[object] = []
+    monkeypatch.setattr(gate, "host_allocation", lambda top: images.get(top))
+    devices = {image: 710, unresolved: 711, untouched: 712}
+    monkeypatch.setattr(gate, "_loop_device", lambda top: devices.get(top))
+    monkeypatch.setattr(gate.os, "sync", lambda: events.append("host-wide sync"))
+
+    def sync(tops: list[tuple[Path, int]], prefix: str) -> int:
+        events.append(("sync", list(tops)))
+        return 0
+
+    monkeypatch.setattr(gate, "_sync_pruned_images", sync)
+
+    def trim(prefix: str) -> int:
+        events.append("trim")
+        return 0
+
+    def settled(tops: list[Path]) -> dict[Path, int]:
+        events.append("settled")
+        return {tmp_path / "image.img": 0, tmp_path / "untouched.img": 8192}
+
+    monkeypatch.setattr(gate, "_trim", trim)
+    monkeypatch.setattr(gate, "_settled_host_allocations", settled)
+
+    result = gate.prune_targets([plain])
+    assert events == ["trim"], events
+    assert result["host_bytes_before"] is None and result["trim_exit"] == 0
+
+    events.clear()
+    result = gate.prune_targets([unresolved])
+    assert events == [("sync", [(unresolved, 711)]), "trim"], events
+    assert result["host_bytes_before"] is None, "no backing file resolved, so no bytes to report"
+
+    events.clear()
+    _stale_target(plain, "0123456789abcdee")
+    result = gate.prune_targets([plain, image, untouched])
+    assert events == [("sync", [(image, 710)]), "trim", "settled"], events
+    assert result["host_bytes_before"] == 12288 and result["host_bytes_after"] == 8192
+
+    events.clear()
+    gate.prune_targets([image, untouched])
+    assert events == [], "a prune that removed nothing syncs and trims nothing"
+
+    _stale_target(image, "0123456789abcdec")
+    gate.prune_targets([image], dry_run=True)
+    assert events == [], "a report removes nothing, so it syncs nothing either"
+
+
+def test_sync_pruned_images_syncs_a_filesystem_once_and_reports_a_refusal(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """#3391 gate-prune-sync: two target dirs on one image are one syncfs,
+    and a file system that won't sync is named and left, never widened into
+    a host-wide sync and never the gate's problem."""
+    gate = _gate_module()
+    tops = [tmp_path / name for name in ("rs", "vibe-talk")]
+    for top in tops:
+        top.mkdir()
+    synced: list[int] = []
+    monkeypatch.setattr(gate, "_syncfs", lambda fd: synced.append(os.fstat(fd).st_dev))
+    monkeypatch.setattr(gate.os, "sync", lambda: pytest.fail("host-wide sync"))
+    device = tmp_path.stat().st_dev
+    assert gate._sync_pruned_images([(top, device) for top in tops], "gate") == 0
+    assert synced == [device]
+
+    def refuse(fd: int) -> None:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(gate, "_syncfs", refuse)
+    assert gate._sync_pruned_images([(top, device) for top in tops], "gate prune") == 1
+    out = capsys.readouterr().out
+    assert f"gate prune: could not sync {tops[0]}" in out and "Input/output error" in out
+    assert str(tops[1]) not in out, "the same file system isn't retried under its other name"
+
+    synced.clear()
+    monkeypatch.setattr(gate, "_syncfs", lambda fd: synced.append(os.fstat(fd).st_dev))
+    assert gate._sync_pruned_images([(tops[0], device + 1)], "gate") == 1
+    assert synced == [], "a target dir replaced since the prune syncs nothing"
+    assert "no longer on the image" in capsys.readouterr().out
+
+    missing = tmp_path / "gone"
+    assert gate._sync_pruned_images([(missing, device), (tops[1], device)], "gate") == 0
+    assert synced == [device], "a deleted target dir doesn't veto its sibling's image"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="syncfs and sysfs are Linux")
+def test_the_syncfs_and_sysfs_seams_run_for_real(tmp_path: Path) -> None:
+    """#3391 gate-prune-sync: the cases above mock both platform seams, which
+    would leave the ctypes signature and the sysfs path covered only by a
+    hand probe that never reruns. A bad descriptor exercises the call and
+    its errno without syncing anybody's file system, while a fake sysfs
+    root makes the loop lookup answer both ways, so a typo in that path
+    goes red instead of quietly answering None for everything."""
+    gate = _gate_module()
+    with pytest.raises(OSError) as refused:
+        gate._syncfs(-1)
+    assert refused.value.errno == 9
+    assert gate._loop_device(tmp_path / "gone") is None
+    device = tmp_path.stat().st_dev
+    root = tmp_path / "sysfs"
+    entry = root / f"{os.major(device)}:{os.minor(device)}"
+    entry.mkdir(parents=True)
+    assert gate._loop_device(tmp_path, root) is None, "a block device without loop/ isn't one"
+    (entry / "loop").mkdir()
+    assert gate._loop_device(tmp_path, root) == device
+    assert gate._loop_sysfs(tmp_path, root) == entry
+
+
 def test_a_finished_gate_prunes_its_own_targets_and_records_the_bytes(tmp_path: Path) -> None:
     """#940: a gate prunes its own checkout's target dir and nothing else, and
     reports target bytes before and after in its output and its ledger line,
     with the verdict still last; a failed build's leftovers go once older than
-    an hour."""
+    an hour. Its subprocesses get a hang backstop rather than a budget
+    (#3391 gate-prune-sync): fe44's log couldn't separate the host-wide sync
+    this removed from the trim spawn after it, and nothing here asserts
+    latency, so a tight number would only keep pricing the neighbours in."""
     checkout = tmp_path / "checkout"
     (checkout / "scripts").mkdir(parents=True)
     shutil.copy(GATE, checkout / "scripts/gate.py")
@@ -2935,7 +3073,7 @@ def test_a_finished_gate_prunes_its_own_targets_and_records_the_bytes(tmp_path: 
     env["GATE_ADMISSION_RUN_ID"] = "1-leaked-from-an-outer-gate"
     failing = {**env, "GATE_TRIM_COMMAND": f"{PY} -c \"raise SystemExit(5)\""}
     result = subprocess.run([PY, str(checkout / "scripts/gate.py"), "--", PY, "-c", "print('validate: OK')"],
-                            env=env, capture_output=True, text=True, timeout=60)
+                            env=env, capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout
     assert f"cargo target {checkout / 'rs/target'}:" in result.stdout, result.stdout
     assert "pruned 1 stale unit(s)" in result.stdout
@@ -2946,21 +3084,21 @@ def test_a_finished_gate_prunes_its_own_targets_and_records_the_bytes(tmp_path: 
     row = json.loads((tmp_path / "ledger.jsonl").read_text().splitlines()[-1])
     assert row["target_bytes_before"] > row["target_bytes_after"]
     assert row["host_bytes_before"] is None  # a temp dir is not on a slot image
-    assert row["trim_exit"] == 0
+    assert row["trim_exit"] == 0 and row["host_sync_failures"] == 0
 
     unit = checkout / "rs/target/debug/.fingerprint/gone-0123456789abcdee"
     unit.mkdir(parents=True)
     os.utime(unit, (old, old))
     failed_trim = subprocess.run([PY, str(checkout / "scripts/gate.py"), "--", PY, "-c", "print('validate: OK')"],
-                                 env=failing, capture_output=True, text=True, timeout=60)
+                                 env=failing, capture_output=True, text=True, timeout=300)
     assert failed_trim.returncode == 0, "a failing trim never fails the gate"
     assert "gate: trim command exited 5" in failed_trim.stdout, failed_trim.stdout
 
     report = subprocess.run([PY, str(checkout / "scripts/gate.py"), "prune", str(tmp_path / "other/rs/target")],
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, timeout=300)
     assert report.returncode == 2 and "--other-checkouts" in report.stderr
     report = subprocess.run([PY, str(checkout / "scripts/gate.py"), "prune", "--other-checkouts",
-                             str(tmp_path / "other/rs/target")], capture_output=True, text=True, timeout=60)
+                             str(tmp_path / "other/rs/target")], capture_output=True, text=True, timeout=300)
     assert report.returncode == 0 and "would prune 1 stale unit(s)" in report.stdout, report.stdout
     assert stale[1].is_dir(), "a report removes nothing"
 

@@ -6320,6 +6320,9 @@ def _record_ledger(
             "host_bytes_before": (pruned or {}).get("host_bytes_before"),
             "host_bytes_after": (pruned or {}).get("host_bytes_after"),
             "trim_exit": (pruned or {}).get("trim_exit"),
+            # #3391: image file systems that wouldn't sync, so an unsettled
+            # host_bytes_after doesn't read as a settled one (null before it).
+            "host_sync_failures": (pruned or {}).get("host_sync_failures"),
             # #2747: host load over the run, from the journal (nulls
             # when the runner recorded no usable sample).
             **_load_summary(Path(log_path) if log_path else None),
@@ -7123,6 +7126,33 @@ def default_prune_dirs() -> list[Path]:
     return [repo / "rs" / "target", repo / "vibe-talk" / "target"]
 
 
+def _loop_device(path: Path, sysfs_root: Path = Path("/sys/dev/block")) -> int | None:
+    """*path*'s block device number when that device is a loop, else None.
+    This asks the kernel what the device is and nothing about the file
+    behind it, so it still answers where host_allocation can't: a backing
+    file attached under a path this mount namespace doesn't hold, or one
+    whose size no longer matches the device. A btrfs subvolume doesn't
+    answer either, since the kernel gives each one an anonymous device
+    number and the shared image underneath never appears in sysfs under
+    it; #3391 gate-prune-sync leaves that model unsynced on purpose,
+    because its superblock is shared and syncing it would charge every
+    neighbour again."""
+
+    try:
+        device = os.stat(path).st_dev
+    except OSError:
+        return None
+    sysfs = sysfs_root / f"{os.major(device)}:{os.minor(device)}"
+    return device if (sysfs / "loop").is_dir() else None
+
+
+def _loop_sysfs(path: Path, sysfs_root: Path = Path("/sys/dev/block")) -> Path | None:
+    device = _loop_device(path, sysfs_root)
+    if device is None:
+        return None
+    return sysfs_root / f"{os.major(device)}:{os.minor(device)}"
+
+
 def host_allocation(path: Path) -> tuple[Path, int] | None:
     """The host file backing *path*'s file system and the bytes the host has
     allocated to it, when that file system is a loop-mounted image (a slot);
@@ -7135,9 +7165,10 @@ def host_allocation(path: Path) -> tuple[Path, int] | None:
     namespace); a path ending in the same components below one of *path*'s
     ancestors, of exactly the device's size, is taken as that file."""
 
+    sysfs = _loop_sysfs(path)
+    if sysfs is None:
+        return None
     try:
-        device = os.stat(path).st_dev
-        sysfs = Path("/sys/dev/block") / f"{os.major(device)}:{os.minor(device)}"
         backing = Path((sysfs / "loop" / "backing_file").read_text().strip())
         size = int((sysfs / "size").read_text().strip()) * 512
     except (OSError, ValueError):
@@ -7159,14 +7190,86 @@ def _gib(n: int) -> str:
     return f"{n / 2**30:.2f} GiB"
 
 
-def _host_allocations(tops: list[Path]) -> dict[Path, int]:
-    found: dict[Path, int] = {}
+def _image_tops(tops: list[Path]) -> dict[Path, tuple[Path, int]]:
+    found: dict[Path, tuple[Path, int]] = {}
     for top in tops:
         allocation = host_allocation(top) if top.is_dir() else None
         if allocation is not None:
-            found[allocation[0]] = allocation[1]
+            found[top] = allocation
     return found
 
+
+def _host_allocations(tops: list[Path]) -> dict[Path, int]:
+    return {image: allocated for image, allocated in _image_tops(tops).values()}
+
+
+def _syncfs(descriptor: int) -> None:
+    """syncfs(2) on an open directory: this file system's dirty data, and
+    nobody else's. Python doesn't expose it, and only a loop-mounted image
+    reaches here, so the platform is Linux by construction."""
+
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syncfs.argtypes = [ctypes.c_int]
+    libc.syncfs.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if int(libc.syncfs(descriptor)) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _sync_pruned_images(tops: list[tuple[Path, int]], prefix: str) -> int:
+    """Commit each pruned image's frees before its host allocation is read
+    (#3391 gate-prune-sync). Online discard happens as the journal commits,
+    but a host-wide os.sync() charges the gate for every neighbour's dirty
+    data too, and on a hot host that outlasted a test's whole subprocess
+    budget for a target dir that wasn't even on an image. So the sync is
+    scoped twice: syncfs per file system, once however many target dirs sit
+    on it, and only for images something was actually removed from — the
+    caller decides that last part, and it passes the device it saw before
+    pruning, so a target dir replaced since can't send the sync to whatever
+    file system now stands there. A file system that won't sync is named
+    and left, counted in the return so the ledger doesn't dress an
+    unsettled allocation up as a settled one, and a prune never fails a
+    gate."""
+
+    by_device: dict[int, list[Path]] = {}
+    for top, device in tops:
+        by_device.setdefault(device, []).append(top)
+    failures = 0
+    for device, candidates in by_device.items():
+        # A target dir deleted or replaced since the prune says nothing
+        # about its sibling on the same image, so each candidate gets its
+        # chance to open and match; only the syncfs call itself runs once,
+        # because a file system that refused it would refuse it again.
+        opened: tuple[Path, int] | None = None
+        problems: list[str] = []
+        for top in candidates:
+            try:
+                descriptor = os.open(top, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY)
+            except OSError as exc:
+                problems.append(f"{top}: {exc}")
+                continue
+            if os.fstat(descriptor).st_dev == device:
+                opened = (top, descriptor)
+                break
+            os.close(descriptor)
+            problems.append(f"{top}: the target dir is no longer on the image that was pruned")
+        if opened is None:
+            failures += 1
+            print(f"{prefix}: could not sync {candidates[0]}'s image file system: "
+                  + "; ".join(problems), flush=True)
+            continue
+        top, descriptor = opened
+        try:
+            _syncfs(descriptor)
+        except (AttributeError, ImportError, OSError) as exc:
+            failures += 1
+            print(f"{prefix}: could not sync {top}'s image file system: {exc}", flush=True)
+        finally:
+            os.close(descriptor)
+    return failures
 
 def _settled_host_allocations(tops: list[Path], *, limit_s: float = 15.0) -> dict[Path, int]:
     """Host allocations once they stop falling. An image's online discards
@@ -7211,8 +7314,16 @@ def prune_targets(tops: list[Path], *, keep_hours: float = PRUNE_KEEP_HOURS, dry
     target dirs, and allocated on the host to their images (None when they are
     not on a loop-mounted image)."""
 
-    hosts_before = _host_allocations(tops)
+    image_tops = _image_tops(tops)
+    hosts_before = {image: allocated for image, allocated in image_tops.values()}
+    # The sync's condition is the loop device, not a resolved allocation:
+    # an image whose backing file this namespace can't find still has a
+    # journal holding the frees, and the trim after it still wants them
+    # committed (#3391 gate-prune-sync).
+    loop_devices = {top: device for top in tops if top.is_dir()
+                    for device in [_loop_device(top)] if device is not None}
     before_total = after_total = removed = 0
+    pruned_images: list[tuple[Path, int]] = []
     for top in tops:
         if not top.is_dir():
             continue
@@ -7223,7 +7334,10 @@ def prune_targets(tops: list[Path], *, keep_hours: float = PRUNE_KEEP_HOURS, dry
         after = before - freed if dry_run else _tree_bytes(top)
         before_total += before
         after_total += after
-        removed += sum(r.units + r.incremental for r in results)
+        gone = sum(r.units + r.incremental for r in results)
+        removed += gone
+        if gone and top in loop_devices:
+            pruned_images.append((top, loop_devices[top]))
         verb = "would prune" if dry_run else "pruned"
         line = (f"{prefix}: cargo target {top}: {_gib(before)} -> {_gib(after)} ({verb} "
                 f"{sum(r.units for r in results)} stale unit(s) and "
@@ -7234,8 +7348,10 @@ def prune_targets(tops: list[Path], *, keep_hours: float = PRUNE_KEEP_HOURS, dry
         print(line, flush=True)
     hosts_after = hosts_before
     trim_exit = None
+    sync_failures = 0
     if not dry_run and removed:
-        os.sync()  # online discard happens as the journal commits the frees
+        if pruned_images:
+            sync_failures = _sync_pruned_images(pruned_images, prefix)
         trim_exit = _trim(prefix)
         hosts_after = _settled_host_allocations(tops) if hosts_before else {}
     for image, allocated in hosts_before.items():
@@ -7247,6 +7363,7 @@ def prune_targets(tops: list[Path], *, keep_hours: float = PRUNE_KEEP_HOURS, dry
         "host_bytes_before": sum(hosts_before.values()) if hosts_before else None,
         "host_bytes_after": sum(hosts_after.values()) if hosts_after else None,
         "trim_exit": trim_exit,
+        "host_sync_failures": sync_failures,
     }
 
 
@@ -7272,7 +7389,9 @@ def run_prune(argv: list[str]) -> int:
             "checkout's target dirs when it finishes; this command reports, and with --apply "
             "removes, by hand. Target dirs cargo is using are skipped. For target dirs on a "
             "loop-mounted image it also reports the host's allocation to that image before and "
-            "after; with --apply, $GATE_TRIM_COMMAND (if set) runs once anything was freed."
+            "after, syncing only the image file systems it removed something from so the "
+            "frees commit first; with --apply, $GATE_TRIM_COMMAND (if set) runs once anything "
+            "was freed."
         ),
         epilog=(
             "Examples:\n"
