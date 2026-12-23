@@ -41551,8 +41551,10 @@ def _assert_eden_checkout_safe_timed(
         raise Refusal(str(exc)) from exc
     # No revision pin (#1702): a clean checkout may sit at any
     # revision whose drafts accounting accepts; the observed
-    # revision is recorded on the returned checkout and lands in
-    # the finish receipt.  Dirt still refuses.
+    # working-copy parent is recorded on the returned checkout and
+    # lands in the finish receipt, where the checked-out revision
+    # would have named the base a committed slot started from
+    # (#3372).  Dirt still refuses.
     rc, stdout, stderr = runner(["sl", "-R", str(path), "status"])
     if rc != 0:
         raise Refusal(f"checkout {checkout.name} Sapling status failed: {stderr.strip()}")
@@ -41562,7 +41564,7 @@ def _assert_eden_checkout_safe_timed(
             f"checkout {checkout.name} has uncommitted Sapling changes ({first}); "
             "preserve them (salvage bundle) before finishing"
         )
-    return dataclasses.replace(checkout, head=info.revision)
+    return dataclasses.replace(checkout, head=info.current_revision)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42243,11 +42245,15 @@ def _enumerate_eden_manifest_timed(
             f"checkout {checkout.name} Sapling revision is unreadable: "
             f"{source_revision!r}"
         )
-    if source_revision != info.revision:
+    # Judge Sapling's ``.`` against Eden's working-copy parent, not
+    # ``checked_out_revision`` (#3372): that field can lag a commit,
+    # so the old comparison refused every committed slot by
+    # construction, however clean its archive would have been.
+    if source_revision != info.current_revision:
         raise Refusal(
-            f"checkout {checkout.name} Eden revision {info.revision} does "
-            f"not match its working-copy parent {source_revision}; "
-            "refusing Eden salvage"
+            f"checkout {checkout.name} Eden reports its working copy at "
+            f"{info.current_revision}, but Sapling's revision is "
+            f"{source_revision}; refusing Eden salvage"
         )
     raw_entries = _eden_expanded_entries(
         mount, checkout.name, _eden_status_entries(runner, mount, checkout.name)
@@ -43297,8 +43303,9 @@ def _verify_eden_archive_timed(
     scratch (a clone whose sharing is proven off -- no sharedpath,
     hardlinks broken, no shared store inodes -- so its imports
     cannot leak into every sibling checkout sharing the source
-    store) where the chain is importable (merge drafts are covered
-    by the bundle proof and marked bundle-only); the working-copy
+    store) where the chain is importable (merges, and drafts whose
+    extras a patch doesn't carry, are covered by the bundle proof
+    and marked bundle-only); the working-copy
     patch is applied at the
     source revision and its files compared, executable bits
     included. Isolation is asserted before any scratch write and
@@ -43337,6 +43344,7 @@ def _verify_eden_archive_timed(
     manifest = _manifest_from_receipt(receipt, archive_dir)
     bundle_info = receipt.get("bundle")
     patch_results: list[dict[str, object]] = []
+    lossy: frozenset[str] = frozenset()
     scratch_root = Path(tempfile.mkdtemp(prefix=".eden-verify-", dir=str(archive_dir.parent)))
     try:
         if isinstance(bundle_info, Mapping):
@@ -43389,6 +43397,16 @@ def _verify_eden_archive_timed(
                         f"draft {draft.node} is {observed.phase} after unbundle",
                     )
             verification["bundle"] = "verified"
+            # Which drafts a patch can't reproduce, read from the
+            # bundle itself (#3372): the graph scratch holds the
+            # lossless commits, so an archive whose checkout is gone
+            # answers the same way and no receipt field has to change.
+            try:
+                lossy = eden.drafts_with_unexported_extras(
+                    runner, str(graph), tuple(draft.node for draft in manifest.drafts)
+                )
+            except eden.EdenError as exc:
+                return fail("bundle-parents", str(exc))
         # Patch and working-copy verification in a store-isolated
         # clone scratch (#2824 cold review): the clone transfers
         # the whole commit graph (a narrow pull into an `sl init`
@@ -43406,13 +43424,14 @@ def _verify_eden_archive_timed(
         # already present in the clone. Drafts import in revision
         # order, so a draft parent is imported (or, for a merge
         # parent, already cloned) before its child needs it; a
-        # parent absent from the clone is pulled, and only a
-        # parent neither cloned nor pullable downgrades the
-        # draft to bundle-only.
+        # parent absent from the clone is pulled. A parent neither
+        # cloned nor pullable downgrades the draft to bundle-only, and
+        # so does an extra the export doesn't carry (#3372), since
+        # `import --exact` there refuses an archive that lost nothing.
         #
         # The clone runs only where something needs proving in it
-        # (#3187): a non-merge draft patch to import, or a
-        # working-copy patch to apply. It used to run
+        # (#3187): an importable draft patch, or a working-copy patch
+        # to apply. It used to run
         # unconditionally, so a custody-only archive -- a receipt
         # and nothing else -- paid for a clone of the whole backing
         # graph, and so did an archive of untracked files or of a
@@ -43426,7 +43445,8 @@ def _verify_eden_archive_timed(
         patch_info = receipt.get("working_copy_patch")
         clone: Path | None = None
         if isinstance(patch_info, Mapping) or any(
-            len(draft.parents) <= 1 for draft in manifest.drafts
+            len(draft.parents) <= 1 and draft.node not in lossy
+            for draft in manifest.drafts
         ):
             clone = scratch_root / "patch-clone"
             rc, _out, stderr = runner(
@@ -43447,7 +43467,16 @@ def _verify_eden_archive_timed(
                     "reason": "merge draft; covered by the bundle proof",
                 })
                 continue
-            assert clone is not None  # the clone runs for a non-merge draft
+            if draft.node in lossy:
+                patch_results.append({
+                    "node": draft.node, "result": "bundle-only",
+                    "reason": (
+                        "commit extras a patch doesn't carry; "
+                        "covered by the bundle proof"
+                    ),
+                })
+                continue
+            assert clone is not None  # the clone runs for an importable draft
             parent = draft.parents[0] if draft.parents else "null"
             rc, _out, _err = runner(["sl", "-R", str(clone), "goto", parent])
             if rc != 0:
@@ -62963,11 +62992,11 @@ def _provision_eden_slot(
         )[0],
         repository=backing,
         branch=eden.EDEN_BRANCH,
-        start_point=info.revision,
+        start_point=info.current_revision,
         remote=eden.EDEN_REMOTE,
         remote_url_sha256=hashlib.sha256(backing.encode("utf-8")).hexdigest(),
         landed_ref=eden.EDEN_LANDED_REF,
-        head=info.revision,
+        head=info.current_revision,
         containing_remote_refs=(),
         vcs="eden",
     )

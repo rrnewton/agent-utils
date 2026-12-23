@@ -4162,6 +4162,23 @@ draft is in this ledger as an ancestor; finish labels it
 it, and `--discard-unaccounted` will not discard it — rebase
 off it, or let its own slot land it.
 
+Wrkslots judges and records an Eden checkout by the
+`working_copy_parent` that `eden info` reports, because that's
+Sapling's `.` while `checked_out_revision` can stay at the base
+the daemon checked out (#3372 eden-salvage-working-copy-parent).
+A daemon that doesn't report the parent falls back to the
+checked-out revision, and one that reports it as anything but a
+node refuses, since falling back there would judge a revision
+that may lag the working copy. The current position still decides
+what's owned: a working copy in the middle of a rebased stack
+salvages the drafts under it, while a tip above it that no capture
+saw takes custody in the receipt and stays in the backing. A
+rewritten draft reads `bundle-only` there too, because amending or
+rebasing leaves extras in the commit that `sl export --git` doesn't
+carry, so no patch can reproduce its node; the bundle beside the
+patch carries the exact commit, and verification reads the extras
+from that bundle rather than from a checkout that may be gone.
+
 Retirement is `wrkslots remove <slot> --coordinator-pid <pid>
 --expected-generation N` (there is no `retire` verb;
 `retire-pending` only batches `remove`). Eden salvage runs on

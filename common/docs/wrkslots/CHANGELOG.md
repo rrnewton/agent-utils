@@ -5,6 +5,26 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.29.2] - 2026-12-22
+
+### Fixed
+
+- Eden salvage no longer refuses a slot for having committed
+  anything (#3372 eden-salvage-working-copy-parent). Wrkslots now
+  reads `working_copy_parent` from `eden info` and judges Sapling's
+  `.` against it, where `checked_out_revision` can stay at the base
+  the daemon checked out. The clean proof and creation record that
+  same working copy, so a committed slot doesn't archive the base it
+  already left and a validate checkout that commits after its
+  journal write doesn't look unmoved. A daemon that doesn't report
+  the parent falls back to the checked-out revision, while one that
+  reports it as anything but a node refuses in both editions.
+  A rewritten draft reads `bundle-only` as well, because its extras
+  aren't in any patch and the bundle carries the exact commit. What a
+  slot owns didn't change: the ledger capture still reads the current
+  stack, so a tip above a mid-stack working copy that no capture saw
+  takes custody and stays in the backing.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

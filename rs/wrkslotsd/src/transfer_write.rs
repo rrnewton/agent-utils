@@ -297,6 +297,51 @@ fn git_status_scrubbed(repo: &Path, args: &[std::ffi::OsString]) -> Result<Vec<u
     Ok(output.stdout)
 }
 
+/// Parse `eden info` the way Python's `eden.parse_info` does
+/// (#3372), and answer with the working copy's current revision.
+/// `working_copy_parent` is Sapling's `.`, while
+/// `checked_out_revision` can lag it after a commit, so an absent
+/// parent falls back to the checked-out revision for an older
+/// daemon and a parent that's present but null or not a node
+/// refuses. Eden removal and its salvage stay with Python, while
+/// finish here still judges an Eden checkout with Git, a parity
+/// gap that predates #3372 and isn't closed here. A rename's clean
+/// proof is therefore this edition's only `eden info` reader, and
+/// the validation still has to match Python's for every answer a
+/// daemon can give, or a rename would succeed here over one Python
+/// refuses.
+fn eden_info_current_revision(stdout: &str) -> Result<String> {
+    let parsed: Value = serde_json::from_str(stdout)
+        .map_err(|error| format!("eden info returned invalid JSON: {error}"))?;
+    let Some(raw) = parsed.as_object() else {
+        return Err("eden info returned a non-object JSON value".to_string());
+    };
+    let mut checked = "";
+    for key in ["mount", "state_dir", "backing_repo", "checked_out_revision"] {
+        let value = raw.get(key).and_then(Value::as_str).unwrap_or_default();
+        if value.is_empty() {
+            return Err(format!("eden info is missing {key}"));
+        }
+        if key == "checked_out_revision" {
+            checked = value;
+        }
+    }
+    let node = |value: &str| {
+        value.len() == 40
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    if !node(checked) {
+        return Err("eden info has an invalid checked_out_revision".to_string());
+    }
+    match raw.get("working_copy_parent") {
+        None => Ok(checked.to_string()),
+        Some(Value::String(parent)) if node(parent) => Ok(parent.clone()),
+        Some(_) => Err("eden info has an invalid working_copy_parent".to_string()),
+    }
+}
+
 /// The Eden clean proof for a rename (#2520), mirroring the Python
 /// `_assert_eden_checkout_safe`: the daemon answers for the mount
 /// and Sapling reports a clean working copy. An Eden backing is a
@@ -329,15 +374,7 @@ fn assert_eden_clean_for_rebind(
         ]),
         &format!("checkout {name} Eden daemon does not answer"),
     )?;
-    let parsed: Value = serde_json::from_str(&info)
-        .map_err(|error| format!("eden info returned invalid JSON: {error}"))?;
-    let revision = parsed
-        .get("checked_out_revision")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if revision.is_empty() {
-        return Err("eden info is missing checked_out_revision".to_string());
-    }
+    eden_info_current_revision(&info)?;
     let status = run_checked(
         "sl",
         &os_args(&["-R", &path.to_string_lossy(), "status"]),
@@ -1581,7 +1618,9 @@ pub(crate) fn transfer_owner(
 
 #[cfg(test)]
 mod tests {
-    use super::{cgroup_in_slot_box, split_status_lines, successor_task_scope};
+    use super::{
+        cgroup_in_slot_box, eden_info_current_revision, split_status_lines, successor_task_scope,
+    };
     use crate::status_state::Identity;
 
     fn identity_in(cgroup_path: String) -> Identity {
@@ -1611,6 +1650,49 @@ mod tests {
             "{manager}/app.slice/wrkslots-test-2179-never-started.scope"
         )))
         .is_none());
+    }
+
+    // #3372: the same daemon answers Python's parser accepts and
+    // refuses, so a rename can't succeed in one edition over an
+    // answer the other refuses.
+    #[test]
+    fn eden_info_judges_the_working_copy_parent_as_python_does() {
+        let base = "a".repeat(40);
+        let draft = "b".repeat(40);
+        let info = |extra: &str| {
+            format!(
+                r#"{{"mount":"/m","state_dir":"/s","backing_repo":"/r","checked_out_revision":"{base}"{extra}}}"#
+            )
+        };
+        assert_eq!(
+            eden_info_current_revision(&info(&format!(r#","working_copy_parent":"{draft}""#)))
+                .unwrap(),
+            draft
+        );
+        assert_eq!(eden_info_current_revision(&info("")).unwrap(), base);
+        for extra in [
+            r#","working_copy_parent":null"#,
+            r#","working_copy_parent":"not-a-node""#,
+            r#","working_copy_parent":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB""#,
+        ] {
+            assert_eq!(
+                eden_info_current_revision(&info(extra)).unwrap_err(),
+                "eden info has an invalid working_copy_parent"
+            );
+        }
+        assert_eq!(
+            eden_info_current_revision(
+                r#"{"mount":"/m","state_dir":"/s","backing_repo":"/r","checked_out_revision":"x"}"#
+            )
+            .unwrap_err(),
+            "eden info has an invalid checked_out_revision"
+        );
+        assert_eq!(
+            eden_info_current_revision(r#"{"state_dir":"/s"}"#).unwrap_err(),
+            "eden info is missing mount"
+        );
+        assert!(eden_info_current_revision("[]").is_err());
+        assert!(eden_info_current_revision("{").is_err());
     }
 
     #[test]
