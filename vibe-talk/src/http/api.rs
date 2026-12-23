@@ -4557,12 +4557,27 @@ pub(super) async fn extract_glossary_reply(
         .await
         .map_err(|error| format!("searching for the agent reply failed: {error}"))?;
         let oldest = answer.hits.iter().filter_map(|m| m.created_ms()).min();
-        let done = answer.hits.len() < 50 || oldest.is_none_or(|at| at <= asked_ms);
+        let resume = answer.resume_below_ms;
         hits.extend(answer.hits);
-        if done {
+        if oldest.is_some_and(|at| at <= asked_ms) || resume.is_none() {
             break;
         }
-        below_ms = oldest;
+        if resume.is_some_and(|at| at <= asked_ms) {
+            break;
+        }
+        below_ms = resume;
+        if below_ms.is_none() {
+            break;
+        }
+    }
+    if hits
+        .iter()
+        .filter_map(|m| m.created_ms())
+        .min()
+        .is_some_and(|at| at > asked_ms)
+        && below_ms.is_some()
+    {
+        return Err("reply search didn't reach the question within its page bound".to_owned());
     }
     // Where the provider names its coding agents, only they can answer.
     // Replies to the question come first, then the earliest mentions: a
@@ -4634,6 +4649,15 @@ pub(super) async fn extract_glossary_reply(
     let Some((reply, definition)) = found else {
         return Ok(None);
     };
+    if let Some(row) = dynamic_glossary_entries(state).into_iter().find(|row| {
+        row.channel.as_deref() == Some(channel_id)
+            && row.norm == crate::glossary_dynamic::normalize(term)
+    }) {
+        return Ok(Some(ExtractedDefinition {
+            definition: row.definition,
+            href: String::new(),
+        }));
+    }
     let provider = state
         .channel(channel_id)
         .and_then(|c| c.provider)
@@ -5902,6 +5926,11 @@ pub async fn catchup(
             window: window.clone(),
             covered_ids: built.unread_ids.clone(),
             cited_ids: cited_ids.clone(),
+            cited_addresses: {
+                let mut held: Vec<_> = trusted.iter().cloned().collect();
+                held.sort();
+                held
+            },
             fresh_ids: Vec::new(),
             markable_ids: built.markable_ids.clone(),
             footer_links: footer_links.clone(),
@@ -6269,13 +6298,7 @@ pub async fn catchup_update(
             })
         })
         .collect();
-    // Old citations resolve again from the ids the server recorded. Prose
-    // is never evidence: a model-written relative link stays refused.
-    for id in &summary.cited_ids {
-        if let Some((_, address, in_scope)) = cite(id) {
-            trusted.insert(crate::catchup::trusted_cite_address(&address, in_scope));
-        }
-    }
+    trusted.extend(summary.cited_addresses.iter().cloned());
     let delta_html = crate::render::body_html_catchup(
         &delta_text,
         crate::render::markup_for(&state.config, &fetched.channel),
@@ -6285,7 +6308,9 @@ pub async fn catchup_update(
     let (text, text_html, fresh_ids) = if nothing_new {
         (summary.text.clone(), summary.text_html.clone(), Vec::new())
     } else {
-        let merged_text = crate::catchup::merge_product_ops(&summary.text, &delta_text);
+        let merged_text = (!summary.cited_addresses.is_empty() || summary.cited_ids.is_empty())
+            .then(|| crate::catchup::merge_product_ops(&summary.text, &delta_text))
+            .flatten();
         let text = merged_text
             .clone()
             .unwrap_or_else(|| format!("{}\n\n{}", summary.text, delta_text));
@@ -6380,6 +6405,11 @@ pub async fn catchup_update(
         window: window.clone(),
         covered_ids: merged_covered,
         cited_ids: merged_cited,
+        cited_addresses: {
+            let mut held: Vec<_> = trusted.iter().cloned().collect();
+            held.sort();
+            held
+        },
         fresh_ids,
         markable_ids: merged_markable,
         footer_links: merged_links,
@@ -6690,6 +6720,11 @@ pub async fn catchup_new_summary(
         window: window.clone(),
         covered_ids: delta_ids.clone(),
         cited_ids: cited_ids.clone(),
+        cited_addresses: {
+            let mut held: Vec<_> = trusted.iter().cloned().collect();
+            held.sort();
+            held
+        },
         fresh_ids: Vec::new(),
         markable_ids: delta_built.markable_ids.clone(),
         footer_links: footer_links.clone(),

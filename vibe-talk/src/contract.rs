@@ -2424,6 +2424,11 @@ pub struct CatchupResponse {
     /// this set; absent from an older server, which cited nothing it could name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cited_ids: Vec<MessageId>,
+    /// Exact citation addresses the server shaped into `text`. Update trusts
+    /// these recorded addresses when it re-renders merged sections; it never
+    /// parses addresses back out of model prose. Absent in legacy records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cited_addresses: Vec<String>,
     /// The latest incremental Update's cited ids (`#1388` landing 2), drawn
     /// green by the page until read or the next Update; absent otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2463,6 +2468,11 @@ pub struct DiscussSummary {
     pub covered_ids: Vec<MessageId>,
     /// The cited subset of `covered_ids`, first-citation order.
     pub cited_ids: Vec<MessageId>,
+    /// Exact citation addresses the server shaped into `text`. Update trusts
+    /// these recorded addresses when it re-renders merged sections; it never
+    /// parses addresses back out of model prose. Absent in legacy records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cited_addresses: Vec<String>,
     /// The latest incremental Update's cited ids (`#1388` landing 2): the page
     /// draws their bullets/sections green until read or the next Update.
     /// Absent in records saved before the field existed.

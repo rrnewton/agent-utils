@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.4 — 2026-12-23
+
+Fresh summaries record exactly the citation addresses the server shaped, and the page stamps its glossary terms with the channel they came from. (#3233 vibe-talk-glossary-calibration)
+
 ## 0.20.3 — 2026-12-23
 
 Model prose can't mint links any more, because Update resolves old citations from the ids the server recorded rather than addresses parsed back out of a summary. The page's glossary list asks for its channel now, and a delete tombstones the rows actually shown there. (#3233 vibe-talk-glossary-calibration)

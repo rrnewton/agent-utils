@@ -65,6 +65,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   const { listen, unmount } = createListening();
   let terms: GlossaryTerm[] = [];
   let byNorm = new Map<string, GlossaryTerm>();
+  let termsChannel = "";
   let anchor: { top: number; left: number; bottom: number } | null = null;
   // `#2233`. The known term the popover shows (null while it looks up or found nothing), and what
   // opened the popover: the full-screen glossary opens at that term and gives the focus back there.
@@ -311,7 +312,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   }
 
   function linkTermsIn(root: ParentNode, force = false): void {
-    if (!terms.length) return;
+    if (!terms.length || termsChannel !== deps.selectedChannelId()) return;
     // A document with no tree walker (a test's DOM) links nothing; every browser has one.
     if (typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") return;
     // While any selection stands, linking anywhere risks the list rebuild
@@ -394,10 +395,20 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
 
   /** Read the known terms and link them in the lists; rejects when they could not be read. */
   async function fetchTerms(): Promise<GlossaryTerm[]> {
-    const answer = (await deps.api(`/api/v1/glossary/terms?channel=${encodeURIComponent(deps.selectedChannelId())}`, { method: "GET" })) as {
+    const channel = deps.selectedChannelId();
+    const answer = (await deps.api(`/api/v1/glossary/terms?channel=${encodeURIComponent(channel)}`, { method: "GET" })) as {
       terms?: GlossaryTerm[];
     };
+    if (channel !== deps.selectedChannelId()) return [];
     const list = answer && Array.isArray(answer.terms) ? answer.terms : [];
+    for (const id of ["discord-log", "pinned-log"]) {
+      const root = document.getElementById(id);
+      if (!root) continue;
+      for (const button of Array.from(root.querySelectorAll(".glossary-term"))) {
+        button.replaceWith(document.createTextNode(button.textContent || ""));
+      }
+    }
+    termsChannel = channel;
     terms = [...list].sort((a, b) => b.term.length - a.term.length);
     byNorm = new Map(terms.map((entry) => [normalize(entry.term), entry]));
     const log = document.getElementById("discord-log");
@@ -515,7 +526,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       target && typeof target.closest === "function" ? target.closest(".glossary-term") : null;
     if (termButton) {
       const held = termButton as HTMLElement;
-      const entry = byNorm.get(normalize(held.getAttribute("data-glossary-term") || held.textContent || ""));
+      const entry = termsChannel === deps.selectedChannelId() ? byNorm.get(normalize(held.getAttribute("data-glossary-term") || held.textContent || "")) : undefined;
       if (entry) {
         const rect = termButton.getBoundingClientRect();
         anchor = { top: rect.top, left: rect.left, bottom: rect.bottom };
