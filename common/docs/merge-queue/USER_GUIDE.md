@@ -1853,7 +1853,10 @@ merge-queue init --land command \
 
 A lander script that rebase-merges one pull request through the hosting service plugs in the same
 way (`--land-command 'my-lander --pr "$MQ_PR" --expect-tree "$MQ_EXPECTED_TREE"'`): it should push
-`MQ_PREFIX` to the change's branch, merge exactly that head, and fail rather than retry.
+`MQ_PREFIX` to the change's branch, merge exactly that head, and fail rather than retry. The command
+runs through `sh -c`, so whatever it calls — `gh`, `curl`, a push — carries the identity its author
+arranged for it, and a pacing wrapper covers it only where the command names one or finds it first on
+`PATH`.
 
 ## Keeping the base green
 

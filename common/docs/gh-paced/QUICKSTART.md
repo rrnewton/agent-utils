@@ -68,8 +68,8 @@ match wins:
    (`rs/target/release/gh-paced` or `rs/target/<host>/release/gh-paced`), then
    a `gh-paced` in a nonempty `PATH` entry. It wraps the real gh:
    `$GH_PACED_REAL_GH`, else the first `gh` in a nonempty entry that might not
-   itself wrap gh-paced, since any readable script naming gh-paced is too
-   wrapper-shaped to wrap again. The account is configured outright in
+   itself wrap gh-paced, since any readable script naming gh-paced anywhere
+   in it, and a hardlink to gh-paced, are too wrapper-shaped to wrap again. The account is configured outright in
    `$GH_PACED_ACCOUNT`. With no account configured the tool refuses: the
    active gh login isn't a configuration, and nothing asks gh or GitHub who
    the caller might be;
@@ -79,16 +79,23 @@ match wins:
    shell script carrying the exact marker line `# gh-paced-wrapper/v1` and an
    exec line that hands gh-paced the account and host — while a plain binary,
    a stub, an unreadable file or a comment naming gh-paced refuses instead,
-   naming the account. Without an account plain `gh` still answers, since
-   gh-paced stays optional for a tool installed alone, and that route is
-   neither paced nor identity-proved.
+   naming the account. Without an account the first plain `gh` in a nonempty
+   entry still answers as the absolute file judged, since gh-paced stays
+   optional for a tool installed alone, while no candidate at all refuses
+   rather than returning a bare `gh` a spawn could read as `./gh`. That route
+   is neither paced nor identity-proved.
 
-One host rule covers every configured route, and `gh-team` follows it for
-direct `PATH` callers too. Each nonempty `$GH_HOST` and `$GH_TEAM_HOST` is
-normalized the way gh-paced normalizes a host, two different hosts refuse
-naming both variables, one wins, and neither means github.com. A configured
-route carries that identity in the environment it hands the gh child, so a
-wrapper branch can't drop a tenant and run the same login name on github.com.
+One host rule covers every configured route, gh-paced itself included, and
+`gh-team` follows it for direct `PATH` callers too. Each nonempty `$GH_HOST`
+and `$GH_TEAM_HOST` first has to be a hostname gh-paced would accept — `.`,
+`:443` and `github.com:443:443` refuse where they're read, since normalization
+alone laundered the first two into github.com — and it's then normalized, two
+different hosts refuse naming both variables, one wins, and neither means
+github.com. A direct call carrying only `$GH_TEAM_HOST` therefore runs on that
+tenant. A configured route carries that identity in the environment it hands
+the gh child, and every gh-paced child sees the settled account and host in all
+three variables, so a wrapper branch or an extension calling back through
+`GH_PATH` can't drop a tenant and run the same login name on github.com.
 Empty `PATH` entries are skipped rather than treated as the current
 directory, and a candidate comes back as the canonical absolute file the
 resolver judged, so `PATH=:/team/bin` can't approve the team wrapper and then
@@ -105,18 +112,28 @@ local-ci-hub's remote provider (which dispatches workflows, so it writes) and
 the minibeads submodule all run `gh` from `PATH`, so `gh-team` first on the
 agents' `PATH` covers them — although minibeads' `--token` loses its meaning
 there, since the wrapper drops that variable and a bot-attributed call goes
-out as the configured account, with nothing warning anybody. The Python
+out as the configured account, with nothing warning anybody; that reading comes
+from the pinned submodule, which an archive without submodules can't check,
+since `ext/minibeads` is an empty gitlink there. The Python
 planner's `--gh-cmd` bypasses the resolver completely. Networked git is a
 class of its own: the merge queue lands by pushing beside its fetches and
 `ls-remote` reads, and anything that fetches, pushes, clones or runs
 `ls-remote` authenticates however git's configuration says, so a wrapper
 reaches it only when the credential helper happens to be
-`!gh auth git-credential` with `gh` resolving to the wrapper. The merge queue
+`!gh auth git-credential` with `gh` resolving to the wrapper, and an SSH clone
+authenticates through a key rather than the proved token. Configurable commands
+are another class — the planner's `--priority-cmd` through `bash -c`, the merge
+queue's `land.command` through `sh -c`, wrkviz's explicit pull-metadata
+transport — since whatever a configured command or a supplied HTTP client runs
+is its author's choice. GitHub Actions writes with the workflow token GitHub
+mints for each run instead: this repository's nightly notifier creates and
+comments on issues with `issues: write`, several workflows upload artifacts,
+and the Pages workflow deploys the site. The merge queue
 and wrkslots' credential helper prefer `$FLEET_REAL_GH`, the real CLI by
 design, and vibe-talk makes its own bearer-authenticated HTTP requests for
 documents and pull-request names, with one token file, per-owner token files
 or a token command as its source, so no arrangement of `PATH` covers those.
-The user guide has the whole inventory.
+The user guide has the inventory.
 
 For this repository the configured account is `rrnewton`, the owner's own
 account. The shared bot the work used to run under is suspended, which is why
@@ -132,10 +149,16 @@ isn't one, and gives gh that credential and no other real one. Ambient token
 variables don't survive, the active account never answers for a configured
 one, and a hostname, a repository in any spelling gh accepts, an api,
 positional or named flag URL, or a git credential request naming another
-host refuses at exit 64; a gist name counts as the host beside it, and a
+host refuses at exit 64, as a same-host target carrying another credential in
+its userinfo or query does, `git@`, the configured account and a bare
+`x-access-token` excepted; a gist name counts as the host beside it, and a
 positional counts by the place it stands in, so a clone's directory isn't
-one, unless an empty positional uncounts the places, when every positional
-answers in both readings and every api positional counts as an endpoint. An
+one. An empty positional or a bare `-` uncounts the places, though, and a word
+past the judged places answers in both readings beside them, a clone's
+directory and a skill path keeping their exemptions, while `config get` and
+`config set` take no word past their key and a set's value. Every api positional
+counts as an endpoint, and a plainly URL-shaped word answers on a modelled
+command whose positionals aren't text. An
 unambiguous target flag is judged wherever it stands on a modelled command,
 so `search issues --hostname tenant.ghe.com` refuses beside `pr view --url
 <tenant>`; only `--template` and `--source` keep their scope, since a Go
@@ -153,12 +176,20 @@ target, half-spelled schemes (`https:/`, `https:///`, `//`, a backslash
 authority, an unknown scheme with no authority behind it), userinfo, a
 single-label bare URL, collapsed empty parts and `secret`/`variable --repos`
 lists included, while quoted list values and `auth git-credential -- get` are
-read the way gh reads them, and one endpoint normaliser cleans backslashes,
-empty and dot segments and their percent escapes before the admin check, the
-allowlist or any record sees a path. `GIT_*` is deny-by-default for every
-spawn, with a small exact allowlist and `SSH_ASKPASS` dropped beside the rest,
-so a clone's environment can't replace its transport and a prepared
-repository's own `.git/config` can't arrive through `GIT_DIR` either. That
+read the way gh reads them. One endpoint normaliser decodes percent escapes
+for the unreserved set, the separators and the percent itself, repeated until
+nothing changes, and cleans backslashes and empty and dot segments; every
+judgment then reads one canonical form, where an Enterprise prefix drops and a
+structural word in a structural place reads as itself whatever case or suffix
+it carries. `repos/o/r/%68ooks` and `hooks.json` therefore reach the admin
+check, `api/v3/search/issues` charges SEARCH, and a branch, a label and a
+`contents/` path stay exactly as spelled. `GIT_*` is deny-by-default for every
+spawn, with a small exact allowlist, and the certificate and TLS variables go
+by stack beside it — `SSL_*`, `OPENSSL_*`, `CURL_*`, `GNUTLS_*`, `X509_*`,
+keylogs, `GODEBUG` and the named CA bundles — as `GH_DEBUG` and the browser
+and pager programs do, so a clone's environment can't replace its transport, a
+prepared repository's own `.git/config` can't arrive through `GIT_DIR`, and no
+per-call variable chooses a certificate authority beside the caller's proxy. That
 costs something real: the traces won't trace, and repository discovery comes
 from the working directory alone, so a hook that exports `GIT_DIR` and a bare
 repository named only that way won't find their repository through the pacer.
@@ -195,16 +226,17 @@ Or make your own `gh` wrapper script hand every call to it:
 # A gh wrapper: the identity comes from the environment, then gh-paced
 # proves and paces it. Nothing here is hard-coded to one account or host.
 set -euo pipefail
-paced=/opt/tools/bin/gh-paced   # wherever you installed it
+paced=/opt/tools/bin/gh-paced   # wherever you installed it, by absolute path
 real_gh=/usr/bin/gh
-[ -x "$paced" ] || { echo "gh: $paced is missing; refusing to call GitHub unpaced" >&2; exit 127; }
+# ASCII trimming and case folding only, here and below: [:space:] and
+# ${host,,} follow the locale otherwise, while the resolvers trim ASCII.
 trim() {
-    local v="$1"
+    local LC_ALL=C v="$1"
     v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
     printf '%s' "$v"
 }
 normalize_host() {  # the form gh-paced compares: lower case, no trailing
-    local host name port digits   # dot, :443 dropped, another port kept
+    local LC_ALL=C host name port digits   # dot, :443 dropped, another port kept
     host="$(trim "$1")"; host="${host,,}"; host="${host%:}"
     if [[ "$host" == *:* ]]; then
         port="${host##*:}"; name="${host%:*}"
@@ -220,12 +252,22 @@ normalize_host() {  # the form gh-paced compares: lower case, no trailing
     fi
     printf '%s' "${host%.}"
 }
-shown_host() {  # only a hostname keeps its spelling in a refusal
-    local host="$1" name="$1" port=""
-    if [[ "$host" == *:* && "${host##*:}" =~ ^[0-9]+$ ]]; then name="${host%:*}"; port="${host##*:}"; fi
-    if [[ -n "$port" ]] && { (( ${#port} > 5 )) || (( 10#$port < 1 || 10#$port > 65535 )); }; then printf '<invalid host>'; return; fi
-    if (( ${#name} > 253 )) || [[ ! "$name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ ]]; then printf '<invalid host>'; return; fi
-    printf '%s' "$host"
+# A host has to be one before it's normalized, because normalization alone
+# launders . and :443 into an empty host and github.com:443:443 into a
+# spelling gh-paced accepts. The refusal doesn't echo the value.
+valid_host() {
+    local LC_ALL=C host name port digits
+    host="$(trim "$1")"; host="${host%:}"; name="$host"; port=""
+    if [[ "$host" == *:* && "${host##*:}" =~ ^[0-9]+$ ]]; then
+        name="${host%:*}"; port="${host##*:}"
+    fi
+    if [[ -n "$port" ]]; then
+        digits="$port"
+        while [[ "$digits" == 0?* ]]; do digits="${digits#0}"; done
+        if (( ${#digits} > 5 )) || (( 10#$digits < 1 || 10#$digits > 65535 )); then return 1; fi
+    fi
+    name="${name%.}"
+    (( ${#name} <= 253 )) && [[ "$name" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
 }
 account="$(trim "${GH_PACED_ACCOUNT:-}")"
 [ -n "$account" ] || { echo "gh: GH_PACED_ACCOUNT is not set" >&2; exit 78; }
@@ -233,16 +275,34 @@ host=""
 for variable in GH_HOST GH_TEAM_HOST; do
     value="$(trim "${!variable:-}")"
     [ -z "$value" ] && continue
+    valid_host "$value" || { echo "gh: $variable=<invalid host> isn't a hostname (a host name with an optional port, and no scheme, path, userinfo or empty name), so $account has no host to run on; an empty or laundered host isn't github.com" >&2; exit 78; }
     value="$(normalize_host "$value")"
     if [ -n "$host" ] && [ "$host" != "$value" ]; then
-        echo "gh: GH_HOST and GH_TEAM_HOST name different hosts ($(shown_host "$host") and $(shown_host "$value"))" >&2
+        echo "gh: GH_HOST and GH_TEAM_HOST name different hosts ($host and $value)" >&2
         exit 78
     fi
     host="$value"
 done
 host="${host:-github.com}"
+# A relative name is one file to a -x test, which reads the working
+# directory, and another to exec, which searches PATH.
+[[ "$paced" == /* ]] || { echo "gh: the gh-paced path must be absolute, not $paced" >&2; exit 78; }
+[[ "$real_gh" == /* ]] || { echo "gh: the real gh must be an absolute path, not $real_gh" >&2; exit 78; }
+# BASH_SOURCE, not $0: `bash gh` through PATH leaves $0 as the bare name,
+# which readlink would resolve against the working directory. A readlink
+# that isn't there refuses, because export would mask an empty GH_PATH.
+if ! self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || [ -z "$self" ] || [ ! -f "$self" ]; then
+    echo "gh: can't resolve this wrapper's own path with readlink -f; refusing, because GH_PATH has to pin the file that ran" >&2
+    exit 78
+fi
+[ -x "$paced" ] || { echo "gh: $paced is missing; refusing to call GitHub unpaced" >&2; exit 127; }
+# -ef compares device and inode, so a hardlink refuses as a symlink does.
+if [ "$paced" -ef "$self" ] || [ "$real_gh" -ef "$self" ]; then
+    echo "gh: gh-paced or the real gh resolves to this wrapper; refusing to recurse" >&2
+    exit 78
+fi
 unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-export GH_PATH="$(readlink -f "$0")"
+export GH_PATH="$self"
 export GH_PACED_ACCOUNT="$account" GH_HOST="$host" GH_TEAM_HOST="$host"
 exec "$paced" --account "$account" --hostname "$host" --real-gh "$real_gh" -- "$@"
 ```
@@ -260,9 +320,11 @@ whoever owns the host setup; a bare gh or an identity probe isn't a fallback.
 The user guide says why allowlisting `gh-paced` itself wouldn't do the same
 work. `gh-team` also pins `GH_PATH` to itself, so an extension calling back
 through the path gh hands it is paced and proved again; a direct gh-paced call
-can't do that, so set `GH_PATH` to your wrapper yourself on that route. Configuration already standing isn't checked, either: `HOME` and
-`XDG_CONFIG_HOME` choose the git and gh configuration, `url...insteadOf` and
-`api_host` included, while `PATH` and the proxies are limits of the same kind.
+can't do that, so set `GH_PATH` to your wrapper yourself on that route. Configuration already standing isn't checked, either: `HOME`,
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `GH_CONFIG_DIR` choose the git and gh
+configuration, the last of them for one call and aliases included — it stays
+because gh-paced reads that same config to resolve the call — while `PATH`, the
+proxies and `SSH_AUTH_SOCK` are limits of the same kind.
 A same-host target spelled with a port in a positional, a repository value or
 a `--hostname` outside `api` and `attestation` reaches for the fake placeholder
 and fails authentication rather than sending the real token; those two commands
@@ -306,7 +368,11 @@ stay well under GitHub's documented limits:
 | WRITE | 1 per 30 s, 30/hour, 1 in flight at a time |
 | GIT_CREDENTIAL | 1 per 10 s, 120/hour |
 
-Anything gh-paced does not recognise is charged as a WRITE. A wait longer than
+Anything gh-paced does not recognise is charged as a WRITE, while the newer
+reads carry their own costs: `discussion list -L 1000` is 10 READ tokens,
+`skill search x -L 1000` is 10 SEARCH tokens, and `repo read-file`,
+`repo read-dir`, `discussion view` and `skill preview` are reads rather than
+writes against the smallest bucket. A wait longer than
 `GH_PACED_MAX_WAIT` (default 900 s) is refused with exit status 75, and so is a
 single call costing more than its class's burst (a paginated write or search,
 or a list `--limit` above 1,000 items), since one gh call makes those requests back

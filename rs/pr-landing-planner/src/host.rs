@@ -101,6 +101,23 @@ pub struct GitHubHost {
     gh: String,
 }
 
+const TOKEN_VARIABLES: [&str; 4] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
+fn git_or_gh_command(program: &str, scrub_tokens: bool) -> Command {
+    let mut command = Command::new(program);
+    if scrub_tokens {
+        for name in TOKEN_VARIABLES {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
 impl GitHubHost {
     /// Construct an adapter for a clone, remote, optional command prefix, and `gh` executable.
     pub fn new(git_dir: PathBuf, remote: String, wrapper: Vec<String>, gh: String) -> Self {
@@ -113,10 +130,29 @@ impl GitHubHost {
     }
 
     fn run(&self, args: &[String], cwd: Option<&Path>, allowed: &[i32]) -> Result<Output, String> {
+        self.spawn(args, cwd, allowed, false)
+    }
+
+    /// A git spawn, without gh's tokens in its environment. The fetch
+    /// doesn't get gh's merged identity pairs, and "git doesn't get it"
+    /// has to cover ambient tokens too, or a credential helper could
+    /// spend one nobody configured. The account and host stay ambient,
+    /// which keeps a wrapper credential helper working.
+    fn run_git(&self, args: &[String], allowed: &[i32]) -> Result<Output, String> {
+        self.spawn(args, Some(&self.git_dir), allowed, true)
+    }
+
+    fn spawn(
+        &self,
+        args: &[String],
+        cwd: Option<&Path>,
+        allowed: &[i32],
+        scrub_tokens: bool,
+    ) -> Result<Output, String> {
         let (program, rest) = args
             .split_first()
             .ok_or_else(|| "cannot run an empty command".to_owned())?;
-        let mut command = Command::new(program);
+        let mut command = git_or_gh_command(program, scrub_tokens);
         command.args(rest);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
@@ -858,11 +894,11 @@ impl VcsHost for GitHubHost {
                 .map(|(source, dest)| format!("+{source}:{dest}")),
         );
         let args = self.net(command);
-        self.run(&args, Some(&self.git_dir), &[0])?;
+        self.run_git(&args, &[0])?;
         let mut resolved = BTreeMap::new();
         for (_, dest) in refspecs {
             let args = vec!["git".into(), "rev-parse".into(), dest.clone()];
-            let output = self.run(&args, Some(&self.git_dir), &[0])?;
+            let output = self.run_git(&args, &[0])?;
             resolved.insert(
                 dest.clone(),
                 String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -881,7 +917,7 @@ impl VcsHost for GitHubHost {
             left.into(),
             right.into(),
         ];
-        let output = self.run(&args, Some(&self.git_dir), &[0, 1])?;
+        let output = self.run_git(&args, &[0, 1])?;
         if output.status.success() {
             return Ok(Vec::new());
         }
@@ -906,10 +942,7 @@ impl VcsHost for GitHubHost {
             ancestor.into(),
             descendant.into(),
         ];
-        Ok(self
-            .run(&args, Some(&self.git_dir), &[0, 1])?
-            .status
-            .success())
+        Ok(self.run_git(&args, &[0, 1])?.status.success())
     }
 
     fn changed_files(
@@ -923,7 +956,7 @@ impl VcsHost for GitHubHost {
             base_sha.into(),
             head_sha.into(),
         ];
-        let output = self.run(&args, Some(&self.git_dir), &[0])?;
+        let output = self.run_git(&args, &[0])?;
         let merge_base = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let args = vec![
             "git".into(),
@@ -931,7 +964,7 @@ impl VcsHost for GitHubHost {
             "--name-only".into(),
             format!("{merge_base}...{head_sha}"),
         ];
-        let output = self.run(&args, Some(&self.git_dir), &[0])?;
+        let output = self.run_git(&args, &[0])?;
         Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter(|line| !line.is_empty())
@@ -946,7 +979,7 @@ impl VcsHost for GitHubHost {
             "--count".into(),
             format!("{head_sha}..{base_sha}"),
         ];
-        let output = self.run(&args, Some(&self.git_dir), &[0])?;
+        let output = self.run_git(&args, &[0])?;
         Ok(String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse()
@@ -1268,5 +1301,21 @@ mod tests {
         assert!(review_snapshot(obj, reviews, comments, &bad_inline)
             .unwrap_err()
             .contains("created_at"));
+    }
+
+    #[test]
+    fn git_spawns_scrub_every_token_variable() {
+        let git = super::git_or_gh_command("git", true);
+        let removed: Vec<_> = git
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(removed.len(), 4, "{removed:?}");
+        for name in super::TOKEN_VARIABLES {
+            assert!(removed.iter().any(|key| key == name), "{name}");
+        }
+        let gh = super::git_or_gh_command("gh-fake", false);
+        assert_eq!(gh.get_envs().count(), 0);
     }
 }

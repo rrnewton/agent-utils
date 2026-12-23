@@ -327,11 +327,21 @@ def _classify_config(ns: argparse.Namespace) -> ClassifyConfig:
     return ClassifyConfig(gate_check=gate, flaky_signatures=sigs, outage_min_prs=outage_min)
 
 
+def _net_wrapper(ns: argparse.Namespace) -> list[str]:
+    text = ns.net_wrapper if isinstance(ns.net_wrapper, str) else ""
+    if not text:
+        return []
+    try:
+        return shlex.split(text)
+    except ValueError as exc:
+        raise ValueError(f"invalid --net-wrapper: {exc}") from exc
+
+
 def _priority_provider(ns: argparse.Namespace) -> PriorityProvider:
     source = getattr(ns, "priority_source", None)
     if not isinstance(source, str):
         return NonePriority()
-    wrapper = shlex.split(ns.net_wrapper) if isinstance(ns.net_wrapper, str) and ns.net_wrapper else []
+    wrapper = _net_wrapper(ns)
     pattern = getattr(ns, "priority_label_pattern", DEFAULT_LABEL_PATTERN)
     command = getattr(ns, "priority_cmd", "")
     return make_priority_provider(
@@ -347,7 +357,7 @@ def _build_host(ns: argparse.Namespace) -> tuple[VcsHost, str, str]:
     if isinstance(fixture, str) and fixture:
         host, repo, base = FakeHost.from_fixture(_load_doc(fixture))
         return host, repo, base
-    wrapper = shlex.split(ns.net_wrapper) if isinstance(ns.net_wrapper, str) and ns.net_wrapper else []
+    wrapper = _net_wrapper(ns)
     gh_host = GitHubHost(
         git_dir=ns.git_dir if isinstance(ns.git_dir, str) else ".",
         remote=ns.remote if isinstance(ns.remote, str) else "origin",

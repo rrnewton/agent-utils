@@ -34,6 +34,9 @@ impl Sandbox {
             .env("HOME", self.dir.join("home"))
             .env("GH_PACED_STATE_DIR", self.dir.join("state"))
             .env("GH_PACED_CONFIG", self.dir.join("config.json"))
+            // Fake-only by construction: production defaults to /usr/bin/gh, so a
+            // clean PATH alone wouldn't stop a line that stopped refusing early.
+            .env("GH_PACED_REAL_GH", self.dir.join("no-such-gh"))
             .stdin(Stdio::null());
         c
     }

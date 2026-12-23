@@ -18,7 +18,8 @@
 //! suspended or revoked login fails there rather than quietly becoming
 //! somebody else.
 
-/// Host used when neither `--hostname` nor `$GH_HOST` names one.
+/// Host used when neither `--hostname`, `$GH_HOST` nor `$GH_TEAM_HOST`
+/// names one.
 pub const DEFAULT_HOSTNAME: &str = "github.com";
 
 /// Every variable gh reads a token from, in gh's own precedence order within
@@ -53,12 +54,25 @@ pub const MAX_TOKEN_BYTES: usize = 4096;
 /// the read is the call's own work rather than a wait.
 pub const IDENTITY_TIMEOUT_SECS: f64 = 10.0;
 
+/// ASCII whitespace only, the set every edition spells the same way:
+/// Rust's `trim()` takes a non-breaking space but not `\x1c`, Python's
+/// `strip()` takes both, and bash's `[:space:]` follows the locale, so a
+/// host that one route trims and another refuses isn't one rule.
+pub fn trim_ascii(value: &str) -> &str {
+    value.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+}
+
 /// Whether `host` is a hostname gh could be configured for: dot-separated
 /// labels of letters, digits and interior hyphens, with an optional port.
 /// Schemes, paths, userinfo and whitespace aren't hostnames, and accepting
 /// one would let a configured value smuggle a different target past the
 /// comparisons below.
 pub fn valid_hostname(host: &str) -> bool {
+    // One trailing colon is an empty port, which every route accepts.
+    let host = match host.strip_suffix(':') {
+        Some(name) if !name.is_empty() && !name.contains(':') => name,
+        _ => host,
+    };
     let (name, port) = match host.rsplit_once(':') {
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
             (name, Some(port))
@@ -87,21 +101,54 @@ pub fn valid_hostname(host: &str) -> bool {
 /// is another target, while `:443` and `:0443` are the bare host spelled
 /// out: keeping them refused `--repo github.com:443/o/r` and
 /// `api --hostname github.com:443`, lines gh runs on github.com.
+///
+/// Normalizing is idempotent, and it never makes an invalid host valid or a
+/// nonempty one empty. That second half is what a double pass used to lose:
+/// one pass turned `github.com..` into `github.com.` and `github.com:443.`
+/// into `github.com:443`, and the comparison beside it then read both as
+/// github.com, while `.`, `:` and `:443` became the empty string a caller
+/// could mistake for "nothing configured". So only a single trailing dot
+/// on an otherwise dotted name goes, a dot after a port stays where it
+/// makes the port unreadable, and a name with nothing in it keeps the
+/// spelling that says so, for [`valid_hostname`] to refuse.
 pub fn normalize_hostname(host: &str) -> String {
-    let host = host.trim().to_ascii_lowercase();
+    let host = trim_ascii(host).to_ascii_lowercase();
+    fn bare(name: &str) -> &str {
+        // One trailing dot, and only when a name stands before it and no
+        // second dot does: `github.com.` is github.com, `github.com..`
+        // and `.` aren't anything.
+        match name.strip_suffix('.') {
+            Some(stripped) if !stripped.is_empty() && !stripped.ends_with('.') => stripped,
+            _ => name,
+        }
+    }
     // An empty port is no port: `https://github.com:/o/r` named another
-    // host while the colon stayed attached.
-    let host = host.strip_suffix(':').map_or(host.clone(), str::to_string);
+    // host while the colon stayed attached. A colon with nothing before
+    // it isn't an empty port, though, and dropping it would empty the
+    // host.
+    let host = match host.strip_suffix(':') {
+        Some(name) if !name.is_empty() && !name.contains(':') => name.to_string(),
+        _ => host,
+    };
     match host.rsplit_once(':') {
-        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            let name = name.strip_suffix('.').unwrap_or(name);
+        Some((name, port))
+            if !name.is_empty()
+                && !name.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let name = bare(name);
             match port.parse::<u32>() {
                 Ok(443) => name.to_string(),
                 Ok(n) => format!("{name}:{n}"),
                 Err(_) => format!("{name}:{port}"),
             }
         }
-        _ => host.strip_suffix('.').unwrap_or(&host).to_string(),
+        // A colon that doesn't introduce a port keeps everything around
+        // it, trailing dot included, so `github.com:443.` doesn't become
+        // a port on a second pass.
+        _ if host.contains(':') => host,
+        _ => bare(&host).to_string(),
     }
 }
 
@@ -167,6 +214,83 @@ pub fn retargeting_git_variable(name: &str) -> bool {
             ))
 }
 
+/// Whether a variable in the caller's environment chooses something for
+/// one call that the wrapper has already settled, so no paced child may
+/// inherit it: the git variables above, a certificate authority or TLS
+/// weakening, a debug switch that logs headers, and a program gh would
+/// run to show its output.
+///
+/// The certificate class answers by stack rather than by one name at a
+/// time, because removing `GIT_SSL_CAINFO` while `SSL_CERT_FILE` rode
+/// through left exactly the caller-chosen authority beside the caller's
+/// proxy that the git rule was meant to close — Go's `crypto/x509` reads
+/// `SSL_CERT_FILE` and `SSL_CERT_DIR` on Unix, and gh is the program
+/// holding the proved token. So the whole `SSL_`, `OPENSSL_`, `CURL_`,
+/// `GNUTLS_` and `X509_` prefixes go, `SSLKEYLOGFILE` and the other
+/// keylog spellings with them, `GODEBUG` because it can weaken Go's TLS
+/// checks, and the named CA variables the common stacks an extension
+/// might use read (`REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`,
+/// `AWS_CA_BUNDLE`, `PIP_CERT`, `CARGO_HTTP_CAINFO`, and anything ending
+/// in `_CA_BUNDLE`, `_CA_CERTS`, `_CAINFO` or `_CAPATH`). A standing
+/// configuration can still name an authority, the system store included;
+/// what can't is one call. The proxies themselves stay, and they're a
+/// named limit rather than part of this class.
+///
+/// `GH_DEBUG` goes for the reason the git traces do, since it logs the
+/// request and its headers. `GH_BROWSER`, `BROWSER`, `GH_PAGER`,
+/// `PAGER`, `LESSOPEN` and `LESSCLOSE` name a program gh or its pager
+/// runs, which is a child program chosen for one call; gh then uses its
+/// own defaults, and a caller who wants a particular pager through the
+/// pacer doesn't get one. The editor is different and stays: the editor
+/// guard already captures it and stands in front of it for a write.
+///
+/// Two variables deliberately stay. `GH_CONFIG_DIR` chooses gh's
+/// configuration — aliases included — but gh-paced reads that same
+/// configuration to resolve the call, so dropping it from the child
+/// alone would have the pacer judge one config and gh run another. The
+/// coherent choices were to ignore it everywhere or to keep it and name
+/// it, and the guides name it beside `HOME` and `XDG_CONFIG_HOME` as a
+/// standing configuration the caller owns. `SSH_AUTH_SOCK` stays too,
+/// because dropping it breaks SSH clones outright; the guides name that
+/// limit instead, since an SSH clone authenticates through a key rather
+/// than the proved token.
+pub fn per_call_child_variable(name: &str) -> bool {
+    retargeting_git_variable(name)
+        || matches!(
+            name,
+            "SSLKEYLOGFILE"
+                | "KEYLOGFILE"
+                | "GODEBUG"
+                | "REQUESTS_CA_BUNDLE"
+                | "NODE_EXTRA_CA_CERTS"
+                | "AWS_CA_BUNDLE"
+                | "PIP_CERT"
+                | "CARGO_HTTP_CAINFO"
+                | "CA_BUNDLE"
+                | "GH_DEBUG"
+                | "GH_BROWSER"
+                | "BROWSER"
+                | "GH_PAGER"
+                | "PAGER"
+                | "LESSOPEN"
+                | "LESSCLOSE"
+                | "SUDO_ASKPASS"
+        )
+        || ["SSL_", "OPENSSL_", "CURL_", "GNUTLS_", "X509_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || [
+            "_CA_BUNDLE",
+            "_CA_CERTS",
+            "_CA_CERT",
+            "_CAINFO",
+            "_CAPATH",
+            "_KEYLOG_FILE",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
 /// Whether two hostnames name the same target.
 pub fn same_hostname(a: &str, b: &str) -> bool {
     normalize_hostname(a) == normalize_hostname(b)
@@ -219,22 +343,37 @@ pub fn parse_stored_token(stdout: &[u8], cut: bool) -> Result<String, String> {
     Ok(token.to_string())
 }
 
-/// The environment a paced child gets on top of the removal of
-/// [`TOKEN_VARIABLES`]: the configured host, the configured account's stored
-/// token in the variable that host uses, and the fake placeholder in the
-/// other family's variable.
-pub fn identity_env(host: &str, token: &str) -> Vec<(String, String)> {
-    let selected = token_variable(host);
-    let other = if selected == "GH_TOKEN" {
-        "GH_ENTERPRISE_TOKEN"
-    } else {
-        "GH_TOKEN"
-    };
-    vec![
-        ("GH_HOST".to_string(), normalize_hostname(host)),
-        (selected.to_string(), token.to_string()),
-        (other.to_string(), NO_OTHER_HOST_TOKEN.to_string()),
-    ]
+/// The environment every child gets on top of the removal of
+/// [`TOKEN_VARIABLES`]: the identity this call settled on, in every
+/// variable that can name it, and — when a token was proved — that token
+/// in the variable the host uses with the fake placeholder in the other
+/// family's.
+///
+/// All three identity variables are rewritten, not just `GH_HOST`,
+/// because ambient copies rode through before: an extension calling
+/// back through `GH_PATH` could meet a different `GH_PACED_ACCOUNT`
+/// than `--account` settled on, or a `GH_TEAM_HOST` that disagrees with
+/// the host beside it. A local call and the identity proof itself get
+/// the settled names with no token at all, which is what `token: None`
+/// says.
+pub fn identity_env(account: &str, host: &str, token: Option<&str>) -> Vec<(String, String)> {
+    let host = normalize_hostname(host);
+    let mut env = vec![
+        ("GH_PACED_ACCOUNT".to_string(), account.to_string()),
+        ("GH_HOST".to_string(), host.clone()),
+        ("GH_TEAM_HOST".to_string(), host.clone()),
+    ];
+    if let Some(token) = token {
+        let selected = token_variable(&host);
+        let other = if selected == "GH_TOKEN" {
+            "GH_ENTERPRISE_TOKEN"
+        } else {
+            "GH_TOKEN"
+        };
+        env.push((selected.to_string(), token.to_string()));
+        env.push((other.to_string(), NO_OTHER_HOST_TOKEN.to_string()));
+    }
+    env
 }
 
 /// A normalized host with its scheme's default port dropped. The loose
@@ -363,10 +502,256 @@ fn parse_authority(value: &str) -> Option<(Authority, Option<String>)> {
         Some(scheme) => without_default_port(&host, scheme),
         None => host,
     };
-    if host.is_empty() {
+    // A host with nothing alphanumeric in it (`.`, `..`, `:`) isn't a
+    // host. Normalizing keeps those spellings now rather than emptying
+    // them, so the emptiness test alone doesn't say it any more.
+    if !host.bytes().any(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
     Some((Authority { scheme, host, path }, userinfo))
+}
+
+/// A key's components: the runs between `_`, `-` and `.`, each split
+/// again where a camel-case word begins, all lower case. `GH_TOKEN`,
+/// `accessToken`, `X-Api-Key` and `credential.helper` answer as the
+/// words they spell, which is what lets one predicate below judge the
+/// class instead of a spelling list that the next spelling walks past.
+fn key_components(key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for run in key.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if run.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = run.chars().collect();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let begins_word = chars[i].is_ascii_uppercase()
+                && (chars[i - 1].is_ascii_lowercase()
+                    || chars[i - 1].is_ascii_digit()
+                    || chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase()));
+            if begins_word {
+                out.push(
+                    chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                );
+                start = i;
+            }
+        }
+        out.push(
+            chars[start..]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase(),
+        );
+    }
+    out
+}
+
+/// Whether a key names a credential, in a query, a header or free text.
+///
+/// The key answers by its components, so `apikey`, `api_key`, `apiKey`
+/// and `X-Api-Key` are one name, `oauth_token` and `accesstoken` carry
+/// their token however they're joined, and `sessionId` keeps its
+/// session. `tokenizer`, `tokens`, `secretary` and `author` don't
+/// count, because none of those components is a credential word, ends
+/// in one, or begins with one followed by `id`, `key`, `value` or
+/// `code`. A bare `key` doesn't count either: GitHub's cache list takes
+/// one, and refusing it would cost a documented read for a name that
+/// only sometimes means a secret.
+pub(crate) fn credential_key(key: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "apikey",
+        "credential",
+        "credentials",
+        "authorization",
+        "cookie",
+        "oauth",
+        "session",
+        "jwt",
+        "bearer",
+        "basic",
+        "signature",
+        "sig",
+        "extraheader",
+        "auth",
+    ];
+    let parts = key_components(key);
+    if parts
+        .windows(2)
+        .any(|w| matches!(w[0].as_str(), "api" | "private" | "access" | "secret") && w[1] == "key")
+    {
+        return true;
+    }
+    parts.iter().any(|part| {
+        WORDS.iter().any(|word| {
+            part == word
+                || (part.len() > word.len() && part.ends_with(word))
+                || part
+                    .strip_prefix(word)
+                    .is_some_and(|rest| matches!(rest, "id" | "key" | "value" | "code" | "header"))
+        })
+    })
+}
+
+/// Text with its percent escapes decoded, repeatedly, so a credential
+/// spelling can't hide behind `%3D`, `%3A` or a second round of
+/// encoding. Only judging and redaction read this; nothing sends it.
+fn percent_decoded(text: &str) -> String {
+    let mut text = text.to_string();
+    for _ in 0..3 {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let escape = (bytes[i] == b'%')
+                .then(|| text.get(i + 1..i + 3))
+                .flatten()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            match escape {
+                Some(byte) => {
+                    out.push(byte);
+                    i += 3;
+                }
+                None => {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        }
+        let decoded = String::from_utf8_lossy(&out).into_owned();
+        if decoded == text {
+            break;
+        }
+        text = decoded;
+    }
+    text
+}
+
+/// Whether a target's query, fragment or path parameters carry a
+/// credential of their own. Every parameter answers, not only
+/// `access_token`, and the escapes come off first, since
+/// `user%3Faccess_token%3D…` is the same request spelled for a front
+/// end that decodes it.
+fn credential_parameter(value: &str) -> bool {
+    let decoded = percent_decoded(value);
+    let mut rest = decoded.as_str();
+    while let Some(at) = rest.find(['?', '&', '#', ';']) {
+        rest = &rest[at + 1..];
+        let param = rest.split(['&', '#', ';', '?']).next().unwrap_or("");
+        if let Some((key, held)) = param.split_once('=') {
+            if !held.trim().is_empty() && credential_key(key.trim_matches(['"', '\'', ' '])) {
+                return true;
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+    }
+    false
+}
+
+/// The scheme and authority of a value, even when the host after the
+/// userinfo is empty. [`parse_authority`] answers `None` there because
+/// there's no host to judge, but `https://user:secret@/o/r` still
+/// carries the secret, and the credential check has to see it.
+fn authority_like(value: &str) -> Option<(Option<String>, &str)> {
+    fn authority_run(text: &str) -> Option<&str> {
+        let rest = text.trim_start_matches(['/', '\\']);
+        (text.len() - rest.len() >= 2).then_some(rest)
+    }
+    let (scheme, rest) = if let Some(rest) = authority_run(value) {
+        (None, rest)
+    } else {
+        let (scheme, after) = value.split_once(':')?;
+        if !valid_scheme(scheme) {
+            return None;
+        }
+        let scheme = scheme.to_ascii_lowercase();
+        let rest = if KNOWN_SCHEMES.contains(&scheme.as_str()) {
+            after.trim_start_matches(['/', '\\'])
+        } else {
+            authority_run(after)?
+        };
+        (Some(scheme), rest)
+    };
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    Some((scheme, &rest[..end]))
+}
+
+/// What credential a target carries of its own, when it carries one:
+/// userinfo that isn't a plain safe user name, or a credential
+/// parameter in its query or fragment.
+///
+/// Judging only the host left the same host wide open. A clone of
+/// `https://other:secret@github.com/o/r`, a token standing where the
+/// user name belongs, `api user?access_token=…` and the same spellings
+/// in `$GH_REPO`, a gist, an extension or a checkout all ran beside the
+/// proved token, and whether real gh retains the other credential on
+/// every route is exactly the habit this wrapper won't lean on. So a
+/// password always refuses, empty userinfo included in the refusal
+/// rather than argued over, and a user name alone refuses unless it's
+/// one that can't be a token: `git` where SSH or a bare spelling would
+/// put it, and the configured account or `x-access-token` with nothing
+/// after it elsewhere. That keeps `git@github.com:o/r.git`,
+/// `ssh://git@github.com/o/r` and `https://<account>@github.com/o/r`
+/// running, while a token-only authority can't be told from somebody
+/// else's user name and goes with it.
+///
+/// A bare value counts only when what stands after the `@` looks like a
+/// host — a dot, a port, or a path with a repository under it — or a
+/// password colon stands before it, because a branch called `foo@bar`
+/// is a branch. The value itself never appears in the answer.
+pub fn target_credential(value: &str, account: &str) -> Option<&'static str> {
+    let value = value.trim();
+    if credential_parameter(value) {
+        return Some("a credential in its query or fragment");
+    }
+    let safe = |userinfo: &str, scheme: Option<&str>, scp: bool| {
+        !userinfo.contains(':')
+            && if scp || scheme == Some("ssh") {
+                userinfo == "git"
+            } else {
+                userinfo.eq_ignore_ascii_case(account)
+                    || matches!(userinfo, "x-access-token" | "git")
+            }
+    };
+    if let Some((scheme, authority)) = authority_like(value) {
+        return match authority.rsplit_once('@') {
+            Some((userinfo, _)) if !safe(userinfo, scheme.as_deref(), false) => {
+                Some("userinfo of its own")
+            }
+            _ => None,
+        };
+    }
+    // The scp-like form, read where `repository_target` reads it.
+    let scp = value.split(['?', '#']).next().unwrap_or("");
+    for (at, _) in scp.match_indices('@').rev() {
+        let (user, rest) = (&scp[..at], &scp[at + 1..]);
+        if user.is_empty() || user.contains(['/', '\\']) {
+            continue;
+        }
+        if let Some((host, _)) = rest.split_once(':') {
+            if !host.is_empty() && !host.contains(['/', '\\', '@']) {
+                return (!safe(user, None, true)).then_some("userinfo of its own");
+            }
+        }
+    }
+    let parts = bare_parts(value);
+    let first = parts.first().copied().unwrap_or("");
+    if let Some((userinfo, host)) = first.rsplit_once('@') {
+        let host_shaped = userinfo.contains(':') || parts.len() >= 3 || host.contains(['.', ':']);
+        if host_shaped && !host.is_empty() && !safe(userinfo, None, false) {
+            return Some("userinfo of its own");
+        }
+    }
+    None
 }
 
 /// Text as a message or a record may show it, with anything
@@ -382,39 +767,48 @@ fn parse_authority(value: &str) -> Option<(Authority, Option<String>)> {
 /// why every half-spelled target the parser learned to judge went into
 /// the audit in full.
 ///
-/// Three passes do the work, in this order, and applying the whole
+/// Four passes do the work, in this order, and applying the whole
 /// function to its own output changes nothing:
 ///
-/// 1. The text splits on whitespace, commas, semicolons, quotes and
-///    brackets, delimiters kept, so a comma-separated list is scrubbed
-///    field by field instead of only up to its first URL. In each
-///    segment a plausible `--name=` or a single shorthand letter and a
-///    known scheme stay as a prefix, a query or fragment goes when the
-///    rest looks like a target, and every `@` then deletes from just
-///    after the last slash or backslash before it, or from the start of
-///    the value, through the `@` itself. That one rule covers
-///    `scheme:user:pass@`, `scheme:///user:pass@`, `//user:pass@`,
-///    scheme-less userinfo, the scp-like form, a token standing where
-///    the user name belongs and a second authority hiding in a path,
-///    while an `@` with nothing before it stays, which keeps `@mention`
-///    and `o/@user` readable. Email addresses lose their local part,
-///    and a `body=@file` field loses its key, because neither can be
-///    told from userinfo without knowing the position.
-/// 2. A `Bearer` or `Basic` scheme loses the value after it, since a
+/// 1. Userinfo goes first, one whitespace token at a time and before
+///    anything splits a token on delimiters. Splitting first was the
+///    leak: commas, semicolons, parentheses and apostrophes are valid
+///    URL sub-delimiters, so `https://user:secret,rest@tenant/o/r`
+///    reached the audit, an alias banner, an endpoint's command and a
+///    parent's working directory with the secret in place, and `?`,
+///    `#`, `/` and `\` inside a password did the same. Each `@` now
+///    deletes back to the start of its authority — the first scheme
+///    or separator run in the token that no password colon precedes,
+///    else a flag or key prefix, else the token itself — which
+///    over-approximates on purpose: a list whose first URL has no
+///    userinfo can lose that URL to the second one's password, and an
+///    `@scope` path under a scheme goes with it. An `@` with nothing
+///    credential-shaped before it stays, which keeps `@mention` and
+///    `o/@user` readable. A target's query or fragment then goes
+///    whole, so a value behind a comma in it can't stand orphaned.
+/// 2. The text splits on whitespace, commas, semicolons, quotes and
+///    brackets, delimiters kept, and each segment loses any userinfo
+///    and target tail the first pass left in a shape it didn't claim.
+///    Email addresses lose their local part, and a `body=@file` field
+///    loses its key, because neither can be told from userinfo
+///    without knowing the position.
+/// 3. A `Bearer` or `Basic` scheme loses the value after it, since a
 ///    header value can stand in free text with no header name beside
 ///    it. Ordinary prose survives: "bearer token" and "basic auth" keep
 ///    their nouns, and `Basic` needs a credential-shaped value, so
 ///    "basic checks" isn't a credential.
-/// 3. A named credential loses everything from its value to the end of
-///    the text. The name has to be followed by `:` or `=` — spaces and
-///    a closing quote allowed between, so JSON counts — which is why
-///    the word "token" and a refusal that mentions an Authorization
-///    header read exactly as they did, while `Authorization: Bearer …`,
-///    `http.extraheader=…`, `credential.helper=…`, `GH_TOKEN=…` and
-///    `"access_token": "…"` don't. Nothing after a named credential is
-///    shown at all, because its value may hold spaces; in a sentence
-///    or a joined argument summary that can cost the words after it,
-///    and not recording the value is worth more.
+/// 4. A named credential loses everything from its value to the end of
+///    the text. The name answers by its components
+///    ([`credential_key`]), percent escapes come off first so
+///    `token%3D…` counts, and `:` or `=` may stand behind spaces and
+///    a closing quote, so JSON counts. A space counts too when the
+///    word after the name is credential-shaped, which is why
+///    `token <secret>` goes while "the stored token has a shape" and
+///    a refusal that mentions an Authorization header read exactly as
+///    they did. Nothing after a named credential is shown at all,
+///    because its value may hold spaces; in a sentence or a joined
+///    argument summary that can cost the words after it, and not
+///    recording the value is worth more.
 ///
 /// Free text stays free text beyond that. A bare token standing where a
 /// search query, a label, a branch or a file path belongs looks exactly
@@ -422,7 +816,129 @@ fn parse_authority(value: &str) -> Option<(Authority, Option<String>)> {
 /// query with it; the records' claim says so rather than promising
 /// this function can't be fooled.
 pub fn strip_credentials(text: &str) -> String {
-    scrub_named_credential(&scrub_bearer_values(&scrub_segments(text)))
+    scrub_named_credential(&scrub_bearer_values(&scrub_segments(&scrub_tokens(text))))
+}
+
+/// Each whitespace token with its userinfo and target tail gone, the
+/// whitespace itself kept. This runs before any delimiter splitting,
+/// because a password may hold every delimiter the segment pass knows.
+fn scrub_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        if c.is_whitespace() {
+            out.push_str(&scrub_token(&text[start..at]));
+            out.push(c);
+            start = at + c.len_utf8();
+        }
+    }
+    out.push_str(&scrub_token(&text[start..]));
+    out
+}
+
+fn scrub_token(token: &str) -> String {
+    let mut out = token.to_string();
+    let mut floor = 0;
+    while let Some(rel) = out[floor..].find('@') {
+        let at = floor + rel;
+        let chunk = &out[floor..at];
+        // A mention, a jq filter or a path segment standing on its own:
+        // nothing before the `@`, or a separator right before it with
+        // no password colon anywhere in the chunk. A password ending
+        // in a slash has that colon, so it doesn't get this pass.
+        if at == floor || (chunk.ends_with(['/', '\\', '=']) && !chunk.contains(':')) {
+            floor = at + 1;
+            continue;
+        }
+        let start = floor + userinfo_start(chunk);
+        if start >= at {
+            floor = at + 1;
+            continue;
+        }
+        out.drain(start..=at);
+        floor = start;
+    }
+    truncate_target_tail(&out, false).to_string()
+}
+
+/// Where the userinfo in `chunk` — a token up to an `@` — may begin.
+///
+/// A scheme or a separator run counts only when no colon precedes it,
+/// because a colon before it is a password colon and the scheme is
+/// then inside the password, however it spells itself. The first such
+/// marker wins rather than the last, for the same reason. Without a
+/// marker, opening punctuation and a plausible flag or key prefix
+/// stay, and everything else is the userinfo.
+fn userinfo_start(chunk: &str) -> usize {
+    let lower = chunk.to_ascii_lowercase();
+    let mut marker: Option<(usize, usize)> = None;
+    let mut note = |start: usize, end: usize| {
+        if !chunk[..start].contains(':') && marker.is_none_or(|(seen, _)| start < seen) {
+            marker = Some((start, end));
+        }
+    };
+    for scheme in KNOWN_SCHEMES {
+        let needle = format!("{scheme}:");
+        let mut search = 0;
+        while let Some(rel) = lower[search..].find(&needle) {
+            let at = search + rel;
+            let after = &chunk[at + needle.len()..];
+            let separators = after.len() - after.trim_start_matches(['/', '\\']).len();
+            note(at, at + needle.len() + separators);
+            search = at + needle.len();
+        }
+    }
+    for (at, c) in chunk.char_indices() {
+        if c == ':' {
+            let after = &chunk[at + 1..];
+            let separators = after.len() - after.trim_start_matches(['/', '\\']).len();
+            if separators >= 2 {
+                note(at, at + 1 + separators);
+            }
+        }
+        if matches!(c, '/' | '\\')
+            && !chunk[..at].ends_with(['/', '\\'])
+            && chunk[at..].len() - chunk[at..].trim_start_matches(['/', '\\']).len() >= 2
+        {
+            let run = chunk[at..].len() - chunk[at..].trim_start_matches(['/', '\\']).len();
+            note(at, at + run);
+        }
+    }
+    if let Some((_, end)) = marker {
+        return end;
+    }
+    let punct = chunk.len()
+        - chunk
+            .trim_start_matches(['(', '[', '{', '"', '\'', '`', '<'])
+            .len();
+    let rest = &chunk[punct..];
+    if let Some(long) = rest.strip_prefix("--") {
+        if let Some(eq) = long.find('=') {
+            if plausible_flag_name(&long[..eq]) {
+                return punct + 2 + eq + 1;
+            }
+        }
+        return punct;
+    }
+    if rest.len() > 1 && rest.starts_with('-') && rest.as_bytes()[1].is_ascii_alphanumeric() {
+        return punct + if rest[2..].starts_with('=') { 3 } else { 2 };
+    }
+    if let Some(eq) = rest.find('=') {
+        let key = &rest[..eq];
+        if !key.is_empty()
+            && key.len() <= 48
+            && key
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return punct + eq + 1;
+        }
+    }
+    punct
 }
 
 fn scrub_segments(text: &str) -> String {
@@ -625,57 +1141,113 @@ fn scrub_bearer_values(text: &str) -> String {
     out
 }
 
-/// Names that introduce a credential when a `:` or an `=` follows them.
-/// No left boundary is wanted: `GH_TOKEN=`, `oauth_token=`,
-/// `http.extraheader=` and `Set-Cookie:` all end in one of these, while
-/// `tokenizer=` and `secretary=` don't put a separator after the name.
-const CREDENTIAL_KEYS: &[&str] = &[
-    "proxy-authorization",
-    "authorization",
-    "x-api-key",
-    "api-key",
-    "api_key",
-    "extraheader",
-    "credential.helper",
-    "access-token",
-    "access_token",
-    "private-key",
-    "private_key",
-    "cookie",
-    "password",
-    "passwd",
-    "secret",
-    "token",
-];
-
+/// A named credential with everything from its value on gone.
+///
+/// The name answers by its components ([`credential_key`]) rather than
+/// a spelling list, because the list is what `apikey=`, `pwd=`,
+/// `credential=`, `auth=`, `oauth=`, `session=`, `jwt=`, `Bearer:` and
+/// `Bearer=` all walked past. Percent escapes come off before the
+/// scan, so `token%3D…` and `token%253D…` count, while text with no
+/// named credential in it keeps its escapes exactly as spelled. A
+/// space introduces the value too when the word after the name is
+/// credential-shaped — a digit, a symbol, capitals or real length —
+/// which takes `token <secret>` without taking "the stored token has
+/// a shape", "auth status" or "basic checks".
 fn scrub_named_credential(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
+    let decoded = percent_decoded(text);
+    let bytes = decoded.as_bytes();
+    let key_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
     // The earliest name wins, so `http.extraheader=Authorization: …`
-    // stops at the git key rather than inside its value.
+    // stops at the git key rather than inside its value. The second
+    // number is the separator, or the end of the name for a space.
     let mut best: Option<(usize, usize, u8)> = None;
-    for key in CREDENTIAL_KEYS {
-        let mut search = 0;
-        while let Some(rel) = lower[search..].find(key) {
-            let at = search + rel;
-            let mut i = at + key.len();
-            while i < text.len() && matches!(text.as_bytes()[i], b' ' | b'\t' | b'"' | b'\'') {
-                i += 1;
-            }
-            if i < text.len()
-                && matches!(text.as_bytes()[i], b':' | b'=')
-                && !text[i + 1..].trim().is_empty()
-                && best.is_none_or(|(best_at, _, _)| at < best_at)
-            {
-                best = Some((at, i, text.as_bytes()[i]));
-            }
-            search = at + key.len();
+    let mut note = |start: usize, at: usize, kind: u8| {
+        if best.is_none_or(|(seen, _, _)| start < seen) {
+            best = Some((start, at, kind));
+        }
+    };
+    for (i, &b) in bytes.iter().enumerate() {
+        if !matches!(b, b':' | b'=') || decoded[i + 1..].trim().is_empty() {
+            continue;
+        }
+        let mut end = i;
+        while end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'"' | b'\'') {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && key_char(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start < end && credential_key(&decoded[start..end]) {
+            note(start, i, b);
         }
     }
-    let Some((_, separator, kind)) = best else {
+    let shaped = |raw: &str| {
+        let value = raw.trim_matches(['"', '\'', '`', ',', ';', ')', ']', '}', '.', '!', '?', '(']);
+        !value.is_empty()
+            && value.bytes().any(|b| b.is_ascii_alphanumeric())
+            && !value.starts_with(['-', '<'])
+            && !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "token"
+                    | "tokens"
+                    | "auth"
+                    | "authentication"
+                    | "authorization"
+                    | "credential"
+                    | "credentials"
+                    | "header"
+                    | "headers"
+                    | "scheme"
+                    | "access"
+                    | "variable"
+                    | "variables"
+                    | "configuration"
+            )
+            // A hyphen or a dot alone isn't enough here, because
+            // ordinary prose is full of both ("the credential gh-paced
+            // proved"); a real value beside one brings a digit, capitals
+            // or length with it.
+            && (value.len() >= 20
+                || value
+                    .bytes()
+                    .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'=' | b'_'))
+                || value.bytes().filter(|b| b.is_ascii_uppercase()).count() >= 2)
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        if !key_char(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && key_char(bytes[i]) {
+            i += 1;
+        }
+        let end = i;
+        if !credential_key(decoded[start..end].trim_end_matches(['-', '.'])) {
+            continue;
+        }
+        let mut j = end;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if j > end && j < bytes.len() {
+            let word = decoded[j..].split_whitespace().next().unwrap_or("");
+            if shaped(word) {
+                note(start, end, b' ');
+            }
+        }
+    }
+    let Some((_, at, kind)) = best else {
         return text.to_string();
     };
-    let mut out = text[..=separator].to_string();
-    if kind == b':' {
+    let mut out = if kind == b' ' {
+        decoded[..at].to_string()
+    } else {
+        decoded[..=at].to_string()
+    };
+    if kind != b'=' {
         out.push(' ');
     }
     out.push_str("<redacted>");
@@ -953,7 +1525,23 @@ pub fn target_url_host(value: &str) -> Option<(String, String)> {
         [_, _, _, kind, ..]
             if matches!(
                 *kind,
-                "pull" | "issues" | "discussions" | "projects" | "artifacts"
+                "pull"
+                    | "issues"
+                    | "discussions"
+                    | "projects"
+                    | "artifacts"
+                    | "actions"
+                    | "releases"
+                    | "tree"
+                    | "blob"
+                    | "commit"
+                    | "commits"
+                    | "compare"
+                    | "wiki"
+                    | "packages"
+                    | "codespaces"
+                    | "security"
+                    | "settings"
             )
     ) || matches!(
         parts.as_slice(),
@@ -961,6 +1549,38 @@ pub fn target_url_host(value: &str) -> Option<(String, String)> {
     );
     let host = normalize_hostname(host);
     (target_path && !host.is_empty()).then_some(("https".to_string(), host))
+}
+
+/// The scheme and host of a value that's plainly URL- or host-shaped,
+/// for a positional whose place doesn't say it's a target.
+///
+/// A run, a release, a workflow, a codespace, `browse` and a project
+/// each take an ID or a name today, so nothing judged a URL standing
+/// there; whether gh accepts one tomorrow is the same future-gh
+/// bargain the unknown-flag refusal exists for. Shape is all this can
+/// judge, so it asks for a lot of it: an authority in any spelling, a
+/// bare GitHub target path, an scp-like value, or a dotted or ported
+/// host with at least an owner and a repository under it. A tag, a
+/// run ID, a branch like `release-1.2/fix`, a path and a name all stay
+/// what they were.
+pub fn url_shaped_host(value: &str) -> Option<(String, String)> {
+    if let Some(found) = target_url_host(value) {
+        return Some(found);
+    }
+    // The scp-like form names its host outright, whatever the place.
+    let parts = bare_parts(value);
+    if parts.len() < 3 {
+        return repository_target(value)
+            .filter(|_| value.contains('@'))
+            .map(|(scheme, host)| (scheme.unwrap_or_else(|| "ssh".to_string()), host));
+    }
+    let (host, userinfo) = bare_host(parts.first().copied().unwrap_or(""));
+    if host.is_empty() || matches!(host, "." | "..") {
+        return None;
+    }
+    let host = normalize_hostname(host);
+    (userinfo || (host.contains(['.', ':']) && valid_hostname(&host)))
+        .then_some(("https".to_string(), host))
 }
 
 /// The GitHub host a full `gh api` URL targets, when the endpoint is one.
@@ -1080,8 +1700,11 @@ pub fn credential_host(request: &[u8], account: &str) -> Result<Option<String>, 
             note(&mut protocol, scheme, "protocols")?;
             note(&mut host, authority.host, "hosts")?;
             // Userinfo in the URL is a username, and a password there is
-            // a credential the caller already has; neither is echoed.
-            if let Some(userinfo) = userinfo {
+            // a credential the caller already has; neither is echoed. A
+            // helper asked beside another credential shouldn't be the
+            // one deciding which of them git sends, so the request
+            // refuses the way a target carrying one does.
+            if let Some(userinfo) = &userinfo {
                 let user = userinfo.split(':').next().unwrap_or("");
                 if !user.is_empty() && user != account && user != "x-access-token" {
                     return Err(format!(
@@ -1089,6 +1712,13 @@ pub fn credential_host(request: &[u8], account: &str) -> Result<Option<String>, 
                          and gh-paced only answers for the configured one"
                     ));
                 }
+            }
+            if let Some(what) = target_credential(value.trim(), account) {
+                return Err(format!(
+                    "the git credential request carries {what}, and gh-paced only answers \
+                     with the stored login it proved for {account}; drop the credential \
+                     from the remote URL"
+                ));
             }
         } else if let Some(value) = line.strip_prefix("username=") {
             let user = value.trim();
@@ -1182,6 +1812,8 @@ mod tests {
             "ghe.example.invalid:8443",
             "github.localhost",
             "localhost",
+            // One trailing colon is an empty port, as every route reads it.
+            "github.com:",
         ] {
             assert!(valid_hostname(host), "{host}");
         }
@@ -1196,7 +1828,6 @@ mod tests {
             "github-.com",
             "github.com:0",
             "github.com:65536",
-            "github.com:",
             "git hub.com",
             "github.com?x=1",
         ] {
@@ -1236,20 +1867,27 @@ mod tests {
             token_variable("ghe.example.invalid:8443"),
             "GH_ENTERPRISE_TOKEN"
         );
-        // The child gets one real credential and a fake for the other family,
-        // because an empty variable would let gh fall back to a stored login.
-        let env = identity_env("GitHub.com.", "stored");
+        // The child gets the settled identity in every variable that can
+        // name it, one real credential and a fake for the other family,
+        // because an empty variable would let gh fall back to a stored
+        // login and an ambient account would let an extension call back
+        // as somebody else.
+        let env = identity_env("octocat", "GitHub.com.", Some("stored"));
         assert_eq!(
             env,
             vec![
+                ("GH_PACED_ACCOUNT".into(), "octocat".into()),
                 ("GH_HOST".into(), "github.com".into()),
+                ("GH_TEAM_HOST".into(), "github.com".into()),
                 ("GH_TOKEN".into(), "stored".into()),
                 ("GH_ENTERPRISE_TOKEN".into(), NO_OTHER_HOST_TOKEN.into()),
             ]
         );
-        let env = identity_env("ghe.example.invalid", "stored");
-        assert_eq!(env[1].0, "GH_ENTERPRISE_TOKEN");
-        assert_eq!(env[2], ("GH_TOKEN".into(), NO_OTHER_HOST_TOKEN.into()));
+        let env = identity_env("octocat", "ghe.example.invalid", Some("stored"));
+        assert_eq!(env[3].0, "GH_ENTERPRISE_TOKEN");
+        assert_eq!(env[4], ("GH_TOKEN".into(), NO_OTHER_HOST_TOKEN.into()));
+        // The proof and a local call get the names with no token at all.
+        assert_eq!(identity_env("octocat", "github.com", None).len(), 3);
     }
 
     #[test]
@@ -2011,5 +2649,349 @@ mod tests {
             Some("tenant.ghe.com")
         );
         assert!(credential_host(b"url=//tenant.ghe.com/o/r\n\n", "octocat").is_err());
+    }
+
+    /// A password may hold every delimiter the segment pass knows, and
+    /// splitting first is what put each of these in a record. The
+    /// places stand beside the spellings, because a banner, an
+    /// endpoint and a parent's working directory all read the same
+    /// scrubber.
+    #[test]
+    fn a_delimiter_inside_a_password_doesnt_save_it() {
+        let canary = "CANARY-X";
+        let mut spellings = Vec::new();
+        for d in [
+            ",", ";", "(", ")", "'", "\"", "?", "#", "/", "\\", "`", "[", "]",
+        ] {
+            spellings.push(format!("https://user:{canary}{d}rest@tenant.ghe.com/o/r"));
+            spellings.push(format!("https://user:{canary}{d}@tenant.ghe.com/o/r"));
+            spellings.push(format!("https://{canary}{d}rest@tenant.ghe.com/o/r"));
+            spellings.push(format!("user:{canary}{d}rest@tenant.ghe.com/o/r"));
+            spellings.push(format!("//user:{canary}{d}rest@tenant.ghe.com/o/r"));
+        }
+        spellings.extend([
+            format!("https://user:{canary},https://rest@tenant.ghe.com/o/r"),
+            format!("user:{canary}/https://rest@tenant.ghe.com/o/r"),
+            format!("https://user:{canary}@rest@tenant.ghe.com/o/r"),
+            format!("https://tenant/o/r?x=1,{canary}"),
+            format!("repos/o/r?access_token=1;{canary}"),
+            format!("custom://user:{canary},rest@tenant/o/r"),
+            format!("ext::user:{canary},rest@tenant/o/r"),
+        ]);
+        for spelling in &spellings {
+            for text in [
+                spelling.clone(),
+                format!("--repo={spelling}"),
+                format!("-R{spelling}"),
+                format!("--blocked-by=https://github.com/o/r/issues/1,{spelling}"),
+                format!("gh alias `pv` -> `pr view {spelling}`"),
+                format!("api GET {spelling}"),
+                format!("git[1] @ /home/x/{spelling}/work"),
+                format!("({spelling})"),
+                format!("fix {spelling} please"),
+            ] {
+                let clean = strip_credentials(&text);
+                assert!(!clean.contains(canary), "{text:?} -> {clean:?}");
+                assert_eq!(strip_credentials(&clean), clean, "{text:?}");
+            }
+        }
+        // Fidelity where it's safe to keep: a mention, a jq filter, a
+        // path segment and the first field of a list with no userinfo
+        // in it.
+        assert_eq!(
+            strip_credentials("@mention o/@user --jq=@base64"),
+            "@mention o/@user --jq=@base64"
+        );
+        assert_eq!(
+            strip_credentials("--blocked-by=a,https://u:B@t/o/r/issues/2"),
+            "--blocked-by=a,https://t/o/r/issues/2"
+        );
+    }
+
+    /// Named credentials answer by components, not by a spelling list.
+    #[test]
+    fn a_named_credential_is_a_class_not_a_list() {
+        let canary = "CANARY-X";
+        for key in [
+            "apikey",
+            "api_key",
+            "apiKey",
+            "X-Api-Key",
+            "pwd",
+            "credential",
+            "credentials",
+            "auth",
+            "x-auth",
+            "oauth",
+            "oauth_token",
+            "session",
+            "sessionId",
+            "session_id",
+            "jwt",
+            "token",
+            "accessToken",
+            "accesstoken",
+            "refresh_token",
+            "client_secret",
+            "private_key",
+            "password",
+            "passwd",
+            "cookie",
+            "signature",
+            "GH_TOKEN",
+            "bearer",
+            "basic",
+            "authorization",
+            "secretkey",
+            "authkey",
+        ] {
+            for text in [
+                format!("search {key}={canary} rest"),
+                format!("search {key}: {canary} rest"),
+                format!("{{\"q\": \"{key}={canary}\"}}"),
+            ] {
+                let clean = strip_credentials(&text);
+                assert!(!clean.contains(canary), "{text:?} -> {clean:?}");
+                assert_eq!(strip_credentials(&clean), clean, "{text:?}");
+            }
+        }
+        for text in [
+            format!("Bearer: {canary}"),
+            format!("Bearer={canary}"),
+            format!("token {canary} and more"),
+            format!("session {canary}"),
+            format!("token%3D{canary}"),
+            format!("token%253D{canary}"),
+            format!("token%3A{canary}"),
+            format!("access_token%3d{canary}"),
+            format!("config set oauth_token {canary}"),
+            format!("--jq token={canary}"),
+        ] {
+            let clean = strip_credentials(&text);
+            assert!(!clean.contains(canary), "{text:?} -> {clean:?}");
+            assert_eq!(strip_credentials(&clean), clean, "{text:?}");
+        }
+        // Ordinary words keep their sentences, and escapes with no
+        // credential behind them keep their spelling.
+        for text in [
+            "the stored token has a shape no token has",
+            "tokens=1 tokenizer=x secretary=y author=z key=cache-1",
+            "auth status --active and secret set NAME",
+            "bearer token, basic auth, and basic checks still run",
+            "repos/o/r/branches/feat%2Fx a%3Db",
+            "a `gh api` Authorization header would win",
+            "session expired and the cookie jar is empty",
+        ] {
+            assert_eq!(strip_credentials(text), text, "{text:?}");
+        }
+    }
+
+    /// The same host isn't a pass: userinfo and credential parameters
+    /// refuse wherever a target stands, while the plain safe user
+    /// names keep running.
+    #[test]
+    fn a_target_carries_no_credential_of_its_own() {
+        for value in [
+            "https://other:PLANTED@github.com/o/r",
+            "https://PLANTED@github.com/o/r",
+            "https://x-access-token:PLANTED@github.com/o/r",
+            "https://octocat:PLANTED@github.com/o/r",
+            "https://other@github.com/o/r",
+            "https://@github.com/o/r",
+            "https://user:PLANTED@/o/r",
+            "https:user:PLANTED@github.com/o/r",
+            "//user:PLANTED@github.com/o/r",
+            "custom://user:PLANTED@github.com/o/r",
+            "ssh://other@github.com/o/r.git",
+            "ssh://git:PLANTED@github.com/o/r.git",
+            "git@github.com:o/r.git?token=PLANTED",
+            "other@github.com:o/r.git",
+            "user:PLANTED@github.com:o/r",
+            "PLANTED@github.com/o/r",
+            "user:PLANTED@intranet/o/r",
+            "user?access_token=PLANTED",
+            "repos/o/r?x=1&api_key=PLANTED",
+            "repos/o/r#access_token=PLANTED",
+            "repos/o/r;token=PLANTED",
+            "user%3Faccess_token%3DPLANTED",
+            "user%253Ftoken%253DPLANTED",
+            "user?client_secret=PLANTED",
+            "user?sessionId=PLANTED",
+            "user?X-Amz-Signature=PLANTED",
+            "user?jwt=PLANTED",
+            "https://github.com/o/r?oauth=PLANTED",
+        ] {
+            assert!(target_credential(value, "octocat").is_some(), "{value:?}");
+        }
+        for value in [
+            "o/r",
+            "github.com/o/r",
+            "https://github.com/o/r",
+            "https://octocat@github.com/o/r",
+            "https://Octocat@github.com/o/r",
+            "https://x-access-token@github.com/o/r",
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "git@tenant.ghe.com:o/r.git",
+            "repos/o/r/actions/caches?key=build-1",
+            "repos/o/r?per_page=100&page=2",
+            "search/issues?q=repo:o/r+is:open",
+            "repos/o/r/branches/feat@x",
+            "foo@bar",
+            "release-1.2/fix",
+            "o/r/.github/workflows/x.yml@main",
+            "user?access_token=",
+            "",
+        ] {
+            assert_eq!(target_credential(value, "octocat"), None, "{value:?}");
+        }
+        // A credential request beside another credential refuses too.
+        assert!(
+            credential_host(b"url=https://octocat:PLANTED@github.com/o/r\n\n", "octocat").is_err()
+        );
+        assert!(credential_host(b"url=https://octocat@github.com/o/r\n\n", "octocat").is_ok());
+    }
+
+    #[test]
+    fn normalization_never_empties_or_rescues_a_host() {
+        for host in [
+            ".",
+            ":",
+            ".:",
+            ":443",
+            ".:443",
+            "github.com..",
+            "github.com:443.",
+            "github.com..:443",
+            "github.com:443:443",
+            "tenant:443.",
+            "..",
+            "github.com",
+            "GitHub.COM.",
+            "github.com:443",
+            "github.com:0443",
+            "github.com.:443",
+            "tenant.ghe.com:8443",
+            "github.com:",
+            "intranet",
+            "a..b",
+            "-x",
+            "x-",
+        ] {
+            let once = normalize_hostname(host);
+            assert_eq!(normalize_hostname(&once), once, "{host:?} -> {once:?}");
+            assert!(!once.is_empty(), "{host:?} normalized to nothing");
+        }
+        for host in [
+            ".",
+            ":",
+            ":443",
+            "github.com..",
+            "github.com:443.",
+            "github.com:443:443",
+        ] {
+            assert!(!valid_hostname(host), "{host:?}");
+            assert!(!valid_hostname(&normalize_hostname(host)), "{host:?}");
+            assert!(!same_hostname(host, "github.com"), "{host:?}");
+        }
+        assert!(same_hostname("github.com.", "github.com"));
+        assert!(same_hostname("github.com:443", "github.com"));
+        assert!(same_hostname("github.com.:0443", "github.com"));
+    }
+
+    #[test]
+    fn a_per_call_variable_cant_choose_a_ca_or_a_program() {
+        for name in [
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "OPENSSL_CONF",
+            "OPENSSL_MODULES",
+            "SSLKEYLOGFILE",
+            "SSL_KEYLOG_FILE",
+            "CURL_CA_BUNDLE",
+            "CURL_HOME",
+            "GNUTLS_PIN",
+            "X509_CERT_FILE",
+            "GODEBUG",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "AWS_CA_BUNDLE",
+            "PIP_CERT",
+            "CARGO_HTTP_CAINFO",
+            "MY_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "GH_DEBUG",
+            "GH_BROWSER",
+            "BROWSER",
+            "GH_PAGER",
+            "PAGER",
+            "LESSOPEN",
+            "LESSCLOSE",
+            "SSH_ASKPASS",
+            "GIT_DIR",
+        ] {
+            assert!(per_call_child_variable(name), "{name}");
+        }
+        // Standing configuration, the SSH agent, the proxies (a named
+        // limit), the guarded editor and ordinary environment stay.
+        for name in [
+            "GH_CONFIG_DIR",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "SSH_AUTH_SOCK",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "EDITOR",
+            "VISUAL",
+            "GH_EDITOR",
+            "LESS",
+            "PATH",
+            "GH_PACED_ACCOUNT",
+            "GH_HOST",
+            "GIT_INDEX_FILE",
+            "TERM",
+        ] {
+            assert!(!per_call_child_variable(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_url_shaped_word_names_its_host_and_a_name_doesnt() {
+        for (value, host) in [
+            (
+                "https://tenant.ghe.com/o/r/actions/runs/1",
+                "tenant.ghe.com",
+            ),
+            ("tenant.ghe.com/o/r/releases/tag/v1", "tenant.ghe.com"),
+            ("intranet/o/r/releases/tag/v1", "intranet"),
+            ("tenant.ghe.com/o/r", "tenant.ghe.com"),
+            ("tenant.ghe.com/orgs/o/projects/1", "tenant.ghe.com"),
+            ("//tenant.ghe.com/codespaces/x", "tenant.ghe.com"),
+            ("git@tenant.ghe.com:o/r.git", "tenant.ghe.com"),
+            ("intranet:8443/o/r/x", "intranet:8443"),
+        ] {
+            assert_eq!(
+                url_shaped_host(value).map(|(_, h)| h).as_deref(),
+                Some(host),
+                "{value:?}"
+            );
+        }
+        for value in [
+            "v1.2.3",
+            "12345",
+            "release-1.2/fix",
+            "ci.yml",
+            "priority:high",
+            "o/r",
+            "a/b/c",
+            "feature/login",
+            "./a/b/c",
+            "codespace-name",
+            "docs/readme.md",
+            "",
+        ] {
+            assert_eq!(url_shaped_host(value), None, "{value:?}");
+        }
     }
 }

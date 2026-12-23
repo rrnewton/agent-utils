@@ -45,6 +45,23 @@ The low-level `allocate_widths(...)` helper raises
 its core budget; 0.15 makes that refusal explicit instead of returning a
 fictitious executable width.
 
+A `github-artifacts:<name>[#<owner/repo>]` profile backend needs a GitHub
+account configured outright whenever gh-paced is available, because whichever
+login happens to be active on a shared machine isn't a configuration. Set
+`$GH_PACED_ACCOUNT` to the login whose stored credential the backend should use;
+`$GH_HOST` and `$GH_TEAM_HOST` name the host it's stored for under one rule,
+each validated and normalized, a disagreement or an invalid host such as `.`
+refusing, and neither meaning github.com. Gh-paced then proves that login from
+the local credential store before it lists or downloads anything, and a missing
+login refuses rather than falling back to the active account. An explicit
+`$AGENT_UTILS_GH` wins outright and carries no added environment. With an
+account configured but no gh-paced anywhere, `gh` answers only when the first
+one in a nonempty `PATH` entry declares the `# gh-paced-wrapper/v1` contract, so
+a plain `gh` refuses naming the account and its remedies; without an account,
+plain `gh` still answers for a tool installed alone, neither paced nor
+identity-proved. The `git:` backend is networked git rather than a GitHub
+command, so it authenticates however git's configuration says.
+
 ## A first DAG
 
 Each step is identified by a `group.job` tag. `deps` names predecessor tags.
@@ -1328,7 +1345,11 @@ serial-versus-concurrent tradeoff together decide.
 The `summary` command builds, merges, inspects, and plans from bounded portable
 profile summaries. `run --profile-sync BACKEND` can download a shared summary
 before planning and upload merged samples afterward. Run the relevant command
-with `--help` for backend and direction syntax.
+with `--help` for backend and direction syntax. A
+`github-artifacts:<name>[#<owner/repo>]` backend reaches GitHub through `gh`,
+so it needs the account configuration "Installation and library use" describes
+before it can list or download anything; a `git:` backend authenticates however
+git's configuration says.
 
 ## Boxing one command
 

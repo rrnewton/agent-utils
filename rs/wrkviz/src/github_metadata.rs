@@ -5,6 +5,7 @@
 use crate::json::{as_object, as_string, read_json};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -382,8 +383,10 @@ fn validate_api_url(url: &str) -> Result<String, String> {
 /// prefix, because allowlists key on the program a wrapper sees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GhCommand {
-    /// The argv prefix; gh's own arguments follow it.
-    pub argv: Vec<String>,
+    /// The argv prefix; gh's own arguments follow it. OS strings, because
+    /// a judged candidate under a non-UTF-8 directory used to come back
+    /// through `display()` as a replacement-character decoy.
+    pub argv: Vec<OsString>,
     /// Identity pairs for the gh child, empty on the explicit and
     /// no-account routes.
     pub env: Vec<(String, String)>,
@@ -392,48 +395,104 @@ pub struct GhCommand {
 /// The exact marker line a v1 gh-paced wrapper declares.
 pub const WRAPPER_MARKER: &str = "# gh-paced-wrapper/v1";
 
+/// ASCII whitespace only, spelled once for every edition: Rust's `trim()`
+/// takes a non-breaking space but not `\x1c`, Python's `strip()` takes
+/// both, and bash's `[:space:]` follows the locale.
+fn trim_ascii(value: &str) -> &str {
+    value.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+}
+
+/// An identity variable as text, refusing bytes that aren't UTF-8.
+///
+/// `std::env::var(..).ok()` used to drop those bytes, so a non-UTF-8
+/// account quietly ran plain gh and a non-UTF-8 host became github.com.
+/// `PATH` and `$GH_PACED_REAL_GH` name files, so they don't go through
+/// here.
+fn variable(name: &str, value: Option<OsString>) -> Result<Option<String>, String> {
+    value
+        .map(|value| {
+            value.into_string().map_err(|_| {
+                format!(
+                    "{name} isn't valid UTF-8, so it can't name a GitHub identity or \
+                     command; fix the variable or unset it. Dropping it would run a \
+                     different login, host or program than the one configured"
+                )
+            })
+        })
+        .transpose()
+}
+
 /// A hostname in the form gh-paced compares: lower case, no trailing dot.
 ///
 /// This mirrors `normalize_hostname` in `rs/gh-paced/src/identity.rs` and
 /// in the Python resolver, odd corners included, because all three have to
 /// agree on whether `$GH_HOST` and `$GH_TEAM_HOST` name one host.
+/// Normalizing is idempotent and never makes an invalid host valid or a
+/// nonempty one empty; callers still validate first, because a refusal
+/// belongs where the variable is read.
 pub fn normalize_hostname(host: &str) -> String {
-    let host = host.trim().to_ascii_lowercase();
-    let host = host.strip_suffix(':').map_or(host.clone(), str::to_string);
+    let host = trim_ascii(host).to_ascii_lowercase();
+    fn bare(name: &str) -> &str {
+        match name.strip_suffix('.') {
+            Some(stripped) if !stripped.is_empty() && !stripped.ends_with('.') => stripped,
+            _ => name,
+        }
+    }
+    let host = match host.strip_suffix(':') {
+        Some(name) if !name.is_empty() && !name.contains(':') => name.to_string(),
+        _ => host,
+    };
     match host.rsplit_once(':') {
-        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            let name = name.strip_suffix('.').unwrap_or(name);
+        Some((name, port))
+            if !name.is_empty()
+                && !name.contains(':')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let name = bare(name);
             match port.parse::<u32>() {
                 Ok(443) => name.to_string(),
                 Ok(n) => format!("{name}:{n}"),
                 Err(_) => format!("{name}:{port}"),
             }
         }
-        _ => host.strip_suffix('.').unwrap_or(&host).to_string(),
+        _ if host.contains(':') => host,
+        _ => bare(&host).to_string(),
     }
 }
 
-/// A normalized host as a refusal may show it, or `<invalid host>`.
+/// Whether `host` is a hostname gh-paced would accept, empty port aside.
 ///
-/// Only a hostname keeps its spelling, which is the rule gh-paced's own
-/// refusals follow and the Python resolver's `_shown_host` mirrors:
-/// `GH_HOST=user:secret@tenant` used to put the secret in the conflict
-/// error, and a port spelled with thousands of digits put the whole
-/// thing there too. This judges the display only. An invalid host still
-/// travels to gh-paced when nothing disagrees with it, because the
-/// resolver doesn't keep a second validator for the decision itself,
-/// and a huge port already stays as spelled in [`normalize_hostname`]
-/// for gh-paced to refuse.
-fn shown_host(host: &str) -> &str {
+/// This mirrors `valid_hostname` in `rs/gh-paced/src/identity.rs`, with one
+/// spelling added that normalization has always taken: a single trailing
+/// colon, as in `github.com:`. Everything else invalid stays invalid,
+/// including the spellings normalization used to launder — `.` and `:443`
+/// (no name at all), `github.com:443:443`, `tenant:443.`, `github.com..`,
+/// userinfo, a scheme, a path, and a port of 0 or past 65535 however many
+/// digits spell it. A trailing dot on the name and leading zeros on the
+/// port are fine, as they are for gh-paced.
+fn valid_hostname(host: &str) -> bool {
+    let host = trim_ascii(host);
+    let host = host.strip_suffix(':').unwrap_or(host);
     let (name, port) = match host.rsplit_once(':') {
         Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
             (name, Some(port))
         }
         _ => (host, None),
     };
-    let valid_port = port
-        .is_none_or(|p| p.len() <= 5 && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n)));
-    let valid_name = !name.is_empty()
+    if let Some(port) = port {
+        let digits = port.trim_start_matches('0');
+        let digits = if digits.is_empty() { "0" } else { digits };
+        if digits.len() > 5
+            || !digits
+                .parse::<u32>()
+                .is_ok_and(|n| (1..=65535).contains(&n))
+        {
+            return false;
+        }
+    }
+    let name = name.strip_suffix('.').unwrap_or(name);
+    !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|label| {
             !label.is_empty()
@@ -443,28 +502,44 @@ fn shown_host(host: &str) -> &str {
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-    if valid_port && valid_name {
-        host
-    } else {
-        "<invalid host>"
-    }
+        })
 }
 
 /// The one host `$GH_HOST` and `$GH_TEAM_HOST` agree on, or a refusal.
-fn configured_host(gh_host: Option<&str>, team_host: Option<&str>) -> Result<String, String> {
-    let named: Vec<(&str, String)> = [("GH_HOST", gh_host), ("GH_TEAM_HOST", team_host)]
-        .into_iter()
-        .filter_map(|(variable, value)| {
-            value
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| (variable, normalize_hostname(value)))
-        })
-        .collect();
+///
+/// An invalid value refuses whichever variable carries it and whether or
+/// not the other variable names a host, so the two orders of the same
+/// environment can't disagree. The refusal doesn't echo the value:
+/// `GH_HOST=user:secret@tenant` put the secret in an error once, and the
+/// variable's name locates the problem just as well.
+fn configured_host(
+    gh_host: Option<OsString>,
+    team_host: Option<OsString>,
+) -> Result<String, String> {
+    let mut named: Vec<(&str, String)> = Vec::new();
+    for (name, value) in [("GH_HOST", gh_host), ("GH_TEAM_HOST", team_host)] {
+        let Some(value) = variable(name, value)? else {
+            continue;
+        };
+        let raw = trim_ascii(&value);
+        if raw.is_empty() {
+            continue;
+        }
+        if !valid_hostname(raw) {
+            return Err(format!(
+                "{name}=<invalid host> isn't a hostname (a host name with an \
+                 optional port, and no scheme, path, userinfo or empty name), so \
+                 the configured account has no host to run on; set it to a \
+                 hostname or unset it. An empty or laundered host isn't \
+                 github.com"
+            ));
+        }
+        named.push((name, normalize_hostname(raw)));
+    }
     if named.len() > 1 && named[0].1 != named[1].1 {
         let spellings = named
             .iter()
-            .map(|(variable, host)| format!("{variable}={}", shown_host(host)))
+            .map(|(name, host)| format!("{name}={host}"))
             .collect::<Vec<_>>()
             .join(" and ");
         return Err(format!(
@@ -501,12 +576,57 @@ fn canonical(path: &Path) -> Option<PathBuf> {
     is_executable(&resolved).then_some(resolved)
 }
 
-fn which(program: &str, path_env: &str) -> Option<PathBuf> {
+/// The entries of a `PATH`, bytes and all.
+///
+/// A non-UTF-8 directory name is a real directory, and going through
+/// `String` lost it before the candidate inside it could even be judged.
+fn path_entries(path_env: &OsStr) -> Vec<&OsStr> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        path_env
+            .as_bytes()
+            .split(|byte| *byte == b':')
+            .map(OsStr::from_bytes)
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        path_env
+            .to_str()
+            .map(|text| text.split(';').map(OsStr::new).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// An OS string with ASCII whitespace trimmed, for a variable naming a file.
+fn trim_os(value: &OsStr) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        let bytes = value.as_bytes();
+        let start = bytes
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
+            .unwrap_or(bytes.len());
+        let end = bytes
+            .iter()
+            .rposition(|b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
+            .map_or(start, |index| index + 1);
+        OsString::from_vec(bytes[start..end].to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(value.to_str().map(trim_ascii).unwrap_or_default())
+    }
+}
+
+fn which(program: &str, path_env: &OsStr) -> Option<PathBuf> {
     // Empty entries are skipped rather than treated as the current
     // directory the way execvp treats them, so this isn't plain PATH
     // order: it's the first match in a nonempty entry, canonicalized now
     // so a relative entry or a later directory change can't redirect it.
-    for directory in path_env.split(':') {
+    for directory in path_entries(path_env) {
         if directory.is_empty() {
             continue;
         }
@@ -517,13 +637,15 @@ fn which(program: &str, path_env: &str) -> Option<PathBuf> {
     None
 }
 
+/// Whether this user can execute `path`, as the kernel reads it.
+///
+/// Any execute bit isn't enough: a file at 0o001 owned by this user has
+/// one set and still can't run, and Python's `os.access(X_OK)` never
+/// chose it.
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(path)
-            .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+        path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
     }
     #[cfg(not(unix))]
     {
@@ -531,12 +653,44 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-fn source_root() -> Option<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
-    if root.join("rs/gh-paced/Cargo.toml").is_file() {
-        return Some(root.to_path_buf());
+/// Whether two paths name one file, by device and inode.
+///
+/// Canonical path equality catches a symlink chain and misses a hardlink,
+/// and a hardlink to gh-paced handed back as the real gh would pace the
+/// pacer.
+fn same_file(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match (std::fs::metadata(left), std::fs::metadata(right)) {
+            (Ok(one), Ok(other)) => (one.dev(), one.ino()) == (other.dev(), other.ino()),
+            _ => false,
+        }
     }
-    None
+    #[cfg(not(unix))]
+    {
+        left == right
+    }
+}
+
+fn source_root() -> Option<PathBuf> {
+    source_root_from_exe(&std::env::current_exe().ok()?)
+}
+
+/// The checkout this binary runs from, when it still runs from one.
+///
+/// The compile-time manifest directory meant a binary copied elsewhere
+/// kept preferring a build checkout that happened to survive, however
+/// stale. A binary under a checkout's `rs/target/` — where the tracked
+/// launcher and Cargo both put it — still finds that checkout; a copied
+/// or installed one finds none, as an installed Python module doesn't.
+fn source_root_from_exe(exe: &Path) -> Option<PathBuf> {
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    exe.ancestors()
+        .find(|root| {
+            root.join("rs/gh-paced/Cargo.toml").is_file() && exe.starts_with(root.join("rs/target"))
+        })
+        .map(Path::to_path_buf)
 }
 
 fn built_gh_paced(root: &Path) -> Option<PathBuf> {
@@ -553,14 +707,6 @@ fn built_gh_paced(root: &Path) -> Option<PathBuf> {
     candidates.iter().find_map(|path| canonical(path))
 }
 
-fn read_head(path: &Path) -> Option<Vec<u8>> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut head = vec![0u8; 64 * 1024];
-    let read = file.read(&mut head).unwrap_or(0);
-    head.truncate(read);
-    Some(head)
-}
-
 /// True for a readable script that names gh-paced anywhere, comments included.
 ///
 /// This broad check answers only "don't wrap this again" when the resolver
@@ -571,32 +717,191 @@ fn read_head(path: &Path) -> Option<Vec<u8>> {
 /// the strict question, and [`declared_wrapper`] asks it. A file nobody
 /// can read proves neither thing: execute-only is how a real binary can
 /// stand, while a script in that state can't even be run by its interpreter.
+///
+/// The scan streams the whole readable script, keeping enough overlap that
+/// a mention straddling a chunk boundary still counts: a wrapper with
+/// 70,000 bytes of comment before its hardcoded account used to become
+/// `--real-gh` when only the first 64 KiB were read. A read that fails
+/// partway skips the candidate too, because the unread rest could name
+/// anything.
 fn might_wrap_gh_paced(path: &Path) -> bool {
-    read_head(path).is_some_and(|head| {
-        head.starts_with(b"#!") && head.windows(8).any(|window| window == b"gh-paced")
-    })
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut tail = vec![0u8; 2];
+    match file.read_exact(&mut tail) {
+        Ok(()) if tail == b"#!" => {}
+        Ok(()) => return false,
+        // A file shorter than a shebang names nothing; any other failure
+        // after a successful open leaves the rest unread.
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return false,
+        Err(_) => return true,
+    }
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        };
+        let mut data = std::mem::take(&mut tail);
+        data.extend_from_slice(&chunk[..read]);
+        if data.windows(8).any(|window| window == b"gh-paced") {
+            return true;
+        }
+        tail = data.split_off(data.len().saturating_sub(7));
+    }
+}
+
+/// Whether a backslash at the end of `line` joins it to the next line.
+///
+/// Inside single quotes a backslash is literal and inside a comment the
+/// newline ends the comment whatever precedes it, so neither continues.
+fn continues(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut index = 0;
+    while index < chars.len() {
+        let char = chars[index];
+        match quote {
+            Some('\'') => {
+                if char == '\'' {
+                    quote = None;
+                }
+            }
+            _ if char == '\\' => {
+                if index == chars.len() - 1 {
+                    return true;
+                }
+                index += 1;
+            }
+            Some(active) => {
+                if char == active {
+                    quote = None;
+                }
+            }
+            None if char == '\'' || char == '"' => quote = Some(char),
+            None if char == '#' && (index == 0 || matches!(chars[index - 1], ' ' | '\t')) => {
+                return false
+            }
+            None => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Words split on spaces and tabs, the shell's default IFS whitespace here.
+fn words(line: &str) -> Vec<&str> {
+    line.split([' ', '\t'])
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && (name.starts_with(|c: char| c.is_ascii_alphabetic()) || name.starts_with('_'))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The program an `env` option list runs, or `None` for a shape env refuses.
+///
+/// `env -i bash`, `env -u FOO bash`, `env -S bash -e`, `env NAME=value bash`
+/// and `env -- bash` all reach a shell, so the check reads env's own options
+/// instead of skipping anything that starts with a dash and then mistaking
+/// `FOO` for the program. An option env doesn't take, or one missing its
+/// value, names no shell.
+fn env_program(words: &[&str]) -> Option<String> {
+    let mut words: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index].clone();
+        if word == "--" {
+            index += 1;
+            break;
+        }
+        if word == "-" {
+            index += 1;
+            continue;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (long, None),
+            };
+            match name {
+                "ignore-environment" | "debug" if value.is_none() => index += 1,
+                "split-string" => match value {
+                    Some(value) => {
+                        words = std::iter::once(value)
+                            .chain(words[index + 1..].iter().cloned())
+                            .collect();
+                        index = 0;
+                    }
+                    None => index += 1,
+                },
+                "unset" | "chdir" => index += if value.is_some() { 1 } else { 2 },
+                _ => return None,
+            }
+            continue;
+        }
+        if word.starts_with('-') && word.len() > 1 {
+            let mut rest = word[1..].to_string();
+            let mut consumed = 1;
+            while !rest.is_empty() {
+                let option = rest.remove(0);
+                match option {
+                    'i' | 'v' => {}
+                    'S' => {
+                        if !rest.is_empty() {
+                            words = std::iter::once(rest)
+                                .chain(words[index + 1..].iter().cloned())
+                                .collect();
+                            index = 0;
+                            consumed = 0;
+                        }
+                        break;
+                    }
+                    'u' | 'C' => {
+                        if rest.is_empty() {
+                            consumed = 2;
+                        }
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            index += consumed;
+            continue;
+        }
+        break;
+    }
+    while index < words.len() && assignment(&words[index]) {
+        index += 1;
+    }
+    words.into_iter().nth(index)
 }
 
 fn shell_shebang(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("#!") else {
         return false;
     };
-    let words: Vec<&str> = rest.split_whitespace().collect();
-    let Some(first) = words.first() else {
+    let found = words(rest);
+    let Some(first) = found.first() else {
         return false;
     };
-    let mut program = first.rsplit('/').next().unwrap_or(first);
+    let mut program = first.rsplit('/').next().unwrap_or(first).to_string();
     if program == "env" {
-        // `env -S bash -e` and `env NAME=value bash` both reach a shell.
-        let Some(next) = words[1..]
-            .iter()
-            .find(|word| !word.starts_with('-') && !word.contains('='))
-        else {
+        let Some(next) = env_program(&found[1..]) else {
             return false;
         };
-        program = next.rsplit('/').next().unwrap_or(next);
+        program = next.rsplit('/').next().unwrap_or(&next).to_string();
     }
-    ["sh", "bash", "dash", "ksh", "zsh"].contains(&program)
+    ["sh", "bash", "dash", "ksh", "zsh"].contains(&program.as_str())
 }
 
 /// A shell line up to its comment, honouring quotes well enough for a wrapper.
@@ -619,6 +924,43 @@ fn code_part(line: &str) -> &str {
     line
 }
 
+/// The program and arguments an `exec` line runs, or `None` for a bad shape.
+///
+/// Bash's `exec` takes `-c`, `-l`, `-a name` and `--`, and the `--` that
+/// ends exec's own options can't be the separator the contract asks
+/// gh-paced's arguments for.
+fn exec_arguments<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let mut index = 1;
+    while index < words.len() {
+        let word = words[index];
+        if word == "--" {
+            index += 1;
+            break;
+        }
+        if word.starts_with('-') && word.len() > 1 && !word.starts_with("--") {
+            let mut rest = &word[1..];
+            let mut consumed = 1;
+            while let Some(option) = rest.chars().next() {
+                rest = &rest[option.len_utf8()..];
+                match option {
+                    'c' | 'l' => {}
+                    'a' => {
+                        if rest.is_empty() {
+                            consumed = 2;
+                        }
+                        rest = "";
+                    }
+                    _ => return None,
+                }
+            }
+            index += consumed;
+            continue;
+        }
+        break;
+    }
+    words.get(index..).filter(|rest| !rest.is_empty())
+}
+
 /// True for a script that declares the v1 wrapper contract and is shaped like one.
 ///
 /// The shape is a shell shebang, the exact marker line
@@ -627,63 +969,115 @@ fn code_part(line: &str) -> &str {
 /// `"$@"`. The marker covers what a shape can't show: read the account and
 /// the host from the environment rather than hard-coding them, apply the
 /// one host rule, drop the ambient token variables, pin `GH_PATH` to
-/// itself, exec gh-paced, and don't dispatch on `argv[0]`. Any script can
-/// copy a marker, and a dead exec after `exit 0` still passes, so this
-/// doesn't prove the wrapper paces anything; it keeps a plain binary, a
-/// stub and a passing comment from answering for a configured account, and
-/// it isn't a defence against whoever controls `PATH`.
+/// itself, exec gh-paced, and don't dispatch on `argv[0]`.
+///
+/// The whole readable script is read, line by line, because a wrapper isn't
+/// obliged to put its exec in the first 64 KiB. Lines split on LF alone
+/// with one trailing CR dropped, so CRLF passes while a CR-only or
+/// U+2028-separated file is one long line to a shell and one here, and
+/// backslash continuations join. Any script can copy a marker, and a dead
+/// exec after `exit 0` still passes, so this doesn't prove the wrapper
+/// paces anything; it keeps a plain binary, a stub and a passing comment
+/// from answering for a configured account, and it isn't a defence against
+/// whoever controls `PATH`.
 fn declared_wrapper(path: &Path) -> bool {
-    let Some(head) = read_head(path) else {
+    use std::io::BufRead as _;
+    let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
-    let text = String::from_utf8_lossy(&head);
-    let lines: Vec<&str> = text.lines().collect();
-    let Some((shebang, rest)) = lines.split_first() else {
-        return false;
+    let mut reader = std::io::BufReader::new(file);
+    let mut pending: Option<String> = None;
+    let mut exhausted = false;
+    // One logical line at a time, so a long script isn't held whole.
+    let mut next_line = || -> Option<Result<String, ()>> {
+        if exhausted && pending.is_none() {
+            return None;
+        }
+        loop {
+            if exhausted {
+                return pending.take().map(Ok);
+            }
+            let mut raw = Vec::new();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) => exhausted = true,
+                Ok(_) => {
+                    let mut line = String::from_utf8_lossy(&raw).into_owned();
+                    if line.ends_with('\n') {
+                        line.pop();
+                        if line.ends_with('\r') {
+                            line.pop();
+                        }
+                    }
+                    let line = match pending.take() {
+                        Some(before) => before + &line,
+                        None => line,
+                    };
+                    if continues(&line) {
+                        pending = Some(line[..line.len() - 1].to_string());
+                        continue;
+                    }
+                    return Some(Ok(line));
+                }
+                Err(_) => return Some(Err(())),
+            }
+        }
     };
-    if !shell_shebang(shebang) || !rest.iter().any(|line| line.trim() == WRAPPER_MARKER) {
-        return false;
+    match next_line() {
+        Some(Ok(shebang)) if shell_shebang(&shebang) => {}
+        _ => return false,
     }
-    let code: Vec<&str> = rest
-        .iter()
-        .map(|line| code_part(line).trim())
-        .filter(|line| !line.is_empty())
-        .collect();
-    if !code.iter().any(|line| line.contains("gh-paced")) {
-        return false;
-    }
-    code.iter().any(|line| {
-        let words: Vec<&str> = line
-            .split_whitespace()
+    let (mut marker, mut named, mut execs) = (false, false, false);
+    while let Some(line) = next_line() {
+        let Ok(line) = line else {
+            return false;
+        };
+        if line.trim_matches([' ', '\t']) == WRAPPER_MARKER {
+            marker = true;
+        }
+        let code = code_part(&line).trim_matches([' ', '\t']);
+        if code.is_empty() {
+            continue;
+        }
+        named = named || code.contains("gh-paced");
+        let found: Vec<&str> = words(code)
+            .into_iter()
             .map(|word| word.strip_suffix(';').unwrap_or(word))
             .collect();
-        words.first() == Some(&"exec")
-            && words[1..]
+        if found.first() != Some(&"exec") {
+            continue;
+        }
+        let Some(arguments) = exec_arguments(&found).filter(|args| args.len() >= 2) else {
+            continue;
+        };
+        let rest = &arguments[1..];
+        execs = execs
+            || (rest
                 .iter()
                 .any(|w| *w == "--account" || w.starts_with("--account="))
-            && words[1..]
-                .iter()
-                .any(|w| *w == "--hostname" || w.starts_with("--hostname="))
-            && words[1..].contains(&"--")
-            && words[1..].contains(&"\"$@\"")
-    })
+                && rest
+                    .iter()
+                    .any(|w| *w == "--hostname" || w.starts_with("--hostname="))
+                && rest.contains(&"--")
+                && rest.contains(&"\"$@\""));
+    }
+    marker && named && execs
 }
 
-fn real_gh(path_env: &str, paced: &Path, configured: Option<&str>) -> Option<String> {
-    if let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty()) {
-        return Some(configured.to_string());
+fn real_gh(path_env: &OsStr, paced: &Path, configured: Option<&OsStr>) -> Option<OsString> {
+    if let Some(configured) = configured.map(trim_os).filter(|value| !value.is_empty()) {
+        return Some(configured);
     }
-    for directory in path_env.split(':') {
+    for directory in path_entries(path_env) {
         if directory.is_empty() {
             continue;
         }
         let Some(resolved) = canonical(&Path::new(directory).join("gh")) else {
             continue;
         };
-        if resolved == paced || might_wrap_gh_paced(&resolved) {
+        if same_file(&resolved, paced) || might_wrap_gh_paced(&resolved) {
             continue;
         }
-        return Some(resolved.display().to_string());
+        return Some(resolved.into_os_string());
     }
     None
 }
@@ -697,11 +1091,11 @@ fn real_gh(path_env: &str, paced: &Path, configured: Option<&str>) -> Option<Str
 /// guess look measured.
 fn configured_identity(
     account: Option<String>,
-    host: Option<String>,
-    team_host: Option<String>,
+    host: Option<OsString>,
+    team_host: Option<OsString>,
 ) -> Result<(String, String), String> {
     let account = account
-        .map(|value| value.trim().to_string())
+        .map(|value| trim_ascii(&value).to_string())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             "no GitHub account is configured; set GH_PACED_ACCOUNT to the login this tool \
@@ -710,42 +1104,82 @@ fn configured_identity(
              login isn't used, because it isn't a configuration"
                 .to_string()
         })?;
-    let host = configured_host(host.as_deref(), team_host.as_deref())?;
+    let host = configured_host(host, team_host)?;
     Ok((account, host))
 }
 
-fn split_command(text: &str) -> Vec<String> {
-    // Shell-word split sufficient for resolver overrides (quotes honored).
-    let mut out = Vec::new();
+/// A shell word list, read the way Python's `shlex.split` reads it.
+///
+/// Space, tab, CR and LF separate words, single quotes are literal, a
+/// backslash in double quotes escapes only a quote or a backslash, and an
+/// explicit `""` stays an empty argument. An unbalanced quote or a
+/// trailing backslash refuses with shlex's own words, because the editions
+/// have to refuse the same override.
+fn split_command(text: &str) -> Result<Vec<OsString>, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<OsString> = Vec::new();
     let mut current = String::new();
+    let mut started = false;
     let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in text.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-        } else if ch == '\\' && quote != Some('\'') {
-            escaped = true;
-        } else if let Some(active) = quote {
-            if ch == active {
-                quote = None;
-            } else {
-                current.push(ch);
+    let mut index = 0;
+    while index < chars.len() {
+        let char = chars[index];
+        match quote {
+            Some('\'') => {
+                if char == '\'' {
+                    quote = None;
+                } else {
+                    current.push(char);
+                }
             }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !current.is_empty() {
-                out.push(std::mem::take(&mut current));
+            Some('"') => {
+                if char == '"' {
+                    quote = None;
+                } else if char == '\\'
+                    && chars
+                        .get(index + 1)
+                        .is_some_and(|next| matches!(next, '"' | '\\'))
+                {
+                    current.push(chars[index + 1]);
+                    index += 1;
+                } else {
+                    current.push(char);
+                }
             }
-        } else {
-            current.push(ch);
+            _ => match char {
+                ' ' | '\t' | '\r' | '\n' => {
+                    if started {
+                        out.push(OsString::from(std::mem::take(&mut current)));
+                        started = false;
+                    }
+                }
+                '\'' | '"' => {
+                    quote = Some(char);
+                    started = true;
+                }
+                '\\' => {
+                    let Some(next) = chars.get(index + 1) else {
+                        return Err("No escaped character".into());
+                    };
+                    current.push(*next);
+                    started = true;
+                    index += 1;
+                }
+                _ => {
+                    current.push(char);
+                    started = true;
+                }
+            },
         }
+        index += 1;
     }
-    if !current.is_empty() {
-        out.push(current);
+    if quote.is_some() {
+        return Err("No closing quotation".into());
     }
-    out
+    if started {
+        out.push(OsString::from(current));
+    }
+    Ok(out)
 }
 
 /// Choose the command run as the GitHub CLI (gh-paced preferred).
@@ -758,47 +1192,53 @@ fn split_command(text: &str) -> Vec<String> {
 /// the first `gh` in a nonempty `PATH` entry declares the v1 wrapper
 /// contract, which is how the sanctioned host setup links `gh-team` as `gh`
 /// without necessarily installing gh-paced on `PATH`, and a plain, unmarked
-/// or unreadable `gh` refuses instead. Without an account plain `gh` still
-/// answers, because gh-paced stays optional for a tool somebody installed
-/// alone; that route is neither paced nor identity-proved.
+/// or unreadable `gh` refuses instead. Without an account the first plain
+/// `gh` in a nonempty `PATH` entry still answers as the absolute file the
+/// resolver judged, because gh-paced stays optional for a tool somebody
+/// installed alone; that route is neither paced nor identity-proved, and
+/// when no entry yields one the resolver refuses rather than returning a
+/// bare `gh` a spawn would read as the current directory's.
 ///
 /// Every configured route carries `GH_PACED_ACCOUNT`, `GH_HOST` and
 /// `GH_TEAM_HOST` in its environment, trimmed and normalized under the one
-/// host rule, and candidates come back as canonical absolute paths. A file
-/// swapped between the read and the exec remains possible; nothing here pins
-/// the bytes.
+/// host rule, which refuses an invalid host outright. Candidates come back
+/// as canonical absolute paths with their bytes intact, while a non-UTF-8
+/// account, host or override refuses rather than dropping the identity. A
+/// file swapped between the read and the exec remains possible; nothing
+/// here pins the bytes.
 pub fn resolve_gh() -> Result<GhCommand, String> {
-    let path_env = std::env::var("PATH").unwrap_or_default();
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
     let paced = source_root()
         .and_then(|root| built_gh_paced(&root))
         .or_else(|| which("gh-paced", &path_env));
     resolve_gh_from(
-        std::env::var("AGENT_UTILS_GH").ok(),
+        std::env::var_os("AGENT_UTILS_GH"),
         &path_env,
         paced,
-        std::env::var("GH_PACED_ACCOUNT").ok(),
-        std::env::var("GH_HOST").ok(),
-        std::env::var("GH_TEAM_HOST").ok(),
-        std::env::var("GH_PACED_REAL_GH").ok(),
+        std::env::var_os("GH_PACED_ACCOUNT"),
+        std::env::var_os("GH_HOST"),
+        std::env::var_os("GH_TEAM_HOST"),
+        std::env::var_os("GH_PACED_REAL_GH"),
     )
 }
 
 fn resolve_gh_from(
-    override_: Option<String>,
-    path_env: &str,
+    override_: Option<OsString>,
+    path_env: &OsStr,
     paced: Option<PathBuf>,
-    account: Option<String>,
-    host: Option<String>,
-    team_host: Option<String>,
-    configured_real: Option<String>,
+    account: Option<OsString>,
+    host: Option<OsString>,
+    team_host: Option<OsString>,
+    configured_real: Option<OsString>,
 ) -> Result<GhCommand, String> {
-    if let Some(override_) = override_
-        .as_deref()
-        .map(str::trim)
+    if let Some(override_) = variable("AGENT_UTILS_GH", override_)?
+        .map(|value| trim_ascii(&value).to_string())
         .filter(|value| !value.is_empty())
     {
-        let command = split_command(override_);
-        if command.is_empty() {
+        let command = split_command(&override_).map_err(|why| {
+            format!("AGENT_UTILS_GH isn't a shell word list ({why}); fix its quoting or unset it")
+        })?;
+        if command.first().is_none_or(|program| program.is_empty()) {
             return Err("AGENT_UTILS_GH names no command".into());
         }
         return Ok(GhCommand {
@@ -806,6 +1246,7 @@ fn resolve_gh_from(
             env: Vec::new(),
         });
     }
+    let account = variable("GH_PACED_ACCOUNT", account)?;
     if let Some(paced) = paced {
         // The caller may hand in a relative build path; the executed file
         // is the canonical one, and a candidate that won't canonicalize
@@ -820,11 +1261,11 @@ fn resolve_gh_from(
             .map_err(|why| format!("gh-paced is available ({}) but {why}", paced.display()))?;
         let real = real_gh(path_env, &paced, configured_real.as_deref());
         let mut command = vec![
-            paced.display().to_string(),
+            paced.clone().into_os_string(),
             "--account".into(),
-            account.clone(),
+            account.clone().into(),
             "--hostname".into(),
-            hostname.clone(),
+            hostname.clone().into(),
         ];
         if let Some(real) = real {
             command.push("--real-gh".into());
@@ -838,22 +1279,32 @@ fn resolve_gh_from(
     }
     let candidate = which("gh", path_env);
     let Some(account) = account
-        .map(|value| value.trim().to_string())
+        .map(|value| trim_ascii(&value).to_string())
         .filter(|value| !value.is_empty())
     else {
-        // The absolute file when there's one; the bare name only when
-        // there's nothing to find, where the spawn's own error is honest.
-        return Ok(GhCommand {
-            argv: vec![candidate
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "gh".into())],
-            env: Vec::new(),
-        });
+        // Never a bare "gh": a spawn reads an empty PATH entry as the
+        // current directory and an unset PATH as a system default, so the
+        // name the resolver judged nothing for would run ./gh or a gh
+        // nobody put on PATH.
+        return match candidate {
+            Some(candidate) => Ok(GhCommand {
+                argv: vec![candidate.into_os_string()],
+                env: Vec::new(),
+            }),
+            None => Err(
+                "no GitHub CLI is available: gh-paced isn't built in this checkout or \
+                 installed in a nonempty PATH entry, and no nonempty PATH entry holds \
+                 a gh this user can execute; install one or set AGENT_UTILS_GH \
+                 to an explicit command. A bare gh isn't returned, because a spawn \
+                 would run the current directory's"
+                    .into(),
+            ),
+        };
     };
-    let hostname = configured_host(host.as_deref(), team_host.as_deref())?;
+    let hostname = configured_host(host, team_host)?;
     if let Some(candidate) = candidate.filter(|path| declared_wrapper(path)) {
         return Ok(GhCommand {
-            argv: vec![candidate.display().to_string()],
+            argv: vec![candidate.into_os_string()],
             env: identity_env(&account, &hostname),
         });
     }
@@ -872,11 +1323,11 @@ fn resolve_gh_from(
 
 /// The `gh api` line for a validated github.com path.
 fn gh_api_argv(
-    command: Vec<String>,
+    command: Vec<OsString>,
     path: &str,
     headers: &[(String, String)],
-) -> Result<Vec<String>, String> {
-    let mut argv: Vec<String> = command;
+) -> Result<Vec<OsString>, String> {
+    let mut argv: Vec<OsString> = command;
     // The hostname stands in the line because this module only ever means
     // github.com: it validated an api.github.com URL and strips it to
     // a path here. Without the pin, a stray GH_HOST would retarget that
@@ -899,9 +1350,9 @@ fn gh_api_argv(
             );
         }
         argv.push("-H".into());
-        argv.push(format!("{name}: {value}"));
+        argv.push(format!("{name}: {value}").into());
     }
-    argv.push(path.trim_start_matches('/').to_string());
+    argv.push(path.trim_start_matches('/').into());
     Ok(argv)
 }
 
@@ -1178,8 +1629,9 @@ mod identity_tests {
 
     use super::{
         configured_host, configured_identity, declared_wrapper, gh_api_argv, gh_api_get_from,
-        normalize_hostname, resolve_gh_from, GhCommand,
+        normalize_hostname, resolve_gh_from, source_root_from_exe, GhCommand,
     };
+    use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
 
     fn program(path: &Path, body: &str) -> PathBuf {
@@ -1236,15 +1688,29 @@ mod identity_tests {
         )
     }
 
+    /// Run a just-written fake, retrying while it's busy for writing: a
+    /// sibling test thread can fork between the write and the exec and
+    /// hold the file open for a moment (`ETXTBSY`).
+    fn status(command: &mut std::process::Command) -> std::process::ExitStatus {
+        for _ in 0..100 {
+            match command.status() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                outcome => return outcome.unwrap(),
+            }
+        }
+        command.status().unwrap()
+    }
+
     fn spawn(command: &GhCommand, args: &[&str]) {
-        let status = std::process::Command::new(&command.argv[0])
+        let mut child = std::process::Command::new(&command.argv[0]);
+        child
             .args(&command.argv[1..])
             .args(args)
             .env_clear()
-            .envs(command.env.iter().cloned())
-            .status()
-            .unwrap();
-        assert!(status.success(), "{command:?}");
+            .envs(command.env.iter().cloned());
+        assert!(status(&mut child).success(), "{command:?}");
     }
 
     fn resolve(
@@ -1265,12 +1731,12 @@ mod identity_tests {
         team_host: Option<&str>,
     ) -> Result<GhCommand, String> {
         resolve_gh_from(
-            override_.map(str::to_string),
-            path,
+            override_.map(OsString::from),
+            OsStr::new(path),
             paced,
-            account.map(str::to_string),
-            host.map(str::to_string),
-            team_host.map(str::to_string),
+            account.map(OsString::from),
+            host.map(OsString::from),
+            team_host.map(OsString::from),
             None,
         )
     }
@@ -1283,6 +1749,9 @@ mod identity_tests {
         (Some("tenant.ghe.com:8443"), None, "tenant.ghe.com:8443"),
         (Some("  "), Some(""), "github.com"),
         (Some(" tenant.ghe.com. "), None, "tenant.ghe.com"),
+        (Some("github.com:"), None, "github.com"),
+        (Some("tenant.ghe.com:0008443"), None, "tenant.ghe.com:8443"),
+        (Some("\tTenant.GHE.com\r\n"), None, "tenant.ghe.com"),
         (None, None, "github.com"),
     ];
 
@@ -1393,18 +1862,22 @@ mod identity_tests {
             .unwrap_err()
             .contains("example-user"));
         // Without an account a standalone tool keeps working, unpaced, on
-        // the canonical file; nothing to find keeps the bare name.
+        // the canonical file; nothing to find refuses, because a bare name
+        // would let the spawn run the current directory's gh.
         let canonical = std::fs::canonicalize(&real).unwrap();
         assert_eq!(
             resolve(None, &path, None, None).unwrap().argv,
-            [canonical.display().to_string()]
+            [canonical.clone().into_os_string()]
         );
         assert_eq!(
             resolve(None, &path, None, Some("  ")).unwrap().argv,
-            [canonical.display().to_string()]
+            [canonical.into_os_string()]
         );
-        assert_eq!(resolve(None, &empty, None, None).unwrap().argv, ["gh"]);
-        assert_eq!(resolve(None, ":", None, None).unwrap().argv, ["gh"]);
+        for path in [&empty, ":", "", ":/nonexistent-xyz"] {
+            assert!(resolve(None, path, None, None)
+                .unwrap_err()
+                .contains("no GitHub CLI is available"));
+        }
     }
 
     #[cfg(unix)]
@@ -1498,9 +1971,9 @@ mod identity_tests {
             .env
             .is_empty());
         }
-        // The Python table's hostile hosts: only a hostname keeps its
-        // spelling in a conflict, and a huge port stays as spelled in
-        // the normaliser for gh-paced to refuse.
+        // The Python table's hostile hosts: an invalid host refuses here,
+        // the error echoes none of it, and a huge port doesn't crash
+        // either reader.
         let huge = format!("tenant.ghe.com:{}", "9".repeat(5000));
         for hostile in [
             "user:PLANTED9X7@tenant.ghe.com",
@@ -1511,10 +1984,13 @@ mod identity_tests {
             "tenant.ghe.com:65536",
             "-tenant.ghe.com",
         ] {
-            let why = configured_host(Some(hostile), Some("other.ghe.com")).unwrap_err();
+            let why =
+                configured_host(Some(hostile.into()), Some("other.ghe.com".into())).unwrap_err();
             assert!(!why.contains("PLANTED9X7"), "{why}");
-            assert!(why.contains("GH_HOST=<invalid host>"), "{why}");
-            assert!(why.contains("GH_TEAM_HOST=other.ghe.com"), "{why}");
+            assert!(
+                why.contains("GH_HOST=<invalid host> isn't a hostname"),
+                "{why}"
+            );
             assert!(why.len() < 500, "{}", why.len());
         }
         assert_eq!(normalize_hostname(&huge), huge);
@@ -1552,14 +2028,14 @@ mod identity_tests {
             )
             .unwrap();
             assert!(Path::new(&command.argv[0]).is_absolute());
-            let status = std::process::Command::new(&command.argv[0])
+            let mut child = std::process::Command::new(&command.argv[0]);
+            child
                 .args(&command.argv[1..])
                 .args(["pr", "list"])
                 .current_dir(temp.path.join("work"))
                 .env_clear()
-                .envs(command.env.iter().cloned())
-                .status()
-                .unwrap();
+                .envs(command.env.iter().cloned());
+            let status = status(&mut child);
             assert!(status.success());
             assert!(std::fs::read_to_string(&record)
                 .unwrap()
@@ -1586,8 +2062,7 @@ mod identity_tests {
             command.argv,
             [std::fs::canonicalize(temp.path.join("team/gh"))
                 .unwrap()
-                .display()
-                .to_string()]
+                .into_os_string()]
         );
         // A symlinked gh resolves to its target, and a real gh ahead of the
         // wrapper still refuses.
@@ -1609,8 +2084,7 @@ mod identity_tests {
             command.argv,
             [std::fs::canonicalize(temp.path.join("team/gh"))
                 .unwrap()
-                .display()
-                .to_string()]
+                .into_os_string()]
         );
         assert!(resolve(
             None,
@@ -1688,8 +2162,7 @@ mod identity_tests {
                 command.argv,
                 [std::fs::canonicalize(directory.join("gh"))
                     .unwrap()
-                    .display()
-                    .to_string()]
+                    .into_os_string()]
             );
         }
         // Execute-only is how a real binary can stand, even when the bytes
@@ -1717,12 +2190,9 @@ mod identity_tests {
                 Some("example-user"),
             )
             .unwrap();
-            assert!(command.argv.contains(
-                &std::fs::canonicalize(&candidate)
-                    .unwrap()
-                    .display()
-                    .to_string()
-            ));
+            assert!(command
+                .argv
+                .contains(&std::fs::canonicalize(&candidate).unwrap().into_os_string()));
             assert!(resolve(
                 None,
                 &temp.path.join("only").display().to_string(),
@@ -1755,13 +2225,13 @@ mod identity_tests {
         assert_eq!(
             command.argv,
             [
-                std::fs::canonicalize(&paced).unwrap().display().to_string(),
+                std::fs::canonicalize(&paced).unwrap().into_os_string(),
                 "--account".into(),
                 "example-user".into(),
                 "--hostname".into(),
                 "github.com".into(),
                 "--real-gh".into(),
-                std::fs::canonicalize(&real).unwrap().display().to_string(),
+                std::fs::canonicalize(&real).unwrap().into_os_string(),
                 "--".into(),
             ]
         );
@@ -1770,6 +2240,423 @@ mod identity_tests {
         if gh_team.is_file() {
             assert!(declared_wrapper(&gh_team));
         }
+    }
+
+    // Invalid hosts, identical to the Python table: the spellings that
+    // normalize to empty, the ones normalization laundered into accepted
+    // spellings, and the trimming corners where the editions disagreed.
+    const INVALID_HOSTS: &[&str] = &[
+        ".",
+        ":",
+        ".:",
+        ":443",
+        ".:443",
+        "github.com:443:443",
+        "tenant:443.",
+        "github.com..",
+        "github.com::",
+        "github.com:443.",
+        "-tenant.ghe.com",
+        "tenant-.ghe.com",
+        "tenant..ghe.com",
+        "tenant.ghe.com:0",
+        "tenant.ghe.com:65536",
+        "user:PLANTED9X7@tenant.ghe.com",
+        "https://tenant.ghe.com",
+        "tenant.ghe.com/repos",
+        "\u{a0}tenant.ghe.com",
+        "tenant.ghe.com\u{a0}",
+        "\u{1c}tenant.ghe.com",
+        "tenant.ghe.com\u{1c}",
+        "te nant.ghe.com",
+    ];
+
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_host_refuses_in_both_branches_and_both_orders() {
+        let long_label = format!("{}.com", "a".repeat(64));
+        for branch in ["paced", "wrapper"] {
+            let temp = crate::summarize_core::TempDir::new("wrkviz-gh-invalid-").unwrap();
+            let record = temp.path.join("record");
+            let (path, paced) = if branch == "paced" {
+                let paced = recorder(&temp.path.join("paced/gh-paced"), &record, "");
+                (temp.path.join("paced").display().to_string(), Some(paced))
+            } else {
+                let wrapper = v1_wrapper(&temp.path.join("team"), &record, "");
+                std::fs::rename(wrapper, temp.path.join("team/gh")).unwrap();
+                (temp.path.join("team").display().to_string(), None)
+            };
+            for invalid in INVALID_HOSTS.iter().copied().chain([long_label.as_str()]) {
+                for (variable, host, team) in [
+                    ("GH_HOST", Some(invalid), None),
+                    ("GH_TEAM_HOST", None, Some(invalid)),
+                ] {
+                    let why =
+                        resolve_hosts(None, &path, paced.clone(), Some("example-user"), host, team)
+                            .unwrap_err();
+                    assert!(
+                        why.contains(&format!("{variable}=<invalid host> isn't a hostname")),
+                        "{branch} {invalid:?}: {why}"
+                    );
+                    assert!(!why.contains("PLANTED9X7"), "{why}");
+                }
+            }
+            // `.` used to become an empty host read as github.com, and it
+            // ran on the tenant in one order while refusing in the other.
+            for (host, team) in [
+                (Some("."), None),
+                (Some("."), Some("tenant.ghe.com")),
+                (Some("tenant.ghe.com"), Some(".")),
+                (Some("github.com:443:443"), Some("github.com")),
+                (Some("github.com"), Some("tenant:443.")),
+            ] {
+                assert!(resolve_hosts(
+                    None,
+                    &path,
+                    paced.clone(),
+                    Some("example-user"),
+                    host,
+                    team
+                )
+                .unwrap_err()
+                .contains("isn't a hostname"));
+            }
+            assert!(!record.exists());
+        }
+    }
+
+    #[test]
+    fn the_override_split_matches_python_shlex() {
+        // Identical to the Python table, empty arguments included.
+        for (text, expected) in [
+            ("/opt/gh \"\" x", vec!["/opt/gh", "", "x"]),
+            ("/opt/gh ''", vec!["/opt/gh", ""]),
+            ("\"/opt/my gh\" --x", vec!["/opt/my gh", "--x"]),
+            (r"/opt/a\ b c", vec!["/opt/a b", "c"]),
+            (r#""a\$b""#, vec![r"a\$b"]),
+            (r"'a\b'", vec![r"a\b"]),
+            ("a #b", vec!["a", "#b"]),
+            ("a\tb", vec!["a", "b"]),
+            ("a\x0bb", vec!["a\x0bb"]),
+            ("a\rb", vec!["a", "b"]),
+        ] {
+            let command = resolve(Some(text), "", None, None).unwrap();
+            assert_eq!(command.argv, expected, "{text:?}");
+        }
+        for text in ["\"a", "'a", "a\\", "\"\"", "\"\" x", "'' x"] {
+            assert!(resolve(Some(text), "", None, None).is_err(), "{text:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_identity_refuses_and_a_non_utf8_path_runs_the_judged_file() {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        let temp = crate::summarize_core::TempDir::new("wrkviz-gh-utf8-").unwrap();
+        program(&temp.path.join("real/gh"), "echo active\n");
+        let path = temp.path.join("real").into_os_string();
+        let bad = |prefix: &str| {
+            let mut bytes = prefix.as_bytes().to_vec();
+            bytes.push(0xff);
+            OsString::from_vec(bytes)
+        };
+        for (override_, account, host, team) in [
+            (None, Some(bad("acct-")), None, None),
+            (
+                None,
+                Some("example-user".into()),
+                Some(bad("tenant-")),
+                None,
+            ),
+            (
+                None,
+                Some("example-user".into()),
+                None,
+                Some(bad("tenant-")),
+            ),
+            (Some(bad("/opt/gh-")), None, None, None),
+        ] {
+            let why =
+                resolve_gh_from(override_, &path, None, account, host, team, None).unwrap_err();
+            assert!(why.contains("isn't valid UTF-8"), "{why}");
+        }
+
+        // A wrapper under a non-UTF-8 directory, beside a planted decoy
+        // under the replacement-character spelling `display()` produced.
+        let record = temp.path.join("record");
+        let stray = temp.path.join("stray");
+        let mut bad_dir = temp.path.clone().into_os_string().into_vec();
+        bad_dir.extend_from_slice(b"/bad-\xff");
+        let bad_dir = PathBuf::from(OsString::from_vec(bad_dir));
+        let decoy = temp.path.join("bad-\u{fffd}");
+        let paced = recorder(&temp.path.join("off-path/gh-paced"), &record, "");
+        script(
+            &bad_dir.join("gh"),
+            &format!(
+                "#!/bin/bash\n# gh-paced-wrapper/v1\npaced=\"{}\"\n\
+                 exec \"$paced\" --account \"$GH_PACED_ACCOUNT\" \
+                 --hostname \"$GH_HOST\" -- \"$@\"\n",
+                paced.display()
+            ),
+        );
+        recorder(&decoy.join("gh"), &stray, "");
+        let command = resolve_gh_from(
+            None,
+            bad_dir.as_os_str(),
+            None,
+            Some("example-user".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            command.argv[0].as_bytes().ends_with(b"bad-\xff/gh"),
+            "{:?}",
+            command.argv[0]
+        );
+        spawn(&command, &["pr", "list"]);
+        assert!(std::fs::read_to_string(&record)
+            .unwrap()
+            .contains("pr list"));
+        assert!(!stray.exists(), "the replacement-character decoy ran");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_account_never_spawns_the_current_directorys_gh() {
+        // Spawn whatever resolution returns, in a working directory holding
+        // a recorder gh: a bare "gh" ran that recorder for every PATH here,
+        // and an unset PATH is the empty string by the time the resolver
+        // sees it.
+        let temp = crate::summarize_core::TempDir::new("wrkviz-gh-bare-").unwrap();
+        let stray = temp.path.join("stray");
+        let record = temp.path.join("record");
+        recorder(&temp.path.join("work/gh"), &stray, "");
+        recorder(&temp.path.join("real/gh"), &record, "");
+        for path in ["", ":", ":/nonexistent-xyz"] {
+            if let Ok(command) = resolve(None, path, None, None) {
+                let _ = std::process::Command::new(&command.argv[0])
+                    .args(&command.argv[1..])
+                    .args(["pr", "list"])
+                    .current_dir(temp.path.join("work"))
+                    .env_clear()
+                    .env("PATH", path)
+                    .status();
+                panic!("{path:?} resolved to {command:?}");
+            }
+            assert!(resolve(None, path, None, Some("  ")).is_err());
+        }
+        assert!(!stray.exists(), "the current directory's gh ran");
+        // A judged candidate between empty entries is the file that runs.
+        let command = resolve(
+            None,
+            &format!(":{}:", temp.path.join("real").display()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(Path::new(&command.argv[0]).is_absolute());
+        let mut child = std::process::Command::new(&command.argv[0]);
+        child
+            .args(["pr", "list"])
+            .current_dir(temp.path.join("work"))
+            .env_clear();
+        let status = status(&mut child);
+        assert!(status.success());
+        assert!(std::fs::read_to_string(&record)
+            .unwrap()
+            .contains("argv=pr list"));
+        assert!(!stray.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_whole_script_is_scanned_and_hardlinks_are_the_same_file() {
+        let temp = crate::summarize_core::TempDir::new("wrkviz-gh-whole-").unwrap();
+        let paced = program(&temp.path.join("paced/gh-paced"), "");
+        let real = program(&temp.path.join("real/gh"), "echo active\n");
+        let real_os = std::fs::canonicalize(&real).unwrap().into_os_string();
+        for (index, at) in [70000usize, 65533, 131065].iter().enumerate() {
+            let directory = temp.path.join(format!("wrap{index}"));
+            script(
+                &directory.join("gh"),
+                &format!(
+                    "#!/bin/bash\n#{}\nexec /opt/gh-paced --account hardcoded\n",
+                    "x".repeat(*at)
+                ),
+            );
+            let command = resolve(
+                None,
+                &format!(
+                    "{}:{}",
+                    directory.display(),
+                    temp.path.join("real").display()
+                ),
+                Some(paced.clone()),
+                Some("example-user"),
+            )
+            .unwrap();
+            assert!(command.argv.contains(&real_os), "{at}: {:?}", command.argv);
+        }
+        std::fs::create_dir_all(temp.path.join("linked")).unwrap();
+        std::fs::hard_link(&paced, temp.path.join("linked/gh")).unwrap();
+        let command = resolve(
+            None,
+            &format!(
+                "{}:{}",
+                temp.path.join("linked").display(),
+                temp.path.join("real").display()
+            ),
+            Some(paced),
+            Some("example-user"),
+        )
+        .unwrap();
+        assert!(command.argv.contains(&real_os), "{:?}", command.argv);
+        script(
+            &temp.path.join("long/gh"),
+            &format!("{V1_HEAD}#{}\n{V1_EXEC}", "x".repeat(70000)),
+        );
+        assert!(resolve(
+            None,
+            &temp.path.join("long").display().to_string(),
+            None,
+            Some("example-user")
+        )
+        .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_shapes_agree_with_the_python_mirror() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = crate::summarize_core::TempDir::new("wrkviz-gh-shapes-").unwrap();
+        let body = V1_HEAD.split_once('\n').unwrap().1;
+        let answers = |directory: &Path| {
+            resolve(
+                None,
+                &directory.display().to_string(),
+                None,
+                Some("example-user"),
+            )
+            .is_ok()
+        };
+        for (index, shebang) in [
+            "#!/bin/bash",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S bash -e",
+            "#!/usr/bin/env -i bash",
+            "#!/usr/bin/env -u FOO bash",
+            "#!/usr/bin/env -i -u FOO -uBAR FOO=1 bash",
+            "#!/usr/bin/env -- bash",
+            "#!/usr/bin/env NAME=value bash",
+            "#! /bin/sh -e",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let directory = temp.path.join(format!("shell{index}"));
+            script(
+                &directory.join("gh"),
+                &format!("{shebang}\n{body}{V1_EXEC}"),
+            );
+            assert!(answers(&directory), "{shebang}");
+        }
+        for (index, shebang) in [
+            "#!/usr/bin/env -u",
+            "#!/usr/bin/env -Z bash",
+            "#!/usr/bin/env FOO=1 -i bash",
+            "#!/usr/bin/env -0 bash",
+            "#!/usr/bin/env -u FOO",
+            "#!/usr/bin/python3",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let directory = temp.path.join(format!("notshell{index}"));
+            script(
+                &directory.join("gh"),
+                &format!("{shebang}\n{body}{V1_EXEC}"),
+            );
+            assert!(!answers(&directory), "{shebang}");
+        }
+        // The continuation case is part of the table.
+        let exec_shapes: Vec<String> = vec![
+            V1_EXEC.into(),
+            "exec -c \"$paced\" --account \"$a\" --hostname \"$h\" -- \"$@\"\n".into(),
+            "exec -l \"$paced\" --account \"$a\" --hostname \"$h\" -- \"$@\"\n".into(),
+            "exec -a name \"$paced\" --account \"$a\" --hostname \"$h\" -- \"$@\"\n".into(),
+            "exec -cla name \"$paced\" --account \"$a\" --hostname \"$h\" -- \"$@\"\n".into(),
+            "exec -- \"$paced\" --account \"$a\" --hostname \"$h\" -- \"$@\"\n".into(),
+            "exec \"$paced\" --account \"$a\" \\\n    --hostname \"$h\" -- \"$@\"\n".into(),
+        ];
+        for (index, shape) in exec_shapes.iter().enumerate() {
+            let directory = temp.path.join(format!("exec{index}"));
+            script(&directory.join("gh"), &format!("{V1_HEAD}{shape}"));
+            assert!(answers(&directory), "{shape}");
+        }
+        for (index, shape) in [
+            "exec -- \"$paced\" --account \"$a\" --hostname \"$h\" \"$@\"\n",
+            "exec -z \"$paced\" --account \"$a\" --hostname \"$h\" -- \"$@\"\n",
+            "exec -a\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let directory = temp.path.join(format!("notexec{index}"));
+            script(&directory.join("gh"), &format!("{V1_HEAD}{shape}"));
+            assert!(!answers(&directory), "{shape}");
+        }
+        // CRLF is a script; CR-only and U+2028 are one line to a shell.
+        let text = format!("{V1_HEAD}{V1_EXEC}");
+        script(&temp.path.join("crlf/gh"), &text.replace('\n', "\r\n"));
+        assert!(answers(&temp.path.join("crlf")));
+        script(&temp.path.join("cr/gh"), &text.replace('\n', "\r"));
+        assert!(!answers(&temp.path.join("cr")));
+        script(&temp.path.join("u2028/gh"), &text.replace('\n', "\u{2028}"));
+        assert!(!answers(&temp.path.join("u2028")));
+        // An execute bit this user can't use doesn't answer: any-bit chose
+        // a wrapper at 0o001 that os.access skipped.
+        let candidate = script(&temp.path.join("bin/gh"), &text);
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o001)).unwrap();
+        let real = program(&temp.path.join("real/gh"), "echo active\n");
+        if std::process::Command::new(&candidate).status().is_err() {
+            let command = resolve(
+                None,
+                &format!(
+                    "{}:{}",
+                    temp.path.join("bin").display(),
+                    temp.path.join("real").display()
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                command.argv,
+                [std::fs::canonicalize(&real).unwrap().into_os_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn a_copied_binary_doesnt_prefer_its_build_checkout() {
+        let temp = crate::summarize_core::TempDir::new("wrkviz-gh-root-").unwrap();
+        let checkout = temp.path.join("checkout");
+        std::fs::create_dir_all(checkout.join("rs/gh-paced")).unwrap();
+        std::fs::write(checkout.join("rs/gh-paced/Cargo.toml"), "").unwrap();
+        let built = checkout.join("rs/target/x86_64-unknown-linux-gnu/release/wrkvizd");
+        std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+        std::fs::write(&built, "").unwrap();
+        assert_eq!(source_root_from_exe(&built), Some(checkout.clone()));
+        // The same binary copied out finds no checkout, however long the
+        // build one survives, and neither does one sitting in the checkout
+        // outside its build tree.
+        let copied = temp.path.join("bin/wrkvizd");
+        std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        std::fs::copy(&built, &copied).unwrap();
+        assert_eq!(source_root_from_exe(&copied), None);
+        assert_eq!(source_root_from_exe(&checkout.join("wrkvizd")), None);
     }
 
     #[cfg(unix)]

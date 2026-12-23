@@ -5,15 +5,18 @@ The order, first match wins:
 1. ``AGENT_UTILS_GH``: an explicit command, split like a shell word list, for
    example ``gh`` (plain gh, no pacing) or ``/opt/tools/my-gh-wrapper``. It
    carries no added environment, because naming a command outright is already
-   the explicit choice.
+   the explicit choice. The split keeps an explicit empty argument (``""``)
+   and refuses an unbalanced quote, a trailing backslash or an empty program,
+   the same reading in both editions.
 2. The gh-paced pacing wrapper: first a build in the source checkout this
    module runs from (``target/release/gh-paced`` or
    ``target/<host>/release/gh-paced`` in its build tree), then a ``gh-paced``
    in a nonempty ``PATH`` entry. It wraps the real ``gh``:
    ``GH_PACED_REAL_GH`` when set, else the first ``gh`` in a nonempty ``PATH``
    entry that might not itself wrap gh-paced (any readable script naming
-   gh-paced is skipped here, marker or not, because pacing a wrapper again
-   proves one account outside while the inner wrapper proves another), else
+   gh-paced anywhere in it is skipped here, marker or not, as is a hardlink
+   to gh-paced, because pacing a wrapper again proves one account outside
+   while the inner wrapper proves another), else
    gh-paced's own default. The identity has to be configured outright:
    ``GH_PACED_ACCOUNT`` names the login. There's deliberately no active-login
    fallback, because whichever login happens to be active on a shared
@@ -31,22 +34,33 @@ The order, first match wins:
    :func:`_declared_wrapper`), which is how the sanctioned host setup links
    ``gh-team`` as ``gh`` without necessarily installing gh-paced on ``PATH``.
    A plain ``gh``, an unmarked or unreadable script, or no ``gh`` at all
-   refuses instead, naming the account. Without an account, plain ``gh``
-   still answers, because gh-paced stays optional for a tool somebody
+   refuses instead, naming the account. Without an account, the first plain
+   ``gh`` in a nonempty ``PATH`` entry still answers as the absolute file
+   the resolver judged, because gh-paced stays optional for a tool somebody
    installed alone with their own login; that route is neither paced nor
-   identity-proved, and nothing here pretends otherwise.
+   identity-proved, and nothing here pretends otherwise. When no entry
+   yields one — ``PATH`` empty, nothing but empty entries, or unset — the
+   resolver refuses rather than returning a bare ``gh``, because a spawn
+   would read an empty entry as the current directory and run ``./gh``.
 
 One host rule covers every configured route, and ``gh-team`` follows the same
-rule for direct ``PATH`` callers. The nonempty values of ``GH_HOST`` and
-``GH_TEAM_HOST`` are each normalized the way gh-paced normalizes a host
-(lower case, no trailing dot, a default ``:443`` dropped, any other port
-kept). Two different normalized hosts refuse, naming both variables, since
+rule for direct ``PATH`` callers. Each nonempty value of ``GH_HOST`` and
+``GH_TEAM_HOST`` has to be a hostname gh-paced would accept — dot-separated
+labels with an optional port in range, an empty port or trailing dot
+allowed, no scheme, path, userinfo or empty name — and it's then normalized
+the way gh-paced normalizes a host (lower case, no trailing dot, a default
+``:443`` dropped, any other port kept). An invalid host refuses here, naming
+its variable: it can't keep travelling, because normalization itself used
+to launder ``.`` into an empty host that wrappers read as github.com and
+``github.com:443:443`` or ``tenant:443.`` into spellings gh-paced accepts.
+Two different normalized hosts refuse too, naming both variables, since
 silently preferring either one runs the same login name on a host nobody
-chose. One host wins, and neither variable means github.com. The conflict
-check belongs only to the configured routes: an explicit override is already
-a choice, and the no-account route promises nothing. An invalid host keeps
-travelling to gh-paced, which refuses it; the resolver doesn't keep a second
-validator.
+chose. One host wins, and neither variable means github.com. The host
+checks belong only to the configured routes: an explicit override is already
+a choice, and the no-account route promises nothing. Trimming is ASCII
+whitespace only and case folding is ASCII, in every edition and in the
+shell wrappers, so a non-breaking space or a ``\\x1c`` makes a host invalid
+everywhere instead of trimming away in one edition.
 
 Every configured route returns its environment beside its argv —
 ``GH_PACED_ACCOUNT``, ``GH_HOST`` and ``GH_TEAM_HOST``, trimmed and
@@ -63,8 +77,11 @@ child. Empty ``PATH`` entries are skipped rather than treated as the current
 directory the way ``execvp`` treats them, which is why this isn't plain
 ``PATH`` order: it's the first match in a nonempty entry. A canonical target
 does change ``argv[0]`` from ``gh`` to, say, ``gh-team``, so the wrapper
-contract says a wrapper mustn't dispatch on its own name. A file swapped
-between the read and the exec remains possible; nothing here pins the bytes.
+contract says a wrapper mustn't dispatch on its own name. A non-UTF-8
+``PATH`` entry or file name survives as the judged path, while a non-UTF-8
+account, host or override refuses rather than dropping the identity. A file
+swapped between the read and the exec remains possible; nothing here pins
+the bytes.
 
 The v1 check proves only what it can. The resolver accepts a script that
 declares the contract and is shaped like one, which keeps a plain binary, a
@@ -84,11 +101,12 @@ No home-directory path is assumed and nothing is built on demand.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import shlex
+from typing import BinaryIO
 
 OVERRIDE_VARIABLE = "AGENT_UTILS_GH"
 ACCOUNT_VARIABLE = "GH_PACED_ACCOUNT"
@@ -99,11 +117,40 @@ DEFAULT_HOSTNAME = "github.com"
 WRAPPER_MARKER = "# gh-paced-wrapper/v1"
 
 _SHELLS = frozenset({"sh", "bash", "dash", "ksh", "zsh"})
-_HEAD_BYTES = 64 * 1024
+_CHUNK_BYTES = 64 * 1024
+# ASCII whitespace only, spelled once for every edition: Python's strip()
+# also takes \\x1c and a non-breaking space, Rust's trim() takes the space
+# but not \\x1c, and bash's [:space:] follows the locale.
+_ASCII_SPACE = " \t\n\x0b\x0c\r"
+
+
+def _trim(value: str) -> str:
+    return value.strip(_ASCII_SPACE)
 
 
 class GhResolveError(RuntimeError):
     """No usable GitHub CLI command could be chosen."""
+
+
+def _variable(env: Mapping[str, str], name: str) -> str:
+    """An identity variable, refusing bytes that aren't UTF-8.
+
+    Python hands those bytes back as surrogates and Rust's ``env::var``
+    errors on them, which the Rust resolver used to drop with ``.ok()`` —
+    a non-UTF-8 account then quietly ran plain gh. ``PATH`` and
+    ``GH_PACED_REAL_GH`` name files, so they don't go through here.
+    """
+
+    value = env.get(name, "")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise GhResolveError(
+            f"{name} isn't valid UTF-8, so it can't name a GitHub identity or "
+            "command; fix the variable or unset it. Dropping it would run a "
+            "different login, host or program than the one configured"
+        ) from None
+    return value
 
 
 @dataclass(frozen=True)
@@ -145,16 +192,32 @@ def normalize_hostname(host: str) -> str:
     ``GH_HOST`` and ``GH_TEAM_HOST`` name one host. An empty port is no
     port, ``:443`` and ``:0443`` are the bare host spelled out, another port
     keeps its number without leading zeros, and a port too large for gh-paced's
-    parser stays exactly as spelled.
+    parser stays exactly as spelled. Normalizing is idempotent and never
+    makes an invalid host valid or a nonempty one empty, as gh-paced's
+    copy now reads; callers still validate first, because a refusal
+    belongs where the variable is read.
     """
 
-    host = host.strip()
+    host = _trim(host)
     host = "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in host)
+
+    def bare(name: str) -> str:
+        stripped = name.removesuffix(".")
+        return stripped if stripped and not stripped.endswith(".") else name
+
     if host.endswith(":"):
-        host = host[:-1]
+        name = host[:-1]
+        if name and ":" not in name:
+            host = name
     name, separator, port = host.rpartition(":")
-    if separator and port and all("0" <= c <= "9" for c in port):
-        name = name.removesuffix(".")
+    if (
+        separator
+        and name
+        and ":" not in name
+        and port
+        and all("0" <= c <= "9" for c in port)
+    ):
+        name = bare(name)
         # Never int() the whole port: Python refuses a digit string past
         # a few thousand places with ValueError, so a caller spelling a
         # 5,000-digit port got a crash where gh-paced's parser simply
@@ -165,55 +228,70 @@ def normalize_hostname(host: str) -> str:
             return f"{name}:{port}"
         number = int(digits)
         return name if number == 443 else f"{name}:{number}"
-    return host.removesuffix(".")
+    return host if ":" in host else bare(host)
 
 
-def _shown_host(host: str) -> str:
-    """A normalized host as a refusal may show it, or ``<invalid host>``.
+def _valid_hostname(host: str) -> bool:
+    """Whether *host* is a hostname gh-paced would accept, empty port aside.
 
-    Only a hostname keeps its spelling, which is the rule gh-paced's own
-    refusals follow: ``GH_HOST=user:secret@tenant`` used to put the
-    secret in the conflict error, and the variable's name beside
-    ``<invalid host>`` locates the problem just as well. This judges the
-    display only. An invalid host still travels to gh-paced when nothing
-    disagrees with it, because the resolver doesn't keep a second
-    validator for the decision itself.
+    This mirrors ``valid_hostname`` in ``rs/gh-paced/src/identity.rs``,
+    with one spelling added that normalization has always taken: a single
+    trailing colon, as in ``github.com:``. Everything else invalid stays
+    invalid, including the spellings normalization used to launder —
+    ``.`` and ``:443`` (no name at all), ``github.com:443:443``,
+    ``tenant:443.``, ``github.com..``, userinfo, a scheme, a path, and a
+    port of 0 or past 65535 however many digits spell it. A trailing dot
+    on the name and leading zeros on the port are fine, as they are for
+    gh-paced.
     """
 
+    host = _trim(host)
+    if host.endswith(":"):
+        host = host[:-1]
     name, separator, port = host.rpartition(":")
     if not separator or not port or not all("0" <= c <= "9" for c in port):
         name, port = host, ""
-    if port and (len(port) > 5 or not 1 <= int(port) <= 65535):
-        return "<invalid host>"
-    labels = name.split(".")
-    if (
-        not name
-        or len(name) > 253
-        or any(
-            not label
-            or len(label) > 63
-            or label.startswith("-")
-            or label.endswith("-")
-            or not all(c.isascii() and (c.isalnum() or c == "-") for c in label)
-            for label in labels
-        )
-    ):
-        return "<invalid host>"
-    return host
+    if port:
+        digits = port.lstrip("0") or "0"
+        if len(digits) > 5 or not 1 <= int(digits) <= 65535:
+            return False
+    name = name.removesuffix(".")
+    return bool(name) and len(name) <= 253 and all(
+        label
+        and len(label) <= 63
+        and not label.startswith("-")
+        and not label.endswith("-")
+        and all(c.isascii() and (c.isalnum() or c == "-") for c in label)
+        for label in name.split(".")
+    )
 
 
 def _configured_host(env: Mapping[str, str]) -> str:
-    """The one host ``GH_HOST`` and ``GH_TEAM_HOST`` agree on, or a refusal."""
+    """The one host ``GH_HOST`` and ``GH_TEAM_HOST`` agree on, or a refusal.
 
-    named = [
-        (variable, normalize_hostname(env.get(variable, "")))
-        for variable in (HOST_VARIABLE, TEAM_HOST_VARIABLE)
-        if env.get(variable, "").strip()
-    ]
+    An invalid value refuses whichever variable carries it and whether or
+    not the other variable names a host, so the two orders of the same
+    environment can't disagree. The refusal doesn't echo the value:
+    ``GH_HOST=user:secret@tenant`` put the secret in an error once, and
+    the variable's name locates the problem just as well.
+    """
+
+    named: list[tuple[str, str]] = []
+    for variable in (HOST_VARIABLE, TEAM_HOST_VARIABLE):
+        raw = _trim(_variable(env, variable))
+        if not raw:
+            continue
+        if not _valid_hostname(raw):
+            raise GhResolveError(
+                f"{variable}=<invalid host> isn't a hostname (a host name with an "
+                "optional port, and no scheme, path, userinfo or empty name), so "
+                "the configured account has no host to run on; set it to a "
+                "hostname or unset it. An empty or laundered host isn't "
+                "github.com"
+            )
+        named.append((variable, normalize_hostname(raw)))
     if len({host for _, host in named}) > 1:
-        spellings = " and ".join(
-            f"{variable}={_shown_host(host)}" for variable, host in named
-        )
+        spellings = " and ".join(f"{variable}={host}" for variable, host in named)
         raise GhResolveError(
             f"{spellings} name different GitHub hosts, so nothing here can say which "
             "one the configured account runs on; set them to the same host or unset one. "
@@ -263,14 +341,6 @@ def _built_gh_paced(root: Path) -> Path | None:
     return None
 
 
-def _read_head(path: Path) -> bytes | None:
-    try:
-        with path.open("rb") as handle:
-            return handle.read(_HEAD_BYTES)
-    except OSError:
-        return None
-
-
 def _might_wrap_gh_paced(path: Path) -> bool:
     """True for a readable script that names gh-paced anywhere, comments included.
 
@@ -283,26 +353,184 @@ def _might_wrap_gh_paced(path: Path) -> bool:
     nobody can read proves neither thing: execute-only is how a real binary
     can stand, while a script in that state can't even be run by its
     interpreter.
+
+    The scan streams the whole readable script, keeping enough overlap
+    that a mention straddling a chunk boundary still counts: a wrapper
+    with 70,000 bytes of comment before its hardcoded account used to
+    become ``--real-gh`` when only the first 64 KiB were read. A read
+    that fails partway skips the candidate too, because the unread rest
+    could name anything.
     """
 
-    head = _read_head(path)
-    return head is not None and head.startswith(b"#!") and b"gh-paced" in head
+    try:
+        handle = path.open("rb")
+    except OSError:
+        return False
+    with handle:
+        try:
+            tail = handle.read(2)
+            if tail != b"#!":
+                return False
+            while chunk := handle.read(_CHUNK_BYTES):
+                data = tail + chunk
+                if b"gh-paced" in data:
+                    return True
+                tail = data[-(len(b"gh-paced") - 1) :]
+        except OSError:
+            return True
+    return False
+
+
+def _physical_lines(handle: BinaryIO) -> Iterator[str]:
+    """Script lines split on LF alone, one trailing CR dropped.
+
+    CRLF is a plausible script and both editions accept it, while a
+    CR-only or U+2028-separated file is one long line to a shell, so it's
+    one here too. Python's ``splitlines`` accepted all of them and Rust's
+    ``lines()`` didn't.
+    """
+
+    for raw in handle:
+        line = raw.decode("utf-8", errors="replace")
+        if line.endswith("\n"):
+            line = line[:-1].removesuffix("\r")
+        yield line
+
+
+def _continues(line: str) -> bool:
+    """Whether a backslash at the end of *line* joins it to the next line.
+
+    Inside single quotes a backslash is literal and inside a comment the
+    newline ends the comment whatever precedes it, so neither continues.
+    """
+
+    quote = ""
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+        elif char == "\\":
+            if index == len(line) - 1:
+                return True
+            index += 1
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1] in " \t"):
+            return False
+        index += 1
+    return False
+
+
+def _logical_lines(handle: BinaryIO) -> Iterator[str]:
+    """Physical lines with backslash continuations joined, as a shell reads them."""
+
+    line = None
+    for physical in _physical_lines(handle):
+        line = physical if line is None else line + physical
+        if _continues(line):
+            # The shell removes the backslash and the newline and puts
+            # nothing in their place.
+            line = line[:-1]
+            continue
+        yield line
+        line = None
+    if line is not None:
+        yield line
+
+
+def _words(line: str) -> list[str]:
+    """Words split on spaces and tabs, the shell's default IFS whitespace here."""
+
+    return [word for word in line.replace("\t", " ").split(" ") if word]
+
+
+def _assignment(word: str) -> bool:
+    name, separator, _ = word.partition("=")
+    if not separator or not name:
+        return False
+    first = name[0]
+    return (first.isascii() and first.isalpha() or first == "_") and all(
+        c.isascii() and (c.isalnum() or c == "_") for c in name
+    )
+
+
+def _env_program(words: list[str]) -> str | None:
+    """The program an ``env`` option list runs, or None for a shape env refuses.
+
+    ``env -i bash``, ``env -u FOO bash``, ``env -S bash -e``,
+    ``env NAME=value bash`` and ``env -- bash`` all reach a shell, so the
+    check reads env's own options instead of skipping anything that starts
+    with a dash and then mistaking ``FOO`` for the program. An option env
+    doesn't take, or one missing its value, names no shell.
+    """
+
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            index += 1
+            break
+        if word == "-":
+            index += 1
+            continue
+        if word.startswith("--"):
+            name, separator, _ = word.partition("=")
+            if name in ("--ignore-environment", "--debug") and not separator:
+                index += 1
+            elif name == "--split-string":
+                if separator:
+                    words = [word.split("=", 1)[1], *words[index + 1 :]]
+                    index = 0
+                else:
+                    index += 1
+            elif name in ("--unset", "--chdir"):
+                index += 1 if separator else 2
+            else:
+                return None
+            continue
+        if word.startswith("-") and len(word) > 1:
+            rest = word[1:]
+            consumed = 1
+            while rest:
+                option, rest = rest[0], rest[1:]
+                if option in "iv":
+                    continue
+                if option == "S":
+                    if rest:
+                        words = [rest, *words[index + 1 :]]
+                        index, consumed, rest = 0, 0, ""
+                    break
+                if option in "uC":
+                    if not rest:
+                        consumed = 2
+                    rest = ""
+                    break
+                return None
+            index += consumed
+            continue
+        break
+    while index < len(words) and _assignment(words[index]):
+        index += 1
+    return words[index] if index < len(words) else None
 
 
 def _shell_shebang(line: str) -> bool:
     if not line.startswith("#!"):
         return False
-    words = line[2:].split()
+    words = _words(line[2:])
     if not words:
         return False
     program = words[0].rsplit("/", 1)[-1]
     if program == "env":
-        # `env -S bash -e` and `env NAME=value bash` both reach a shell;
-        # options and assignments stand before it.
-        rest = [w for w in words[1:] if not w.startswith("-") and "=" not in w]
-        if not rest:
+        found = _env_program(words[1:])
+        if found is None:
             return False
-        program = rest[0].rsplit("/", 1)[-1]
+        program = found.rsplit("/", 1)[-1]
     return program in _SHELLS
 
 
@@ -328,6 +556,39 @@ def _code_part(line: str) -> str:
     return line
 
 
+def _exec_arguments(words: list[str]) -> list[str] | None:
+    """The program and arguments an ``exec`` line runs, or None for a bad shape.
+
+    Bash's ``exec`` takes ``-c``, ``-l``, ``-a name`` and ``--``, and the
+    ``--`` that ends exec's own options can't be the separator the
+    contract asks gh-paced's arguments for.
+    """
+
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            index += 1
+            break
+        if word.startswith("-") and len(word) > 1 and not word.startswith("--"):
+            rest = word[1:]
+            consumed = 1
+            while rest:
+                option, rest = rest[0], rest[1:]
+                if option in "cl":
+                    continue
+                if option == "a":
+                    if not rest:
+                        consumed = 2
+                    rest = ""
+                    break
+                return None
+            index += consumed
+            continue
+        break
+    return words[index:] if index < len(words) else None
+
+
 def _declared_wrapper(path: Path) -> bool:
     """True for a script that declares the v1 wrapper contract and is shaped like one.
 
@@ -340,39 +601,50 @@ def _declared_wrapper(path: Path) -> bool:
     ambient token variables, pin ``GH_PATH`` to itself, exec gh-paced, and
     don't dispatch on ``argv[0]``.
 
-    Any script can copy a marker, and a dead exec after ``exit 0`` still
-    passes, so this doesn't prove the wrapper paces anything. It keeps a
-    plain binary, a stub and a passing comment from answering for a
-    configured account. Probing the candidate would mean executing the
-    unjudged script, and a hash of the shipped ``gh-team`` would break on
-    version skew, so neither buys more.
+    The whole readable script is read, line by line, because a wrapper
+    isn't obliged to put its exec in the first 64 KiB. Any script can copy
+    a marker, and a dead exec after ``exit 0`` still passes, so this
+    doesn't prove the wrapper paces anything. It keeps a plain binary, a
+    stub and a passing comment from answering for a configured account.
+    Probing the candidate would mean executing the unjudged script, and a
+    hash of the shipped ``gh-team`` would break on version skew, so neither
+    buys more.
     """
 
-    head = _read_head(path)
-    if head is None:
+    try:
+        handle = path.open("rb")
+    except OSError:
         return False
-    lines = head.decode("utf-8", errors="replace").splitlines()
-    if not lines or not _shell_shebang(lines[0]):
-        return False
-    if not any(line.strip() == WRAPPER_MARKER for line in lines[1:]):
-        return False
-    code = [_code_part(line).strip() for line in lines[1:]]
-    code = [line for line in code if line]
-    if not any("gh-paced" in line for line in code):
-        return False
-    for line in code:
-        words = [word.removesuffix(";") for word in line.split()]
-        if not words or words[0] != "exec":
-            continue
-        rest = words[1:]
-        if (
-            any(w == "--account" or w.startswith("--account=") for w in rest)
-            and any(w == "--hostname" or w.startswith("--hostname=") for w in rest)
-            and "--" in rest
-            and '"$@"' in rest
-        ):
-            return True
-    return False
+    marker = named = execs = False
+    with handle:
+        try:
+            lines = _logical_lines(handle)
+            shebang = next(lines, None)
+            if shebang is None or not _shell_shebang(shebang):
+                return False
+            for line in lines:
+                if line.strip(" \t") == WRAPPER_MARKER:
+                    marker = True
+                code = _code_part(line).strip(" \t")
+                if not code:
+                    continue
+                named = named or "gh-paced" in code
+                words = [word.removesuffix(";") for word in _words(code)]
+                if not words or words[0] != "exec":
+                    continue
+                arguments = _exec_arguments(words)
+                if arguments is None or len(arguments) < 2:
+                    continue
+                rest = arguments[1:]
+                execs = execs or (
+                    any(w == "--account" or w.startswith("--account=") for w in rest)
+                    and any(w == "--hostname" or w.startswith("--hostname=") for w in rest)
+                    and "--" in rest
+                    and '"$@"' in rest
+                )
+        except OSError:
+            return False
+    return marker and named and execs
 
 
 def _on_path(program: str, env: Mapping[str, str]) -> Path | None:
@@ -387,15 +659,30 @@ def _on_path(program: str, env: Mapping[str, str]) -> Path | None:
     return None
 
 
+def _same_file(left: Path, right: Path) -> bool:
+    """Whether two paths name one file, by device and inode.
+
+    Canonical path equality catches a symlink chain and misses a hardlink,
+    and a hardlink to gh-paced handed back as the real gh would pace the
+    pacer.
+    """
+
+    try:
+        one, other = left.stat(), right.stat()
+    except OSError:
+        return False
+    return (one.st_dev, one.st_ino) == (other.st_dev, other.st_ino)
+
+
 def _real_gh(env: Mapping[str, str], paced: Path) -> str | None:
-    configured = env.get(REAL_GH_VARIABLE, "").strip()
+    configured = _trim(env.get(REAL_GH_VARIABLE, ""))
     if configured:
         return configured
     for directory in env.get("PATH", "").split(os.pathsep):
         if not directory:
             continue
         resolved = _canonical(Path(directory) / "gh")
-        if resolved is None or resolved == paced or _might_wrap_gh_paced(resolved):
+        if resolved is None or _same_file(resolved, paced) or _might_wrap_gh_paced(resolved):
             continue
         return str(resolved)
     return None
@@ -415,18 +702,26 @@ def resolve_gh(
     """
 
     environment = os.environ if env is None else env
-    override = environment.get(OVERRIDE_VARIABLE, "").strip()
+    override = _trim(_variable(environment, OVERRIDE_VARIABLE))
     if override:
-        command = shlex.split(override)
-        if not command:
+        try:
+            command = shlex.split(override)
+        except ValueError as error:
+            # Callers catch GhResolveError, and shlex leaking its own
+            # ValueError for an unbalanced quote crashed them instead.
+            raise GhResolveError(
+                f"{OVERRIDE_VARIABLE} isn't a shell word list ({error}); fix its "
+                "quoting or unset it"
+            ) from error
+        if not command or not command[0]:
             raise GhResolveError(f"{OVERRIDE_VARIABLE} names no command")
         return GhCommand(command)
+    account = _trim(_variable(environment, ACCOUNT_VARIABLE))
 
     checkout = root if root is not None else (source_root() if use_source_root else None)
     paced = _built_gh_paced(checkout) if checkout is not None else None
     if paced is None:
         paced = _on_path("gh-paced", environment)
-    account = environment.get(ACCOUNT_VARIABLE, "").strip()
     if paced is not None:
         if not account:
             raise GhResolveError(
@@ -453,11 +748,19 @@ def resolve_gh(
 
     candidate = _on_path("gh", environment)
     if not account:
-        # The absolute file when there's one, so the child can't be
-        # redirected by an empty entry or a directory change; the bare name
-        # only when there's nothing to find, where the spawn's own error is
-        # the honest one.
-        return GhCommand([str(candidate)] if candidate is not None else ["gh"])
+        if candidate is not None:
+            return GhCommand([str(candidate)])
+        # Never a bare "gh": a spawn reads an empty PATH entry as the
+        # current directory and an unset PATH as a system default, so the
+        # name the resolver judged nothing for would run ./gh or a gh
+        # nobody put on PATH.
+        raise GhResolveError(
+            "no GitHub CLI is available: gh-paced isn't built in this checkout or "
+            "installed in a nonempty PATH entry, and no nonempty PATH entry holds "
+            f"a gh this user can execute; install one or set {OVERRIDE_VARIABLE} "
+            "to an explicit command. A bare gh isn't returned, because a spawn "
+            "would run the current directory's"
+        )
     hostname = _configured_host(environment)
     if candidate is not None and _declared_wrapper(candidate):
         return GhCommand([str(candidate)], _identity_env(account, hostname))

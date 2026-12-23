@@ -11,6 +11,7 @@ not this host.
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -138,6 +139,30 @@ def _light_pr_entries(stdout: str) -> tuple[dict[str, object], ...]:
 
 
 
+_TOKEN_VARIABLES = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+)
+
+
+def _git_environment() -> dict[str, str]:
+    """This process's environment with the GitHub token variables removed.
+
+    Every ``_run`` caller that doesn't hand over an environment is git, and
+    the fetch among them is networked: an ambient ``GH_TOKEN`` would let a
+    credential helper or a remote helper authenticate with a credential
+    nobody proved for the configured account, and local git has no use for
+    one either. The account and host variables stay ambient and
+    unnormalized, because stripping ``GH_PACED_ACCOUNT`` would break the
+    one route where git does reach the wrapper, through its credential
+    helper.
+    """
+
+    return {name: value for name, value in os.environ.items() if name not in _TOKEN_VARIABLES}
+
+
 def _run(
     cmd: Sequence[str],
     cwd: str | None,
@@ -146,7 +171,7 @@ def _run(
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         list(cmd), cwd=cwd, capture_output=True, text=True,
-        env=None if env is None else dict(env),
+        env=_git_environment() if env is None else dict(env),
     )
     if proc.returncode not in allowed:
         raise HostCommandError(cmd, proc.returncode, proc.stderr)
@@ -509,9 +534,10 @@ class GitHubHost:
         The prefix, the wrapper and the environment live together here so no
         gh site can forget one of them — and so the git fetch, which shares
         ``_net``, doesn't inherit gh's merged identity pairs by accident.
-        Git keeps only this process's ambient environment, credential helper
-        included, because networked git authenticates however git's
-        configuration says.
+        Git keeps this process's ambient environment without the token
+        variables, credential helper included, because networked git
+        authenticates however git's configuration says and an ambient
+        token isn't a configuration anybody proved.
         """
 
         command = self._gh()

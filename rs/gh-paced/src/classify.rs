@@ -160,7 +160,17 @@ fn read_subs(family: &str) -> &'static [&'static str] {
             "set-default",
             "gitignore",
             "license",
+            "read-dir",
+            "read-file",
         ],
+        // The newer families the tree already modelled while the costs
+        // didn't: a discussion list or view and a skill list or preview
+        // charged the WRITE bucket, and their `-L` bought one token
+        // however much it asked for. `skill search` isn't here, since it
+        // searches and classify_inner prices it as SEARCH beside
+        // `extension search`.
+        "discussion" => &["view", "list"],
+        "skill" => &["list", "preview"],
         "release" => &["view", "list", "download", "verify", "verify-asset"],
         "label" => &["list"],
         "gist" => &["view", "list", "clone"],
@@ -172,21 +182,54 @@ fn read_subs(family: &str) -> &'static [&'static str] {
         "project" => &["view", "list", "field-list", "item-list"],
         "ruleset" => &["view", "list", "check"],
         "attestation" => &["verify", "download", "trusted-root"],
-        "codespace" => &["view", "list"],
+        "codespace" => &["view", "list", "logs"],
         "extension" => &["list", "browse"],
         "agent-task" => &["view", "list"],
         _ => &[],
     }
 }
 
-/// Families that are gh's own commands (not an alias or an extension). The empty family is a
-/// bare `gh --help`.
+/// Families whose arguments the body scan may read with a table rather
+/// than as opaque text (see [`is_unknown_command`]). The empty family is
+/// a bare `gh --help`.
+///
+/// The list is explicit, and it deliberately doesn't derive from
+/// [`read_subs`]. Pricing `discussion list` or `skill preview` as the
+/// read it is says nothing about where a discussion create keeps its
+/// body, so letting a new read promote its whole family here would
+/// have quietly stopped the scan inspecting every argument of its
+/// writes and stopped the audit replacing them with `<arg>`. A family
+/// joins this list when somebody models its body flags, not when
+/// somebody prices one of its reads.
 fn is_known_family(family: &str) -> bool {
     family.is_empty()
         || LOCAL_FAMILIES.contains(&family)
         || NO_SUB_FAMILIES.contains(&family)
-        || !read_subs(family).is_empty()
-        || matches!(family, "auth" | "search")
+        || matches!(
+            family,
+            "agent-task"
+                | "attestation"
+                | "auth"
+                | "cache"
+                | "codespace"
+                | "extension"
+                | "gist"
+                | "gpg-key"
+                | "issue"
+                | "label"
+                | "org"
+                | "pr"
+                | "project"
+                | "release"
+                | "repo"
+                | "ruleset"
+                | "run"
+                | "search"
+                | "secret"
+                | "ssh-key"
+                | "variable"
+                | "workflow"
+        )
 }
 
 fn is_flag(token: &str) -> bool {
@@ -2020,7 +2063,10 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
         apply_limit_cost(&mut c, rest);
         return c;
     }
-    if family == "extension" && sub == "search" {
+    if matches!(family, "extension" | "skill") && sub == "search" {
+        // `skill search x -L 1000` charged one WRITE token, which
+        // missed both the bucket GitHub limits hardest and the nine
+        // extra pages the limit asked for.
         let mut c = paced(
             Class::Search,
             1,
@@ -2028,6 +2074,22 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
             sub_owned,
             command,
             "searches repositories",
+        );
+        apply_limit_cost(&mut c, rest);
+        return c;
+    }
+    if family == "codespace" && sub == "ports" && words.get(2).is_none() {
+        // The runnable group on its own lists the ports. Its children
+        // don't read — `forward` holds a tunnel open and `visibility`
+        // changes who may reach a port — so `ports` can't simply join
+        // the read subcommands, where the second word decides alone.
+        let mut c = paced(
+            Class::Read,
+            1,
+            family,
+            sub_owned,
+            command,
+            "lists a codespace's ports",
         );
         apply_limit_cost(&mut c, rest);
         return c;
@@ -2058,7 +2120,11 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
         let third = words.get(2).map(|w| normalize_sub(w)).unwrap_or("");
         let command = format!("{family} {sub} {third}").trim().to_string();
         if matches!(third, "list" | "view") {
-            return paced(Class::Read, 1, family, sub_owned, command, "lists or views");
+            // The one read path that never priced `-L`, beside the
+            // artifact list right above it that always did.
+            let mut c = paced(Class::Read, 1, family, sub_owned, command, "lists or views");
+            apply_limit_cost(&mut c, rest);
+            return c;
         }
         return fail_safe(family, sub_owned, command, "changes repository settings");
     }
@@ -2087,7 +2153,8 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
 
 /// True when the arguments of `c` must be treated as opaque: `c` is an alias, an extension, a
 /// passthrough or unknown command ([`Classification::opaque`]), or one of gh's own commands in a
-/// family whose flags this classifier does not model (`discussion`, `skill`, `codespace`, ...).
+/// family whose body flags this classifier does not model (`discussion`, `skill`, ...), however
+/// its reads are priced.
 /// Every argument is then inspected as possible body text, gh's last-wins rule is not applied,
 /// and the audit records flag names only, replacing every other argument with `<arg>`.
 pub fn is_unknown_command(c: &Classification) -> bool {
@@ -2263,49 +2330,131 @@ fn apply_watch(c: &mut Classification, rest: &[String], cfg: &Config) {
 /// backslashes become slashes (a plain path's included, which only the
 /// allowlist's old copy did), empty segments collapse, a `.` segment
 /// goes and a `..` segment takes the segment before it with it,
-/// stopping at the root rather than climbing past it. The three
-/// percent escapes that spell those characters — `%2e`, `%2f` and
-/// `%5c`, in either case — are decoded before any of that, since
-/// `x/%2e%2e/repos/o/r/hooks` is the dot spelling with its dots
-/// escaped and cleaning first would leave it standing. No other escape
-/// is touched, and the decoding runs once: `%252e` is an escaped
-/// percent, not a dot this function may invent. An escaped slash
-/// inside a name (`branches/feat%2Fx`) does become a separator in the
-/// shown endpoint, which costs a little fidelity in a record and
-/// nothing in the classification, since the segments it produces are
-/// the ones a front end that decodes would route on.
+/// stopping at the root rather than climbing past it.
+///
+/// Percent decoding now covers the letters as well as the separators,
+/// because decoding only `%2e`, `%2f` and `%5c` left
+/// `repos/o/r/%68ooks` an ordinary write, `s%65arch/issues` a read
+/// and `graphq%6c` with a mutation in it a read too — and an
+/// unreserved character's decoding is more standard than the
+/// dot-segment resolution this function already refuses to leave to
+/// the front end. What decodes here is still a short, safe list: the
+/// unreserved ASCII set, the two separators, and the percent itself,
+/// repeated until nothing changes so a double-encoded spelling
+/// (`%2568ooks`, `%252e%252e`, `feat%252Fx`) arrives where a single
+/// one does. Everything else stays escaped in the form this function
+/// returns. That restraint is what keeps the result showable, since
+/// decoding can't manufacture a space, a query, userinfo or a control
+/// character that wasn't standing there, and it's what keeps
+/// legitimate data readable: `labels/a%20b`, a `contents/` path with
+/// an escaped plus or a non-ASCII name, and `{owner}`/`{repo}`
+/// placeholders all stand as spelled. An invalid escape (`%zz`, a
+/// trailing `%2`) stands too, rather than being guessed at. An
+/// escaped slash inside a name (`branches/feat%2Fx`) does become a
+/// separator in the shown endpoint, which costs a little fidelity in
+/// a record and nothing in the classification, since the segments it
+/// produces are the ones a front end that decodes would route on.
+///
+/// This is the shown form, though, not the whole judgment. Case,
+/// format and matrix suffixes and the escapes left standing here are
+/// [`canonical_endpoint_segments`]' problem, because those can only
+/// be settled where a segment's place in the endpoint is known: a
+/// `hooks.json` segment is a webhook endpoint under `repos/o/r/` and
+/// an ordinary file under `contents/`, and a branch may really carry
+/// a dot, a semicolon or a capital that a structural word may not.
 pub fn normalize_endpoint(endpoint: &str) -> String {
+    crate::identity::strip_credentials(&cleaned_endpoint(endpoint))
+}
+
+/// [`normalize_endpoint`] before the credential scrubber runs. A
+/// judgment reads this, because the scrubber answers a different
+/// question and would happily settle this one by accident: it deletes
+/// from the last slash before an `@`, which turns `repos/o/r/hooks@x`
+/// into `repos/o/r/x` and a suffixed webhook endpoint into an
+/// ordinary write. Nothing may show this form, or the segments
+/// [`canonical_endpoint_segments`] builds from it, without scrubbing
+/// it first.
+fn cleaned_endpoint(endpoint: &str) -> String {
     let e = endpoint.trim();
     let path = match crate::identity::split_authority(e) {
         Some(authority) => authority.path,
         None => e.split(['?', '#']).next().unwrap_or("").to_string(),
     };
-    crate::identity::strip_credentials(&clean_endpoint_path(&path))
+    clean_endpoint_path(&path)
 }
 
-/// One endpoint path with its separator escapes decoded and its segments
-/// cleaned, as [`normalize_endpoint`] describes.
-fn clean_endpoint_path(path: &str) -> String {
+/// The byte two hex digits spell, when both of them are hex.
+fn hex_byte(digits: &[u8]) -> Option<u8> {
+    let (hi, lo) = (*digits.first()?, *digits.get(1)?);
+    let value = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    Some(value(hi)? * 16 + value(lo)?)
+}
+
+/// Whether an escape may decode into the shown endpoint: the unreserved
+/// ASCII set (`A-Z a-z 0-9 - . _ ~`, which covers every letter, digit
+/// and dot a structural word or a name needs), the two separators, and
+/// the percent itself, which is what lets a further pass reach a
+/// double-encoded spelling.
+fn shown_escape(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b'\\' | b'%')
+}
+
+/// One pass of [`shown_escape`] decoding over `path`.
+///
+/// A decoded percent keeps going into the two characters behind it,
+/// so a chain like `%25252f` settles in this pass rather than one pass
+/// per level of encoding. The spelling `%25%32%66`, where the digits
+/// are escaped as well, still needs the caller's next pass, though
+/// each level of that shape triples the text, so the passes stay
+/// logarithmic in the length. An escape that isn't on the list, or
+/// isn't an escape at all (`%zz`, a trailing `%2`), keeps its percent
+/// and the scan moves on by one character.
+fn decode_shown_escapes(path: &str) -> String {
     let mut decoded = String::with_capacity(path.len());
     let mut rest = path;
     while let Some(at) = rest.find('%') {
         decoded.push_str(&rest[..at]);
-        // Only the three escapes that spell a separator or a dot, in
-        // either case. Anything else keeps its percent and moves on by
-        // one character, so `%2` at the end and `%zz` stand as spelled.
-        match rest[at..].get(..3) {
-            Some(escape) if escape.eq_ignore_ascii_case("%2e") => decoded.push('.'),
-            Some(escape) if escape.eq_ignore_ascii_case("%2f") => decoded.push('/'),
-            Some(escape) if escape.eq_ignore_ascii_case("%5c") => decoded.push('\\'),
-            _ => {
-                decoded.push('%');
-                rest = &rest[at + 1..];
-                continue;
-            }
+        let after = &rest[at + 1..];
+        let Some(mut byte) = hex_byte(after.as_bytes()).filter(|b| shown_escape(*b)) else {
+            decoded.push('%');
+            rest = after;
+            continue;
+        };
+        let mut tail = &after[2..];
+        while byte == b'%' {
+            let Some(next) = hex_byte(tail.as_bytes()).filter(|b| shown_escape(*b)) else {
+                break;
+            };
+            byte = next;
+            tail = &tail[2..];
         }
-        rest = &rest[at + 3..];
+        decoded.push(byte as char);
+        rest = tail;
     }
     decoded.push_str(rest);
+    decoded
+}
+
+/// One endpoint path with its safe escapes decoded until nothing
+/// changes and its segments cleaned, as [`normalize_endpoint`]
+/// describes. Every pass that changes anything shortens the text, so
+/// this ends without a cap somebody could spell one level past.
+fn clean_endpoint_path(path: &str) -> String {
+    let mut decoded = path.to_string();
+    loop {
+        let next = decode_shown_escapes(&decoded);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
     let mut segments: Vec<&str> = Vec::new();
     for segment in decoded.split(['/', '\\']) {
         match segment {
@@ -2320,6 +2469,282 @@ fn clean_endpoint_path(path: &str) -> String {
         }
     }
     segments.join("/")
+}
+
+/// A segment with every valid percent escape decoded, repeated until
+/// nothing changes. Only a judgment reads this, never a record, which
+/// is why it may decode what [`shown_escape`] won't: a semicolon, a
+/// space, a control character or an `@` is exactly the suffix somebody
+/// would hang on a structural word, while putting one into the shown
+/// endpoint would manufacture text the caller didn't spell.
+fn fully_decoded_segment(segment: &str) -> Vec<u8> {
+    let mut current = segment.as_bytes().to_vec();
+    loop {
+        let mut next = Vec::with_capacity(current.len());
+        let mut at = 0;
+        while at < current.len() {
+            if current[at] == b'%' {
+                if let Some(byte) = hex_byte(&current[at + 1..]) {
+                    next.push(byte);
+                    at += 3;
+                    continue;
+                }
+            }
+            next.push(current[at]);
+            at += 1;
+        }
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+}
+
+/// What a segment spells when a structural word belongs in its place:
+/// its first run of letters, digits, `_` and `-`, lower case, with
+/// whatever punctuation stood in front of the run and everything from
+/// the first punctuation behind it left out.
+///
+/// One rule covers the whole suffix class rather than a list of the
+/// spellings somebody happened to try. `hooks`, `HOOKS`, `hooks.json`,
+/// `hooks;`, `hooks.`, `hooks;jsessionid=x`, `hooks%3B`, `hooks%00x`,
+/// `hooks%20`, `hooks%40x`, `hooks%zz` and `.hooks` all read `hooks`,
+/// and `SEARCH`, `GRAPHQL.json`, `rate_limit.` and `api/%76%33/`'s
+/// `v3` come along with them. Paths are case-sensitive in principle
+/// and nobody here has confirmed that GitHub's front end honours a
+/// format or matrix suffix, but that's the habit this wrapper refuses
+/// to depend on in the other direction: reading `hooks.json` as an
+/// ordinary write costs a refusal when the front end does route it,
+/// while reading it as hooks costs one only for an endpoint under
+/// `repos/o/r/` that no documented call spells that way. A NUL ends
+/// the segment first, since a reader in C would stop there, and
+/// trailing `-`/`_` goes with the punctuation.
+///
+/// This is a comparison, not a rewrite. It runs only where
+/// [`canonical_endpoint_segments`] knows a structural word belongs,
+/// so it never touches a branch, a label, a file in `contents/` or a
+/// repository whose name carries a dot.
+fn structural_core(segment: &str) -> String {
+    let decoded = fully_decoded_segment(segment);
+    let bytes = &decoded[..decoded
+        .iter()
+        .position(|b| *b == 0)
+        .unwrap_or(decoded.len())];
+    let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let Some(start) = bytes.iter().position(word) else {
+        return String::new();
+    };
+    let end = bytes[start..]
+        .iter()
+        .position(|b| !word(b))
+        .map_or(bytes.len(), |n| start + n);
+    let core = &bytes[start..end];
+    let core = core
+        .iter()
+        .position(|b| b.is_ascii_alphanumeric())
+        .map_or(&[][..], |n| &core[n..]);
+    let core = core
+        .iter()
+        .rposition(|b| b.is_ascii_alphanumeric())
+        .map_or(&[][..], |n| &core[..=n]);
+    String::from_utf8_lossy(core).to_ascii_lowercase()
+}
+
+/// How far a segment climbs, when it spells a dot segment in any of
+/// the shapes a front end might clean: `.`, `..`, `...`, `..;`,
+/// `..;params`, `..%3B`, `..%00x`, an escaped space around the dots,
+/// or a segment that's matrix parameters and nothing else (`;x`,
+/// which names no place at all). The shown form cleans only the exact
+/// dot segments, since a file may really be called `...`; a judgment
+/// can't afford that courtesy, because `x/..;/repos/o/r/hooks` is the
+/// dot spelling with a semicolon on it.
+fn dot_segment(segment: &str) -> Option<usize> {
+    let decoded = fully_decoded_segment(segment);
+    let end = decoded
+        .iter()
+        .position(|b| matches!(b, 0 | b';' | b'?' | b'#'))
+        .unwrap_or(decoded.len());
+    let bytes = &decoded[..end];
+    let blank = |b: &u8| *b <= b' ' || *b == 0x7f;
+    let start = bytes.iter().position(|b| !blank(b)).unwrap_or(bytes.len());
+    let stop = bytes
+        .iter()
+        .rposition(|b| !blank(b))
+        .map_or(start, |n| n + 1);
+    let bytes = &bytes[start..stop];
+    if bytes.is_empty() {
+        Some(1)
+    } else if bytes.iter().all(|b| *b == b'.') {
+        Some(if bytes.len() == 1 { 1 } else { 2 })
+    } else {
+        None
+    }
+}
+
+/// The structural words that may stand behind `actions/permissions`
+/// and behind a branch's `protection`. A tail word nobody named stays
+/// as spelled, so an endpoint GitHub adds later still counts as the
+/// admin call its prefix makes it, and an allowlist entry for it has
+/// to name it exactly.
+const PERMISSIONS_TAIL: &[&str] = &[
+    "access",
+    "artifact-and-log-retention",
+    "repositories",
+    "selected-actions",
+    "selected-repositories",
+    "workflow",
+];
+const PROTECTION_TAIL: &[&str] = &[
+    "apps",
+    "contexts",
+    "enforce_admins",
+    "required_pull_request_reviews",
+    "required_signatures",
+    "required_status_checks",
+    "restrictions",
+    "teams",
+    "users",
+];
+
+/// Replace the segment at `at` with the structural word it spells,
+/// when it spells one of `words`, and say whether it did.
+fn canonical_word(segments: &mut [String], at: usize, words: &[&str]) -> bool {
+    let Some(segment) = segments.get(at) else {
+        return false;
+    };
+    let core = structural_core(segment);
+    match words.iter().find(|w| **w == core) {
+        Some(word) => {
+            segments[at] = (*word).to_string();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The structural words behind `repos/o/r/` or `orgs/o/`, starting at
+/// `at`, with the tail each one governs.
+fn canonical_admin_tail(segments: &mut [String], at: usize, words: &[&str]) {
+    if !canonical_word(segments, at, words) {
+        return;
+    }
+    match segments[at].clone().as_str() {
+        "actions" => {
+            if canonical_word(segments, at + 1, &["permissions"]) {
+                for i in at + 2..segments.len() {
+                    canonical_word(segments, i, PERMISSIONS_TAIL);
+                }
+            }
+        }
+        "branches" => {
+            // A branch name may hold slashes, so which segment is the
+            // protection word isn't settled by counting. Every
+            // segment behind the branch's first component that spells
+            // it counts, which is the reading `admin_only` always
+            // took of the exact spelling: a branch really called
+            // `feat/protection.json` is the one name this gives up,
+            // and a router that strips a format suffix couldn't tell
+            // it from `feat`'s protection either. The first component
+            // stays data (`branches/protection` is a branch), the
+            // rest of the name stays exact in case, dots and
+            // semicolons alike, and a trailing `rename` is structural
+            // because renaming is what that place means.
+            let mut protection = None;
+            for i in at + 2..segments.len() {
+                if canonical_word(segments, i, &["protection"]) && protection.is_none() {
+                    protection = Some(i);
+                }
+            }
+            if let Some(first) = protection {
+                for i in first + 1..segments.len() {
+                    canonical_word(segments, i, PROTECTION_TAIL);
+                }
+            }
+            if segments.len() >= at + 3 {
+                let last = segments.len() - 1;
+                canonical_word(segments, last, &["rename"]);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An endpoint as every judgment reads it: the shown form's segments,
+/// with dot spellings cleaned, any Enterprise prefix dropped, and a
+/// structural word in a structural place replaced by the word itself.
+///
+/// This is the one place the admin check, the admin allowlist, search,
+/// GraphQL and the free rate limit all read from, because they used to
+/// read three different amounts of cleaning — the admin check dropped
+/// `api/v3/` and folded case, the allowlist dropped it again by its
+/// own rule, and search looked for a `search/` prefix on an endpoint
+/// the normaliser had kept whole, so the documented Enterprise URL
+/// `https://tenant.ghe.com/api/v3/search/issues` charged a read.
+///
+/// - Dot and matrix segments go first, in every shape
+///   [`dot_segment`] knows, clamped at the root.
+/// - A leading `api/v3`, `api` or `v3` then drops, however it's
+///   spelled (`API/V3`, `api/%76%33`, `api.json/v3;`), and it drops
+///   repeatedly. Enterprise Server puts REST under `/api/v3/` and
+///   GraphQL under `/api/graphql`, a full URL carries whichever one
+///   applies, and no documented endpoint on the api host starts with
+///   a resource called `api`, so the prefix isn't worth preserving
+///   for a judgment. The shown endpoint keeps it.
+/// - The root and the places a resource name belongs in — under
+///   `repos/o/r/` and `orgs/o/`, behind `actions/`, and a branch's
+///   `protection` and its tail — then read through
+///   [`structural_core`]. Only those places do. An owner, a
+///   repository, a branch, a label, a `contents/` path, a ruleset or
+///   hook id and a collaborator all stay exactly as the shown form
+///   spelled them, which is why this can't turn a label called hooks,
+///   a file called `hooks.json` or a branch called `Main` into
+///   something else, and why the allowlist can compare the result
+///   exactly and still tell `Main` from `main`.
+///
+/// A root nobody named keeps its segments, so an endpoint this table
+/// doesn't know is priced by its method exactly as it was. The one
+/// judgment that looks past the root is GraphQL's, in [`is_graphql`].
+/// These segments haven't met the credential scrubber (see
+/// [`cleaned_endpoint`]), so a caller that shows them scrubs them.
+pub(crate) fn canonical_endpoint_segments(endpoint: &str) -> Vec<String> {
+    let cleaned = cleaned_endpoint(endpoint);
+    let mut segments: Vec<String> = Vec::new();
+    for segment in cleaned.split('/').filter(|s| !s.is_empty()) {
+        match dot_segment(segment) {
+            Some(2) => {
+                segments.pop();
+            }
+            Some(_) => {}
+            None => segments.push(segment.to_string()),
+        }
+    }
+    while segments.len() > 1 {
+        match structural_core(&segments[0]).as_str() {
+            "api" if structural_core(&segments[1]) == "v3" => {
+                segments.drain(..2);
+            }
+            "api" | "v3" => {
+                segments.drain(..1);
+            }
+            _ => break,
+        }
+    }
+    if segments.is_empty() {
+        return segments;
+    }
+    if canonical_word(&mut segments, 0, &["search", "graphql", "rate_limit"]) {
+        return segments;
+    }
+    if canonical_word(&mut segments, 0, &["repos"]) {
+        canonical_admin_tail(
+            &mut segments,
+            3,
+            &["actions", "hooks", "rulesets", "branches", "collaborators"],
+        );
+    } else if canonical_word(&mut segments, 0, &["orgs"]) {
+        canonical_admin_tail(&mut segments, 2, &["actions", "hooks", "rulesets"]);
+    }
+    segments
 }
 
 /// Parsed `gh api` arguments.
@@ -2383,6 +2808,19 @@ const API_BOOL_LONG: &[&str] = &[
     "verbose",
     "help",
 ];
+
+/// Whether a `gh api` long flag takes a value, from the exact parser's
+/// own tables above. The body scan asks here rather than keeping its
+/// own list, so the two readers of one command line can't disagree
+/// about which word is a flag's value and which is the body behind it.
+pub(crate) fn api_long_takes_value(name: &str) -> bool {
+    API_VALUE_LONG.contains(&name)
+}
+
+/// [`api_long_takes_value`] for a shorthand.
+pub(crate) fn api_short_takes_value(ch: char) -> bool {
+    API_VALUE_SHORT.contains(&ch)
+}
 
 /// An api method as anything shown or stored may carry it: only a
 /// method gh could send keeps its name, upper-case. The value reaches
@@ -2611,9 +3049,38 @@ fn graphql_documents(a: &ApiArgs) -> Option<Vec<String>> {
     Some(docs)
 }
 
-/// True when `endpoint` (already normalised) is a GraphQL endpoint.
+/// True when `endpoint` is a GraphQL endpoint, read from
+/// [`canonical_endpoint_segments`] so `graphql`, Enterprise's
+/// `api/graphql`, a full `https://tenant.ghe.com/api/graphql` URL,
+/// `api/v3/graphql`, `GRAPHQL` and `graphq%6c.json` all answer alike.
+///
+/// A last segment that spells `graphql` also counts, which is the
+/// reading this always took of the exact spelling, now carried
+/// through the same core rule rather than left as a string suffix
+/// somebody could spell around. Nobody here has enumerated the
+/// prefixes a front end may put in front of GraphQL, and a `-X GET`
+/// mutation read as a read is the expensive mistake. The cheap one is
+/// a label or a branch really called `graphql`, which charges a write
+/// for want of a query to inspect instead of running unjudged.
 fn is_graphql(endpoint: &str) -> bool {
-    endpoint == "graphql" || endpoint.ends_with("/graphql")
+    let segments = canonical_endpoint_segments(endpoint);
+    segments.first().is_some_and(|s| s == "graphql")
+        || segments
+            .last()
+            .is_some_and(|s| structural_core(s) == "graphql")
+}
+
+/// True when `endpoint` is on the search API, in any spelling and
+/// behind any Enterprise prefix.
+fn is_search(endpoint: &str) -> bool {
+    let segments = canonical_endpoint_segments(endpoint);
+    segments.len() > 1 && segments[0] == "search"
+}
+
+/// True when `endpoint` is exactly the rate limit, in any spelling and
+/// behind any Enterprise prefix.
+fn is_rate_limit(endpoint: &str) -> bool {
+    canonical_endpoint_segments(endpoint) == ["rate_limit"]
 }
 
 fn classify_api(rest: &[String], cfg: &Config) -> Classification {
@@ -2625,14 +3092,19 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
     // unjudged. The shown endpoint is the first one that names anything,
     // normalised, while the class and the admin check answer for all of
     // them; the wrapper judges every positional's scheme and host the
-    // same way.
-    let endpoints: Vec<String> = a
+    // same way. The judgments read the positionals as spelled rather
+    // than the shown form, because the credential scrubber that makes
+    // an endpoint showable can delete a segment holding an `@`, and a
+    // display rule mustn't decide whether a call needs admin rights.
+    let endpoints: Vec<&String> = a
         .positionals
         .iter()
-        .map(|p| normalize_endpoint(p))
-        .filter(|p| !p.is_empty())
+        .filter(|p| !normalize_endpoint(p).is_empty())
         .collect();
-    let endpoint = endpoints.first().cloned().unwrap_or_default();
+    let endpoint = endpoints
+        .first()
+        .map(|p| normalize_endpoint(p))
+        .unwrap_or_default();
     let has_body = !a.raw_fields.is_empty() || !a.typed_fields.is_empty() || a.input.is_some();
     let method = a.method.clone().unwrap_or_else(|| {
         if has_body {
@@ -2699,10 +3171,10 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
             }
         }
     } else if read_method {
-        if endpoints.iter().any(|e| e.starts_with("search/")) {
+        if endpoints.iter().any(|e| is_search(e)) {
             c.class = Class::Search;
             c.reason = format!("{method} on the search API");
-        } else if endpoints == ["rate_limit"] {
+        } else if endpoints.len() == 1 && is_rate_limit(endpoints[0]) {
             c.class = Class::Read;
             c.reason =
                 "GET /rate_limit (free on the primary limit, counted by secondary limits)".into();
@@ -2764,23 +3236,18 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
     c
 }
 
-/// What a REST call needs admin rights for, when `method` on `endpoint` (normalised by
-/// [`normalize_endpoint`]) is one of the requests GitHub serves only to repository or
-/// organization administrators. `{owner}`-style placeholders count as names, and a GitHub
-/// Enterprise Server `api/v3/` prefix is ignored. Reads that need only read or push access
+/// What a REST call needs admin rights for, when `method` on `endpoint` is one of the
+/// requests GitHub serves only to repository or organization administrators. The endpoint
+/// reads through [`canonical_endpoint_segments`], so an escaped, upper-case or suffixed
+/// structural word and an Enterprise prefix in any of those shapes all name the call they
+/// spell, while an owner, a repository, a branch or a label keeps its own spelling.
+/// `{owner}`-style placeholders count as names. Reads that need only read or push access
 /// (listing rulesets or collaborators, reading a branch), removing a collaborator (anyone may
 /// remove themselves) and GraphQL are left alone.
 pub fn admin_only(method: &str, endpoint: &str) -> Option<&'static str> {
     let write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
-    let segs: Vec<String> = endpoint
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let mut segs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    if segs.starts_with(&["api", "v3"]) {
-        segs.drain(..2);
-    }
+    let segs = canonical_endpoint_segments(endpoint);
+    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     match segs.as_slice() {
         ["repos", _, _] if matches!(method, "PATCH" | "DELETE") => {
             Some("the repository's settings (editing or deleting the repository)")
@@ -3957,8 +4424,10 @@ mod tests {
             ("repos%5co%5Cr%5chooks", "repos/o/r/hooks"),
             ("x%2f..%2frepos/o/r/hooks", "repos/o/r/hooks"),
             (r"\\api.github.com\repos\o\r\hooks", "repos/o/r/hooks"),
-            // No other escape is touched, and the decoding runs once.
-            ("repos/o/r%252ehooks", "repos/o/r%252ehooks"),
+            // The decoding repeats, so a double-encoded dot arrives
+            // where a single one does. An escape off the safe list,
+            // and one that isn't an escape at all, stand as spelled.
+            ("repos/o/r%252ehooks", "repos/o/r.hooks"),
             ("repos/o/r/contents/a%20b", "repos/o/r/contents/a%20b"),
             ("repos/o/r/contents/%zz%2", "repos/o/r/contents/%zz%2"),
             ("repos/{owner}/{repo}/issues", "repos/{owner}/{repo}/issues"),
@@ -4021,6 +4490,260 @@ mod tests {
             cls("api ./rate_limit").api.expect("api").endpoint,
             "rate_limit"
         );
+    }
+
+    /// #3381 gh-identity: the normaliser decoded separators and not
+    /// letters, so one escaped letter took an admin endpoint out of
+    /// the admin check and took search and GraphQL out of their
+    /// buckets with it. Structural words now read as themselves
+    /// wherever one belongs, behind an Enterprise prefix included.
+    #[test]
+    fn a_structural_word_names_itself_in_every_spelling() {
+        for line in [
+            // The spellings the review proved, one escaped letter each.
+            "api -X POST repos/o/r/%68ooks",
+            "api -X POST repos/o/r/hook%73",
+            "api -X POST %72epos/o/r/hooks",
+            "api -X POST repos/o/r/%72ulesets",
+            "api orgs/o/%68ooks",
+            "api -X PUT repos/o/r/branches/main/%70rotection",
+            "api api/%76%33/repos/o/r/hooks",
+            // Double and triple encoding, and an escape whose digits
+            // are escaped as well.
+            "api -X POST repos/o/r/%2568ooks",
+            "api -X POST repos/o/r/%252568ooks",
+            "api -X POST repos/o/r/%25%36%38ooks",
+            "api -X POST x/%252e%252e/repos/o/r/hooks",
+            "api -X POST repos%252fo%252fr%252fhooks",
+            // Case and every suffix shape, invalid escapes included.
+            "api -X POST repos/o/r/HOOKS",
+            "api -X POST Repos/O/R/Hooks.JSON",
+            "api -X POST repos/o/r/hooks.json",
+            "api -X POST repos/o/r/hooks;",
+            "api -X POST repos/o/r/hooks.",
+            "api -X POST repos/o/r/hooks;jsessionid=x",
+            "api -X POST repos/o/r/hooks%3B",
+            "api -X POST repos/o/r/hooks%00x",
+            "api -X POST repos/o/r/hooks%20",
+            "api -X POST repos/o/r/hooks%40x",
+            // A judgment reads the path before the credential scrubber
+            // can delete a segment for holding an `@`.
+            "api -X POST repos/o/r/hooks@x",
+            "api -X POST repos/o/r/hooks%zz",
+            "api -X POST repos/o/r/hooks%2",
+            "api -X POST repos/o/r/.hooks",
+            // The rest of the admin shapes, and a dot or matrix segment
+            // with a suffix on it.
+            "api repos/o/r/actions.json/PERMISSIONS",
+            "api orgs.json/o/hooks;",
+            "api -X POST x/..;/repos/o/r/hooks",
+            "api -X POST x/.../repos/o/r/hooks",
+            "api -X POST x/%2e%2e%3b/repos/o/r/hooks",
+            "api -X POST repos/o/r/;/hooks",
+            "api -X POST repos%5co%5cr%5c%68ooks",
+            "api -X PUT repos/o/r/collaborators%2Ejson/u",
+            "api -X PUT repos/o/r/branches/feat/x/PROTECTION.json",
+            "api -X PUT repos/o/r/branches/Main/%70rotection%3B",
+            "api -X PATCH %72epos.json/O/R -f description=x",
+            "api -X POST orgs/o/rulesets.json",
+            "api -X POST repos/{owner}/{repo}/%68ooks",
+            // Enterprise, in every shape the prefix takes.
+            "api https://tenant.ghe.com/api/v3/repos/o/r/%68ooks",
+            "api API/V3/repos/o/r/hooks",
+            "api api.json/v3;/repos/o/r/hooks",
+            "api api/repos/o/r/hooks",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line:?} must be refused: {c:?}");
+            assert!(
+                c.refusal
+                    .as_deref()
+                    .is_some_and(|r| r.contains("admin rights")),
+                "{line:?}: {c:?}"
+            );
+        }
+        // An allowlisted endpoint in front doesn't cover an escaped
+        // admin endpoint behind it, and the escaped spelling of the
+        // allowlisted call itself is the same call.
+        let cfg = cfg_allow("PATCH repos/o/r fields=default_branch\nPOST repos/o/r/hooks\n");
+        assert!(
+            cls_allow(
+                "api -X PATCH repos/o/r repos/o/r/%68ooks -f default_branch=main",
+                &cfg
+            )
+            .refusal
+            .is_some(),
+            "an escaped admin endpoint behind an allowlisted one"
+        );
+        assert!(
+            cls_allow("api -X POST repos/o/r/%68ooks.json", &cfg)
+                .refusal
+                .is_none(),
+            "the allowlisted call, escaped and suffixed"
+        );
+        // Search prices the bucket GitHub limits hardest, a mutation
+        // is a write and the rate limit is the free call, however each
+        // one is spelled and whatever prefix stands in front of it.
+        for line in [
+            "api s%65arch/issues?q=x",
+            "api SEARCH/issues",
+            "api search.json/issues",
+            "api search;/issues",
+            "api search%2fissues",
+            "api api/v3/search/issues",
+            "api https://tenant.ghe.com/api/v3/search/issues?q=x",
+            "api API/V3/SEARCH/issues",
+            "api api.json/v3;/s%65arch/code",
+            "api api/search/code",
+        ] {
+            let c = cls(line);
+            assert_eq!((c.class, c.cost), (Class::Search, 1), "{line:?}: {c:?}");
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
+        for line in [
+            "api -X GET graphq%6c -f query=mutation{x}",
+            "api -X GET GRAPHQL -f query=mutation{x}",
+            "api -X GET graphql.json -f query=mutation{x}",
+            "api -X GET graphql; -f query=mutation{x}",
+            "api -X GET api/graphql -f query=mutation{x}",
+            "api -X GET api/v3/graphql -f query=mutation{x}",
+            "api -X GET https://tenant.ghe.com/api/graphql -f query=mutation{x}",
+            "api -X GET https://tenant.ghe.com/api/v3/GRAPHQL.json -f query=mutation{x}",
+        ] {
+            assert_eq!(cls(line).class, Class::Write, "{line:?}");
+        }
+        for line in [
+            "api graphql -f query={viewer{login}}",
+            "api api/graphql -f query={viewer{login}}",
+            "api https://tenant.ghe.com/api/graphql -f query={viewer{login}}",
+        ] {
+            let c = cls(line);
+            assert_eq!(c.class, Class::Read, "{line:?}: {c:?}");
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
+        for line in [
+            "api rate%5Flimit",
+            "api RATE_LIMIT",
+            "api rate_limit.json",
+            "api rate_limit.",
+            "api api/v3/rate_limit",
+            "api https://tenant.ghe.com/api/v3/rate_limit",
+        ] {
+            let c = cls(line);
+            assert_eq!(c.class, Class::Read, "{line:?}: {c:?}");
+            assert!(
+                c.reason.contains("free on the primary limit"),
+                "{line:?}: {}",
+                c.reason
+            );
+        }
+    }
+
+    /// The other side of that rule: data keeps its spelling, so a
+    /// label, a file, a branch or a repository that happens to carry a
+    /// structural word, a dot, a capital or an escape stays an
+    /// ordinary call.
+    #[test]
+    fn endpoint_data_keeps_its_own_spelling() {
+        for (raw, want) in [
+            ("repos/o/r/labels/a%20b", "repos/o/r/labels/a%20b"),
+            (
+                "repos/o/r/contents/a%20b%2Bc",
+                "repos/o/r/contents/a%20b%2Bc",
+            ),
+            ("repos/o/r/contents/%zz%2", "repos/o/r/contents/%zz%2"),
+            ("repos/{owner}/{repo}/issues", "repos/{owner}/{repo}/issues"),
+            (
+                "repos/O/R.json/branches/Main",
+                "repos/O/R.json/branches/Main",
+            ),
+            ("repos/o/r/labels/%C3%A9", "repos/o/r/labels/%C3%A9"),
+        ] {
+            assert_eq!(normalize_endpoint(raw), want, "{raw:?}");
+        }
+        for (line, class) in [
+            ("api repos/o/r/labels/hooks", Class::Read),
+            ("api repos/o/r/labels/%68ooks", Class::Read),
+            ("api repos/o/r/labels/hooks.json", Class::Read),
+            ("api repos/o/r/labels/a%20b", Class::Read),
+            ("api repos/o/r/contents/docs/hooks.json", Class::Read),
+            ("api repos/o/r/contents/a%20b", Class::Read),
+            ("api repos/o/r/branches/feat%2Fx", Class::Read),
+            ("api repos/o/r/branches/feat%252Fx", Class::Read),
+            ("api repos/o/r/branches/Main", Class::Read),
+            ("api repos/o/r/branches/protection", Class::Read),
+            ("api repos/o/r/branches/hooks.json", Class::Read),
+            ("api repos/o/hooks", Class::Read),
+            ("api repos/o/r.json/issues", Class::Read),
+            ("api repos/{owner}/{repo}/issues", Class::Read),
+            ("api repos/o/r/rulesets.json", Class::Read),
+            ("api repos/o/r/collaborators", Class::Read),
+            ("api orgs/acme/members", Class::Read),
+            ("api user", Class::Read),
+            ("api -X POST repos/o/r/issues -f title=t", Class::Write),
+            ("api -X DELETE repos/o/r/collaborators/me", Class::Write),
+            // Renaming a branch whose name holds `protection` still
+            // isn't a change to protection, however it's spelled.
+            (
+                "api -X POST repos/o/r/branches/feat/protection/RENAME.json -f new_name=x",
+                Class::Write,
+            ),
+        ] {
+            let c = cls(line);
+            assert_eq!(c.class, class, "{line:?}: {c:?}");
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
+    }
+
+    /// #3381 gh-identity: the tree modelled the newer commands while
+    /// their costs didn't follow, so ordinary reads charged the
+    /// smallest bucket and a `-L 1000` bought one token.
+    #[test]
+    fn the_newer_reads_carry_their_own_costs() {
+        for (line, class, cost) in [
+            ("discussion list", Class::Read, 1),
+            ("discussion list -L 1000", Class::Read, 10),
+            ("discussion ls --limit=250", Class::Read, 3),
+            ("discussion view 1", Class::Read, 1),
+            ("discussion view 1 --comments", Class::Read, 1),
+            ("skill search x", Class::Search, 1),
+            ("skill search x -L 1000", Class::Search, 10),
+            ("skill search x -L=200", Class::Search, 2),
+            (
+                "skill preview o/r packages/agent-skills/x@v1",
+                Class::Read,
+                1,
+            ),
+            ("skill list", Class::Read, 1),
+            ("skills list -L 200", Class::Read, 2),
+            ("repo read-file README.md", Class::Read, 1),
+            ("repo read-dir docs", Class::Read, 1),
+            // The neighbouring read paths that never priced `-L`, and a
+            // listing whose children don't read.
+            ("repo autolink list -L 1000", Class::Read, 10),
+            ("repo deploy-key list -L 200", Class::Read, 2),
+            ("codespace logs -c name", Class::Read, 1),
+            ("codespace ports", Class::Read, 1),
+            ("codespace ports forward 8080", Class::Write, 1),
+            ("codespace ports visibility 8080:private", Class::Write, 1),
+            // Their writes stay writes.
+            ("discussion create -t t -b b", Class::Write, 1),
+            ("discussion edit 1 -b b", Class::Write, 1),
+            ("discussion comment 1 -b b", Class::Write, 1),
+            ("skill install o/r", Class::Write, 1),
+            ("skill publish", Class::Write, 1),
+            ("skill update", Class::Write, 1),
+            ("repo edit -d x", Class::Write, 1),
+        ] {
+            let c = cls(line);
+            assert_eq!((c.class, c.cost), (class, cost), "{line:?}: {c:?}");
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
+        // Pricing a read doesn't model a family's body flags, so its
+        // writes keep the opaque treatment the guard gave them.
+        for line in ["discussion create -t t -b b", "skill publish ."] {
+            assert!(is_unknown_command(&cls(line)), "{line:?}");
+        }
     }
 
     /// Every api positional is an endpoint, since gh rejecting a second

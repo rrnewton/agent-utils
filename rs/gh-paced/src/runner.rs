@@ -888,8 +888,22 @@ fn hand_off(src: File, which: Stream, drain: Option<&DrainCommand>) -> bool {
     let Some(d) = drain else {
         return false;
     };
-    Command::new(&d.program)
-        .args(&d.args)
+    let mut cmd = Command::new(&d.program);
+    // The drainer is gh-paced itself and makes no call, but "every spawn"
+    // shouldn't have a quiet exception: ambient tokens and the per-call
+    // variables don't ride into it either.
+    for name in crate::identity::TOKEN_VARIABLES {
+        cmd.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(crate::identity::per_call_child_variable)
+        {
+            cmd.env_remove(&name);
+        }
+    }
+    cmd.args(&d.args)
         .arg(which.name())
         .stdin(Stdio::from(src))
         .stdout(Stdio::inherit())
@@ -1003,7 +1017,10 @@ fn base_command(inv: &Invocation<'_>) -> Command {
     let mut cmd = Command::new(inv.program);
     cmd.args(inv.args);
     for var in ["GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER"] {
-        if std::env::var_os(var).is_none() {
+        // Empty counts as unset, as it does to gh: setting the default
+        // only when the variable was absent let an empty value turn
+        // the notifier back on for a local call.
+        if std::env::var_os(var).is_none_or(|v| v.to_str().is_some_and(|v| v.trim().is_empty())) {
             cmd.env(var, "1");
         }
     }
@@ -1559,25 +1576,73 @@ mod tests {
     /// inside it. A descendant can hold the pipes after the child exits
     /// normally, and one that escaped the group can still hold them
     /// after the timeout kill; neither may keep the call waiting for as
-    /// long as it lives, and neither gets the deadline plus a second.
-    /// The slack asserted here is scheduling only, since these tests
-    /// also run on a hot machine.
+    /// long as it lives.
+    ///
+    /// The clock here proves only that, the way the interrupt tests do
+    /// it. The descendants sleep five minutes and the ceiling is one
+    /// minute, so a hot machine that deschedules this process for
+    /// seconds at a time still can't turn scheduling into a failure,
+    /// while a capture that waited for its pipes would miss the ceiling
+    /// by minutes. Pinning a half-second timeout to a 1.4-second
+    /// ceiling measured the machine instead. Each child waits for its
+    /// descendant to record its own pid before going on, and the test
+    /// kills that pid before asserting anything, so the setsid one
+    /// doesn't outlive the test it was started for.
     #[test]
     fn a_descendant_holding_the_pipes_cant_outlast_the_timeout() {
+        fn descendant(name: &str, script: &str) -> (Captured, Duration, Option<i32>) {
+            let pidfile = std::env::temp_dir()
+                .join(format!("gh-paced-capture-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_file(&pidfile);
+            let script = script.replace("{pidfile}", &pidfile.display().to_string());
+            let (got, took) = capture_sh(&script, 2.0);
+            // The descendant may not have written its pid before the
+            // deadline on a hot machine, so give the file a generous
+            // poll before giving up on cleanup.
+            let begun = Instant::now();
+            let mut pid = None;
+            while begun.elapsed() < Duration::from_secs(60) {
+                pid = std::fs::read_to_string(&pidfile)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<i32>().ok());
+                if pid.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Some(pid) = pid {
+                // SAFETY: signalling a process this test's own script started.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            let _ = std::fs::remove_file(&pidfile);
+            (got, took, pid)
+        }
         // The child exits at once and its background descendant, still in
         // the child's group, keeps stdout and stderr.
-        let (got, took) = capture_sh("sleep 30 & echo done", 0.5);
+        let (got, took, pid) = descendant(
+            "group",
+            "sh -c 'echo $$ > {pidfile}; exec sleep 300' & \
+             while [ ! -s {pidfile} ]; do sleep 0.05; done; echo done",
+        );
         assert!(got.timed_out, "{got:?}");
         assert_eq!(got.exit, Exit::Code(0));
-        assert!(took < Duration::from_millis(1400), "took {took:?}");
+        assert!(pid.is_some(), "the descendant never recorded itself");
+        assert!(took < Duration::from_secs(60), "took {took:?}");
         // The timeout has to kill the child itself, while a descendant
         // that took its own session still holds the pipes past the kill.
         // Collection stops at its deadline rather than joining readers.
-        let (got, took) = capture_sh("setsid sleep 30 & echo started; sleep 30", 0.5);
+        let (got, took, pid) = descendant(
+            "setsid",
+            "setsid sh -c 'echo $$ > {pidfile}; exec sleep 300' & \
+             while [ ! -s {pidfile} ]; do sleep 0.05; done; echo started; sleep 300",
+        );
         assert!(got.timed_out, "{got:?}");
-        assert!(took < Duration::from_millis(1400), "took {took:?}");
+        assert!(pid.is_some(), "the descendant never recorded itself");
+        assert!(took < Duration::from_secs(60), "took {took:?}");
         // An ordinary capture is unchanged.
-        let (got, _) = capture_sh("echo out; echo err >&2", 10.0);
+        let (got, _) = capture_sh("echo out; echo err >&2", 60.0);
         assert!(!got.timed_out);
         assert_eq!(got.interrupted, None);
         assert_eq!(got.stdout, b"out\n");

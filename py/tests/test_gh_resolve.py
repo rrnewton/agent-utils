@@ -282,8 +282,10 @@ def test_no_home_directory_path_is_assumed(tmp_path: Path, monkeypatch: pytest.M
     _real_gh(home / "bin")
     monkeypatch.setenv("HOME", str(home))
 
-    # Nothing to find keeps the bare name, where the spawn's own error is honest.
-    assert resolve_gh(_env(tmp_path / "empty"), use_source_root=False) == GhCommand(["gh"])
+    # Nothing to find refuses, because a bare name would let the spawn run
+    # the current directory's gh.
+    with pytest.raises(GhResolveError, match="no GitHub CLI is available"):
+        resolve_gh(_env(tmp_path / "empty"), use_source_root=False)
 
 
 def test_the_resolved_command_runs(tmp_path: Path) -> None:
@@ -357,6 +359,9 @@ _HOST_CASES = [
     ({"GH_HOST": "tenant.ghe.com:8443"}, "tenant.ghe.com:8443"),
     ({"GH_HOST": "  ", "GH_TEAM_HOST": ""}, "github.com"),
     ({"GH_HOST": " tenant.ghe.com. "}, "tenant.ghe.com"),
+    ({"GH_HOST": "github.com:"}, "github.com"),
+    ({"GH_HOST": "tenant.ghe.com:0008443"}, "tenant.ghe.com:8443"),
+    ({"GH_HOST": "\tTenant.GHE.com\r\n"}, "tenant.ghe.com"),
     ({}, "github.com"),
 ]
 
@@ -418,11 +423,11 @@ def test_conflicting_hosts_refuse_without_spawning(tmp_path: Path, branch: str) 
     ).env == ()
 
 
-def test_a_conflict_echoes_no_userinfo_and_a_huge_port_doesnt_crash(
+def test_an_invalid_host_echoes_no_userinfo_and_a_huge_port_doesnt_crash(
     tmp_path: Path,
 ) -> None:
     # The same cases stand in the Rust mirror and in gh-team's tests, so
-    # the three conflict errors can't drift apart on what they show.
+    # the three invalid-host errors can't drift apart on what they show.
     record = tmp_path / "record"
     _recorder(tmp_path / "paced" / "gh-paced", record)
     env = _env(tmp_path / "paced", GH_PACED_ACCOUNT="example-user")
@@ -442,8 +447,7 @@ def test_a_conflict_echoes_no_userinfo_and_a_huge_port_doesnt_crash(
             )
         text = str(refusal.value)
         assert "PLANTED9X7" not in text
-        assert "GH_HOST=<invalid host>" in text
-        assert "GH_TEAM_HOST=other.ghe.com" in text
+        assert "GH_HOST=<invalid host> isn't a hostname" in text
         assert len(text) < 500
     assert not record.exists()
     # Python's int() refuses a digit string past a few thousand places,
@@ -455,12 +459,10 @@ def test_a_conflict_echoes_no_userinfo_and_a_huge_port_doesnt_crash(
     assert normalize_hostname("github.com:" + "0" * 5000 + "443") == "github.com"
     assert normalize_hostname("tenant.ghe.com:4294967296") == "tenant.ghe.com:4294967296"
     assert normalize_hostname("tenant.ghe.com:0008443") == "tenant.ghe.com:8443"
-    # An invalid host nobody disagrees with still travels to gh-paced,
-    # which owns the refusal itself.
-    command = resolve_gh(
-        {**env, "GH_HOST": "tenant.ghe.com:" + "9" * 5000}, use_source_root=False
-    )
-    assert command.argv[3] == "--hostname"
+    # An invalid host nobody disagrees with refuses here too: travelling
+    # isn't safe when normalization itself launders some spellings.
+    with pytest.raises(GhResolveError, match="isn't a hostname"):
+        resolve_gh({**env, "GH_HOST": "tenant.ghe.com:" + "9" * 5000}, use_source_root=False)
 
 
 def test_empty_and_relative_path_entries_cannot_redirect_the_child(
@@ -487,8 +489,10 @@ def test_empty_and_relative_path_entries_cannot_redirect_the_child(
                        env=command.environment({}))
         assert json.loads(record.read_text())["env"]["GH_HOST"] == "tenant.ghe.com"
         assert not stray.exists(), "the current directory's gh ran"
-    # An empty entry alone finds nothing, however executable ./gh is.
-    assert resolve_gh({"PATH": os.pathsep}, use_source_root=False) == GhCommand(["gh"])
+    # An empty entry alone finds nothing, however executable ./gh is, and
+    # the refusal below spawns what it can to prove the stray never runs.
+    with pytest.raises(GhResolveError, match="no GitHub CLI is available"):
+        resolve_gh({"PATH": os.pathsep}, use_source_root=False)
 
     # A relative entry canonicalizes where it was resolved, so the same file
     # runs after the tool changes directory.
@@ -668,12 +672,15 @@ def test_planner_net_wrapper_keeps_the_identity_and_git_does_not_get_it(
         "if sys.argv[1] == 'fetch':\n"
         f"    open({str(git_record)!r}, 'w').write(json.dumps({{"
         "'argv': sys.argv[1:], 'env': {k: os.environ.get(k) for k in "
-        "('GH_PACED_ACCOUNT', 'GH_HOST', 'GH_TEAM_HOST')}}))\n"
+        "('GH_PACED_ACCOUNT', 'GH_HOST', 'GH_TEAM_HOST', 'GH_TOKEN', 'GITHUB_TOKEN', "
+        "'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN')}}))\n"
         "else:\n    print('a' * 40)\n",
     )
     record = _wrapper_environment(
         tmp_path, monkeypatch, "pr_landing_planner", "[]", extra_path=(tools,)
     )
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        monkeypatch.setenv(name, "ambient-token-that-must-not-reach-git")
     host = GitHubHost(
         git_dir=str(tmp_path), net_wrapper=[str(tools / "net")]
     )
@@ -682,10 +689,11 @@ def test_planner_net_wrapper_keeps_the_identity_and_git_does_not_get_it(
     assert seen["env"] == _IDENTITY
     assert seen["argv"][-2:] == ["pr", "list"]
 
-    # The fetch keeps this process's ambient environment exactly: the
-    # unnormalized host, and no GH_TEAM_HOST the resolver invented. A
-    # credential helper still sees GH_PACED_ACCOUNT, because stripping it
-    # would break the one route where git does reach the wrapper.
+    # The fetch keeps this process's ambient environment minus every token
+    # variable: the unnormalized host, and no GH_TEAM_HOST the resolver
+    # invented. A credential helper still sees GH_PACED_ACCOUNT, because
+    # stripping it would break the one route where git does reach the
+    # wrapper, while an ambient token isn't a credential anybody proved.
     assert host.prefetch_refs([("refs/heads/x", "refs/planner/x")])
     fetched = json.loads(git_record.read_text())
     assert fetched["argv"][:2] == ["fetch", "--quiet"]
@@ -693,7 +701,310 @@ def test_planner_net_wrapper_keeps_the_identity_and_git_does_not_get_it(
         "GH_PACED_ACCOUNT": " example-user ",
         "GH_HOST": "Tenant.GHE.com.:0443",
         "GH_TEAM_HOST": None,
+        "GH_TOKEN": None,
+        "GITHUB_TOKEN": None,
+        "GH_ENTERPRISE_TOKEN": None,
+        "GITHUB_ENTERPRISE_TOKEN": None,
     }
+
+
+# Invalid hosts, identical in the Rust mirror and gh-team's tests: the
+# spellings that normalize to empty, the ones normalization laundered into
+# accepted spellings, and the trimming corners where the editions used to
+# disagree.
+_INVALID_HOSTS = [
+    ".",
+    ":",
+    ".:",
+    ":443",
+    ".:443",
+    "github.com:443:443",
+    "tenant:443.",
+    "github.com..",
+    "github.com::",
+    "github.com:443.",
+    "-tenant.ghe.com",
+    "tenant-.ghe.com",
+    "tenant..ghe.com",
+    "tenant.ghe.com:0",
+    "tenant.ghe.com:65536",
+    "user:PLANTED9X7@tenant.ghe.com",
+    "https://tenant.ghe.com",
+    "tenant.ghe.com/repos",
+    "\xa0tenant.ghe.com",
+    "tenant.ghe.com\xa0",
+    "\x1ctenant.ghe.com",
+    "tenant.ghe.com\x1c",
+    "te nant.ghe.com",
+    "a" * 64 + ".com",
+]
+
+
+@pytest.mark.parametrize("variable", ["GH_HOST", "GH_TEAM_HOST"])
+@pytest.mark.parametrize("invalid", _INVALID_HOSTS)
+def test_an_invalid_host_refuses_on_the_paced_route(
+    tmp_path: Path, variable: str, invalid: str
+) -> None:
+    record = tmp_path / "record"
+    _recorder(tmp_path / "paced" / "gh-paced", record)
+    env = _env(tmp_path / "paced", GH_PACED_ACCOUNT="example-user")
+    with pytest.raises(GhResolveError) as refusal:
+        resolve_gh({**env, variable: invalid}, use_source_root=False)
+    assert f"{variable}=<invalid host> isn't a hostname" in str(refusal.value)
+    assert "PLANTED9X7" not in str(refusal.value)
+    assert not record.exists()
+
+
+@pytest.mark.parametrize("branch", ["paced", "wrapper"])
+def test_an_empty_normalizing_host_refuses_in_both_orders(tmp_path: Path, branch: str) -> None:
+    # `GH_HOST=.` used to become an empty host the wrapper read as
+    # github.com, and it ran on the tenant when the other variable named
+    # one, while the reverse order refused. Neither order spawns now.
+    record = tmp_path / "record"
+    if branch == "paced":
+        _recorder(tmp_path / "paced" / "gh-paced", record)
+        env = _env(tmp_path / "paced", GH_PACED_ACCOUNT="example-user")
+    else:
+        _v1_wrapper(tmp_path / "team", record).rename(tmp_path / "team" / "gh")
+        env = _env(tmp_path / "team", GH_PACED_ACCOUNT="example-user")
+    for hosts in (
+        {"GH_HOST": "."},
+        {"GH_HOST": ".", "GH_TEAM_HOST": "tenant.ghe.com"},
+        {"GH_HOST": "tenant.ghe.com", "GH_TEAM_HOST": "."},
+        {"GH_HOST": "github.com:443:443", "GH_TEAM_HOST": "github.com"},
+        {"GH_HOST": "github.com", "GH_TEAM_HOST": "tenant:443."},
+    ):
+        with pytest.raises(GhResolveError, match="isn't a hostname"):
+            resolve_gh({**env, **hosts}, use_source_root=False)
+    assert not record.exists()
+
+
+# The override split, identical in the Rust mirror.
+_OVERRIDE_CASES = [
+    ('/opt/gh "" x', ["/opt/gh", "", "x"]),
+    ("/opt/gh ''", ["/opt/gh", ""]),
+    ('"/opt/my gh" --x', ["/opt/my gh", "--x"]),
+    (r"/opt/a\ b c", ["/opt/a b", "c"]),
+    (r'"a\$b"', [r"a\$b"]),
+    (r"'a\b'", [r"a\b"]),
+    ("a #b", ["a", "#b"]),
+    ("a\tb", ["a", "b"]),
+    ("a\x0bb", ["a\x0bb"]),
+    ("a\rb", ["a", "b"]),
+]
+_BAD_OVERRIDES = ['"a', "'a", "a\\", '""', '"" x', "'' x"]
+
+
+def test_the_override_split_keeps_empty_arguments_and_refuses_bad_quoting(
+    tmp_path: Path,
+) -> None:
+    for text, expected in _OVERRIDE_CASES:
+        command = resolve_gh(
+            _env(tmp_path / "empty", AGENT_UTILS_GH=text), use_source_root=False
+        )
+        assert command.argv == expected, text
+    for text in _BAD_OVERRIDES:
+        # GhResolveError, never shlex's own ValueError: callers catch only
+        # the resolver's error.
+        with pytest.raises(GhResolveError):
+            resolve_gh(_env(tmp_path / "empty", AGENT_UTILS_GH=text), use_source_root=False)
+
+
+def test_non_utf8_identity_refuses_rather_than_dropping_it(tmp_path: Path) -> None:
+    _real_gh(tmp_path / "real")
+    env = _env(tmp_path / "real")
+    for extra in (
+        {"GH_PACED_ACCOUNT": "acct-\udcff"},
+        {"GH_PACED_ACCOUNT": "example-user", "GH_HOST": "tenant-\udcff"},
+        {"GH_PACED_ACCOUNT": "example-user", "GH_TEAM_HOST": "tenant-\udcff"},
+        {"AGENT_UTILS_GH": "/opt/gh-\udcff"},
+    ):
+        with pytest.raises(GhResolveError, match="isn't valid UTF-8"):
+            resolve_gh({**env, **extra}, use_source_root=False)
+    assert not (tmp_path / "real" / "gh-calls").exists()
+
+
+def test_no_account_never_spawns_the_current_directorys_gh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Spawn whatever resolution returns, in a working directory holding a
+    # recorder gh: a bare "gh" ran that recorder for every PATH below.
+    stray, record = tmp_path / "stray", tmp_path / "record"
+    work = tmp_path / "work"
+    _recorder(work / "gh", stray)
+    _recorder(tmp_path / "real" / "gh", record)
+    monkeypatch.chdir(work)
+    for env in (
+        {"PATH": ""},
+        {"PATH": ":"},
+        {"PATH": ":/nonexistent-xyz"},
+        {},
+    ):
+        with pytest.raises(GhResolveError, match="no GitHub CLI is available"):
+            command = resolve_gh(env, use_source_root=False)
+            subprocess.run([*command.argv, "pr", "list"], check=False, env=env)
+        # An account that trims to nothing takes this route too.
+        with pytest.raises(GhResolveError, match="no GitHub CLI is available"):
+            resolve_gh({**env, "GH_PACED_ACCOUNT": "  "}, use_source_root=False)
+    assert not stray.exists(), "the current directory's gh ran"
+    # A judged candidate between empty entries is the file that runs.
+    command = resolve_gh(
+        {"PATH": os.pathsep.join(["", str(tmp_path / "real"), ""])},
+        use_source_root=False,
+    )
+    assert Path(command.argv[0]).is_absolute()
+    subprocess.run([*command.argv, "pr", "list"], check=True, env={})
+    assert json.loads(record.read_text())["argv"] == ["pr", "list"]
+    assert not stray.exists()
+
+
+def test_the_whole_script_is_scanned_and_hardlinks_are_the_same_file(
+    tmp_path: Path,
+) -> None:
+    paced = _program(tmp_path / "paced" / "gh-paced", "")
+    real = _real_gh(tmp_path / "real")
+    # A hardcoded wrapper behind 70,000 bytes of comment, and mentions
+    # straddling where a 64 KiB head or a streaming chunk would end.
+    for index, at in enumerate((70000, 65533, 131065)):
+        script = tmp_path / f"wrap{index}" / "gh"
+        text = "#!/bin/bash\n#" + "x" * at + "\nexec /opt/gh-paced --account hardcoded\n"
+        _script(script, text)
+        command = resolve_gh(
+            _env(tmp_path / "paced", script.parent, tmp_path / "real",
+                 GH_PACED_ACCOUNT="example-user"),
+            use_source_root=False,
+        )
+        assert str(real.resolve()) in command.argv, at
+    # A hardlink to gh-paced isn't the real gh, however it's named.
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    os.link(paced, linked / "gh")
+    command = resolve_gh(
+        _env(tmp_path / "paced", linked, tmp_path / "real",
+             GH_PACED_ACCOUNT="example-user"),
+        use_source_root=False,
+    )
+    assert str(real.resolve()) in command.argv
+    # And a declared wrapper may put its exec past any head, too.
+    _script(
+        tmp_path / "long" / "gh",
+        _V1_HEAD + "#" + "x" * 70000 + "\n" + _V1_EXEC,
+    )
+    assert resolve_gh(
+        _env(tmp_path / "long", GH_PACED_ACCOUNT="example-user"), use_source_root=False
+    ).argv == [str((tmp_path / "long" / "gh").resolve())]
+
+
+# Script shapes, identical in the Rust mirror.
+_SHELL_SHEBANGS = [
+    "#!/bin/bash",
+    "#!/usr/bin/env bash",
+    "#!/usr/bin/env -S bash -e",
+    "#!/usr/bin/env -i bash",
+    "#!/usr/bin/env -u FOO bash",
+    "#!/usr/bin/env -i -u FOO -uBAR FOO=1 bash",
+    "#!/usr/bin/env -- bash",
+    "#!/usr/bin/env NAME=value bash",
+    "#! /bin/sh -e",
+]
+_NOT_SHELL_SHEBANGS = [
+    "#!/usr/bin/env -u",
+    "#!/usr/bin/env -Z bash",
+    "#!/usr/bin/env FOO=1 -i bash",
+    "#!/usr/bin/env -0 bash",
+    "#!/usr/bin/env -u FOO",
+    "#!/usr/bin/python3",
+]
+_EXEC_SHAPES = [
+    _V1_EXEC,
+    'exec -c "$paced" --account "$a" --hostname "$h" -- "$@"\n',
+    'exec -l "$paced" --account "$a" --hostname "$h" -- "$@"\n',
+    'exec -a name "$paced" --account "$a" --hostname "$h" -- "$@"\n',
+    'exec -cla name "$paced" --account "$a" --hostname "$h" -- "$@"\n',
+    'exec -- "$paced" --account "$a" --hostname "$h" -- "$@"\n',
+    'exec "$paced" --account "$a" \\\n    --hostname "$h" -- "$@"\n',
+]
+_NOT_EXEC_SHAPES = [
+    # exec's own `--` can't be gh-paced's separator.
+    'exec -- "$paced" --account "$a" --hostname "$h" "$@"\n',
+    'exec -z "$paced" --account "$a" --hostname "$h" -- "$@"\n',
+    'exec -a\n',
+]
+
+
+def test_script_shapes_agree_with_the_rust_mirror(tmp_path: Path) -> None:
+    body = _V1_HEAD.split("\n", 1)[1]
+    for index, shebang in enumerate(_SHELL_SHEBANGS):
+        directory = tmp_path / f"shell{index}"
+        _script(directory / "gh", shebang + "\n" + body + _V1_EXEC)
+        assert resolve_gh(
+            _env(directory, GH_PACED_ACCOUNT="example-user"), use_source_root=False
+        ).argv == [str((directory / "gh").resolve())], shebang
+    for index, shebang in enumerate(_NOT_SHELL_SHEBANGS):
+        directory = tmp_path / f"notshell{index}"
+        _script(directory / "gh", shebang + "\n" + body + _V1_EXEC)
+        with pytest.raises(GhResolveError):
+            resolve_gh(_env(directory, GH_PACED_ACCOUNT="example-user"),
+                       use_source_root=False)
+    for index, shape in enumerate(_EXEC_SHAPES):
+        directory = tmp_path / f"exec{index}"
+        _script(directory / "gh", _V1_HEAD + shape)
+        assert resolve_gh(
+            _env(directory, GH_PACED_ACCOUNT="example-user"), use_source_root=False
+        ).argv == [str((directory / "gh").resolve())], shape
+    for index, shape in enumerate(_NOT_EXEC_SHAPES):
+        directory = tmp_path / f"notexec{index}"
+        _script(directory / "gh", _V1_HEAD + shape)
+        with pytest.raises(GhResolveError):
+            resolve_gh(_env(directory, GH_PACED_ACCOUNT="example-user"),
+                       use_source_root=False)
+    # CRLF is a script; CR-only and U+2028 are one line to a shell.
+    text = _V1_HEAD + _V1_EXEC
+    _script(tmp_path / "crlf" / "gh", text.replace("\n", "\r\n"))
+    assert resolve_gh(
+        _env(tmp_path / "crlf", GH_PACED_ACCOUNT="example-user"), use_source_root=False
+    ).argv
+    for name, separated in (
+        ("cr", text.replace("\n", "\r")),
+        ("u2028", text.replace("\n", "\u2028")),
+    ):
+        _script(tmp_path / name / "gh", separated)
+        with pytest.raises(GhResolveError):
+            resolve_gh(_env(tmp_path / name, GH_PACED_ACCOUNT="example-user"),
+                       use_source_root=False)
+
+
+def test_a_non_utf8_path_runs_the_judged_file_not_a_decoy(tmp_path: Path) -> None:
+    record, stray = tmp_path / "record", tmp_path / "stray"
+    bad = tmp_path / os.fsdecode(b"bad-\xff")
+    decoy = tmp_path / "bad-\ufffd"
+    paced = _recorder(tmp_path / "off-path" / "gh-paced", record)
+    _script(
+        bad / "gh",
+        "#!/bin/bash\n# gh-paced-wrapper/v1\n"
+        f'paced="{paced}"\n'
+        'exec "$paced" --account "$GH_PACED_ACCOUNT" --hostname "$GH_HOST" -- "$@"\n',
+    )
+    _recorder(decoy / "gh", stray)
+    command = resolve_gh(
+        {"PATH": str(bad), "GH_PACED_ACCOUNT": "example-user"}, use_source_root=False
+    )
+    assert os.fsencode(command.argv[0]).endswith(b"bad-\xff/gh")
+    subprocess.run([*command.argv, "pr", "list"], check=True,
+                   env=command.environment({}))
+    assert json.loads(record.read_text())["argv"][-2:] == ["pr", "list"]
+    assert not stray.exists(), "the replacement-character decoy ran"
+
+
+def test_an_executable_bit_this_user_cant_use_doesnt_answer(tmp_path: Path) -> None:
+    candidate = _script(tmp_path / "bin" / "gh", _V1_HEAD + _V1_EXEC)
+    candidate.chmod(0o001)
+    if os.access(candidate, os.X_OK):
+        pytest.skip("this process can execute it anyway, so the bit isn't unusable here")
+    real = _real_gh(tmp_path / "real")
+    assert resolve_gh(_env(tmp_path / "bin", tmp_path / "real"),
+                      use_source_root=False).argv == [str(real.resolve())]
+
 
 
 def test_the_copy_paste_wrappers_declare_the_contract_and_run(tmp_path: Path) -> None:
@@ -717,9 +1028,16 @@ def test_the_copy_paste_wrappers_declare_the_contract_and_run(tmp_path: Path) ->
         scripts.append(blocks[0])
     assert scripts[0] == scripts[1]
     record = tmp_path / "record"
-    paced = _recorder(tmp_path / "gh-paced", record)
+    paced = _program(
+        tmp_path / "gh-paced",
+        "import json, os, sys\n"
+        f"open({str(record)!r}, 'w').write(json.dumps({{"
+        "'argv': sys.argv[1:], "
+        "'env': {k: os.environ.get(k) for k in "
+        "('GH_PACED_ACCOUNT', 'GH_HOST', 'GH_TEAM_HOST', 'GH_TOKEN', 'GH_PATH')}}))\n",
+    )
     wrapper = _script(
-        tmp_path / "gh", scripts[0].replace("/opt/tools/bin/gh-paced", str(paced))
+        tmp_path / "bin" / "gh", scripts[0].replace("/opt/tools/bin/gh-paced", str(paced))
     )
     assert _declared_wrapper(wrapper)
     subprocess.run(
@@ -733,6 +1051,7 @@ def test_the_copy_paste_wrappers_declare_the_contract_and_run(tmp_path: Path) ->
         "--account", "example-user", "--hostname", "tenant.ghe.com",
         "--real-gh", "/usr/bin/gh", "--", "pr", "list",
     ]
+    assert seen["env"].pop("GH_PATH") == str(wrapper.resolve())
     assert seen["env"] == _IDENTITY
     conflict = subprocess.run(
         [str(wrapper), "pr", "list"],
@@ -752,4 +1071,101 @@ def test_the_copy_paste_wrappers_declare_the_contract_and_run(tmp_path: Path) ->
     )
     assert hostile.returncode == 78
     assert "PLANTED9X7" not in hostile.stderr
-    assert "<invalid host> and other.ghe.com" in hostile.stderr
+    assert "GH_HOST=<invalid host> isn't a hostname" in hostile.stderr
+
+    # The resolvers' invalid hosts, in the copy a reader pastes: `.` alone
+    # used to supply github.com here, and the two orders disagreed.
+    record.unlink()
+    for hosts in (
+        {"GH_HOST": "."},
+        {"GH_HOST": ".", "GH_TEAM_HOST": "tenant.ghe.com"},
+        {"GH_HOST": "tenant.ghe.com", "GH_TEAM_HOST": "."},
+        {"GH_HOST": "github.com:443:443"},
+        {"GH_HOST": "tenant:443."},
+        {"GH_HOST": "\xa0tenant.ghe.com"},
+        {"GH_HOST": "\x1ctenant.ghe.com"},
+    ):
+        refused = subprocess.run(
+            [str(wrapper), "pr", "list"],
+            env={"GH_PACED_ACCOUNT": "example-user", **hosts},
+            capture_output=True, text=True,
+        )
+        assert refused.returncode == 78, hosts
+        assert "isn't a hostname" in refused.stderr, hosts
+    assert not record.exists()
+
+    # `bash gh` through PATH leaves $0 as the bare name, so a pin read from
+    # $0 named $PWD/gh; BASH_SOURCE names the file that ran.
+    work = tmp_path / "work"
+    work.mkdir()
+    subprocess.run(
+        ["/bin/bash", "gh", "pr", "list"], check=True, cwd=work,
+        env={"GH_PACED_ACCOUNT": "example-user",
+             "PATH": os.pathsep.join([str(wrapper.parent), "/usr/bin", "/bin"])},
+    )
+    assert json.loads(record.read_text())["env"]["GH_PATH"] == str(wrapper.resolve())
+    # A missing readlink fails closed instead of pinning GH_PATH to "",
+    # which `export` used to mask.
+    record.unlink()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    refused = subprocess.run(
+        [str(wrapper), "pr", "list"],
+        env={"GH_PACED_ACCOUNT": "example-user", "PATH": str(empty)},
+        capture_output=True, text=True,
+    )
+    assert refused.returncode == 78
+    assert "readlink" in refused.stderr
+    assert not record.exists()
+    # A relative pacer and a hardlink to the wrapper refuse too.
+    relative = _script(
+        tmp_path / "relative" / "gh",
+        scripts[0].replace("/opt/tools/bin/gh-paced", "gh-paced"),
+    )
+    refused = subprocess.run(
+        [str(relative), "pr", "list"], cwd=tmp_path,
+        env={"GH_PACED_ACCOUNT": "example-user"},
+        capture_output=True, text=True,
+    )
+    assert refused.returncode == 78 and "absolute" in refused.stderr
+    own = tmp_path / "recursing" / "gh-paced"
+    recursing = _script(
+        tmp_path / "recursing" / "gh",
+        scripts[0].replace("/opt/tools/bin/gh-paced", str(own)),
+    )
+    os.link(recursing, own)
+    refused = subprocess.run(
+        [str(recursing), "pr", "list"],
+        env={"GH_PACED_ACCOUNT": "example-user"},
+        capture_output=True, text=True,
+    )
+    assert refused.returncode == 78 and "recurse" in refused.stderr
+    # The real-gh seat gets the same two checks, since a hardlink to the
+    # wrapper there would recurse through gh-paced just as surely.
+    relative_real = _script(
+        tmp_path / "relative-real" / "gh",
+        scripts[0]
+        .replace("/opt/tools/bin/gh-paced", str(paced))
+        .replace("real_gh=/usr/bin/gh", "real_gh=gh"),
+    )
+    refused = subprocess.run(
+        [str(relative_real), "pr", "list"], cwd=tmp_path,
+        env={"GH_PACED_ACCOUNT": "example-user"},
+        capture_output=True, text=True,
+    )
+    assert refused.returncode == 78 and "absolute" in refused.stderr
+    own_real = tmp_path / "recursing-real" / "real-gh"
+    recursing_real = _script(
+        tmp_path / "recursing-real" / "gh",
+        scripts[0]
+        .replace("/opt/tools/bin/gh-paced", str(paced))
+        .replace("real_gh=/usr/bin/gh", f"real_gh={own_real}"),
+    )
+    os.link(recursing_real, own_real)
+    refused = subprocess.run(
+        [str(recursing_real), "pr", "list"],
+        env={"GH_PACED_ACCOUNT": "example-user"},
+        capture_output=True, text=True,
+    )
+    assert refused.returncode == 78 and "recurse" in refused.stderr
+    assert not record.exists()

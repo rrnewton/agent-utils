@@ -325,7 +325,7 @@ class GhApiTransport:
         # means github.com: it validated an api.github.com URL above and
         # strips it to a path here. Without the pin, a stray GH_HOST in the
         # environment would retarget that path at another host instead of
-        # refusing, since the resolver travels it into gh-paced.
+        # refusing, since the resolver hands the configured host to gh-paced.
         argv = [*command.argv, "api", "--hostname", "github.com", "--include", "--method", "GET"]
         for name, value in headers.items():
             if name.lower() in ("authorization", "cookie", "host"):

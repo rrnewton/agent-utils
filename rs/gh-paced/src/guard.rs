@@ -71,14 +71,27 @@ enum Kind {
     JsonStdin,
 }
 
+/// What one command's flags mean to the body scan. It says nothing
+/// about arity, on purpose: whether any of these names takes a value
+/// on the command actually standing there is [`long_takes_value`]'s
+/// and [`short_takes_value`]'s answer, the same one the target parser
+/// reads, with `gh api` going to its exact parser instead. These
+/// tables used to carry that fact a second time, and the copies
+/// disagreed exactly where a flag is a boolean on one command and a
+/// value on another, so `secret set S -u -b <secret>` let `-u`
+/// swallow the `-b` and put the secret in the audit in full.
 struct Table {
-    /// Body-carrying long flags.
+    /// Body-carrying long flags, when they take a value here.
     long: &'static [(&'static str, Kind)],
     /// Body-carrying short flags, each mapped to its long name in `long`.
     short: &'static [(char, &'static str)],
-    /// Other long flags that take a value (skipped).
+    /// Other long flags this command is known for, whose value the scan
+    /// skips when the shared arity says they take one here. A name
+    /// nobody listed never takes the next word in this scan, however
+    /// it reads elsewhere, because leaving that word to be read as a
+    /// flag is the safe direction for a body.
     value_long: &'static [&'static str],
-    /// Other short flags that take a value (skipped).
+    /// Other short flags of the same kind.
     value_short: &'static str,
     /// Positional arguments are files to upload (`gist create`).
     positional_files: bool,
@@ -703,6 +716,41 @@ fn generic_text(t: &str) -> BodySource {
     }
 }
 
+/// Whether a long flag takes a value on this command, from the one
+/// arity source each kind of command has: `gh api`'s exact parser, or
+/// [`long_takes_value`], which the target parser reads too.
+///
+/// The tables above only say what a name would mean, so every boolean
+/// exception the shared tables know — `secret set --user`, `repo edit
+/// --template`, `pr review --comment`, a view's `--comments`,
+/// `browse --commit`, and the rest of that list — reaches the body
+/// scan by construction rather than by somebody remembering to edit
+/// a second copy. The scan still won't let a name its table doesn't
+/// list take the next word, which is where it stays stricter than the
+/// target parser: those tables answer by name across every modelled
+/// command, so consuming `--search` on a `pr create` would swallow a
+/// `-b` behind it and leave the body standing in the audit, while
+/// reading `--search` as a boolean can only inspect and redact more.
+fn scan_long_takes_value(c: &Classification, is_api: bool, name: &str) -> bool {
+    if is_api {
+        crate::classify::api_long_takes_value(name)
+    } else {
+        long_takes_value(&c.command, name)
+    }
+}
+
+/// [`scan_long_takes_value`] for a shorthand, where the disagreements
+/// were worse: `-u` on a secret, `-p`/`-s`/`-r` on a repo edit, `-r`
+/// on an issue create or a reopen, and `-n` on a label create, which
+/// is a body flag there and so could swallow the `-d` behind it.
+fn scan_short_takes_value(c: &Classification, is_api: bool, ch: char) -> bool {
+    if is_api {
+        crate::classify::api_short_takes_value(ch)
+    } else {
+        short_takes_value(c, ch)
+    }
+}
+
 fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
     let table = table_for(c);
     let is_api = std::ptr::eq(table, &API);
@@ -773,7 +821,19 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
-            if let Some((_, kind)) = table.long.iter().find(|(n, _)| *n == name) {
+            // `--json` on a workflow run is the one body flag that's
+            // a boolean by design, since it only says the body is on
+            // stdin. Everything else has to take a value here before
+            // it may take the next word.
+            if let Some((_, kind)) =
+                table
+                    .long
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .filter(|(_, kind)| {
+                        *kind == Kind::JsonStdin || scan_long_takes_value(c, is_api, name)
+                    })
+            {
                 if *kind == Kind::JsonStdin {
                     let value = inline.map_or(Some(true), parse_go_bool);
                     flags.push((name.to_string(), value));
@@ -804,7 +864,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                     }
                 };
                 push_source(&mut out, rest, name, *kind, &value, index);
-            } else if table.value_long.contains(&name) {
+            } else if table.value_long.contains(&name) && scan_long_takes_value(c, is_api, name) {
                 flags.push((name.to_string(), Some(true)));
                 if generic {
                     out.push(generic_text(t));
@@ -862,7 +922,12 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
             let mut bool_letters = 0usize;
             let mut consumed_body = false;
             for (j, ch) in chars.iter().enumerate() {
-                if let Some((_, name)) = table.short.iter().find(|(s, _)| s == ch) {
+                if let Some((_, name)) = table
+                    .short
+                    .iter()
+                    .find(|(s, _)| s == ch)
+                    .filter(|_| scan_short_takes_value(c, is_api, *ch))
+                {
                     consumed_body = true;
                     flags.push(((*name).to_string(), Some(true)));
                     let kind = table
@@ -890,7 +955,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                     push_source(&mut out, rest, name, kind, &value, index);
                     break;
                 }
-                if table.value_short.contains(*ch) {
+                if table.value_short.contains(*ch) && scan_short_takes_value(c, is_api, *ch) {
                     flags.push((format!("-{ch}"), Some(true)));
                     let attached: String = chars[j + 1..].iter().collect();
                     if generic && attached.is_empty() {
@@ -1758,9 +1823,12 @@ const BOOL_LONGS: &[&str] = &[
     "yes",
 ];
 
+/// The one arity answer for a long flag outside `gh api`, read by the
+/// target parser and the body scan alike.
 fn long_takes_value(command: &str, name: &str) -> bool {
     // A value on most commands and a boolean on one: the boolean reading
-    // must not swallow the positional that follows it.
+    // must not swallow the positional that follows it, and it mustn't
+    // swallow a body flag either.
     !matches!(
         (command, name),
         ("repo edit", "template")
@@ -1777,7 +1845,12 @@ fn long_takes_value(command: &str, name: &str) -> bool {
             // --shell` only says the expansion is one, and the alias
             // name after it mustn't be swallowed.
             | ("alias set", "shell")
-    ) && TEXT_VALUE_LONGS.contains(&name)
+    ) && (TEXT_VALUE_LONGS.contains(&name) || name == "input")
+    // `--input` is a body flag rather than a modelled command's text
+    // flag, so it stands here and not in the table above: the body
+    // scan needs its arity for an alias or an unmodelled write, while
+    // `known_long` must keep refusing it on a command gh doesn't give
+    // it to.
 }
 
 /// Whether a long flag is one gh 2.104 documents at all, in either
@@ -2053,7 +2126,10 @@ pub(crate) fn is_slice_flag(flag: &str) -> bool {
 /// cover the others — `pr view --newflag --json <url>` lets the known
 /// flag eat the URL — so the classifier refuses the name instead of the
 /// wrapper guessing at alignments. Body guarding and audit redaction
-/// keep the older scan, whose tables answer a different question.
+/// keep their own scan, because a body's meaning isn't a target's,
+/// though the two share the arity tables above: they used to carry a
+/// copy each, and the copies disagreed about every flag that's a
+/// boolean on one command and a value on another.
 pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
     let cmd = c.command.as_str();
     let mut out = TargetArgs {
@@ -2668,6 +2744,171 @@ mod tests {
         assert!(s[0].json);
         // `--template` names a template; its value is not a body source.
         assert!(sources(&["issue", "create", "-T", "bug.md"]).is_empty());
+    }
+
+    /// #3381 gh-identity: the body tables carried their own arity and
+    /// disagreed with the target parser wherever a flag is a boolean
+    /// on one command and a value on another, so `-u` swallowed the
+    /// `-b` behind it and the secret reached the audit in full. One
+    /// arity source answers both readers now, which is why this walks
+    /// the whole exception list rather than the two lines a review
+    /// happened to prove.
+    #[test]
+    fn a_boolean_exception_cant_swallow_the_body_behind_it() {
+        let secret = "SYNTHETIC-SECRET-VALUE";
+        // `command_rest` rather than `rest_start`, because a local
+        // call reports the end of its line and `alias set` still has
+        // an alignment worth reading.
+        let scan_of = |line: &[&str]| {
+            let args = argv(line);
+            let c = classify(&args, &Config::default());
+            body_sources(&c, &args[crate::classify::command_rest(&args)..], true)
+        };
+        let has_body = |line: &[&str], value: &str| {
+            scan_of(line)
+                .iter()
+                .any(|s| s.kind == inline(value) && s.flag != "<arg>")
+        };
+        for line in [
+            &["secret", "set", "S", "-u", "-b", secret][..],
+            &["secret", "set", "S", "-ub", secret],
+            &["secret", "set", "S", "-u", "--body", secret],
+            &["secret", "set", "S", "--user", "-b", secret],
+            &["secret", "set", "S", "--user=true", "-b", secret],
+            &["secret", "set", "S", "-u=false", "-b", secret],
+            &["variable", "set", "V", "-u", "-b", secret],
+        ] {
+            assert!(has_body(line, secret), "{line:?}: {:?}", scan_of(line));
+            let shown = redacted(line);
+            assert!(
+                !shown.iter().any(|a| a.contains(secret)),
+                "{line:?} -> {shown:?}"
+            );
+            assert!(
+                shown.iter().any(|a| a == "<22 bytes>"),
+                "{line:?} -> {shown:?}"
+            );
+        }
+        // The file behind `-u` is a file source again, so the wrapper
+        // snapshots it instead of letting gh read it uninspected.
+        let files = file_sources_of(&["secret", "set", "S", "-u", "-f", "envfile"]);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].kind, SourceKind::File("envfile".into()));
+        assert!(files[0].location.is_some(), "{files:?}");
+        // Size and base64 both refuse through the exception, as they
+        // always did without it.
+        let big = "word ".repeat(2400);
+        let b64 = b64ish(2000);
+        for value in [big.as_str(), b64.as_str()] {
+            for line in [
+                vec!["secret", "set", "S", "-u", "-b", value],
+                vec!["repo", "edit", "--template", "-d", value],
+            ] {
+                assert!(
+                    matches!(
+                        evaluate(&scan_of(&line), &Config::default(), None),
+                        Verdict::Refuse(_)
+                    ),
+                    "{line:?} must refuse"
+                );
+            }
+        }
+        // Every long boolean exception in the shared tables, with a
+        // body flag standing where its value would have gone.
+        for line in [
+            &["repo", "edit", "--template", "-d", secret][..],
+            &["repo", "edit", "--template=false", "-d", secret],
+            &["pr", "review", "1", "--comment", "-b", secret],
+            &["repo", "fork", "o/r", "--remote", "-b", secret],
+            &["repo", "list", "--source", "-b", secret],
+            &["project", "list", "--closed", "-b", secret],
+            &["discussion", "view", "1", "--comments", "-b", secret],
+            &["issue", "view", "1", "--comments", "-b", secret],
+            &["pr", "view", "1", "--comments", "-b", secret],
+            &["codespace", "create", "--status", "-b", secret],
+            &["secret", "delete", "S", "--user", "-b", secret],
+            &["secret", "list", "--user", "-b", secret],
+            &["browse", "--commit", "-b", secret],
+            &["alias", "set", "--shell", "-b", secret],
+        ] {
+            assert!(has_body(line, secret), "{line:?}: {:?}", scan_of(line));
+            assert!(
+                !redacted(line).iter().any(|a| a.contains(secret)),
+                "{line:?} -> {:?}",
+                redacted(line)
+            );
+        }
+        // `--json` is the boolean that carries a body of its own, and
+        // the field behind it still counts.
+        let s = scan_of(&["workflow", "run", "build.yml", "--json", "-f", "k=v"]);
+        assert!(s.iter().any(|s| s.is_stdin()), "{s:?}");
+        assert!(s.iter().any(|s| s.kind == inline("v")), "{s:?}");
+        // The shorthand disagreements the tables also held, a body
+        // flag among them: `-n` names a label only on an edit.
+        for line in [
+            &["issue", "create", "-r", "-b", secret][..],
+            &["pr", "reopen", "1", "-r", "-c", secret],
+            &["issue", "reopen", "1", "-r", "-c", secret],
+            &["repo", "edit", "-p", "-d", secret],
+            &["repo", "edit", "-s", "-d", secret],
+            &["repo", "edit", "-r", "-d", secret],
+            &["label", "create", "bug", "-n", "-d", secret],
+            &["pr", "review", "1", "-c", "-b", secret],
+            &["pr", "create", "-d", "-b", secret],
+        ] {
+            assert!(has_body(line, secret), "{line:?}: {:?}", scan_of(line));
+            assert!(
+                !redacted(line).iter().any(|a| a.contains(secret)),
+                "{line:?} -> {:?}",
+                redacted(line)
+            );
+        }
+        // The same names on the commands where they really do take a
+        // value still take it, so an ordinary line reads as it did.
+        for line in [
+            &["secret", "set", "S", "-o", "org", "-b", secret][..],
+            &["secret", "set", "S", "--app", "app", "-b", secret],
+            &["repo", "create", "--template", "o/r", "-d", secret],
+            &["repo", "create", "-p", "o/r", "-d", secret],
+            &["pr", "create", "-r", "someone", "-b", secret],
+            &["issue", "create", "--label", "bug", "-b", secret],
+            &["issue", "close", "1", "-r", "completed", "-c", secret],
+            &["label", "edit", "bug", "-n", "new", "-d", secret],
+            &["workflow", "run", "build.yml", "--ref", "main", "-f", "k=v"],
+            &["api", "-X", "POST", "x", "-H", "A: b", "-f", "body=v"],
+            &[
+                "api",
+                "--template",
+                "t",
+                "--cache",
+                "1h",
+                "x",
+                "-f",
+                "body=v",
+            ],
+            &["api", "-i", "x", "-f", "body=v"],
+        ] {
+            let value = if line.contains(&"k=v") || line.contains(&"body=v") {
+                "v"
+            } else {
+                secret
+            };
+            assert!(has_body(line, value), "{line:?}: {:?}", scan_of(line));
+        }
+        // A name the table doesn't list never takes the next word in
+        // this scan, however the target tables read it elsewhere.
+        assert!(has_body(
+            &["pr", "create", "--search", "-b", secret],
+            secret
+        ));
+        // An alias's `--input` keeps its arity, although no modelled
+        // command documents it.
+        let s = scan_of(&["my-alias", "--input", "req.json"]);
+        assert!(
+            s.iter()
+                .any(|s| s.kind == SourceKind::File("req.json".into()) && s.json),
+            "{s:?}"
+        );
     }
 
     /// gh composes the gist from stdin when no files are named.

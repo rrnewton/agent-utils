@@ -927,8 +927,9 @@ fn status_takes_no_lock_and_creates_nothing() {
     assert!(!missing.exists(), "status created {}", missing.display());
 }
 
-/// Secrets in an endpoint's query string reach gh unchanged but never the audit log, the state
-/// file or gh-paced's own messages.
+/// A credential in an endpoint's query string refuses before gh starts, and it never reaches the
+/// audit log, the state file or gh-paced's own messages either. An opaque alias's arguments still
+/// reach gh unchanged, because those words belong to another program.
 #[test]
 fn query_string_secrets_stay_out_of_the_records() {
     let sb = Sandbox::new("canary", FAST);
@@ -939,7 +940,7 @@ fn query_string_secrets_stay_out_of_the_records() {
         ],
         &[],
     );
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
     let o2 = sb.run(
         &[
             "api",
@@ -951,7 +952,7 @@ fn query_string_secrets_stay_out_of_the_records() {
         ],
         &[],
     );
-    assert_eq!(o2.status.code(), Some(0), "{}", stderr(&o2));
+    assert_eq!(o2.status.code(), Some(64), "{}", stderr(&o2));
     // An alias or extension: its positional arguments may be a body or a secret.
     let o3 = sb.run(
         &["my-alias", "CANARY_ALIAS secret body", "--flag=CANARY_FLAG"],
@@ -964,11 +965,12 @@ fn query_string_secrets_stay_out_of_the_records() {
         "{log}"
     );
     assert!(
-        log.contains("CANARY_READ") && log.contains("CANARY_WRITE"),
-        "gh got the real args: {log}"
+        !log.contains("CANARY_READ") && !log.contains("CANARY_WRITE"),
+        "gh got a credential endpoint: {log}"
     );
     let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
     assert!(audit.contains("\"admit\""), "{audit}");
+    assert!(audit.contains("\"refuse\""), "{audit}");
     let state = std::fs::read_to_string(sb.path("state/test.json")).unwrap();
     for (what, text) in [
         ("audit", audit.as_str()),
@@ -5221,10 +5223,11 @@ fn a_help_value_a_clone_template_and_a_git_variable_dont_move_the_identity() {
             "--notes",
             "--repo=tenant.ghe.com/o/r",
         ],
-        // A path, an owner and a browser location aren't targets.
+        // A repository path and an owner aren't targets, and a browse
+        // path isn't one either; a URL standing there is, below.
         &["repo", "read-file", "https://tenant.ghe.com/x"],
-        &["repo", "list", "--source", "https://tenant.ghe.com/o"],
-        &["browse", "-c", "https://tenant.ghe.com/o/r"],
+        &["repo", "list", "--source", "tenant.ghe.com/o"],
+        &["browse", "docs/readme.md"],
         &["pr", "view", "release-1.2/fix"],
     ];
     for (n, line) in allowed.iter().enumerate() {
@@ -6353,11 +6356,26 @@ fn a_planted_credential_reaches_no_record_in_any_spelling() {
     }
     assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
 
-    // Lines that run matter as much, because only they write state. A search query, a template
-    // and a scheme-less api path aren't targets, and the scrubber still has to assume a
-    // credential could hide anywhere credential-shaped.
+    // A scheme-less api path carrying userinfo and a same-host URL
+    // carrying a password refuse now, because the host was never the
+    // whole question; their canaries still reach no record.
+    for line in [
+        &["api", "user:PLANTED-3381@tenant.ghe.com/repos/o/r"][..],
+        &[
+            "pr",
+            "view",
+            "https:user:PLANTED-3381@github.com/o/r/pull/1",
+        ][..],
+        &["api", "https:user:PLANTED-3381@github.com/repos/o/r"][..],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert_no_canary(&sb, &o, line, &[]);
+    }
+    // Lines that run matter as much, because only they write state. A search query and a template
+    // aren't targets, and the scrubber still has to assume a credential could hide anywhere
+    // credential-shaped.
     let running: &[&[&str]] = &[
-        &["api", "user:PLANTED-3381@tenant.ghe.com/repos/o/r"],
         &[
             "search",
             "issues",
@@ -6396,11 +6414,6 @@ fn a_planted_credential_reaches_no_record_in_any_spelling() {
         &["api", "repos/o/r", "-f", "PLANTED-3381=value"],
         &["api", "repos/o/r", "-f", "=PLANTED-3381"],
         &["api", "repos/o/r", "--jq", "token=PLANTED-3381"],
-        &[
-            "pr",
-            "view",
-            "https:user:PLANTED-3381@github.com/o/r/pull/1",
-        ],
     ];
     for line in running {
         let o = sb.run(line, &[]);
@@ -6453,10 +6466,11 @@ fn a_planted_credential_reaches_no_record_in_any_spelling() {
         assert_no_canary(&sb, &o, &["pr", "view", "1"], &[]);
     }
 
-    // The same-host line GitHub pushes back on is the one that proves the cooldown and state
-    // sinks, because nothing refuses it and the command goes into both records.
+    // A running line GitHub pushes back on is the one that proves the cooldown and state sinks,
+    // because the command goes into both records. The canary rides in a jq filter, since a
+    // target carrying one refuses before it can be pushed back on.
     let sb = Sandbox::new("identity-canary-pushback", ROOMY);
-    let line = ["api", "https:user:PLANTED-3381@github.com/repos/o/r"];
+    let line = ["api", "repos/o/r", "--jq", "token=PLANTED-3381"];
     let o = sb.run(
         &line,
         &[
@@ -7171,7 +7185,7 @@ fn a_known_target_flag_on_another_command_is_judged() {
             "https://tenant.ghe.com/o/r",
             "1",
         ],
-        &["repo", "list", "--source", "https://tenant.ghe.com/o"],
+        &["repo", "list", "--source", "o"],
         &[
             "issue",
             "create",
@@ -7399,4 +7413,501 @@ fn terminal_interrupt_during_the_identity_proof_ends_its_group() {
 #[test]
 fn terminal_interrupt_during_the_refresh_starts_no_paced_call() {
     assert_terminal_interrupt_ends_a_capture("capture-tty-rate", "FAKE_GH_RATE_HOLD", "rate-hold");
+}
+
+/// A same-host target carrying another credential refuses on every route the
+/// bd576 review named, and a delimiter inside its password doesn't put the
+/// canary in a record, a banner, an endpoint or a parent's working directory.
+#[test]
+fn a_same_host_target_carries_no_other_credential() {
+    let sb = Sandbox::new("identity-held-refused", ROOMY);
+    write_gh_config(&sb, "aliases:\n  myview: pr view\n");
+    let lines: Vec<Vec<String>> = [
+        vec!["repo", "clone", "https://other:PLANTED-3381@github.com/o/r"],
+        vec!["repo", "clone", "https://PLANTED-3381@github.com/o/r"],
+        vec![
+            "repo",
+            "clone",
+            "https://x-access-token:PLANTED-3381@github.com/o/r",
+        ],
+        vec![
+            "gist",
+            "clone",
+            "https://other:PLANTED-3381@gist.github.com/o/abc123",
+        ],
+        vec!["api", "https://other:PLANTED-3381@api.github.com/user"],
+        vec!["api", "user?access_token=PLANTED-3381"],
+        vec!["api", "user?x=1&api_key=PLANTED-3381"],
+        vec!["api", "user%3Faccess_token%3DPLANTED-3381"],
+        vec!["api", "repos/o/r#sessionId=PLANTED-3381"],
+        vec![
+            "pr",
+            "checkout",
+            "https://other:PLANTED-3381@github.com/o/r/pull/1",
+        ],
+        vec![
+            "extension",
+            "install",
+            "https://other:PLANTED-3381@github.com/o/r",
+        ],
+        vec![
+            "skill",
+            "install",
+            "https://other:PLANTED-3381@github.com/o/r",
+        ],
+        vec!["pr", "list", "--repo", "other:PLANTED-3381@github.com:o/r"],
+        vec![
+            "issue",
+            "edit",
+            "1",
+            "--parent=https://other:PLANTED-3381@github.com/o/r/issues/2",
+        ],
+    ]
+    .into_iter()
+    .map(|line| line.into_iter().map(str::to_string).collect::<Vec<_>>())
+    .chain(
+        [",", ";", "(", ")", "'", "\"", "?", "#", "/", "\\"]
+            .into_iter()
+            .flat_map(|d| {
+                [
+                    vec![
+                        "pr".to_string(),
+                        "list".to_string(),
+                        format!("--repo=https://user:PLANTED-3381{d}rest@tenant.ghe.com/o/r"),
+                    ],
+                    vec![
+                        "myview".to_string(),
+                        format!("https://user:PLANTED-3381{d}rest@tenant.ghe.com/o/r/pull/1"),
+                    ],
+                    vec![
+                        "api".to_string(),
+                        format!("https://user:PLANTED-3381{d}rest@api.github.com/repos/o/r"),
+                    ],
+                ]
+            }),
+    )
+    .collect();
+    for line in &lines {
+        let args: Vec<&str> = line.iter().map(String::as_str).collect();
+        let o = sb.run(&args, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert_no_canary(&sb, &o, &args, &[]);
+    }
+    // The same value in $GH_REPO, and a credential request whose URL already
+    // carries a password for the configured login.
+    let o = sb.run(
+        &["pr", "list"],
+        &[("GH_REPO", "https://other:PLANTED-3381@github.com/o/r")],
+    );
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert_no_canary(&sb, &o, &["pr", "list"], &[]);
+    let mut child = sb
+        .cmd(&["auth", "git-credential", "get"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"url=https://test:PLANTED-3381@github.com/o/r\n\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "quit=1\n");
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    // A parent working under a delimiter-bearing password: the shell between
+    // this test and gh-paced is the parent the record names.
+    let sb = Sandbox::new("identity-held-parent", ROOMY);
+    let dir = sb.path("user:PLANTED-3381,rest@tenant.ghe.com");
+    std::fs::create_dir_all(&dir).unwrap();
+    let o = Command::new("/bin/sh")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", sb.path("home"))
+        .env("GH_PACED_REAL_GH", sb.path("gh"))
+        .env("GH_PACED_STATE_DIR", sb.path("state"))
+        .env("GH_PACED_CONFIG", sb.path("config.json"))
+        .env("FAKE_GH_LOG", sb.path("gh.log"))
+        .current_dir(&dir)
+        .args([
+            "-c",
+            "printf 'protocol=https\\nhost=github.com\\n\\n' | \"$@\"",
+            "sh",
+            BIN,
+            "--account",
+            "test",
+            "--",
+            "auth",
+            "git-credential",
+            "get",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    assert!(!audit.contains("PLANTED-3381"), "{audit}");
+    assert!(audit.contains("tenant.ghe.com"), "{audit}");
+
+    // Plain safe user names and ordinary query parameters keep running.
+    let sb = Sandbox::new("identity-held-ok", ROOMY);
+    for line in [
+        &["pr", "list", "--repo", "git@github.com:o/r.git"][..],
+        &["repo", "clone", "ssh://git@github.com/o/r.git"][..],
+        &["repo", "clone", "https://test@github.com/o/r"][..],
+        &["api", "repos/o/r/actions/caches?key=build-1&per_page=100"][..],
+        &["api", "search/issues?q=repo:o/r+is:open"][..],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+}
+
+/// Extra words, a bare dash and URL-shaped words outside the chosen families
+/// answer for themselves, while text, paths and ordinary names stay what
+/// they were.
+#[test]
+fn an_extra_or_url_shaped_word_doesnt_hide_a_target() {
+    let sb = Sandbox::new("identity-extra-refused", ROOMY);
+    write_gh_config(&sb, "aliases:\n  pv: pr view -\n  pv2: pr view\n");
+    let lines: &[&[&str]] = &[
+        &["pr", "view", "-", "https://tenant.ghe.com/o/r/pull/1"],
+        &["pv", "https://tenant.ghe.com/o/r/pull/1"],
+        &["pv2", "-", "tenant.ghe.com/o/r"],
+        &["repo", "clone", "-", "tenant.ghe.com/o/r"],
+        &["skill", "install", "-", "tenant.ghe.com/o/r"],
+        &["pr", "view", "1", "https://tenant.ghe.com/o/r/pull/1"],
+        &["issue", "view", "1", "tenant.ghe.com/o/r"],
+        &["repo", "view", "o/r", "tenant.ghe.com/o/r"],
+        &["gist", "view", "abc123", "https://tenant.ghe.com/o/r"],
+        &["repo", "clone", "o/r", "dir", "tenant.ghe.com/o/r"],
+        &["skill", "install", "o/r", "path", "tenant.ghe.com/o/r"],
+        &["config", "get", "", "oauth_token"],
+        &["config", "get", "editor", "oauth_token"],
+        &["config", "get", "-", "oauth_token"],
+        &["config", "set", "editor", "vim", "extra"],
+        &["run", "view", "https://tenant.ghe.com/o/r/actions/runs/1"],
+        &["run", "download", "tenant.ghe.com/o/r/actions/runs/1"],
+        &[
+            "release",
+            "view",
+            "https://tenant.ghe.com/o/r/releases/tag/v1",
+        ],
+        &["release", "download", "tenant.ghe.com/o/r"],
+        &[
+            "workflow",
+            "view",
+            "https://tenant.ghe.com/o/r/actions/workflows/ci.yml",
+        ],
+        &["codespace", "view", "https://tenant.ghe.com/codespaces/x"],
+        &["browse", "https://tenant.ghe.com/o/r"],
+        &["browse", "-c", "https://tenant.ghe.com/o/r"],
+        &[
+            "project",
+            "view",
+            "https://tenant.ghe.com/orgs/o/projects/1",
+        ],
+        &["project", "view", "tenant.ghe.com/orgs/o/projects/1"],
+        &["repo", "list", "--source", "https://tenant.ghe.com/o"],
+        &["issue", "edit", "1", "--parent", "tenant.ghe.com/o/r#1"],
+        &["issue", "edit", "1", "--parent", "intranet/o/r#1"],
+        &["pr", "view", "--url", "tenant.ghe.com/o/r", "1"],
+        &[
+            "attestation",
+            "verify",
+            "x",
+            "--signer-workflow",
+            "tenant.ghe.com/o/r/.GITHUB/workflows/x.yml@main",
+        ],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    let sb = Sandbox::new("identity-extra-ok", ROOMY);
+    for line in [
+        &["repo", "clone", "o/r", "example.com/o/r"][..],
+        &["skill", "preview", "o/r", "packages/agent-skills/x@v1.2.0"][..],
+        &["gist", "create", "-"][..],
+        &["config", "get", "git_protocol", "--host", "github.com"][..],
+        &["config", "set", "editor", "vim"][..],
+        &["search", "issues", "https://tenant.ghe.com/o/r"][..],
+        &["run", "view", "12345"][..],
+        &["release", "view", "v1.2.3"][..],
+        &["workflow", "view", "ci.yml"][..],
+        &["browse", "docs/readme.md"][..],
+        &["project", "view", "1"][..],
+        &["repo", "read-file", "https://tenant.ghe.com/x"][..],
+        &["variable", "set", "NAME", "https://tenant.ghe.com/o/r"][..],
+        &["issue", "edit", "1", "--parent", "o/r#1"][..],
+        &["pr", "view", "release-1.2/fix"][..],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+    // Named credentials in a search query reach gh, because a query is text,
+    // and reach no record in any spelling.
+    for query in [
+        "apikey=PLANTED-3381",
+        "pwd=PLANTED-3381",
+        "credential=PLANTED-3381",
+        "auth=PLANTED-3381",
+        "oauth=PLANTED-3381",
+        "session=PLANTED-3381",
+        "jwt=PLANTED-3381",
+        "Bearer: PLANTED-3381",
+        "Bearer=PLANTED-3381",
+        "token PLANTED-3381",
+        "token%3DPLANTED-3381",
+    ] {
+        let o = sb.run(&["search", "issues", query], &[]);
+        assert_eq!(o.status.code(), Some(0), "{query:?}: {}", stderr(&o));
+        assert_no_canary(&sb, &o, &["search", "issues", query], &[]);
+    }
+}
+
+/// One host rule for a direct call, and a non-UTF-8 identity that refuses
+/// rather than reading as unset.
+#[test]
+fn a_direct_call_follows_the_one_host_rule() {
+    use std::os::unix::ffi::OsStringExt;
+    // A team environment carrying only GH_TEAM_HOST.
+    let sb = Sandbox::new("identity-team-host", ROOMY);
+    let o = sb.run(&["pr", "view", "1"], &[("GH_TEAM_HOST", "tenant.ghe.com")]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let log = std::fs::read_to_string(sb.path("gh.log")).unwrap();
+    assert!(
+        log.contains("--hostname tenant.ghe.com --user test"),
+        "{log}"
+    );
+    // Spellings of the same host agree.
+    let sb = Sandbox::new("identity-team-agree", ROOMY);
+    let o = sb.run(
+        &["pr", "view", "1"],
+        &[
+            ("GH_HOST", "Tenant.GHE.com."),
+            ("GH_TEAM_HOST", "tenant.ghe.com:443"),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    // The flag settles it outright, and the children see only that host.
+    let sb = Sandbox::new("identity-team-flag", ROOMY);
+    let o = sb
+        .paced(
+            &["--account", "test", "--hostname", "ghe.example.invalid"],
+            &["pr", "view", "1"],
+        )
+        .env("GH_HOST", "github.com")
+        .env("GH_TEAM_HOST", "tenant.ghe.com")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+
+    let sb = Sandbox::new("identity-team-refused", ROOMY);
+    let o = sb.run(
+        &["pr", "view", "1"],
+        &[
+            ("GH_HOST", "github.com"),
+            ("GH_TEAM_HOST", "tenant.ghe.com"),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(78), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("different GitHub hosts"),
+        "{}",
+        stderr(&o)
+    );
+    for (name, value) in [
+        ("GH_HOST", "."),
+        ("GH_HOST", ":"),
+        ("GH_HOST", ":443"),
+        ("GH_HOST", ".:443"),
+        ("GH_HOST", "github.com.."),
+        ("GH_HOST", "github.com:443."),
+        ("GH_HOST", "github.com:443:443"),
+        ("GH_TEAM_HOST", "."),
+        ("GH_TEAM_HOST", "tenant:443."),
+    ] {
+        let o = sb.run(&["pr", "view", "1"], &[(name, value)]);
+        assert_eq!(
+            o.status.code(),
+            Some(64),
+            "{name}={value:?}: {}",
+            stderr(&o)
+        );
+    }
+    let o = sb.run(
+        &["pr", "view", "1"],
+        &[("GH_HOST", "."), ("GH_TEAM_HOST", "tenant.ghe.com")],
+    );
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    let o = sb.run(
+        &["pr", "view", "1"],
+        &[("GH_HOST", "tenant.ghe.com"), ("GH_TEAM_HOST", ".")],
+    );
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    // A non-UTF-8 identity is a refusal, a flag beside it included.
+    for name in [
+        "GH_HOST",
+        "GH_TEAM_HOST",
+        "GH_PACED_ACCOUNT",
+        "GH_PACED_REAL_GH",
+        "GH_PACED_CONFIG",
+        "GH_PACED_STATE_DIR",
+        "GH_PACED_ADMIN_ALLOW_FILE",
+        "GH_PACED_DEPTH",
+        "GH_PACED_INFLIGHT_CHAIN",
+    ] {
+        let mut value = b"acct-".to_vec();
+        value.push(0xff);
+        let o = sb
+            .cmd(&["pr", "view", "1"])
+            .env(name, std::ffi::OsString::from_vec(value))
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(78), "{name}: {}", stderr(&o));
+        assert!(stderr(&o).contains("isn't UTF-8"), "{name}: {}", stderr(&o));
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+}
+
+/// Every spawn drops the per-call certificate, debug and program variables
+/// and sees the settled identity, while standing configuration and the SSH
+/// agent stay. The recorder is this test's own fake, so every route's
+/// environment stands in one log.
+#[test]
+fn every_spawn_drops_per_call_variables_and_sees_the_settled_identity() {
+    let sb = Sandbox::new("identity-child-env", ROOMY);
+    let recorder = r#"#!/bin/bash
+log="${FAKE_GH_LOG:?}"
+vars="GH_PACED_ACCOUNT GH_HOST GH_TEAM_HOST SSL_CERT_FILE SSL_CERT_DIR OPENSSL_CONF SSLKEYLOGFILE CURL_CA_BUNDLE GNUTLS_PIN X509_CERT_FILE GODEBUG REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS GIT_SSL_CAINFO GH_DEBUG GH_BROWSER BROWSER GH_PAGER PAGER LESSOPEN LESSCLOSE SSH_ASKPASS GH_CONFIG_DIR SSH_AUTH_SOCK GH_NO_UPDATE_NOTIFIER GH_NO_EXTENSION_UPDATE_NOTIFIER HTTPS_PROXY"
+line="call $*"
+for v in $vars; do line="$line $v=${!v-<unset>}"; done
+echo "$line" >> "$log"
+if [ "$1 $2 $3" = "auth token --no-refresh" ]; then echo stored-token-test; exit 0; fi
+if [ "$1 $2" = "api rate_limit" ]; then
+  r=$(( $(date +%s) + 3000 ))
+  printf '{"resources":{"core":{"limit":5000,"used":10,"remaining":4990,"reset":%s},"graphql":{"limit":5000,"used":0,"remaining":5000,"reset":%s},"search":{"limit":30,"used":0,"remaining":30,"reset":%s}}}\n' "$r" "$r" "$r"
+  exit 0
+fi
+exit 0
+"#;
+    std::fs::write(sb.path("gh"), recorder).unwrap();
+    std::fs::set_permissions(sb.path("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(sb.path("ghcfg")).unwrap();
+    std::fs::write(sb.path("ghcfg/config.yml"), "aliases:\n  pv: pr view\n").unwrap();
+    let cfg = sb.path("ghcfg").display().to_string();
+    let dropped = [
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "OPENSSL_CONF",
+        "SSLKEYLOGFILE",
+        "CURL_CA_BUNDLE",
+        "GNUTLS_PIN",
+        "X509_CERT_FILE",
+        "GODEBUG",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "GIT_SSL_CAINFO",
+        "GH_DEBUG",
+        "GH_BROWSER",
+        "BROWSER",
+        "GH_PAGER",
+        "PAGER",
+        "LESSOPEN",
+        "LESSCLOSE",
+        "SSH_ASKPASS",
+    ];
+    let hostile = |mut cmd: Command| {
+        for name in dropped {
+            cmd.env(name, "/evil/PLANTED-3381");
+        }
+        cmd.env("GH_PACED_ACCOUNT", "other")
+            .env("GH_HOST", "github.com")
+            .env("GH_TEAM_HOST", "tenant.ghe.com")
+            .env("GH_CONFIG_DIR", &cfg)
+            .env("SSH_AUTH_SOCK", "/scratch/agent.sock")
+            .env("HTTPS_PROXY", "http://proxy.invalid:8080")
+            .env("GH_NO_UPDATE_NOTIFIER", "")
+            .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "  ");
+        cmd
+    };
+    // The proof, the refresh and a paced clone, then a local call and an
+    // alias from the config GH_CONFIG_DIR chooses.
+    let o = hostile(sb.paced(
+        &["--account", "test", "--hostname", "ghe.example.invalid"],
+        &["repo", "clone", "o/r"],
+    ))
+    .output()
+    .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = hostile(sb.paced(
+        &["--account", "test", "--hostname", "ghe.example.invalid"],
+        &["config", "get", "editor"],
+    ))
+    .output()
+    .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = hostile(sb.paced(
+        &["--account", "test", "--hostname", "ghe.example.invalid"],
+        &["pv", "1"],
+    ))
+    .output()
+    .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    // A credential call, with git's request on stdin.
+    let mut child = hostile(sb.paced(
+        &["--account", "test", "--hostname", "ghe.example.invalid"],
+        &["auth", "git-credential", "get"],
+    ))
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"protocol=https\nhost=ghe.example.invalid\n\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+
+    let log = std::fs::read_to_string(sb.path("gh.log")).unwrap();
+    let calls: Vec<&str> = log.lines().collect();
+    assert!(
+        calls.iter().any(|l| l.contains("auth token --no-refresh")),
+        "{log}"
+    );
+    assert!(calls.iter().any(|l| l.contains("api rate_limit")), "{log}");
+    assert!(calls.iter().any(|l| l.contains("repo clone")), "{log}");
+    assert!(calls.iter().any(|l| l.contains("config get")), "{log}");
+    assert!(calls.iter().any(|l| l.contains("git-credential")), "{log}");
+    for line in &calls {
+        for name in dropped {
+            assert!(
+                line.contains(&format!("{name}=<unset>")),
+                "{name} in {line}"
+            );
+        }
+        for settled in [
+            "GH_PACED_ACCOUNT=test",
+            "GH_HOST=ghe.example.invalid",
+            "GH_TEAM_HOST=ghe.example.invalid",
+            "SSH_AUTH_SOCK=/scratch/agent.sock",
+            "GH_NO_UPDATE_NOTIFIER=1",
+            "GH_NO_EXTENSION_UPDATE_NOTIFIER=1",
+            "HTTPS_PROXY=http://proxy.invalid:8080",
+        ] {
+            assert!(line.contains(settled), "{settled} in {line}");
+        }
+        assert!(line.contains(&format!("GH_CONFIG_DIR={cfg}")), "{line}");
+        assert!(!line.contains("PLANTED-3381"), "{line}");
+    }
 }

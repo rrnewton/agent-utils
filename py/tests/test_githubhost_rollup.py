@@ -15,8 +15,23 @@ from collections.abc import Callable, Mapping, Sequence
 import pytest
 
 from pr_landing_planner import githubhost
+from pr_landing_planner.gh_resolve import GhCommand
 from pr_landing_planner.githubhost import GitHubHost, HostCommandError
 from pr_landing_planner.landing_context import review_evidence_digest
+
+@pytest.fixture(autouse=True)
+def _fake_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake the resolver as well as ``_run``: ambient identity can't reach these tests.
+
+    ``GitHubHost`` resolves gh lazily through the real ``resolve_gh()``, so a
+    synthetic ``GH_PACED_ACCOUNT`` on a machine without gh-paced built used
+    to fail most of this file with the plain-gh refusal. A fixed fake prefix
+    makes the file hermetic by construction, whatever the farm exports.
+    """
+    monkeypatch.setattr(
+        githubhost, "resolve_gh", lambda: GhCommand(["gh-fake"])
+    )
+
 
 _FakeRun = Callable[
     [Sequence[str], "str | None", tuple[int, ...], "Mapping[str, str] | None"],
@@ -573,3 +588,14 @@ def test_production_snapshot_rejects_missing_authority_fields() -> None:
     )
     assert snapshot.events[0].author == ""
     assert review_evidence_digest(snapshot)
+
+def test_ambient_identity_cannot_reach_the_rollup_tests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The resolver fake above, not a scrubbed environment, is what keeps a
+    # configured account (with no gh-paced anywhere) out of this file.
+    monkeypatch.setenv("GH_PACED_ACCOUNT", "synthetic-account")
+    monkeypatch.setenv("GH_HOST", "tenant.example.invalid")
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(githubhost, "_run", _fake_run_factory())
+    assert [p.number for p in GitHubHost().list_open_prs("owner/repo", "main")] == [1, 2]

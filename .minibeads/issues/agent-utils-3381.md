@@ -245,9 +245,10 @@ answers for a tool installed alone, on a route the guide calls neither paced
 nor identity-proved. The tests spawn recorder fakes rather than asserting argv,
 the Python and Rust case tables match on purpose, and they show the resolver
 never calls gh to discover anybody.
-Everything that doesn't resolve is inventoried in the guide now, grouped by
-whether a `PATH` wrapper can reach it, and Wrkviz's guide and the planner's
-help, template and fragments no longer describe the old resolver. Rust
+What doesn't resolve is inventoried in the guide, grouped by whether a `PATH`
+wrapper can reach it — it wasn't whole at this point, and the delta round below
+adds the classes it missed — and Wrkviz's guide and the planner's help, template
+and fragments no longer describe the old resolver. Rust
 dagrun's artifacts, the Rust planner's default, Python local-ci-hub's remote
 provider and the minibeads submodule run `gh` from `PATH`, and local-ci-hub
 writes, since the same helper dispatches workflows. Minibeads' `--token`
@@ -331,6 +332,92 @@ a caller tag inside its charset is recorded as spelled, a direct call's
 `GH_PATH` caveat stands beside direct use, and a shell alias's flags moving
 after its name makes five exceptions to passing a line through exactly.
 
+A delta review of that tree, hermetic throughout with recorder fakes and no
+real gh in any form, found the core proof holding and the classes around it
+still open, which is the round this change finishes. One percent-encoded letter
+took an admin endpoint out of the admin check, because the normaliser decoded
+separators and not letters; the body scan's arity copies contradicted the target
+parser's, so `secret set S -u -b <secret>` put the secret in the audit in full;
+a same-host target could carry another credential in its userinfo or query,
+while a password holding a comma leaked through a redactor that split first;
+`SSL_CERT_FILE` reached every spawn beside the caller's proxy; `GH_HOST=.` alone
+sent a configured wrapper route to github.com, and gh-paced itself didn't read
+`$GH_TEAM_HOST` at all; Rust dropped a non-UTF-8 identity and both resolvers
+could still execute `./gh`; extra and dash positionals leaned on gh rejecting
+them; and an Enterprise search and the newer discussion and skill commands
+missed their costs, while one allowlist entry for `branches/Main/protection`
+admitted three branches. None of that needs real gh to be a defect, since the
+bargain throughout is that the wrapper won't lean on an unconfirmed gh or
+front-end habit.
+
+The shape of the fix is one reader per question rather than a longer spelling
+list. Percent decoding covers the unreserved set, the separators and the percent
+itself, repeated until nothing changes, and one canonical form — dot and matrix
+segments gone, an Enterprise prefix dropped, a structural word read where it
+belongs whatever case or suffix it carries, data left exact — serves the admin
+check, the allowlist, search, GraphQL and the free rate limit, with several
+allowlist entries for one path each getting their turn. One arity source answers
+the body scan and the target parser. A target carrying a credential of its own
+refuses whatever host it names, `git@`, the configured account and a bare
+`x-access-token` excepted, and named credentials answer by their components
+rather than by a spelling list. The certificate and TLS variables go by stack
+for every spawn, the drainer included, beside `GH_DEBUG` and the browser and
+pager programs. Extra, empty and dash positionals answer in both readings — a judgment of the
+word rather than an arity refusal, so a benign `pr view 1 2` still goes to gh —
+a clone's directory and a skill path keeping their exemptions, `config` takes no
+word past its key and a set's value, and a URL-shaped word answers on a modelled
+command whose positionals aren't text. Discussion, skill, autolink, deploy-key
+and bare codespace-ports reads carry their own `-L` costs. An invalid host
+refuses wherever it's read and gh-paced reads both host variables, with the
+settled identity rewritten into every child; the resolvers read a whole script,
+count a hardlink as the file it is, refuse a non-UTF-8 identity and no candidate
+at all, and agree across editions on trimming, override splitting, script lines
+and executability, while `gh-team` and the printed wrappers want absolute paths
+and pin `GH_PATH` from `BASH_SOURCE`. The test evidence got the same treatment:
+the rollup tests fake the resolver as well as `_run`, conformance pins a
+nonexistent fake so it's fake-only by construction, and the descendant and
+replay timing assertions measure the outcome rather than a hot machine, with no
+`setsid` sleeper left behind.
+
+`GH_CONFIG_DIR` deliberately stays, and that's a decision rather than an
+oversight. It chooses gh's configuration, aliases included, for one call, but
+gh-paced reads that same configuration to resolve the call, so dropping it from
+the child alone would judge one config and run another; ignoring it everywhere
+was the other coherent choice, and the guides name it as a limit instead.
+`SSH_AUTH_SOCK` stays beside it, because dropping it breaks SSH clones outright.
+
+The documentation corrections came with it, because several claims were simply
+wrong. The inventory wasn't whole: GitHub Actions writes with its own workflow
+token (the nightly notifier's `issues: write` issue and comments, artifact
+uploads, the Pages deploy, checked in `.github/workflows/`) and configurable
+commands — the planner's `bash -c` priority command, the merge queue's
+`land.command`, wrkviz's explicit transport — needed a class of their own. The
+design note still said a readable wrapper script was enough where the v1 marker
+is the contract, `AGENTS.md` said `gh-team` proves everything that reaches it
+although local calls need no login, and dagrun's guide never mentioned the
+account its Python artifacts backend needs. The 0.3.0 history now says its
+family table stripped the port gh judges first, so the token didn't always go in
+the variable the host uses. The changelogs name the Python resolver's return-type
+break, `list[str]` to `GhCommand` in dagrun, the planner and wrkviz, and "nothing
+about the exit statuses moved" is gone, since lines that ran now refuse at 64, 65,
+75 or 78 depending on the refusal. Minibeads is an empty gitlink in an archive, so
+its calls and its `--token` claim can't be verified from an archived tree; the
+reading here comes from the pinned submodule in a full checkout, and the guides
+say so where they make the claim.
+
+This round takes its own breaking minor rather than riding the previous
+commit's, because `scripts/check_tool_versions.py` enforces a bump per commit
+and the refusals above break callers 0.4.0 let through: gh-paced 0.5.0,
+wrkviz 0.4.0, dagrun 0.27.0 and the planner 0.4.0, with every copy moved —
+manifests, `__init__` versions, `Cargo.lock`, the planner's test pins and the
+dependency snippets in the fragments and their rendered guides. Each tool's
+changelog and the root one get a new entry for this round alone. The previous
+entries keep only the corrections of claims that were already false when they
+were written — the 0.3.0 family table, the resolver's return-type break they
+hadn't named, and an exit-status claim the refusals of that commit alone
+disproved — since an entry that quietly absorbs a later round stops being
+history.
+
 The limits are named rather than smoothed over. The proof shows which stored
 credential gh receives; it can't show GitHub still accepts it, and a revoked
 login fails on the paced call itself, and the login has to be non-expiring
@@ -348,8 +435,11 @@ real gh. A flag a newer gh adds to a modelled command is unusable until the
 tables name it, a name the tables already have and gh reuses with the opposite
 arity stays a limit beside the scoped `--template` and `--source` gaining a
 repository meaning on a third command, and the wrapper marker declares a
-contract rather than proving one. Configuration already standing isn't
-checked — `HOME` and `XDG_CONFIG_HOME` choose it, `url...insteadOf` and
+contract rather than proving one. An SSH clone authenticates through a key
+rather than the proved token, since `SSH_AUTH_SOCK` stays and ssh owns its keys
+and config, so the account it runs as is whichever account the key belongs to.
+Configuration already standing isn't checked — `HOME`, `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME` and per-call `GH_CONFIG_DIR` choose it, `url...insteadOf` and
 `api_host` included, with `PATH` and the proxies beside them — a same-host
 target spelled with a port in a positional, a repository value or a
 `--hostname` outside `api` and `attestation` reaches for the placeholder and
@@ -359,19 +449,25 @@ traces don't trace, `codespace ports -c name forward` refuses where the
 child-first spelling runs, and shell completion doesn't run through the pacer
 at all.
 
-Light verification only, with the farm owed. This round ran the whole
-gh-paced suite in the hermetic fake home — 179 library tests, 109 cli, 9
-conformance, 7 gh-team and 32 replay, all passing — beside wrkviz's 38
-library tests and the Python resolver's 55, copies included, with clippy at
-`-D warnings`, `cargo fmt --check` and the embedded-guides check clean. No
-test here makes a GitHub call and no real gh ran in this round: the wrapper
-runs in front of a fake gh, and the checking behind the earlier findings used
-gh's own help and a fake credential store behind a local proxy that answered
-502, which is how the spellings above were settled. How real gh treats an
-extra api positional, an empty positional, a backslash authority, an unknown
-scheme or `--is-alphanumeric` therefore stays unconfirmed, and the wrapper
-judges or admits each one in the direction that doesn't lean on gh rejecting
-it.
+Light verification only, with the farm owed. This round's final focused run,
+in an `env -i` wrapper whose PATH held no gh at all, passed the whole gh-paced
+suite — 190 library tests, 113 cli, 9 conformance, 9 gh-team and 32 replay —
+beside wrkviz's 45 library tests, the Rust planner's 67 and 192 Python tests
+across the resolver and its copies, the rollup, the timeline, sync and the
+planner CLI, those last under a deliberately hostile ambient
+`GH_PACED_ACCOUNT`. Clippy with `-D warnings`, `cargo fmt --check`, the
+embedded-guides check and `bash -n gh-team` were clean, and the three resolver
+copies match the canonical file exactly. The farm and a full validate still
+haven't run, and the host wasn't hot, so this says nothing about behaviour
+above 75% CPU. No test here makes a GitHub call and no real gh ran in the delta review or in
+this round: the wrapper runs in front of a fake gh, and the checking behind the
+earlier findings used gh's own help and a fake credential store behind a local
+proxy that answered 502, which is how the spellings above were settled. How real
+gh treats an extra api positional, an empty or dash positional, a backslash
+authority, an unknown scheme, `--is-alphanumeric`, userinfo it might retain, or
+a front end a percent-encoded, upper-case or suffixed endpoint therefore stays
+unconfirmed, and the wrapper judges or admits each one in the direction that
+doesn't lean on gh rejecting it.
 
 ## Terms
 

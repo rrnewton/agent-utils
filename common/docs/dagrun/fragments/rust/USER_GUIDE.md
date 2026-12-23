@@ -9,7 +9,7 @@ use, declare the dependency; the crate and its import name are the same word:
 
 ```toml
 [dependencies]
-dagrun = "0.26"
+dagrun = "0.27"
 ```
 
 ```rust
@@ -42,3 +42,13 @@ The low-level `allocate_widths(...)` helper returns
 `Result<HashMap<_, _>, InfeasibleAllocationError>`; 0.15 makes an over-budget
 self-managed fixed command an explicit error rather than an executable-looking
 width map.
+
+A `github-artifacts:<name>[#<owner/repo>]` profile backend runs `gh` from
+`PATH` to list and download artifacts, because this edition doesn't resolve a
+GitHub command of its own. A declared wrapper such as `gh-team` first on `PATH`
+is therefore what covers it, and that wrapper needs `$GH_PACED_ACCOUNT` set to
+the login it should prove, with `$GH_HOST` and `$GH_TEAM_HOST` naming the host
+under one rule; an invalid or disagreeing host refuses there. A plain `gh`
+first on `PATH` instead runs unpaced as whichever login gh holds active. The
+`git:` backend is networked git rather than a GitHub command, so it
+authenticates however git's configuration says.

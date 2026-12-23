@@ -269,6 +269,9 @@ evidence or the repository host also reports a base conflict.
 Priority defaults to deterministic size and age ordering. `--priority-source
 labels` reads a numeric label matching `--priority-label-pattern`; a configured
 `--priority-source command` with `--priority-cmd` can supply an integer priority.
+The command runs through `bash -c`, once per pull request behind any network
+wrapper, so a `gh` or an HTTP call inside it is whatever its author wrote and
+doesn't go through the resolved, identity-proved command above.
 The command is required and must print exactly one signed 64-bit ASCII integer;
 malformed priority configuration or output stops planning. Ties remain deterministic.
 

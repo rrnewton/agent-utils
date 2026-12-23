@@ -51,7 +51,17 @@ impl Team {
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut command = Command::new(self.dir.join("bin/gh"));
+        self.run_program(&self.dir.join("bin/gh"), args, env, None)
+    }
+
+    fn run_program(
+        &self,
+        program: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        cwd: Option<&Path>,
+    ) -> Output {
+        let mut command = Command::new(program);
         command
             .env_clear()
             .env(
@@ -68,6 +78,9 @@ impl Team {
             .stdin(Stdio::null());
         for (key, value) in env {
             command.env(key, value);
+        }
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
         }
         command.output().unwrap()
     }
@@ -286,9 +299,8 @@ fn conflicting_hosts_refuse_at_78_with_nothing_run() {
     );
     assert_eq!(team.log(), "");
     // The resolvers' hostile hosts, here too: direct callers meet this
-    // wrapper first, so its conflict error can't be the one that echoes
-    // userinfo or a port spelled with thousands of digits. A huge port
-    // alone doesn't crash the shell either; gh-paced refuses the host.
+    // wrapper first, so its invalid-host error can't be the one that
+    // echoes userinfo or a port spelled with thousands of digits.
     let huge = format!("tenant.ghe.com:{}", "9".repeat(5000));
     for hostile in [
         "user:PLANTED9X7@tenant.ghe.com",
@@ -314,7 +326,7 @@ fn conflicting_hosts_refuse_at_78_with_nothing_run() {
             stderr(&output)
         );
         assert!(
-            stderr(&output).contains("<invalid host> and other.ghe.com"),
+            stderr(&output).contains("GH_HOST=<invalid host> isn't a hostname"),
             "{}",
             stderr(&output)
         );
@@ -326,4 +338,184 @@ fn conflicting_hosts_refuse_at_78_with_nothing_run() {
     assert_eq!(blank.status.code(), Some(78));
     assert!(stderr(&blank).contains("GH_PACED_ACCOUNT is not set"));
     assert_eq!(team.log(), "");
+}
+
+#[test]
+fn an_invalid_host_refuses_in_both_orders_and_under_any_locale() {
+    // Identical to the resolvers' table. `GH_HOST=.` used to become an
+    // empty host this script supplied github.com for, it ran on the
+    // tenant in one order while refusing in the other, and
+    // `github.com:443:443` normalized into a spelling gh-paced accepts.
+    let team = Team::new("invalid");
+    let long_label = format!("{}.com", "a".repeat(64));
+    for invalid in [
+        ".",
+        ":",
+        ".:",
+        ":443",
+        ".:443",
+        "github.com:443:443",
+        "tenant:443.",
+        "github.com..",
+        "github.com::",
+        "github.com:443.",
+        "-tenant.ghe.com",
+        "tenant-.ghe.com",
+        "tenant..ghe.com",
+        "tenant.ghe.com:0",
+        "tenant.ghe.com:65536",
+        "user:PLANTED9X7@tenant.ghe.com",
+        "https://tenant.ghe.com",
+        "tenant.ghe.com/repos",
+        "\u{a0}tenant.ghe.com",
+        "tenant.ghe.com\u{a0}",
+        "\u{1c}tenant.ghe.com",
+        "tenant.ghe.com\u{1c}",
+        "te nant.ghe.com",
+        &long_label,
+    ] {
+        for (variable, env) in [
+            ("GH_HOST", vec![("GH_HOST", invalid)]),
+            ("GH_TEAM_HOST", vec![("GH_TEAM_HOST", invalid)]),
+        ] {
+            let mut env = env;
+            // A locale is part of the case: bash's [:space:], case folding
+            // and [a-z] all follow it unless the script pins ASCII.
+            env.push(("GH_PACED_ACCOUNT", "team-account"));
+            env.push(("LC_ALL", "en_US.utf8"));
+            let output = team.run(&["pr", "view", "5"], &env);
+            assert_eq!(
+                output.status.code(),
+                Some(78),
+                "{invalid:?}: {}",
+                stderr(&output)
+            );
+            assert!(
+                stderr(&output).contains(&format!("{variable}=<invalid host> isn't a hostname")),
+                "{invalid:?}: {}",
+                stderr(&output)
+            );
+            assert!(!stderr(&output).contains("PLANTED9X7"));
+        }
+    }
+    for env in [
+        vec![("GH_HOST", "."), ("GH_TEAM_HOST", "tenant.ghe.com")],
+        vec![("GH_HOST", "tenant.ghe.com"), ("GH_TEAM_HOST", ".")],
+        vec![("GH_HOST", "TÉNANT.ghe.com")],
+    ] {
+        let mut env = env;
+        env.push(("GH_PACED_ACCOUNT", "team-account"));
+        env.push(("LC_ALL", "en_US.utf8"));
+        let output = team.run(&["pr", "view", "5"], &env);
+        assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
+    }
+    assert_eq!(team.log(), "");
+    // And an ordinary host still folds ASCII case under that locale.
+    let output = team.run(
+        &["pr", "view", "5"],
+        &[
+            ("GH_PACED_ACCOUNT", "team-account"),
+            ("GH_HOST", "GitHub.COM.:0443"),
+            ("LC_ALL", "en_US.utf8"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(team.log().contains("host=github.com team=github.com"));
+}
+
+#[test]
+fn judged_is_executed_for_programs_hardlinks_and_gh_path() {
+    let team = Team::new("judged");
+    let account = ("GH_PACED_ACCOUNT", "team-account");
+    // GH_PACED=gh-paced passed -x on the working directory's file and then
+    // exec searched PATH and ran a different one, so a relative program
+    // name refuses for both programs.
+    let work = team.dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for name in ["gh-paced", "gh"] {
+        let fake = work.join(name);
+        std::fs::write(&fake, "#!/bin/sh\necho cwd-ran >> \"${FAKE_GH_LOG:?}\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (variable, value) in [
+        ("GH_PACED", "gh-paced"),
+        ("GH_PACED", "./gh-paced"),
+        ("GH_PACED_REAL_GH", "gh"),
+        ("GH_PACED_REAL_GH", "real/gh"),
+    ] {
+        let output = team.run_program(
+            &team.dir.join("bin/gh"),
+            &["pr", "list"],
+            &[account, (variable, value)],
+            Some(&work),
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(78),
+            "{variable}={value}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("must be an absolute path"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    // A hardlink to the wrapper is the wrapper, in either seat. The copy
+    // stands in for the shipped script, since a hardlink can't cross from
+    // the checkout's device into the test's.
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("gh-team");
+    let copied = team.dir.join("gh-team-copy");
+    std::fs::copy(&wrapper, &copied).unwrap();
+    std::fs::set_permissions(&copied, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let linked = team.dir.join("linked");
+    std::fs::hard_link(&copied, &linked).unwrap();
+    for variable in ["GH_PACED_REAL_GH", "GH_PACED"] {
+        let output = team.run_program(
+            &copied,
+            &["pr", "list"],
+            &[account, (variable, linked.to_str().unwrap())],
+            None,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(78),
+            "{variable}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("refusing to recurse"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    // A missing readlink fails closed instead of pinning GH_PATH to "".
+    let tools = team.dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    symlink("/bin/bash", tools.join("bash")).unwrap();
+    let output = team.run(
+        &["pr", "list"],
+        &[account, ("PATH", tools.to_str().unwrap())],
+    );
+    assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
+    assert!(stderr(&output).contains("readlink"), "{}", stderr(&output));
+    assert_eq!(team.log(), "", "something ran in a refusing case");
+
+    // `bash gh` through PATH leaves $0 as the bare name, so GH_PATH comes
+    // from BASH_SOURCE and names the wrapper, not $PWD/gh.
+    let empty = team.dir.join("empty-cwd");
+    std::fs::create_dir_all(&empty).unwrap();
+    let output = team.run_program(
+        Path::new("/bin/bash"),
+        &["gh", "pr", "view", "5"],
+        &[account],
+        Some(&empty),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        team.log()
+            .contains(&format!("gh_path={}", wrapper.display())),
+        "{}",
+        team.log()
+    );
 }

@@ -57,24 +57,33 @@ configured account to a plain `gh`, because it accepts `gh` only when the
 first one in a nonempty `PATH` entry declares the `# gh-paced-wrapper/v1`
 contract, and it hands the configured account and host to that child in its
 environment under one rule for `GH_HOST` and `GH_TEAM_HOST`, which `gh-team`
-follows for direct callers too. `gh-team` proves and paces everything that
-reaches it, extensions calling back through `GH_PATH` included where gh
-honours a pre-set value. A tool an agent invokes can still get there another
-way, though. Rust dagrun's artifacts, the Rust planner's default, Python
-local-ci-hub's remote provider (which dispatches workflows, so it writes) and
-the minibeads submodule run `gh` from `PATH`, so the wrapper covers them only
-where a host actually put it first — and minibeads' `--token` loses its
-meaning there, since the wrapper drops it and a bot-attributed call goes out
-as the configured account. The Python planner's `--gh-cmd` bypasses the
+follows for direct callers too, as gh-paced itself now does. `gh-team` proves
+and paces every non-local call that reaches it, extensions calling back through
+`GH_PATH` included where gh honours a pre-set value; local calls need no login,
+so `--version` and help still answer on a machine where nothing is signed in,
+with the caller's token variables dropped all the same. A tool an agent invokes
+can still get there another way, though. Rust dagrun's artifacts, the Rust
+planner's default, Python local-ci-hub's remote provider (which dispatches
+workflows, so it writes) and the minibeads submodule run `gh` from `PATH`, so
+the wrapper covers them only where a host actually put it first — and
+minibeads' `--token` loses its meaning there, since the wrapper drops it and a
+bot-attributed call goes out as the configured account, a reading that comes
+from the pinned submodule and can't be checked from an archive where
+`ext/minibeads` is an empty gitlink. The Python planner's `--gh-cmd` bypasses the
 resolver completely. Networked git is a class of its own: the merge queue
 lands by pushing beside its fetches and `ls-remote` reads, and anything that
 fetches, pushes, clones or runs `ls-remote` authenticates however git's
 configuration says, so a wrapper reaches it only when the credential helper
-happens to be the wrapper. The merge queue and wrkslots' credential helper
-prefer `FLEET_REAL_GH`, the real CLI by design, and vibe-talk makes its own
-bearer-authenticated HTTP requests for documents and pull-request names, with
-one token file, per-owner token files or a token command, so no arrangement
-of `PATH` covers those; the gh-paced user guide has the whole inventory. Closing them is host
+happens to be the wrapper, and an SSH clone authenticates through a key rather
+than the proved token. Configurable commands are another class — the planner's
+`bash -c` priority command, the merge queue's `land.command`, wrkviz's explicit
+transport — and GitHub Actions writes with its own workflow token, the nightly
+notifier's issues, artifact uploads and the Pages deploy included. The merge
+queue and wrkslots' credential helper prefer `FLEET_REAL_GH`, the real CLI by
+design, and vibe-talk makes its own bearer-authenticated HTTP requests for
+documents and pull-request names, with one token file, per-owner token files or
+a token command, so no arrangement of `PATH` covers those; the gh-paced user
+guide has the inventory. Closing them is host
 work, not something an agent improvises mid-task: configure the merge queue
 with an explicit wrapper command, decide what wrkslots should use instead of
 that variable, and leave vibe-talk's token source to its owners. Until a host

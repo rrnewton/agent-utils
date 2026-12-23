@@ -18,15 +18,18 @@ resolver chooses; `gh` itself doesn't have to be on `PATH`, since gh-paced can
 wrap `/usr/bin/gh`. An explicit `$AGENT_UTILS_GH` wins outright. Otherwise
 gh-paced built in the checkout or installed in a nonempty `PATH` entry proves
 the account configured in `$GH_PACED_ACCOUNT`, under one rule for `$GH_HOST`
-and `$GH_TEAM_HOST` — each normalized, a disagreement refusing, neither
-meaning github.com — and with an account configured but no gh-paced anywhere,
-`gh` answers only when the first one in a nonempty entry declares the
-`# gh-paced-wrapper/v1` contract. A plain `gh` refuses there rather than
-quietly running as whichever login is active, while without an account it
-still answers, neither paced nor identity-proved. `--gh-cmd` bypasses all of
-that, and the flag table says so. The gh sites share one helper that owns the
-prefix, the network wrapper and the identity environment, so the git fetch
-keeps this process's ambient environment instead of inheriting gh's pairs.
+and `$GH_TEAM_HOST` — each validated and normalized, an invalid host such as
+`.` or a disagreement refusing, neither meaning github.com — and with an
+account configured but no gh-paced anywhere, `gh` answers only when the first
+one in a nonempty entry declares the `# gh-paced-wrapper/v1` contract. A plain
+`gh` refuses there rather than quietly running as whichever login is active,
+while without an account it still answers, neither paced nor identity-proved.
+`--gh-cmd` bypasses all of that, and the flag table says so. The gh sites share
+one helper that owns the prefix, the network wrapper and the identity
+environment, so the git fetch doesn't inherit gh's merged pairs; it keeps this
+process's ambient environment without the four token variables, which leaves the
+account and host variables as spelled and lets a credential helper still reach
+a wrapper.
 
 ```python
 from pr_landing_planner import FakeHost, assemble_result, collect_graph, render_json
@@ -304,6 +307,9 @@ evidence or the repository host also reports a base conflict.
 Priority defaults to deterministic size and age ordering. `--priority-source
 labels` reads a numeric label matching `--priority-label-pattern`; a configured
 `--priority-source command` with `--priority-cmd` can supply an integer priority.
+The command runs through `bash -c`, once per pull request behind any network
+wrapper, so a `gh` or an HTTP call inside it is whatever its author wrote and
+doesn't go through the resolved, identity-proved command above.
 The command is required and must print exactly one signed 64-bit ASCII integer;
 malformed priority configuration or output stops planning. Ties remain deterministic.
 

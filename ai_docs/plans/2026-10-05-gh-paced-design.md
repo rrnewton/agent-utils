@@ -86,9 +86,27 @@ those refuse or get read the way gh reads them now, local calls drop the
 caller's tokens, and `gh-team` pins `GH_PATH` to itself where a direct caller
 has to set it. It also found the resolver handing back a plain `gh` for a
 configured account when gh-paced was missing, which now refuses unless the
-first `gh` on `PATH` is a readable wrapper script, and a plain-`gh` inventory
-that missed the `$FLEET_REAL_GH` callers and vibe-talk's own HTTP client. The
-fixes were checked against the
+first `gh` in a nonempty `PATH` entry declares the `# gh-paced-wrapper/v1`
+contract — a shell shebang, that exact marker, gh-paced named in code and an
+exec line handing over the account and host, which a readable script on its own
+never was, since a comment naming gh-paced satisfied that check — and a
+plain-`gh` inventory that missed the `$FLEET_REAL_GH` callers and vibe-talk's
+own HTTP client, later widened again to networked git as a class, configurable
+commands and GitHub Actions' own workflow token. Later cold reviews kept finding
+the neighbouring reader rather than the proved spelling, and the current shape
+is one reader per question: one arity source for the body scan and the target
+parser, one endpoint normaliser and canonical form for the classifier, the
+admin check, the allowlist and every record (percent escapes for letters
+included, an Enterprise prefix and a structural word's case or suffix read
+where the word belongs, data left exact), one repository and authority parser
+that also refuses a same-host target carrying another credential, and one host
+rule across both resolvers, `gh-team`, the printed wrappers and gh-paced itself,
+where an invalid host refuses before normalization can launder it into
+github.com. Extra, empty and dash positionals answer in both readings instead of
+leaning on gh rejecting them, the newer discussion and skill reads carry their
+own `-L` costs, and no per-call variable chooses a certificate authority, logs
+headers or names the program that shows output, while `GH_CONFIG_DIR` and
+`SSH_AUTH_SOCK` stay as named limits. The fixes were checked against the
 installed gh with a fake store and a local proxy rather than against a fake
 gh alone. An omission can still cost identity protection for a command's own
 URL, which the guide now says plainly; a WRITE charge doesn't cover it. Identity is never discovered
@@ -111,8 +129,8 @@ network:
 | Class | Examples | Cost |
 | --- | --- | --- |
 | LOCAL | `--help` after a known gh command, `version`, `completion`, gh's own `config` and `alias` subcommands, `auth git-credential store/erase` | not paced, not audited |
-| READ | `pr view`, `issue list`, `run view`, `api` GET, GraphQL `query`, `status` | 1; `--paginate` 10; `--limit N` ceil(N/100); `status` 10 |
-| SEARCH | `search ...`, `api search/...`, `extension search` | 1 |
+| READ | `pr view`, `issue list`, `run view`, `discussion list/view`, `repo read-file/read-dir`, `skill list/preview`, `api` GET, GraphQL `query`, `status` | 1; `--paginate` 10; `--limit N` ceil(N/100); `status` 10 |
+| SEARCH | `search ...`, `api search/...` (an Enterprise `api/v3/` prefix included), `extension search`, `skill search` | 1; `--limit N` ceil(N/100) |
 | WRITE | `pr create`, `issue comment`, `api -X POST`, GraphQL `mutation`, anything unknown (even with `--help`), an unknown word beneath a group, `extension exec`, `copilot` | 1; `--paginate` 10 |
 | GIT_CREDENTIAL | `auth git-credential get` | 1 |
 

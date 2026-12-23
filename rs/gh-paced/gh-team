@@ -9,18 +9,21 @@
 # by everything that calls it.
 #
 #   GH_PACED_ACCOUNT   required: the stored gh account to act as (set it in the team env file)
-#   GH_PACED_REAL_GH   the real gh; default /usr/bin/gh, then /usr/local/bin/gh (never PATH)
-#   GH_PACED           the gh-paced executable; default this checkout's release build (rs/target/release/gh-paced)
+#   GH_PACED_REAL_GH   the real gh, as an absolute path; default /usr/bin/gh, then /usr/local/bin/gh (never PATH)
+#   GH_PACED           the gh-paced executable, as an absolute path; default this checkout's release build (rs/target/release/gh-paced)
 #   GH_HOST            GitHub host
 #   GH_TEAM_HOST       GitHub host, the older spelling
 #
 # One host rule covers both host variables here and in the tools' resolver, because direct PATH
-# callers reach this wrapper without any resolver in between. Each nonempty value is normalized
-# the way gh-paced normalizes a host (lower case, no trailing dot, a default :443 dropped, any
-# other port kept), two different normalized hosts refuse rather than let either win silently,
-# one host wins, and neither variable means github.com. The account and both hosts are trimmed,
-# and the settled identity goes back into the environment so an extension calling back through
-# GH_PATH meets the same one.
+# callers reach this wrapper without any resolver in between. Each nonempty value has to be a
+# hostname gh-paced would accept, and it's then normalized the way gh-paced normalizes a host
+# (lower case, no trailing dot, a default :443 dropped, any other port kept). An invalid host
+# refuses here whichever variable carries it, because normalization itself used to launder `.`
+# into an empty host this script read as github.com and `github.com:443:443` into a spelling
+# gh-paced accepts. Two different normalized hosts refuse rather than let either win silently,
+# one host wins, and neither variable means github.com. Trimming and case folding are ASCII, as
+# they are in both resolvers, and the settled identity goes back into the environment so an
+# extension calling back through GH_PATH meets the same one.
 #
 # The marker on the second line declares the v1 wrapper contract the resolver checks for: read
 # the account and the host from the environment rather than hard-coding them, apply that host
@@ -39,8 +42,11 @@ set -euo pipefail
 
 say() { printf 'gh-team: %s\n' "$*" >&2; }
 
+# ASCII whitespace and case folding only, here and below: [:space:], ${host,,} and [a-z] all
+# follow the locale otherwise, while the resolvers trim and fold ASCII, so a non-breaking space
+# or an accented letter could pass in one place and refuse in another.
 trim() {
-    local value="$1"
+    local LC_ALL=C value="$1"
     value="${value#"${value%%[![:space:]]*}"}"
     value="${value%"${value##*[![:space:]]}"}"
     printf '%s' "$value"
@@ -49,9 +55,9 @@ trim() {
 # The host in the form gh-paced compares (normalize_hostname in src/identity.rs, mirrored in
 # common/gh_resolve and the Rust wrkviz resolver): lower case, no trailing dot, an empty port is
 # no port, :443 and :0443 are the bare host, another port keeps its number, and a port too large
-# for gh-paced's parser stays exactly as spelled for gh-paced to refuse.
+# for gh-paced's parser stays exactly as spelled. valid_host runs first.
 normalize_host() {
-    local host name port digits
+    local LC_ALL=C host name port digits
     host="$(trim "$1")"
     host="${host,,}"
     host="${host%:}"
@@ -77,23 +83,29 @@ normalize_host() {
     printf '%s' "${host%.}"
 }
 
-# A normalized host as a refusal may show it. Only a hostname keeps its spelling, here and in
-# both resolvers, because GH_HOST=user:secret@tenant used to put the secret in the conflict
-# error and a port spelled with thousands of digits put the whole thing there too. The display
-# is all this judges: an invalid host nobody disagrees with still travels to gh-paced, which
-# owns the refusal itself.
-shown_host() {
-    local host="$1" name="$1" port=""
+# Whether a value is a hostname gh-paced would accept (valid_hostname in src/identity.rs, with
+# the single trailing colon normalization has always taken). Everything else invalid stays
+# invalid here: `.` and `:443` name nothing, and userinfo, a scheme, a path,
+# `github.com:443:443`, `tenant:443.`, `github.com..` and a port of 0 or past 65535 can't be
+# normalized into something safe. The refusal doesn't echo the value, because
+# GH_HOST=user:secret@tenant used to put the secret in an error.
+valid_host() {
+    local LC_ALL=C host name port digits
+    host="$(trim "$1")"
+    host="${host%:}"
+    name="$host"; port=""
     if [[ "$host" == *:* && "${host##*:}" =~ ^[0-9]+$ ]]; then
         name="${host%:*}"; port="${host##*:}"
     fi
-    if [[ -n "$port" ]] && { (( ${#port} > 5 )) || (( 10#$port < 1 || 10#$port > 65535 )); }; then
-        printf '<invalid host>'; return
+    if [[ -n "$port" ]]; then
+        digits="$port"
+        while [[ "$digits" == 0?* ]]; do digits="${digits#0}"; done
+        if (( ${#digits} > 5 )) || (( 10#$digits < 1 || 10#$digits > 65535 )); then
+            return 1
+        fi
     fi
-    if (( ${#name} > 253 )) || [[ ! "$name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ ]]; then
-        printf '<invalid host>'; return
-    fi
-    printf '%s' "$host"
+    name="${name%.}"
+    (( ${#name} <= 253 )) && [[ "$name" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
 }
 
 account="$(trim "${GH_PACED_ACCOUNT:-}")"
@@ -105,30 +117,56 @@ host=""
 for variable in GH_HOST GH_TEAM_HOST; do
     value="$(trim "${!variable:-}")"
     [[ -z "$value" ]] && continue
+    if ! valid_host "$value"; then
+        say "$variable=<invalid host> isn't a hostname (a host name with an optional port, and no scheme, path, userinfo or empty name), so $account has no host to run on; set it to a hostname or unset it. An empty or laundered host isn't github.com"
+        exit 78
+    fi
     value="$(normalize_host "$value")"
     if [[ -n "$host" && "$host" != "$value" ]]; then
-        say "GH_HOST and GH_TEAM_HOST name different GitHub hosts ($(shown_host "$host") and $(shown_host "$value")), so nothing here can say which one $account runs on; set them to the same host or unset one"
+        say "GH_HOST and GH_TEAM_HOST name different GitHub hosts ($host and $value), so nothing here can say which one $account runs on; set them to the same host or unset one"
         exit 78
     fi
     host="$value"
 done
 host="${host:-github.com}"
 
-self="$(readlink -f "${BASH_SOURCE[0]}")"
-real_gh="${GH_PACED_REAL_GH:-}"
+# BASH_SOURCE, not $0: `bash gh` through PATH leaves $0 as the bare name,
+# which readlink would resolve against the working directory. A readlink
+# that isn't there refuses outright, because an empty GH_PATH would send
+# an extension's callback to whatever gh it finds itself.
+if ! self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || [[ -z "$self" || ! -f "$self" ]]; then
+    say "can't resolve this wrapper's own path with readlink -f; refusing, because GH_PATH has to pin the file that ran"
+    exit 78
+fi
+
+# A relative program name is two different files to the -x test, which reads
+# the working directory, and to exec, which searches PATH, so only an
+# absolute path names the file this wrapper judged.
+require_absolute() {
+    if [[ "$2" != /* ]]; then
+        say "$1 must be an absolute path, not $2; a relative name is one file to a test and another to exec's PATH search"
+        exit 78
+    fi
+}
+
+real_gh="$(trim "${GH_PACED_REAL_GH:-}")"
 if [[ -z "$real_gh" ]]; then
     for candidate in /usr/bin/gh /usr/local/bin/gh; do
-        if [[ -x "$candidate" ]]; then
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
             real_gh="$candidate"
             break
         fi
     done
+else
+    require_absolute GH_PACED_REAL_GH "$real_gh"
 fi
-if [[ -z "$real_gh" || ! -x "$real_gh" ]]; then
+if [[ -z "$real_gh" || ! -f "$real_gh" || ! -x "$real_gh" ]]; then
     say "the real GitHub CLI is missing (set GH_PACED_REAL_GH, or install it in /usr/bin or /usr/local/bin)"
     exit 127
 fi
-if [[ "$(readlink -f "$real_gh")" == "$self" ]]; then
+# -ef compares device and inode, so a hardlink to this wrapper refuses the
+# way a symlink chain already did.
+if [[ "$real_gh" -ef "$self" ]]; then
     say "GH_PACED_REAL_GH resolves to this wrapper; refusing to recurse"
     exit 78
 fi
@@ -143,10 +181,16 @@ if [[ "${1:-}" == "auth" ]]; then
     esac
 fi
 
-paced="${GH_PACED:-$(dirname "$self")/../target/release/gh-paced}"
-if [[ ! -x "$paced" ]]; then
+paced="$(trim "${GH_PACED:-}")"
+paced="${paced:-${self%/*}/../target/release/gh-paced}"
+require_absolute GH_PACED "$paced"
+if [[ ! -f "$paced" || ! -x "$paced" ]]; then
     say "gh-paced is missing at $paced; build it or set GH_PACED. Refusing to call GitHub unpaced"
     exit 127
+fi
+if [[ "$paced" -ef "$self" ]]; then
+    say "GH_PACED resolves to this wrapper; refusing to recurse"
+    exit 78
 fi
 
 # No ambient credential rides along, local calls included. gh-paced removes

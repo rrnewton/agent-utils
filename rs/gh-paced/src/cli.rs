@@ -52,11 +52,20 @@ credential and no other real one: ambient token variables are removed, the
 other host family's variable holds a plainly fake placeholder. That covers
 nothing in the configured family, so a hostname, a repository in any spelling
 gh accepts, an api or positional URL, or a git credential request naming
-another host refuses first (exit 64) - a gist name counts as the host
-beside it, and a positional counts by the place it stands in, so a
-clone's directory or a skill path isn't a target, unless an empty
-positional uncounts the places, when every positional answers in both
-readings and every api positional counts as an endpoint. An
+another host refuses first (exit 64), as does a target carrying a
+credential of its own on any host - userinfo beyond a plain safe user
+name, or a credential parameter in an api endpoint's query - since gh
+would otherwise hold a second real credential beside the proved one. A
+gist name counts as the host beside it, and a positional counts by the
+place it stands in, so a clone's directory or a skill path isn't a
+target, unless an empty word or a bare - uncounts the places, when
+every positional answers in both readings and every api positional
+counts as an endpoint. A word past the judged places answers in both
+readings too, and a plainly URL- or host-shaped word answers on any
+other modelled command whose positionals aren't text, a run, a
+release, a workflow, a codespace, browse and a project included;
+search queries, bodies, a variable's value and an autolink's tracker
+template stay text. An
 unambiguous target flag is judged wherever it stands on a modelled
 command, so `search issues --hostname tenant.ghe.com` refuses; only
 --template and --source keep their scope, since a Go template and a
@@ -78,15 +87,28 @@ endpoint normaliser cleans backslashes, empty and dot segments and
 their percent escapes before the admin check or any record sees one.
 Every spawn drops GIT_* apart from a short exact allowlist for the
 index, prefix, discovery bounds, terminal prompting and commit
-identity, SSH_ASKPASS included in the drop, so no per-call variable can
-choose a transport, credential program, config, certificate authority
-or repository, and a prepared .git/config can't arrive through
-GIT_DIR. Discovery therefore comes from the working directory alone:
-a hook exporting GIT_DIR, and a bare repository named only that way,
-won't find its repository here, and the traces don't reach a clone.
-HOME and
-XDG_CONFIG_HOME stay, so the standing config they choose is the
-caller's own. Cobra's __complete and
+identity, SSH_ASKPASS included in the drop, beside the certificate,
+TLS and keylog variables gh, git and the common stacks read (SSL_*,
+OPENSSL_*, CURL_*, GNUTLS_*, X509_*, SSLKEYLOGFILE, GODEBUG and the
+named CA bundles), GH_DEBUG, which logs headers, and the browser and
+pager programs (GH_BROWSER, BROWSER, GH_PAGER, PAGER, LESSOPEN). So no
+per-call variable can choose a transport, credential program, git
+config, certificate authority or repository, log the headers, or name
+the program that shows the output, and a prepared .git/config can't
+arrive through GIT_DIR; gh keeps its own pager and browser defaults
+through the pacer. Discovery therefore comes from the working
+directory alone: a hook exporting GIT_DIR, and a bare repository named
+only that way, won't find its repository here, and the traces don't
+reach a clone. HOME, XDG_CONFIG_HOME, XDG_DATA_HOME and GH_CONFIG_DIR
+stay, so the standing config they choose is the caller's own.
+GH_CONFIG_DIR can choose that config, aliases included, for one call,
+and it stays because gh-paced reads the same config to resolve the
+call; dropping it from the child alone would judge one config and run
+another. SSH_AUTH_SOCK stays too, so an SSH clone authenticates
+through a key rather than the proved token, which the guide names as a
+limit. Every child also sees the settled identity in GH_PACED_ACCOUNT,
+GH_HOST and GH_TEAM_HOST alike, whatever the ambient copies said.
+Cobra's __complete and
 __completeNoDesc refuse as well, since their dynamic completion
 callbacks may call the API on the words embedded in them. What isn't
 on the command line isn't judged:
@@ -106,7 +128,8 @@ never discovered from GitHub, the active account never answers for a
 configured one, and the login has to be a non-expiring one, since nothing
 here refreshes it. `auth login`, `logout`, `refresh`, `switch` and
 `setup-git` refuse, as does a `config get` or `config set` that reaches
-identity state (`config get oauth_token` prints the active login's token),
+identity state or carries an extra word past its key (and a set's value)
+(`config get oauth_token` prints the active login's token),
 because they print, move or rewire shared stored state;
 `auth status` gains --active beside the configured host (without it gh tests
 every known account), `auth token` gains the host and account, and a token
@@ -155,9 +178,13 @@ PASS-THROUGH OPTIONS (before the required `--`)
                    $GH_PACED_ACCOUNT. Required: there's no active-login
                    fallback, because whichever login happens to be active
                    isn't a configuration.
-  --hostname HOST  GitHub host that login is stored for. Default: $GH_HOST,
-                   else github.com. A hostname only — no scheme, path or
-                   userinfo — with an optional port.
+  --hostname HOST  GitHub host that login is stored for. The flag settles
+                   it outright; without one, $GH_HOST and $GH_TEAM_HOST
+                   must agree (a disagreement refuses, exit 78), and
+                   neither means github.com. A hostname only — no
+                   scheme, path or userinfo — with an optional port. A
+                   host that normalizes to nothing is invalid, not the
+                   default.
   --real-gh PATH   Absolute path of the real gh. Default: $GH_PACED_REAL_GH,
                    else /usr/bin/gh, else /usr/local/bin/gh. PATH is never
                    searched, and a path that resolves to gh-paced is refused.
@@ -217,10 +244,20 @@ GITHUB PUSHBACK
 
 ENVIRONMENT
   GH_PACED_ACCOUNT           default for --account
-  GH_HOST                    default for --hostname (else github.com); a paced
-                             child always sees the configured host here
-  GH_REPO                    read only to refuse a value naming another host;
-                             otherwise it passes through as gh's own variable
+  GH_HOST, GH_TEAM_HOST      the host, under one rule: the flag outright,
+                             else each nonempty variable validated and
+                             normalized, a disagreement refusing, neither
+                             meaning github.com. Every child sees the
+                             settled host in both, and the settled account
+                             in GH_PACED_ACCOUNT. An identity variable
+                             that isn't UTF-8 refuses (exit 78) rather
+                             than reading as unset
+  GH_REPO                    read only to refuse a value naming another host
+                             or carrying a credential of its own; otherwise
+                             it passes through as gh's own variable
+  GH_CONFIG_DIR              chooses gh's config, aliases included, for
+                             gh-paced and gh alike; a standing
+                             configuration the caller owns, like HOME
   GH_PACED_REAL_GH           default for --real-gh
   GH_PACED_MAX_WAIT          longest total sleep before refusing, seconds
                              (default 900); a longer wait exits 75
@@ -279,7 +316,8 @@ EXIT STATUS
       endpoint with neither GH_PACED_ALLOW_ADMIN_API=1 nor an exact
       admin-allowlist match, a shared-state `auth` or identity `config`
       command, or a target
-      naming another host or account than the configured one)
+      naming another host or account than the configured one, or
+      carrying a credential of its own)
   70  internal error: pacing state cannot be read or written, or its lock was
       not obtained within GH_PACED_LOCK_WAIT (within what is left of
       GH_PACED_GIT_MAX_WAIT for GIT_CREDENTIAL)
@@ -362,8 +400,9 @@ and every command when gh's config.yml cannot be read (a real run
 refuses that with exit 78). Classify takes no account, so it can't judge a
 call against a configured identity, and a real run can still refuse what it
 accepts as an ordinary read or write: a target naming another host or
-account, plain http wherever a target stands, a credential-carrying api
-call, a clone's git config, template, upload-pack, bundle URI or
+account or a credential of its own, plain http wherever a target
+stands, a credential-carrying api call, a clone's git config,
+template, upload-pack, bundle URI or
 second repository, or an auth line the
 pin can't hold (`auth status --active=false` among them) at exit 64, no
 usable stored login for the configured account at exit 78, a body the
@@ -383,6 +422,30 @@ fn env_var(name: &str) -> Option<String> {
 /// [`env_var`] reports as unset).
 fn env_os(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
+}
+
+/// An identity variable as text, or a refusal. A value that isn't
+/// UTF-8 used to read as unset here, so a non-UTF-8 `GH_HOST` quietly
+/// became github.com and a non-UTF-8 account became no account at
+/// all; `$GH_REPO` already got the special case, and this is the rule
+/// for the rest of them. The refusal stands however the call was
+/// spelled, a flag beside it included, because a broken identity in
+/// the environment is the caller's to fix rather than the wrapper's
+/// to argue with.
+fn env_text(name: &str) -> Result<Option<String>, (i32, String)> {
+    match env_os(name) {
+        None => Ok(None),
+        Some(value) => value.into_string().map(Some).map_err(|_| {
+            (
+                EXIT_CONFIG,
+                format!(
+                    "${name} isn't UTF-8, so gh-paced can't tell what identity it names; \
+                     unset it or spell it in UTF-8. Treating it as unset would run the \
+                     call under a default nobody chose"
+                ),
+            )
+        }),
+    }
 }
 
 fn loud_error(text: &str) {
@@ -495,6 +558,10 @@ fn to_strings(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, Strin
 }
 
 fn load_config(admin_allow_file: Option<&str>) -> Result<Config, (i32, String)> {
+    // A path that isn't UTF-8 refuses rather than falling back to a
+    // default config or allowlist nobody chose.
+    env_text("GH_PACED_CONFIG")?;
+    env_text("GH_PACED_ADMIN_ALLOW_FILE")?;
     let path = config_path(&env_var);
     let (path, explicit) = match &path {
         Some((p, e)) => (Some(p.as_path()), *e),
@@ -514,9 +581,16 @@ fn load_config(admin_allow_file: Option<&str>) -> Result<Config, (i32, String)> 
     }
 }
 
+/// The state directory, with the same non-UTF-8 rule: a broken value
+/// mustn't quietly move a call to the default budgets.
+fn checked_state_dir() -> Result<PathBuf, String> {
+    env_text("GH_PACED_STATE_DIR").map_err(|(_, e)| e)?;
+    state::state_dir(&env_var)
+}
+
 fn account_from(opt: Option<String>) -> Result<String, (i32, String)> {
-    let Some(account) = opt.or_else(|| env_var("GH_PACED_ACCOUNT").filter(|a| !a.is_empty()))
-    else {
+    let ambient = env_text("GH_PACED_ACCOUNT")?;
+    let Some(account) = opt.or_else(|| ambient.filter(|a| !a.is_empty())) else {
         return Err((
             EXIT_USAGE,
             "no account: pass --account NAME or set GH_PACED_ACCOUNT (see gh-paced --help)"
@@ -533,30 +607,75 @@ fn account_from(opt: Option<String>) -> Result<String, (i32, String)> {
     Ok(account)
 }
 
-/// The configured GitHub host: the flag outright, else `$GH_HOST`, else
-/// github.com. An empty flag refuses rather than meaning the default, while
-/// an empty variable counts as unset, as it does for the admin allowlist.
+/// The configured GitHub host, under the one rule every route follows.
+///
+/// The flag settles it outright, and every child then sees that host
+/// in both variables, so an ambient value can't disagree with it
+/// downstream. Without a flag, each nonempty `$GH_HOST` and
+/// `$GH_TEAM_HOST` is validated and normalized, a disagreement
+/// refuses, and neither means github.com. Reading only `$GH_HOST`
+/// here sent a direct call in a team environment carrying only
+/// `$GH_TEAM_HOST` to github.com, and a conflict silently preferred
+/// one side. An empty flag refuses rather than meaning the default,
+/// while an empty variable counts as unset, as it does for the admin
+/// allowlist; a host that normalizes to nothing — `.`, `:`, `:443` —
+/// is invalid rather than agreed, and so is one a second
+/// normalization used to rescue.
 fn hostname_from(opt: Option<String>) -> Result<String, (i32, String)> {
-    let host = match opt {
-        Some(h) if h.trim().is_empty() => {
+    let ambient = [
+        ("GH_HOST", env_text("GH_HOST")?),
+        ("GH_TEAM_HOST", env_text("GH_TEAM_HOST")?),
+    ];
+    let invalid = |what: &str| {
+        (
+            EXIT_USAGE,
+            format!(
+                "{what} isn't a hostname (a host name with an optional port, and no \
+                 scheme, path or userinfo)"
+            ),
+        )
+    };
+    if let Some(host) = opt {
+        let host = crate::identity::trim_ascii(&host);
+        if host.is_empty() {
             return Err((
                 EXIT_USAGE,
                 "--hostname needs a host; an empty one doesn't name the default".to_string(),
             ));
         }
-        Some(h) => h,
-        None => env_var("GH_HOST")
-            .filter(|h| !h.trim().is_empty())
-            .unwrap_or_else(|| crate::identity::DEFAULT_HOSTNAME.to_string()),
-    };
-    let host = host.trim();
-    if !crate::identity::valid_hostname(host) {
+        if !crate::identity::valid_hostname(host) {
+            return Err(invalid("the hostname"));
+        }
+        return Ok(crate::identity::normalize_hostname(host));
+    }
+    let mut named: Vec<(&str, String)> = Vec::new();
+    for (name, value) in ambient {
+        let Some(value) = value.filter(|v| !crate::identity::trim_ascii(v).is_empty()) else {
+            continue;
+        };
+        let value = crate::identity::trim_ascii(&value);
+        if !crate::identity::valid_hostname(value) {
+            return Err(invalid(&format!("${name}")));
+        }
+        named.push((name, crate::identity::normalize_hostname(value)));
+    }
+    if named.len() == 2 && named[0].1 != named[1].1 {
         return Err((
-            EXIT_USAGE,
-            "the hostname isn't a hostname (a host name with an optional port, and no scheme, path or userinfo)".to_string(),
+            EXIT_CONFIG,
+            format!(
+                "GH_HOST={} and GH_TEAM_HOST={} name different GitHub hosts, so nothing \
+                 here can say which one the configured account runs on; set them to the \
+                 same host or unset one. Preferring either silently would run the same \
+                 login name on a host nobody chose",
+                named[0].1, named[1].1
+            ),
         ));
     }
-    Ok(crate::identity::normalize_hostname(host))
+    Ok(named
+        .into_iter()
+        .next()
+        .map(|(_, host)| host)
+        .unwrap_or_else(|| crate::identity::DEFAULT_HOSTNAME.to_string()))
 }
 
 /// Resolve the real gh from an explicit option, the environment, then the fixed locations.
@@ -774,6 +893,19 @@ fn paced_outcome(
         );
         return Outcome::Exit(EXIT_REFUSED);
     }
+    // The program and the nesting state get the same rule: a non-UTF-8
+    // value read as unset would quietly fall back to the fixed
+    // locations, or to no nesting at all.
+    for name in [
+        "GH_PACED_REAL_GH",
+        "GH_PACED_DEPTH",
+        "GH_PACED_INFLIGHT_CHAIN",
+    ] {
+        if let Err((code, e)) = env_text(name) {
+            loud_error(&e);
+            return Outcome::Exit(code);
+        }
+    }
     let self_exe = std::env::current_exe().ok();
     let real_gh = match resolve_real_gh(real_gh.as_deref(), &env_var, self_exe.as_deref()) {
         Ok(p) => p,
@@ -789,7 +921,7 @@ fn paced_outcome(
             return Outcome::Exit(code);
         }
     };
-    let dir = match state::state_dir(&env_var) {
+    let dir = match checked_state_dir() {
         Ok(d) => d,
         Err(e) => {
             loud_error(&format!("state directory: {e}"));
@@ -986,7 +1118,7 @@ fn run_status(args: &[String], json: bool) -> i32 {
         Ok(c) => c,
         Err((code, e)) => return fail(json, Some("status"), code, &e),
     };
-    let dir = match state::state_dir(&env_var) {
+    let dir = match checked_state_dir() {
         Ok(d) => d,
         Err(e) => {
             return fail(

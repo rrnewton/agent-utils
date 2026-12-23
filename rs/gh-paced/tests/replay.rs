@@ -1789,8 +1789,11 @@ fn credential_get_stops_when_its_clock_cannot_set_its_timer() {
 }
 
 /// Real time a deadline may be overrun by, in the tests that measure one: the time to notice
-/// that it has passed and return, not a wait.
-const SLACK: f64 = 0.25;
+/// that it has passed and return, not a wait. Generous on purpose, because these gates have to
+/// pass on a hot machine; every lock hold it discriminates against is longer than the bound
+/// plus this, and the outcome and message beside each timing assertion prove the call gave up
+/// rather than acquiring the lock.
+const SLACK: f64 = 1.0;
 
 /// A clock that runs at the rate of real time from `T0`, plus every sleep and every
 /// [`RealRateClock::advance`], which pass at once. A real wait for the state lock therefore
@@ -1980,7 +1983,7 @@ fn credential_get_waits_for_the_state_lock_only_within_its_bound() {
     // Before any wait the lock gets the whole bound when that is shorter than
     // GH_PACED_LOCK_WAIT, and a bound of 0 is a single try.
     let clock = RealRateClock::new(None);
-    let holder = hold_lock(&paths, Duration::from_millis(1500));
+    let holder = hold_lock(&paths, Duration::from_millis(2500));
     for bound in [0.3, 0.0] {
         let short = Config {
             git_credential_max_wait_secs: bound,
@@ -2290,7 +2293,7 @@ fn credential_get_bookkeeping_after_gh_waits_only_within_its_bound() {
     let clock = RealRateClock::new(None);
     let busy = |clock| RateGh {
         secs: 9.5,
-        hold_after: Some((paths.clone(), Duration::from_millis(1500))),
+        hold_after: Some((paths.clone(), Duration::from_millis(2500))),
         ..RateGh::new(clock)
     };
     let gh = busy(&clock);

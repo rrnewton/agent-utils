@@ -487,17 +487,20 @@ impl Wrapper<'_> {
             ("GH_PACED_INFLIGHT_CHAIN".to_string(), chain.join(",")),
             ("GH_PACED_DEPTH".to_string(), (self.depth + 1).to_string()),
         ];
-        if let Some(token) = &self.identity_token {
-            env.extend(identity::identity_env(&self.github_host, token));
-        }
+        env.extend(identity::identity_env(
+            &self.paths.account,
+            &self.github_host,
+            self.identity_token.as_deref(),
+        ));
         env
     }
 
     /// Variables a paced child must not inherit: the ambient tokens,
-    /// and every git variable that can retarget a subprocess gh starts
-    /// or replace what runs for it (see
-    /// [`identity::retargeting_git_variable`]). The git names come from
-    /// this process's own environment, because the numbered
+    /// and every per-call variable that can retarget a subprocess gh
+    /// starts, choose its certificate authority, log its headers or
+    /// name a program it runs (see
+    /// [`identity::per_call_child_variable`]). The names come from this
+    /// process's own environment, because the numbered
     /// `GIT_CONFIG_KEY_n` pairs can't be listed ahead of time. Every
     /// spawn gets the same removal — local, proof, refresh and paced —
     /// because no route needs a git transport or credential program
@@ -510,7 +513,7 @@ impl Wrapper<'_> {
         names.extend(
             std::env::vars_os()
                 .filter_map(|(name, _)| name.into_string().ok())
-                .filter(|name| identity::retargeting_git_variable(name)),
+                .filter(|name| identity::per_call_child_variable(name)),
         );
         names
     }
@@ -720,10 +723,11 @@ impl Wrapper<'_> {
     }
 
     /// Why a paced call can't run under the configured identity, when a
-    /// target the wrapper can read names another host.
+    /// target the wrapper can read names another host or carries a
+    /// credential of its own.
     ///
     /// The readable targets are `$GH_REPO`, every `--repo` value, a
-    /// `gh api` hostname or full URL in any positional, a `--hostname`
+    /// `gh api` hostname or endpoint in any positional, a `--hostname`
     /// or signer wherever one stands on a modelled command, a clone's
     /// git flags, and the host a git credential request names. The flag may stand before the command words, and
     /// the lead walk keeps the values it skipped, so a modelled line
@@ -739,9 +743,12 @@ impl Wrapper<'_> {
     /// caught up with reached another host. The rest of an opaque command's
     /// arguments belong to another program, or to a command nobody modelled,
     /// so they aren't read as gh flags. A standalone URL or repository gh
-    /// takes as a positional, and the named URL and repository flags, are
-    /// judged too, because the fake placeholder only covers the other host
-    /// family. What remains is a target gh infers from a repository remote,
+    /// takes as a positional, a plainly URL-shaped word on any other
+    /// modelled command whose positionals aren't text, an extra word
+    /// past the judged places, and the named URL and repository flags
+    /// are judged too, because the fake placeholder only covers the
+    /// other host family. What remains is a target gh infers from a
+    /// repository remote,
     /// where `GH_HOST` already makes gh refuse a remote that doesn't
     /// correspond to it, an extension's or shell alias's own arguments
     /// beyond `--repo`, the same for a gh built-in newer than the tree, and
@@ -796,9 +803,41 @@ impl Wrapper<'_> {
                 .or_else(|| value.split_once("://").map(|(s, _)| s.to_ascii_lowercase()));
             transport(what, found, value)
         };
+        // A target carrying a credential of its own refuses whatever
+        // host it names, the configured one included. Judging only the
+        // host ran a same-host clone, gist, checkout, extension and
+        // api URL beside another real credential, and the guide
+        // promises gh gets the proved one and no other.
+        let held = |what: &str, value: &str| -> Option<String> {
+            identity::target_credential(value, account).map(|held| {
+                format!(
+                    "{what} carries {held}, and gh-paced only runs a call with the stored \
+                     login it proved for {account} on {}; drop the credential from the \
+                     target and let the configured login answer",
+                    self.github_host
+                )
+            })
+        };
         let url = |what: &str, value: &str| -> Option<String> {
-            scheme(what, value)
+            held(what, value)
+                .or_else(|| scheme(what, value))
                 .or_else(|| judge(what, identity::target_url_host(value).map(|(_, host)| host)))
+        };
+        // A positional whose place doesn't say it's a target, judged
+        // only when its shape says so plainly. An unknown scheme needs
+        // a path or a dotted name beside it here, because a label
+        // called `priority:high` isn't a transport.
+        let shaped = |what: &str, value: &str| -> Option<String> {
+            let found = identity::url_shaped_host(value);
+            if found.is_none()
+                && !(identity::unknown_scheme_target(value).is_some()
+                    && (value.contains(['/', '\\']) || value.contains('.')))
+            {
+                return held(what, value).filter(|_| value.contains(['?', '#', ';', '%']));
+            }
+            held(what, value)
+                .or_else(|| scheme(what, value))
+                .or_else(|| judge(what, found.map(|(_, host)| host)))
         };
         // Scheme and host from one parse. Taking the scheme from the
         // loose parser and the host from a stricter one let
@@ -816,7 +855,9 @@ impl Wrapper<'_> {
                         .map(|(s, _)| s.to_ascii_lowercase())
                 })
                 .or_else(|| value.split_once("://").map(|(s, _)| s.to_ascii_lowercase()));
-            transport(what, found, value).or_else(|| judge(what, target.map(|(_, host)| host)))
+            held(what, value)
+                .or_else(|| transport(what, found, value))
+                .or_else(|| judge(what, target.map(|(_, host)| host)))
         };
         // A local line answers for the target flags it names outright,
         // and for nothing else here. `$GH_REPO` and its positionals stay
@@ -932,6 +973,13 @@ impl Wrapper<'_> {
             // and a plain-http URL in second place answer as the same
             // line with the endpoint first does.
             for endpoint in &a.positionals {
+                // Userinfo and a credential parameter alike, on a plain
+                // endpoint as much as a full URL: `api
+                // user?access_token=…` is another real credential
+                // beside the proved one, whatever host answers it.
+                if let Some(why) = held("the api endpoint", endpoint) {
+                    return Some(why);
+                }
                 if let Some(scheme) = identity::split_authority(endpoint).and_then(|a| a.scheme) {
                     if scheme != "https" {
                         // Only a known scheme is named; an arbitrary one
@@ -951,7 +999,9 @@ impl Wrapper<'_> {
                 }
             }
             for host in a.hostnames.iter().filter(|h| !h.trim().is_empty()) {
-                if let Some(why) = judge("`--hostname`", Some(host.clone())) {
+                if let Some(why) =
+                    held("`--hostname`", host).or_else(|| judge("`--hostname`", Some(host.clone())))
+                {
                     return Some(why);
                 }
             }
@@ -975,7 +1025,8 @@ impl Wrapper<'_> {
         for (flag, value) in &parsed.named {
             let why = match *flag {
                 "hostname" if value.trim().is_empty() => None,
-                "hostname" => judge("`--hostname`", Some(value.clone())),
+                "hostname" => held("`--hostname`", value)
+                    .or_else(|| judge("`--hostname`", Some(value.clone()))),
                 "signer-repo" => repository("`--signer-repo`", value),
                 // `[host/]owner/repo/.github/workflows/<file>@<ref>`:
                 // the host is there only when `.github` stands fourth.
@@ -992,13 +1043,19 @@ impl Wrapper<'_> {
                     let host = identity::split_authority(value)
                         .map(|a| a.host)
                         .or_else(|| {
-                            (parts.len() >= 6 && parts[3] == ".github").then(|| {
-                                identity::normalize_hostname(
-                                    parts[0].rsplit_once('@').map_or(parts[0], |(_, h)| h),
-                                )
-                            })
+                            // The directory's case isn't the wrapper's to
+                            // rely on: `.GITHUB/workflows/…` ran while the
+                            // count wanted the exact spelling.
+                            (parts.len() >= 6 && parts[3].eq_ignore_ascii_case(".github")).then(
+                                || {
+                                    identity::normalize_hostname(
+                                        parts[0].rsplit_once('@').map_or(parts[0], |(_, h)| h),
+                                    )
+                                },
+                            )
                         });
-                    scheme("`--signer-workflow`", value)
+                    held("`--signer-workflow`", value)
+                        .or_else(|| scheme("`--signer-workflow`", value))
                         .or_else(|| judge("`--signer-workflow`", host))
                 }
             };
@@ -1075,7 +1132,14 @@ impl Wrapper<'_> {
                 vec![value.clone()]
             };
             for piece in &pieces {
-                if let Some(why) = url(&format!("`--{flag}`"), piece) {
+                // Both readings, because the flag's name already says
+                // it's a reference: a bare `--parent tenant.ghe.com/o/r#1`
+                // and `--url intranet/o/r` have no target path for the
+                // URL reading to find, while an ordinary `o/r#1` names
+                // no host in either.
+                if let Some(why) = url(&format!("`--{flag}`"), piece)
+                    .or_else(|| repository(&format!("`--{flag}`"), piece))
+                {
                     return Some(why);
                 }
             }
@@ -1101,6 +1165,50 @@ impl Wrapper<'_> {
                 }
             }
         }
+        // A config line takes its key (and a set's value) and nothing
+        // else. The classifier judges the first key, so `config get ""
+        // oauth_token` and `config get editor oauth_token` reached gh
+        // on the unconfirmed hope that gh rejects the extra word —
+        // and the word in second place is exactly the one that prints
+        // the active login's token. The line is read exactly here,
+        // because the guard's tables don't name `--host` and would
+        // leave its value standing as a positional; an unknown flag
+        // already refused in the classifier.
+        if matches!(c.command.as_str(), "config get" | "config set") {
+            let mut words: Vec<&str> = Vec::new();
+            let mut i = 0;
+            let mut flags_end = false;
+            while i < rest.len() {
+                let t = rest[i].as_str();
+                i += 1;
+                if !flags_end && t == "--" {
+                    flags_end = true;
+                } else if !flags_end && (t == "--host" || t == "-h") {
+                    i += usize::from(i < rest.len());
+                } else if !flags_end
+                    && (t.starts_with("--host=")
+                        || t.starts_with("--help")
+                        || (t.starts_with("-h") && t.len() > 2))
+                {
+                } else {
+                    words.push(t);
+                }
+            }
+            let allowed = if c.command == "config get" { 1 } else { 2 };
+            if words.len() > allowed {
+                return Some(format!(
+                    "`gh {}` takes {} and no other arguments, so gh-paced won't guess \
+                     which word gh would read as the key; an extra word there is how an \
+                     identity key stands behind a harmless one",
+                    c.command,
+                    if allowed == 1 {
+                        "one key"
+                    } else {
+                        "a key and a value"
+                    }
+                ));
+            }
+        }
         if local {
             return None;
         }
@@ -1114,7 +1222,44 @@ impl Wrapper<'_> {
                  one; clone without it and set the config afterwards"
             ));
         }
+        // Positionals that really are text, a value, a path, an
+        // external address or another program's arguments stay unread:
+        // a search query in every family that takes one, an autolink's
+        // tracker template, a variable's value, a gist's files and a
+        // repository path (a file can stand under a URL-shaped path),
+        // an attestation's `oci://` image (a named limit), and what a
+        // codespace hands its child. An artifact create's issue is a
+        // target all the same, so only its files and links are exempt
+        // below. Everything else modelled
+        // answers for a plainly URL- or host-shaped positional below,
+        // because a run, a release, a workflow, a codespace and their
+        // kin taking a URL tomorrow is the same future-gh bargain the
+        // unknown-flag refusal exists for.
+        if c.family == "search"
+            || matches!(
+                c.command.as_str(),
+                "skill search"
+                    | "extension search"
+                    | "repo autolink create"
+                    | "gist create"
+                    | "repo read-file"
+                    | "repo read-dir"
+                    | "ssh-key add"
+                    | "gpg-key add"
+                    | "variable set"
+                    | "attestation verify"
+                    | "codespace ssh"
+                    | "codespace cp"
+            )
+        {
+            return None;
+        }
         if !(url_target || repo_target) {
+            for arg in &parsed.positionals {
+                if let Some(why) = shaped("a positional URL", arg) {
+                    return Some(why);
+                }
+            }
             return None;
         }
         // By position, from gh 2.104's usages. Guessing from shape
@@ -1127,9 +1272,10 @@ impl Wrapper<'_> {
         // fared no better. The place a word stands in says what it
         // is, so the repository position takes a host of any shape.
         // A command whose positional is a number, a path, an owner or
-        // a filename has no target there at all, and reading one
-        // refused `repo read-file` and `gist create` for holding a
-        // URL where a path belongs. An autolink's template is an
+        // a filename has no target in its ordinary places, so only a
+        // plainly URL- or host-shaped word answers there, as it does
+        // on a command outside these families altogether. An
+        // autolink's template is an
         // external tracker's address by design and an artifact
         // create's later words are files or links, a local skill
         // directory is a path, and the commands that take several
@@ -1175,6 +1321,7 @@ impl Wrapper<'_> {
         } else {
             match c.command.as_str() {
                 "issue transfer" => vec![(0, Pos::Url), (1, Pos::Repo)],
+                "issue artifact create" => vec![(0, Pos::Url)],
                 "issue edit"
                 | "issue artifact download"
                 | "issue artifact delete"
@@ -1192,58 +1339,109 @@ impl Wrapper<'_> {
             match kind {
                 Pos::Url => url("a positional URL", arg),
                 Pos::Repo => repository("a positional repository", arg),
-                Pos::Gist => scheme("a positional gist URL", arg).or_else(|| {
-                    let host = identity::target_url_host(arg)
-                        .map(|(_, host)| host)
-                        .or_else(|| {
-                            arg.contains('@')
-                                .then(|| identity::repository_host(arg))
-                                .flatten()
-                        })
-                        .filter(|h| !identity::gist_host_of(h, &self.github_host));
-                    judge("a positional gist URL", host)
-                }),
+                Pos::Gist => held("a positional gist URL", arg)
+                    .or_else(|| scheme("a positional gist URL", arg))
+                    .or_else(|| {
+                        let host = identity::target_url_host(arg)
+                            .map(|(_, host)| host)
+                            .or_else(|| {
+                                arg.contains('@')
+                                    .then(|| identity::repository_host(arg))
+                                    .flatten()
+                            })
+                            .filter(|h| !identity::gist_host_of(h, &self.github_host));
+                        judge("a positional gist URL", host)
+                    }),
             }
         };
-        for (at, kind) in judged {
-            if let Some(arg) = parsed.positionals.get(at) {
-                if let Some(why) = check(arg, kind) {
+        // Both readings, for a word whose place isn't known. A gist
+        // keeps its mapping in both, so the documented gist URL
+        // doesn't become another host for standing second.
+        let both = |arg: &str| -> Option<String> {
+            if c.family == "gist" {
+                check(arg, Pos::Gist).or_else(|| {
+                    judge(
+                        "a positional repository",
+                        identity::repository_host(arg)
+                            .filter(|h| !identity::gist_host_of(h, &self.github_host)),
+                    )
+                })
+            } else {
+                url("a positional URL", arg).or_else(|| repository("a positional repository", arg))
+            }
+        };
+        // An empty positional uncounts the places, and a bare `-` on a
+        // command with a target does exactly the same work. Alias
+        // resolution runs before the lead refusal, so `"" pv <tenant
+        // URL>` expanded to `pr view "" <tenant URL>` and ran, and `pr
+        // view - <tenant URL>`, an alias expansion ending in `-`, and
+        // `repo clone - <tenant>` all ran while every empty spelling
+        // refused, although the argument for the empty case covers the
+        // dash word for word. Real gh likely rejects the extra
+        // argument, which nobody here has confirmed, and neither line
+        // is one anyone meant. So every positional then answers in
+        // both readings, since which place a word would have stood in
+        // is exactly what's no longer known, a clone's directory and a
+        // skill path included. The dash only uncounts where a target
+        // stands, because `gist create -` is stdin and a path command
+        // keeps its ordinary places; a search query isn't in this code
+        // at all and stays text.
+        let uncounted = parsed.positionals.iter().any(|p| p.trim().is_empty())
+            || (!judged.is_empty() && parsed.positionals.iter().any(|p| p == "-"));
+        if uncounted {
+            for arg in parsed
+                .positionals
+                .iter()
+                .filter(|p| !p.trim().is_empty() && p.as_str() != "-")
+            {
+                if let Some(why) = both(arg) {
+                    return Some(why);
+                }
+            }
+            return None;
+        }
+        if judged.is_empty() {
+            // A local skill directory is a path, however dotted.
+            if c.command == "skill install" && parsed.from_local {
+                return None;
+            }
+            for arg in &parsed.positionals {
+                if let Some(why) = shaped("a positional URL", arg) {
+                    return Some(why);
+                }
+            }
+            return None;
+        }
+        for (at, kind) in &judged {
+            if let Some(arg) = parsed.positionals.get(*at) {
+                if let Some(why) = check(arg, *kind) {
                     return Some(why);
                 }
             }
         }
-        // An empty positional uncounts the places. Alias resolution
-        // runs before the lead refusal, so `"" pv <tenant URL>`
-        // expanded to `pr view "" <tenant URL>` and ran, as the direct
-        // spelling did, because only the first positional was judged
-        // and it named nothing. Real gh likely rejects the extra
-        // argument, which nobody here has confirmed, and a line carrying
-        // an empty positional isn't a line anyone meant either way. So
-        // every positional then answers in both readings, URL and
-        // repository, since which place a word would have stood in is
-        // exactly what's no longer known. That holds on the commands
-        // above with no target in their ordinary places too, because an
-        // empty word is what took the ordinary places away; a search
-        // query isn't in this code at all and stays text. A gist keeps
-        // its mapping in both readings, so the documented gist URL
-        // doesn't become another host for standing second.
-        if parsed.positionals.iter().any(|p| p.trim().is_empty()) {
-            for arg in parsed.positionals.iter().filter(|p| !p.trim().is_empty()) {
-                let why = if c.family == "gist" {
-                    check(arg, Pos::Gist).or_else(|| {
-                        judge(
-                            "a positional repository",
-                            identity::repository_host(arg)
-                                .filter(|h| !identity::gist_host_of(h, &self.github_host)),
-                        )
-                    })
-                } else {
-                    url("a positional URL", arg)
-                        .or_else(|| repository("a positional repository", arg))
-                };
-                if why.is_some() {
-                    return why;
-                }
+        // A non-empty extra word is the same bargain in a weaker form:
+        // `pr view 1 <tenant URL>` and its issue, repository and gist
+        // equivalents reached the fake, although a second api endpoint
+        // and an artifact's later words already answer for themselves
+        // precisely because nobody confirmed gh rejects an extra
+        // argument. So a word past the judged places answers in both
+        // readings too. A clone's directory, a gist's directory or new
+        // name and a skill path keep their exemptions, since those
+        // places really are a path or a name; a third word behind one
+        // of them doesn't.
+        let exempt: &[usize] = match c.command.as_str() {
+            "repo clone" | "gist clone" | "gist rename" | "skill install" | "skill preview" => &[1],
+            _ => &[],
+        };
+        for (at, arg) in parsed.positionals.iter().enumerate() {
+            if judged.iter().any(|(seen, _)| *seen == at)
+                || exempt.contains(&at)
+                || (c.command == "issue artifact create" && at >= 1)
+            {
+                continue;
+            }
+            if let Some(why) = both(arg) {
+                return Some(why);
             }
         }
         None
@@ -1288,15 +1486,17 @@ impl Wrapper<'_> {
                     program: &real_gh,
                     args: &args,
                     stdin: None,
-                    env: vec![
-                        ("GH_HOST".to_string(), host.clone()),
-                        ("GH_NO_UPDATE_NOTIFIER".to_string(), "1".to_string()),
-                        (
-                            "GH_NO_EXTENSION_UPDATE_NOTIFIER".to_string(),
-                            "1".to_string(),
-                        ),
-                        ("DO_NOT_TRACK".to_string(), "1".to_string()),
-                    ],
+                    env: identity::identity_env(&account, &host, None)
+                        .into_iter()
+                        .chain([
+                            ("GH_NO_UPDATE_NOTIFIER".to_string(), "1".to_string()),
+                            (
+                                "GH_NO_EXTENSION_UPDATE_NOTIFIER".to_string(),
+                                "1".to_string(),
+                            ),
+                            ("DO_NOT_TRACK".to_string(), "1".to_string()),
+                        ])
+                        .collect(),
                     env_remove: self.child_env_remove(),
                     deadline_secs: None,
                     keep_fds: Vec::new(),
@@ -1645,10 +1845,11 @@ impl Wrapper<'_> {
         };
         let local = c.class == Class::Local;
         let mut env = if local {
-            // The configured host, normalised, as gh-team exports it:
-            // an ambient GH_HOST (or its unnormalised spelling) mustn't
-            // aim a direct local call somewhere the wrapper didn't settle on.
-            vec![("GH_HOST".to_string(), self.github_host.clone())]
+            // The settled identity with no token, as gh-team exports
+            // it: an ambient account or host (or an unnormalised
+            // spelling of one) mustn't aim a direct local call
+            // somewhere the wrapper didn't settle on.
+            identity::identity_env(&self.paths.account, &self.github_host, None)
         } else {
             self.child_env()
         };

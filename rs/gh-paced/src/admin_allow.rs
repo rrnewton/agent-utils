@@ -17,22 +17,28 @@
 //!
 //! * `METHOD` is an HTTP method (`PATCH`, `POST`, ...), case-insensitive.
 //! * The path is an exact API path with no scheme, host, leading slash or query. It goes
-//!   through `classify::normalize_endpoint`, the one normaliser a request goes through
-//!   too (backslashes, empty and dot segments and their percent escapes cleaned, then
-//!   any `api/v3/` prefix dropped here), and it's compared exactly. No globs:
+//!   through `classify::canonical_endpoint_segments`, the one reading a request gets too
+//!   (escapes decoded, dot and matrix segments cleaned, any Enterprise prefix dropped,
+//!   and a structural word in a structural place read as itself whatever case or suffix
+//!   it carries), and it's then compared exactly. An owner, a repository, an organization
+//!   and a collaborator fold case, because GitHub doesn't tell those apart; a branch, a
+//!   ruleset or hook id and an unnamed tail word don't, so `branches/Main/protection`
+//!   admits `Main` and neither `main` nor `MAIN`. No globs:
 //!   `*`, `?` and any `{...}` other than the single ruleset form below are malformed.
 //! * `/{id}` is allowed only as the final segment of a `PUT` or `DELETE` on a
 //!   `.../rulesets` path; it matches exactly one further non-empty segment.
 //! * `fields=a,b` (only as a third token) restricts the request body: every field the
 //!   call sends (`-f`/`-F`/`--raw-field`/`--field` keys and top-level `--input` JSON
 //!   keys) must be listed. A call whose body cannot be inspected is refused when the
-//!   entry restricts fields (fail closed).
+//!   entry restricts fields (fail closed). Several entries may name one method and path
+//!   with different fields, and any one of them may admit the call on its own; their
+//!   fields don't pool, so a call that needs two entries between them stays refused.
 //!
 //! A missing file means no entries (every admin call stays refused). A malformed,
 //! non-regular, symlinked, wrongly-owned or wrongly-moded file yields no entries and a
 //! stored error that refuses every admin call; non-admin calls are unaffected.
 
-use crate::classify::{normalize_endpoint, ApiArgs, MAX_INSPECT_BYTES};
+use crate::classify::{canonical_endpoint_segments, ApiArgs, MAX_INSPECT_BYTES};
 use crate::identity::{shown_field_name, strip_credentials};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -45,8 +51,8 @@ pub const ENV_VAR: &str = "GH_PACED_ADMIN_ALLOW_FILE";
 pub struct AllowEntry {
     /// HTTP method, upper case.
     pub method: String,
-    /// Normalised exact path (leading slash and `api/v3/` dropped, lower case). For a
-    /// ruleset-id entry this is the base before `/{id}`.
+    /// The path as [`normalize_for_match`] reads it, which is what a request is compared
+    /// against exactly. For a ruleset-id entry this is the base before `/{id}`.
     pub path: String,
     /// True when the entry ended in `/{id}` (PUT/DELETE on `.../rulesets` only).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -134,15 +140,46 @@ pub fn default_path(home: &str) -> PathBuf {
     PathBuf::from(home).join(".local/etc/gh-paced/admin-allow")
 }
 
-/// Normalise an entry or request path for exact comparison: drop scheme/host (entries
-/// must not carry one), leading slashes, query/fragment, and any `api/v3/` prefix, then
-/// lower-case. Returns the display path separately in [`normalize_display`].
+/// Normalise an entry or request path for exact comparison: the
+/// canonical segments both sides share, with case folded only where
+/// GitHub itself doesn't tell two spellings apart.
+///
+/// Lower-casing the whole path was the old rule, and it made one entry
+/// for `branches/Main/protection` admit `main` and `MAIN` as well,
+/// although branch names aren't case-insensitive and those may be
+/// three branches. It couldn't simply go, either, since an entry
+/// spelling `repos/OWNER/REPO` has to admit the request that spells
+/// them lower case. So an owner, a repository, an organization and a
+/// collaborator fold, a structural word has already been read as
+/// itself by the canonical segments, and everything else — a branch
+/// however many slashes it holds, a ruleset or hook id, a tail word
+/// nobody named — stays exact. An escaped or suffixed spelling of a
+/// structural word therefore matches the entry that names the call,
+/// while `hooks/1.json` doesn't match `hooks/1`, because the id is
+/// data and an allowlist shouldn't guess at data.
 pub fn normalize_for_match(raw: &str) -> String {
-    normalize_display(raw).to_ascii_lowercase()
+    let mut segments = canonical_endpoint_segments(raw);
+    let fold = |segments: &mut [String], at: usize| {
+        if let Some(segment) = segments.get_mut(at) {
+            *segment = segment.to_ascii_lowercase();
+        }
+    };
+    match segments.first().cloned().as_deref() {
+        Some("repos") => {
+            fold(&mut segments, 1);
+            fold(&mut segments, 2);
+            if segments.get(3).is_some_and(|s| s == "collaborators") {
+                fold(&mut segments, 4);
+            }
+        }
+        Some("orgs") => fold(&mut segments, 1),
+        _ => {}
+    }
+    segments.join("/")
 }
 
-/// Normalise for display: the one endpoint normaliser, plus any
-/// `api/v3/` prefix dropped and case preserved.
+/// Normalise for display: the canonical segments, case and data
+/// preserved, with no scheme, host, query or Enterprise prefix.
 ///
 /// There was a copy here, and it cleaned a different amount from the
 /// classifier's each time either one learned something. First this one
@@ -151,23 +188,16 @@ pub fn normalize_for_match(raw: &str) -> String {
 /// path — with its userinfo standing. Then this copy turned a plain
 /// path's backslashes into slashes while the classifier's didn't, and
 /// neither resolved a dot segment, so `./repos/o/r/hooks` walked past
-/// the check that was supposed to refuse it. An entry and a request now
-/// go through [`normalize_endpoint`] alike, which is what makes an
-/// exact match exact, and only the Enterprise prefix — which the
-/// classifier keeps, since its own admin check drops it — is handled
-/// here.
+/// the check that was supposed to refuse it. Later still, the
+/// Enterprise prefix dropped here by one rule and in the admin check
+/// by another, while search didn't drop it at all. All of them read
+/// [`canonical_endpoint_segments`] now, so the path a refusal prints
+/// is the path the check judged.
 pub fn normalize_display(raw: &str) -> String {
-    let path = normalize_endpoint(raw);
-    // Drop an api/v3/ prefix (matched case-insensitively, as in `admin_only`).
-    let lower = path.to_ascii_lowercase();
-    if lower == "api/v3" {
-        String::new()
-    } else if let Some(rest) = lower.strip_prefix("api/v3/") {
-        // Preserve the case of the remainder from the normalised string.
-        path[path.len() - rest.len()..].to_string()
-    } else {
-        path
-    }
+    // The canonical segments haven't met the scrubber, since a
+    // judgment can't let it delete a segment. A path a refusal
+    // prints has to.
+    strip_credentials(&canonical_endpoint_segments(raw).join("/"))
 }
 
 fn valid_field_name(name: &str) -> bool {
@@ -234,7 +264,7 @@ pub fn parse_contents(text: &str, source: &str) -> Result<Vec<AllowEntry>, Strin
         if display.is_empty() {
             return Err(bad("empty path"));
         }
-        let path = display.to_ascii_lowercase();
+        let path = normalize_for_match(base_raw);
         if is_ruleset_id {
             let last = path.rsplit('/').next().unwrap_or("");
             if last != "rulesets" {
@@ -396,36 +426,57 @@ pub fn check(
     };
     let normalized = normalize_for_match(endpoint);
     let display = normalize_display(endpoint);
-    let Some(entry) = entries.iter().find(|e| e.matches(&method_up, &normalized)) else {
+    let matched: Vec<&AllowEntry> = entries
+        .iter()
+        .filter(|e| e.matches(&method_up, &normalized))
+        .collect();
+    if matched.is_empty() {
         return Err(format!(
             "no admin allowlist entry matches {method_up} {display} (an entry must name the method and the exact path; add one to the host-local allowlist file or set GH_PACED_ALLOW_ADMIN_API=1)"
         ));
-    };
-    if let Some(allowed) = &entry.fields {
+    }
+    // Every entry naming this method and path gets its turn, rather
+    // than the first one deciding alone: a file listing
+    // `fields=default_branch` beside `fields=description` refused a
+    // description-only call, and the order somebody wrote two lines in
+    // isn't a policy. Each entry still has to admit the call on its
+    // own, though, so their fields don't pool into a wider entry the
+    // file never wrote, and a body nobody can inspect still needs an
+    // entry that restricts nothing. When none of them admits it, the
+    // refusal carries every reason, since naming only the first would
+    // send the reader to widen the wrong line.
+    let mut entry = None;
+    let mut refusals: Vec<String> = Vec::new();
+    for candidate in matched {
+        let Some(allowed) = &candidate.fields else {
+            entry = Some(candidate);
+            break;
+        };
         let shown_allowed: Vec<String> = allowed.iter().map(|n| shown_field_name(n)).collect();
         match fields {
-            FieldSet::Unknown(why) => {
-                return Err(format!(
-                    "entry `{}` restricts the body to fields={}, but {why}, so the fields cannot be checked",
-                    entry.display(),
-                    shown_allowed.join(",")
-                ));
-            }
-            FieldSet::Known(sent) => {
-                for f in sent {
-                    if !allowed.contains(f) {
-                        return Err(format!(
-                            "field {:?} is not in the allowlisted fields={} for {} {}",
-                            shown_field_name(f),
-                            shown_allowed.join(","),
-                            method_up,
-                            display
-                        ));
-                    }
+            FieldSet::Unknown(why) => refusals.push(format!(
+                "entry `{}` restricts the body to fields={}, but {why}, so the fields cannot be checked",
+                candidate.display(),
+                shown_allowed.join(",")
+            )),
+            FieldSet::Known(sent) => match sent.iter().find(|f| !allowed.contains(f)) {
+                Some(f) => refusals.push(format!(
+                    "field {:?} is not in the allowlisted fields={} for {} {}",
+                    shown_field_name(f),
+                    shown_allowed.join(","),
+                    method_up,
+                    display
+                )),
+                None => {
+                    entry = Some(candidate);
+                    break;
                 }
-            }
+            },
         }
     }
+    let Some(entry) = entry else {
+        return Err(refusals.join("; and "));
+    };
     // Field names reach the audit and `classify --json` from here, so an
     // implausible one becomes `<field>` even when no entry restricted
     // the body and nothing refused it.
@@ -607,6 +658,128 @@ mod tests {
             "PATCH",
             "https:api.github.com/repos/o/r",
             &known(&["default_branch"])
+        )
+        .is_ok());
+    }
+
+    /// #3381 gh-identity: lower-casing the whole path made one entry
+    /// admit three branches, and taking the first entry that matched
+    /// made the order of two lines a policy.
+    #[test]
+    fn a_branch_keeps_its_case_and_every_entry_gets_its_turn() {
+        let es = entries("PUT repos/OWNER/REPO/branches/Main/protection\n");
+        // The owner and repository fold, and so does a structural
+        // word however it's spelled. The branch doesn't.
+        for endpoint in [
+            "repos/owner/repo/branches/Main/protection",
+            "repos/Owner/Repo/BRANCHES/Main/%70rotection.json",
+            "https://tenant.ghe.com/api/v3/repos/owner/repo/branches/Main/protection",
+        ] {
+            assert!(
+                check(&es, None, "PUT", endpoint, &known(&[])).is_ok(),
+                "{endpoint:?}"
+            );
+        }
+        for endpoint in [
+            "repos/owner/repo/branches/main/protection",
+            "repos/owner/repo/branches/MAIN/protection",
+            "repos/owner/repo/branches/Main.json/protection",
+            "repos/owner/repo/branches/Feat/Main/protection",
+        ] {
+            assert!(
+                check(&es, None, "PUT", endpoint, &known(&[])).is_err(),
+                "{endpoint:?}"
+            );
+        }
+        // A branch with slashes and a dot in it is still one exact
+        // name, and data behind a structural word isn't guessed at.
+        let es = entries(
+            "PUT repos/o/r/branches/Feat/X.1/protection\n\
+             DELETE repos/o/r/hooks/1\n\
+             PUT repos/o/r/collaborators/Someone\n",
+        );
+        assert!(check(
+            &es,
+            None,
+            "PUT",
+            "repos/o/r/branches/Feat/X.1/protection",
+            &known(&[])
+        )
+        .is_ok());
+        assert!(check(
+            &es,
+            None,
+            "PUT",
+            "repos/o/r/branches/feat/X.1/protection",
+            &known(&[])
+        )
+        .is_err());
+        assert!(check(&es, None, "DELETE", "repos/o/r/%68ooks/1", &known(&[])).is_ok());
+        assert!(check(&es, None, "DELETE", "repos/o/r/hooks/1.json", &known(&[])).is_err());
+        // A collaborator folds, as an owner does.
+        assert!(check(
+            &es,
+            None,
+            "PUT",
+            "repos/o/r/collaborators/someone",
+            &known(&[])
+        )
+        .is_ok());
+
+        // Two lines for one call, in either order: whichever line
+        // admits the body on its own admits it, and the entry that
+        // did is the one recorded.
+        for text in [
+            "PATCH repos/o/r fields=default_branch\nPATCH repos/o/r fields=description\n",
+            "PATCH repos/o/r fields=description\nPATCH repos/o/r fields=default_branch\n",
+        ] {
+            let es = entries(text);
+            let ok = check(&es, None, "PATCH", "repos/o/r", &known(&["description"])).unwrap();
+            assert!(ok.entry.contains("fields=description"), "{ok:?}");
+            assert!(check(&es, None, "PATCH", "repos/o/r", &known(&["default_branch"])).is_ok());
+            // Their fields don't pool, and the refusal names both lines
+            // rather than sending the reader to widen the first one.
+            let why = check(
+                &es,
+                None,
+                "PATCH",
+                "repos/o/r",
+                &known(&["default_branch", "description"]),
+            )
+            .unwrap_err();
+            assert!(why.contains("fields=default_branch"), "{why}");
+            assert!(why.contains("fields=description"), "{why}");
+            // A body nobody can inspect needs a line that restricts
+            // nothing, however many restricted lines stand there.
+            assert!(check(
+                &es,
+                None,
+                "PATCH",
+                "repos/o/r",
+                &FieldSet::Unknown("stdin".into())
+            )
+            .is_err());
+        }
+        let es = entries("PATCH repos/o/r fields=default_branch\nPATCH repos/o/r\n");
+        assert!(check(
+            &es,
+            None,
+            "PATCH",
+            "repos/o/r",
+            &FieldSet::Unknown("stdin".into())
+        )
+        .is_ok());
+        // A ruleset id finds its entry behind a restricted line for
+        // the same path too.
+        let es = entries(
+            "PUT repos/o/r/rulesets/{id} fields=name\nPUT repos/o/r/rulesets/{id} fields=target\n",
+        );
+        assert!(check(
+            &es,
+            None,
+            "PUT",
+            "repos/o/r/%72ulesets/42",
+            &known(&["target"])
         )
         .is_ok());
     }
