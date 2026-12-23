@@ -3560,7 +3560,12 @@ async fn a_side_read_answers_from_the_copy_and_its_refresh_waits_out_a_short_rat
     // The refresh behind the answer is rate-limited once and retries
     // after its floor (60 s, `#2855`): advance paused time past it and
     // the retry is sent past the limit the first attempt spent.
-    settled(&state).await;
+    // Each attempt has to have ended before the next step judges it:
+    // `settled` waits only for the shadow and the writer, so the
+    // history count could name a retry still in flight, and the
+    // closing read then answered from the copy while that retry
+    // ran, dated for exactly the reason the product promises.
+    behind_reads_ended(&state).await;
     // A hurried behind read retries nothing itself; the next side read
     // starts it again once the failure back-off has passed. Age the
     // schedule past each back-off the failures set.
@@ -3570,7 +3575,6 @@ async fn a_side_read_answers_from_the_copy_and_its_refresh_waits_out_a_short_rat
             std::time::Instant::now() < deadline,
             "the refresh never sent again after the Retry-After"
         );
-        settled(&state).await;
         clock.advance(61_000);
         state.refresh_schedule.age(Duration::from_secs(61));
         tokio::time::pause();
@@ -3578,8 +3582,11 @@ async fn a_side_read_answers_from_the_copy_and_its_refresh_waits_out_a_short_rat
         tokio::time::resume();
         let body = ok(&state, &list, WRITE_TOKEN).await;
         assert_eq!(thread_ids(&body).len(), 2, "{body}");
+        // Ended, not merely sent: the claim outlives the landing, so
+        // the read after the loop finds the landed page kept, and no
+        // extra turn of the loop takes that page before it can.
+        behind_reads_ended(&state).await;
     }
-    settled(&state).await;
     let body = ok(&state, &list, WRITE_TOKEN).await;
     assert_eq!(thread_ids(&body).len(), 2, "{body}");
     assert!(body.get("refresh_failed").is_none(), "{body}");
