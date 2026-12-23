@@ -24,7 +24,7 @@ from agentctl.client import (
 from agentctl.errors import AgentDeliveryError, AgentPending, AgentPossiblySubmitted, HerdrUnavailable
 from agentctl.subagents import ManagedAgents
 
-from .test_herdr_subagents import FakeManagedClient, setup
+from .test_herdr_subagents import FakeManagedClient, oriented, setup
 
 #: Gap 3 of readback-gaps (a peer that already shows the prompt, with a count that did not rise,
 #: quarantined a prompt the target showed) is closed by #704 misroute-shared-text: a target that
@@ -2802,7 +2802,7 @@ def test_start_brief_a_new_harness_prints_after_five_seconds_is_delivered(
     manager, fake = _harness_prints_late(tmp_path, monkeypatch, after=6.0)
     brief = "a brief the new harness prints only after it finishes starting"
     assert manager.start("worker", cwd=str(tmp_path), harness="claude", brief=brief)["lifecycle"] == "running"
-    assert fake.submitted == [brief] and _failed_documents(manager, "worker") == []
+    assert fake.submitted == [oriented("worker", brief)] and _failed_documents(manager, "worker") == []
 
 
 def test_start_brief_a_new_harness_never_prints_is_quarantined_once(
@@ -2813,7 +2813,7 @@ def test_start_brief_a_new_harness_never_prints_is_quarantined_once(
     with pytest.raises(AgentPossiblySubmitted, match="never showed in pane .* within 30s"):
         manager.start("worker", cwd=str(tmp_path), harness="claude", brief=brief,
                       working_timeout=30.0)
-    assert fake.submitted == [brief]  # never retried
+    assert fake.submitted == [oriented("worker", brief)]  # never retried
     [document] = _failed_documents(manager, "worker")
     assert document["possibly_submitted"] is True
 
@@ -2840,7 +2840,7 @@ def test_prompt_printed_without_its_markdown_markup_is_delivered(
     manager.start("worker", cwd=str(tmp_path), harness="claude", brief=brief)
     later = "then run `make validate` and report the **head** commit"
     manager.send("worker", later)
-    assert fake.submitted == [brief, later] and _failed_documents(manager, "worker") == []
+    assert fake.submitted == [oriented("worker", brief), later] and _failed_documents(manager, "worker") == []
 
 
 # The sender header every `agentctl send` prompt opens with (#609 sender-header-mandatory).

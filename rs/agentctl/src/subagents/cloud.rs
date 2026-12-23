@@ -935,11 +935,55 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(brief) = options.brief.take() {
             options.brief = Some(crate::agent::with_shown_note(&brief, None).into_owned());
         }
-        if options
+        // Owner 358: a cloud start is always fresh, so a brief brings
+        // the orientation with it. It's composed into a separate
+        // prompt and `options.brief` is left alone, because the
+        // record's purpose and the cap check below read the caller's
+        // own words, and a start with no brief creates exactly what
+        // it created before. A leading /goal (the naive predicate
+        // below, multiline included) and a single-line slash brief
+        // both travel bare, since ingress and the harness act on them
+        // only alone; their orientation follows as its own send. The
+        // size check runs on the text that will actually travel as
+        // the first input, orientation included, before any session
+        // exists.
+        let orientation = options.brief.as_ref().map(|_| {
+            self.orientation_text(
+                agent_name,
+                self.prepared_manager_edge().as_ref(),
+                None,
+                true,
+            )
+        });
+        let leading_goal = options
             .brief
             .as_deref()
-            .is_some_and(|brief| brief.len() > MAX_CLOUD_TEXT_BYTES)
-        {
+            .is_some_and(|brief| brief.trim_start().starts_with("/goal"));
+        let slash_brief = !leading_goal
+            && options
+                .brief
+                .as_deref()
+                .is_some_and(crate::orientation::slash_brief);
+        let first_prompt = (!leading_goal)
+            .then(|| {
+                options.brief.as_deref().map(|brief| {
+                    if slash_brief {
+                        brief.to_owned()
+                    } else {
+                        crate::orientation::with_brief(
+                            orientation.as_deref().expect("a brief brings one"),
+                            brief,
+                        )
+                    }
+                })
+            })
+            .flatten();
+        let first_input_bytes = if leading_goal {
+            options.brief.as_deref().map(str::len)
+        } else {
+            first_prompt.as_deref().map(str::len)
+        };
+        if first_input_bytes.is_some_and(|bytes| bytes > MAX_CLOUD_TEXT_BYTES) {
             return Err(fail(format!(
                 "agentcloud brief exceeds {MAX_CLOUD_TEXT_BYTES} bytes; agentcloudctl takes the first input as one argument, so shorten it and send the remainder with agentctl send"
             )));
@@ -983,8 +1027,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .brief
             .as_deref()
             .filter(|brief| brief.trim_start().starts_with("/goal"));
-        if let Some(brief) = options.brief.as_deref().filter(|_| goal_brief.is_none()) {
-            create.extend(["--prompt".to_owned(), brief.to_owned()]);
+        if let Some(prompt) = first_prompt {
+            create.extend(["--prompt".to_owned(), prompt]);
         }
 
         // The project workspace policy places the terminal tab exactly as for a local worker,
@@ -1099,24 +1143,124 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record.lifecycle = "running".to_owned();
         self.save(&record)?;
 
+        // Two stages fail differently here, and the wording keeps
+        // them apart. A workspace-policy refusal is definite,
+        // because nothing was sent. A send error isn't: after the
+        // tool ran, `cloud_send_record`'s own error says the input
+        // may or may not have been delivered and prints the retry
+        // under its idempotency key, so the outer sentence must not
+        // claim it wasn't delivered — an operator who believed that
+        // and resent by hand, rather than with the printed key,
+        // would teach the agent twice.
         let mut deferred = None;
         if let Some(brief) = goal_brief.filter(|_| verified) {
             // The viewer start can take seconds; recheck placement immediately before delivery,
-            // exactly as an ordinary send does.
-            let delivered = self
-                .cloud_workspace_policy(&record)
-                .and_then(|()| self.cloud_send_record(&record, brief, None, SendKind::Brief));
-            if let Err(error) = delivered {
-                deferred = Some(format!(
-                    "session {session} is running and attached, but its /goal brief was not delivered: {error}"
-                ));
+            // exactly as an ordinary send does. The orientation follows
+            // only a goal that actually landed: a refused policy or a
+            // failed goal sends no teaching after it. Cloud is the
+            // transport for both inputs and the kind of neither, so
+            // each record carries what it transported — the goal brief
+            // as the work it is, and the teaching as an orientation,
+            // which no contact proof may read as work.
+            match self.cloud_workspace_policy(&record) {
+                Err(error) => {
+                    deferred = Some(format!(
+                        "session {session} is running and attached, but its /goal brief was not delivered: the workspace policy refused it before anything was sent: {error}"
+                    ));
+                }
+                Ok(()) => match self.cloud_send_record(&record, brief, None, SendKind::Brief) {
+                    Ok(_) => {
+                        if let Err(error) = self.cloud_send_record(
+                            &record,
+                            orientation.as_deref().expect("a brief brings one"),
+                            None,
+                            SendKind::Orientation,
+                        ) {
+                            deferred = Some(format!(
+                                "session {session} is running and attached and its /goal brief was delivered, but sending the orientation after it didn't succeed: {error}"
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        deferred = Some(format!(
+                            "session {session} is running and attached, but sending its /goal brief didn't succeed, and no orientation followed it: {error}"
+                        ));
+                    }
+                },
+            }
+        } else if slash_brief && verified {
+            // The slash brief rode --prompt bare, so no cloud-input
+            // record stands for the work itself; its orientation is
+            // the next input, under the same placement recheck an
+            // ordinary send gets, and it records only itself. The
+            // teaching must not borrow the brief's kind to fill that
+            // gap, since the lane may never have taken the prompt.
+            match self.cloud_workspace_policy(&record) {
+                Err(error) => {
+                    deferred = Some(format!(
+                        "session {session} is running and attached and its slash brief was its first input, but the orientation after it was not delivered: the workspace policy refused it before anything was sent: {error}"
+                    ));
+                }
+                Ok(()) => {
+                    if let Err(error) = self.cloud_send_record(
+                        &record,
+                        orientation.as_deref().expect("a brief brings one"),
+                        None,
+                        SendKind::Orientation,
+                    ) {
+                        deferred = Some(format!(
+                            "session {session} is running and attached and its slash brief was its first input, but sending the orientation after it didn't succeed: {error}"
+                        ));
+                    }
+                }
             }
         }
         if !verified {
-            let brief = if options.brief.is_some() {
-                "the brief was NOT queued; "
+            // Exit 9 verifies no node clause; it says nothing about
+            // a prompt create already carried, so each brief shape
+            // gets the claim the code can actually make. Only a goal
+            // was genuinely withheld. A slash or ordinary brief rode
+            // --prompt and may already be running, so those cases
+            // send the operator to the tab and offer no send command:
+            // that invitation is how the work would run twice.
+            let (brief, next) = if leading_goal {
+                (
+                    "its /goal brief was withheld, because a goal only travels to a verified session, and no orientation was sent; ".to_owned(),
+                    format!(
+                        "inspect it with `{}`, deliver work with `{}`, or retire it with `{}`",
+                        self.agentctl_command(&["status", agent_name]),
+                        self.agentctl_command(&["send", agent_name, "--file", "PROMPT"]),
+                        self.agentctl_command(&["stop", agent_name]),
+                    ),
+                )
+            } else if slash_brief {
+                (
+                    "its slash brief rode --prompt into create and may already be running; its orientation was not sent. Look at the attached tab before sending anything, because sending the brief again could run it twice; ".to_owned(),
+                    format!(
+                        "inspect it with `{}`, or retire it with `{}`",
+                        self.agentctl_command(&["status", agent_name]),
+                        self.agentctl_command(&["stop", agent_name]),
+                    ),
+                )
+            } else if options.brief.is_some() {
+                (
+                    "its brief, with its orientation above it, rode --prompt into create, and exit 9 doesn't say whether the session took it, so the work may or may not be running. Look at the attached tab before sending anything, because sending the brief again could run it twice; ".to_owned(),
+                    format!(
+                        "inspect it with `{}`, or retire it with `{}`",
+                        self.agentctl_command(&["status", agent_name]),
+                        self.agentctl_command(&["stop", agent_name]),
+                    ),
+                )
             } else {
-                ""
+                (
+                    String::new(),
+                    format!(
+                        "inspect it with `{}`, deliver work with `{}`, or retire it with `{}`",
+                        self.agentctl_command(&["status", agent_name]),
+                        self.agentctl_command(&["send", agent_name, "--file", "PROMPT"]),
+                        self.agentctl_command(&["stop", agent_name]),
+                    ),
+                )
             };
             let note = record
                 .agentcloud
@@ -1124,10 +1268,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .and_then(|cloud| cloud.create_note.clone())
                 .map_or_else(String::new, |note| format!(" ({note})"));
             deferred = Some(format!(
-                "agentcloudctl create exited 9: session {session} exists but its node clause is UNVERIFIED{note}; {brief}the agentterm tab is attached. Do not start it again: inspect it with `{}`, deliver work with `{}`, or retire it with `{}`",
-                self.agentctl_command(&["status", agent_name]),
-                self.agentctl_command(&["send", agent_name, "--file", "PROMPT"]),
-                self.agentctl_command(&["stop", agent_name]),
+                "agentcloudctl create exited 9: session {session} exists but its node clause is UNVERIFIED{note}; {brief}the agentterm tab is attached. Do not start it again: {next}"
             ));
         }
         if let Some(message) = deferred {
@@ -3240,6 +3381,13 @@ if [ "$verb" = send ] && [ -n "${AGENTCLOUD_SESSION_ID:-}" ]; then
     exit 1
   fi
 fi
+if [ -f "$dir/responses/$verb.exit-second" ]; then
+  count=$(ls "$dir/calls" | grep -c -- "-$verb$" || true)
+  if [ "$count" -ge 2 ]; then
+    echo "agentcloudctl: the service didn't answer" >&2
+    exit "$(cat "$dir/responses/$verb.exit-second")"
+  fi
+fi
 [ -f "$dir/responses/$verb.stdout" ] && cat "$dir/responses/$verb.stdout"
 [ -f "$dir/responses/$verb.sleep" ] && sleep "$(cat "$dir/responses/$verb.sleep")"
 [ -f "$dir/responses/$verb.stderr" ] && cat "$dir/responses/$verb.stderr" >&2
@@ -3472,6 +3620,22 @@ exit 0
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
+    /// The kind the cloud-input record for one send call carries.
+    /// Cloud is the transport, so the record has to name the prompt
+    /// it transported rather than the way it travelled.
+    fn noted_kind(fixture: &Fixture, call: &[String]) -> Value {
+        let at = call
+            .iter()
+            .position(|word| word == "--idempotency-key")
+            .unwrap();
+        let noted: Value = agent::read_private_json(&fixture.root.join(format!(
+            "registry/agents/sub-worker/cloud-inputs/{}.json",
+            call[at + 1]
+        )))
+        .unwrap();
+        noted["send_kind"].clone()
+    }
+
     #[test]
     fn start_creates_the_session_then_attaches_agentterm_in_a_new_tab() {
         let fixture = Fixture::new();
@@ -3481,29 +3645,38 @@ exit 0
             .unwrap();
 
         let calls = fixture.calls();
-        assert_eq!(
-            calls[0],
-            strings(&[
-                "create",
-                "--ws-url",
-                ENDPOINT,
-                "--title",
-                "sub-worker",
-                "--harness",
-                "claude-code",
-                "--model",
-                "claude-opus",
-                "--effort",
-                "high",
-                "--provision",
-                "--envspec",
-                "monorepo",
-                "--purpose",
-                "sub-worker checkout",
-                "--prompt",
-                "Run hostname, then reply DONE.",
-            ])
+        // Owner 358: the cloud orientation (no watcher reads it)
+        // stands above the brief in the one --prompt, exact bytes.
+        let prompt = crate::orientation::with_brief(
+            &crate::orientation::render(
+                Some("sub-worker"),
+                None,
+                &crate::orientation::default_markers(),
+                true,
+            ),
+            "Run hostname, then reply DONE.",
         );
+        let mut expected = strings(&[
+            "create",
+            "--ws-url",
+            ENDPOINT,
+            "--title",
+            "sub-worker",
+            "--harness",
+            "claude-code",
+            "--model",
+            "claude-opus",
+            "--effort",
+            "high",
+            "--provision",
+            "--envspec",
+            "monorepo",
+            "--purpose",
+            "sub-worker checkout",
+            "--prompt",
+        ]);
+        expected.push(prompt);
+        assert_eq!(calls[0], expected);
         assert_eq!(calls[1], ["list", "--ws-url", ENDPOINT]);
         let commands = fixture.herdr.commands.lock().unwrap().clone();
         assert_eq!(commands.len(), 1);
@@ -3549,6 +3722,10 @@ exit 0
         assert!(
             !record["arguments"].to_string().contains("reply DONE"),
             "the brief is input, not launch policy"
+        );
+        assert!(
+            !record["arguments"].to_string().contains("orientation"),
+            "neither is its orientation"
         );
     }
 
@@ -3607,7 +3784,74 @@ exit 0
     }
 
     #[test]
+    fn a_cloud_prompt_names_the_manager_and_counts_the_orientation() {
+        // The record doesn't exist when the prompt is composed, so
+        // the manager comes from the prepared edges and the
+        // designation (owner 358). A brief that fits alone and
+        // doesn't fit taught refuses before any session exists.
+        let fixture = Fixture::new();
+        fixture.list_row(true);
+        fixture.start(None).unwrap();
+        let template = fixture.record();
+        let mut coord = template.clone();
+        coord["name"] = json!("coord");
+        coord["token"] = json!("coord-generation");
+        coord["pane_id"] = json!("coord-pane");
+        coord["tab_id"] = json!("coord-tab");
+        coord["session_value"] = Value::Null;
+        coord["native_session"] = Value::Null;
+        coord.as_object_mut().unwrap().remove("managed_by");
+        coord.as_object_mut().unwrap().remove("created_by");
+        let directory = fixture.root.join("registry/agents/coord");
+        DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        agent::atomic_json(&directory.join("agent.json"), &coord).unwrap();
+        fixture.manager().coordinator_set("coord").unwrap();
+        fixture
+            .manager()
+            .start_with_reasoning_effort(
+                "directed",
+                &fixture.root,
+                "high",
+                fixture.options(Some("the task")),
+            )
+            .unwrap();
+        let calls = fixture.calls();
+        let create = calls.iter().rev().find(|call| call[0] == "create").unwrap();
+        let prompt = &create[create.iter().position(|arg| arg == "--prompt").unwrap() + 1];
+        assert_eq!(
+            prompt,
+            &crate::orientation::with_brief(
+                &crate::orientation::render(
+                    Some("directed"),
+                    Some("coord"),
+                    &crate::orientation::default_markers(),
+                    true,
+                ),
+                "the task",
+            )
+        );
+        let calls = fixture.calls().len();
+        let brief = "x".repeat(MAX_CLOUD_TEXT_BYTES - 10);
+        let error = fixture
+            .manager()
+            .start_with_reasoning_effort(
+                "oversized",
+                &fixture.root,
+                "high",
+                fixture.options(Some(&brief)),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeds"), "{error}");
+        assert_eq!(fixture.calls().len(), calls, "a session was created anyway");
+    }
+
+    #[test]
     fn unverified_create_keeps_the_session_attached_but_fails_loudly() {
+        // An ordinary brief rode --prompt, orientation above it, and
+        // exit 9 says nothing about whether the session took it.
+        // The old wording claimed neither was queued and offered a
+        // send, which is how the work would run twice.
         let fixture = Fixture::new();
         fixture.respond(
             "create",
@@ -3616,13 +3860,132 @@ exit 0
             Some(9),
         );
         let message = fixture.start(Some("task")).unwrap_err().to_string();
-        assert!(message.contains("UNVERIFIED"));
-        assert!(message.contains("brief was NOT queued"));
-        assert!(message.contains("Do not start it again"));
+        assert!(message.contains("UNVERIFIED"), "{message}");
+        assert!(message.contains("may or may not be running"), "{message}");
+        assert!(
+            message.contains("Look at the attached tab before sending anything"),
+            "{message}"
+        );
+        assert!(!message.contains("NOT queued"), "{message}");
+        assert!(!message.contains("deliver work with"), "{message}");
+        assert!(message.contains("Do not start it again"), "{message}");
         let record = fixture.record();
         assert_eq!(record["lifecycle"], "running");
         assert_eq!(record["agentcloud"]["verified"], false);
         assert_eq!(fixture.herdr.commands.lock().unwrap().len(), 1);
+        // The prompt really did ride create, which is the point.
+        assert!(fixture.calls()[0].contains(&"--prompt".to_owned()));
+
+        // A goal is the one definite case: it was withheld, so the
+        // send command is safe to offer.
+        let fixture = Fixture::new();
+        fixture.respond("create", Some(&format!("{SESSION}\n")), None, Some(9));
+        let message = fixture
+            .start(Some("/goal finish the migration"))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("was withheld"), "{message}");
+        assert!(message.contains("no orientation was sent"), "{message}");
+        assert!(message.contains("deliver work with"), "{message}");
+        assert!(!fixture.calls()[0].contains(&"--prompt".to_owned()));
+        assert!(!fixture.verbs().iter().any(|verb| verb == "send"));
+
+        // A slash brief may already be running bare; only its
+        // orientation definitely wasn't sent.
+        let fixture = Fixture::new();
+        fixture.respond("create", Some(&format!("{SESSION}\n")), None, Some(9));
+        let message = fixture.start(Some("/help")).unwrap_err().to_string();
+        assert!(
+            message.contains("slash brief rode --prompt into create and may already be running"),
+            "{message}"
+        );
+        assert!(
+            message.contains("its orientation was not sent"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Look at the attached tab before sending anything"),
+            "{message}"
+        );
+        assert!(!message.contains("deliver work with"), "{message}");
+        assert!(!fixture.verbs().iter().any(|verb| verb == "send"));
+
+        // No brief at all keeps the old next steps.
+        let fixture = Fixture::new();
+        fixture.respond("create", Some(&format!("{SESSION}\n")), None, Some(9));
+        let message = fixture.start(None).unwrap_err().to_string();
+        assert!(message.contains("deliver work with"), "{message}");
+        assert!(!message.contains("brief"), "{message}");
+    }
+
+    #[test]
+    fn a_cloud_send_that_didnt_succeed_never_claims_nothing_arrived() {
+        // After the tool ran, the inner error says the input may or
+        // may not have been delivered and prints the idempotent
+        // retry. The outer sentence used to say "was not delivered",
+        // inviting a hand resend that teaches the agent twice. A
+        // policy refusal stays definite, and its test is
+        // `a_deferred_startup_goal_rechecks_the_workspace_policy`.
+        let check = |message: &str| {
+            assert!(
+                message.contains("may or may not have been delivered"),
+                "{message}"
+            );
+            assert!(message.contains("--message-id"), "{message}");
+            assert!(message.contains("idempotency key"), "{message}");
+            assert!(!message.contains("was not delivered"), "{message}");
+            assert!(!message.contains("after it was not:"), "{message}");
+        };
+        // The slash brief's orientation.
+        let fixture = Fixture::new();
+        fixture.respond("send", None, Some("orchestrator unavailable\n"), Some(1));
+        let message = fixture.start(Some("/help")).unwrap_err().to_string();
+        assert!(
+            message.contains("sending the orientation after it didn't succeed"),
+            "{message}"
+        );
+        check(&message);
+        // The goal itself, with no teaching after it.
+        let fixture = Fixture::new();
+        fixture.respond("send", None, Some("orchestrator unavailable\n"), Some(1));
+        let message = fixture
+            .start(Some("/goal finish the migration"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("sending its /goal brief didn't succeed"),
+            "{message}"
+        );
+        check(&message);
+        assert_eq!(
+            fixture
+                .verbs()
+                .iter()
+                .filter(|verb| *verb == "send")
+                .count(),
+            1,
+            "no orientation follows a failed goal"
+        );
+        // The goal landed and only its orientation didn't succeed.
+        let fixture = Fixture::new();
+        fs::write(fixture.root.join("tools/responses/send.exit-second"), "1").unwrap();
+        let message = fixture
+            .start(Some("/goal finish the migration"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("/goal brief was delivered, but sending the orientation"),
+            "{message}"
+        );
+        check(&message);
+        assert_eq!(
+            fixture
+                .verbs()
+                .iter()
+                .filter(|verb| *verb == "send")
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -3650,6 +4013,54 @@ exit 0
         assert_eq!(calls[1][0], "send");
         assert_eq!(calls[1][6], "/goal finish the migration");
         assert!(!calls[1].contains(&"--end-of-turn".to_owned()));
+        // The goal travels bare, so ingress still consumes it; the
+        // orientation is the next input, whole (owner 358).
+        assert_eq!(calls[2][0], "send");
+        assert_eq!(
+            calls[2][6],
+            crate::orientation::render(
+                Some("sub-worker"),
+                None,
+                &crate::orientation::default_markers(),
+                true,
+            )
+        );
+        // The goal is the work, and the teaching behind it isn't.
+        assert_eq!(noted_kind(&fixture, &calls[1]), "brief");
+        assert_eq!(noted_kind(&fixture, &calls[2]), "orientation");
+    }
+
+    #[test]
+    fn a_slash_brief_rides_the_prompt_bare_and_its_orientation_follows() {
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        fixture.start(Some("/help")).unwrap();
+        let calls = fixture.calls();
+        let prompt = calls[0].iter().position(|arg| arg == "--prompt").unwrap();
+        assert_eq!(calls[0][prompt + 1], "/help");
+        assert_eq!(calls[1][0], "send");
+        assert_eq!(
+            calls[1][6],
+            crate::orientation::render(
+                Some("sub-worker"),
+                None,
+                &crate::orientation::default_markers(),
+                true,
+            )
+        );
+        // No record stands for a brief create carried, and the
+        // teaching doesn't borrow its kind to fill the gap.
+        assert_eq!(noted_kind(&fixture, &calls[1]), "orientation");
+        // And a start with no brief sends nothing at all.
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        fixture.start(None).unwrap();
+        assert!(
+            !fixture.verbs().iter().any(|verb| verb == "send"),
+            "{:?}",
+            fixture.verbs()
+        );
+        assert!(!fixture.calls()[0].contains(&"--prompt".to_owned()));
     }
 
     #[test]
@@ -5737,12 +6148,35 @@ exit 0
             message.contains("/goal brief was not delivered"),
             "{message}"
         );
+        assert!(
+            message.contains("before anything was sent"),
+            "a policy refusal is the definite stage: {message}"
+        );
         assert!(message.contains("\"elsewhere\""), "{message}");
         assert!(
             !fixture.verbs().iter().any(|verb| verb == "send"),
-            "the goal was delivered to a misplaced agent"
+            "the goal, or its orientation, was delivered to a misplaced agent"
         );
         assert_eq!(fixture.record()["lifecycle"], "running");
+
+        // The slash orientation takes the same recheck, with the
+        // same definite wording: its brief was the first input, and
+        // nothing else was sent.
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        *fixture.herdr.relabel_on_command.lock().unwrap() = Some("elsewhere".to_owned());
+        let message = fixture
+            .manager()
+            .with_project_workspace(Some("subagents"))
+            .start("sub-worker", &fixture.root, fixture.options(Some("/help")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("orientation after it was not delivered"),
+            "{message}"
+        );
+        assert!(message.contains("before anything was sent"), "{message}");
+        assert!(!fixture.verbs().iter().any(|verb| verb == "send"));
     }
 
     #[test]

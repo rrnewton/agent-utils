@@ -98,6 +98,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Permission bypass at launch | supported | supported | supported | n/a | supported |
 | Chat-bridge delivery | supported | supported | supported | partial | supported (all five) |
 | Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | supported (event log) |
+| One-time orientation (owner 358) | supported | supported | supported | none (adopt-only) | supported (all five) |
 | Bridge-down alert (#3059) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) |
 | Chat authorship stamp (#3060 chat-authorship-events) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | partial (capture, proved registered command; no trace) | supported (log capture, proved command, trace; approval is bridge) |
 | Lifecycle-lock ranks (#2834) | supported | supported | supported | supported | supported (durable queue) |
@@ -1890,8 +1891,9 @@ per-harness authorship fixtures yet.
 ### Watcher notices (DONE / BLOCKED / idle / stalled)
 
 `agentctl adv ops watch-agents` classifies every watched agent each pass and
-queues notices to its coordinator: a `DONE:`/`BLOCKED:` verdict
-(child-done), idle without a verdict, stalled, approval prompt, dead,
+queues notices to its coordinator: a verdict in the registry's
+`done_markers`, `DONE:`/`BLOCKED:` by default (child-done; see the
+orientation row for the pinned `--done-marker` warning), idle without a verdict, stalled, approval prompt, dead,
 turn-queued, tool-blocked, stream-silent, and more (`EpisodeKind` in
 `rs/agentctl/src/agent_watch.rs`). Verdicts are read from the last reply
 on screen, whatever harness drew it; progress evidence is per-harness.
@@ -1994,6 +1996,65 @@ in the quick check or the rest either, until a later pass reads the tree.
 The row's cells above still stand as written for notices. An unknown TUI's
 screen verdict is partial coverage for the episode, exactly as its cell
 says; only the stamp asks for more evidence than the notice does.
+
+### One-time orientation (owner 358)
+
+agentctl teaches the shared rules once, from one renderer per edition
+(`rs/agentctl/src/orientation.rs`, `py/agentctl/orientation.py`), and
+`agentctl orientation` prints the same text on request. Nothing here
+reads a screen, so the cells turn on which conversation agentctl itself
+starts rather than on what a harness draws.
+
+- **Claude Code, Codex, Muse**: supported. A fresh interactive start
+  with a brief carries the text above the brief, a single-line slash
+  brief travels bare with the orientation queued behind it, and in Rust
+  a fresh revive or switch, a replace, a turnover successor and a
+  restore that rides a revive each get it exactly once
+  (`rs/agentctl/src/subagents.rs`, `subagents/revive.rs`,
+  `subagents/headless/turnover.rs`). Resumed conversations, ordinary
+  sends, batches and chat requests never repeat it, and a hand-written
+  sender header under the orientation still stamps the queue item.
+- **Unknown TUI**: none, and honestly so. agentctl refuses to start an
+  unknown harness, so every such record arrives by adoption, and
+  adoption hands over no brief. The command still answers that agent
+  when it asks.
+- **Headless**: supported for all five, because the brief's own queue
+  item carries the pair where batching can't split it
+  (`rs/agentctl/src/subagents/headless.rs`); a slash brief queues bare
+  first. Codex rests on the same fake conformance as its other cells.
+- **agentcloud**: supported, with a paragraph of its own. No watcher
+  reads a cloud verdict, so the text puts the verdict word and the
+  whole report in the reply a person reads; a goal or slash brief stays
+  bare, a refused goal sends no teaching after it, and the size check
+  counts the orientation before the session exists
+  (`rs/agentctl/src/subagents/cloud.rs`). See
+  [agentcloud](#agentcloud).
+
+The verdict words are `done_markers` in the registry's `settings.json`,
+read tolerantly with `DONE:` / `BLOCKED:` as the fallback, and
+`watch-agents` reads the same key. A watcher that still pins
+`--done-marker` wins for itself and warns on stderr, so that one
+configuration can teach and watch for different words until the words
+move into settings. Briefless starts, `chat launch`, adopt and
+attach-self, a turn-runner `reset`, `anchor --new-conversation` and
+`herdr-subagents` stay untaught in every column, and a crash just after
+a fresh revive removes its journal can lose the orientation with the
+queue carry.
+
+Two parts don't diverge by harness at all, because they're registry
+and queue code. The manager the text names comes from the
+role-effective tree above where a chain is recorded — the nearest
+reachable manager on that tree, else the designated coordinator
+where it's reachable too — so a nominal, finished, departing or
+parked manager doesn't collect reports in any cell; a Python start
+still names the ancestry-proved caller it can't record an edge for.
+Teaching that queues as its own item stamps the non-work
+`orientation` send kind, and teaching above a brief, catch-up or
+handoff prompt rides that prompt's kind, so a lesson by itself never
+cancels a finished stamp. The auto-fresh notice behind a teaching
+barrier stays `brief`, because it tells the lane to continue its
+previous task. A turn-runner's numbered turns aren't
+queue documents and carry no kind.
 
 ### Lifecycle-lock ranks (#2834)
 
@@ -2111,7 +2172,10 @@ terminal input (#1136 raw-message-bridge; `rs/agentctl/src/chat_runtime/raw.rs`)
 Every prompt `agentctl send` delivers otherwise opens with a mandatory
 sender header (#609 sender-header-mandatory), slash-shaped text included,
 except a proved `--raw-slash` command (next row;
-`rs/agentctl/src/sender_header.rs`).
+`rs/agentctl/src/sender_header.rs`). A start's single-line slash brief
+also travels bare, with its one-time orientation following as its own
+message rather than prose above it; that isn't a `send`, and the
+orientation row owns the detail.
 
 - **Claude Code, Codex, Muse**: supported — typed through the harness's
   normal submission path, header omitted.
@@ -2910,6 +2974,7 @@ say where that matters.
 | Boxed launch, masked paths | none | partial (slot: cgroup only, userns refused by name, #3328; masks none) |
 | No MCP servers | supported (`--no-mcp`) | supported (`--no-mcp`) |
 | Harness switch in place, replace | none, refused by name | n/a |
+| One-time orientation | supported (the generic start) | supported (the generic queue) |
 
 The details a reader needs before trusting a cell:
 
@@ -3118,6 +3183,27 @@ differential lockstep for the interactive core, but it is not identical:
   journal naming the cwd at revive, and keeps the manual
   retire-stale-registration plus adopt recovery for interrupted
   revives.
+- The one-time orientation is mirrored, within what this edition
+  starts: a fresh interactive brief and a turn-runner brief each carry
+  it once, a slash brief goes bare with the text queued or sent as the
+  next numbered turn, and `agentctl orientation` answers blanks for an
+  unknown caller. The local bytes match Rust for the same inputs, cross
+  pins the literal, and `done_markers` reads with the same bounds and
+  fallback (`py/agentctl/orientation.py`). A Python start names the
+  proved caller, else the designated coordinator, because this edition
+  records no manager edge; the command does read the role-effective
+  tree where a chain stands, so a nominal manager isn't named. Replace, turnover, cloud, the wrapper and a fresh revive
+  are Rust paths here, since a Python revive resumes, and
+  `herdr-subagents`, `reset` and `anchor --new-conversation` stay
+  untaught.
+- `agentctl adv delivery receipt NAME ID` is real in this edition now,
+  through the same reader as `status --message`, `--json` and exit
+  statuses included (`py/agentctl/cli.py`, `py/agentctl/sessions.py`).
+  It covers an interactive queue and its archive; numbered turn-runner
+  turns and Rust wrapper or cloud journals stay outside it. A printed
+  `receipt` field keeps the old `agentctl receipt NAME ID` spelling in
+  both editions, as printed exact commands do, so the cross differential
+  compares that field exactly rather than normalizing it.
 - Where the two editions disagree, this matrix records the Rust
   edition, and the disagreement itself is a cell to fix, not a detail
   to omit.
@@ -3140,7 +3226,15 @@ agentctl-live-model-change). `send --raw-slash` refuses it before
 anything is queued (#2838); slash-shaped `send` text, `/goal` included,
 arrives attributed under the sender header and is not interpreted. It is deliberately not a matrix column — its
 support is defined by that list, not by the screen-driven rows — but any
-change to it still updates this section under the same rule.
+change to it still updates this section under the same rule. A fresh
+cloud start with a brief does get the one-time orientation, though, with
+the cloud paragraph that admits nobody is watching: the verdict word and
+the whole report belong in the reply a person reads. A goal, several
+lines included, and a single-line slash brief travel bare with the text
+behind them, only after the brief lands, and the size check counts the
+pair before any session exists. A briefless cloud start teaches nothing,
+and `agentctl orientation` still answers a cloud record with the cloud
+text.
 
 Chat authorship (#3060 chat-authorship-events) stands here too. Capture
 names the bridge target named in configuration, with no generation. The

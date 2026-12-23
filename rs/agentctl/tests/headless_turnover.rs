@@ -411,7 +411,19 @@ fn a_headless_agent_turns_over_to_a_fresh_session_that_reads_the_handoff_first()
         "{}",
         seen[0]
     );
+    // Owner 358: the successor is taught inside that first prompt,
+    // under the turnover header, and the queued work behind it
+    // repeats nothing.
+    assert!(
+        seen[0].contains("You are to-turn, an agent managed through agentctl.")
+            && seen[0].contains("Run agentctl orientation to read this again.")
+            && seen[0].find("Run agentctl orientation").unwrap()
+                < seen[0].find("Mechanical handoff").unwrap(),
+        "{}",
+        seen[0]
+    );
     assert!(seen[1].ends_with("queued two"), "{}", seen[1]);
+    assert!(!seen[1].contains("agentctl orientation"), "{}", seen[1]);
     assert!(first_input_of(&fixture.inputs(), &first)
         .iter()
         .all(|text| !text.ends_with("queued two")));
@@ -1091,4 +1103,80 @@ fn the_mark_stands_through_a_cancelled_prompt_and_a_wrong_session_wrapper() {
         "{}",
         seen[0]
     );
+}
+
+#[test]
+fn a_standing_prompt_proves_by_the_journalled_words_not_a_fresh_render() {
+    // Owner 358: the orientation renders once and journals before the
+    // prompt queues. A manager and a settings file that both changed
+    // between feeding and the rerun therefore can't refuse the
+    // prompt this turnover already fed, and the successor reads the
+    // words it was actually given.
+    let Some(fixture) = Fixture::new() else {
+        eprintln!("python3 not installed; skipping");
+        return;
+    };
+    start_no_launch(&fixture);
+    let first = fixture.session();
+    private(
+        &fixture.registry.join(".lineage/to-turn/handoffs/3.md"),
+        b"the handoff\n",
+    );
+    let orientation = "You are to-turn, and you answer to old-lead through agentctl.\n\n\
+        When you stop working on an assignment, open your reply with one of two words. \
+        DONE: means the work is finished.\n\nRun agentctl orientation to read this again.";
+    let mut journal = crafted(&fixture, "feeding", "mechanical");
+    journal["old_session"] = json!(first);
+    journal["orientation"] = json!(orientation);
+    write_journal(&fixture, &journal);
+    let mut switched = record(&fixture);
+    switched["headless"]["session"] = json!(FRESH);
+    switched["headless"]["takeover"] = json!({
+        "schema": "agentctl-headless-takeover/v1",
+        "token": NONCE,
+        "state": "turnover",
+        "purpose": "turnover",
+        "since": 1.5,
+        "systemd_unit": null,
+    });
+    write_record(&fixture, &switched);
+    let prompt = format!("turnover-{NONCE}");
+    private(
+        &queue_file(&fixture, "inbox.v2", &prompt),
+        format!(
+            "{}\n",
+            json!({
+                "id": prompt,
+                "text": format!(
+                    "[from agentctl-turnover via agentctl]\n{orientation}\n\n\
+                     You are to-turn. You continue the work of this agent's previous \
+                     session ({first}), which was turned over to you. Its handoff \
+                     follows, and it is all you have of that session. Messages that \
+                     were still waiting for it come after this one.\n\nthe handoff"
+                ),
+                "queued_at": 1.5,
+                "delivery_attempts": 0,
+                "from": "agentctl",
+                "priority": "urgent",
+                "deliver": "now",
+                "not_after": null,
+            })
+        )
+        .as_bytes(),
+    );
+    // Both changed under the standing prompt: the registry teaches
+    // other words now, and no record answers to old-lead.
+    fs::write(
+        fixture.registry.join("settings.json"),
+        r#"{"done_markers": ["FINISHED:", "STUCK:"]}"#,
+    )
+    .unwrap();
+    let turned = fixture.json(&["turnover", "to-turn", "--wait", "60"]);
+    assert_eq!(turned["turned_over"], true, "{turned:#}");
+    fixture.wait_for("the fresh session's handoff", || {
+        !first_input_of(&fixture.inputs(), FRESH).is_empty()
+    });
+    let seen = first_input_of(&fixture.inputs(), FRESH);
+    assert!(seen[0].contains("answer to old-lead"), "{}", seen[0]);
+    assert!(!seen[0].contains("FINISHED:"), "{}", seen[0]);
 }

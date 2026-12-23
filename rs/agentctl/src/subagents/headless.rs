@@ -1445,6 +1445,62 @@ fn stamp_owner_agent(item: &mut Value, from: &str) {
     }
 }
 
+/// The stamps only agentctl's own headless work carries, beside the
+/// routing fields every enqueue writes.
+#[derive(Default)]
+struct HeadlessStamps<'a> {
+    /// How the wrapper must order the item. An item carrying one
+    /// stays in ordinary `inbox/`, never the `inbox.v2/` every other
+    /// headless item takes, so both editions' drainers can see and
+    /// honour it.
+    delivery_order: Option<&'a agent_queue::queue::DeliveryOrder>,
+    /// The brief's own header sender, when it had one.
+    sender: Option<&'a str>,
+    /// Derive no sender from `$AGENTCTL_AGENT`. The headless model
+    /// has no absent sender — `from` is what the wrapper and the
+    /// event log read — so agentctl's own words say `agentctl`,
+    /// which is the truth and what those readers already default to,
+    /// rather than borrowing the shell that queued them.
+    no_derived_sender: bool,
+}
+
+/// A slash pair's second write, settled: the brief when it queued,
+/// else the orientation withdrawn and the state named. Orientation
+/// first is what makes a crash leave visible teaching whose missing
+/// dependency releases it; an error the process can see is different,
+/// because teaching standing alone beside a brief that never queued
+/// would spend a fresh conversation's first turn on nothing, and the
+/// operator can still stop the record or send work deliberately.
+/// Its own function so a test can hand it the failure a fixture can't
+/// cause between two writes.
+fn finish_slash_pair(
+    queue_root: &Path,
+    agent_name: &str,
+    orientation_id: &str,
+    brief: Result<agent_queue::queue::Enqueued>,
+) -> Result<agent_queue::queue::Enqueued> {
+    let error = match brief {
+        Ok(brief) => return Ok(brief),
+        Err(error) => error,
+    };
+    let withdrawn = match agent_queue::queue::cancel(
+        queue_root,
+        orientation_id,
+        "its slash brief could not be queued, so the orientation was withdrawn",
+    ) {
+        Ok(agent_queue::queue::CancelOutcome::SetAside) => {
+            "the orientation was withdrawn untyped".to_owned()
+        }
+        Ok(outcome) => {
+            format!("withdrawing the orientation answered {outcome:?}, so check its receipt")
+        }
+        Err(cancel) => format!("withdrawing the orientation also failed: {cancel}"),
+    };
+    Err(fail(format!(
+        "agent {agent_name:?} is registered and running with no wrapper launched and          nothing queued for it, because its slash brief couldn't be queued: {error};          {withdrawn}. Stop it, or send work deliberately"
+    )))
+}
+
 /// How long to wait for queue items to settle, and whether they did.
 struct Settled {
     delivered: Vec<String>,
@@ -2074,21 +2130,127 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         drop(direct_lock);
         let queue_root = self.queue(agent_name)?;
         agent_queue::queue::prepare(&queue_root)?;
+        // Owner 358: a fresh conversation with a brief gets the
+        // orientation inside the brief's own queue item, so batching
+        // can't split the pair or order the teaching after the task.
+        // Composed here, after the purpose and cap reads above, and
+        // `options.brief` stays pristine for the roster message. A
+        // resumed session, and a start with no brief, queue exactly
+        // what they queued before.
         let brief_id = match options.brief.as_deref().filter(|text| !text.is_empty()) {
-            Some(text) => Some(
-                self.enqueue_headless(
-                    &queue_root,
-                    text,
-                    None,
-                    "normal",
-                    "turn-boundary",
-                    None,
-                    false,
-                    None,
-                    SendKind::Brief,
-                )?
-                .id,
-            ),
+            Some(text) => {
+                // Raw selectors resume too (owner 358 review).
+                let orientation = (!resumed
+                    && !crate::profiles::raw_resume_selector(&options.harness, &options.arguments))
+                .then(|| self.orientation_for_record(&record, &record.name, false));
+                let slash = orientation
+                    .as_ref()
+                    .filter(|_| crate::orientation::slash_brief(text));
+                if let Some(orientation) = slash {
+                    // A single-line slash brief travels bare, so the
+                    // pair queues whole before any wrapper exists,
+                    // under one delivery lock, orientation first. Its
+                    // `after` names the brief's deterministic id, so
+                    // the wrapper can't pick or batch the teaching
+                    // ahead of the command, and a crash between the
+                    // writes leaves visible teaching whose missing
+                    // dependency releases it rather than an untaught
+                    // slash alone. Both texts are checked before the
+                    // first write, which takes the deterministic
+                    // failures off the table; a second write that
+                    // still fails withdraws the first. The brief
+                    // carries the work and the teaching doesn't, so
+                    // a crash that leaves the orientation standing
+                    // alone hasn't given the lane anything a verdict
+                    // stamp or contact proof could count.
+                    for candidate in [orientation.as_str(), text] {
+                        if let Some(refusal) = crate::agent::enqueue_refusal(candidate, false, None)
+                        {
+                            return Err(fail(format!(
+                                "agent {agent_name:?} is registered and running with no \
+                                 wrapper launched and nothing queued for it: {refusal}"
+                            )));
+                        }
+                    }
+                    let suffix = &format!("{:x}", Sha256::digest(record.token.as_bytes()))[..16];
+                    let brief_id = format!("brief-{suffix}");
+                    let orientation_id = format!("orientation-{suffix}");
+                    let order = agent_queue::queue::DeliveryOrder::After {
+                        id: brief_id.clone(),
+                    };
+                    let header_sender = crate::agent::header_sender(text);
+                    let identity = agent_queue::queue::directory_identity(&queue_root)?;
+                    let brief = {
+                        let _delivery = agent_queue::queue::lock_delivery(
+                            &queue_root,
+                            identity,
+                            &agent_queue::fsio::Blocking,
+                        )?;
+                        self.enqueue_headless_stamped(
+                            &queue_root,
+                            orientation,
+                            Some(&orientation_id),
+                            "normal",
+                            "turn-boundary",
+                            None,
+                            false,
+                            None,
+                            SendKind::Orientation,
+                            &HeadlessStamps {
+                                delivery_order: Some(&order),
+                                sender: header_sender.as_deref(),
+                                no_derived_sender: true,
+                            },
+                            false,
+                        )
+                        .map_err(|error| {
+                            fail(format!(
+                                "agent {agent_name:?} is registered and running with no \
+                                 wrapper launched and nothing queued for it, because its \
+                                 orientation couldn't be queued: {error}"
+                            ))
+                        })?;
+                        self.enqueue_headless_stamped(
+                            &queue_root,
+                            text,
+                            Some(&brief_id),
+                            "normal",
+                            "turn-boundary",
+                            None,
+                            false,
+                            None,
+                            SendKind::Brief,
+                            &HeadlessStamps::default(),
+                            false,
+                        )
+                    };
+                    // The lock is down, so withdrawing sets the item
+                    // aside rather than only tombstoning it.
+                    Some(finish_slash_pair(&queue_root, agent_name, &orientation_id, brief)?.id)
+                } else {
+                    // One item, and it's the brief whether or not
+                    // the teaching rides above it: a resumed lane's
+                    // brief is work on exactly the same terms.
+                    let prompt = match &orientation {
+                        Some(orientation) => crate::orientation::with_brief(orientation, text),
+                        None => text.to_owned(),
+                    };
+                    Some(
+                        self.enqueue_headless(
+                            &queue_root,
+                            &prompt,
+                            None,
+                            "normal",
+                            "turn-boundary",
+                            None,
+                            false,
+                            None,
+                            SendKind::Brief,
+                        )?
+                        .id,
+                    )
+                }
+            }
             None => None,
         };
         // The lock goes into the launch rather than down here (#3328
@@ -3060,7 +3222,47 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         supersede_key: Option<&str>,
         kind: SendKind,
     ) -> Result<agent_queue::queue::Enqueued> {
-        let from = headless_sender()?;
+        self.enqueue_headless_stamped(
+            queue_root,
+            text,
+            message_id,
+            priority,
+            deliver,
+            not_after,
+            raw,
+            supersede_key,
+            kind,
+            &HeadlessStamps::default(),
+            true,
+        )
+    }
+
+    /// [`Self::enqueue_headless`] with agentctl's own stamps.
+    /// `serialize` is false only when the caller already holds the
+    /// delivery lock across a pair of writes, since the lock isn't
+    /// re-entrant. The kind is the caller's to name on this path
+    /// too, since a pair's two items aren't the same prompt and
+    /// neither may inherit the other's answer.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_headless_stamped(
+        &self,
+        queue_root: &Path,
+        text: &str,
+        message_id: Option<&str>,
+        priority: &str,
+        deliver: &str,
+        not_after: Option<u64>,
+        raw: bool,
+        supersede_key: Option<&str>,
+        kind: SendKind,
+        stamps: &HeadlessStamps<'_>,
+        serialize: bool,
+    ) -> Result<agent_queue::queue::Enqueued> {
+        let from = match stamps.sender.filter(|sender| !sender.contains(':')) {
+            Some(sender) => sender.to_owned(),
+            None if stamps.no_derived_sender => "agentctl".to_owned(),
+            None => headless_sender()?,
+        };
         // A text the wrapper could never hand over is refused here, so the sender learns it
         // (#2804); a headless harness reads its input from a pipe, so no size limit applies.
         if let Some(refusal) = crate::agent::enqueue_refusal(text, raw, None) {
@@ -3069,11 +3271,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(key) = supersede_key {
             agent_queue::queue::validate_supersede_key(key)?;
         }
+        if stamps.delivery_order.is_some()
+            && (not_after.is_some() || supersede_key.is_some() || raw)
+        {
+            return Err(fail(
+                "a delivery_order item stays in inbox/: it cannot also carry not_after, \
+                 a supersede key or raw provenance",
+            ));
+        }
         Ok(agent_queue::queue::enqueue_into_outcome(
             queue_root,
-            agent_queue::queue::Lane::InboxV2,
+            if stamps.delivery_order.is_some() {
+                agent_queue::queue::Lane::Inbox
+            } else {
+                agent_queue::queue::Lane::InboxV2
+            },
             message_id,
-            true,
+            serialize,
             &agent_queue::fsio::Blocking,
             |identifier| {
                 // A raw item is the one shared definition (`agent::enqueued_item`, #1223
@@ -3106,6 +3320,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 });
                 if let Some(key) = supersede_key {
                     item[agent_queue::queue::SUPERSEDE_KEY] = json!(key);
+                }
+                if let Some(order) = stamps.delivery_order {
+                    item[agent_queue::queue::DELIVERY_ORDER] =
+                        serde_json::to_value(order).expect("a delivery order serializes");
                 }
                 if let Some(queued) =
                     crate::prompt_time::queue_deferred(text, crate::prompt_time::now_millis())
@@ -4531,6 +4749,64 @@ pub(super) fn stop_would_end_caller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slash_brief_that_couldnt_queue_withdraws_its_orientation() {
+        // The failure a fixture can't cause between two writes,
+        // handed to the helper that owns it: the orientation is set
+        // aside untyped, and the error names the whole state rather
+        // than leaving a running record with teaching alone.
+        let dir = std::env::temp_dir().join(format!(
+            "agentctl-headless-pair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        agent_queue::queue::prepare(&dir).unwrap();
+        agent_queue::queue::enqueue(
+            &dir,
+            Some("orientation-1"),
+            true,
+            &agent_queue::fsio::Blocking,
+            |identifier| {
+                json!({"id": identifier, "text": "teaching", "queued_at": 1,
+                       "delivery_attempts": 0,
+                       "delivery_order": {"kind": "after", "id": "brief-1"}})
+            },
+        )
+        .unwrap();
+        let error = finish_slash_pair(
+            &dir,
+            "worker",
+            "orientation-1",
+            Err(fail("the queue directory refused the write")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no wrapper launched"), "{error}");
+        assert!(error.contains("nothing queued"), "{error}");
+        assert!(error.contains("withdrawn untyped"), "{error}");
+        assert!(
+            error.contains("Stop it, or send work deliberately"),
+            "{error}"
+        );
+        assert_eq!(
+            agent_queue::queue::message_state(&dir, "orientation-1").unwrap(),
+            Some(agent_queue::queue::MessageState::Cancelled)
+        );
+        // And a brief that queued passes straight through.
+        let brief = agent_queue::queue::Enqueued {
+            id: "brief-1".to_owned(),
+            superseded: Vec::new(),
+        };
+        assert_eq!(
+            finish_slash_pair(&dir, "worker", "orientation-1", Ok(brief.clone())).unwrap(),
+            brief
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_vanished_or_cancelled_input_is_never_delivered() {

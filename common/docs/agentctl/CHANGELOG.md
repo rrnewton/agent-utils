@@ -7,6 +7,74 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-24
+
+### Added
+
+- A fresh conversation gets one short orientation, and nothing
+  routine repeats it (owner 358). A fresh start with a brief carries
+  the text above the brief — interactive in either edition, the Rust
+  headless wrapper in the brief's own queue item, a Python turn-runner
+  lane, and a cloud session with a paragraph that admits no watcher
+  reads its verdict — while a fresh revive or switch sends it alone
+  before the carried queue, a replace and a turnover successor carry
+  it in their journalled prompts, and restore rides the revive. A
+  slash or goal brief travels bare with the orientation behind it,
+  only after the brief lands, and a refused goal teaches nobody.
+  Resumed conversations, ordinary sends, batches and chat requests
+  get nothing, and neither do briefless starts, `chat launch`,
+  adoption or a turn-runner `reset`, because agentctl won't wake a
+  turn just to teach. `agentctl orientation` prints the same rendered
+  text on request, blanks for an unknown caller, writing nothing.
+  The text teaches the verdict words an agent may claim — waiting is
+  blocked, with the wait named in the same line — beside
+  `agentctl send`, `--queue-only` toward a manager, and no completion
+  message where a watcher runs; the chat silence reminders and
+  failure notices didn't move.
+- The registry owns its verdict words. `done_markers` in
+  `settings.json` is what both the orientation and `watch-agents`
+  read, with `DONE:` / `BLOCKED:` where the value is absent or
+  unusable and exactly two meaning finished, then blocked. A watcher
+  that still pins `--done-marker` wins for itself and warns on stderr
+  that orientations render the registry's words.
+- The Python edition runs `agentctl adv delivery receipt NAME ID`
+  through the same reader as `status --message`, `--json` and exit
+  statuses included, so the spelling the orientation teaches is real
+  in both editions. A printed `receipt` field keeps the old
+  `agentctl receipt NAME ID` spelling in both, as printed exact
+  commands do, and the cross differential compares it exactly now.
+- The manager an orientation names and the kind its queue item
+  carries both follow 0.50.0 rather than the raw records. A recorded
+  chain is read through the role-effective tree, with the nearest
+  reachable manager on that tree winning and the designated
+  coordinator as the fallback only where it's reachable too, so a
+  nominal, finished, departing or parked manager doesn't collect a
+  lane's reports just because an old edge names it; a Python start is
+  the one exception, because that edition records no edge and still
+  names the ancestry-proved caller who created the lane, else the
+  designated coordinator. Teaching that queues as its own item — the
+  item behind a slash or goal brief, and a fresh revive's teaching
+  barrier — stamps `orientation`, a new `send_kind` that isn't work,
+  while the auto-fresh notice behind that barrier stays `brief`,
+  since it tells the lane to continue its previous task, and
+  teaching above a brief, catch-up or handoff prompt rides that
+  prompt's own kind. The brief in the pair stays `brief`, since a
+  start brief doesn't become a raw command or a goal just because the
+  harness acts on it only alone. That keeps a lesson from cancelling
+  a finished stamp where the work beside it was refused, filed, or
+  made of notices, and the open set reads the new stamp as unknown
+  work in an older build rather than making the item unreadable.
+
+### Fixed
+
+- An auto-fresh Muse revive can succeed at all. Verification expected
+  a resume selector the fresh launch never carried, so it refused
+  every candidate as unpinned; the journal now records the typed fresh
+  start, an interrupted auto-fresh revive is recognisable on the
+  rerun, and verification trusts the attempt it recorded. A restore
+  catch-up for a fresh conversation also stops claiming a launch
+  brief holds the task, since no fresh restore path sends one.
+
 ## [0.50.9] - 2026-12-24
 
 ### Fixed

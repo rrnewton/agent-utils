@@ -54,6 +54,14 @@ while keeping their terminals available for direct inspection.
    agentctl status reviewer
    ```
 
+   Your brief keeps only the task, because agentctl puts a one-time
+   orientation above a fresh conversation's brief: who's who, the
+   `DONE:` and `BLOCKED:` verdict words (waiting counts as blocked),
+   and how to message other agents. A resumed conversation and a start
+   with no brief get nothing, and later sends don't repeat it;
+   `agentctl orientation` prints the same text whenever you want to
+   read it.
+
    Those defaults are the JSON scripts have always parsed. When you want a
    versioned document instead, `agentctl list --json`, `status --json`,
    `doctor --json`, `profiles --json`, `capabilities --json` and

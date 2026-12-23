@@ -169,6 +169,9 @@ def test_send_kinds_match_the_generated_schema() -> None:
     assert send_kind["type"] == "string"
     assert "oneOf" not in send_kind and "enum" not in send_kind
     assert tuple(cast(list[str], send_kind["examples"])) == SEND_KINDS
+    # Fourteen, agentctl's own teaching among them: the equality
+    # above would still hold if both sides lost a kind together.
+    assert len(SEND_KINDS) == 14 and "orientation" in SEND_KINDS
     for kind in SEND_KINDS:
         assert validate({"text": "x", "send_kind": kind}, schema, schema) == []
     assert validate({"text": "x", "send_kind": "from-the-future"}, schema, schema) == []

@@ -28,7 +28,7 @@ from .test_agentctl_adopt import prepare_legacy_dead, setup_foreign
 from .test_agentctl_sessions import (
     _EdenLayout, _eden_layout, _eden_payload, _fake_wrkslots, _host_alias, _muse_slot_fake,
 )
-from .test_herdr_subagents import FakeManagedClient, setup
+from .test_herdr_subagents import FakeManagedClient, oriented, setup
 
 
 def test_send_queue_only_persists_pending_without_typing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -109,7 +109,7 @@ def test_start_holds_its_generation_lock_through_brief_and_returned_status(tmp_p
     monkeypatch.setattr(fake, "pane_info", info)
     result = manager.start("worker", cwd=str(tmp_path), brief="this generation's task")
     assert result["lifecycle"] == "running"
-    assert fake.submitted == ["this generation's task"]
+    assert fake.submitted == [oriented("worker", "this generation's task")]
 
 
 def test_start_holds_registry_identity_lock_through_native_session_commit(

@@ -1761,7 +1761,7 @@ fn check_agentctl(
     }
     match subcommand {
         "status" | "list" | "read" | "capabilities" | "profiles" | "tree" | "approvals"
-        | "requests" | "help" | "quickstart" | "userguide" => Ok(()),
+        | "requests" | "help" | "orientation" | "quickstart" | "userguide" => Ok(()),
         "tail" => {
             if arguments
                 .iter()

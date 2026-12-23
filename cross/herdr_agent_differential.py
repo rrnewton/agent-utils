@@ -193,6 +193,11 @@ def _normalize_recovery_text(value: str) -> str:
     digest, and any other 64-hex value, is compared exactly.
     """
     value = re.sub(r"sha256:[0-9a-f]{12}", "sha256:<TOKEN>", value)
+    # Agentctl's own internal queue identifiers derive from the
+    # generation token (owner 358), so the spelling and the relation
+    # between a pair are the parity claim and the digest isn't.
+    value = re.sub(r"\b(brief|orientation|revive-orientation|revive-fresh)-[0-9a-f]{12}\b",
+                   r"\1-<TOKEN>", value)
     return re.sub(r"(--expected-record-sha256[= ])[0-9a-f]{64}(?![0-9a-f])",
                   r"\1<RECORD_SHA256>", value)
 
@@ -2023,12 +2028,12 @@ def _queue_snapshot(root: Path, queue: str) -> dict[str, object]:
                         # tab spellings canonicalize by shape as well —
                         # a delivery_pane stamp (#2874) must compare equal
                         # before and after archiving.
-                        return re.sub(
+                        return _normalize_recovery_text(re.sub(
                             r"w1:t\d+", "w1:t1",
                             re.sub(r"w1:p\d+", "w1:p1",
                                    item.replace(pane_id, "w1:p1")
                                    .replace(tab_id, "w1:t1")
-                                   .replace(terminal_id, "term-1")))
+                                   .replace(terminal_id, "term-1"))))
                     if isinstance(item, dict):
                         return {key: canon(entry) for key, entry in item.items()}
                     if isinstance(item, list):
@@ -2066,7 +2071,8 @@ def _queue_snapshot(root: Path, queue: str) -> dict[str, object]:
                     value["artifact"] = _MESSAGE_ID.sub(
                         "<MESSAGE_ID>", str(value["artifact"])
                     )
-            snapshot[_MESSAGE_ID.sub("<MESSAGE_ID>", relative)] = value
+            snapshot[_normalize_recovery_text(
+                _MESSAGE_ID.sub("<MESSAGE_ID>", relative))] = value
     return snapshot
 
 

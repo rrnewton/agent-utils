@@ -322,7 +322,7 @@ fn catch_up_text(name: &str, row: &Value, report: &Value, epoch: &RestoreEpoch) 
          Read your queued messages first, then check the state of your work and continue where \
          you left off.{}",
         if fresh {
-            " Your conversation started fresh with no memory of the previous one: your launch brief holds your task."
+            " Your conversation started fresh with no memory of the previous one, and no launch brief carried your task over: reconstruct it from your working tree, your notes and handoff files, and your queued messages."
         } else {
             ""
         }
@@ -352,7 +352,14 @@ mod tests {
         assert!(text.contains("continue where"), "{text}");
         assert!(!text.contains("started fresh"), "{text}");
         let fresh = json!({"name": "lane", "action": "revived-fresh"});
-        assert!(catch_up_text("lane", &fresh, &host, &epoch(None)).contains("started fresh"));
+        let text = catch_up_text("lane", &fresh, &host, &epoch(None));
+        assert!(text.contains("started fresh"), "{text}");
+        // No fresh restore path sends a launch brief, so the pitch
+        // must not claim one holds the task (owner 358).
+        assert!(
+            text.contains("no launch brief carried your task over"),
+            "{text}"
+        );
         // #3039: a user-manager restart is not a host restart, and a
         // run that detected no restart claims none.
         let manager = json!({"restart_detected": true, "manager_restart_detected": true});

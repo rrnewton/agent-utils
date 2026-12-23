@@ -1712,6 +1712,29 @@ impl Proof {
     }
 }
 
+/// A fresh conversation one revive starts, carried from the plan
+/// through the journal to the finished result (owner 358). The
+/// candidate drops the fresh mark and `StartOptions.resume` names a
+/// session either way, so without this an interrupted auto-fresh
+/// revive couldn't be recognised on the rerun, and its notice —
+/// the brief the old plan set and nothing ever sent — stayed lost.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct FreshStart {
+    /// The fresh conversation's session, as the plan chose it.
+    session: String,
+    /// Why it's fresh, as the mark or the auto-fresh plan said.
+    reason: String,
+    /// The auto-fresh Muse notice, when this plan minted the
+    /// session itself; an explicit mark has none, since whoever
+    /// marked it owns the explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
+    /// Keys a newer agentctl added, kept when this record is written back (#809
+    /// chat-bridge-json-forward-compat).
+    #[serde(flatten)]
+    unknown: crate::forward_compat::KeptKeys,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Journal {
     #[serde(skip)]
@@ -1730,6 +1753,12 @@ pub(super) struct Journal {
     stopped_record_sha256: String,
     ready_record_sha256: Option<String>,
     proof: Proof,
+    /// The fresh conversation this revive starts, when it starts
+    /// one (owner 358). Absent in a resumed revive and in every
+    /// journal an older build wrote; the stopped record's own mark
+    /// still answers for an explicit fresh one of those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fresh: Option<FreshStart>,
     /// Keys a newer agentctl added, kept when this record is written back (#809
     /// chat-bridge-json-forward-compat).
     #[serde(flatten)]
@@ -1737,11 +1766,22 @@ pub(super) struct Journal {
 }
 
 /// The outcome of carrying one archived queue into its new generation (#1413).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct QueueCarry {
     carried: Vec<Value>,
     archived: Vec<Value>,
     uncertain: Vec<Value>,
+}
+
+/// What a finished revive queue work left in the new queue, durable before
+/// its journal went (owner 358): the fresh start it recognised, the
+/// teaching and notice it queued as barriers, and the carry it made. The
+/// caller drains once and judges all of it from the queue's actual state,
+/// so nothing here claims a delivery.
+struct FinishedQueue {
+    fresh: Option<FreshStart>,
+    orientation: Option<(String, Option<String>)>,
+    carry: QueueCarry,
 }
 
 pub(super) fn token(value: &str) -> bool {
@@ -2002,6 +2042,10 @@ fn parse_journal(path: &Path) -> Result<Journal> {
             .as_deref()
             .is_some_and(|value| !valid_digest(value))
         || (journal.phase != "launching" && journal.ready_record_sha256.is_none())
+        || journal.fresh.as_ref().is_some_and(|fresh| {
+            !valid_metadata_text(&fresh.session)
+                || fresh.notice.as_deref().is_some_and(str::is_empty)
+        })
         || !journal.proof.valid()
     {
         return Err(invalid());
@@ -2183,6 +2227,8 @@ struct LaunchPlan {
     /// launched candidate makes such an id durable; a dry run must
     /// not name it (#1603 agentctl-orphaned-harness).
     ephemeral_native: bool,
+    /// The fresh conversation this plan starts, when it starts one.
+    fresh: Option<FreshStart>,
     project_workspace: Option<String>,
     slot_command: Option<String>,
     relay_command: Option<String>,
@@ -2542,9 +2588,22 @@ fn with_declared_overrides(record: &AgentRecord, argv: Vec<String>) -> Result<Ve
     Ok(out)
 }
 
-/// The exact harness arguments a revive of `record` launches.
-fn expected_arguments(record: &AgentRecord, pinned: Option<&str>) -> Result<Vec<String>> {
-    if let Some((session, _)) = fresh_revive(record) {
+/// The exact harness arguments a revive of `record` launches, and
+/// so the arguments its candidate must carry. `fresh` is the attempt's
+/// fresh session from its journal (owner 358), which an auto-fresh
+/// Muse revive needs here: no mark stands on its old record, so
+/// reading only the mark expected a `resume` selector the fresh
+/// launch never carried, and every auto-fresh candidate failed
+/// verification as unpinned.
+fn expected_arguments(
+    record: &AgentRecord,
+    pinned: Option<&str>,
+    fresh: Option<&str>,
+) -> Result<Vec<String>> {
+    if let Some(session) = fresh
+        .map(str::to_owned)
+        .or_else(|| fresh_revive(record).map(|(session, _)| session))
+    {
         if let Some(argv) = spec_arguments(record) {
             let argv = launch_spec::fresh_arguments(&record.harness, &argv, &session)?;
             return with_declared_overrides(record, argv);
@@ -3186,16 +3245,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ..StartOptions::default()
         };
         options.reuse_pane = reuse_pane;
-        if auto_fresh_muse {
-            options.brief = Some(format!(
-                "You are {name}, restarted fresh after an outage because Muse cannot resume \
-                 the previous conversation. Working directory: {cwd}. Check `agentctl status \
-                 {name}` and your queued messages (`agentctl prompts {name}`), then continue \
-                 your previous task from the repository state.",
-                name = record.name,
-                cwd = record.cwd
-            ));
-        }
+        // The notice rides the plan, not `options.brief`: `launch`
+        // never read a brief, so the old brief here reached nobody
+        // and an auto-fresh lane started with no explanation at all.
+        let fresh_start = fresh.as_ref().map(|(session, reason)| FreshStart {
+            session: session.clone(),
+            reason: reason.clone(),
+            notice: auto_fresh_muse.then(|| {
+                format!(
+                    "You are {name}, restarted fresh after an outage because Muse cannot resume \
+                     the previous conversation. Working directory: {cwd}. Check `agentctl status \
+                     {name}` and your queued messages (`agentctl prompts {name}`), then continue \
+                     your previous task from the repository state.",
+                    name = record.name,
+                    cwd = record.cwd
+                )
+            }),
+            unknown: Default::default(),
+        });
         let base = harness_arguments(&record.harness, record.model.as_deref(), None, &[])?;
         if !policy.starts_with(&base) {
             return Err(fail("recorded harness policy arguments are inconsistent"));
@@ -3301,7 +3368,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &structured,
             )?,
         };
-        self.finish_launch_plan(record, options, arguments, native, auto_fresh_muse, cwd)
+        self.finish_launch_plan(
+            record,
+            options,
+            arguments,
+            native,
+            auto_fresh_muse,
+            fresh_start,
+            cwd,
+        )
     }
 
     /// Launch what the spec says: its arguments with one explicit resume, and the environment
@@ -3388,10 +3463,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             launch_spec::replay_arguments(&record.harness, &argv, &native.value)?
         };
         let arguments = with_declared_overrides(record, arguments)?;
-        self.finish_launch_plan(record, options, arguments, native, false, cwd)
+        let fresh_start = fresh_revive(record).map(|(session, reason)| FreshStart {
+            session,
+            reason,
+            notice: None,
+            unknown: Default::default(),
+        });
+        self.finish_launch_plan(record, options, arguments, native, false, fresh_start, cwd)
     }
 
     /// The slot boxing, workspace policy, and identity checks every revive plan shares.
+    #[allow(clippy::too_many_arguments)]
     fn finish_launch_plan(
         &self,
         record: &AgentRecord,
@@ -3399,6 +3481,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         arguments: Vec<String>,
         native: NativeSession,
         ephemeral_native: bool,
+        fresh: Option<FreshStart>,
         cwd: PathBuf,
     ) -> Result<LaunchPlan> {
         // A new plan's chosen conversation must agree with every
@@ -3694,6 +3777,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             arguments,
             native,
             ephemeral_native,
+            fresh,
             project_workspace,
             slot_command,
             relay_command,
@@ -4364,6 +4448,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: &AgentRecord,
         old: &AgentRecord,
+        fresh: Option<&FreshStart>,
     ) -> Result<bool> {
         // The candidate is the durable pin for a discovered
         // conversation (#1603 agentctl-orphaned-harness): a fresh
@@ -4374,12 +4459,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .as_ref()
             .map(|native| native.value.as_str())
             .or(record.resume.as_deref());
-        let native = revive_conversation(old, pinned)?;
+        // The journal's fresh attempt decides beside the mark: an
+        // auto-fresh plan minted its session itself, so no mark
+        // stands anywhere (owner 358).
+        let fresh_session = fresh
+            .map(|fresh| fresh.session.clone())
+            .or_else(|| fresh_revive(old).map(|(session, _)| session));
+        let native = match &fresh_session {
+            Some(session) => NativeSession::new(&old.harness, session, "asserted"),
+            None => revive_conversation(old, pinned)?,
+        };
         // A fresh harness that doesn't assign ids launches with no
         // selectors (#3090), so its candidate names only what capture
         // observed after launch — or nothing yet. The marker id is the
         // attempt's identity, never a conversation to verify against.
-        let observed_fresh = fresh_revive(old).is_some()
+        let observed_fresh = fresh_session.is_some()
             && !crate::harness::adapter(&old.harness)
                 .is_some_and(|adapter| adapter.assigns_session_id());
         let selectors_match =
@@ -4448,7 +4542,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         for effective in effectives {
             // An unrebuildable recorded generation is no match, not
             // an error: the refusal stays the ordinary one (#1992).
-            let expected_arguments = match expected_arguments(effective, Some(&native.value)) {
+            let expected_arguments = match expected_arguments(
+                effective,
+                Some(&native.value),
+                fresh_session.as_deref(),
+            ) {
                 Ok(arguments) => arguments,
                 Err(_) if std::ptr::eq(effective, old) => return Ok(false),
                 Err(error) => return Err(error),
@@ -4526,8 +4624,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record: &AgentRecord,
         old: &AgentRecord,
         proof: &Proof,
+        fresh: Option<&FreshStart>,
     ) -> Result<()> {
-        if !self.candidate_policy_matches(record, old)?
+        if !self.candidate_policy_matches(record, old, fresh)?
             || !matches!(
                 record.lifecycle.as_str(),
                 "running" | "starting" | "launch_failed"
@@ -5059,7 +5158,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 if journal.ready_record_sha256.is_some() && candidate.lifecycle != "running" {
                     return Err(fail("ready revive candidate lifecycle changed"));
                 }
-                if let Err(error) = self.verify_candidate(candidate, old, &journal.proof) {
+                if let Err(error) =
+                    self.verify_candidate(candidate, old, &journal.proof, journal.fresh.as_ref())
+                {
                     // An unpinned live candidate revive would pin and
                     // publish (#1934) plans as recover, not blocked.
                     if !Self::candidate_unpinned(candidate)
@@ -5192,6 +5293,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// Setup precedes the durable launch latch, so a zero-claim orphan can be preserved safely.
+    #[allow(clippy::too_many_arguments)]
     fn preserve_unlaunched_setup(
         &self,
         old: &AgentRecord,
@@ -5200,6 +5302,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         content: &[u8],
         proof: &Proof,
         planned: &str,
+        fresh: Option<&FreshStart>,
     ) -> Result<()> {
         match fs::symlink_metadata(operation) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -5270,7 +5373,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .map_err(|_| fail("invalid orphaned revive candidate"))?;
                 candidate.validate_loaded(&staged.path.join("agent.json"), &old.name)?;
                 if candidate.lifecycle != "starting"
-                    || !self.candidate_policy_matches(&candidate, old)?
+                    || !self.candidate_policy_matches(&candidate, old, fresh)?
                     || candidate.extra.get("revived_from") != Some(&json!(old.token))
                     || candidate.pane_reported_by_agentctl
                     || candidate.workspace_id.is_some()
@@ -5292,10 +5395,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     || !candidate.goal_messages.is_empty()
                     || candidate.goal_session_id.is_some()
                     || candidate.goal_command.is_some()
-                    || candidate
-                        .native_session
-                        .as_ref()
-                        .is_none_or(|native| native.source != "asserted")
+                    || match &candidate.native_session {
+                        // A fresh harness that mints its own ids
+                        // stages no selector at all (#3090); every
+                        // other candidate names its asserted pin.
+                        None => {
+                            !(fresh.is_some() || fresh_revive(old).is_some())
+                                || crate::harness::adapter(&old.harness)
+                                    .is_some_and(|adapter| adapter.assigns_session_id())
+                        }
+                        Some(native) => native.source != "asserted",
+                    }
                 {
                     return Err(fail(
                         "orphaned revive candidate may have been launched; no automatic relaunch",
@@ -5897,6 +6007,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             None,
             false,
             None,
+            true,
         )
     }
 
@@ -7033,6 +7144,73 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok((answer, judged))
     }
 
+    /// The whole first prompt a replace queues: the sender header, the
+    /// preamble, the orientation under the new name, the handoff and the
+    /// task, with their headings. The plan and the real run compose
+    /// through here, so a dry run can never approve bytes the run would
+    /// refuse. `record` supplies only the edge and token the orientation
+    /// reads, which a target clone and the standing record share.
+    fn replace_first_prompt(
+        &self,
+        record: &AgentRecord,
+        name: &str,
+        harness: &str,
+        from: &str,
+        from_session: Option<&str>,
+        options: &ReplaceOptions,
+    ) -> String {
+        let mut text = format!(
+            "{}\n[agentctl replace] You are {}, starting a fresh {harness} \
+             session for a new task. Your previous {from} conversation{} \
+             ended and did not carry over, and neither did its chat \
+             bindings or children. Background shells, monitors, \
+             crons and goals from before are gone.",
+            options.sender_header,
+            options.new_name.as_deref().unwrap_or(name),
+            from_session
+                .map(|session| format!(" ({session})"))
+                .unwrap_or_default()
+        );
+        // Owner 358: the orientation rides this journalled prompt, under
+        // the sender header it already opens with and taught under the
+        // new name, since the rename happens after the revive. A crash
+        // rerun reuses the prior journal's text whole, so nobody is
+        // taught twice, and the generic revive path is suppressed for a
+        // replace.
+        text.push_str(&format!(
+            "\n\n{}",
+            self.orientation_for_record(
+                record,
+                options.new_name.as_deref().unwrap_or(name),
+                false,
+            )
+        ));
+        if let Some(handoff) = &options.handoff {
+            text.push_str(&format!(
+                "\n\n## Handoff from the previous session\n\n{}",
+                handoff.trim_end()
+            ));
+        }
+        text.push_str(&format!("\n\n## Your task\n\n{}", options.brief));
+        text
+    }
+
+    /// The exact refusal the enqueue would apply to a replace's composed
+    /// first prompt, with the collapsed-paste warning beside it. Brief
+    /// plus handoff isn't the text that queues, and measuring that subset
+    /// missed near-limit prompts until the session had already exited.
+    fn check_replace_prompt(prompt: &str) -> std::result::Result<(), String> {
+        if let Some(refusal) =
+            agent::enqueue_refusal(prompt, false, Some(agent::MAX_TYPED_PROMPT_BYTES))
+        {
+            return Err(refusal);
+        }
+        if let Ok(Some(warning)) = agent::prompt_size_check(prompt) {
+            eprintln!("agentctl replace: {warning}");
+        }
+        Ok(())
+    }
+
     /// Plan a replace, changing nothing.
     pub fn replace_plan(&self, name: &str, options: &ReplaceOptions) -> Result<Value> {
         let record = self.load(name)?;
@@ -7091,6 +7269,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(effort) = &options.effort {
             crate::profiles::validate_effort(&harness, effort)?;
         }
+        // The identical bytes the run would journal, checked with the
+        // identical refusal, so the plan can't approve a replace that
+        // the run refuses at its first step.
+        let from_session = record
+            .effective_native_session()
+            .map(|n| n.value)
+            .or_else(|| record.session_value.clone());
+        Self::check_replace_prompt(&self.replace_first_prompt(
+            &record,
+            name,
+            &harness,
+            &record.harness,
+            from_session.as_deref(),
+            options,
+        ))
+        .map_err(fail)?;
         let waiting = self.replace_waiting(&record, None)?;
         if !waiting.is_empty() && options.pending == ReplacePending::Refuse {
             return Err(self.pending_refusal(name, &waiting));
@@ -7810,30 +8004,59 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .and_then(|doc| doc["replace"]["brief"].as_str().map(str::to_owned))
             .or_else(|| {
                 replace.map(|options| {
-                    let mut text = format!(
-                        "{}\n[agentctl replace] You are {}, starting a fresh {} \
-                         session for a new task. Your previous {from} conversation{} \
-                         ended and did not carry over, and neither did its chat \
-                         bindings or children. Background shells, monitors, \
-                         crons and goals from before are gone.",
-                        options.sender_header,
-                        options.new_name.as_deref().unwrap_or(name),
-                        target.harness,
-                        from_session
-                            .as_deref()
-                            .map(|s| format!(" ({s})"))
-                            .unwrap_or_default()
-                    );
-                    if let Some(handoff) = &options.handoff {
-                        text.push_str(&format!(
-                            "\n\n## Handoff from the previous session\n\n{}",
-                            handoff.trim_end()
-                        ));
-                    }
-                    text.push_str(&format!("\n\n## Your task\n\n{}", options.brief));
-                    text
+                    self.replace_first_prompt(
+                        &target,
+                        name,
+                        &target.harness,
+                        &from,
+                        from_session.as_deref(),
+                        options,
+                    )
                 })
             });
+        // The composed prompt is judged before anything changes, with
+        // the exact refusal its enqueue would apply. Composition used
+        // to sit below the side effects, so a near-limit brief lost a
+        // forced lane its turn and its queue, exited the session, may
+        // have recycled the slot, and only then refused at the queue,
+        // with every rerun refusing the same journalled text.
+        if let Some(prompt) = &first_prompt {
+            let already_queued = brief_id.as_ref().is_some_and(|id| {
+                self.queue(name)
+                    .is_ok_and(|queue| agent::message_state(&queue, id).is_ok_and(|s| s.is_some()))
+            });
+            if !already_queued {
+                if let Err(refusal) = Self::check_replace_prompt(prompt) {
+                    let phase = prior
+                        .as_ref()
+                        .and_then(|doc| doc["phase"].as_str())
+                        .unwrap_or_default();
+                    return Err(fail(
+                        if prior.is_some() && !matches!(phase, "planned" | "exiting" | "") {
+                            format!(
+                                "the journalled first prompt can never be queued: {refusal}. \
+                             The old session has already exited and the replace journal \
+                             stands at {}, so no rerun with this brief can finish it; \
+                             recover the lane by hand from that journal (a shorter task \
+                             needs a fresh lane or a hand-edited journal, never a rerun \
+                             that pretends nothing changed)",
+                                journal_path.display()
+                            )
+                        } else if prior.is_some() {
+                            format!(
+                                "the journalled first prompt can never be queued: {refusal}. \
+                             The session hasn't exited, and the standing journal at {} \
+                             carries this same brief, so finish or discard that replace \
+                             before starting a shorter one",
+                                journal_path.display()
+                            )
+                        } else {
+                            refusal
+                        },
+                    ));
+                }
+            }
+        }
         // Preparation runs only when the replace actually severs:
         // bindings not kept, and the policy `Refuse` or `End`, since
         // `--keep-bindings` keeps the former tokens whatever the policy
@@ -8624,9 +8847,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 self.await_harness_gone(name, &id)?;
             }
             // The brief queues now, with the old harness gone and before
-            // the revive. Revive carries pending items with their ids and
-            // order and drains them itself, so the brief lands first and a
-            // message arriving during the relaunch lands behind it.
+            // the revive, and queue_first has already cancelled whatever
+            // arrived during the exit. The revive carries and drains it,
+            // but the brief carries no barrier: an owner prompt arriving
+            // during the relaunch still goes first, as it always has.
             if let Some(options) = replace {
                 if !options.keep_checkout && record.slot.is_some() && recycled.is_none() {
                     let plan = slot_plan.borrow().clone();
@@ -8797,6 +9021,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 true,
                 Some(&journal_path),
                 revive_departure.as_ref(),
+                replace.is_none(),
             )?
         };
         let new = self.load(name)?;
@@ -8894,6 +9119,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .map(|s| format!(" ({s})"))
                     .unwrap_or_default()
             );
+            let notice_id = format!("harness-switch-{}", &fresh[..8.min(fresh.len())]);
             if let Err(e) = self.send_identified(
                 name,
                 &brief,
@@ -8901,10 +9127,60 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     ready_timeout: Duration::from_secs(60),
                     ..DrainOptions::of_kind(agent::SendKind::Brief)
                 },
-                Some(&format!("harness-switch-{}", &fresh[..8.min(fresh.len())])),
+                Some(&notice_id),
                 None,
             ) {
-                notes.push(format!("handoff notice not queued: {e}"));
+                // A notice pending behind the teaching's barrier is
+                // queued, and saying otherwise invites a duplicate.
+                // The queue itself decides which words are true.
+                let state = self
+                    .queue(name)
+                    .ok()
+                    .and_then(|queue| agent::receipt(&queue, &notice_id).ok())
+                    .map(|(receipt, _)| receipt);
+                notes.push(match state.as_ref().and_then(|r| r["state"].as_str()) {
+                    Some("pending" | "held" | "inflight") => format!(
+                        "the handoff notice ({notice_id}) is queued and {} ({}); it \
+                         drains after the teaching, and may sit behind the carried \
+                         queue: {e}",
+                        state.as_ref().unwrap()["state"]
+                            .as_str()
+                            .unwrap_or_default(),
+                        state.as_ref().unwrap()["reason"]
+                            .as_str()
+                            .unwrap_or("the pane wouldn't take it yet"),
+                    ),
+                    Some("unknown") | None => format!("handoff notice not queued: {e}"),
+                    Some(other) => {
+                        format!("the handoff notice ({notice_id}) is {other}: {e}")
+                    }
+                });
+            }
+        }
+        // An undelivered teaching keeps the journal, judged after the
+        // handoff send because that send's own drain may have delivered
+        // it. Success here used to delete the only record that a fresh
+        // conversation still hadn't been taught.
+        if let Some(id) = result["orientation"]["message_id"]
+            .as_str()
+            .map(str::to_owned)
+        {
+            if let Ok(queue) = self.queue(name) {
+                if let Ok((receipt, _)) = agent::receipt(&queue, &id) {
+                    result["orientation"]["state"] = receipt["state"].clone();
+                    result["orientation"]["delivered"] = json!(receipt["state"] == "delivered");
+                    if receipt["state"] != "delivered" {
+                        notes.push(format!(
+                            "the fresh conversation's orientation ({id}) is {}, not \
+                             delivered ({}); nothing behind its barrier types first, \
+                             and this journal stands until a rerun or a drain lands it",
+                            receipt["state"].as_str().unwrap_or("unknown"),
+                            receipt["reason"]
+                                .as_str()
+                                .unwrap_or("the pane wouldn't take it yet"),
+                        ));
+                    }
+                }
             }
         }
         if let Some(id) = &brief_id {
@@ -9595,6 +9871,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 planned.as_deref(),
                 false,
                 Some(&journal_path),
+                true,
             )?;
             if result["action"] == "revive-debt" {
                 return Err(fail(
@@ -9641,9 +9918,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }),
             Err(error) => json!({"error": error.to_string()}),
         };
-        // The restart completed: the journal's work is done. A journal
-        // left by an interrupted run is consumed above.
-        let _ = fs::remove_file(&journal_path);
+        // The journal goes below, once the re-arm notice has had its
+        // drain and the teaching's actual state is known.
         let restart_journal = if resumed && prior_phase.as_deref() == Some("exiting") {
             "resumed-exiting"
         } else if resumed {
@@ -9745,6 +10021,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )
             .map(|_| true)
             .unwrap_or(false);
+        // A fresh mark's teaching, rejudged after every drain this
+        // restart made. Undelivered, it becomes a note and the restart
+        // journal stands, because deleting it would leave a fresh
+        // conversation that looks finished and hasn't been taught.
+        let mut orientation = result.get("orientation").cloned().unwrap_or(Value::Null);
+        let mut notes_out: Vec<String> = Vec::new();
+        if let Some(id) = orientation["message_id"].as_str().map(str::to_owned) {
+            if let Ok(queue) = self.queue(agent_name) {
+                if let Ok((receipt, _)) = agent::receipt(&queue, &id) {
+                    orientation["state"] = receipt["state"].clone();
+                    orientation["delivered"] = json!(receipt["state"] == "delivered");
+                    if receipt["state"] != "delivered" {
+                        notes_out.push(format!(
+                            "the fresh conversation's orientation ({id}) is {}, not \
+                             delivered ({}); nothing behind its barrier types first, \
+                             and the restart journal stands until a drain lands it",
+                            receipt["state"].as_str().unwrap_or("unknown"),
+                            receipt["reason"]
+                                .as_str()
+                                .unwrap_or("the pane wouldn't take it yet"),
+                        ));
+                    }
+                }
+            }
+        }
+        if notes_out.is_empty() {
+            let _ = fs::remove_file(&journal_path);
+        }
         Ok(json!({
             "name": agent_name,
             "action": "restarted",
@@ -9771,6 +10075,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "queued_delivered": result["queued_delivered"],
             "queued_archived": result["queued_archived"],
             "drain": drain_report,
+            "orientation": orientation,
+            "notes": notes_out,
             "peers": peers,
         }))
     }
@@ -9936,6 +10242,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             None,
             false,
             None,
+            true,
         )
     }
 
@@ -9957,6 +10264,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         own_journal: bool,
         // Exactly the restart journal the caller owns, if any.
         own_restart: Option<&Path>,
+        // Whether a fresh conversation gets its orientation here
+        // (owner 358). A replace carries its own inside the
+        // journalled first prompt, under the new name, so it alone
+        // says no; every other caller — a bare or auto-fresh revive,
+        // a switch, a restart that found a fresh mark, restore
+        // riding the revive — says yes.
+        orient_fresh: bool,
     ) -> Result<Value> {
         self.revive_with_mode_departure(
             agent_name,
@@ -9969,6 +10283,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             own_journal,
             own_restart,
             None,
+            orient_fresh,
         )
     }
 
@@ -9988,8 +10303,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         own_journal: bool,
         own_restart: Option<&Path>,
         departure: Option<&std::cell::RefCell<DepartureAttempt>>,
+        orient_fresh: bool,
     ) -> Result<Value> {
-        let mut result = self.revive_once(
+        let (mut result, finished) = self.revive_once(
             agent_name,
             dry_run,
             expected_token,
@@ -10000,56 +10316,159 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             own_journal,
             own_restart,
             departure,
+            orient_fresh,
         )?;
-        if let Some(archive) = result["archive"].as_str().filter(|_| !dry_run) {
-            match self.carry_over_queue(agent_name, Path::new(archive)) {
-                Ok(carry) => {
-                    let carried_ids: Vec<String> = carry
-                        .carried
+        let Some(finished) = finished.filter(|_| !dry_run) else {
+            return Ok(result);
+        };
+        // The teaching, its notice and the carry are already durable:
+        // finish_revive queued and carried them under the locks, before
+        // the journal went. All that's left here is one drain and an
+        // honest report of where each item stands. A paused record
+        // doesn't drain, because the managed drain refuses one; its
+        // barrier waits in the queue and orders everything behind it
+        // whenever someone resumes the lane.
+        let carry = finished.carry;
+        let carried_ids: Vec<String> = carry
+            .carried
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        result["queued_carried"] = json!(carry.carried);
+        result["queued_archived"] = json!(carry.archived);
+        result["archived_prompts"] = result["queued_archived"].clone();
+        result["queued_uncertain"] = json!(carry.uncertain);
+        let paused = self.load(agent_name).is_ok_and(|record| record.paused);
+        let mut delivered: Vec<String> = Vec::new();
+        let mut drain_error: Option<String> = None;
+        if paused {
+            result["queued_drain"] = json!({
+                "delivered": [],
+                "pending": self.queue(agent_name).ok()
+                    .and_then(|queue| agent_queue::queue::pending_identifiers(&queue).ok())
+                    .unwrap_or_default(),
+                "outcome": "paused",
+                "detail": "the agent is paused, so nothing drained; the queue waits, \
+                           ordered, until it resumes",
+            });
+        } else if !carried_ids.is_empty() || finished.orientation.is_some() {
+            match self.drain(
+                agent_name,
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(60),
+                    deliver_while_working: true,
+                    // A drain types what's queued and stamps nothing.
+                    ..DrainOptions::of_kind(agent::SendKind::Ordinary)
+                },
+            ) {
+                Ok(queue) => {
+                    delivered = queue
+                        .delivered
                         .iter()
-                        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                        .filter(|id| carried_ids.contains(id))
+                        .cloned()
                         .collect();
-                    result["queued_carried"] = json!(carry.carried);
-                    result["queued_archived"] = json!(carry.archived);
-                    result["archived_prompts"] = result["queued_archived"].clone();
-                    result["queued_uncertain"] = json!(carry.uncertain);
-                    let mut delivered: Vec<String> = Vec::new();
-                    if !carried_ids.is_empty() {
-                        match self.drain(
-                            agent_name,
-                            DrainOptions {
-                                ready_timeout: Duration::from_secs(60),
-                                deliver_while_working: true,
-                                // A drain types what's queued and stamps nothing.
-                                ..DrainOptions::of_kind(agent::SendKind::Ordinary)
-                            },
-                        ) {
-                            Ok(queue) => {
-                                delivered = queue
-                                    .delivered
-                                    .into_iter()
-                                    .filter(|id| carried_ids.contains(id))
-                                    .collect();
-                                result["queued_drain"] = json!({
-                                    "delivered": delivered,
-                                    "pending": queue.pending,
-                                    "cancelled": queue.cancelled,
-                                    "quarantined": queue.quarantined,
-                                    "outcome": format!("{:?}", queue.outcome),
-                                });
-                            }
-                            Err(error) => result["queued_drain_error"] = json!(error.to_string()),
-                        }
-                    }
-                    result["queued_delivered"] = json!(delivered);
-                    result["queued_pending"] = json!(carried_ids
-                        .into_iter()
-                        .filter(|id| !delivered.contains(id))
-                        .collect::<Vec<_>>());
+                    result["queued_drain"] = json!({
+                        "delivered": queue.delivered,
+                        "pending": queue.pending,
+                        "cancelled": queue.cancelled,
+                        "quarantined": queue.quarantined,
+                        "blocked": queue.blocked,
+                        "outcome": format!("{:?}", queue.outcome),
+                    });
                 }
-                Err(error) => result["archived_prompts_error"] = json!(error.to_string()),
+                Err(error) => {
+                    drain_error = Some(error.to_string());
+                    result["queued_drain_error"] = json!(error.to_string());
+                }
             }
         }
+        // Queued delivered and pending are read from the queue, not from
+        // the drain's lists alone: a bare drain or an earlier interrupted
+        // attempt may have settled an item, and a filed item isn't
+        // pending however the drain that filed it reported.
+        let queue = self.queue(agent_name).ok();
+        let state_of = |id: &str| {
+            queue
+                .as_ref()
+                .and_then(|queue| agent::receipt(queue, id).ok().map(|(receipt, _)| receipt))
+        };
+        if let Some(queue) = &queue {
+            delivered = carried_ids
+                .iter()
+                .filter(|id| {
+                    matches!(
+                        agent::message_state(queue, id),
+                        Ok(Some(agent::QueueMessageState::Processed))
+                    )
+                })
+                .cloned()
+                .collect();
+        }
+        result["queued_pending"] = json!(carried_ids
+            .iter()
+            .filter(|id| {
+                queue.as_ref().is_some_and(|queue| {
+                    matches!(
+                        agent::message_state(queue, id),
+                        Ok(Some(
+                            agent::QueueMessageState::Pending | agent::QueueMessageState::Inflight
+                        ))
+                    )
+                })
+            })
+            .collect::<Vec<_>>());
+        result["queued_delivered"] = json!(delivered);
+        if let Some((id, notice)) = finished.orientation {
+            let mut orientation = serde_json::Map::new();
+            let receipt = state_of(&id);
+            let state = receipt
+                .as_ref()
+                .and_then(|receipt| receipt["state"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned());
+            orientation.insert("message_id".into(), json!(id));
+            orientation.insert("state".into(), json!(state));
+            orientation.insert("delivered".into(), json!(state == "delivered"));
+            if state != "delivered" {
+                if let Some(reason) = receipt
+                    .as_ref()
+                    .and_then(|receipt| receipt["reason"].as_str())
+                {
+                    orientation.insert("reason".into(), json!(reason));
+                }
+                if paused {
+                    orientation.insert(
+                        "detail".into(),
+                        json!(
+                            "queued as a barrier; the agent is paused, so it drains \
+                               first whenever the lane resumes"
+                        ),
+                    );
+                } else if let Some(error) = &drain_error {
+                    orientation.insert("error".into(), json!(error));
+                }
+            }
+            if let Some(notice) = notice {
+                let receipt = state_of(&notice);
+                let state = receipt
+                    .as_ref()
+                    .and_then(|receipt| receipt["state"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                orientation.insert("notice_message_id".into(), json!(notice));
+                orientation.insert("notice_state".into(), json!(state));
+                orientation.insert("notice_delivered".into(), json!(state == "delivered"));
+                if state != "delivered" {
+                    if let Some(reason) = receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt["reason"].as_str())
+                    {
+                        orientation.insert("notice_reason".into(), json!(reason));
+                    }
+                }
+            }
+            result["orientation"] = Value::Object(orientation);
+        }
+        let _ = finished.fresh;
         Ok(result)
     }
 
@@ -10538,7 +10957,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         own_journal: bool,
         own_restart: Option<&Path>,
         departure: Option<&std::cell::RefCell<DepartureAttempt>>,
-    ) -> Result<Value> {
+        orient_fresh: bool,
+    ) -> Result<(Value, Option<FinishedQueue>)> {
         if dry_run {
             return self.revive_round(
                 agent_name,
@@ -10551,6 +10971,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 own_journal,
                 own_restart,
                 &RoundAttempt::default(),
+                orient_fresh,
             );
         }
         name(agent_name)?;
@@ -10573,7 +10994,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if let Some(settled) =
                 self.revive_debt_shortcut_beside(agent_name, false, own_restart)?
             {
-                return Ok(settled);
+                return Ok((settled, None));
             }
         }
         let mut rounds = RoundLoop::new(
@@ -10638,7 +11059,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     }
                 }
             }
-            let value = self.revive_round(
+            let (value, finished) = self.revive_round(
                 agent_name,
                 false,
                 expected_token,
@@ -10649,6 +11070,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 own_journal,
                 own_restart,
                 &attempt,
+                orient_fresh,
             )?;
             let outcome = match value["__revive_round"].as_str() {
                 Some("resume") => RoundOutcome::Resume,
@@ -10669,7 +11091,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
             match rounds.advance(outcome) {
                 NextRound::Run(_) => continue,
-                NextRound::Done(result) => return Ok(result),
+                NextRound::Done(result) => return Ok((result, finished)),
                 NextRound::Exhausted { reason, abandoned } => {
                     // A stale expected token refused inside the entry
                     // rather than spending rounds, so exhausting them
@@ -10729,7 +11151,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         own_journal: bool,
         own_restart: Option<&Path>,
         round: &RoundAttempt,
-    ) -> Result<Value> {
+        orient_fresh: bool,
+    ) -> Result<(Value, Option<FinishedQueue>)> {
         self.revive_entry_guards(agent_name, expected_token, startup_timeout)?;
         // The recorded-only refusal is the one thing ahead of the
         // debt: settling a session-less lane's debt and answering
@@ -10746,7 +11169,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if let Some(settled) =
                 self.revive_debt_shortcut_beside(agent_name, dry_run, own_restart)?
             {
-                return Ok(settled);
+                return Ok((settled, None));
             }
         }
         // A headless lane branches before the journal and proof
@@ -10761,15 +11184,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .read_record(agent_name)
             .is_ok_and(|record| record.is_headless())
         {
-            return self.revive_headless(
-                agent_name,
-                dry_run,
-                expected_token,
-                abandon_candidate,
-                planned,
-                own_restart,
-                None,
-            );
+            // A headless revive only ever resumes its recorded
+            // session, so it starts nothing fresh to orient.
+            return self
+                .revive_headless(
+                    agent_name,
+                    dry_run,
+                    expected_token,
+                    abandon_candidate,
+                    planned,
+                    own_restart,
+                    None,
+                )
+                .map(|result| (result, None));
         }
         let pending = journals(&self.registry)?
             .into_iter()
@@ -10793,7 +11220,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     let mut plan =
                         self.revive_plan_document(&old, "blocked", &error.to_string(), None);
                     plan["transaction_phase"] = json!(journal.phase);
-                    return Ok(plan);
+                    return Ok((plan, None));
                 }
                 if let Some(check) = self.abandonable(&journal)? {
                     // Abandonment leaves the old record untouched (#1603
@@ -10842,7 +11269,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         _ => self.pending_revive_plan(&journal, &old, &stopped),
                     };
                     plan["transaction_phase"] = json!(journal.phase);
-                    return Ok(plan);
+                    return Ok((plan, None));
                 }
                 if abandon_candidate {
                     return Err(fail(format!(
@@ -10851,7 +11278,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         journal.phase
                     )));
                 }
-                return Ok(self.pending_revive_plan(&journal, &old, &stopped));
+                return Ok((self.pending_revive_plan(&journal, &old, &stopped), None));
             }
             if abandon_candidate {
                 return Err(fail(format!(
@@ -10863,10 +11290,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 return Err(fail("agent was replaced before revive"));
             }
             if record.lifecycle != "running" {
-                return Ok(self.revive_plan_document(
-                    &record,
-                    "skip",
-                    "record lifecycle is not running",
+                return Ok((
+                    self.revive_plan_document(
+                        &record,
+                        "skip",
+                        "record lifecycle is not running",
+                        None,
+                    ),
                     None,
                 ));
             }
@@ -10880,14 +11310,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 if let Some(slot_owner) = self.live_slot_owner(&record, None) {
                     plan["slot_owner"] = slot_owner;
                 }
-                return Ok(plan);
+                return Ok((plan, None));
             }
             if let Err(error) =
                 self.refuse_stranger_journals("revive", &[agent_name], own_restart, None, None)
             {
-                return Ok(self.revive_plan_document(&record, "blocked", &error.to_string(), None));
+                return Ok((
+                    self.revive_plan_document(&record, "blocked", &error.to_string(), None),
+                    None,
+                ));
             }
-            return Ok(
+            return Ok((
                 match self.preflight_revive(&record, startup_timeout, planned) {
                     Ok((launch, _proof)) => {
                         // An auto-fresh id this plan minted is not the
@@ -10910,7 +11343,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         self.revive_plan_document(&record, "blocked", &error.to_string(), None)
                     }
                 },
-            );
+                None,
+            ));
         }
         let _name = self.lock(agent_name)?;
         let _identity = self.identity_lock()?;
@@ -10920,8 +11354,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // under the old generation.
         if let Some((nonce, token)) = &round.departure {
             if !self.departure_stands(nonce, token)? {
-                return Ok(json!({"__revive_round": "mismatch",
-                    "reason": "the departure marker was cancelled between the exit and the revive"}));
+                return Ok((
+                    json!({"__revive_round": "mismatch",
+                    "reason": "the departure marker was cancelled between the exit and the revive"}),
+                    None,
+                ));
             }
         }
         let pending = journals(&self.registry)?
@@ -10930,8 +11367,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if pending.is_some() && round.judged_no_journal {
             // A journal appeared in the transaction gap, so a plain
             // revive restarts its whole judgement.
-            return Ok(json!({"__revive_round": "mismatch",
-                "reason": "a revive journal appeared during the evicted-token transaction"}));
+            return Ok((
+                json!({"__revive_round": "mismatch",
+                "reason": "a revive journal appeared during the evicted-token transaction"}),
+                None,
+            ));
         }
         if pending.is_some() && !abandon_candidate {
             // The pending branch fenced nothing at all, so a bare
@@ -10967,7 +11407,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .read_record(agent_name)
                     .is_ok_and(|r| r.token == journal.old_token)
             {
-                return Ok(json!({"__revive_round": "resume"}));
+                return Ok((json!({"__revive_round": "resume"}), None));
             }
             if expected_token.is_some_and(|value| !token_matches(value, &journal.old_token)) {
                 return Err(fail("agent was replaced before revive"));
@@ -11039,21 +11479,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 _ => None,
             };
             let Some(abandoned) = abandoned else {
-                let mut result = self.finish_revive(&mut journal, &old)?;
+                let (mut result, finished) =
+                    self.finish_revive(&mut journal, &old, orient_fresh)?;
                 // Every guard drops before the amendment, which comes
                 // back in global order. Holding lifecycle while waiting
                 // for designation would deadlock against an org write
                 // queued behind this revive.
                 drop((pane, queue, _identity, _name));
                 self.amend_after_finish(agent_name, &mut result, own_restart);
-                return Ok(result);
+                return Ok((result, finished));
             };
             // The attempt is out of the way. The outcome carries the
             // abandoned evidence back to the loop, which clears
             // `abandon_candidate` and restarts the whole judgement
             // rather than only rerunning the transaction.
             drop((pane, queue, _identity, _name));
-            return Ok(json!({"__revive_round": "abandoned", "evidence": abandoned}));
+            return Ok((
+                json!({"__revive_round": "abandoned", "evidence": abandoned}),
+                None,
+            ));
         }
         if abandon_candidate {
             return Err(fail(format!(
@@ -11076,13 +11520,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         match &round.pins {
             Some(pins) if Self::evicted_pins_stand(&record, pins) => {}
             Some(_) => {
-                return Ok(json!({"__revive_round": "mismatch",
-                    "reason": "the record changed after the evicted-token transaction judged it"}));
+                return Ok((
+                    json!({"__revive_round": "mismatch",
+                    "reason": "the record changed after the evicted-token transaction judged it"}),
+                    None,
+                ));
             }
             None => {
-                return Ok(json!({"__revive_round": "unjudged",
+                return Ok((
+                    json!({"__revive_round": "unjudged",
                     "reason": "no evicted-token transaction judged this record, so this \
-                               round won't mint from it"}));
+                               round won't mint from it"}),
+                    None,
+                ));
             }
         }
         if recorded_only && !has_recorded_conversation(&record) {
@@ -11147,6 +11597,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &original,
             &proof,
             &plan.native.value,
+            plan.fresh.as_ref(),
         )?;
         DirBuilder::new()
             .mode(0o700)
@@ -11225,7 +11676,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         candidate.goal_command = None;
         candidate.goal_messages.clear();
         candidate.goal_message_id = None;
-        let observed_fresh = fresh_revive(&record).is_some()
+        // The plan's fresh attempt, not only a mark: an auto-fresh
+        // Muse candidate staged the minted id as asserted
+        // selectors, which verification then couldn't agree with
+        // the selector-free launch (owner 358).
+        let observed_fresh = plan.fresh.is_some()
             && !crate::harness::adapter(&candidate.harness).is_some_and(|a| a.assigns_session_id());
         candidate.resume = (!observed_fresh).then(|| plan.native.value.clone());
         candidate.native_session = (!observed_fresh)
@@ -11308,6 +11763,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             stopped_record_sha256: digest(&stopped_bytes),
             ready_record_sha256: None,
             proof,
+            fresh: plan.fresh.clone(),
         };
         self.write_revive_journal(None, &mut journal)?;
         checkpoint("launching")?;
@@ -11333,7 +11789,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail(format!("revive launch of {agent_name:?} is incomplete; staged artifacts and journal retained; inspect the candidate before rerunning `agentctl revive {agent_name}`")));
         }
         checkpoint("launched")?;
-        self.verify_candidate(&candidate, &record, &journal.proof)?;
+        self.verify_candidate(&candidate, &record, &journal.proof, journal.fresh.as_ref())?;
         // Pane reuse (#744): the candidate already relaunched in the old pane,
         // so the idle-shell proof cannot be re-derived; it was proved at launch.
         let reused = candidate.pane_id.as_deref() == Some(journal.proof.pane_id.as_str());
@@ -11351,22 +11807,42 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         journal.phase = "ready".to_owned();
         self.write_revive_journal(Some(&before), &mut journal)?;
         checkpoint("ready")?;
-        let mut result = self.finish_revive(&mut journal, &record)?;
+        let (mut result, finished) = self.finish_revive(&mut journal, &record, orient_fresh)?;
         drop((_pane, _queue, _identity, _name));
         self.amend_after_finish(agent_name, &mut result, own_restart);
-        Ok(result)
+        Ok((result, finished))
     }
 
     /// Carry the archived queue into the new generation (#1413): pending items move with
     /// their ids and `queued_at` order, expired or cancelled items are set aside in the new
     /// `cancelled/` with their reason, in-flight items (outcome unknown) are quarantined in
     /// the new `failed/` as possibly submitted, and already-failed items stay failed.
-    fn carry_over_queue(&self, agent_name: &str, archive: &Path) -> Result<QueueCarry> {
+    ///
+    /// The caller still holds the old queue's locks, and the new queue's
+    /// delivery lock stands for the whole carry, so no drain can read a
+    /// half-copied item. A rerun after a crash finds its own earlier
+    /// carry standing and reports it as carried again, rather than
+    /// calling it a duplicate and losing it from the drain's account.
+    /// `fresh` says the new conversation isn't the old one: its pending
+    /// delivery-order items are set aside as superseded, because the old
+    /// teaching mustn't hold or teach this conversation, while a resumed
+    /// conversation keeps them, since it still hasn't been taught. A
+    /// dependent whose slash was processed before the carry keeps its
+    /// order whole; processed items don't carry, and a missing dependency
+    /// releases it.
+    fn carry_over_queue(
+        &self,
+        agent_name: &str,
+        archive: &Path,
+        fresh: bool,
+        orientation_id: Option<&str>,
+    ) -> Result<QueueCarry> {
         use agent_queue::queue::QueueDirectories;
         let old_root = archive.join("queue");
         let old = QueueDirectories::new(&old_root);
         let new_root = self.queue(agent_name)?;
         let new = agent_queue::queue::prepare(&new_root)?;
+        let _delivery = agent::lock_managed_queue(&new_root)?;
         let now = agent_queue::queue::unix_seconds();
         let mut carry = QueueCarry::default();
         let row = |document: &serde_json::Map<String, Value>, id: &str, lane: &str| {
@@ -11394,7 +11870,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 let target = new.failed.join(format!("{id}.json"));
                 if !target.exists() {
-                    fs::copy(&path, &target).map_err(|error| fail(error.to_string()))?;
+                    agent::atomic_json(&target, &Value::Object(document.clone()))?;
                     let sidecar = PathBuf::from(format!("{}.error", path.display()));
                     if sidecar.exists() {
                         let _ = fs::copy(
@@ -11421,7 +11897,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 };
                 let target = new.failed.join(format!("{id}.json"));
                 if !target.exists() {
-                    fs::copy(&path, &target).map_err(|error| fail(error.to_string()))?;
+                    agent::atomic_json(&target, &Value::Object(document.clone()))?;
                     agent_queue::queue::failed_metadata(
                         &target,
                         "possibly_submitted",
@@ -11507,6 +11983,48 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     carry.archived.push(archived_row);
                     continue;
                 }
+                if fresh && document.contains_key(agent_queue::queue::DELIVERY_ORDER) {
+                    // The old conversation's teaching, or a malformed
+                    // order beside it. This conversation gets its own
+                    // (or a replace's journalled first prompt), so the
+                    // old item is set aside by name instead of holding
+                    // the new queue behind a barrier nobody minted for it.
+                    agent_queue::queue::prepare_lane(&new_root, &new.cancelled)?;
+                    let detail = match orientation_id {
+                        Some(new_teaching) => format!(
+                            "superseded by {new_teaching}: a fresh conversation gets its \
+                             own teaching, so the old delivery order doesn't hold it"
+                        ),
+                        None => "superseded by the fresh conversation's own first \
+                                 prompt, so the old delivery order doesn't hold it"
+                            .to_owned(),
+                    };
+                    let mut aside = document.clone();
+                    aside.insert("delivery_state".to_owned(), json!("cancelled"));
+                    aside.insert("cancel_reason".to_owned(), json!("superseded"));
+                    aside.insert("cancel_detail".to_owned(), json!(detail.clone()));
+                    if let Some(new_teaching) = orientation_id {
+                        aside.insert(
+                            agent_queue::queue::SUPERSEDED_BY.to_owned(),
+                            json!(new_teaching),
+                        );
+                    }
+                    aside.insert("cancelled_at".to_owned(), json!(now));
+                    aside.insert("archived_by_revive".to_owned(), json!(true));
+                    let target = new.cancelled.join(format!("{id}.json"));
+                    if !target.exists()
+                        && agent_queue::queue::message_state(&new_root, id)
+                            .map(|state| state.is_none())
+                            .unwrap_or(false)
+                    {
+                        agent::atomic_json(&target, &Value::Object(aside))?;
+                    }
+                    let mut archived_row = row(&document, id, lane);
+                    archived_row["reason"] = json!("superseded");
+                    archived_row["detail"] = json!(detail);
+                    carry.archived.push(archived_row);
+                    continue;
+                }
                 let target_directory = if lane == "inbox.v2" {
                     agent_queue::queue::prepare_lane(&new_root, &new.inbox_v2)?;
                     &new.inbox_v2
@@ -11514,19 +12032,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     &new.inbox
                 };
                 let target = target_directory.join(format!("{id}.json"));
-                if target.exists()
-                    || agent_queue::queue::message_state(&new_root, id)
-                        .is_ok_and(|state| state.is_some())
-                {
-                    let mut archived_row = row(&document, id, lane);
-                    archived_row["reason"] = json!("duplicate");
-                    archived_row["detail"] = json!(
-                        "the new queue already holds this id; the archived copy was not replayed"
-                    );
-                    carry.archived.push(archived_row);
-                    continue;
+                match agent_queue::queue::message_state(&new_root, id) {
+                    // This carry's own earlier attempt, found by a rerun
+                    // after a crash inside the journal, or an item a bare
+                    // drain already settled: it's carried either way, and
+                    // the report judges it from where it stands.
+                    Ok(Some(
+                        agent_queue::queue::MessageState::Pending
+                        | agent_queue::queue::MessageState::Inflight
+                        | agent_queue::queue::MessageState::Processed,
+                    )) => {
+                        carry.carried.push(row(&document, id, lane));
+                        continue;
+                    }
+                    Ok(Some(_)) => {
+                        let mut archived_row = row(&document, id, lane);
+                        archived_row["reason"] = json!("duplicate");
+                        archived_row["detail"] = json!(
+                            "the new queue already holds this id settled; the archived \
+                             copy was not replayed"
+                        );
+                        carry.archived.push(archived_row);
+                        continue;
+                    }
+                    _ => {}
                 }
-                fs::copy(&path, &target).map_err(|error| fail(error.to_string()))?;
+                if !target.exists() {
+                    agent::atomic_json(&target, &Value::Object(document.clone()))?;
+                }
                 carry.carried.push(row(&document, id, lane));
             }
         }
@@ -11542,7 +12075,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 let target = new.cancelled.join(format!("{id}.json"));
                 if !target.exists() {
                     agent_queue::queue::prepare_lane(&new_root, &new.cancelled)?;
-                    fs::copy(&path, &target).map_err(|error| fail(error.to_string()))?;
+                    agent::atomic_json(&target, &Value::Object(document.clone()))?;
                 }
                 let mut archived_row = row(&document, id, "cancelled");
                 archived_row["reason"] = document
@@ -11789,7 +12322,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(true)
     }
 
-    fn finish_revive(&self, journal: &mut Journal, old: &AgentRecord) -> Result<Value> {
+    fn finish_revive(
+        &self,
+        journal: &mut Journal,
+        old: &AgentRecord,
+        orient_fresh: bool,
+    ) -> Result<(Value, Option<FinishedQueue>)> {
         let (_, stopped) = stopped_artifact(&self.registry, journal)?;
         let mut active_path = self.directory(&journal.name)?;
         let archive_path = self
@@ -11842,7 +12380,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // still lives in its pane on the recorded session, is pinned
             // and published instead of blocking forever (#1934); every
             // other unverifiable candidate keeps the refusal.
-            if let Err(error) = self.verify_candidate(&candidate, old, &journal.proof) {
+            if let Err(error) =
+                self.verify_candidate(&candidate, old, &journal.proof, journal.fresh.as_ref())
+            {
                 // Pinning re-proves pane, harness and session before it
                 // changes anything, and verification runs again after
                 // it; only an unpinned candidate may attempt it.
@@ -11856,7 +12396,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     });
                     self.save_as_owner(&candidate)?;
                     staged_bytes = artifact_bytes(&staged, "agent.json")?;
-                    self.verify_candidate(&candidate, old, &journal.proof)
+                    self.verify_candidate(&candidate, old, &journal.proof, journal.fresh.as_ref())
                         .map_err(|_| error)?;
                 } else {
                     return Err(fail(format!(
@@ -11971,7 +12511,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     ));
                 }
             }
-            self.verify_candidate(&candidate, old, &journal.proof)?;
+            self.verify_candidate(&candidate, old, &journal.proof, journal.fresh.as_ref())?;
             // The old generation has left its directory, so the new one is published in layout 2
             // whichever layout the old one used (#593 registry-agents-subdir).
             self.prepare_layout()?;
@@ -12079,6 +12619,107 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         {
             return Err(fail("revive journal changed before cleanup completion"));
         }
+        // A journal an older build wrote names no fresh start, but
+        // its stopped record still carries an explicit mark; only an
+        // old auto-fresh attempt stays unrecognised, as it was.
+        let fresh = journal.fresh.clone().or_else(|| {
+            fresh_revive(old).map(|(session, reason)| FreshStart {
+                session,
+                reason,
+                notice: None,
+                unknown: Default::default(),
+            })
+        });
+        // The queue work, inside the journal and under the locks the
+        // caller still holds (owner 358). Queueing the teaching after
+        // the journal went lost it to any crash or slow pane in
+        // between, and a send couldn't queue it at all for a paused
+        // lane; carrying out there had the same hole, with no lock on
+        // either queue. Here an enqueue or carry failure propagates
+        // and leaves the journal standing, so the rerun finishes the
+        // work instead of finding nothing to revisit. The new queue's
+        // binding and delivery locks are taken while the old pane lock
+        // stands, which can't cycle: the lifecycle lock excludes every
+        // managed drain of either queue, and a bare drain yields its
+        // pane when delivery is held.
+        let mut orientation: Option<(String, Option<String>)> = None;
+        if let Some(fresh_start) = fresh.as_ref().filter(|_| orient_fresh) {
+            let suffix = &digest(fresh_start.session.as_bytes())[..16];
+            let id = format!("orientation-{suffix}");
+            let notice_id = fresh_start
+                .notice
+                .as_ref()
+                .map(|_| format!("fresh-notice-{suffix}"));
+            let text = self.orientation_for_record(&candidate, &candidate.name, false);
+            let stamps = |sequence: u32| {
+                let mut stamps = self.enqueue_stamps(&candidate);
+                stamps.delivery_order =
+                    Some(agent_queue::queue::DeliveryOrder::Barrier { sequence });
+                // Agentctl's own words carry no sender, rather than
+                // borrowing the shell that ran the restore.
+                stamps.sender_agent = None;
+                stamps.no_derived_sender = true;
+                stamps
+            };
+            let orientation_stamps = stamps(0);
+            let notice_stamps = stamps(1);
+            // The two barriers aren't the same kind of prompt. The
+            // teaching carries no task, so it mayn't clear a finished
+            // stamp or prove contact where the carried queue holds
+            // nothing but notices.
+            let mut items = vec![agent::InternalQueueItem {
+                id: &id,
+                text: &text,
+                stamps: &orientation_stamps,
+                kind: agent::SendKind::Orientation,
+            }];
+            if let (Some(notice), Some(notice_id)) =
+                (fresh_start.notice.as_deref(), notice_id.as_deref())
+            {
+                // The auto-fresh explanation, right behind the
+                // teaching. Both are barriers, because carried items
+                // keep their old queued_at and timestamps would type
+                // the old work into an untaught conversation. The
+                // notice is a brief all the same, exactly as restore's
+                // fresh prompt and a switch brief are: it tells the
+                // lane to continue its previous task from the
+                // repository state, so it's real work even where the
+                // carried queue is empty.
+                items.push(agent::InternalQueueItem {
+                    id: notice_id,
+                    text: notice,
+                    stamps: &notice_stamps,
+                    kind: agent::SendKind::Brief,
+                });
+            }
+            agent::queue_internal_items(
+                &self.target(&candidate)?,
+                &self.queue(&candidate.name)?,
+                &items,
+            )
+            .map_err(|error| {
+                fail(format!(
+                    "the fresh conversation's teaching couldn't be queued, so the \
+                     revive journal stands for a rerun: {error}"
+                ))
+            })?;
+            orientation = Some((id, notice_id));
+            checkpoint("orientation-queued")?;
+        }
+        let carry = self
+            .carry_over_queue(
+                &journal.name,
+                &archive_path,
+                fresh.is_some(),
+                orientation.as_ref().map(|(id, _)| id.as_str()),
+            )
+            .map_err(|error| {
+                fail(format!(
+                    "the old queue couldn't be carried, so the revive journal stands \
+                     for a rerun: {error}"
+                ))
+            })?;
+        checkpoint("queue-carried")?;
         // The debt is the last step before the journal unlinks. A ready
         // journal pins its candidate by digest, ready journals from an
         // older build included, so the edge and designation amendment
@@ -12152,7 +12793,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Err(error) => json!({"owed": error.to_string()}),
             };
         }
-        Ok(result)
+        Ok((
+            result,
+            Some(FinishedQueue {
+                fresh,
+                orientation,
+                carry,
+            }),
+        ))
     }
 
     /// Snapshot names and tokens, then recover independent eligible generations in order.

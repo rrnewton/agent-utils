@@ -20,6 +20,49 @@
         }
       ]
     },
+    "DeliveryOrder": {
+      "description": "A delivery order a drainer enforces, however the item arrived.\n\nTimestamps cannot express either case. A fresh conversation's teaching\nis queued after the work carried over beside it was, so queue order\ntypes it last, and the carried items name nothing that could hold them.\nA slash brief's teaching names the brief, but ordinary work may pass a\nheld slash, so the teaching needs a dependency of its own rather than a\nplace in line. The gate therefore lives in the drain, rechecked at\nclaim time; this crate only defines and validates the field.",
+      "oneOf": [
+        {
+          "description": "While any barrier is pending or inflight, only the lowest-sequence\nbarrier may type (ties in queue order) and everything else is held,\nowner and urgent work included.",
+          "properties": {
+            "kind": {
+              "const": "barrier",
+              "type": "string"
+            },
+            "sequence": {
+              "description": "Barriers type in this order: a revive's orientation is 0 and\nits auto-fresh notice is 1.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "sequence"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Held only while the named item is pending or inflight. A processed,\nfailed, cancelled, expired, superseded or missing dependency all\nrelease it, because teaching a fresh lane beats wedging it; a\nbarrier holds it like anything else.",
+          "properties": {
+            "id": {
+              "description": "The message identifier that must settle first.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "after",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "DeliveryState": {
       "description": "Delivery state recorded on an item as it moves through the queue.",
       "oneOf": [
@@ -65,12 +108,13 @@
       "type": "object"
     },
     "SendKind": {
-      "description": "What kind of prompt a producer queued, stamped at enqueue.\n\nThe producer mapping is this table, not a habit. A CLI send is `ordinary`, team routing and timers included, and only the CLI defaults to it. Tier-0 digests, direct safety notices and every other watcher notice are `watcher-notice`, and restore's notices are `restore` while its fresh-lane, resume and catch-up prompts are `brief`. Start, delegate and harness-switch briefs and a replace's first prompt are `brief` too. A turnover's handoff request is `status-request` while its handoff prompt is `handoff`. The bridge's owner prompts are `owner-prompt`, and its parent notices, reply reminders, mid-turn notices, stranded notice and bridge alerts are `bridge-notice`. Goal commands are `goal`, raw slash commands are `raw`, a transient-recovery continue is `recovery-continue`, the wrapper's restart notice is `restart-notice`, and a grant charter is `charter`. Cloud is a transport, never a kind: a cloud record carries the kind of the prompt it transports. The set is open: a stamp this build doesn't know reads as unknown work rather than making the document unreadable, so the schema accepts any string and lists the known kinds as examples.",
+      "description": "What kind of prompt a producer queued, stamped at enqueue.\n\nThe producer mapping is this table, not a habit. A CLI send is `ordinary`, team routing and timers included, and only the CLI defaults to it. Tier-0 digests, direct safety notices and every other watcher notice are `watcher-notice`, and restore's notices are `restore` while its fresh-lane, resume and catch-up prompts are `brief`. Start, delegate and harness-switch briefs, a replace's first prompt and a fresh revive's auto-fresh notice are `brief` too, since that notice tells the lane to continue its previous task rather than only explaining the fresh start. A turnover's handoff request is `status-request` while its handoff prompt is `handoff`. The bridge's owner prompts are `owner-prompt`, and its parent notices, reply reminders, mid-turn notices, stranded notice and bridge alerts are `bridge-notice`. Goal commands are `goal`, raw slash commands are `raw`, a transient-recovery continue is `recovery-continue`, the wrapper's restart notice is `restart-notice`, and a grant charter is `charter`. Agentctl's own teaching is `orientation` when it travels as its own item: a fresh revive's teaching barrier and the teaching ordered behind a slash or goal brief, neither of which carries a task of its own. Teaching embedded in another prompt rides that prompt's kind instead, so a combined brief or a replace's first prompt stays `brief` and a turnover's handoff prompt stays `handoff`, while the bare slash or goal brief in a pair is `brief` too rather than `raw` or `goal`. Cloud is a transport, never a kind: a cloud record carries the kind of the prompt it transports. The set is open: a stamp this build doesn't know reads as unknown work rather than making the document unreadable, so the schema accepts any string and lists the known kinds as examples.",
       "examples": [
         "ordinary",
         "watcher-notice",
         "restore",
         "charter",
+        "orientation",
         "raw",
         "status-request",
         "recovery-continue",
@@ -185,6 +229,17 @@
         "number",
         "null"
       ]
+    },
+    "delivery_order": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeliveryOrder"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "How a drainer must order this item against the rest of its queue:\na barrier only the lowest sequence of which may type, or a\ndependency on one named item. Writers put it on an ordinary\n`inbox/` item; a drainer older than the field ignores it."
     },
     "delivery_proof": {
       "description": "What kind of proof filed the item processed (#3160\ndelivered-transcript-proof): `harness_transcript` when the harness's\nown record names the prompt, `screen` when the composer was checked\nand the prompt left it, and `lifecycle` when the pane only reported\nworking. Absent on records older drainers wrote.",

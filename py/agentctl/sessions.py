@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
-from agentctl import agent, launch_spec
+from agentctl import agent, launch_spec, orientation
 from agentctl.client import HerdrClient, _bounded_control_command
 from agentctl.errors import AgentDeliveryError, HerdrRunError
 from agentctl.jsonx import as_mapping
@@ -209,9 +209,28 @@ class Sessions(ManagedAgents):
                     # as an interactive start's does.
                     self._stamp_unowned_start(record)
                     self._save(record)
+                # Owner 358: a turn-runner start is always a fresh
+                # conversation (resume refuses above), so a brief
+                # carries the orientation once. It's composed after
+                # the purpose and cap read the pristine brief, and a
+                # single-line slash brief travels bare with the
+                # orientation as the next turn in the same start RPC:
+                # the worker queues both before it launches anything,
+                # so a queueing failure can't leave a live worker
+                # recorded as a failed launch. A start with no brief
+                # sends nothing here either, because an orientation
+                # alone would run a turn nobody asked for.
+                # herdr-subagents reaches the worker directly and
+                # stays untaught; it has no registry to resolve a
+                # manager or verdict words from.
+                taught = None if brief is None else self._start_orientation(name)
+                slash = taught is not None and brief is not None and orientation.slash_brief(brief)
                 try:
                     response = self._worker(record, "start", cwd=root, harness=harness,
-                                            model=model, backend=backend, brief=brief,
+                                            model=model, backend=backend,
+                                            brief=brief if taught is None or slash or brief is None
+                                            else orientation.with_brief(taught, brief),
+                                            follow_up=taught if slash else None,
                                             harness_args=list(arguments))
                     self._sync_worker_record(record, response, save=False)
                     if record.session_value is not None:
@@ -232,6 +251,9 @@ class Sessions(ManagedAgents):
                             raise AgentDeliveryError(
                                 f"native session is already registered as {owner.name!r}{detail}"
                             )
+                    # The identity check runs after both turns stand,
+                    # which is harmless: a conflict stops the worker,
+                    # and only Muse preassigns a session id at all.
                     record.lifecycle = "running"
                     self._save(record)
                 except (HerdrRunError, OSError, ValueError) as exc:
@@ -362,8 +384,10 @@ class Sessions(ManagedAgents):
             if result.get("pane") is None and record.pane_id:
                 result["pane"] = record.pane_id
             if result.get("outcome") != "delivered" and result.get("message_id"):
+                # Old spelling, as every agentctl-printed exact
+                # command keeps it; see the guide.
                 result["receipt"] = (
-                    f"agentctl status {record.name} --message {result['message_id']}")
+                    f"agentctl receipt {record.name} {result['message_id']}")
             return result
         if message_id is not None:
             raise AgentDeliveryError("headless requests use monotonically numbered turns; message-id is interactive-only")

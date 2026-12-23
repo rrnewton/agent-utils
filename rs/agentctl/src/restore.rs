@@ -4168,7 +4168,9 @@ fn recover_agent<A: ManagedApi + ?Sized>(
             match manager.revive(name, false, token.as_deref(), options.startup_timeout) {
                 // A debt that appeared between the plan and the launch
                 // settles in the revive and launches nothing, so this
-                // mustn't count as a lane brought back.
+                // mustn't count as a lane brought back. It queued no
+                // teaching either, since only a fresh launch that
+                // actually published does that, inside its journal.
                 Ok(result) if result["action"] == "revive-debt" => json!({
                     "name": name, "action": "refused",
                     "reason": "a revive debt appeared between the plan and the launch and \
@@ -4186,6 +4188,11 @@ fn recover_agent<A: ManagedApi + ?Sized>(
                         "queued_archived": result["queued_archived"].as_array().map_or(0, Vec::len),
                         "queued_uncertain": result["queued_uncertain"].as_array().map_or(0, Vec::len),
                         "queued_pending": result["queued_pending"].as_array().map_or(0, Vec::len),
+                        // An auto-fresh revive rides this row too, so its
+                        // teaching's actual state and any drain error surface
+                        // here rather than hiding in queue counts.
+                        "orientation": result.get("orientation").cloned().unwrap_or(Value::Null),
+                        "queued_drain_error": result.get("queued_drain_error").cloned().unwrap_or(Value::Null),
                     });
                     // Finishing a journal is what amends the debt
                     // beside it, and an amendment that couldn't run
@@ -4320,6 +4327,10 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
             .map(|session| format!(" ({session})"))
             .unwrap_or_default()
     );
+    // An ordinary send, deliberately: the teaching's barrier orders
+    // this warning after it, but nothing puts the warning ahead of the
+    // carried queue, whose items were queued long before it. The same
+    // holds for the resume briefs and catch-up prompts below.
     let prompted = manager.send_identified(
         name,
         &prompt,
@@ -4358,7 +4369,18 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
             eprintln!("agentctl: lineage of {name} not recorded: {error}");
         }
     }
-    json!({
+    // Rejudged after the warning's drain, which may have landed it.
+    let mut orientation = result.get("orientation").cloned().unwrap_or(Value::Null);
+    if let Some(id) = orientation["message_id"].as_str().map(str::to_owned) {
+        if let Ok((receipt, _)) = manager.receipt(name, &id) {
+            orientation["state"] = receipt["state"].clone();
+            orientation["delivered"] = json!(receipt["state"] == "delivered");
+            if receipt["state"] != "delivered" && receipt["reason"].is_string() {
+                orientation["reason"] = receipt["reason"].clone();
+            }
+        }
+    }
+    let mut row = json!({
         "name": name,
         "action": "revived-fresh",
         "pane_id": result["pane_id"],
@@ -4370,11 +4392,36 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
         "session": session,
         "reason": reason,
         "warning": warning,
+        "orientation": orientation,
+        "queued_drain_error": result.get("queued_drain_error").cloned().unwrap_or(Value::Null),
         "first_prompt": match prompted {
             Ok(queued) => json!(queued)["outcome"].clone(),
-            Err(error) => json!(format!("not queued: {error}")),
+            Err(error) => {
+                // Pending behind the barrier isn't unqueued, and the
+                // distinction matters to whoever reads the boot log.
+                let state = manager
+                    .receipt(name, &format!("restore-fresh-{}", &session[..8.min(session.len())]))
+                    .ok()
+                    .and_then(|(receipt, _)| receipt["state"].as_str().map(str::to_owned));
+                json!(match state.as_deref() {
+                    Some("pending" | "held" | "inflight") => {
+                        format!("queued and {}: {error}", state.unwrap_or_default())
+                    }
+                    _ => format!("not queued: {error}"),
+                })
+            }
         },
-    })
+    });
+    // As the plain revived row does: a fresh lane whose debt
+    // amendment couldn't run is up with its edge unrejudged, and
+    // the row names that rather than reading as a clean revive.
+    // The caller only fills `revive_debts` from its own earlier
+    // settlement when this row carries none.
+    if let Some(standing) = result.get("revive_debt_standing") {
+        row["revive_debt_standing"] = standing.clone();
+        row["revive_debts"] = result["revive_debts"].clone();
+    }
+    row
 }
 
 /// Point another registry's record for the coordinator at the coordinator's live pane.
@@ -5594,10 +5641,37 @@ fn notice_text(report: &Value, boot_time: Option<u64>, path: &Path) -> String {
                 let items = agents
                     .iter()
                     .filter(|row| {
-                        row["revive_debts"].as_array().is_some_and(|d| !d.is_empty())
-                            || row["action"] == "revive-debt"
+                        // A lane that's up with its debt still
+                        // standing carries `revive_debts` too, and
+                        // the next line is where it belongs.
+                        row.get("revive_debt_standing").is_none()
+                            && (row["revive_debts"].as_array().is_some_and(|d| !d.is_empty())
+                                || row["action"] == "revive-debt")
                     })
                     .map(|row| row["name"].as_str().unwrap_or("?").to_owned())
+                    .collect::<Vec<_>>();
+                if items.is_empty() {
+                    "none".to_owned()
+                } else {
+                    items.join("; ")
+                }
+            }
+        ),
+        format!(
+            "Revive debt still standing (the lane is up; run its remedy): {}.",
+            {
+                let items = agents
+                    .iter()
+                    .filter(|row| row.get("revive_debt_standing").is_some())
+                    .map(|row| {
+                        format!(
+                            "{} ({})",
+                            row["name"].as_str().unwrap_or("?"),
+                            row["revive_debt_standing"]["remedy"]
+                                .as_str()
+                                .unwrap_or("rerun its revive to settle it"),
+                        )
+                    })
                     .collect::<Vec<_>>();
                 if items.is_empty() {
                     "none".to_owned()
@@ -7441,6 +7515,10 @@ pub fn restore<A: ManagedApi + ?Sized>(
     }
     // The "I'm back" summary to every bridge registry and each revived agent's
     // catch-up prompt, queued without blocking (#746 restore-im-back).
+    // These are ordinary prompts, as the fresh warning is: a fresh
+    // lane's barrier puts them after its teaching, but they may sit
+    // behind the queue the revive carried, and no order here claims
+    // otherwise.
     report["im_back"] = if !options.dry_run && herdr_ready && coordinator_ok {
         json!(crate::restore_notice::after_restore(
             client,

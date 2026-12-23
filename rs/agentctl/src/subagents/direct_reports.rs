@@ -1287,6 +1287,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok((lock, prepared))
     }
 
+    /// The `managed_by` edge the prepared start will record, for a
+    /// path that composes its first prompt before the record exists
+    /// (the cloud start's orientation, owner 358).
+    pub(super) fn prepared_manager_edge(&self) -> Option<Edge> {
+        self.start_edges
+            .lock()
+            .expect("start edges lock poisoned")
+            .prepared
+            .as_ref()
+            .and_then(PreparedCreation::managed)
+    }
+
     /// Apply the prepared edges to a new record, exactly as
     /// `creation_edges` wrote them, warning included. This is the one
     /// creation seam every capped start reaches, so the created

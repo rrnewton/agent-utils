@@ -1808,6 +1808,14 @@ def _carry_over_queue(manager: ManagedAgents, name: str, archive: Path) -> dict[
     unknown, are quarantined in the new ``failed/`` and never retyped; already-failed
     items stay failed. Delivery itself happens in :func:`_deliver_carried`, after the
     revive locks are released.
+
+    Documents copy whole, ``delivery_order`` included, and that's
+    load-bearing now: this edition has no fresh plan and renders no
+    orientation of its own here, but a barrier a Rust revive queued
+    can still stand pending in the queue this carry moves, and the
+    drain that follows has to hold the carried work behind it. Only
+    a writer's own ``not_after`` sets an ordering item aside above,
+    which is the same explicit word the drain's expiry honours.
     """
     old_queue = archive / "queue"
     new_queue = manager._directory(name) / "queue"

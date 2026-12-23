@@ -3901,6 +3901,204 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
     }
 
+    /// Whom an orientation says `agent` answers to (owner 358):
+    /// [`controller_of`] over the one role-effective tree, so the
+    /// teaching names whoever `send --to-manager` and a watcher
+    /// notice would actually reach. A nominal, parked, finished,
+    /// departing, declined or revoked manager holds nothing here
+    /// either, and its lane rolls up to the nearest manager who is
+    /// real — the recorded chain alone would teach a fresh lane to
+    /// message somebody the cap, the tree and tab order all agree
+    /// doesn't hold it. Reachable stays `controller_of`'s sense,
+    /// the record saying running or starting, because a paused
+    /// manager is still the organizational truth while a
+    /// launch-failed one can't be messaged at all.
+    ///
+    /// Two things differ from a notice, and both are the
+    /// orientation's own. The agent may have no node for the tree
+    /// to read, so this simulates one into the snapshot: a start
+    /// gets the provisional lane its cap check judged, with an
+    /// ancestry edge standing as its own creation proof, and a
+    /// record in hand keeps its real node — creator, park, role
+    /// and all — under the name it's being taught. That rename is
+    /// what keeps a replace honest, since its record still carries
+    /// the old name and a self-edge mustn't teach the new one that
+    /// it answers to the old, while a coordinator about to be
+    /// renamed stays the root and answers to nobody. And where a
+    /// notice has to go somewhere, so `controller_of` ends at the
+    /// designated sink however it stands, an orientation can
+    /// honestly name no one: an unreachable sink answers nobody
+    /// here rather than teaching a name nobody can message.
+    /// Reads only, on the best-effort view a listing reads, and an
+    /// unreadable registry answers nobody rather than refusing,
+    /// because a help text must never fail.
+    pub(super) fn orientation_manager(
+        &self,
+        agent: &str,
+        edge: Option<&Edge>,
+        own_token: Option<&str>,
+    ) -> Option<String> {
+        let records = self.readable_records().unwrap_or_default();
+        let mut nodes = self.control_nodes(&records);
+        let registry = PathBuf::from(self.registry_text());
+        let is_self = |node: &ControlNode| {
+            node.name == agent || own_token.is_some_and(|token| node.answers_to(token))
+        };
+        let designated = self
+            .designated_record(&records)
+            .ok()
+            .flatten()
+            .and_then(|(_, record)| record.map(|record| record.name));
+        let designated_is_self = designated
+            .as_deref()
+            .is_some_and(|root| nodes.iter().any(|node| node.name == root && is_self(node)));
+        // Only a token proves a standing node is this agent. A name
+        // alone could be the lane a start is about to refuse, or a
+        // replacement that took the name after the record in hand
+        // went, and neither one's park or creator is this agent's.
+        let own =
+            own_token.and_then(|token| nodes.iter().find(|node| node.answers_to(token)).cloned());
+        nodes.retain(|node| !is_self(node));
+        let mut subject = match own {
+            Some(node) => node,
+            None => {
+                // The cap check's provisional lane: live, with the
+                // edge the record will carry. An ancestry edge is
+                // its own `created_by` there, which is the whole
+                // of creation authority, and an assigned one needs
+                // no creator, since only the coordinator or a
+                // current grant may hold it. A deliberate-unowned
+                // start reads the same without its marker, because
+                // the tree hangs either lane under the coordinator.
+                let mut token = own_token
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("orientation-provisional-{}", std::process::id()));
+                while nodes.iter().any(|node| node.answers_to(&token)) {
+                    token.push('-');
+                }
+                ControlNode {
+                    name: agent.to_owned(),
+                    token,
+                    former_tokens: Vec::new(),
+                    managed_by: None,
+                    managed_by_malformed: false,
+                    created_by: edge.filter(|edge| edge.proof == PROOF_ANCESTRY).cloned(),
+                    lifecycle: "running".to_owned(),
+                    manager_role: None,
+                    parked: None,
+                    unowned: None,
+                    finished: None,
+                    departing: false,
+                    standing: false,
+                    now: unix_seconds(),
+                    reachable: true,
+                }
+            }
+        };
+        subject.name = agent.to_owned();
+        subject.managed_by = edge.cloned();
+        if edge.is_some() {
+            subject.managed_by_malformed = false;
+        }
+        nodes.push(subject);
+        // Name order, as every tree caller keeps them, so the cycle
+        // cut settles on the same lane it would anywhere else.
+        nodes.sort_by(|a, b| a.name.cmp(&b.name));
+        let designated = if designated_is_self {
+            Some(agent.to_owned())
+        } else {
+            designated
+        };
+        let manager = controller_of(&nodes, &registry, designated.as_deref(), agent)?;
+        nodes
+            .iter()
+            .find(|node| node.name == manager && node.reachable)
+            .map(|node| node.name.clone())
+    }
+
+    /// This registry's verdict words, with an unusable `done_markers`
+    /// warned about on standard error: the one helper every
+    /// orientation this manager renders reads through, so no caller
+    /// can drop the warning.
+    fn orientation_markers(&self) -> Vec<String> {
+        let (markers, warning) = crate::orientation::markers(&self.registry);
+        if let Some(warning) = warning {
+            eprintln!("agentctl: {warning}");
+        }
+        markers
+    }
+
+    /// The orientation for `agent`, rendered with this registry's
+    /// verdict words.
+    pub(super) fn orientation_text(
+        &self,
+        agent: &str,
+        edge: Option<&Edge>,
+        own_token: Option<&str>,
+        cloud: bool,
+    ) -> String {
+        let manager = self.orientation_manager(agent, edge, own_token);
+        crate::orientation::render(
+            Some(agent),
+            manager.as_deref(),
+            &self.orientation_markers(),
+            cloud,
+        )
+    }
+
+    /// [`Self::orientation_text`] for a record in hand, taught under
+    /// `agent` — the new name, for a replace whose rename hasn't
+    /// happened yet.
+    pub(super) fn orientation_for_record(
+        &self,
+        record: &AgentRecord,
+        agent: &str,
+        cloud: bool,
+    ) -> String {
+        self.orientation_text(
+            agent,
+            record.edge(MANAGED_BY).as_ref(),
+            Some(&record.token),
+            cloud,
+        )
+    }
+
+    /// The orientation `agentctl orientation` prints for whoever
+    /// called: the checked caller (a relay proof only where that
+    /// exact generation still stands in this registry, else the
+    /// ancestry-proved agent), else `$AGENTCTL_AGENT` when a record
+    /// answers to it (the headless wrapper sets it), else blanks. An
+    /// error from the checked lookup — an unreadable record, an
+    /// ambiguous pin — is blanks too, never a failure and never the
+    /// environment's word over a registry that couldn't be read
+    /// whole. Nothing here writes or migrates the registry.
+    pub(crate) fn orientation_for_caller(&self, env_agent: Option<&str>) -> String {
+        let blanks = || crate::orientation::render(None, None, &self.orientation_markers(), false);
+        let proved = match self.caller_agent_checked(None) {
+            Ok(proved) => proved,
+            Err(_) => return blanks(),
+        };
+        let records = self.readable_records().unwrap_or_default();
+        let caller = match proved {
+            Some(name) => Some(name),
+            None => env_agent
+                .filter(|candidate| {
+                    name(candidate).is_ok()
+                        && records.iter().any(|record| record.name == *candidate)
+                })
+                .map(str::to_owned),
+        };
+        let Some(caller) = caller else {
+            return blanks();
+        };
+        match records.iter().find(|record| record.name == caller) {
+            Some(record) => self.orientation_for_record(record, &caller, record.is_cloud()),
+            // The record vanished between the checked read and this
+            // one; the name still stands, with no edge to read.
+            None => self.orientation_text(&caller, None, None, false),
+        }
+    }
+
     /// The live direct reports somebody proved `caller` holds, for
     /// `send --to-children` (#1904), in name order. Fallback lanes
     /// take no broadcast, since the tree only hung them under the

@@ -129,24 +129,39 @@ fn handoff_request(name: &str, path: &Path, nonce: &str) -> String {
     )
 }
 
-/// The new session's first prompt: the handoff, or its path and digest when
-/// it is long, so a file changed after feeding does not read as the handoff
-/// the digest recorded.
+/// The new session's first prompt: the orientation a fresh
+/// conversation gets (owner 358), then the handoff, or its path and
+/// digest when it is long, so a file changed after feeding does not
+/// read as the handoff the digest recorded. The sender header stays
+/// first, because that header and the prompt's identifier are what
+/// make it non-batchable.
 fn handoff_prompt(
     name: &str,
+    orientation: &str,
     old_session: &str,
     handoff: &str,
     path: &Path,
     digest: &str,
 ) -> String {
-    prompt_text(name, old_session, handoff, path, Some(digest))
+    prompt_text(
+        name,
+        Some(orientation),
+        old_session,
+        handoff,
+        path,
+        Some(digest),
+    )
 }
 
-/// [`handoff_prompt`], or with no digest the long prompt an older build
-/// queued, so a prompt already standing is proved against the prompt a
-/// turnover would have written for this handoff, in either shape.
+/// [`handoff_prompt`], or an older build's prompt for this handoff:
+/// no orientation at all, and with no digest its long shape too. A
+/// prompt already standing is proved against the prompt a turnover
+/// would have written for this handoff, in any of those shapes, so a
+/// turnover mid-`feeding` or `starting` when a new build lands
+/// still finishes instead of refusing its own prompt.
 fn prompt_text(
     name: &str,
+    orientation: Option<&str>,
     old_session: &str,
     handoff: &str,
     path: &Path,
@@ -162,8 +177,9 @@ fn prompt_text(
             path.display()
         )
     };
+    let orientation = orientation.map_or_else(String::new, |text| format!("{text}\n\n"));
     format!(
-        "{}\nYou are {name}. You continue the work of this agent's previous session ({old_session}), which was turned over to you. Its handoff follows, and it is all you have of that session. Messages that were still waiting for it come after this one.\n\n{body}",
+        "{}\n{orientation}You are {name}. You continue the work of this agent's previous session ({old_session}), which was turned over to you. Its handoff follows, and it is all you have of that session. Messages that were still waiting for it come after this one.\n\n{body}",
         header()
     )
 }
@@ -499,6 +515,19 @@ fn validate_journal(
                 return refuse(format!("systemd_unit {other} is not a headless unit"));
             }
         }
+    }
+    // The orientation this build journalled before it queued the
+    // prompt (owner 358), so the proof renders with the words the
+    // prompt actually carries rather than the manager or settings
+    // of the rerun. Only feeding writes it, and starting keeps it;
+    // an older build's journal simply has none.
+    match (phase.as_str(), journal.get("orientation")) {
+        ("feeding" | "starting", Some(Value::String(text))) if !text.is_empty() => {}
+        ("feeding" | "starting", None) => {}
+        (_, Some(_)) => {
+            return refuse(format!("orientation stands in {phase}, or isn't text"));
+        }
+        _ => {}
     }
     match (phase.as_str(), journal.get("prompt_id")) {
         ("starting", Some(Value::String(prompt))) if *prompt == prompt_id(&nonce) => {}
@@ -918,8 +947,9 @@ fn prove_request(root: &Path, identifier: &str, nonce: &str) -> Result<()> {
 /// truncated or replaced body under the nonce-derived identifier is
 /// refused although the handoff file's digest was verified. The name it
 /// opens with may be the canonical one or a kept old one an older build
-/// fed it under, a long prompt may be that build's digestless shape, and
-/// the queue's one text transform of such a prompt is the shown-controls
+/// fed it under, and it takes exactly one of the three shapes a
+/// build writes (below). The queue's one text transform of such a
+/// prompt is the shown-controls
 /// rule (its first line is the sender header, so no deferred opening can
 /// stand in it), applied here as the enqueue applied it.
 fn prove_prompt(
@@ -933,21 +963,44 @@ fn prove_prompt(
     let path = PathBuf::from(field(journal, "handoff_path"));
     let old = field(journal, "old_session");
     let digest = field(journal, "handoff_sha256");
-    let opening = format!("{}\nYou are ", header());
+    // The journalled orientation, never a fresh render: a manager
+    // or a settings file that changed between feeding and the rerun
+    // must not refuse the prompt this turnover queued. Three shapes
+    // exist, and they're listed rather than crossed, because the
+    // cross also accepted a long oriented prompt with no digest,
+    // which no build writes:
+    //
+    // 1. this build's, the journalled orientation with a digest;
+    // 2. the previous build's, no orientation with a digest;
+    // 3. an older one's still, no orientation and no digest.
+    //
+    // The legacy shapes stay even under a journal that already
+    // recorded an orientation. That case is reachable honestly:
+    // this build journals the words, crashes before the enqueue, an
+    // older build reruns the turnover and queues its own untaught
+    // prompt, and then a current build has to prove it. A prompt
+    // whose orientation somebody stripped by hand produces identical
+    // bytes beside an identical journal, so the proof can't tell the
+    // two apart without new provenance, and refusing the legacy
+    // shape would trade a real downgrade-and-return path for
+    // protection against someone editing a queue file they own.
+    let orientation = journal.get("orientation").and_then(Value::as_str);
+    let shapes: [(Option<&str>, Option<&str>); 3] = [
+        (orientation, Some(digest)),
+        (None, Some(digest)),
+        (None, None),
+    ];
     prove_queue_text(root, identifier, "handoff prompt", &|text| {
-        let Some((name, _)) = text
-            .strip_prefix(&opening)
-            .and_then(|rest| rest.split_once(". You continue the work"))
-        else {
-            return false;
-        };
-        names.iter().any(|known| known == name)
-            && [Some(digest), None].into_iter().any(|digest| {
+        names.iter().any(|name| {
+            // With no journalled words shape 1 is shape 2; the
+            // duplicate costs one comparison.
+            shapes.iter().any(|(orientation, digest)| {
                 &*crate::agent::with_shown_note(
-                    &prompt_text(name, old, &body, &path, digest),
+                    &prompt_text(name, *orientation, old, &body, &path, *digest),
                     Some(identifier),
                 ) == text
             })
+        })
     })
 }
 
@@ -2080,9 +2133,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     )?;
                     self.save(&record)?;
                 }
+                // Render the orientation once and journal it before
+                // the prompt queues (owner 358): the successor is a
+                // fresh conversation whose handoff is all it has, and
+                // a rerun proves or re-queues exactly these words. A
+                // standing prompt takes the branch below instead, so
+                // an older build's prompt never gains one here.
+                let orientation = match journal.get("orientation").and_then(Value::as_str) {
+                    Some(text) => text.to_owned(),
+                    None => {
+                        let text = self.orientation_for_record(&record, name, false);
+                        journal.insert("orientation".to_owned(), json!(text));
+                        write_journal(journal_path, journal)?;
+                        text
+                    }
+                };
                 let path = PathBuf::from(field(journal, "handoff_path"));
                 let prompt = handoff_prompt(
                     name,
+                    &orientation,
                     field(journal, "old_session"),
                     &without_nonce(&text, &nonce),
                     &path,
@@ -2232,10 +2301,32 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
-        let prompt = handoff_prompt("cl-foo", "old-1", "the handoff", Path::new("/h.md"), "d");
-        assert!(prompt.contains("previous session (old-1)") && prompt.ends_with("the handoff"));
+        let prompt = handoff_prompt(
+            "cl-foo",
+            "ORIENTATION",
+            "old-1",
+            "the handoff",
+            Path::new("/h.md"),
+            "d",
+        );
+        // The header stays first (it makes the prompt non-batchable),
+        // the orientation follows it, and the handoff still ends it.
+        assert_eq!(
+            prompt,
+            "[from agentctl-turnover via agentctl]\nORIENTATION\n\nYou are cl-foo. You \
+             continue the work of this agent's previous session (old-1), which was turned \
+             over to you. Its handoff follows, and it is all you have of that session. \
+             Messages that were still waiting for it come after this one.\n\nthe handoff"
+        );
         let long = "x".repeat(INLINE_HANDOFF_BYTES + 1);
-        let prompt = handoff_prompt("cl-foo", "old-1", &long, Path::new("/h.md"), "abc");
+        let prompt = handoff_prompt(
+            "cl-foo",
+            "ORIENTATION",
+            "old-1",
+            &long,
+            Path::new("/h.md"),
+            "abc",
+        );
         assert!(
             prompt.contains("from /h.md") && prompt.contains("sha256 abc"),
             "{prompt}"
@@ -2329,6 +2420,11 @@ mod tests {
         legacy.remove("systemd_unit");
         legacy.remove("request_id");
         judged(&mut legacy).unwrap();
+        for phase in ["feeding", "starting"] {
+            let mut oriented = journal(phase);
+            oriented.insert("orientation".into(), json!("the orientation"));
+            judged(&mut oriented).unwrap_or_else(|error| panic!("{phase}: {error}"));
+        }
         // An older build captured a whole handoff whose wrapper had
         // exited without dropping the timeout's flag, and it rode through
         // every later phase: honest in each, and dropped.
@@ -2440,6 +2536,15 @@ mod tests {
         case("no prompt", "starting", &|j| {
             j.remove("prompt_id");
         });
+        case("orientation before feeding", "switching", &|j| {
+            j.insert("orientation".into(), json!("words"));
+        });
+        case("empty orientation", "feeding", &|j| {
+            j.insert("orientation".into(), json!(""));
+        });
+        case("orientation not text", "starting", &|j| {
+            j.insert("orientation".into(), json!(1));
+        });
         for (label, mut journal) in damaged {
             assert!(judged(&mut journal).is_err(), "{label} was accepted");
         }
@@ -2468,39 +2573,104 @@ mod tests {
             )
             .unwrap();
         };
-        let stored = |name: &str, handoff: &str, digest: Option<&str>| {
-            crate::agent::with_shown_note(
-                &prompt_text(
-                    name,
-                    OLD,
-                    &without_nonce(handoff, NONCE),
-                    Path::new(field(&journal, "handoff_path")),
-                    digest,
-                ),
-                Some(&identifier),
-            )
-            .into_owned()
-        };
+        let handoff_path = field(&journal, "handoff_path").to_owned();
+        let stored =
+            |name: &str, orientation: Option<&str>, handoff: &str, digest: Option<&str>| {
+                crate::agent::with_shown_note(
+                    &prompt_text(
+                        name,
+                        orientation,
+                        OLD,
+                        &without_nonce(handoff, NONCE),
+                        Path::new(&handoff_path),
+                        digest,
+                    ),
+                    Some(&identifier),
+                )
+                .into_owned()
+            };
         // The queue's shown-controls transform, under either known name.
         let handoff = format!("body \u{1b} here\n{}\n", nonce_line(NONCE));
         for name in ["to-turn", "old-name"] {
-            put(&stored(name, &handoff, Some(&"a".repeat(64))));
+            put(&stored(name, None, &handoff, Some(&"a".repeat(64))));
             prove_prompt(&root, &identifier, &journal, &handoff, &names)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
         }
         // A truncated body and an unknown name, openings and all.
         let handoff = "the handoff\n";
-        let whole = stored("to-turn", handoff, Some(&"a".repeat(64)));
+        let whole = stored("to-turn", None, handoff, Some(&"a".repeat(64)));
         put(&whole[..whole.len() - 3]);
         assert!(prove_prompt(&root, &identifier, &journal, handoff, &names).is_err());
-        put(&stored("someone-else", handoff, Some(&"a".repeat(64))));
+        put(&stored(
+            "someone-else",
+            None,
+            handoff,
+            Some(&"a".repeat(64)),
+        ));
         assert!(prove_prompt(&root, &identifier, &journal, handoff, &names).is_err());
         // A long prompt in this build's shape and an older build's.
         let handoff = "x".repeat(INLINE_HANDOFF_BYTES + 1);
         for digest in [Some("a".repeat(64)), None] {
-            put(&stored("old-name", &handoff, digest.as_deref()));
+            put(&stored("old-name", None, &handoff, digest.as_deref()));
             prove_prompt(&root, &identifier, &journal, &handoff, &names).unwrap();
         }
+        // Owner 358, both directions. A prompt an older build fed,
+        // written out by hand rather than rendered, still proves
+        // under a journal with no orientation and under one this
+        // build journalled, so a turnover mid-feeding when the new
+        // build lands finishes instead of refusing its own prompt.
+        let handoff = "the handoff\n";
+        let legacy = format!(
+            "[from agentctl-turnover via agentctl]\nYou are to-turn. You continue the work \
+             of this agent's previous session ({OLD}), which was turned over to you. Its \
+             handoff follows, and it is all you have of that session. Messages that were \
+             still waiting for it come after this one.\n\nthe handoff"
+        );
+        put(&legacy);
+        prove_prompt(&root, &identifier, &journal, handoff, &names).unwrap();
+        let orientation = crate::orientation::render(
+            Some("to-turn"),
+            Some("lead"),
+            &crate::orientation::default_markers(),
+            false,
+        );
+        journal.insert("orientation".into(), json!(orientation));
+        judged(&mut journal).unwrap();
+        prove_prompt(&root, &identifier, &journal, handoff, &names).unwrap();
+        // This build's prompt proves by the journalled words, and a
+        // different orientation under the same identifier doesn't.
+        put(&stored(
+            "to-turn",
+            Some(&orientation),
+            handoff,
+            Some(&"a".repeat(64)),
+        ));
+        prove_prompt(&root, &identifier, &journal, handoff, &names).unwrap();
+        put(&stored(
+            "to-turn",
+            Some("someone else's words"),
+            handoff,
+            Some(&"a".repeat(64)),
+        ));
+        assert!(prove_prompt(&root, &identifier, &journal, handoff, &names).is_err());
+        // The three shapes, long, under a journalled orientation: a
+        // downgrade that queued either legacy shape still proves,
+        // while the oriented-but-digestless cross no build writes
+        // doesn't.
+        let handoff = "x".repeat(INLINE_HANDOFF_BYTES + 1);
+        for (words, digest) in [
+            (Some(orientation.as_str()), Some("a".repeat(64))),
+            (None, Some("a".repeat(64))),
+            (None, None),
+        ] {
+            put(&stored("to-turn", words, &handoff, digest.as_deref()));
+            prove_prompt(&root, &identifier, &journal, &handoff, &names).unwrap();
+        }
+        put(&stored("to-turn", Some(&orientation), &handoff, None));
+        assert!(
+            prove_prompt(&root, &identifier, &journal, &handoff, &names).is_err(),
+            "no build writes an oriented prompt without a digest"
+        );
         fs::remove_dir_all(directory).unwrap();
 
         assert_eq!(

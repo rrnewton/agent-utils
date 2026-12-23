@@ -11882,6 +11882,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     supersede_key,
                     None,
                     provenance.as_ref(),
+                    None,
                 )
             };
             (result, record.is_headless())
@@ -17209,6 +17210,52 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             options.record_edges,
             options.brief.as_deref(),
         )?;
+        // Owner 358, composed between the cap check and the directory:
+        // purpose and the cap have read the caller's own brief by now,
+        // and the prepared manager edge names who the lane answers to
+        // before a record exists, as the cloud start already uses it.
+        // The exact refusal the enqueue would apply runs here, on the
+        // exact bytes that will queue, so a near-limit brief refuses
+        // while the name is still free instead of after the lane is
+        // running with nothing queued. A resumed brief takes the same
+        // preflight, which fixes the older version of that hole too;
+        // it gets no orientation, because its conversation holds one.
+        // The orientation therefore reflects the manager and settings
+        // as of the cap check rather than as of the launch.
+        let composed = options.brief.as_deref().map(|brief| {
+            // A raw selector resumes just as --resume does (owner
+            // 358 review), so freshness turns on both; harness_args
+            // is the caller's own, before agentctl renders anything.
+            let orientation = (options.resume.is_none()
+                && !crate::profiles::raw_resume_selector(&options.harness, &options.harness_args))
+            .then(|| {
+                self.orientation_text(
+                    agent_name,
+                    self.prepared_manager_edge().as_ref(),
+                    None,
+                    false,
+                )
+            });
+            let slash = orientation.is_some() && crate::orientation::slash_brief(brief);
+            let prompt = match (&orientation, slash) {
+                (Some(orientation), false) => crate::orientation::with_brief(orientation, brief),
+                _ => brief.to_owned(),
+            };
+            let slash = slash.then_some(orientation).flatten();
+            // The stamp comes from the pristine brief, because a
+            // hand-written sender header no longer stands on the first
+            // line once framing opens the prompt.
+            (prompt, slash, agent::header_sender(brief))
+        });
+        if let Some((prompt, slash, _)) = &composed {
+            for text in std::iter::once(prompt).chain(slash.iter()) {
+                if let Some(refusal) =
+                    agent::enqueue_refusal(text, false, Some(agent::MAX_TYPED_PROMPT_BYTES))
+                {
+                    return Err(fail(refusal));
+                }
+            }
+        }
         self.create_agent_directory(&directory)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -17438,19 +17485,126 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 }
             }
         }
-        if let Some(brief) = options.brief {
+        if let Some(_brief) = options.brief {
             // A just-started harness may take longer than READBACK to print its first prompt;
             // it gets as long as it has to start working.
             let readback = Some(options.delivery.working_timeout);
-            self.send_record(
-                &record,
-                &brief,
-                options.delivery.with_send_kind(SendKind::Brief),
-                None,
-                None,
-                readback,
-                None,
-            )?;
+            let (prompt, slash, header_sender) =
+                composed.expect("a brief composed its prompt above");
+            match slash {
+                None => {
+                    // One item carries both texts, and it gets no
+                    // barrier: an owner prompt landing ahead of a fresh
+                    // brief is how starts have always behaved, and this
+                    // change doesn't reopen it. The item is the brief,
+                    // teaching above it and all, so it counts as the
+                    // work it carries rather than as a notice.
+                    self.send_record(
+                        &record,
+                        &prompt,
+                        options.delivery.with_send_kind(SendKind::Brief),
+                        None,
+                        None,
+                        readback,
+                        None,
+                        header_sender.as_deref(),
+                    )?;
+                }
+                Some(orientation) => {
+                    // A single-line slash brief travels bare, since the
+                    // harness acts on it only alone, so its teaching is
+                    // a second item ordered after it. Both queue before
+                    // anything drains, the teaching first under one
+                    // delivery lock: a crash then leaves a visible
+                    // orientation whose missing dependency releases it,
+                    // never a slash goal that silently lost its
+                    // teaching. A write error on the brief keeps the
+                    // teaching and says the brief didn't queue, for the
+                    // same reason. The identifiers derive from this
+                    // generation's token, so they're known before
+                    // either write and a recovery can name them.
+                    let suffix = agent::token_marker(&record.token)
+                        .trim_start_matches("sha256:")
+                        .to_owned();
+                    let brief_id = format!("brief-{suffix}");
+                    let orientation_id = format!("orientation-{suffix}");
+                    let mut brief_stamps = self.enqueue_stamps(&record);
+                    if brief_stamps.sender_agent.is_none() {
+                        brief_stamps.sender_agent = header_sender.clone();
+                    }
+                    let mut orientation_stamps = self.enqueue_stamps(&record);
+                    orientation_stamps.delivery_order =
+                        Some(agent_queue::queue::DeliveryOrder::After {
+                            id: brief_id.clone(),
+                        });
+                    // The brief's sender when it has one, else nobody:
+                    // agentctl's own words mustn't borrow the shell that
+                    // ran the start.
+                    orientation_stamps.sender_agent = header_sender.clone();
+                    orientation_stamps.no_derived_sender = true;
+                    let queue = self.queue(&record.name)?;
+                    // Each item names its own kind, because the pair
+                    // isn't one prompt any more. The slash brief is
+                    // the work, exactly as the combined item above
+                    // is, and the teaching standing alone isn't: a
+                    // lane whose brief never queued got no work
+                    // from its orientation, so nothing there may
+                    // clear a verdict stamp or prove contact.
+                    agent::queue_internal_items(
+                        &self.target(&record)?,
+                        &queue,
+                        &[
+                            agent::InternalQueueItem {
+                                id: &orientation_id,
+                                text: &orientation,
+                                stamps: &orientation_stamps,
+                                kind: SendKind::Orientation,
+                            },
+                            agent::InternalQueueItem {
+                                id: &brief_id,
+                                text: &prompt,
+                                stamps: &brief_stamps,
+                                kind: SendKind::Brief,
+                            },
+                        ],
+                    )
+                    .map_err(|error| {
+                        fail(format!(
+                            "the start's slash pair didn't finish queueing (brief \
+                             {brief_id}, orientation {orientation_id}): {error}. A teaching \
+                             that stands is kept rather than withdrawn, since a taught lane \
+                             with no work beats an untaught one"
+                        ))
+                    })?;
+                    // Then only the brief drains, so this start's timing
+                    // and outcome stay what they were: a brief left
+                    // pending still fails the start, with both items
+                    // durable for a later drain to type in order, and a
+                    // delivered goal isn't held for its first turn.
+                    let client = WorkspaceClient {
+                        client: self.client,
+                        record: &record,
+                        goal_objective: Mutex::new(None),
+                        custom_submission: Mutex::new(None),
+                        queue: Some(&queue),
+                        registry: Some(&self.registry),
+                        check_prompt: true,
+                        expected_workspace: self.project_workspace()?,
+                        readback,
+                    };
+                    // A drain stamps nothing, since both items carry
+                    // their own kind already; the controls still name
+                    // the brief they're here to type.
+                    agent::redrain_for_send_managed(
+                        &client,
+                        &self.target(&record)?,
+                        &queue,
+                        options.delivery.with_send_kind(SendKind::Brief),
+                        &brief_id,
+                        true,
+                    )?;
+                }
+            }
             // Codex writes its conversation's rollout only once it has a first prompt, so a
             // session the launch could not see may be held now (#916).
             if record.native_session.is_none()
@@ -21799,6 +21953,7 @@ its drain would also type, so it was not queued",
             None,
             None,
             None,
+            None,
         )?;
         if result.outcome.as_str() != "delivered" {
             return Err(fail(format!(
@@ -23577,6 +23732,8 @@ its drain would also type, so it was not queued",
             pacing_reason,
             pacing_owed_since,
             pacing_entry_count,
+            delivery_order: None,
+            no_derived_sender: false,
         }
     }
 
@@ -23746,7 +23903,9 @@ its drain would also type, so it was not queued",
             .map_or(effective.as_str(), |record| record.name.as_str()));
         // A queued prompt of an agent whose generation is unsure is held: not typed until the
         // rename or revive completes (#2874 MUST d).
-        if let (Some(reason), Some("pending")) = (&hold, document["state"].as_str()) {
+        // A journal hold wins over a delivery-order hold too: the
+        // generation itself is unsure, which is the larger fact.
+        if let (Some(reason), Some("pending" | "held")) = (&hold, document["state"].as_str()) {
             document["state"] = json!("held");
             document["reason"] = json!(reason);
             document["resend"] = json!(
@@ -23931,6 +24090,7 @@ its drain would also type, so it was not queued",
         supersede_key: Option<&str>,
         readback: Option<Duration>,
         provenance: Option<&RawSlashProvenance>,
+        header_sender: Option<&str>,
     ) -> Result<QueueResult> {
         if provenance.is_some() {
             Self::raw_slash_record(record)?;
@@ -23972,6 +24132,21 @@ its drain would also type, so it was not queued",
             expected_workspace: self.project_workspace()?,
             readback,
         };
+        let mut stamps = self.enqueue_stamps_with_provenance(record, provenance);
+        // Framing above a brief (the orientation) moves a
+        // hand-written sender header off the first line, where
+        // enqueue would have read it; the caller that added the
+        // framing hands that sender over explicitly. A raw slash
+        // command never takes it: its sender is only ever the
+        // provenance's, owner console included.
+        if provenance.is_none() && stamps.sender_agent.is_none() {
+            stamps.sender_agent = header_sender.map(str::to_owned);
+        }
+        // The kind the enqueue stamps, judged the same way here: a
+        // raw slash command is raw whatever the controls said, and
+        // everything else keeps its producer's kind. `existed` is
+        // read before anything queues, under the caller's lifecycle
+        // lock, so a duplicate answer can't clear a finished stamp.
         let kind = if provenance.is_some() {
             SendKind::Raw
         } else {
@@ -23987,7 +24162,7 @@ its drain would also type, so it was not queued",
                 options,
                 identifier,
                 supersede_key,
-                &self.enqueue_stamps_with_provenance(record, provenance),
+                &stamps,
             ),
             None => agent::send_managed(
                 &client,
@@ -23996,7 +24171,7 @@ its drain would also type, so it was not queued",
                 text,
                 options,
                 supersede_key,
-                &self.enqueue_stamps_with_provenance(record, provenance),
+                &stamps,
             ),
         };
         self.clear_finished_for_work(record, kind, existed, &result);
@@ -29122,6 +29297,21 @@ pub(crate) mod tests {
             self.cancelled.load(Ordering::SeqCst)
         }
     }
+    /// What a fresh start types for `brief` in a fixture with no
+    /// manager and the default words (owner 358), from the renderer
+    /// itself rather than a second copy of the prose.
+    pub(crate) fn oriented(name: &str, brief: &str) -> String {
+        crate::orientation::with_brief(
+            &crate::orientation::render(
+                Some(name),
+                None,
+                &crate::orientation::default_markers(),
+                false,
+            ),
+            brief,
+        )
+    }
+
     /// A registry over a fake Herdr client; the chat service's tests use it too.
     pub(crate) struct Fixture {
         pub(crate) root: PathBuf,
@@ -31761,7 +31951,10 @@ pub(crate) mod tests {
             .store(true, Ordering::Relaxed);
         let status = fixture.start(Some("initial task".to_owned()));
         assert_eq!(status["lifecycle"], "running");
-        assert_eq!(*fixture.client.runs.lock().unwrap(), ["initial task"]);
+        assert_eq!(
+            *fixture.client.runs.lock().unwrap(),
+            [oriented("worker", "initial task")]
+        );
     }
 
     #[test]

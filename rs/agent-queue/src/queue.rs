@@ -9,7 +9,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::error::{io_error, Error, ErrorKind, Result};
@@ -50,6 +51,116 @@ pub const SUPERSEDE_KEY: &str = "supersede_key";
 pub const SUPERSEDED_BY: &str = "superseded_by";
 /// Longest supersede key, in bytes.
 pub const SUPERSEDE_KEY_MAX: usize = 255;
+/// Item field: how a drainer must order this item against the rest of its
+/// queue (see [`DeliveryOrder`]). Writers put it on an ordinary `inbox/`
+/// item, never `inbox.v2/`, so every current drainer of either edition can
+/// see and honour it; a drainer older than the field ignores it, which is
+/// the named cost of a rollback.
+pub const DELIVERY_ORDER: &str = "delivery_order";
+
+/// A delivery order a drainer enforces, however the item arrived.
+///
+/// Timestamps cannot express either case. A fresh conversation's teaching
+/// is queued after the work carried over beside it was, so queue order
+/// types it last, and the carried items name nothing that could hold them.
+/// A slash brief's teaching names the brief, but ordinary work may pass a
+/// held slash, so the teaching needs a dependency of its own rather than a
+/// place in line. The gate therefore lives in the drain, rechecked at
+/// claim time; this crate only defines and validates the field.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeliveryOrder {
+    /// While any barrier is pending or inflight, only the lowest-sequence
+    /// barrier may type (ties in queue order) and everything else is held,
+    /// owner and urgent work included.
+    Barrier {
+        /// Barriers type in this order: a revive's orientation is 0 and
+        /// its auto-fresh notice is 1.
+        sequence: u32,
+    },
+    /// Held only while the named item is pending or inflight. A processed,
+    /// failed, cancelled, expired, superseded or missing dependency all
+    /// release it, because teaching a fresh lane beats wedging it; a
+    /// barrier holds it like anything else.
+    After {
+        /// The message identifier that must settle first.
+        id: String,
+    },
+}
+
+/// The [`DeliveryOrder`] `document` carries: `None` when the field is
+/// absent, an error when it is present but not exactly one of the two
+/// shapes. The check is stricter than serde's tagged enum on purpose —
+/// extra keys, a fractional or oversized sequence, an `id` that is not a
+/// valid message identifier, and an item waiting on itself are all
+/// malformed, because a drainer must be able to file such an item invalid
+/// at its own turn instead of guessing what its writer meant. `null` is
+/// present, so it is malformed rather than absent.
+#[must_use]
+pub fn delivery_order(
+    document: &Map<String, Value>,
+) -> Option<std::result::Result<DeliveryOrder, String>> {
+    let value = document.get(DELIVERY_ORDER)?;
+    Some(parse_delivery_order(value).and_then(|order| {
+        if let DeliveryOrder::After { id } = &order {
+            if document.get("id").and_then(Value::as_str) == Some(id.as_str()) {
+                return Err(
+                    "delivery_order after names the item itself, so it could never settle"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(order)
+    }))
+}
+
+/// [`delivery_order`] for a whole document a writer just built, which the
+/// enqueue validates before anything reaches a lane.
+fn document_delivery_order(document: &Value) -> Option<std::result::Result<DeliveryOrder, String>> {
+    delivery_order(document.as_object()?)
+}
+
+fn parse_delivery_order(value: &Value) -> std::result::Result<DeliveryOrder, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "delivery_order must be an object".to_owned())?;
+    let exact_keys = |allowed: &[&str]| {
+        object.len() == allowed.len() && allowed.iter().all(|key| object.contains_key(*key))
+    };
+    match object.get("kind").and_then(Value::as_str) {
+        Some("barrier") => {
+            if !exact_keys(&["kind", "sequence"]) {
+                return Err(
+                    "delivery_order barrier must carry exactly kind and sequence".to_owned(),
+                );
+            }
+            let sequence = object
+                .get("sequence")
+                .and_then(Value::as_u64)
+                .and_then(|sequence| u32::try_from(sequence).ok())
+                .ok_or_else(|| {
+                    "delivery_order barrier sequence must be a whole number that fits u32"
+                        .to_owned()
+                })?;
+            Ok(DeliveryOrder::Barrier { sequence })
+        }
+        Some("after") => {
+            if !exact_keys(&["kind", "id"]) {
+                return Err("delivery_order after must carry exactly kind and id".to_owned());
+            }
+            let id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "delivery_order after id must be a string".to_owned())?;
+            validate_message_id(id).map_err(|error| format!("delivery_order after id: {error}"))?;
+            Ok(DeliveryOrder::After { id: id.to_owned() })
+        }
+        Some(other) => Err(format!(
+            "delivery_order kind {other:?} is not barrier or after"
+        )),
+        None => Err("delivery_order kind must be barrier or after".to_owned()),
+    }
+}
 
 /// Exact durable location of one caller-selected queue message identifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -509,6 +620,14 @@ pub fn enqueue_into_outcome(
             Some(key.to_owned())
         }
     };
+    // A malformed order is refused at enqueue, where its writer can learn
+    // of it. The drain still files one it finds on disk (a hand edit, a
+    // carried copy), because no enqueue check can see those.
+    if let Some(Err(why)) = document_delivery_order(&document) {
+        return Err(Error::invalid(format!(
+            "queued message {identifier}: {why}"
+        )));
+    }
     if document
         .get("text")
         .and_then(Value::as_str)
@@ -3143,6 +3262,78 @@ mod tests {
         assert_eq!(
             message_state(root, "raw-untyped").unwrap(),
             Some(MessageState::Cancelled)
+        );
+    }
+
+    #[test]
+    fn delivery_order_is_exactly_one_of_two_shapes_and_enqueue_refuses_the_rest() {
+        let document = |order: Value| {
+            json!({"id": "teach-1", "text": "teaching", DELIVERY_ORDER: order})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            delivery_order(&document(json!({"kind": "barrier", "sequence": 0}))),
+            Some(Ok(DeliveryOrder::Barrier { sequence: 0 }))
+        );
+        assert_eq!(
+            delivery_order(&document(json!({"kind": "after", "id": "brief-1"}))),
+            Some(Ok(DeliveryOrder::After {
+                id: "brief-1".to_owned()
+            }))
+        );
+        // The serde spelling is the contract's, so the other edition can
+        // write the same bytes by hand.
+        assert_eq!(
+            serde_json::to_value(DeliveryOrder::Barrier { sequence: 1 }).unwrap(),
+            json!({"kind": "barrier", "sequence": 1})
+        );
+        assert_eq!(
+            delivery_order(json!({"id": "x", "text": "t"}).as_object().unwrap()),
+            None,
+            "absent is absent"
+        );
+        for bad in [
+            json!(null),
+            json!("barrier"),
+            json!({"kind": "first"}),
+            json!({"sequence": 0}),
+            json!({"kind": "barrier"}),
+            json!({"kind": "barrier", "sequence": 0, "id": "x"}),
+            json!({"kind": "barrier", "sequence": 0.5}),
+            json!({"kind": "barrier", "sequence": -1}),
+            json!({"kind": "barrier", "sequence": 4294967296_u64}),
+            json!({"kind": "after"}),
+            json!({"kind": "after", "id": "a/b"}),
+            json!({"kind": "after", "id": ""}),
+            json!({"kind": "after", "id": 7}),
+            json!({"kind": "after", "id": "brief-1", "sequence": 0}),
+            json!({"kind": "after", "id": "teach-1"}),
+        ] {
+            assert!(
+                matches!(delivery_order(&document(bad.clone())), Some(Err(_))),
+                "{bad} must be malformed, never absent"
+            );
+        }
+        let queue = TestQueue::new();
+        let refused = enqueue(&queue.0, Some("bad-1"), true, &Blocking, |id| {
+            let mut item = plain_item(id, "teaching");
+            item[DELIVERY_ORDER] = json!({"kind": "barrier", "sequence": "0"});
+            item
+        });
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(message_state(&queue.0, "bad-1").unwrap(), None);
+        enqueue(&queue.0, Some("teach-1"), true, &Blocking, |id| {
+            let mut item = plain_item(id, "teaching");
+            item[DELIVERY_ORDER] = json!({"kind": "barrier", "sequence": 0});
+            item
+        })
+        .unwrap();
+        let stored = load_message(&queue.0.join("inbox/teach-1.json")).unwrap();
+        assert_eq!(
+            delivery_order(&stored),
+            Some(Ok(DeliveryOrder::Barrier { sequence: 0 }))
         );
     }
 }

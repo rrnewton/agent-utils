@@ -841,6 +841,8 @@ fn enqueue_records_the_recipient_and_sender_and_the_receipt_names_the_deadline()
         pacing_reason: Some("gate red".to_owned()),
         pacing_owed_since: None,
         pacing_entry_count: None,
+        delivery_order: None,
+        no_derived_sender: false,
     };
     let enqueued = enqueue_internal(
         directory.path(),

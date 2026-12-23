@@ -669,6 +669,34 @@ pub(crate) fn validate_raw_harness_arguments(
     Ok(())
 }
 
+/// Whether raw `argv` picks an existing conversation for `harness`
+/// (owner 358 review): `resume ID` for Codex and Muse, Claude's
+/// `--resume`/`--continue`, and the agy and Pi selectors. Pi's
+/// `--no-session` isn't one, because an ephemeral run is fresh, and
+/// Claude's `--session-id` isn't either, since agentctl assigns it
+/// for new conversations. Freshness decisions and the structured
+/// resume conflict below share this predicate, so a selector the
+/// conflict refuses beside `--resume` also suppresses the one-time
+/// orientation when it stands alone.
+pub(crate) fn raw_resume_selector(harness: &str, argv: &[String]) -> bool {
+    (matches!(harness, "codex" | "muse") && argv.iter().any(|value| value == "resume"))
+        || (harness == "claude"
+            && argv.iter().any(|value| {
+                value_option(value, "-r", "--resume")
+                    || matches!(value.as_str(), "-c" | "--continue")
+            }))
+        || (harness == "agy"
+            && argv
+                .iter()
+                .any(|value| crate::harness::agy::conversation_selector(value)))
+        || (harness == "pi"
+            && argv.iter().any(|value| {
+                crate::harness::pi::conversation_selector(value)
+                    && value.split_once('=').map_or(value.as_str(), |(key, _)| key)
+                        != "--no-session"
+            }))
+}
+
 pub(crate) fn validate_structured_harness_argument_conflicts(
     label: &str,
     harness: &str,
@@ -721,17 +749,9 @@ pub(crate) fn validate_structured_harness_argument_conflicts(
             "{label} cannot combine structured model or reasoning effort with a raw Codex profile selector"
         )));
     }
-    let duplicate_resume = (matches!(harness, "codex" | "muse")
-        && argv.iter().any(|value| value == "resume"))
-        || (harness == "claude"
-            && argv.iter().any(|value| {
-                value_option(value, "-r", "--resume")
-                    || matches!(value.as_str(), "-c" | "--continue")
-            }))
-        || (harness == "agy"
-            && argv
-                .iter()
-                .any(|value| crate::harness::agy::conversation_selector(value)))
+    // Pi's --no-session conflicts with a structured resume even
+    // though it resumes nothing, so the conflict adds it back.
+    let duplicate_resume = raw_resume_selector(harness, argv)
         || (harness == "pi"
             && argv
                 .iter()

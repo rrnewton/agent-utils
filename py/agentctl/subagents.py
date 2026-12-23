@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, TypeVar, cast
 
-from agentctl import __version__, _chat_skill_links, agent, launch_spec, registry_layout
+from agentctl import __version__, _chat_skill_links, agent, launch_spec, orientation, registry_layout
 from agentctl.client import (
     AgentPaneInfo,
     CustomProcessIdentity,
@@ -82,6 +82,7 @@ from agentctl.profiles import (
     strip_codex_mcp_disables,
     strip_mcp_config,
     with_strict_mcp,
+    raw_resume_selector,
     validate_structured_harness_argument_conflicts,
     LaunchEnv,
     launch_env_for_registry,
@@ -5969,8 +5970,11 @@ class ManagedAgents:
             self) -> tuple[dict[str, dict[str, object]], list[str]]:
         """Every readable record as a document, plus the unreadable
         names, by the cap snapshot's scan (`_direct_report_assessment`
-        spells the layout rules). The lifecycle refusal reads the same
-        scan, so a report the cap can see is a report a stop here can
+        spells the layout rules). Tmux, wrapper and cloud records count
+        here even though this edition can't drive them, since a headless
+        coordinator is the common manager and a cloud caller still needs
+        its own orientation paragraph. The lifecycle refusal and the
+        orientation read the same scan, so a report the cap can see is a report a stop here can
         see too; an unreadable record is named to the cap and judged
         by nobody, exactly as the Rust departure plans over it."""
         documents: dict[str, dict[str, object]] = {}
@@ -6190,6 +6194,133 @@ class ManagedAgents:
 
         return self._agent_for_links(sender_header.ancestry())
 
+    def _orientation_documents(self) -> dict[str, dict[str, object]]:
+        """Readable records for an orientation, or none where the registry can't be listed.
+
+        The cap's full scan: tmux, wrapper and cloud records count
+        there, where a narrower loader would leave a headless
+        coordinator unnameable as anyone's manager and the cloud
+        paragraph dead.
+        """
+        try:
+            return self._coordination_documents()[0]
+        except Exception:
+            return {}
+
+    def _orientation_markers(self) -> list[str]:
+        """The verdict words, with an unusable key warned about on stderr.
+
+        The one helper every orientation this manager renders reads
+        through, so no caller can drop the warning. The wording is
+        the Rust edition's, prefix included.
+        """
+        words, warning = orientation.markers(self.registry)
+        if warning is not None:
+            print(f"agentctl: {warning}", file=sys.stderr)
+        return words
+
+    def _orientation_designated(
+            self, name: str, documents: dict[str, dict[str, object]]) -> str | None:
+        """The designated coordinator, when it's someone else and reachable.
+
+        A watcher notice has to go somewhere, while an orientation
+        can honestly name no one, so a dead coordinator yields nobody
+        rather than a name nothing can reach.
+        """
+        designated = self._designated_name(documents)
+        if designated is None or designated == name:
+            return None
+        return designated if documents[designated].get("lifecycle") in (
+            "running", "starting") else None
+
+    def _orientation_manager(
+            self, name: str, documents: dict[str, dict[str, object]]) -> str | None:
+        """Whom an orientation says ``name`` answers to (owner 358).
+
+        The nearest reachable manager on the role-effective tree
+        (`_effective_tree`), else the designated coordinator when it's
+        reachable too, else nobody. The tree, not the raw recorded
+        chain, because this text tells a lane where its reports go:
+        an edge nobody authorized, a finished, departing or parked
+        manager, parking itself, a cycle and deliberate un-owning
+        have all been judged there already, and naming the raw edge
+        would hand the span back to whoever 0.50.0 relieved of it.
+        Reachable means the record says running or starting, because
+        naming a launch-failed root the fallback hung the lane under
+        teaches it to message an agent that can't be messaged, while
+        a paused manager is still the organizational truth and stays
+        named. The agent itself and any cycle end the walk, though
+        the tree's own cycle cut and root fallback mean neither
+        should stand. This edition has no replace, so no record here
+        teaches under a new name while carrying the old one, which is
+        why the name alone is enough where Rust also compares tokens.
+        Best-effort, as the ordering readers are: a malformed
+        departure marker doesn't fail a help text.
+        """
+        designated = self._designated_name(documents)
+        parents = self._effective_tree(documents, designated).parents
+        seen: set[str] = set()
+        node = parents.get(name)
+        while node is not None and node != name and node not in seen:
+            seen.add(node)
+            if documents[node].get("lifecycle") in ("running", "starting"):
+                return node
+            node = parents.get(node)
+        return self._orientation_designated(name, documents)
+
+    def _start_orientation(self, name: str) -> str:
+        """The one-time orientation a fresh brief carries (owner 358).
+
+        This edition records no manager edge, so the manager is the
+        ancestry-proved caller, else the designated coordinator where
+        it's reachable and isn't the new agent itself, else nobody.
+        The proved caller stays unfiltered: a pinned process that's an
+        ancestor of this one is running, whatever its lifecycle field
+        claims. Compose this after the cap check, since purpose
+        derivation and the direct-report cap read the brief and
+        registry as the caller left them, never the framed text.
+        """
+        try:
+            manager = self.caller_agent()
+        except Exception:
+            manager = None
+        if manager is None or manager == name:
+            manager = self._orientation_designated(name, self._orientation_documents())
+        return orientation.render(name, manager, self._orientation_markers())
+
+    def orientation_text(self) -> str:
+        """``agentctl orientation`` for the calling agent, blanks where unknown.
+
+        Identity is the ancestry-proved caller, else
+        ``AGENTCTL_AGENT`` where a record answers to it. The manager
+        is the nearest reachable manager on the role-effective tree,
+        else the designated coordinator where it's reachable too,
+        and a cloud record gets the cloud paragraph even though this
+        edition can't start one. The command never
+        fails for an unknown caller and reads only: it migrates and
+        writes nothing, so a registry that doesn't exist yet still
+        gets the blank form.
+        """
+        documents = self._orientation_documents()
+        try:
+            name = self.caller_agent()
+        except Exception:
+            name = None
+        if name is None:
+            environment = os.environ.get("AGENTCTL_AGENT")
+            if environment is not None and registry_layout.is_agent_name(environment) \
+                    and environment in documents:
+                name = environment
+        if name is None:
+            return orientation.render(None, None, self._orientation_markers())
+        manager = self._orientation_manager(name, documents)
+        document = documents.get(name, {})
+        launch = document.get("launch")
+        adapter = (launch.get("adapter") if isinstance(launch, dict)
+                   else document.get("adapter"))
+        return orientation.render(name, manager, self._orientation_markers(),
+                                  adapter == "agentcloud")
+
     def agent_for_holder_pid(self, pid: int) -> str | None:
         """The registered agent a proof-pipe holder acts for (#2935 relay)."""
         from agentctl import sender_header
@@ -6202,21 +6333,39 @@ class ManagedAgents:
 
     def _agent_token_for_links(
             self, links: list[tuple[int, int]]) -> tuple[str, str] | None:
-        """The nearest registered ancestor as (name, current token),
-        read in one scan so a proof never pairs one generation's name
-        with a successor's token."""
+        """The registered agent whose pinned process is the nearest of
+        ``links``, as (name, current token) read in one scan so a proof
+        never pairs one generation's name with a successor's token.
+
+        This deliberately reads every record class, not the ordinary
+        loader's subset, because the proof doesn't drive a runtime:
+        a headless wrapper's pinned harness ancestors its children
+        exactly as a Herdr pane's does, and the Rust edition already
+        proves callers over every readable record. The wider scan
+        therefore also fixes sender-header attribution for wrapper,
+        tmux and cloud callers, which is the same fact rather than a
+        second decision. A name an incomplete rename or revive
+        reserves stays unprovable, and two records pinned at the
+        nearest depth prove nobody, as they do in Rust, instead of
+        whichever sorted first.
+        """
         from agentctl import sender_header
 
         try:
             boot = sender_header.boot_id()
-            names = self._registered_names() if self.registry.exists() else []
-        except OSError:
+            names = registry_layout.recorded_names(self.registry) \
+                if self.registry.exists() else []
+        except (AgentDeliveryError, OSError):
             return None
         best: tuple[int, str, str] | None = None
+        ambiguous = False
         for name in names:
             try:
-                record = self._load(name)
-            except (AgentDeliveryError, OSError, ValueError):
+                self._refuse_pending_rename(name)
+                directory = registry_layout.directory(self.registry, name)
+                agent._validate_private_directory(str(directory), "agent directory")
+                record = AgentRecord._load_for_scan(directory / "agent.json", name)
+            except Exception:
                 continue
             identity = record.harness_identity or record.custom_process_identity
             if (identity is None or identity.version != 1 or identity.boot_id != boot
@@ -6225,9 +6374,13 @@ class ManagedAgents:
                 continue
             depth = next((index for index, link in enumerate(links)
                           if link == (identity.pid, identity.starttime_ticks)), None)
-            if depth is not None and (best is None or depth < best[0]):
-                best = (depth, record.name, record.token)
-        return None if best is None else (best[1], best[2])
+            if depth is None:
+                continue
+            if best is None or depth < best[0]:
+                best, ambiguous = (depth, record.name, record.token), False
+            elif depth == best[0]:
+                ambiguous = True
+        return None if best is None or ambiguous else (best[1], best[2])
 
     def _assert_relay_sender_current(self) -> None:
         """Re-assert a relay proof under the lifecycle lock (#2935)."""
@@ -8321,6 +8474,44 @@ class ManagedAgents:
                 # dropped after the first save, before launch and brief.
                 with self._direct_reports_lock():
                     direct_report_warnings = self._check_direct_report_cap(name)
+                    # Owner 358, composed between the cap check and
+                    # the directory: purpose below still reads the
+                    # caller's own brief, and no record is needed to
+                    # name who the lane answers to. The exact refusal
+                    # the enqueue would apply runs here, on the exact
+                    # bytes that will queue, so a near-limit brief
+                    # refuses while the name is still free instead of
+                    # after the lane is running with nothing queued.
+                    # That size refusal is new in this edition, for
+                    # parity: its enqueue never had a typed limit, so
+                    # a Python start used to queue a prompt a Rust
+                    # drain later refused. It's scoped to start
+                    # briefs, resumed ones included, because chat and
+                    # ordinary sends carry their own bounds and this
+                    # change shouldn't reopen them. The orientation
+                    # therefore reflects the manager and settings as of
+                    # the cap check rather than as of the launch.
+                    composed: tuple[str, str | None, str | None] | None = None
+                    if brief is not None:
+                        # A raw selector resumes just as resume does
+                        # (owner 358 review), so it teaches nothing.
+                        taught = (None if resume is not None
+                                  or raw_resume_selector(harness, list(harness_args))
+                                  else self._start_orientation(name))
+                        slash = taught is not None and orientation.slash_brief(brief)
+                        composed = (
+                            brief if taught is None or slash
+                            else orientation.with_brief(taught, brief),
+                            taught if slash else None,
+                            # From the pristine brief, because framing
+                            # can push a hand-written header off the
+                            # first line.
+                            agent.header_sender(brief),
+                        )
+                        for text in (composed[0], composed[1]):
+                            refusal = None if text is None else agent.enqueue_refusal(text)
+                            if refusal is not None:
+                                raise AgentDeliveryError(refusal)
                     self._create_agent_directory(directory)
                     record = AgentRecord(name, uuid.uuid4().hex, harness, root, time.time(),
                                          model=model, resume=resume, arguments=list(arguments),
@@ -8425,12 +8616,76 @@ class ManagedAgents:
                     # its first prompt; it gets as long as it has to start working.
                     readback_seconds=working_timeout,
                 ))
-                agent._send_kind(
-                    client, self._target(record), self._queue(name), brief,
-                    send_kind="brief",
-                    ready_timeout=ready_timeout, working_timeout=working_timeout,
-                           max_attempts=max_attempts, deliver_while_working=deliver_while_working,
-                           allow_legacy_workspace_binding=True)
+                assert composed is not None  # a brief composed its prompt above
+                prompt, slash_orientation, header_sender = composed
+                if slash_orientation is None:
+                    # One item carries both texts, and it gets no
+                    # barrier: an owner prompt landing ahead of a fresh
+                    # brief is how starts have always behaved.
+                    # Above the brief, the teaching rides the brief's
+                    # kind; a resumed brief is a brief just the same.
+                    agent._send_kind(client, self._target(record), self._queue(name), prompt,
+                               send_kind="brief",
+                               ready_timeout=ready_timeout, working_timeout=working_timeout,
+                               max_attempts=max_attempts,
+                               deliver_while_working=deliver_while_working,
+                               allow_legacy_workspace_binding=True,
+                               recipient_agent=record.name, recipient_token=record.token,
+                               sender_agent=header_sender)
+                else:
+                    # A single-line slash brief travels bare, since the
+                    # harness acts on it only alone, so its teaching is
+                    # a second item ordered after it. Both queue before
+                    # anything drains, the teaching first under one
+                    # delivery lock: a crash then leaves a visible
+                    # orientation whose missing dependency releases it,
+                    # never a slash goal that silently lost its
+                    # teaching. A write error on the brief keeps the
+                    # teaching and says the brief didn't queue, for the
+                    # same reason. This edition registers no goal, so
+                    # there's no goal-policy preflight the pair could
+                    # jump; a picker refusal inside delivery files the
+                    # brief, which releases the teaching rather than
+                    # wedging the lane. The identifiers derive from
+                    # this generation's token, in the Rust edition's
+                    # spelling, so they're known before either write.
+                    suffix = agent.token_marker(record.token).removeprefix("sha256:")
+                    brief_id = f"brief-{suffix}"
+                    orientation_id = f"orientation-{suffix}"
+                    try:
+                        agent.queue_internal_items(
+                            self._queue(name), self._target(record), (
+                                # On its own the lesson isn't work, so it
+                                # carries its own kind rather than
+                                # cancelling a finished stamp where the
+                                # brief beside it files. The brief stays
+                                # a brief: travelling bare doesn't make
+                                # a start brief a raw command or a goal.
+                                agent.InternalQueueItem(
+                                    orientation_id, slash_orientation,
+                                    send_kind="orientation",
+                                    delivery_order=agent.DeliveryAfter(brief_id),
+                                    sender_agent=header_sender, no_derived_sender=True),
+                                agent.InternalQueueItem(
+                                    brief_id, prompt, send_kind="brief",
+                                    sender_agent=header_sender),
+                            ),
+                            recipient_agent=record.name, recipient_token=record.token)
+                    except AgentDeliveryError as error:
+                        raise AgentDeliveryError(
+                            f"the start's slash pair didn't finish queueing (brief "
+                            f"{brief_id}, orientation {orientation_id}): {error}. A "
+                            "teaching that stands is kept rather than withdrawn, "
+                            "since a taught lane with no work beats an untaught one"
+                        ) from error
+                    # Then only the brief drains, so this start's timing
+                    # and outcome stay what they were.
+                    agent.drain_queued(
+                        client, self._target(record), self._queue(name), brief_id,
+                        ready_timeout=ready_timeout, working_timeout=working_timeout,
+                        max_attempts=max_attempts,
+                        deliver_while_working=deliver_while_working,
+                        allow_legacy_workspace_binding=True)
             # Keep the generation lock until its initial instruction and result
             # are captured; a replacement must never receive this launch's brief.
             status = self.status(name)
@@ -9280,29 +9535,91 @@ class ManagedAgents:
 
         return pending_expiry_seconds(self.registry)
 
+    @staticmethod
+    def _receipt_refusal(record: AgentRecord) -> AgentRefused | None:
+        """Why this edition can't receipt ``record``, when it can't.
+
+        A refusal naming the Rust edition is worth more than a
+        confident wrong answer now that every lane is taught this
+        command, and the turn-runner gets a different one because its
+        remedy isn't another edition. Tmux records hold a queue
+        directory, so they keep the ordinary reader.
+        """
+        if record.adapter in ("harness-wrapper", "agentcloud"):
+            return AgentRefused(
+                f"agent {record.name!r} is a {record.adapter} lane, whose journal "
+                "isn't an interactive queue directory this edition reads; read its "
+                "receipt with the Rust agentctl (for example DAGRUN_ENGINE=rust)")
+        if record.adapter == "turn-runner":
+            return AgentRefused(
+                f"agent {record.name!r} is a turn-runner lane, whose turns are "
+                "numbered and carry no message id, so no receipt can name one; "
+                f"use `agentctl status {record.name}` and `agentctl read "
+                f"{record.name}` instead")
+        return None
+
     def receipt(self, name: str, message_id: str) -> tuple[dict[str, object], int]:
         """Where one sent prompt ended, as one definite state (#2874).
 
-        The surface here is ``agentctl status NAME --message ID``; the
-        document and exit statuses are the shared receipt's. A stopped
-        agent's prompts answer from its archive record.
+        ``agentctl adv delivery receipt NAME ID`` and ``agentctl
+        status NAME --message ID`` share this reader, with the same
+        document and exit statuses both ways. It reads an interactive
+        queue directory, and it refuses the records that don't hold
+        one by name rather than answering ``unknown``. A prompt a
+        delivery order or an incomplete rename or revive holds reads
+        ``held``. A stopped agent's prompts answer from its archive
+        record.
         """
         name = self._resolve_alias(name)
         directory = self._directory(name)
         if directory.exists():
-            record = self._load(name)
+            # Read-only, and readable while an incomplete rename or
+            # revive holds the agent: the record is read without the
+            # load's refusal, which is what the hold reports, and a
+            # record the rename left mid-rewrite isn't needed to read
+            # the queue. The scan loader accepts every record class,
+            # so the refusal below can name the adapter instead of
+            # the loader refusing it first.
+            try:
+                self._refuse_pending_rename(name)
+                hold = None
+            except AgentDeliveryError as error:
+                hold = str(error)
+            record: AgentRecord | None
+            try:
+                agent._validate_private_directory(str(self.registry), "agent registry")
+                agent._validate_private_directory(str(directory), "agent directory")
+                record = AgentRecord._load_for_scan(directory / "agent.json", name)
+            except Exception:
+                if hold is None:
+                    raise
+                record = None
+            if record is not None and (refusal := self._receipt_refusal(record)) is not None:
+                raise refusal
             document, code = agent.receipt_document(
-                self._queue(record.name), message_id,
+                str(directory / "queue"), message_id,
                 pending_expiry_seconds=self._pending_expiry(),
             )
-            document["agent"] = record.name
-            if document.get("recipient_agent") is None:
-                document["recipient_agent"] = record.name
-            if document.get("recipient_token") is None:
-                document["recipient_token"] = agent.token_marker(record.token)
-            if document.get("pane") is None and record.pane_id:
-                document["pane"] = record.pane_id
-                document["pane_source"] = "agent record"
+            document["agent"] = record.name if record is not None else name
+            # A queued prompt of an agent whose generation is unsure
+            # is held, not typed until the rename or revive completes.
+            # A journal hold wins over a delivery-order hold too,
+            # because the generation itself is the larger fact, and
+            # the resend sentence is the Rust edition's whole.
+            if hold is not None and document.get("state") in ("pending", "held"):
+                document["state"] = "held"
+                document["reason"] = hold
+                document["resend"] = (
+                    "no: it is held untyped until that completes, then delivered, "
+                    "or set aside at the pending bound and told")
+            if record is not None:
+                if document.get("recipient_agent") is None:
+                    document["recipient_agent"] = record.name
+                if document.get("recipient_token") is None:
+                    document["recipient_token"] = agent.token_marker(record.token)
+                if document.get("pane") is None and record.pane_id:
+                    document["pane"] = record.pane_id
+                    document["pane_source"] = "agent record"
             return document, code
         archived = self._archived_receipt(name, message_id)
         if archived is not None:
@@ -9319,7 +9636,11 @@ class ManagedAgents:
         candidates: list[tuple[float, Path, AgentRecord]] = []
         for entry in sorted(archive.iterdir()):
             try:
-                record = AgentRecord.load(entry / "agent.json", name)
+                # Every record class, so the newest generation is the
+                # one judged: skipping a wrapper archive could answer
+                # from an older interactive one for an agent that's
+                # since become a wrapper lane.
+                record = AgentRecord._load_for_scan(entry / "agent.json", name)
             except Exception:
                 continue
             if record.name == name:
@@ -9327,6 +9648,8 @@ class ManagedAgents:
         if not candidates:
             return None
         _created, directory, record = max(candidates, key=lambda item: item[0])
+        if (refusal := self._receipt_refusal(record)) is not None:
+            raise refusal
         document, code = agent.receipt_document(
             str(directory / "queue"), message_id,
             pending_expiry_seconds=self._pending_expiry(),
@@ -13433,8 +13756,8 @@ class ManagedAgents:
         return journals
 
     def _refuse_pending_rename(self, *names: str) -> None:
-        from agentctl.revive import refuse_pending
-        refuse_pending(self, names)
+        # Rename first, as the Rust edition checks them, so a name
+        # claimed by both journals names the same reason either way.
         for journal in self._rename_journals():
             if journal["old"] in names or journal["new"] in names:
                 raise _with_recovery(AgentDeliveryError(
@@ -13444,6 +13767,8 @@ class ManagedAgents:
                     "rename", name=cast(str, journal["old"]),
                     rename_to=cast(str, journal["new"]), token=cast(str, journal["token"]),
                 ), stop_reason=f"rename of {journal['old']!r} to {journal['new']!r} is incomplete")
+        from agentctl.revive import refuse_pending
+        refuse_pending(self, names)
 
     def _write_rename_journal(self, journal: dict[str, object]) -> None:
         directory = self._renames_dir()

@@ -90,16 +90,11 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
         # whether it stands alone or is named inside a detail or fix.
         value = re.sub(r"agentctl-tab-hygiene-[0-9a-f]{12}\.(timer|service)",
                        "<TAB_HYGIENE_UNIT>", value)
-        # A receipt command names its own edition's surface (#2874): the
-        # Rust edition prints `agentctl receipt NAME ID`, the Python
-        # edition (which has no receipt command) prints its receipt
-        # surface, `agentctl status NAME --message ID`. Both name the
-        # same definite-state document, so the comparison canonicalizes
-        # the command to the receipt form; the document itself is
-        # compared exactly elsewhere.
-        receipt = re.fullmatch(r"agentctl status (\S+) --message (\S+)", value)
-        if receipt is not None:
-            return f"agentctl receipt {receipt.group(1)} {receipt.group(2)}"
+        # No receipt-spelling normalization (owner 358): agentctl's
+        # printed exact commands keep the old spelling in both
+        # editions, `agentctl receipt NAME ID`, so the field is
+        # compared exactly. The orientation group also runs the
+        # taught `adv delivery receipt` form itself.
         # Token markers are minted per start, so a marker embedded in a
         # string (an MCP text payload, a notice) can never agree across
         # roots; presence and marker shape are the parity claim (#2874),
@@ -122,6 +117,20 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
                           else "<RECORD_SHA256>"
                           if key == "expected_record_sha256" and _record_sha256_shaped(item)
                           else 0 if key in ("created_at", "captured_at", "until", "expires", "created")
+                          # A queued orientation (owner 358) is the first
+                          # pending item a start status can carry, and
+                          # its queueing time is each root's own clock.
+                          else 0 if key in ("oldest_pending_queued_at_millis",
+                                            "oldest_pending_age_seconds")
+                          and isinstance(item, int)
+                          # A receipt's two clock readings are each
+                          # root's own, so masking just those lets the
+                          # whole document compare across editions
+                          # instead of a few fields (owner 358). A
+                          # null deadline stays null: an ordering item
+                          # having none is the claim, not a clock.
+                          else 0 if key in ("queued_at", "deadline")
+                          and isinstance(item, (int, float)) and not isinstance(item, bool)
                           else "<ET>" if key == "until_et"
                           else "<PROCESS_IDENTITY>" if key == "custom_process_identity"
                           # Each edition's fixture runs its own harness process: only its
@@ -557,6 +566,360 @@ def _orientation(harness: Harness, report: Report) -> None:
                        and outcome.stderr.startswith("agentctl: "),
                        f"the failure wasn't one error document: {outcome!r}")
     _adv_orientation(harness, report)
+    _agent_orientation(harness, report)
+
+
+#: Owner 358's orientation, written out whole. These literals are the
+#: contract the editions share, so they aren't built from either
+#: edition's renderer: a drift in one copy has to fail here rather
+#: than agree with itself.
+_ORIENTATION_BLANK = (
+    "You are an agent managed through agentctl.\n\n"
+    "When you stop working on an assignment, open your reply with one of two words. "
+    "DONE: means the work is finished and someone can check it. BLOCKED: means you "
+    "can't go further, including when you're waiting on a test run, a review or a "
+    "decision; say what you're waiting on in the same line. Don't write DONE: for "
+    "work that's merely paused, and don't invent other state words. Progress notes "
+    "while you're still working need no such line.\n\n"
+    "Message other agents with agentctl send, never by typing into their terminal. "
+    "Messages to your manager use --queue-only unless you need proof of delivery in "
+    "this turn. Where watch-agents runs, send no completion message: your verdict, "
+    "reply, and handoff are the report, with the idle episode as backstop. Still "
+    "send for a question, or when no watcher runs. A successful send means the "
+    "message arrived, not that anyone acted on it; agentctl adv delivery receipt "
+    "NAME ID says where a message ended.\n\n"
+    "Run agentctl orientation to read this again."
+)
+_ORIENTATION_WORKER = (
+    "You are worker, an agent managed through agentctl.\n\n"
+    "When you stop working on an assignment, open your reply with one of two words. "
+    "DONE: means the work is finished and someone can check it. BLOCKED: means you "
+    "can't go further, including when you're waiting on a test run, a review or a "
+    "decision; say what you're waiting on in the same line. Don't write DONE: for "
+    "work that's merely paused, and don't invent other state words. Progress notes "
+    "while you're still working need no such line.\n\n"
+    "Message other agents with agentctl send, never by typing into their terminal. "
+    "Messages to your manager use --queue-only unless you need proof of delivery in "
+    "this turn. Where watch-agents runs, send no completion message: your verdict, "
+    "reply, and handoff are the report, with the idle episode as backstop. Still "
+    "send for a question, or when no watcher runs. A successful send means the "
+    "message arrived, not that anyone acted on it; agentctl adv delivery receipt "
+    "NAME ID says where a message ended.\n\n"
+    "Run agentctl orientation to read this again."
+)
+_ORIENTATION_WORKER_UNDER_LEAD = (
+    "You are worker, and you answer to lead through agentctl.\n\n"
+    "When you stop working on an assignment, open your reply with one of two words. "
+    "DONE: means the work is finished and someone can check it. BLOCKED: means you "
+    "can't go further, including when you're waiting on a test run, a review or a "
+    "decision; say what you're waiting on in the same line. Don't write DONE: for "
+    "work that's merely paused, and don't invent other state words. Progress notes "
+    "while you're still working need no such line.\n\n"
+    "Message other agents with agentctl send, never by typing into their terminal. "
+    "Messages to lead use --queue-only unless you need proof of delivery in "
+    "this turn. Where watch-agents runs, send no completion message: your verdict, "
+    "reply, and handoff are the report, with the idle episode as backstop. Still "
+    "send for a question, or when no watcher runs. A successful send means the "
+    "message arrived, not that anyone acted on it; agentctl adv delivery receipt "
+    "NAME ID says where a message ended.\n\n"
+    "Run agentctl orientation to read this again."
+)
+_ORIENTATION_CUSTOM = (
+    "You are an agent managed through agentctl.\n\n"
+    "When you stop working on an assignment, open your reply with one of two words. "
+    "FINISHED: means the work is finished and someone can check it. STUCK: means "
+    "you can't go further, including when you're waiting on a test run, a review "
+    "or a decision; say what you're waiting on in the same line. Don't write "
+    "FINISHED: for work that's merely paused, and don't invent other state words. "
+    "Progress notes while you're still working need no such line.\n\n"
+    "Message other agents with agentctl send, never by typing into their terminal. "
+    "Messages to your manager use --queue-only unless you need proof of delivery in "
+    "this turn. Where watch-agents runs, send no completion message: your verdict, "
+    "reply, and handoff are the report, with the idle episode as backstop. Still "
+    "send for a question, or when no watcher runs. A successful send means the "
+    "message arrived, not that anyone acted on it; agentctl adv delivery receipt "
+    "NAME ID says where a message ended.\n\n"
+    "Run agentctl orientation to read this again."
+)
+
+
+def _queue_texts(root: Path, name: str, lane: str) -> list[object]:
+    queue = root / "registry/agents" / name / "queue" / lane
+    return [json.loads(path.read_text(encoding="utf-8")).get("text")
+            for path in sorted(queue.glob("*.json"))] if queue.exists() else []
+
+
+def _agent_orientation(harness: Harness, report: Report) -> None:
+    """Owner 358: one orientation per fresh conversation, in the same bytes.
+
+    The command answers blanks where nobody called it, a fresh brief
+    carries the text above the caller's own words, and resumed,
+    briefless and ordinary traffic never repeats it. A slash brief
+    stays bare with the orientation queued behind it. Turn-runner,
+    headless-wrapper and cloud starts aren't shared capabilities
+    here, so each edition pins those paths in its own tests; the
+    local text they render is what's compared whole.
+    """
+    quiet = {"empty_environment": ["AGENTCTL_AGENT"]}
+    case = harness.case("primary-agent-orientation", state=quiet)
+    outcomes = harness.invoke(case, ("orientation", *_COMMON))
+    report.require(
+        "primary/orientation/blanks",
+        outcomes[0] == outcomes[1]
+        and all(outcome.returncode == 0 and not outcome.stderr
+                and outcome.stdout == _ORIENTATION_BLANK + "\n" for outcome in outcomes)
+        and all(not (root / "registry").exists()
+                for root in (case.python_root, case.rust_root)),
+        f"an unknown caller didn't get the blank text, or a registry appeared: {outcomes!r}")
+    # The registry's own verdict words, read from the same settings key.
+    for root in (case.python_root, case.rust_root):
+        registry = root / "registry"
+        registry.mkdir(mode=0o700)
+        (registry / "settings.json").write_text(
+            '{"done_markers": ["FINISHED:", "STUCK:"]}', encoding="utf-8")
+        os.chmod(registry / "settings.json", 0o600)
+    outcomes = harness.invoke(case, ("orientation", *_COMMON))
+    report.require(
+        "primary/orientation/custom-markers",
+        outcomes[0] == outcomes[1]
+        and all(outcome.returncode == 0 and not outcome.stderr
+                and outcome.stdout == _ORIENTATION_CUSTOM + "\n" for outcome in outcomes),
+        f"the settings words didn't reach the command in both editions: {outcomes!r}")
+    for root in (case.python_root, case.rust_root):
+        (root / "registry/settings.json").unlink()
+
+    # A designated lead names the manager in both editions, even
+    # though only one of them records the edge. The lead starts
+    # without a brief, so the worker's brief is the only input.
+    outcomes = _pair(harness, report, case, "primary/orientation/start-lead", (
+        "start", "lead", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--harness", "claude", "--resume", "session-lead", *_COMMON))
+    if all(outcome.returncode == 0 for outcome in outcomes):
+        report.require(
+            "primary/orientation/briefless-sends-nothing",
+            all(_state(root).get("submitted") == []
+                for root in (case.python_root, case.rust_root)),
+            "a start with no brief woke a turn just to teach")
+        for root in (case.python_root, case.rust_root):
+            registry = root / "registry"
+            lead = json.loads((registry / "agents/lead/agent.json")
+                              .read_text(encoding="utf-8"))
+            # The fixture models one pane, so the lead's record moves
+            # to a cloned pane before the worker takes the real one,
+            # exactly as the ordering fleet is cloned.
+            lead.update({"pane_id": "w1:p100", "tab_id": "w1:t100",
+                         "terminal_id": None})
+            (registry / "agents/lead/agent.json").write_text(
+                json.dumps(lead), encoding="utf-8")
+            os.chmod(registry / "agents/lead/agent.json", 0o600)
+            (registry / "coordinator.json").write_text(json.dumps({
+                "schema": "agentctl-coordinator/v1", "name": "lead",
+                "token": lead["token"], "set_at": 0,
+            }), encoding="utf-8")
+            os.chmod(registry / "coordinator.json", 0o600)
+        brief = "# Review the parser\nDetails follow"
+        started = harness.invoke(case, _with_effort((
+            "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+            "--brief", brief, *_COMMON)))
+        typed = [_state(root).get("submitted")
+                 for root in (case.python_root, case.rust_root)]
+        expected = _ORIENTATION_WORKER_UNDER_LEAD + "\n\n" + brief
+        report.require(
+            "primary/orientation/fresh-brief",
+            all(outcome.returncode == 0 for outcome in started)
+            and typed[0] == typed[1] == [expected]
+            and all(_queue_texts(root, "worker", "processed") == [expected]
+                    for root in (case.python_root, case.rust_root))
+            and all(isinstance(_json(outcome), dict)
+                    and cast(dict[str, object], _json(outcome)).get("purpose")
+                    == "Review the parser" for outcome in started),
+            f"the fresh brief, its queue copy or its purpose diverged: {typed!r} {started!r}")
+        _pair(harness, report, case, "primary/orientation/send", (
+            "send", "worker", "one more thing", "--message-id", "later", *_COMMON))
+        report.require(
+            "primary/orientation/send-no-repeat",
+            all(_submitted(root) == [expected, "one more thing"]
+                for root in (case.python_root, case.rust_root)),
+            "an ordinary send repeated the orientation")
+        # The receipt spelling the orientation teaches, real in both
+        # editions and identical to status --message within each one.
+        _pair(harness, report, case, "primary/orientation/queue-only", (
+            "send", "worker", "parked", "--message-id", "parked-1",
+            "--queue-only", *_COMMON))
+        # Both spellings through _pair, so the editions' whole
+        # documents compare (only the two clock readings are masked)
+        # rather than each edition merely agreeing with itself.
+        receipts = _pair(harness, report, case, "primary/orientation/receipt-editions", (
+            "adv", "delivery", "receipt", "worker", "parked-1", *_COMMON), 75)
+        statuses = harness.invoke(case, (
+            "status", "worker", "--message", "parked-1", *_COMMON))
+        report.require(
+            "primary/orientation/receipt",
+            receipts == statuses
+            and all(outcome.returncode == 75 and not outcome.stderr
+                    and isinstance(_json(outcome), dict)
+                    and cast(dict[str, object], _json(outcome)).get("state") == "pending"
+                    and cast(dict[str, object], _json(outcome)).get("agent") == "worker"
+                    for outcome in receipts),
+            f"adv delivery receipt isn't the status --message reader: {receipts!r}")
+        _pair(harness, report, case, "primary/orientation/receipt-never-sent", (
+            "adv", "delivery", "receipt", "worker", "never-sent", *_COMMON), 1)
+        versioned = _pair(harness, report, case, "primary/orientation/receipt-json-editions", (
+            "adv", "delivery", "receipt", "worker", "never-sent", "--json", *_COMMON), 1)
+        report.require(
+            "primary/orientation/receipt-json",
+            all(outcome.returncode == 1 and not outcome.stderr
+                and isinstance(_json(outcome), dict)
+                and cast(dict[str, object], _json(outcome)).get("schema")
+                == "agentctl-receipt/v1"
+                and cast(dict[str, object], _json(outcome)).get("state") == "unknown"
+                for outcome in versioned),
+            f"the versioned receipt diverged: {versioned!r}")
+
+    resumed = harness.case("primary-agent-orientation-resumed", state=quiet)
+    _pair(harness, report, resumed, "primary/orientation/resumed-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--resume", "11111111-1111-4111-8111-111111111111",
+        "--brief", "carry on", *_COMMON))
+    report.require(
+        "primary/orientation/resumed-bare",
+        all(_state(root).get("submitted") == ["carry on"]
+            and _queue_texts(root, "worker", "inbox") == []
+            for root in (resumed.python_root, resumed.rust_root)),
+        "a resumed conversation was taught again")
+
+    # Owner 358 review: a raw selector without --resume launches the
+    # old conversation in both editions, so it teaches nothing either.
+    raw = harness.case("primary-agent-orientation-raw-resume", state=quiet)
+    _pair(harness, report, raw, "primary/orientation/raw-resume-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--harness-arg=resume", "--harness-arg=raw-conversation",
+        "--brief", "carry on", *_COMMON))
+    report.require(
+        "primary/orientation/raw-resume-bare",
+        all(_state(root).get("submitted") == ["carry on"]
+            and _queue_texts(root, "worker", "inbox") == []
+            for root in (raw.python_root, raw.rust_root)),
+        "a conversation resumed through raw arguments was taught again")
+
+    slashed = harness.case("primary-agent-orientation-slash", state=quiet)
+    _pair(harness, report, slashed, "primary/orientation/slash-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--brief", "/compact", *_COMMON))
+    report.require(
+        "primary/orientation/slash-separate",
+        all(_state(root).get("submitted") == ["/compact"]
+            and _queue_texts(root, "worker", "inbox") == [_ORIENTATION_WORKER]
+            for root in (slashed.python_root, slashed.rust_root)),
+        "a slash brief didn't travel bare with the orientation behind it")
+
+    headed = harness.case("primary-agent-orientation-headed", state=quiet)
+    brief = ("[from coord-hand via agentctl \u00b7 reply: agentctl send coord-hand]\n"
+             "Review the parser change\n")
+    _pair(harness, report, headed, "primary/orientation/headed-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--brief", brief, *_COMMON))
+    def _senders(root: Path) -> list[object]:
+        queue = root / "registry/agents/worker/queue/processed"
+        return [json.loads(path.read_text(encoding="utf-8")).get("sender_agent")
+                for path in sorted(queue.glob("*.json"))] if queue.exists() else []
+    report.require(
+        "primary/orientation/headed-sender",
+        all(_state(root).get("submitted") == [_ORIENTATION_WORKER + "\n\n" + brief]
+            and _senders(root) == ["coord-hand"]
+            for root in (headed.python_root, headed.rust_root)),
+        "a hand-written brief header lost its sender stamp under the orientation")
+
+    # The pane refuses the slash, which is where ordering used to
+    # invert: the start fails pending with both items durable, an
+    # ordinary follow-up still passes the slash, and only the slash's
+    # own teaching waits. An always-ready fixture can't see any of it.
+    pending = harness.case("primary-agent-orientation-pending",
+                           state={**quiet, "status": "working"})
+    _pair(harness, report, pending, "primary/orientation/pending-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--brief", "/compact", "--ready-timeout", "0", *_COMMON), 75)
+
+    def _pair_documents(root: Path) -> dict[str, dict[str, object]]:
+        queue = root / "registry/agents/worker/queue/inbox"
+        return {str(document["id"]): document for document in
+                (json.loads(path.read_text(encoding="utf-8"))
+                 for path in queue.glob("*.json"))} if queue.exists() else {}
+
+    def _standing(root: Path) -> bool:
+        documents = _pair_documents(root)
+        briefs = [key for key in documents if key.startswith("brief-")]
+        taught = [key for key in documents if key.startswith("orientation-")]
+        if len(documents) != 2 or len(briefs) != 1 or len(taught) != 1:
+            return False
+        return (briefs[0].removeprefix("brief-") == taught[0].removeprefix("orientation-")
+                and documents[briefs[0]].get("text") == "/compact"
+                and documents[taught[0]].get("text") == _ORIENTATION_WORKER
+                and documents[taught[0]].get("delivery_order")
+                == {"kind": "after", "id": briefs[0]}
+                and "sender_agent" not in documents[taught[0]]
+                and _state(root).get("submitted") == [])
+
+    report.require(
+        "primary/orientation/pending-pair-durable",
+        all(_standing(root) for root in (pending.python_root, pending.rust_root)),
+        "a slash brief left pending didn't keep its ordered teaching beside it")
+    # The queues themselves compare whole, identifiers and clocks aside.
+    report.require(
+        "primary/orientation/pending-queue-identical",
+        _queue_snapshot(pending.python_root, "registry/agents/worker/queue")
+        == _queue_snapshot(pending.rust_root, "registry/agents/worker/queue"),
+        "the pending pair's queue documents diverged across editions")
+    # A held receipt in each edition, under that root's own identifier.
+    held = []
+    for command, root in ((harness.python, pending.python_root),
+                          (harness.rust, pending.rust_root)):
+        taught = next(key for key in _pair_documents(root)
+                      if key.startswith("orientation-"))
+        held.append(harness._invoke_one(command, root, (
+            "adv", "delivery", "receipt", "worker", taught, *_COMMON)))
+    report.require(
+        "primary/orientation/receipt-held",
+        all(outcome.returncode == 75 for outcome in held)
+        and _json(held[0]) == _json(held[1])
+        and isinstance(_json(held[0]), dict)
+        and cast(dict[str, object], _json(held[0])).get("state") == "held"
+        and cast(dict[str, object], _json(held[0])).get("deadline") is None
+        and "held by delivery order" in str(
+            cast(dict[str, object], _json(held[0])).get("reason")),
+        f"the held receipts diverged: {held!r}")
+    _pair(harness, report, pending, "primary/orientation/pending-followup", (
+        "send", "worker", "meanwhile, check the logs", "--message-id", "followup-1",
+        "--queue-only", *_COMMON))
+    drained = harness.invoke(pending, ("drain", "worker", "--ready-timeout", "0", *_COMMON))
+    report.require(
+        "primary/orientation/pending-ordinary-passes",
+        all(outcome.returncode == 75 for outcome in drained)
+        and all(_submitted(root) == ["meanwhile, check the logs"]
+                and len(_pair_documents(root)) == 2
+                for root in (pending.python_root, pending.rust_root)),
+        f"ordinary work didn't pass alone, or the teaching jumped the slash: {drained!r}")
+    _change(pending, {"status": "idle", "screen": ""})
+    _pair(harness, report, pending, "primary/orientation/pending-drain", (
+        "drain", "worker", *_COMMON))
+    report.require(
+        "primary/orientation/pending-order",
+        all(_submitted(root) == ["meanwhile, check the logs", "/compact",
+                                 _ORIENTATION_WORKER]
+            for root in (pending.python_root, pending.rust_root)),
+        "the slash didn't type before its own orientation")
+
+    # A tab after the command is still a command in both editions.
+    tabbed = harness.case("primary-agent-orientation-tab", state=quiet)
+    _pair(harness, report, tabbed, "primary/orientation/tab-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--brief", "/goal\tfix the parser", *_COMMON))
+    report.require(
+        "primary/orientation/tab-goal-bare",
+        all(_state(root).get("submitted") == ["/goal\tfix the parser"]
+            and _queue_texts(root, "worker", "inbox") == [_ORIENTATION_WORKER]
+            for root in (tabbed.python_root, tabbed.rust_root)),
+        "prose above a tab goal turned a working goal into ordinary text")
 
 
 def _adv_orientation(harness: Harness, report: Report) -> None:
@@ -3094,7 +3457,7 @@ def _herdr_093_compatibility(harness: Harness, report: Report) -> None:
     report.require("primary/herdr-093/codex/raw-status-and-once",
                    isinstance(status, dict) and status.get("lifecycle") == "running"
                    and status.get("agent_status") == "unknown"
-                   and all(_submission_count(root, "compatibility brief") == 1
+                   and all(_submission_count(root, _ORIENTATION_WORKER + "\n\ncompatibility brief") == 1
                            and sum(call[:2] == ["agent", "start"]
                                    for call in _fixture_calls(root)) == 1
                            for root in (case.python_root, case.rust_root)),

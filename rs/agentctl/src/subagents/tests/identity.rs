@@ -3040,7 +3040,7 @@ fn a_start_brief_a_new_harness_prints_after_five_seconds_is_delivered() {
     )
     .expect("delivered");
     assert_eq!(started["lifecycle"], "running");
-    assert_eq!(runs(&fixture), [brief]);
+    assert_eq!(runs(&fixture), [oriented("worker", brief)]);
     assert!(failed_documents(&fixture, "worker").is_empty());
 }
 
@@ -3064,7 +3064,7 @@ fn a_start_brief_a_new_harness_never_prints_is_quarantined_once() {
             .contains("never showed in pane owned within 1s"),
         "{error}"
     );
-    assert_eq!(runs(&fixture), [brief]); // never retried
+    assert_eq!(runs(&fixture), [oriented("worker", brief)]); // never retried
     assert_eq!(
         failed_documents(&fixture, "worker")[0]["possibly_submitted"],
         true
@@ -3470,7 +3470,10 @@ fn a_prompt_printed_without_its_markdown_markup_is_delivered() {
     fixture.start(Some(brief.to_owned()));
     let later = "then run `make validate` and report the **head** commit";
     send(&fixture, "worker", later).expect("delivered");
-    assert_eq!(runs(&fixture), [brief, later]);
+    assert_eq!(
+        runs(&fixture),
+        [oriented("worker", brief), later.to_owned()]
+    );
     assert!(failed_documents(&fixture, "worker").is_empty());
 }
 

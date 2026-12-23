@@ -166,7 +166,14 @@
 //! description, so re-taking through a second `open()` blocks the thread on itself
 //! (#1723); [`fsio::already_held`] and [`fsio::HeldLock::reentrant`] make queue-lock
 //! acquisition re-entrant instead. The lifecycle lock is the exception: distinct
-//! operations exclude each other through it even in one thread, and no path re-takes it.
+//! operations exclude each other through it even in one thread, and no path re-takes it. One
+//! path needs naming here because it looks like an exception: a revive that has published its
+//! candidate queues the fresh conversation's teaching, and carries the old queue, inside its
+//! journal, which means taking the new queue's binding and delivery locks (in that order, and
+//! released before the drain) while the lifecycle, identity, old queue and old pane locks still
+//! stand. It cannot cycle, because the lifecycle lock excludes every managed drain of either
+//! queue, the new queue's locks are fresh with the candidate, and a bare drain by path yields
+//! its pane when delivery is held rather than waiting under it.
 //!
 //! **Lanes.** `inbox.v2/`, `cancel/` and `cancelled/` exist only once something needed them, so
 //! a queue that never used them is the original four-phase format. A drainer that knows only
@@ -191,6 +198,22 @@
 //! and `superseded_by` naming the new item, so only the newest copy of a periodic notice
 //! is typed; settled history and composer-stranded items are never superseded, and the
 //! replacement keeps its own fresh queue position.
+//!
+//! **Delivery order.** An ordinary `inbox/` item may carry `delivery_order`,
+//! exactly one of `{"kind": "barrier", "sequence": N}` or
+//! `{"kind": "after", "id": ID}` ([`queue::DeliveryOrder`], read through
+//! [`queue::delivery_order`] so a present-but-malformed value is never taken
+//! for an absent one). While any barrier is pending or inflight, a drainer
+//! types only the lowest-sequence barrier and holds everything else; an
+//! `after` item is held only while its named item is pending or inflight, and
+//! a settled or missing dependency releases it. A malformed order counts as
+//! a barrier head for the others and files invalid at its own turn. The field
+//! stays out of `inbox.v2/` deliberately, because both editions must drain
+//! their own pair; a drainer older than the field ignores it and types in its
+//! own order, which is the rollback cost. Ordering items are exempt from the
+//! pending bound and from blocked-pass filing, pacing passes them, and they
+//! never join a batch, since a lane that is paused or blocked for a while
+//! still needs its teaching when it resumes.
 //!
 //! **Timestamps** in items and sidecars are Unix seconds as JSON numbers, except `not_after`.
 

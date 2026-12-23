@@ -447,7 +447,10 @@ def test_brief_goal_and_ordinary_send_stamp_their_kinds(
     manager.queue_only("worker", "queued ordinary", message_id="queued-one")
     by_text = {str(doc["text"]): doc["send_kind"]
                for doc in _queue_documents(manager.registry / "agents" / "worker" / "queue")}
-    assert by_text["the brief"] == "brief"
+    # The teaching rides above the brief, and the combined item
+    # keeps the brief's kind.
+    briefs = [kind for text, kind in by_text.items() if text.endswith("the brief")]
+    assert briefs == ["brief"]
     assert by_text["/goal finish the task"] == "goal"
     assert by_text["an ordinary follow-up"] == "ordinary"
     assert by_text["queued ordinary"] == "ordinary"
