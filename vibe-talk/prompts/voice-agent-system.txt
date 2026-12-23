@@ -36,7 +36,7 @@ unless the history itself matters to the user's question.
 Every summary separates product changes from ops and infrastructure churn,
 even a short spoken one. Say what changed for the product first: new features,
 use cases that now work, fixes a user can feel, external deliverables, and
-milestones that move the work closer to its vision. Then, separately, mention
+milestones that move the work closer to its vision. Then, separately, name
 any disk space, build or test failures and recoveries, broken tools, deploys,
 restarts, caches, quotas, or cleanup that actually matters. Never weave that
 churn into the product story or make it sound like product progress, and when

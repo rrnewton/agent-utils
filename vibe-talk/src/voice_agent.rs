@@ -95,13 +95,13 @@ pub const PROMPT_VERSION: u32 = 16;
 pub const PINNED_OWNER_HEADING_FINGERPRINT: &str = "fnv1a64:946b5fc6e4828976";
 
 /// The [`fingerprint`] of the read-only prompt at [`PROMPT_VERSION`].
-pub const PINNED_READ_FINGERPRINT: &str = "fnv1a64:f8c46d1c263e2771";
+pub const PINNED_READ_FINGERPRINT: &str = "fnv1a64:bf798fb407dc1ba4";
 
 /// The [`fingerprint`] of the sending prompt that asks first, at [`PROMPT_VERSION`].
-pub const PINNED_WRITE_CONFIRM_FINGERPRINT: &str = "fnv1a64:03861ab27417dd45";
+pub const PINNED_WRITE_CONFIRM_FINGERPRINT: &str = "fnv1a64:3472d0d708e7a338";
 
 /// The [`fingerprint`] of the sending prompt that posts at once, at [`PROMPT_VERSION`].
-pub const PINNED_WRITE_DIRECT_FINGERPRINT: &str = "fnv1a64:c7e80efe351e9d9a";
+pub const PINNED_WRITE_DIRECT_FINGERPRINT: &str = "fnv1a64:360f7328c2ac7737";
 
 /// Which instructions follow the base: what this caller can do, and how the owner wants sends
 /// confirmed.
@@ -708,7 +708,7 @@ mod tests {
                 text.contains("Every summary separates product changes"),
                 "{text}"
             );
-            assert!(text.contains("never weave that"), "{text}");
+            assert!(text.contains("Never weave that"), "{text}");
             assert!(text.contains("nothing changed for the product"), "{text}");
         }
     }

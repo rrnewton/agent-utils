@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.7 — 2026-12-23
+
+The generated contract carries the recorded-citation fields, a term the channel already learned isn't extracted again, and a glossary refetch only unlinks terms the standing channel no longer holds. (#3233 vibe-talk-glossary-calibration)
+
 ## 0.20.6 — 2026-12-23
 
 Update actually propagates an incomplete citation record now, so the summary it files doesn't claim a completeness the earlier one never had. (#3233 vibe-talk-glossary-calibration)

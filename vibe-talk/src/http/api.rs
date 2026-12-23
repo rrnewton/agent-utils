@@ -4548,15 +4548,6 @@ pub(super) async fn extract_glossary_reply(
     let channel = ops::allowed_channel(state, channel_id)
         .await
         .map_err(|error| error.to_string())?;
-    if let Some(row) = dynamic_glossary_entries(state).into_iter().find(|row| {
-        row.channel.as_deref() == Some(channel_id)
-            && row.norm == crate::glossary_dynamic::normalize(term)
-    }) {
-        return Ok(Some(ExtractedDefinition {
-            definition: row.definition,
-            href: String::new(),
-        }));
-    }
     let mut hits = Vec::new();
     let mut below_ms = None;
     let mut reached = false;
@@ -6525,8 +6516,6 @@ pub async fn catchup_new_summary(
     let owner = crate::owner::Owner::of(&state);
     let built = crate::catchup::build_context(&fetched.messages, &fetched.read, &owner);
     let context_ms = u64::try_from(context_began.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let covered: std::collections::HashSet<&str> =
-        summary.covered_ids.iter().map(|id| id.as_str()).collect();
     let delta_ids: Vec<MessageId> = new_unread_ids(&summary, &fetched, &built);
     if delta_ids.is_empty() {
         return Err(ApiError::bad_request(
