@@ -188,12 +188,15 @@ pub fn due(channel: Option<&ChannelState>, now_ms: i64) -> bool {
 #[must_use]
 pub fn health(state: &AppState) -> serde_json::Value {
     let channels = daily_channels(state);
-    if channels.is_empty() {
+    let configured = state.config.summaries.daily_channels.len();
+    if configured == 0 {
         return serde_json::json!({"enabled": false, "channels": 0});
     }
-    let daily = state_path(state)
-        .and_then(|path| load_state(&path).ok())
-        .unwrap_or_default();
+    // A named channel discovery hasn't registered yet, or a state file that
+    // doesn't parse, must not read as a healthy job with nothing to do.
+    let loaded = state_path(state).map(|path| load_state(&path));
+    let state_error = matches!(&loaded, Some(Err(_))) || loaded.is_none();
+    let daily = loaded.and_then(Result::ok).unwrap_or_default();
     let held: Vec<&ChannelState> = channels
         .iter()
         .filter_map(|channel| daily.channels.get(channel.id.as_str()))
@@ -201,6 +204,8 @@ pub fn health(state: &AppState) -> serde_json::Value {
     serde_json::json!({
         "enabled": true,
         "channels": channels.len(),
+        "configured": configured,
+        "state_error": state_error,
         "attempted": held.len(),
         "failed": held.iter().filter(|one| one.outcome == "failed").count(),
         "glossary_failures": held.iter().map(|one| one.glossary_failures.len()).sum::<usize>(),
@@ -283,7 +288,7 @@ pub async fn run_pass(state: &AppState, now_ms: i64) -> Result<PassReport, Strin
         // it stops the pass, because running without the bound is worse
         // than missing a day.
         save_state(&path, &daily)?;
-        let outcome = run_channel(state, &channel, now_ms, &mut daily).await;
+        let outcome = run_channel(state, &channel, now_ms, &path, &mut daily).await;
         let held = daily
             .channels
             .get_mut(channel.id.as_str())
@@ -333,6 +338,7 @@ async fn run_channel(
     state: &AppState,
     channel: &ChannelInfo,
     until_ms: i64,
+    path: &Path,
     daily: &mut DailyState,
 ) -> Result<(), String> {
     let from_ms = until_ms.saturating_sub(DAILY_INTERVAL_MS);
@@ -577,7 +583,13 @@ async fn run_channel(
     held.last_success_ms = Some(until_ms);
     held.unknown_terms = unknown_terms.clone();
 
+    // The summary stands before the glossary cycle spends anything else, so
+    // a crash during a lookup doesn't leave the receipt calling the day old.
+    save_state(path, daily)?;
     learn_terms(state, channel, until_ms, &messages, &unknown_terms, daily).await;
+    // A posted glossary question is filed at once. Losing it to a crash
+    // would let a later day ask the same channel the same thing again.
+    save_state(path, daily)?;
     Ok(())
 }
 
