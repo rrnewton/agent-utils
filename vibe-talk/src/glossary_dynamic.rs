@@ -33,10 +33,11 @@ pub const MAX_DEFINITION_CHARS: usize = 240;
 
 /// Whether learned (dynamic) entries may join the Discuss warm-up.
 ///
-/// Off by the owner's rule for the first slice: learned entries are
-/// popover-only (stored, shown in the popover and as glossary links) and
-/// the warm-up stays reviewed-only. Flipping this one constant is the
-/// whole enable change once the owner approves it.
+/// Off by default: learned entries are popover-only (stored, shown in the
+/// popover and as glossary links) and the warm-up stays reviewed-only.
+/// Naming daily summary channels opens the warm-up to relevant learned
+/// entries too (`#3233`), because that cycle exists so later summaries know
+/// the terms; this constant would open it without the daily job.
 pub const DYNAMIC_IN_WARMUP: bool = false;
 
 /// Where a definition's evidence lives.

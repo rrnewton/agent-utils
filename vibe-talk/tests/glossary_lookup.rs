@@ -440,8 +440,9 @@ async fn a_hyphenated_selection_finds_the_spaced_definition_in_its_thread() {
 
 #[tokio::test]
 async fn a_learned_entry_stays_out_of_the_discuss_warmup() {
-    // Owner-decision guard (#2189): WTF-learned definitions are popover-only
-    // until the owner decides otherwise; Discuss must never see them.
+    // Owner-decision guard (#2189, narrowed by #3233): with no daily
+    // channels named, WTF-learned definitions stay popover-only. The daily
+    // fixture covers the enabled path, where later summaries should know them.
     const { assert!(!vibe_talk::glossary_dynamic::DYNAMIC_IN_WARMUP) };
     let defining = message(
         1,
