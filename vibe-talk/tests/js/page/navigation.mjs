@@ -5216,6 +5216,208 @@ test("`#3418 hide-channel`: two services group each level, and Alt+arrows skip w
   assert.equal(await step("ArrowDown"), TEAM_A.id, "Alt+↓ from a hidden channel went nowhere");
 });
 
+test("`#3417` + `#3418`: Documents browses Hidden without losing its scope, and every way out settles on it", async () => {
+  // The joint case neither lane could see alone. The directory draws one
+  // picker level at a time, while Documents' subject is a scope that is
+  // usually not the channel being read. Validity, the standing option,
+  // leaving and the keys all have to follow that scope here, or merely
+  // looking through Hidden quietly widens the list to All.
+  const QUIET = { id: "3330000000000000003", label: "quiet room", writable: true, alias: null, added: false };
+  const mention = (channel, ms) => ({ channel_id: channel.id, message_id: `${ms}`, posted_ms: ms });
+  const page = newPage(new Map([[PICKER_HIDDEN_KEY, JSON.stringify([QUIET.id])]]));
+  page.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }, { ...QUIET }];
+  page.documents = [
+    { key: "paste:lead", title: "Lead report", content: "# Lead\n", mentions: [mention(CHANNEL, 3000)] },
+    { key: "paste:build", title: "Build report", content: "# Build\n", mentions: [mention(OTHER_CHANNEL, 2000)] },
+    { key: "paste:quiet", title: "Quiet report", content: "# Quiet\n", mentions: [mention(QUIET, 4000)] },
+  ];
+  const titles = () => page.el("documents-list").querySelectorAll(".doc-card")
+    .map((card) => /^(Lead|Build|Quiet) report/.exec(card.text().trim())?.[0] ?? card.text().trim());
+  const documentReads = () => page.requests.filter((r) => r.includes("/api/v1/documents?")).length;
+  const picker = page.el("discord-channel");
+  const leave = async () => {
+    await page.documentEvent("pointerdown", { target: page.el("scroll-area"), pointerType: "mouse" });
+    await picker.dispatch("blur");
+    await page.settle();
+  };
+  await signIn(page);
+  await page.settle();
+  assert.equal(String(picker.value), CHANNEL.id, "the page didn't open reading the lead channel");
+
+  // All includes the hidden channel's documents, because hiding is about
+  // the picker alone. The channel itself is only under Hidden.
+  await chooseMode(page, "docs");
+  await page.settle();
+  assert.deepStrictEqual(pickerShape(page), ["*", OTHER_CHANNEL.id, CHANNEL.id, "*hidden"]);
+  assert.deepStrictEqual(titles(), ["Build report", "Lead report", "Quiet report"],
+    "All lost a hidden channel's documents");
+
+  // A visible scope nobody is reading, then a look through the submenu.
+  // The level changes, and nothing else may: no scope, no list, no read.
+  await pickBar(page, OTHER_CHANNEL.id);
+  assert.deepStrictEqual(titles(), ["Build report"]);
+  const reads = documentReads();
+  await pickBar(page, "*hidden");
+  assert.deepStrictEqual(pickerShape(page), ["*", OTHER_CHANNEL.id, "*channels", QUIET.id],
+    "the submenu lost the visible scope, or drew the reading channel in its place");
+  assert.equal(picker.children[1].hidden, true, "the scope isn't the closed picker's standing option");
+  assert.equal(String(picker.value), OTHER_CHANNEL.id);
+  assert.equal(picker.getAttribute("aria-label"), "documents channel",
+    "the submenu renamed Documents' selector for the channel behind it");
+  assert.deepStrictEqual(titles(), ["Build report"], "browsing Hidden widened the Documents list");
+  assert.equal(documentReads(), reads, "browsing Hidden refreshed Documents behind the picker");
+  await leave();
+  assert.deepStrictEqual(pickerShape(page), ["*", OTHER_CHANNEL.id, CHANNEL.id, "*hidden"],
+    "leaving the submenu didn't settle on the scope's level");
+  assert.equal(String(picker.value), OTHER_CHANNEL.id);
+  // Escape is the other dismissal, and it answers to the scope too.
+  await pickBar(page, "*hidden");
+  await press(page, picker, "Escape");
+  assert.deepStrictEqual(pickerShape(page), ["*", OTHER_CHANNEL.id, CHANNEL.id, "*hidden"],
+    "Escape left Documents standing in the submenu");
+
+  // The submenu really scopes the list. Climbing out and leaving settles
+  // back into it, because the hidden channel is the subject now.
+  await pickBar(page, "*hidden");
+  await pickBar(page, QUIET.id);
+  assert.deepStrictEqual(titles(), ["Quiet report"], "a hidden channel couldn't scope Documents");
+  assert.ok(page.requests.some((r) => r === `GET /api/v1/documents?limit=100&channel=${QUIET.id}`),
+    "the hidden scope didn't go to the server");
+  assert.deepStrictEqual(pickerShape(page), ["*", "*channels", QUIET.id]);
+  await pickBar(page, "*channels");
+  assert.deepStrictEqual(pickerShape(page), ["*", QUIET.id, OTHER_CHANNEL.id, CHANNEL.id, "*hidden"]);
+  assert.equal(picker.children[1].hidden, true);
+  await leave();
+  assert.deepStrictEqual(pickerShape(page), ["*", "*channels", QUIET.id],
+    "leaving settled on the reading channel's level, not the hidden scope's");
+
+  // All stands first at either level, and picking it lands on the main one.
+  await pickBar(page, "*");
+  assert.deepStrictEqual(pickerShape(page), ["*", OTHER_CHANNEL.id, CHANNEL.id, "*hidden"],
+    "All from the submenu left the picker in it");
+  assert.deepStrictEqual(titles(), ["Build report", "Lead report", "Quiet report"]);
+  await pickBar(page, OTHER_CHANNEL.id);
+  await pickBar(page, "*");
+  assert.equal(String(picker.value), "*", "All from the main level didn't take");
+
+  // Alt+arrows walk All and the shown channels. From a hidden scope, down
+  // enters at All and up at the last shown channel, so neither strands it.
+  await pickBar(page, "*hidden");
+  await pickBar(page, QUIET.id);
+  await press(page, page.el("scroll-area"), "ArrowDown", { altKey: true });
+  await page.settle();
+  assert.equal(String(picker.value), "*", "Alt+down from a hidden scope went nowhere");
+  assert.deepStrictEqual(pickerShape(page), ["*", OTHER_CHANNEL.id, CHANNEL.id, "*hidden"],
+    "the keys left the picker at a level no blur was coming to settle");
+  await pickBar(page, "*hidden");
+  await pickBar(page, QUIET.id);
+  await press(page, page.el("scroll-area"), "ArrowUp", { altKey: true });
+  await page.settle();
+  assert.equal(String(picker.value), CHANNEL.id, "Alt+up from a hidden scope went nowhere");
+
+  // Another device hides the scoped channel, then shows it again. The
+  // scope and its list stand through both frames; only the level the
+  // subject settles on follows the new facts.
+  await pickBar(page, OTHER_CHANNEL.id);
+  const frame = async (ids, at) => {
+    page.pure("onSettingsFrame")({ data: JSON.stringify({
+      settings: [{ key: PICKER_HIDDEN_KEY, value: JSON.stringify(ids), updated_ms: at }],
+    }) });
+    await page.settle();
+  };
+  const readsBeforeSync = documentReads();
+  await frame([QUIET.id, OTHER_CHANNEL.id], 5);
+  assert.deepStrictEqual(pickerShape(page), ["*", OTHER_CHANNEL.id, CHANNEL.id, "*hidden"],
+    "a synced hide lost the scoped channel from the level it was drawn at");
+  assert.equal(String(picker.value), OTHER_CHANNEL.id);
+  assert.deepStrictEqual(titles(), ["Build report"], "a synced hide widened the list");
+  assert.equal(documentReads(), readsBeforeSync, "a synced hide refreshed Documents");
+  await leave();
+  assert.deepStrictEqual(pickerShape(page), ["*", "*channels", OTHER_CHANNEL.id, QUIET.id],
+    "leaving didn't follow the scope into Hidden");
+  await frame([QUIET.id], 9);
+  assert.deepStrictEqual(pickerShape(page), ["*", OTHER_CHANNEL.id, "*channels", QUIET.id],
+    "a synced show lost the scope from the submenu being browsed");
+  assert.equal(String(picker.value), OTHER_CHANNEL.id);
+
+  // A hidden scope can't strand the channel view either. The switch
+  // redraws for the channel being read, and a return through Voice —
+  // which adopts nothing — finds the hidden scope at its own level.
+  await pickBar(page, QUIET.id);
+  await chooseMode(page, "discord");
+  await page.settle();
+  assert.deepStrictEqual(pickerShape(page), [OTHER_CHANNEL.id, CHANNEL.id, "*hidden"],
+    "Documents left All or its standing scope over the channel view");
+  assert.equal(String(picker.value), CHANNEL.id, "a Documents choice moved the channel being read");
+  await chooseMode(page, "voice");
+  await page.settle();
+  await chooseMode(page, "docs");
+  await page.settle();
+  assert.deepStrictEqual(pickerShape(page), ["*", "*channels", QUIET.id]);
+  assert.deepStrictEqual(titles(), ["Quiet report"], "the return lost the hidden scope");
+
+  // Removal is the one redraw that may change the scope, through the
+  // directory's own word that it rebuilt the picker. The server sweeps
+  // the channel's documents with it, so All is what's left to show.
+  await page.el("open-settings").click();
+  await page.settle();
+  await settingsChannel(page, QUIET.id);
+  page.documents = page.documents.filter((doc) => doc.key !== "paste:quiet");
+  await page.el("remove-channel").click();
+  await page.settle();
+  assert.deepStrictEqual(pickerShape(page), ["*", OTHER_CHANNEL.id, CHANNEL.id],
+    "a removed scope didn't fall back to All, or left a Hidden entry behind");
+  assert.equal(String(picker.value), "*");
+  await page.el("close-settings").click();
+  await page.settle();
+  assert.deepStrictEqual(titles(), ["Build report", "Lead report"],
+    "the list didn't follow its scope back to All");
+
+  // The last channel, which a removal among three can't see. An adopted
+  // empty list isn't one that hasn't landed, so scoping to the only
+  // channel left and removing it must fall back to All and redraw the
+  // list once, rather than leave an invisible filter naming a channel
+  // the server no longer lists.
+  await pickBar(page, CHANNEL.id);
+  assert.deepStrictEqual(titles(), ["Lead report"]);
+  await page.el("open-settings").click();
+  await page.settle();
+  await settingsChannel(page, OTHER_CHANNEL.id);
+  page.documents = page.documents.filter((doc) => doc.key !== "paste:build");
+  const readsBeforeRemovals = documentReads();
+  await page.el("remove-channel").click();
+  await page.settle();
+  assert.deepStrictEqual(pickerShape(page), ["*", CHANNEL.id]);
+  assert.equal(String(picker.value), CHANNEL.id, "removing another channel moved the scope");
+  assert.equal(documentReads(), readsBeforeRemovals, "removing another channel refreshed Documents");
+  await settingsChannel(page, CHANNEL.id);
+  page.documents = page.documents.filter((doc) => doc.key !== "paste:lead");
+  const requestsBeforeLast = page.requests.length;
+  await page.el("remove-channel").click();
+  await page.settle();
+  assert.deepStrictEqual(pickerShape(page), ["*"], "the last removal left something beside All");
+  assert.equal(String(picker.value), "*", "the picker didn't settle on All");
+  assert.equal(page.storage.get("vibe-talk.voice.documents-channel"), "*",
+    "the kept scope still names the channel the server no longer lists");
+  assert.equal(documentReads(), readsBeforeRemovals + 1,
+    "the adopted empty list didn't redraw the list exactly once");
+  assert.deepStrictEqual(titles(), [], "the stale card stayed under a scope nobody could see");
+  await page.el("close-settings").click();
+  await page.settle();
+  // A return through Voice adopts nothing, and it mustn't resurrect the
+  // removed channel as a filter on the next read either.
+  await chooseMode(page, "voice");
+  await page.settle();
+  await chooseMode(page, "docs");
+  await page.settle();
+  assert.deepStrictEqual(pickerShape(page), ["*"]);
+  assert.deepStrictEqual(titles(), []);
+  const readsSinceLast = page.requests.slice(requestsBeforeLast)
+    .filter((r) => r.includes("/api/v1/documents?"));
+  assert.ok(readsSinceLast.length > 0 && readsSinceLast.every((r) => r === "GET /api/v1/documents?limit=100"),
+    `a read still named the removed channel: ${readsSinceLast.join(", ")}`);
+});
+
 test("`#355 provider-grouped-channels`: with one service, Settings has no Service picker and asks the server what it always asked", async () => {
   const page = browsingPage();
   page.chatProviderName = "Slack";

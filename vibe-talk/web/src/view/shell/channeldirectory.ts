@@ -12,6 +12,8 @@ export interface DirectoryLike {
   providerOf(id: unknown): ProviderDescription | null;
   providers(): Map<string, ProviderDescription>;
   channels(): ChannelInfo[];
+  /** The adopted list's ids, or null until a list has landed at all (`#3417`, `#3418`). */
+  channelIds(): string[] | null;
   known(id: unknown): ChannelInfo | null;
   capabilities(): unknown;
   setChannels(channels: ChannelInfo[]): void;
@@ -45,8 +47,24 @@ export interface ChannelDirectoryViewDependencies {
   saveCacheChannels(): void;
   learnProviderAccounts(providers: ProviderDescription[]): void;
   boxes(): ChannelBoxes;
-  /** The bar's picker was rebuilt (`#3417`): Documents points it back at its scope where it's up. */
+  /**
+   * The bar's picker was rebuilt (`#3417 docs-channel-filter`, `#3418
+   * hide-channel`). The drawing below already shows the current subject,
+   * so Documents only has to notice a scope that fell back because its
+   * channel left the server's list, and redraw the list under All.
+   */
   pickerFilled?(): void;
+  /**
+   * The Documents scope, where Documents is the view on screen, and null
+   * anywhere else. The current view owns the picker's subject, while this
+   * directory owns the channel facts and every option drawn for it. That
+   * split keeps a Hidden level from looking like a vanished scope, and it
+   * keeps a view switch from leaving the other view's standing option
+   * behind. Unwired, the picker always shows the channel being read.
+   */
+  documentsPicker?(): { scope: string | null } | null;
+  /** The picker's All channels value over Documents (`ALL_CHANNELS`). */
+  allChannels?: string;
   /** Run `act` once the current task is done (`setTimeout(act, 0)`). */
   afterThisTask(act: () => void): void;
 }
@@ -78,8 +96,15 @@ export interface ChannelDirectoryView {
    * again, and no channel was chosen. False for a channel.
    */
   choosePickerLevel(value: string): boolean;
-  /** `#3418`. Back to the level the channel being read is on, as the picker is left. */
+  /** `#3418`. Back to the level the current subject is on, as the picker is left. */
   resetPickerLevel(force?: boolean): void;
+  /**
+   * Redraw the picker for the current subject, at that subject's level
+   * (`#3417`, `#3418`). A view switch, Documents being shown and a scope
+   * choice all land here, because the options that were up may not even
+   * name the new subject.
+   */
+  settleChannelPicker(): void;
   /** `#3418`. A key the picker itself heard, which means its list was closed. */
   notePickerKey(key: string): void;
   /** `#3418`. A pointer anywhere on the page: whatever key or dismissal grace stood is spent. */
@@ -211,13 +236,13 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
   // and, only while some are, a last entry "Hidden (n) ›". Choosing that entry chooses no
   // channel: the select redraws with "‹ Channels" and the hidden ones, and opens again. Where
   // the platform won't reopen it from code, it stands at that level for the next tap, and
-  // leaving the picker puts it back on the level the channel being read is on.
+  // leaving the picker puts it back on the level its current subject is on.
   //
-  // The channel being read is never lost in either level. Where it isn't in the level drawn,
+  // The current subject is never lost in either level. Where it isn't in the level drawn,
   // it rides as a hidden option of its own, which the closed picker shows and the open list
-  // doesn't, so the bar always names what you're reading. Choosing a channel any other way —
-  // a search hit, a link, Back — moves the picker to that channel's level, through the
-  // selection's own subscription below.
+  // doesn't, so the bar always names the channel being read, or the Documents scope where
+  // that view stands. Choosing a channel any other way — a search hit, a link, Back — moves
+  // the picker to that channel's level, through the selection's own subscription below.
 
   /** The picker's submenu entries: no id a chat service gives a channel starts with "*". */
   const HIDDEN_LEVEL = "*hidden";
@@ -274,6 +299,29 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
   function levelOf(id: string): "channels" | "hidden" {
     return id && deps.pickerHidden.hidden(id) && deps.directory().known(id) ? "hidden" : "channels";
   }
+
+  /**
+   * What the picker is about right now: the Documents scope where that
+   * view stands, with null for All, and null itself anywhere else, where
+   * the channel being read is the subject (`#3417`, `#3418`).
+   */
+  function documentsSubject(): { scope: string | null } | null {
+    try {
+      return deps.documentsPicker?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The level the current subject stands on: All is the main level's head. */
+  function subjectLevel(): "channels" | "hidden" {
+    const documents = documentsSubject();
+    return levelOf(documents ? (documents.scope ?? "") : deps.selectedChannelId());
+  }
+
+  // The channel view's own title for the picker, taken before Documents
+  // first borrows the control, so giving it back needs no second copy.
+  let channelTitle: string | null = null;
 
   /**
    * The channels in the order the bar's picker shows them: grouped by service when it is, else the
@@ -365,25 +413,35 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
   }
 
   /**
-   * Redraw one channel picker from the directory's channels (`channelDirectory`), keeping it on the
-   * channel it was showing.
+   * Redraw one channel picker from the directory's channels (`channelDirectory`), keeping the bar's
+   * on its current subject and at the level the reader is browsing.
    *
    * A rename is a redraw, NOT a change of channel. Rebuilding the options moves a `select` to its
    * first entry unless the value is put back, and doing that to `#discord-channel` would silently
-   * move the Discord view to a different channel because a name changed somewhere else.
+   * move the Discord view to a different channel because a name changed somewhere else. The reading
+   * selection is maintained on every redraw, Documents included, because a channel removed behind
+   * that view still has to give way before the reader returns to it. Only the drawn subject follows
+   * the view: All and the scope over Documents, and the channel being read anywhere else.
    */
   function fillChannelSelect(id: string): void {
     if (id === "settings-channel") return deps.boxes().fillSettingsSelect();
+    // Nothing has landed yet, so the empty list proves nothing and this redraw settles
+    // nothing (`#3417`, `#3418`, `#265 window-channel-memory`). The boot shows a view
+    // before the saved shell or client-config adopts a list, and a view switch redraws
+    // the picker outright; drawing then found no channel to show, and remembering that
+    // erased this window's own channel, so the list arriving a moment later opened the
+    // reload on whichever channel another window had chosen last. A synced hide or a
+    // Documents entry that early has no more business forgetting it. An adopted empty
+    // list is a different answer and still draws below, selection and all, because the
+    // server really lists none then; whoever adopts the first list fills this picker.
+    if (deps.directory().channelIds() === null) return;
     const select = deps.el(id) as HTMLSelectElement;
     // Restore only an ID still present in the server's current channel list. Settings has its own
     // picker and must not change the remembered reading destination merely by editing a channel.
     // The bar's picker shows the selection (`navigation`), so its channel is the selection's.
     const chosen = deps.selectedChannelId() || storedActiveChannel();
     const { visible, hidden } = pickerSplit();
-    // A level with nothing in it isn't a level: no hidden channels means no submenu, and
-    // every channel hidden means the submenu is the only list there is.
-    if (pickerLevel === "hidden" && hidden.length === 0) pickerLevel = "channels";
-    if (pickerLevel === "channels" && visible.length === 0 && hidden.length > 0) pickerLevel = "hidden";
+    const documents = documentsSubject();
     // Which channel a fresh window opens on is still the server's first, as it always was,
     // except that a hidden one isn't where a fresh window starts (`#3418`): the first channel
     // still in the picker, and a hidden one only where they're all hidden. A channel this
@@ -397,12 +455,18 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
         : opening.length > 0
           ? opening[0]!.id
           : "";
-    // Opening on a remembered hidden channel opens at its level, rather than at a main
-    // level that doesn't list the channel being read. Only where nothing was chosen yet:
-    // a redraw while the reader browses the other level keeps that level.
+    // Opening on a remembered hidden subject opens at its level, rather than at a main
+    // level that doesn't list it. Only where nothing was chosen yet: a redraw while the
+    // reader browses the other level — looking through Hidden, say, when another device
+    // hides something — keeps that level and changes no scope.
     if (!deps.selectedChannelId() && showing) {
-      pickerLevel = levelOf(String(showing));
+      pickerLevel = levelOf(documents ? (documents.scope ?? "") : String(showing));
     }
+    // A level with nothing in it isn't a level: no hidden channels means no submenu, and
+    // every channel hidden means the submenu is the only list there is. All still stands
+    // at its head over Documents, so that list is never a dead end either.
+    if (pickerLevel === "hidden" && hidden.length === 0) pickerLevel = "channels";
+    if (pickerLevel === "channels" && visible.length === 0 && hidden.length > 0) pickerLevel = "hidden";
     const drawn = pickerLevel === "hidden" ? hidden : visible;
     select.replaceChildren();
     const optionFor = (channel: ChannelInfo): HTMLOptionElement => {
@@ -417,10 +481,23 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
       option.textContent = words;
       return option;
     };
-    // The channel being read, where this level doesn't list it: a hidden option, which the
-    // closed picker shows and the open list leaves out.
-    const current = all.find((channel) => String(channel.id) === String(showing));
-    if (current && !drawn.some((channel) => String(channel.id) === String(showing))) {
+    const readingTitle = channelTitle ?? (channelTitle = String(select.title ?? ""));
+    // All first at either level (`#3417`): the global list includes hidden channels,
+    // because hiding is about the picker alone, and a reader browsing the submenu
+    // shouldn't have to climb out of it just to widen the list again. The word stays
+    // short, since the phone's selector is under 90px and the control's own name and
+    // the channel names under it say the rest.
+    const allChannels = deps.allChannels ?? "*";
+    if (documents) select.append(entryFor(allChannels, "All"));
+    // The subject, where this level doesn't list it: a hidden option, which the closed
+    // picker shows and the open list leaves out. Over Documents that's the scoped
+    // channel, never the one being read behind it, so browsing Hidden can't strand
+    // or quietly widen a visible scope nobody hid.
+    const subject = documents ? documents.scope : String(showing);
+    const current = subject
+      ? all.find((channel) => String(channel.id) === String(subject))
+      : undefined;
+    if (current && !drawn.some((channel) => String(channel.id) === String(subject))) {
       const standing = optionFor(current);
       standing.hidden = true;
       select.append(standing);
@@ -446,18 +523,22 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
     if (pickerLevel === "channels" && hidden.length > 0) {
       select.append(entryFor(HIDDEN_LEVEL, `Hidden (${hidden.length}) ›`));
     }
-    // The label stays "channel" at either level: the closed value is often a channel from
-    // the other one, and the entries themselves say where they go.
-    select.setAttribute("aria-label", "channel");
-    // The bar's picker is redrawn onto the selection, which this keeps on its channel or moves to the
-    // first: through its owner, whose picker then shows it.
+    // The words follow the subject, and stay put at either level: the closed value is
+    // often a channel from the other one, while the entries say where they go.
+    select.title = documents
+      ? "Which channel's documents to show, or all channels."
+      : readingTitle;
+    select.setAttribute("aria-label", documents ? "documents channel" : "channel");
+    // The selection is kept on its channel or moved to the first, through its owner.
+    // That owner's projection writes the reading channel into the select, so the
+    // subject's value goes back afterwards, in the same task as the redraw.
     drawingPicker = true;
     try {
       deps.selectionOwner().selectChannel(String(showing));
     } finally {
       drawingPicker = false;
     }
-    select.value = String(showing);
+    select.value = documents ? (documents.scope ?? allChannels) : String(showing);
     rememberActiveChannel();
     deps.pickerFilled?.();
   }
@@ -513,7 +594,11 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
     return true;
   }
 
-  /** `#3418`. Leaving the picker puts it back on the level the channel being read is on. */
+  /**
+   * `#3418`. Leaving the picker puts it back on the current subject's level. A blur
+   * keyed to the channel being read would strand Documents in the wrong half of the
+   * picker whenever its scope differs, which is the ordinary case here.
+   */
   function resetPickerLevel(force = false): void {
     closedKey = false;
     closedKeyToken += 1;
@@ -522,9 +607,24 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
       return;
     }
     levelJustChosen = false;
-    const wanted = levelOf(deps.selectedChannelId());
+    const wanted = subjectLevel();
     if (wanted === pickerLevel) return;
     pickerLevel = wanted;
+    fillChannelSelect("discord-channel");
+  }
+
+  /**
+   * The picker redrawn for whoever it's about now (`#3417`, `#3418`). Unlike leaving
+   * it, this always redraws: the old view's options may carry its standing channel
+   * and All, and may not name the new subject at all. A pending dismissal grace or
+   * closed key belonged to the old subject, so neither survives the switch.
+   */
+  function settleChannelPicker(): void {
+    closedKey = false;
+    closedKeyToken += 1;
+    levelJustChosen = false;
+    levelChoiceToken += 1;
+    pickerLevel = subjectLevel();
     fillChannelSelect("discord-channel");
   }
 
@@ -557,11 +657,19 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
   }
 
   // A channel chosen any other way — a search hit in a hidden channel, a link, Back —
-  // moves the picker to that channel's level, so the bar can always name what's being read.
+  // moves the picker to that channel's level, so the bar can always name what's being
+  // read. Behind Documents the reading selection isn't the subject, though, and its
+  // own projection has just written that channel into the select: the picker is drawn
+  // again at the level being browsed, which restores All or the scope without moving
+  // either one.
   const owner = deps.selectionOwner();
   if (typeof owner.subscribe === "function") {
     owner.subscribe((snapshot) => {
       if (drawingPicker) return;
+      if (documentsSubject()) {
+        fillChannelSelect("discord-channel");
+        return;
+      }
       const wanted = levelOf(snapshot.channelId);
       if (wanted === pickerLevel) return;
       pickerLevel = wanted;
@@ -585,6 +693,6 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
     NO_CHANNEL_TO_READ, UNDESCRIBED_SERVICE, channelName, chatServiceName, learnProviders,
     providerOfChannel, serviceLabel, channelGroups, channelsGrouped, channelsInPickerOrder,
     applyChannelProvider, pickerName, knownChannel, storedActiveChannel, rememberActiveChannel,
-    fillChannelSelect, choosePickerLevel, resetPickerLevel, notePickerKey, notePickerPointer, adoptChannelList,
+    fillChannelSelect, choosePickerLevel, resetPickerLevel, settleChannelPicker, notePickerKey, notePickerPointer, adoptChannelList,
   };
 }

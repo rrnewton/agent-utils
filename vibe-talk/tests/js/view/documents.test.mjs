@@ -5108,69 +5108,61 @@ test("`#3417`: full-text search takes the scope, and a change drops the old hits
   }
 });
 
-test("`#3417`: the scope is All first, a channel switch adopts, and a vanished channel falls back", () => {
+test("`#3417`: the scope is All first, a channel switch adopts, and only a removed channel falls back", () => {
   const { createDocumentsChannelScope, DOCS_CHANNEL_KEY } =
     requireModule(CHANNELSCOPE, "src/view/documents/channelscope.ts");
-  const option = (value, label) => { const el = fakeElement("option"); el.value = value; el.textContent = label; return el; };
-  const select = fakeElement("select");
-  select.title = "Which channel this view is reading.";
-  select.setAttribute("aria-label", "channel");
-  // Grouped by service, as the bar draws two services.
-  const group = fakeElement("optgroup");
-  group.append(option("lead", "lead team"), option("build", "build noise"));
-  select.append(group);
-  select.value = "lead";
   const kept = new Map();
   let reading = "lead";
-  const savedDocument = globalThis.document;
-  globalThis.document = { createElement: (tag) => fakeElement(tag) };
-  try {
-    const scope = createDocumentsChannelScope({
-      byId: () => select,
-      selectedChannelId: () => reading,
-      allChannels: "*",
-      storage: () => ({ getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) }),
-    });
-    // A document link meets only the reader, where the selector stands
-    // down, so it doesn't spend the first visit.
-    assert.equal(scope.enter(undefined, false), false);
-    assert.equal(kept.has(DOCS_CHANNEL_KEY), false, "a document link persisted a visit");
-    // The first visit is All even from the channel, and All stands before
-    // the service groups.
-    assert.equal(scope.enter("discord"), false);
-    scope.syncPicker("docs");
-    assert.equal(scope.scope(), null);
-    assert.equal(select.children[0].value, "*", "All does not stand at the selector's head");
-    assert.equal(select.children[0].textContent, "All");
-    assert.equal(select.value, "*");
-    assert.equal(kept.get(DOCS_CHANNEL_KEY), "*");
-    // Transcripts stands in the channel pane, so a switch from it adopts
-    // that channel too; the call and a showing that names no mode don't.
-    reading = "build";
-    assert.equal(scope.enter("transcripts"), true);
-    assert.equal(scope.scope(), "build");
-    reading = "lead";
-    assert.equal(scope.enter("voice"), false);
-    assert.equal(scope.enter(undefined), false);
-    assert.equal(scope.scope(), "build", "a return that isn't a channel switch moved the scope");
-    // Giving the control back removes All and restores the channel
-    // picker's own words and channel.
-    scope.syncPicker("docs");
-    scope.syncPicker("discord");
-    assert.ok(!select.children.some((kid) => kid.value === "*"), "All stayed for the channel view");
-    assert.equal(select.title, "Which channel this view is reading.");
-    assert.equal(select.getAttribute("aria-label"), "channel");
-    assert.equal(select.value, "lead");
-    // The scoped channel leaves the picker: an invisible filter helps
-    // nobody, so the scope falls back and says it changed.
-    group.children = group.children.filter((kid) => kid.value !== "build");
-    group.childNodes = [...group.children];
-    assert.equal(scope.syncPicker("docs"), true, "the fallback didn't report a change");
-    assert.equal(scope.scope(), null);
-    assert.equal(select.value, "*");
-  } finally {
-    if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
-  }
+  // The directory's facts, which is all validity may consult (`#3418
+  // hide-channel`): the drawn picker level isn't in this test at all,
+  // because a level that doesn't list the scope proves nothing about it.
+  let channels = ["lead", "build", "quiet"];
+  const scope = createDocumentsChannelScope({
+    channelIds: () => channels,
+    selectedChannelId: () => reading,
+    allChannels: "*",
+    storage: () => ({ getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) }),
+  });
+  // A document link meets only the reader, where the selector stands
+  // down, so it doesn't spend the first visit.
+  assert.equal(scope.enter(undefined, false), false);
+  assert.equal(kept.has(DOCS_CHANNEL_KEY), false, "a document link persisted a visit");
+  // The first visit is All even from the channel.
+  assert.equal(scope.enter("discord"), false);
+  assert.equal(scope.scope(), null);
+  assert.equal(kept.get(DOCS_CHANNEL_KEY), "*");
+  // Transcripts stands in the channel pane, so a switch from it adopts
+  // that channel too; the call and a showing that names no mode don't.
+  reading = "build";
+  assert.equal(scope.enter("transcripts"), true);
+  assert.equal(scope.scope(), "build");
+  reading = "lead";
+  assert.equal(scope.enter("voice"), false);
+  assert.equal(scope.enter(undefined), false);
+  assert.equal(scope.scope(), "build", "a return that isn't a channel switch moved the scope");
+  // A hidden scope is still a channel the server lists, so it stands;
+  // the picker's submenu is where the reader picked it from.
+  assert.equal(scope.choose("quiet"), true);
+  assert.equal(scope.scope(), "quiet", "a hidden scope fell back to All");
+  // The two empties, side by side. Null is a list that hasn't landed,
+  // which proves nothing, while an adopted empty list is the server
+  // really listing none: the last channel was removed, and an
+  // invisible filter helps nobody.
+  channels = null;
+  assert.equal(scope.scope(), "quiet", "an unloaded channel list discarded the scope");
+  channels = [];
+  assert.equal(scope.scope(), null, "a scope on the last channel didn't fall back to All");
+  assert.equal(kept.get(DOCS_CHANNEL_KEY), "*");
+  // A list with channels left in it answers the same way, so the empty
+  // one isn't a special case the scope happens to handle.
+  channels = ["lead", "build", "quiet"];
+  assert.equal(scope.choose("quiet"), true);
+  channels = ["lead", "build"];
+  assert.equal(scope.scope(), null, "a removed scope didn't fall back to All");
+  assert.equal(kept.get(DOCS_CHANNEL_KEY), "*");
+  // A picker level entry can never become a scope that sticks.
+  scope.choose("*hidden");
+  assert.equal(scope.scope(), null, "the Hidden entry became a Documents scope");
 });
 
 test("`#3417`: scrolling just after a scope change pages nothing from the old window", async () => {

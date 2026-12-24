@@ -383,10 +383,12 @@ def main() -> int:
             # An open list takes the key for itself and closes without choosing
             # anything; where the reopen was refused the page hears it instead, and
             # settling is a no-op now that the level is the reading channel's own.
-            # Without this the old list outlives the redraws below and commits its
-            # highlighted entry on the first blur, so that opening would settle for
-            # a reason that has nothing to do with the departure being tested
-            # (probed in Chromium: change *channels, then a spared blur).
+            # This is insurance rather than a proven rescue in this exact sequence:
+            # a control that left it out settled both openings cleanly, while a
+            # swallowed arrow that had moved the popup's highlight first did commit
+            # that entry on the blur (change *channels, then a spared blur). Which
+            # entry stands highlighted after several redraws is Chromium's business,
+            # not a fact the walk should rest on.
             phone.focus("#discord-channel")
             phone.keyboard.press("Escape")
             phone.evaluate(frames)

@@ -27,6 +27,14 @@ export interface DeploymentCapabilities {
 export interface ChannelDirectory {
   /** What the server last said the channels were, including the names the owner gave them. */
   channels(): ChannelInfo[];
+  /**
+   * The server's channel ids, as strings, or null until a list has been adopted at all.
+   * The two empties aren't the same answer: null means nothing has landed yet and proves
+   * nothing about a channel, while an adopted empty list means the server really lists
+   * none — the last one was removed, or an older server sent no channels. Validity has
+   * to ask this rather than guess from a length (`#3417 docs-channel-filter`).
+   */
+  channelIds(): string[] | null;
   /** The server said so. */
   setChannels(channels: ChannelInfo[]): void;
   /** One channel the server answered with (a rename, an alias): it replaces the one with its id. */
@@ -62,6 +70,13 @@ export interface ChannelDirectory {
 export function createChannelDirectory(): ChannelDirectory {
   /** What the server last said the channels were, including the names the owner gave them. */
   let knownChannels: ChannelInfo[] = [];
+
+  /**
+   * Whether a channel list has ever been adopted through `setChannels`, which is the one
+   * door the saved shell, client-config and a list the server answered with all come
+   * through. Until one has, the empty list above is only where this directory started.
+   */
+  let channelsAdopted = false;
 
   /**
    * Configured channels the owner took off his list, as the server last reported them. `#199
@@ -107,8 +122,11 @@ export function createChannelDirectory(): ChannelDirectory {
 
   return {
     channels: () => knownChannels,
+    channelIds: () =>
+      channelsAdopted ? knownChannels.map((channel) => String(channel.id)) : null,
     setChannels(channels) {
       knownChannels = channels;
+      channelsAdopted = true;
     },
     replaceChannel(updated) {
       knownChannels = knownChannels.map((channel) =>

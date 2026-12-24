@@ -918,6 +918,12 @@ test("`#624 voice-page-modularity`: the channel directory holds what the server 
   const directory = createChannelDirectory();
   assert.deepStrictEqual([directory.channels(), directory.hidden(), directory.known("1"), directory.providerOf("1")],
     [[], [], null, null]);
+  // The two empties, side by side (`#3417 docs-channel-filter`). Nothing adopted yet
+  // proves nothing about a channel, while an adopted empty list is the server really
+  // listing none — the last one removed, or an older server sending no channels.
+  assert.equal(directory.channelIds(), null, "an unloaded directory claimed the server lists no channels");
+  directory.setChannels([]);
+  assert.deepStrictEqual(directory.channelIds(), [], "an adopted empty list still read as unloaded");
   assert.deepStrictEqual(directory.capabilities(), { threading: false, broadcast: false, upstreamReadMark: false, upstreamClear: false,
     idempotentPosts: false, repliesInThread: false, liveDelivery: "off", livePollSeconds: 0 });
   const kept = directory.learnProviders([{ key: "slack" }, null, { key: 3 }, { key: "discord" }, { key: "slack", name: "again" }]);
@@ -930,6 +936,7 @@ test("`#624 voice-page-modularity`: the channel directory holds what the server 
   const list = [{ id: 1, label: "one", provider: "slack" }, { id: "2", label: "two" }];
   directory.setChannels(list);
   assert.equal(directory.channels(), list);
+  assert.deepStrictEqual(directory.channelIds(), ["1", "2"], "the adopted ids aren't strings");
   assert.equal(directory.known("1"), list[0], "ids are compared as strings");
   assert.equal(directory.providerOf(1).key, "slack");
   assert.equal(directory.providerOf("2"), null);

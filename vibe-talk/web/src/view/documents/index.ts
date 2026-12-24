@@ -95,6 +95,17 @@ export interface DocumentsViewDependencies {
   selectedChannelId?(): string;
   /** The bar picker's All channels value (`ALL_CHANNELS`). */
   allChannels?: string;
+  /**
+   * The server's channel ids (`#3418`), or null until a list has been
+   * adopted: scope validity, never the drawn picker level.
+   */
+  channelIds?(): readonly string[] | null;
+  /**
+   * Redraw the bar's picker for the view now standing, at its subject's
+   * level (`#3417`, `#3418`). The directory owns the options; this view
+   * only says when the subject changed.
+   */
+  redrawChannelPicker?(): void;
 }
 
 /** The Documents view, once mounted. */
@@ -111,8 +122,15 @@ export interface DocumentsView {
   channelScope(): string | null;
   /** A choice on the bar's selector over Documents: redraw the list under it, the reader unmoved. */
   chooseChannelScope(value: string): void;
-  /** Point the bar's one selector at `view`, after a view switch or a channel-list redraw. */
+  /** Point the bar's one selector at `view`, after a view switch. */
   syncChannelPicker(view: string): void;
+  /**
+   * The directory rebuilt the picker for a reason of its own — a synced
+   * hide, a level, a channel list (`#3418`). The drawing already shows
+   * the scope, so this only redraws the list where that scope fell back
+   * to All because its channel left the server.
+   */
+  channelPickerFilled(view: string): void;
   /**
    * Back from the reader one step (`#1082 documents-back-chain`): to the
    * previous document in the open chain, or to the list at the chain's start;
@@ -313,11 +331,24 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   // Which channel's documents stand here (`#3417`), kept on this device
   // in the same storage, read on use as the states above are.
   const channelScope = createDocumentsChannelScope({
-    byId: deps.byId,
+    channelIds: deps.channelIds,
     selectedChannelId: deps.selectedChannelId,
     allChannels: deps.allChannels,
     storage: deps.storage,
   });
+  // Whether this view asked for the redraw standing: it applies the scope
+  // and refreshes on its own terms below, so the directory's word about
+  // the same drawing mustn't start a second read.
+  let redrawingPicker = false;
+  function redrawChannelPicker(): void {
+    if (!deps.redrawChannelPicker) return;
+    redrawingPicker = true;
+    try {
+      deps.redrawChannelPicker();
+    } finally {
+      redrawingPicker = false;
+    }
+  }
 
   const reader = createDocumentsReader({
     api: deps.api,
@@ -458,17 +489,28 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   }
 
   /**
-   * The bar's selector for `view` (`#3417`): a view switch and a
-   * channel-list redraw both land here, so a redraw that rebuilt the
-   * options under Documents can't quietly point the control back at the
-   * channel being read. A scope whose channel left the picker falls
-   * back to All channels and redraws the list standing here.
+   * The bar's selector for `view` (`#3417`, `#3418`). A view switch always
+   * redraws it, because the other view's level may not name this subject
+   * at all. A scope whose channel left the server's list falls back to
+   * All in the scope itself, and the list standing here follows; a hidden
+   * scope is still listed by the server, so it doesn't fall anywhere.
    */
   function syncChannelPicker(view: string): void {
-    const fellBack = channelScope.syncPicker(view);
+    redrawChannelPicker();
     if (view !== "docs") return;
-    const changed = applyChannelScope();
-    if ((fellBack || changed) && entered && !readingNow && freshList) void refreshFreshList();
+    if (applyChannelScope() && entered && !readingNow && freshList) void refreshFreshList();
+  }
+
+  /**
+   * A redraw this view didn't ask for (`#3418`): browsing Hidden, leaving
+   * it, another device's hide and a channel list all rebuild the options,
+   * and none of them changes the scope. Only a channel that really left
+   * the server does, through the fallback above, and that's the one case
+   * with a list to redraw.
+   */
+  function channelPickerFilled(view: string): void {
+    if (redrawingPicker || view !== "docs") return;
+    if (applyChannelScope() && entered && !readingNow && freshList) void refreshFreshList();
   }
 
   // ---- React and the discussion jumps (`#2006`) ---------------------------------------------
@@ -990,7 +1032,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       // it in the same task as the pane switch, so the control doesn't
       // paint the channel being read over Documents first.
       channelScope.enter(from, !key && !readingNow);
-      channelScope.syncPicker("docs");
+      redrawChannelPicker();
       applyChannelScope();
       // While the view stays open, keep it current (a minute's re-check).
       if (liveTimer === 0) {
@@ -1069,16 +1111,20 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     chooseChannelScope(value: string): void {
       wire();
       if (!channelScope.choose(value)) {
-        channelScope.syncPicker("docs");
+        redrawChannelPicker();
         return;
       }
-      channelScope.syncPicker("docs");
+      // The level follows the new scope at once. All picked from the
+      // submenu lands on the main level, and a scope the keys stepped to
+      // isn't left standing in a level no blur is coming to settle.
+      redrawChannelPicker();
       applyChannelScope();
       // An open document keeps its place (R12): the list behind it owes
       // a fresh landing at Back, and nothing scrolls the reader now.
       if (entered && !readingNow) void refreshFreshList();
     },
     syncChannelPicker,
+    channelPickerFilled,
     showList: back,
     back,
     depth: () => (readingNow ? Math.max(1, chain.length) : 0),
