@@ -3,9 +3,11 @@
 Seeds six paste documents, fetches three and stars two (one fetched, one
 not), then at phone 412 and desktop 1280, in dark and light schemes:
 
-1. The toolbar reads [downloaded][star][hamburger][Fetch][Documents], the
-   star immediately left of the hamburger, with no member outside the
-   viewport and no horizontal overflow.
+1. The toolbar reads [channel][downloaded][star][hamburger][Documents] on
+   a phone, where Fetch ends the filter row above it (`#3417`), and
+   [channel][downloaded][star][hamburger][Fetch][Documents] on a desk. The
+   star is immediately left of the hamburger either way, with no member
+   outside the viewport and no horizontal overflow.
 2. Downloaded shows only the fetched documents, Starred only the starred
    ones, both together only the starred fetched one, and each composes
    with the bucket chips.
@@ -155,19 +157,24 @@ def fetch_doc(page: Page, name: str) -> None:
         }""", arg=name, timeout=20_000)
 
 
-def check_toolbar(page: Page, label: str) -> None:
+def check_toolbar(page: Page, label: str, touch: bool) -> None:
     facts = cast(dict[str, object], page.evaluate(
         """() => {
           const box = (id) => {
             const el = document.getElementById(id);
             if (!el) return null;
             const r = el.getBoundingClientRect();
-            return { left: r.left, right: r.right, width: r.width, hidden: el.hidden,
-                     display: getComputedStyle(el).display };
+            return { left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+                     width: r.width, height: r.height, hidden: el.hidden,
+                     display: getComputedStyle(el).display,
+                     parent: el.parentElement ? el.parentElement.id : null };
           };
           return {
             innerWidth,
             scrollWidth: document.documentElement.scrollWidth,
+            selector: box('discord-channel'),
+            bar: box('control-bar'),
+            filter: box('docs-filter-bar'),
             downloaded: box('docs-downloaded-toggle'),
             starred: box('docs-starred-toggle'),
             menu: box('action-menu-open'),
@@ -175,22 +182,41 @@ def check_toolbar(page: Page, label: str) -> None:
             viewSwitch: box('view-switch'),
           };
         }"""))
-    order = ["downloaded", "starred", "menu", "fetch", "viewSwitch"]
+    # `#3417`: a phone's bar has no room for Fetch beside the channel
+    # selector, so Fetch stands at the filter row's right end and isn't a
+    # member of the bar's left-to-right order there. A desk keeps it in the row.
+    order = (["selector", "downloaded", "starred", "menu", "viewSwitch"] if touch
+             else ["selector", "downloaded", "starred", "menu", "fetch", "viewSwitch"])
+    standing = [*order, "fetch"] if touch else order
     boxes = [cast(dict[str, object], facts[name]) for name in order]
-    for name, box in zip(order, boxes):
+    for name in standing:
+        box = cast(dict[str, object], facts[name])
         check(box is not None and not box["hidden"] and box["display"] != "none",
               f"{label}: #{name} is not standing on the toolbar: {facts}")
         check(float(cast(float, box["left"])) >= 0 and float(cast(float, box["right"])) <= float(cast(int, facts["innerWidth"])) + 1,
               f"{label}: #{name} is outside the viewport: {facts}")
     lefts = [float(cast(float, box["left"])) for box in boxes]
-    check(lefts == sorted(lefts), f"{label}: the toolbar does not read downloaded, star, hamburger, Fetch, Documents: {facts}")
-    gap = float(cast(float, boxes[2]["left"])) - float(cast(float, boxes[1]["right"]))
+    check(lefts == sorted(lefts), f"{label}: the toolbar does not read {' '.join(order)}: {facts}")
+    check(cast(dict[str, object], facts["selector"])["parent"] == "bar-pack",
+          f"{label}: the channel selector isn't in the bar pack: {facts}")
+    if touch:
+        fetch = cast(dict[str, object], facts["fetch"])
+        bar = cast(dict[str, object], facts["bar"])
+        filter_bar = cast(dict[str, object], facts["filter"])
+        centre = float(cast(float, fetch["top"])) + float(cast(float, fetch["height"])) / 2
+        check(float(cast(float, fetch["bottom"])) <= float(cast(float, bar["top"])) + 1
+              and float(cast(float, filter_bar["top"])) - 1 <= centre
+              <= float(cast(float, filter_bar["bottom"])) + 1
+              and abs(float(cast(float, fetch["right"]))
+                      - (float(cast(int, facts["innerWidth"])) - 8)) <= 1,
+              f"{label}: Fetch isn't at the filter row's right end: {facts}")
+    gap = float(cast(float, boxes[3]["left"])) - float(cast(float, boxes[2]["right"]))
     check(gap < 24, f"{label}: the star is not immediately left of the hamburger (gap {gap}px): {facts}")
     check(int(cast(int, facts["scrollWidth"])) <= int(cast(int, facts["innerWidth"])) + 1,
           f"{label}: the page overflows horizontally: {facts}")
 
 
-def walk(page: Page, label: str, shots: Path | None) -> None:
+def walk(page: Page, label: str, shots: Path | None, touch: bool) -> None:
     page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         f"() => document.querySelectorAll('#documents-list .doc-card').length === {DOCS}",
@@ -199,7 +225,7 @@ def walk(page: Page, label: str, shots: Path | None) -> None:
         fetch_doc(page, name)
     for name in STARRED:
         ensure_star(page, name)
-    check_toolbar(page, label)
+    check_toolbar(page, label, touch)
     if shots is not None:
         page.screenshot(path=str(shots / "documents-toolbar.png"))
 
@@ -316,7 +342,7 @@ def main() -> int:
                         f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
                     label = f"{scheme} {folder_name}"
                     page.goto(base + "/?v=docs", wait_until="load")
-                    walk(page, label, shots)
+                    walk(page, label, shots, touch)
                     if touch:
                         # The audio toggle the phone list bar gave up (`#2001`):
                         # one tap on a document, and it stands in the reader's

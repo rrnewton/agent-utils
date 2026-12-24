@@ -1270,6 +1270,7 @@ const shellNavigation = createPageNavigation({
   holdChannelPlace: () => holdChannelPlace(),
   placePostCard: () => voiceTranscript().placePostCard(),
   syncDocumentsSelector: () => documentsSelector.sync(),
+  syncDocumentsChannelPicker: (view) => documentsView.syncChannelPicker(view),
   syncDiscussView: () => discussView.sync(),
   forgetJumpNewest: (name) => { jumpNewestWanted[name] = false; },
   dismissStatus: () => dismissStatus(),
@@ -1334,7 +1335,7 @@ const shellNavigation = createPageNavigation({
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
   inAppLinksOn: () => inAppLinks.current(),
   openDocument: (key) => {
-    chooseMajorView("docs");
+    chooseMajorView("docs", true);
     void documentsView.show(key);
   },
   channelLabel: (channel) => channelLabel(channel),
@@ -1570,6 +1571,10 @@ const documentsView = createDocumentsView({
   // Per-document starred/hidden state (`#1265 documents-star-hide`): kept in
   // device storage under a synced key, so the settings sync mirrors it.
   storage: () => deviceStorageOnUse(),
+  // `#3417 docs-channel-filter`: a switch from the channel stays in it,
+  // and the bar's one selector carries the scope over Documents.
+  selectedChannelId: () => String(selectedChannelId() ?? ""),
+  allChannels: ALL_CHANNELS,
   closeActionMenu: () => setActionMenuOpen(false),
   readDocument: (doc, from) => readAloudOwner().readDocument(doc, from),
   internalLinkHosts: () => serverFacts.internalLinkHosts(),
@@ -1748,7 +1753,7 @@ const glossaryView = createGlossaryView({
   // `#2233`: into the Documents view first, as a document link in a message goes (the popover's
   // document source loaded the reader but left the channel on screen).
   openDocument: (key) => {
-    chooseMajorView("docs");
+    chooseMajorView("docs", true);
     void documentsView.show(key);
   },
   tokenKnown: () => serverFacts.tokenScope() !== null,
@@ -1781,7 +1786,7 @@ const documentsSelector = createViewSelector({
   readEnteredChannel: (restored) => readEnteredChannel(restored),
   restored: () => viewScroll.restored(),
   stopDiscordPolling: () => stopDiscordPolling(),
-  showDocuments: (key) => documentsView.show(key),
+  showDocuments: (key, from) => documentsView.show(key, from),
   openTranscripts: () => openTranscripts(),
   closeTranscripts: (reply) => closeTranscripts(reply),
   // `#2865`: a read-scope page never learns a shell exists, and neither does one whose
@@ -1969,6 +1974,7 @@ const directoryView = createChannelDirectoryView({
   saveCacheChannels: () => messageCache.saveCacheChannels(),
   learnProviderAccounts: (providers) => whoIsWho.learnProviderAccounts(providers),
   boxes: () => channelSettings,
+  pickerFilled: () => documentsView.syncChannelPicker(screens.view()),
 });
 const { NO_CHANNEL_TO_READ, UNDESCRIBED_SERVICE, channelName, chatServiceName, learnProviders, providerOfChannel, serviceLabel, channelGroups, channelsGrouped, channelsInPickerOrder, applyChannelProvider, pickerName, knownChannel, storedActiveChannel, rememberActiveChannel, fillChannelSelect, adoptChannelList } = directoryView;
 /**
@@ -4365,6 +4371,10 @@ const keyboard = createKeyboardComposition({
   channelsInPickerOrder: () => channelsInPickerOrder(),
   chooseChannel: (id) => chooseChannel(id),
   changeSelectedChannel: () => changeSelectedChannel(),
+  documentsChannelScope: () => documentsView.channelScope(),
+  documentsReading: () => documentsView.reading(),
+  chooseDocumentsChannel: (value) => documentsView.chooseChannelScope(value),
+  allChannels: ALL_CHANNELS,
   showScreen: (name) => showScreen(name),
   showHelp: (entry) => showHelp(entry),
   openMenus: () => openMenus(),
@@ -11489,8 +11499,15 @@ for (const kind of ["resize", "scroll"]) window.visualViewport?.addEventListener
 // here, at mount, as they were.
 application.track(mountChannelBoxListeners({
   lookup: (id) => el(id),
-  selectChannel: () => selectionOwner().selectChannel(el("discord-channel").value),
-  changeSelectedChannel: guardQuietly(changeSelectedChannel),
+  // One selector, two meanings (`#3417`): over Documents a choice scopes
+  // the list and moves nothing else; anywhere else it's the channel
+  // being read, selection first as it always was.
+  selectChannel: () => screens.view() === "docs"
+    ? documentsView.chooseChannelScope(el("discord-channel").value)
+    : selectionOwner().selectChannel(el("discord-channel").value),
+  changeSelectedChannel: () => screens.view() === "docs"
+    ? undefined
+    : guardQuietly(changeSelectedChannel)(),
   channelPicked: () => channelPicked(),
   chooseSettingsService: () => channelSettings.chooseSettingsService(el("settings-service").value),
   changeSettingsChannel: () => {

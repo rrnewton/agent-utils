@@ -31,6 +31,8 @@ export interface DocumentsSearchDependencies {
   onOpen(key: string, terms: readonly string[]): unknown;
   /** Narrow the list locally to `query` (the default mode, `#1767`); no server call. */
   onFilter?(query: string): unknown;
+  /** The list's channel scope (`#3417`): full text searches that channel alone, or every channel where null. */
+  channelFilter?(): string | null;
   onStatus?(text: string): unknown;
 }
 
@@ -38,6 +40,8 @@ export interface DocumentsSearchDependencies {
 export interface DocumentsSearch {
   /** Run a search for `query` now (the bar's Search and Enter). */
   search(query: string): Promise<void>;
+  /** The channel scope changed (`#3417`): hits found under the old one go, and words standing in full-text mode search the new one. */
+  scopeChanged(): void;
   unmount(): void;
 }
 
@@ -110,8 +114,10 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
     if (text.trim() === "") return;
     const mine = ++ticket;
     try {
+      const channel = deps.channelFilter?.() ?? null;
+      const scope = channel === null ? "" : `&channel=${encodeURIComponent(channel)}`;
       const answer = await deps.api(
-        `/api/v1/documents/search?q=${encodeURIComponent(text)}&limit=20`,
+        `/api/v1/documents/search?q=${encodeURIComponent(text)}&limit=20${scope}`,
       );
       if (mine !== ticket) return;
       const { hits, searched, terms } = asHits(answer);
@@ -202,6 +208,14 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
   wire();
   return {
     search,
+    scopeChanged(): void {
+      // A search still in flight is the old scope's, as its hits are.
+      ticket += 1;
+      clearServerResults();
+      if (!fullTextOn()) return;
+      const words = (el("docs-search-field") as HTMLInputElement | null)?.value ?? "";
+      if (words.trim() !== "") void search(words);
+    },
     unmount(): void {
       wired = false;
       listening.unmount();

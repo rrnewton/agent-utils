@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.0 — 2026-12-23
+
+Documents now has the bar's channel selector, in the same place it stands in Channel, with an All choice at its head. The first visit shows All, which is the global list Documents always showed; after that, switching from a channel stays in that channel, and a choice in Documents moves neither the channel you're reading nor the voice call. A channel's list orders and counts its documents by that channel's own mentions, paging and full-text search stay inside it, and the type chips, Downloaded and Starred compose with it as before. On a phone Fetch moves to the right end of the filter row above the bar, since the row itself has no room for both it and the selector; nothing moves on a desktop.
+
 ## 0.19.6 — 2026-12-23
 
 Autoplay comes back out of a thread it opened. It hears the thread's unread replies as one unit, whichever way the sweep outside it runs, then returns to the root or card it left from and carries on the same way, so threads and plain messages beyond the first one aren't left behind a status line saying nothing is unread. The banner after a thread counts the list behind it, Back at a thread's first reply reaches the older unread outside it, and a thread that arrives already read — or holding only your own replies, which go read — doesn't strand the sweep inside it. (#3416 reverse-autoplay-unread)

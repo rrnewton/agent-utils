@@ -2638,3 +2638,156 @@ async fn a_panicking_flight_completes_its_slot_instead_of_hanging() {
         );
     }
 }
+
+/// `#3417 docs-channel-filter`: a channel scope answers that channel's
+/// documents with that channel's mentions, times and order — a document
+/// linked recently elsewhere doesn't sort as this channel's newest — and
+/// full-text search takes the same scope, while no scope stays global.
+#[tokio::test]
+async fn a_channel_scope_orders_counts_and_searches_by_its_own_mentions() {
+    let (mut state, _discord, _elevenlabs) = testing::state_parts();
+    let github = Arc::new(FakeGithub::default());
+    let index = Arc::new(Index::new(Vec::new()));
+    let doc = |name: &str| format!("https://github.com/octo/widgets/blob/main/docs/{name}.md");
+    // Shared is old in lead and newest in build; each channel also holds
+    // one document of its own, mentioned between the shared pair.
+    for (channel, id, at, name) in [
+        ("lead", "m1", 1_000, "shared"),
+        ("build", "m2", 2_000, "buildonly"),
+        ("lead", "m3", 3_000, "leadonly"),
+        ("build", "m4", 9_000, "shared"),
+        ("build", "m5", 9_500, "shared"),
+    ] {
+        index.apply_message(channel, id, Some(at), "agent", None, &doc(name));
+    }
+    for name in ["shared", "buildonly", "leadonly"] {
+        github.put(
+            &format!("github:octo/widgets@main:docs/{name}.md"),
+            &format!("# {name}\n\nquokkaword in {name}\n"),
+            "v1",
+        );
+    }
+    state.documents = Arc::new(Service::new(index, github, 100, 1 << 20));
+    let app = router(state);
+    for name in ["shared", "buildonly", "leadonly"] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v1/documents/fetch",
+            Some(WRITE_TOKEN),
+            Some(serde_json::json!({
+                "wait": true,
+                "key": format!("github:octo/widgets@main:docs/{name}.md"),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let keys = |body: &Value| {
+        body["documents"]
+            .as_array()
+            .expect("documents")
+            .iter()
+            .map(|row| {
+                row["key"]
+                    .as_str()
+                    .expect("key")
+                    .rsplit('/')
+                    .next()
+                    .expect("file")
+                    .to_owned()
+            })
+            .collect::<Vec<String>>()
+    };
+
+    let (_, body) = call(
+        &app,
+        "GET",
+        "/api/v1/documents?limit=100&channel=lead",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(keys(&body), ["shared.md", "leadonly.md"], "{body}");
+    assert_eq!(body["total"], 2, "the total is the channel's: {body}");
+    let shared = &body["documents"][0];
+    assert_eq!(
+        shared["mention_count"], 1,
+        "build's mentions counted in lead: {body}"
+    );
+    assert_eq!(shared["last_mentioned_ms"], 1_000, "{body}");
+    assert_eq!(
+        shared["mentions"].as_array().map(Vec::len),
+        Some(1),
+        "{body}"
+    );
+    assert_eq!(shared["mentions"][0]["channel_id"], "lead");
+
+    let (_, body) = call(
+        &app,
+        "GET",
+        "/api/v1/documents?limit=100&channel=build",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(keys(&body), ["buildonly.md", "shared.md"], "{body}");
+    assert_eq!(body["documents"][1]["mention_count"], 2, "{body}");
+    assert_eq!(body["documents"][1]["last_mentioned_ms"], 9_500, "{body}");
+    // Paging uses the scoped time too: nothing in lead is newer than its
+    // own newest, where the global time would have paged shared in again.
+    let (_, body) = call(
+        &app,
+        "GET",
+        "/api/v1/documents?limit=100&channel=lead&before_ms=3000",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(keys(&body), ["shared.md"], "{body}");
+    // No scope is the global list the page's All reads.
+    let (_, body) = call(
+        &app,
+        "GET",
+        "/api/v1/documents?limit=100",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        keys(&body),
+        ["buildonly.md", "leadonly.md", "shared.md"],
+        "{body}"
+    );
+
+    let (_, body) = call(
+        &app,
+        "GET",
+        "/api/v1/documents/search?q=quokkaword&channel=lead",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        body["searched"], 2,
+        "the searched count is the channel's: {body}"
+    );
+    let hits: Vec<&str> = body["hits"]
+        .as_array()
+        .expect("hits")
+        .iter()
+        .filter_map(|hit| hit["key"].as_str())
+        .collect();
+    assert!(hits.iter().all(|key| !key.contains("buildonly")), "{body}");
+    assert_eq!(hits.len(), 2, "{body}");
+    // The glossary's unscoped search still sees every channel.
+    let (_, body) = call(
+        &app,
+        "GET",
+        "/api/v1/documents/search?q=quokkaword",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(body["searched"], 3, "{body}");
+}

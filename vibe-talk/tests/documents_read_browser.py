@@ -875,15 +875,12 @@ def screenshot_matrix(browser: Browser, base: str, out: Path) -> None:
     def open_channel(page: Page) -> None:
         page.goto(base + "/", wait_until="load")
         page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
-        for _ in range(3):
-            if not page.locator("#discord-channel").is_hidden():
-                break
-            browser_waits.cycle_view(page)
-            try:
-                page.wait_for_selector("#discord-channel", state="visible", timeout=5_000)
-                break
-            except Exception:
-                continue
+        # The pane, not the channel selector: Documents carries that same
+        # selector since `#3417`, so its standing there proves nothing about
+        # which view this load landed on.
+        if page.locator("#pane-discord").is_hidden():
+            browser_waits.choose_mode(page, "discord")
+        page.wait_for_selector("#pane-discord", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
         page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
 
     def press(page: Page, element_id: str) -> None:

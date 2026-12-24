@@ -40,8 +40,8 @@ export interface ViewSelectorDependencies {
   restored(): boolean;
   /** Stop the channel poll on leaving it (`stopDiscordPolling`). */
   stopDiscordPolling(): void;
-  /** Show the Documents view, opening `key` where one is named (`documentsView.show`). */
-  showDocuments(key?: string): Promise<void>;
+  /** Show the Documents view, opening `key` where one is named; `from` is the mode left (`#3417`). */
+  showDocuments(key?: string, from?: string): Promise<void>;
   /** Open the Transcripts view over the channel pane (`openTranscripts`). Unwired, it isn't offered work. */
   openTranscripts?(): void;
   /**
@@ -88,8 +88,13 @@ export interface ViewSelector {
   mount(): void;
   /** Take down every listener the selector added. */
   unmount(): void;
-  /** Show mode `view`, with each mode's entry work. */
-  chooseMajorView(view: ModeName): void;
+  /**
+   * Show mode `view`, with each mode's entry work. `openingDocument`
+   * says a document link is bringing the reader here (`#3417`): that
+   * isn't a switch to the list, so Documents keeps the scope it had
+   * rather than adopting the channel the link stood in.
+   */
+  chooseMajorView(view: ModeName, openingDocument?: boolean): void;
   /** One `?name=value` of the address, decoded; null when absent. */
   documentsQueryValue(name: string): string | null;
   /** The document key `?v=docs&d=KEY` names, or undefined for the list. */
@@ -365,7 +370,8 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
   }
 
   /** Show mode `view`, with each mode's entry work. */
-  function chooseMajorView(view: ModeName): void {
+  function chooseMajorView(view: ModeName, openingDocument = false): void {
+    const leaving = openingDocument ? undefined : deps.current();
     deps.settleUiState();
     if (view === "transcripts") {
       // Its view stands in the channel pane (`#1608`), so the pane comes up first, with the
@@ -398,7 +404,7 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
     if (view === "discord") deps.readEnteredChannel(deps.restored());
     else {
       deps.stopDiscordPolling();
-      if (view === "docs") void deps.showDocuments(documentsDeepLinkKey());
+      if (view === "docs") void deps.showDocuments(documentsDeepLinkKey(), leaving);
     }
     sync();
   }

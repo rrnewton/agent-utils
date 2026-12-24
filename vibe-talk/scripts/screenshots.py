@@ -12740,6 +12740,17 @@ SCENES: tuple[Scene, ...] = (
                 "document.getElementById('docs-starred-toggle').getAttribute('aria-pressed') === 'true' "
                 "&& document.getElementById('docs-starred-toggle').textContent === '★'",
             ),
+            (
+                # `#3417`: the scope an earlier scene left decides the value, so
+                # this holds only the one selector, its pack place, and All's head.
+                "the one channel selector stands in the bar pack with All at its head",
+                "(() => { const s = document.getElementById('discord-channel'); "
+                "return window.__visible('discord-channel') "
+                "&& document.querySelectorAll('#discord-channel').length === 1 "
+                "&& s.parentElement.id === 'bar-pack' "
+                "&& s.options.length > 0 && s.options[0].value === '*' "
+                "&& s.options[0].textContent === 'All'; })()",
+            ),
             ("no error banner is up", "!window.__visible('error-wrap')"),
         ),
     ),

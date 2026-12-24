@@ -4857,14 +4857,16 @@ async fn glossary_lookup_answer(
     let hits = retrieval.hits;
     let docs_started = std::time::Instant::now();
     let doc_query = crate::search_query::parse(&selected);
-    let mut doc_search = state.documents.search_documents(&doc_query, 5);
+    // The glossary's evidence is every channel's (`#3417` scopes only the Documents view).
+    let mut doc_search = state.documents.search_documents(&doc_query, 5, None);
     // `#3364`: trimmed, or a selection starting or ending with a hyphen would
     // manufacture edge spaces and constrain the document lookup by accident.
     let space_form = selected.replace('-', " ").trim().to_owned();
     if space_form != selected {
-        let extra = state
-            .documents
-            .search_documents(&crate::search_query::parse(&space_form), 5);
+        let extra =
+            state
+                .documents
+                .search_documents(&crate::search_query::parse(&space_form), 5, None);
         for hit in extra.hits {
             if doc_search.hits.len() < 5 && !doc_search.hits.iter().any(|held| held.key == hit.key)
             {
@@ -12360,6 +12362,24 @@ pub struct DocumentRow {
 }
 
 fn document_row(state: &AppState, entry: &crate::documents::Entry) -> DocumentRow {
+    document_row_scoped(state, entry, None)
+}
+
+/// One row under a channel scope (`#3417 docs-channel-filter`): its
+/// mentions, their count and their times are that channel's alone, so a
+/// document linked recently somewhere else doesn't sort as this channel's
+/// newest, and React in this view answers a mention here.
+fn document_row_scoped(
+    state: &AppState,
+    entry: &crate::documents::Entry,
+    channel: Option<&str>,
+) -> DocumentRow {
+    let mentions: Vec<crate::documents::Mention> = entry
+        .mentions
+        .iter()
+        .filter(|mention| channel.is_none_or(|channel| mention.channel_id == channel))
+        .cloned()
+        .collect();
     let cached = state.documents.cached(&entry.key);
     let fetch_state = state.documents.fetch_state(&entry.key);
     DocumentRow {
@@ -12378,10 +12398,10 @@ fn document_row(state: &AppState, entry: &crate::documents::Entry) -> DocumentRo
         version: cached.as_ref().map(|c| c.version.clone()),
         fetched_ms: cached.as_ref().map(|c| c.fetched_ms),
         moved_to: cached.as_ref().and_then(|c| c.moved_to.clone()),
-        mention_count: entry.mentions.len(),
-        first_mentioned_ms: entry.first_mentioned_ms(),
-        last_mentioned_ms: entry.last_mentioned_ms(),
-        mentions: entry.mentions.clone(),
+        mention_count: mentions.len(),
+        first_mentioned_ms: mentions.iter().filter_map(|m| m.posted_ms).min(),
+        last_mentioned_ms: mentions.iter().filter_map(|m| m.posted_ms).max(),
+        mentions,
         fetching: fetch_state.fetching,
         fetch_error: fetch_state
             .fetch_error
@@ -12428,18 +12448,36 @@ pub async fn list_documents(
         })
     } else {
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
+        let channel = query.channel.as_deref();
+        // When this scope last linked an entry (`#3417`): the channel's own
+        // mention time orders the list and pages it, as the global one does
+        // for every channel.
+        let scoped_last = |entry: &crate::documents::Entry| {
+            entry
+                .mentions
+                .iter()
+                .filter(|mention| channel.is_none_or(|channel| mention.channel_id == channel))
+                .filter_map(|mention| mention.posted_ms)
+                .max()
+        };
         let mut entries = state.documents.index.list();
-        if let Some(channel) = &query.channel {
-            entries.retain(|e| e.mentions.iter().any(|m| &m.channel_id == channel));
+        if let Some(channel) = channel {
+            entries.retain(|e| e.mentions.iter().any(|m| m.channel_id == channel));
+            entries.sort_by(|a, b| {
+                scoped_last(a)
+                    .unwrap_or(i64::MIN)
+                    .cmp(&scoped_last(b).unwrap_or(i64::MIN))
+                    .then_with(|| a.key.cmp(&b.key))
+            });
         }
         if let Some(before) = query.before_ms {
-            entries.retain(|e| e.last_mentioned_ms().is_some_and(|ms| ms < before));
+            entries.retain(|e| scoped_last(e).is_some_and(|ms| ms < before));
         }
         let total = entries.len();
         let start = total.saturating_sub(limit);
         let documents: Vec<DocumentRow> = entries[start..]
             .iter()
-            .map(|e| document_row(&state, e))
+            .map(|e| document_row_scoped(&state, e, channel))
             .collect();
         serde_json::json!({
             "documents": documents,
@@ -12480,6 +12518,8 @@ pub struct DocumentSearchQuery {
     pub q: Option<String>,
     /// At most this many hits (default 20, at most 50).
     pub limit: Option<usize>,
+    /// Only documents mentioned in this channel (`#3417 docs-channel-filter`).
+    pub channel: Option<String>,
 }
 
 /// `GET /api/v1/documents/search?q=...` — search the FETCHED documents only
@@ -12500,9 +12540,11 @@ pub async fn search_documents(
     if parsed.is_empty() {
         return Err(ApiError::bad_request("give a search query"));
     }
-    let found = state
-        .documents
-        .search_documents(&parsed, query.limit.unwrap_or(20));
+    let found = state.documents.search_documents(
+        &parsed,
+        query.limit.unwrap_or(20),
+        query.channel.as_deref(),
+    );
     Ok(Json(serde_json::json!({
         "hits": found.hits.iter().map(|hit| serde_json::json!({
             "key": hit.key,

@@ -1263,6 +1263,14 @@ class FakeElement {
     this.listeners.set(type, existing);
   }
 
+  // `#3417`: a list redraw unmounts the cards it replaces, as a browser
+  // allows; without this the second Documents render threw and the old
+  // cards stood, which no earlier page test happened to redraw.
+  removeEventListener(type, fn) {
+    const existing = this.listeners.get(type) || [];
+    this.listeners.set(type, existing.filter((one) => one !== fn));
+  }
+
   /**
    * Fire the listeners the page really registered for `type`.
    *
@@ -3939,23 +3947,57 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       if (String(path).startsWith("/api/v1/documents") && !String(path).endsWith("/speech/prepare")) {
         // `#1040 documents-voice-agent`. The Documents list and one document, from
         // `page.documents`; fetch POSTs just mark the named document fetched.
-        const rows = page.documents.map((doc) => ({
-          key: doc.key,
-          kind: "paste",
-          url: doc.url ?? "https://paste.example/demo",
-          file_name: "demo.md",
-          title: doc.title,
-          fetched: doc.fetched ?? true,
-          version: "v1",
-          fetched_ms: 1,
-          moved_to: null,
-          mention_count: 1,
-          first_mentioned_ms: null,
-          last_mentioned_ms: null,
-          mentions: doc.mentions ?? [],
-        }));
+        // `#3417 docs-channel-filter`: a channel scope answers that
+        // channel's documents with that channel's mentions and times, as
+        // the server does, and full-text search takes the same scope.
+        const query = new URL(String(path), "http://fixture.test").searchParams;
+        const scope = query.get("channel");
+        // A document the index holds was mentioned somewhere, so one a
+        // test didn't place stands in the first channel rather than in
+        // none — where a channel scope would quite rightly lose it.
+        const mentionsOf = (doc) => doc.mentions ??
+          [{ channel_id: String(page.channels[0]?.id ?? CHANNEL.id), message_id: "1", posted_ms: 1 }];
+        const scoped = (doc) => mentionsOf(doc).filter((m) => scope === null || m.channel_id === scope);
+        const rowOf = (doc) => {
+          const mentions = scoped(doc);
+          const times = mentions.map((m) => m.posted_ms).filter((ms) => typeof ms === "number");
+          return {
+            key: doc.key,
+            kind: doc.kind ?? "paste",
+            url: doc.url ?? "https://paste.example/demo",
+            file_name: "demo.md",
+            title: doc.title,
+            fetched: doc.fetched ?? true,
+            version: "v1",
+            fetched_ms: 1,
+            moved_to: null,
+            mention_count: mentions.length || 1,
+            first_mentioned_ms: times.length ? Math.min(...times) : null,
+            last_mentioned_ms: times.length ? Math.max(...times) : null,
+            mentions,
+          };
+        };
+        if (String(path).startsWith("/api/v1/documents/search?")) {
+          const words = (query.get("q") ?? "").toLowerCase();
+          const held = page.documents.filter((doc) => (doc.fetched ?? true) &&
+            (scope === null || scoped(doc).length > 0));
+          const hits = held
+            .filter((doc) => String(doc.content ?? "").toLowerCase().includes(words))
+            .map((doc) => ({ key: doc.key, title: doc.title, kind: doc.kind ?? "paste",
+              url: doc.url ?? "https://paste.example/demo", fetched_ms: 1, score: 1,
+              snippet: String(doc.content ?? "").slice(0, 80) }));
+          return json(200, { hits, searched: held.length });
+        }
         if (String(path).startsWith("/api/v1/documents?")) {
-          return json(200, { documents: rows, total: rows.length, revision: 1 });
+          let rows = page.documents
+            .filter((doc) => scope === null || scoped(doc).length > 0)
+            .map(rowOf)
+            .sort((a, b) => (a.last_mentioned_ms ?? -Infinity) - (b.last_mentioned_ms ?? -Infinity) ||
+              String(a.key).localeCompare(String(b.key)));
+          const before = query.get("before_ms");
+          if (before !== null) rows = rows.filter((row) => row.last_mentioned_ms !== null && row.last_mentioned_ms < Number(before));
+          const limit = Number(query.get("limit") ?? 100);
+          return json(200, { documents: rows.slice(-limit), total: rows.length, revision: 1 });
         }
         const one = /^\/api\/v1\/documents\/([^/?]+)$/.exec(String(path));
         if (one && ((options && options.method) || "GET") === "GET") {
