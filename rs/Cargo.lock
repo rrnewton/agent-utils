@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "gh-paced"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "build-stamp",
  "libc",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "pr-landing-planner"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "build-stamp",
  "regex",

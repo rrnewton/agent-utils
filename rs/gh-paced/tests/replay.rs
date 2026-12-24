@@ -697,6 +697,73 @@ fn pushback_sets_a_cooldown_that_blocks_the_next_calls() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A gh that exits 1 after its pushback, with a signal arriving
+/// while its output was still being delivered.
+struct LateSignalGh<'a>(FakeGh<'a>);
+
+impl Runner for LateSignalGh<'_> {
+    fn run(&self, inv: Invocation<'_>, scanner: &mut Scanner) -> Result<Ran, RunError> {
+        let mut ran = self.0.run(inv, scanner)?;
+        ran.exit = Exit::Code(1);
+        ran.late_signal = Some(15);
+        Ok(ran)
+    }
+
+    fn capture(&self, inv: Invocation<'_>, timeout: f64) -> Result<Captured, String> {
+        self.0.capture(inv, timeout)
+    }
+}
+
+/// The late signal's warning and the pushback banner behind it say
+/// what happened, pause included, and the audit's pushback record
+/// carries the scanner's own cooldown.
+///
+/// This suite is where that wording can be pinned, because nothing
+/// here is flushed. In a real process a late signal gives gh-paced's
+/// own stderr two seconds from when the runner returns, with the
+/// bookkeeping standing in between, so a descheduled main thread
+/// drops the words whole while the signal and the cooldown are both
+/// correct. The cli tests therefore assert the signal, this audit
+/// record and the state, and a consuming half without a late signal
+/// still sees the banner in place.
+#[test]
+fn a_late_signal_names_the_dropped_output_and_the_pause() {
+    let dir = scratch("late-signal-words");
+    let clock = FakeClock::new(T0);
+    let fake = LateSignalGh(FakeGh::new(&clock));
+    *fake.0.stderr.lock().unwrap() = b"HTTP 429: Too Many Requests\nRetry-After: 172800\n".to_vec();
+    let (outcome, messages, _) = gh_on(&clock, &fake, &dir, &Config::default(), &get_args(0));
+    assert_eq!(outcome, Outcome::Signal(15), "{messages:?}");
+    let text = messages.join("\n");
+    assert!(
+        text.contains(
+            "GH-PACED WARNING [replay] gh exited 1; signal 15 arrived while its output was \
+             still being delivered, so the rest of that output was dropped"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("GH-PACED PUSHBACK [replay] GitHub refused or throttled"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "every paced gh call for this account on this host is paused for 172800 s, until "
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("an existing longer cooldown stays"),
+        "{text}"
+    );
+    let audit = std::fs::read_to_string(dir.join("replay.audit.jsonl")).unwrap();
+    assert!(
+        audit.contains(r#""event":"pushback""#) && audit.contains("; cooldown 172800 s"),
+        "{audit}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn retry_after_longer_than_the_default_is_honoured() {
     let dir = scratch("retry-after");

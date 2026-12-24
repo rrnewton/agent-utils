@@ -183,12 +183,16 @@ an executable literally named `--help` received the `pr list`, and
 Neither edition's table pins the version number itself. The string flags include `--priority-label-pattern` and the table carries
 `status --format` beside graph, plan and clusters, each in both spellings;
 those rows were missing for one round although both parsers already followed
-the rule exactly. The planner's Python suite runs in the validation graph now,
-as `python.planner.test`. The edition stays archived,
-but both editions carry the same identity and parser behaviour, and the farm
-used to build, type-check and package the Python planner while running none
-of its 157 tests, so a green farm wouldn't have noticed if Python's parser
-moved. Splitting that value isn't the same in the two editions, and the parser
+the rule exactly. The planner's Python suite runs in the validation graph now, as
+`python.planner.test`. The edition stays archived, but both editions carry the
+same identity and parser behaviour, and the farm used to build, type-check and
+package the Python planner while running none of its 157 tests, so a green farm
+wouldn't have noticed if Python's parser moved. A gate that selects the planner
+runs those 157, and a path-selected gate that doesn't select it won't, which is
+the right design rather than a gap; the graph contract names the step, its
+command and the paths that select it, both editions' sources and parser tables
+included, because deleting the step used to leave the contract green. Splitting
+`--net-wrapper`'s value isn't the same in the two editions, and the parser
 table doesn't cover it: this edition's `shlex` keeps the `#` words and refuses a
 trailing escape, where the other edition's `shell_words` treats `#` as a comment
 and keeps a trailing backslash behind a word, and a carriage return separates

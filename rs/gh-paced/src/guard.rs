@@ -2968,21 +2968,84 @@ const MAX_JSON_STRING_DEPTH: usize = 16;
 /// reads them.
 ///
 /// Unmarked bytes keep their pattern, and its limit stays stated.
-/// At least half the units have to carry it — a nonzero byte where
-/// the character belongs and zeroes elsewhere — so ordinary
-/// binary with a stray zero near the front doesn't become text.
-/// No unit gets a vote of its own beyond that count, the first
-/// included: a zero-width space, a CJK word or an emoji in front
-/// of a wide payload shouldn't hide the units behind it, and the
-/// route a payload took shouldn't decide whether anyone saw it.
-/// What the count leaves is the honest limit. Bytes whose units
-/// mostly don't fit — a mostly CJK document, sparse binary —
-/// aren't read as wide text, and a non-ASCII prefix is still a
-/// prefix, so two CJK characters in front of `[1e999]` are words
-/// in front of a container where two zero-width spaces are
-/// spacing. Spacing units decode as spacing in either spelling,
-/// by the identity readers' own list.
+/// At least half the units have to fit it — a nonzero byte where
+/// the character belongs and zeroes elsewhere, or spacing in the
+/// endianness that position names, a surrogate pair counting for
+/// both its units — so ordinary binary with a stray zero near the
+/// front doesn't become text. Spacing fits because spacing is text
+/// however much of it stands in front of a payload: counting only
+/// the ASCII pattern left eight zero-width spaces in UTF-16 past
+/// the half-units line as an issue body, while the api routes
+/// trimmed their bytes as controls and saw the same container, and
+/// the route shouldn't decide whether anyone saw it. No unit gets
+/// a vote of its own beyond that count, the first included, so a
+/// CJK word or an emoji in front of a wide payload shouldn't hide
+/// the units behind it either. What the count leaves is the honest
+/// limit. Bytes whose units mostly don't fit — a mostly CJK
+/// document, sparse binary, zero units included — aren't read as
+/// wide text, and a non-ASCII prefix is still a prefix, so two CJK
+/// characters in front of `[1e999]` are words in front of a
+/// container where two zero-width spaces are spacing. Spacing
+/// decodes as spacing in either spelling, by the identity readers'
+/// own list, astral spacing through its surrogate pair included.
 fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
+    // One decoding for marked and unmarked bytes, with how many
+    // units fitted beside it. A surrogate pair is judged as the
+    // scalar it spells and leaves a byte per unit; spacing fits
+    // where an endianness names it, and a zero unit doesn't,
+    // however spacing a control is between words.
+    fn decoded(
+        chunks: &[&[u8]],
+        width: usize,
+        little: Option<bool>,
+        ascii: impl Fn(&[u8]) -> Option<u8>,
+    ) -> (Vec<u8>, usize) {
+        let mut out = Vec::with_capacity(chunks.len());
+        let mut fitted = 0;
+        let mut at = 0;
+        while at < chunks.len() {
+            let chunk = chunks[at];
+            if width == 2 && chunk.len() == 2 {
+                if let Some(scalar) = little.and_then(|little| {
+                    chunks
+                        .get(at + 1)
+                        .filter(|next| next.len() == 2)
+                        .and_then(|next| {
+                            crate::identity::surrogate_pair(
+                                crate::identity::wide_unit(chunk, 2, little),
+                                crate::identity::wide_unit(next, 2, little),
+                            )
+                        })
+                }) {
+                    let spacing = crate::identity::spacing_scalar(scalar);
+                    if spacing {
+                        fitted += 2;
+                    }
+                    let byte = if spacing { b' ' } else { b'?' };
+                    out.extend([byte, byte]);
+                    at += 2;
+                    continue;
+                }
+            }
+            if let Some(byte) = ascii(chunk) {
+                fitted += 1;
+                out.push(byte);
+            } else if let Some(scalar) = little
+                .filter(|_| chunk.len() == width)
+                .map(|little| crate::identity::wide_unit(chunk, width, little))
+                .filter(|scalar| crate::identity::spacing_scalar(*scalar))
+            {
+                if scalar != 0 {
+                    fitted += 1;
+                }
+                out.push(b' ');
+            } else {
+                out.push(b'?');
+            }
+            at += 1;
+        }
+        (out, fitted)
+    }
     for (mark, width, little) in [
         (&[0xff, 0xfe, 0, 0][..], 4usize, true),
         (&[0, 0, 0xfe, 0xff], 4, false),
@@ -2992,24 +3055,15 @@ fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
         let Some(rest) = bytes.strip_prefix(mark) else {
             continue;
         };
+        let chunks: Vec<&[u8]> = rest.chunks(width).collect();
         return Some(
-            rest.chunks(width)
-                .map(|unit| {
-                    if unit.len() < width {
-                        return b'?';
-                    }
-                    let mut scalar = 0u32;
-                    for (i, b) in unit.iter().enumerate() {
-                        let shift = if little { i } else { width - 1 - i } * 8;
-                        scalar |= u32::from(*b) << shift;
-                    }
-                    match scalar {
-                        1..=0x7f => scalar as u8,
-                        _ if crate::identity::spacing_scalar(scalar) => b' ',
-                        _ => b'?',
-                    }
-                })
-                .collect(),
+            decoded(&chunks, width, Some(little), |chunk| {
+                (chunk.len() == width)
+                    .then(|| crate::identity::wide_unit(chunk, width, little))
+                    .filter(|scalar| (1..=0x7f).contains(scalar))
+                    .map(|scalar| scalar as u8)
+            })
+            .0,
         );
     }
     // Four first: UTF-32 also fits a two-byte reading with a
@@ -3030,37 +3084,24 @@ fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
                 .then(|| chunk[at])
             };
             let chunks: Vec<&[u8]> = bytes.chunks(width).collect();
-            let fitted = chunks.iter().filter(|chunk| unit(chunk).is_some()).count();
+            // A unit off the ASCII pattern still says what it is
+            // where the width and the zero position name an
+            // endianness, so spacing in front of a payload doesn't
+            // become a word that shelters it. The middle positions
+            // of a four-byte reading name none, and keep the ASCII
+            // pattern alone.
+            let little = if at == 0 {
+                Some(true)
+            } else if at == width - 1 {
+                Some(false)
+            } else {
+                None
+            };
+            let (text, fitted) = decoded(&chunks, width, little, unit);
             if fitted * 2 < chunks.len() {
                 continue;
             }
-            return Some(
-                chunks
-                    .iter()
-                    .map(|chunk| {
-                        unit(chunk).unwrap_or_else(|| {
-                            // A unit off the pattern still says
-                            // what it is where the width and the
-                            // zero position name an endianness, so
-                            // spacing in front of a payload doesn't
-                            // become a word that shelters it.
-                            if chunk.len() < width || !(at == 0 || at == width - 1) {
-                                return b'?';
-                            }
-                            let mut scalar = 0u32;
-                            for (i, b) in chunk.iter().enumerate() {
-                                let shift = if at == 0 { i } else { width - 1 - i } * 8;
-                                scalar |= u32::from(*b) << shift;
-                            }
-                            if crate::identity::spacing_scalar(scalar) {
-                                b' '
-                            } else {
-                                b'?'
-                            }
-                        })
-                    })
-                    .collect(),
-            );
+            return Some(text);
         }
     }
     None
@@ -6012,12 +6053,31 @@ mod tests {
                         "\u{2028}[1e999]".into(),
                         "\u{200c}[1e999]".into(),
                         format!("🔑🔑{esc}"),
+                        // Astral spacing through its surrogate
+                        // pair, and spacing in any quantity: eight
+                        // zero-width spaces used to push an unmarked
+                        // body past the half-units line while the
+                        // api routes saw the same container.
+                        "\u{13430}[1e999]".into(),
+                        "\u{e0020}[1e999]".into(),
+                        "\u{e0100}[1e999]".into(),
+                        "\u{1d173}[1e999]".into(),
+                        "\u{1bca0}[1e999]".into(),
+                        "\u{110bd}[1e999]".into(),
+                        "\u{13441}[1e999]".into(),
+                        format!("{}[1e999]", "\u{200b}".repeat(8)),
+                        format!("{}[1e999]", "\u{200b}".repeat(100)),
+                        format!("{}[1e999]", "\u{13430}".repeat(20)),
+                        "(* (* c *) *) [1e999]".into(),
+                        "[x, 0x1.8p9999]".into(),
                     ] {
                         let bytes = encode(&text, width, little, mark);
-                        assert!(
-                            matches!(evaluate(&body, &cfg, Some(&bytes)), Verdict::Refuse(_)),
-                            "{width} little={little} mark={mark} {text:.40}"
-                        );
+                        for sources in [&body, &input] {
+                            assert!(
+                                matches!(evaluate(sources, &cfg, Some(&bytes)), Verdict::Refuse(_)),
+                                "{width} little={little} mark={mark} {text:.40}"
+                            );
+                        }
                     }
                     for text in ["缓存[1e999]", "缓存失效了, sadly.", "🔑🔑 the keys rotated"]
                     {
@@ -6041,6 +6101,14 @@ mod tests {
                 !crate::identity::looks_like_json(&text)
             }
         );
+        // Mostly CJK units and zero units still don't fit, however
+        // much spacing fits beside them.
+        for width in [2, 4] {
+            let cjk = encode(&format!("{}[1e999]", "缓存".repeat(20)), width, true, false);
+            assert!(wide_text(&cjk).is_none(), "{width}");
+            let zeroes = vec![0u8; width * 20];
+            assert!(wide_text(&zeroes).is_none(), "{width}");
+        }
     }
 
     /// Every copy of an api input or field answers, not only the

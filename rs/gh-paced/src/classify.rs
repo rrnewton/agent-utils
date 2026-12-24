@@ -3212,16 +3212,25 @@ fn read_small(path: &str) -> Option<String> {
 }
 
 /// Spacing Unicode doesn't call whitespace, but pasted text carries
-/// anyway: zero-width and bidi format characters, a byte-order
-/// mark, a soft hyphen, variation selectors (the Mongolian free
-/// variation selectors around the vowel separator included), tag
-/// characters and the
-/// blanks that render as nothing. `char::is_whitespace` is the
-/// Unicode White_Space property beside them — a non-breaking space,
-/// the em, thin, ideographic, narrow non-breaking, ogham and medium
-/// mathematical spaces, a next-line, and the line and paragraph
-/// separators included — and controls answer the way they already
-/// did in ASCII.
+/// anyway: every assigned format character (category Cf, the full
+/// Egyptian range U+13430–U+1343F included), the other assigned
+/// default-ignorables, variation selectors in both planes, and the
+/// characters Unicode names as blanks, fillers or spaces outside
+/// those classes — Hangul, Braille, Egyptian full and half blanks,
+/// an ideographic half fill space, SignWriting location spaces, and
+/// the Devanagari, Manichaean, Newa, Dives Akuru, Bhaiksuki, Kawi
+/// and Khitan fillers. A mirror modifier that renders as nothing
+/// itself stands with the Egyptian blanks and the musical format
+/// and combining range; lost signs, damaged modifiers, viramas and
+/// phonetic combining marks, visible word
+/// separators and blank symbols don't, and neither do unassigned
+/// points however a default-ignorable range is spelled.
+/// `char::is_whitespace` is the Unicode White_Space property beside
+/// them — a non-breaking space, the em, thin, ideographic, narrow
+/// non-breaking, ogham and medium mathematical spaces, a next-line,
+/// and the line and paragraph separators included — and controls
+/// answer the way they already did in ASCII. The union is 544 code
+/// points.
 pub(crate) fn unicode_spacing(c: char) -> bool {
     c.is_whitespace()
         || c.is_control()
@@ -3243,16 +3252,25 @@ pub(crate) fn unicode_spacing(c: char) -> bool {
                 | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{206f}'
                 | '\u{2800}'
+                | '\u{303f}'
                 | '\u{3164}'
+                | '\u{a8f9}'
                 | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
                 | '\u{ffa0}'
                 | '\u{fff9}'..='\u{fffb}'
+                | '\u{10af6}'
                 | '\u{110bd}'
                 | '\u{110cd}'
-                | '\u{13430}'..='\u{13438}'
+                | '\u{1144e}'
+                | '\u{11945}'
+                | '\u{11c44}'..='\u{11c45}'
+                | '\u{11f48}'
+                | '\u{13430}'..='\u{13442}'
+                | '\u{16fe4}'
                 | '\u{1bca0}'..='\u{1bca3}'
                 | '\u{1d173}'..='\u{1d182}'
+                | '\u{1da7f}'..='\u{1da80}'
                 | '\u{e0001}'
                 | '\u{e0020}'..='\u{e007f}'
                 | '\u{e0100}'..='\u{e01ef}'
@@ -9967,6 +9985,32 @@ mod tests {
                 "{args:?}: {c:?}"
             );
         };
+        // The set's size is pinned where its definition lives:
+        // 460 points named outright, 65 controls, and the 19
+        // White_Space points that aren't controls. Unassigned
+        // neighbours, visible blank symbols, lost Egyptian signs
+        // and phonetic combining marks stay outside it.
+        assert_eq!(
+            (0..=0x10ffffu32)
+                .filter_map(char::from_u32)
+                .filter(|c| unicode_spacing(*c))
+                .count(),
+            544
+        );
+        for c in [
+            '\u{2065}',
+            '\u{fff0}',
+            '\u{e0000}',
+            '\u{2422}',
+            '\u{fffc}',
+            '\u{13443}',
+            '\u{13447}',
+            '\u{94d}',
+            '\u{301}',
+            '\u{2d70}',
+        ] {
+            assert!(!unicode_spacing(c), "{c:?}");
+        }
         let search = "query=query($q:String!){search(query:$q){nodes{id}}}";
         // The Unicode White_Space property, and beside it the
         // zero-width, bidi and blank characters pasted text carries
@@ -10009,6 +10053,26 @@ mod tests {
             '\u{e0020}',
             '\u{80}',
             '\u{2063}',
+            // The astral edges: the full Egyptian format range
+            // and its mirror and blanks, then the fillers and
+            // spaces the other scripts name.
+            '\u{13430}',
+            '\u{13439}',
+            '\u{1343f}',
+            '\u{13440}',
+            '\u{13441}',
+            '\u{13442}',
+            '\u{a8f9}',
+            '\u{10af6}',
+            '\u{1144e}',
+            '\u{11945}',
+            '\u{11c44}',
+            '\u{11c45}',
+            '\u{11f48}',
+            '\u{16fe4}',
+            '\u{303f}',
+            '\u{1da7f}',
+            '\u{1da80}',
         ];
         for u in spaces {
             for (text, class, cost) in [

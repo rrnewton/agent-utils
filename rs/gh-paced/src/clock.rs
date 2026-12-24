@@ -102,13 +102,8 @@ pub fn sleep_until_boottime(deadline: f64) -> Result<(), String> {
 /// once. Any other failure of the timer is returned rather than replaced by a relative sleep,
 /// which would not count time the machine spends suspended.
 fn sleep_until_on(id: libc::clockid_t, deadline: f64) -> Result<(), String> {
-    if !(deadline.is_finite() && deadline > 0.0) {
+    let Some(ts) = absolute_timer(deadline) else {
         return Ok(());
-    }
-    let ts = libc::timespec {
-        // `as` saturates: a deadline beyond `time_t` waits until the end of that clock.
-        tv_sec: deadline.trunc() as libc::time_t,
-        tv_nsec: ((deadline.fract() * 1e9) as libc::c_long).clamp(0, 999_999_999),
     };
     loop {
         // SAFETY: clock_nanosleep reads one valid timespec; with TIMER_ABSTIME it writes no
@@ -126,6 +121,20 @@ fn sleep_until_on(id: libc::clockid_t, deadline: f64) -> Result<(), String> {
             }
         }
     }
+}
+
+/// The absolute timer for `deadline`, or `None` when no timer should
+/// be requested at all. A deadline that already passed keeps its own
+/// time here rather than becoming a duration from now, which is the
+/// whole difference between an absolute timer and a relative sleep:
+/// time that passes before the timer is set, a deschedule included,
+/// can't move the wake-up later.
+fn absolute_timer(deadline: f64) -> Option<libc::timespec> {
+    (deadline.is_finite() && deadline > 0.0).then(|| libc::timespec {
+        // `as` saturates: a deadline beyond `time_t` waits until the end of that clock.
+        tv_sec: deadline.trunc() as libc::time_t,
+        tv_nsec: ((deadline.fract() * 1e9) as libc::c_long).clamp(0, 999_999_999),
+    })
 }
 
 fn read_clock(id: libc::clockid_t) -> Option<f64> {
@@ -216,50 +225,73 @@ mod tests {
         );
     }
 
+    /// A sleep moves the monotonic reading by at least its length.
+    /// There's no upper bound to assert: a thread descheduled after
+    /// the sleep ended reads a later clock through no fault of the
+    /// sleep, so the old five-second ceiling measured the host.
     #[test]
     fn real_clock_monotonic_advances_with_sleeps() {
         let clock = RealClock;
         let before = clock.monotonic();
         clock.sleep(0.05);
         let took = clock.monotonic() - before;
-        assert!((0.05..5.0).contains(&took), "measured {took} s");
+        assert!(took >= 0.05, "measured {took} s");
     }
 
     /// The real clock's monotonic sleep ends at its deadline on boot time: it waits until then,
     /// and a deadline that passed before the sleep began (here, while the thread slept 0.6 s
-    /// after working out a deadline 0.5 s away, as a suspend would) returns at once, where a
-    /// relative sleep would wait its whole length again. A deadline that is not a positive
-    /// finite number returns at once. (This host cannot be suspended from a test, so a suspend
-    /// during the sleep itself is not exercised here.)
+    /// after working out a deadline 0.5 s away, as a suspend would) keeps its own time in the
+    /// timer, where a relative sleep would wait its whole length again. A deadline that is not
+    /// a positive finite number requests no timer at all. (This host cannot be suspended from
+    /// a test, so a suspend during the sleep itself is not exercised here.)
+    ///
+    /// The timer is the proof rather than a measured duration. The old
+    /// form required the passed-deadline calls to return inside half a
+    /// second of measured time, so a thread descheduled between the
+    /// clock reading and the calls failed a sleep that never slept;
+    /// the neighbours' five-second ceilings had the same shape at the
+    /// generous end. What `clock_nanosleep` gets asked for can't race
+    /// the host, and the calls below still go through the kernel.
     #[test]
     fn real_clock_sleep_until_monotonic_ends_at_its_deadline() {
         let clock = RealClock;
-        let before = boottime();
-        clock.sleep_until_monotonic(before + 0.05).unwrap();
-        let took = boottime() - before;
-        assert!((0.05..5.0).contains(&took), "slept {took} s");
+        let deadline = boottime() + 0.05;
+        clock.sleep_until_monotonic(deadline).unwrap();
+        // The deadline stands, within the nanosecond the timespec
+        // conversion truncates. However late this thread ran after
+        // the wake-up, the reading can't be earlier than that.
+        assert!(
+            boottime() >= deadline - 0.001,
+            "woke before {deadline}: {}",
+            boottime()
+        );
         let deadline = boottime() + 0.5;
         std::thread::sleep(Duration::from_secs_f64(0.6));
         let before = boottime();
         assert!(before >= deadline);
+        // The passed deadline is still the timer's own time, not a
+        // duration worked out from the later reading.
+        let timer = absolute_timer(deadline).expect("a passed deadline still sets a timer");
+        assert_eq!(timer.tv_sec, deadline.trunc() as libc::time_t);
+        assert_eq!(
+            timer.tv_nsec,
+            ((deadline.fract() * 1e9) as libc::c_long).clamp(0, 999_999_999)
+        );
         clock.sleep_until_monotonic(deadline).unwrap();
-        for deadline in [
-            before - 10.0,
-            0.0,
-            -1.0,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
+        clock.sleep_until_monotonic(before - 10.0).unwrap();
+        for deadline in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                absolute_timer(deadline).is_none(),
+                "{deadline} requested a timer"
+            );
             clock.sleep_until_monotonic(deadline).unwrap();
         }
-        let took = boottime() - before;
-        assert!(took < 0.5, "returned at once: {took} s");
     }
 
-    /// A timer the kernel refuses is reported, at once, instead of being replaced by a sleep
-    /// that would not count a suspend. (No clock has the id 1000000, so clock_nanosleep refuses
-    /// it with EINVAL.)
+    /// A timer the kernel refuses is reported instead of being replaced by a sleep that would
+    /// not count a suspend. (No clock has the id 1000000, so clock_nanosleep refuses it with
+    /// EINVAL.) The error is the whole proof: a fallback sleep would have slept the ten
+    /// seconds and answered `Ok`, so no measured duration belongs here either.
     #[test]
     fn sleep_until_reports_a_refused_timer() {
         let before = boottime();
@@ -269,8 +301,6 @@ mod tests {
                 && e.contains("Invalid argument"),
             "{e}"
         );
-        let took = boottime() - before;
-        assert!(took < 5.0, "returned at once: {took} s");
     }
 
     /// The real clock measures on boot time, the clock that keeps counting while the machine is

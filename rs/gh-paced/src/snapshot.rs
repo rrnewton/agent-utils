@@ -221,11 +221,23 @@ pub fn sweep(state_dir: &Path) -> usize {
 
 /// [`sweep`] with the creator liveness test supplied.
 pub fn sweep_with(state_dir: &Path, alive: &dyn Fn(u32, u64) -> bool) -> usize {
+    sweep_at(state_dir, alive, std::time::SystemTime::now())
+}
+
+/// [`sweep_with`] as of `now`, so a test can age its directories
+/// against the same reading the sweep will judge them by. A directory
+/// stamped half a grace period old otherwise has to be swept inside
+/// the other half, which is a thirty-second window on the machine
+/// rather than a property of the sweep.
+fn sweep_at(
+    state_dir: &Path,
+    alive: &dyn Fn(u32, u64) -> bool,
+    now: std::time::SystemTime,
+) -> usize {
     let entries = [state_dir.to_path_buf(), state_dir.join("snapshots")]
         .into_iter()
         .filter_map(|d| std::fs::read_dir(d).ok())
         .flatten();
-    let now = std::time::SystemTime::now();
     let mut removed = 0;
     for e in entries.flatten() {
         let name = e.file_name();
@@ -384,7 +396,11 @@ mod tests {
     }
 
     fn set_age(path: &Path, secs: u64) {
-        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        set_age_at(path, secs, std::time::SystemTime::now());
+    }
+
+    fn set_age_at(path: &Path, secs: u64, now: std::time::SystemTime) {
+        let t = now - std::time::Duration::from_secs(secs);
         std::fs::File::open(path)
             .expect("open")
             .set_modified(t)
@@ -398,6 +414,9 @@ mod tests {
         let _children = state::child_guard();
         let dir = tmpdir("sweep");
         let day = 86400;
+        // One reading for the ages and both sweeps, so the recent
+        // directory stays inside its grace however late this runs.
+        let now = std::time::SystemTime::now();
         // Creator 111 is "dead", creator 222 "alive" (start time 7 for both).
         let alive = |pid: u32, start: u64| pid == 222 && start == 7;
         let dead = dir.join("snap-111-7-00000000000000a1");
@@ -424,15 +443,15 @@ mod tests {
         // dead_held: something gh started still holds the inherited lock.
         let held = locked_dir(&dead_held).expect("lock");
         for d in [&dead, &dead_held, &live_unlocked, &reused_pid] {
-            set_age(d, 2 * SWEEP_GRACE_SECS);
+            set_age_at(d, 2 * SWEEP_GRACE_SECS, now);
         }
-        set_age(&dead_recent, SWEEP_GRACE_SECS / 2);
+        set_age_at(&dead_recent, SWEEP_GRACE_SECS / 2, now);
         for d in [&legacy_old, &bad_nonce, &other] {
-            set_age(d, 2 * day);
+            set_age_at(d, 2 * day, now);
         }
-        set_age(&legacy_fresh, day / 2);
+        set_age_at(&legacy_fresh, day / 2, now);
 
-        assert_eq!(sweep_with(&dir, &alive), 4);
+        assert_eq!(sweep_at(&dir, &alive, now), 4);
         assert!(!dead.exists(), "lock free, creator dead, past the grace");
         assert!(
             !reused_pid.exists(),
@@ -449,7 +468,7 @@ mod tests {
         assert!(other.exists(), "not a snapshot directory");
 
         drop(held);
-        assert_eq!(sweep_with(&dir, &alive), 1);
+        assert_eq!(sweep_at(&dir, &alive, now), 1);
         assert!(!dead_held.exists(), "removed once the lock is released");
         let _ = std::fs::remove_dir_all(&dir);
     }

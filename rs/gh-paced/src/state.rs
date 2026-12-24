@@ -1221,7 +1221,7 @@ mod tests {
         let begun = std::time::Instant::now();
         while process_stat(pid).map(|(s, _)| s) != Some('Z') {
             assert!(
-                begun.elapsed().as_secs() < 10,
+                begun.elapsed().as_secs() < 300,
                 "child never became a zombie"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));

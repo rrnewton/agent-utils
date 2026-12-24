@@ -312,6 +312,23 @@ pub fn describe_rate(l: ClassLimits) -> String {
     }
 }
 
+/// The audit detail for a pushback: the reason and the cooldown the
+/// scanner itself called for. The length matters as much as the
+/// reason, because a late signal bounds the banner's stderr write
+/// ([`LATE_SIGNAL_STDERR_SECS`]) and may drop its words whole, and
+/// the state files alone can't always say whose scan set the pause:
+/// a reader's hook can record a longer cooldown just before the
+/// process ends. This record is written by the process that took
+/// the scanner, whatever stderr did. A cooldown with no end needs
+/// no length, since its reason already says so.
+fn pushback_detail(pb: &Pushback) -> String {
+    if pb.has_no_end() {
+        pb.reason.clone()
+    } else {
+        format!("{}; cooldown {} s", pb.reason, fmt_num(pb.cooldown_secs))
+    }
+}
+
 fn paced_api(class: Class) -> bool {
     matches!(class, Class::Read | Class::Search | Class::Write)
 }
@@ -2432,7 +2449,7 @@ impl Wrapper<'_> {
                     r.detail = format!("interrupted by signal {sig}");
                 } else if let Some(pb) = sc.verdict(&self.cfg) {
                     self.apply_pushback(&mut st, &pb, "api GET rate_limit (gh-paced refresh)", now);
-                    r.detail = format!("pushback: {}", pb.reason);
+                    r.detail = format!("pushback: {}", pushback_detail(&pb));
                 } else if cap.exit == Exit::Code(0) && !cap.timed_out {
                     match ratelimit::parse(&cap.stdout, now) {
                         Ok(snap) => {
@@ -3169,7 +3186,7 @@ impl Wrapper<'_> {
         if let Some(pb) = scanner.verdict(&self.cfg) {
             self.apply_pushback(&mut st, &pb, &c.command, now);
             let mut r = self.record("pushback", c, summary);
-            r.detail = pb.reason.clone();
+            r.detail = pushback_detail(&pb);
             self.write_audit(&r);
         } else if let Some(kind) = scanner.forbidden(&self.cfg) {
             self.report_forbidden(kind, c, summary, ran);

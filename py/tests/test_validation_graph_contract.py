@@ -814,6 +814,37 @@ def test_tick_hub_python_tests_run_for_both_editions() -> None:
         assert "python.tick-hub.test" in _selected_tags_for_paths([path]), path
 
 
+def test_planner_python_tests_run_for_both_editions() -> None:
+    """#3381 gh-identity: the planner needs tick-hub's pin for its node.
+
+    Nothing shipped noticed the step going missing before this test.
+    The shared component test below derives its component steps from
+    the graph itself, and `component-planner` still matches the Rust
+    and package steps, so deleting `python.planner.test` from the
+    fragment left this whole file green while the farm went back to
+    building and packaging the Python planner without running any of
+    its tests. Naming the step, its command and the paths that select
+    it is what stops the next fragment edit from undoing the fix
+    quietly. The runner and `conftest.py` stand beside the editions'
+    own paths because they reach the step through its
+    python-component label rather than its component one.
+    """
+
+    step = dag_from_path(REPO_ROOT / "validation.dag.yaml").by_tag()["python.planner.test"]
+    assert step.cmd == "python3 scripts/run_component_tests.py --component planner -- -q"
+    for path in (
+        "py/pr_landing_planner/cli.py",
+        "py/bin/pr-landing-planner",
+        "py/tests/test_planner_cli.py",
+        "rs/pr-landing-planner/src/cli.rs",
+        "rs/pr-landing-planner/tests/parser_table.rs",
+        "scripts/run_component_tests.py",
+        "py/tests/conftest.py",
+    ):
+        assert "python.planner.test" in _selected_tags_for_paths([path]), path
+    assert "python.planner.test" not in _selected_tags_for_paths(["py/tick_hub/cli.py"])
+
+
 def test_cross_cutting_python_contracts_follow_every_observed_input() -> None:
     by_tag = dag_from_path(REPO_ROOT / "validation.dag.yaml").by_tag()
     expected_commands = {

@@ -106,11 +106,20 @@ with the first byte that isn't spacing; spaces before the value don't spend the
 bound, a decoded newline inside it doesn't end the value, the turn counts bytes so
 a character starting inside the bound counts whole, and material whose first byte
 is the 1,025th or later travels in a target. One spacing definition serves the
-classifier, the credential readers, both scrubbers, the shape reader and the wide
-decoders beside that, so a zero-width space, a bidi embedding or a Hangul blank
-between a scheme and its value refuses where a space would and doesn't stay in the
-audit, and the header's scheme readers see the decoded value, so `Bearer%20…`
-refuses where a literal newline always did. Error labels travel and remain in a
+classifier, the credential readers, both scrubbers — their word splitting
+included, which knew White_Space alone for one round, so a literal space in a
+target query put the value into the refusal record itself — the shape reader and
+the wide decoders beside that, 544 code points with the full Egyptian range,
+although controls stay out of the shape reader and a control byte before a
+container is the price. A zero-width space, a bidi embedding or a Hangul blank
+between a scheme or a name and its value refuses where a space would and doesn't
+stay in the audit, a target's query or fragment goes whole with the rest of its
+text, an authority whose `@` stands behind spacing stays one token, and both
+wide decoders judge a surrogate pair as its scalar. The header's scheme readers
+see the decoded value, so `Bearer%20…` refuses where a literal newline always
+did, and a `+` is a space inside a query alone: `user?x=Bearer+FAKE-…` refuses,
+while a path, a matrix parameter, a fragment, a header with no query in it and a
+field's `q=Bearer+…` keep theirs, since nothing form-decodes those. Error labels travel and remain in a
 searched audit beside those — `KeyError:`, `ValueError:` and `Error:` alike,
 because a hash-shaped cache key can't be told from a secret somebody named one
 with, where `TokenError:` and `AuthError:` refuse — and a comment marker glued to a
@@ -118,11 +127,19 @@ word on both sides belongs to that word,
 so `$TOKEN//old, x: FAKE-…` runs under its own later name where a tight `}/*`,
 `$TOKEN//` or `}#` refuses with the audit clean. A lowercase
 scheme carrying a plain word in a field travels too, for every scheme the reader
-knows rather than nine of them, although a shaped or base64 value behind it and a
-capitalised scheme however plain refuse, a capitalised `Token` behind a colon or
-`=` included, while ordinary scheme prose runs for its word shape as well as its
-case, so `oauth 2.0 flows`, `kerberos 5 tickets` and `basic 401 errors` run in a
-field where a header stays strict. An escaped stringified credential standing
+knows rather than nine of them, although a shaped or mixed-case base64 value
+behind it — as a trailing word beside a status or a comment marker as readily as
+a scheme's first word — and a capitalised scheme however plain refuse, a
+capitalised `Token` behind a colon or `=` included. Both sides of an atom's
+punctuation answer beside that, so `FAKE-…:20` and `FAKE-…=no` beside a
+credential refuse where a colon or an equals sign used to shelter them, while
+ordinary shapes run rather than a longer vocabulary: `docker run
+python:3.12-slim`, `python3 script2.py`, `curl --socks5`, `sqlite3`, `x86_64`,
+`ubuntu2204`, `python312`, `kubectl129`, `oauth 2.0 flows` and
+`jwt hs256 tokens` are ordinary in a field where a header
+stays strict. Base64 that happens to read as a CamelCase name travels all the
+same, which is the price of `GitHubActions` running, and `${TOKEN#prefix}`,
+`${TOKEN:0:4}` and `${TOKEN:-$OTHER}` aren't references the reader accepts. An escaped stringified credential standing
 alone under a heading or inside a fence travels in its escaped spelling, where a
 strict container a line opens with answers for its strings wherever the line
 stands now and the plain object there refuses on an api route — clean JSON under a
@@ -138,8 +155,15 @@ credential at 64 and scrub the bare comment. An escaped named credential in free
 text and a literal `\u0074oken:` also stay in a searched audit, although the
 escaped container refuses an api route, and flag values nobody modelled as a
 target, such as `pr create --head token=FAKE-…` or a label, travel with the audit
-clean where the proper clone branch through `-- --branch` refuses. Don't
-put a secret in any of those places and expect the pacer to have stopped it.
+clean where the proper clone branch through `-- --branch` refuses. Tight `;`
+cuts don't recognise `;sha->`, `;sha:=`, `;café=` or `;@scope=` beside those, a
+fragment assignment refuses where query and matrix spellings run,
+`https://[2001:db8::1]/x` refuses on its own shaped atoms beside a token,
+`//café.com/x?sha=abc123456` beside a reference refuses, and `f(*args)` with a
+shaped field behind it refuses where the bare spelling runs; the guide names the
+whole stay list, and this file carries the ones an agent reading only it needs.
+Don't put a secret in any of those places and expect the pacer to have stopped
+it.
 
 Outside those named places, the honest claim is narrower than this paragraph first
 made it. A credential standing where api data stands in a place the reader knows — a
@@ -161,15 +185,24 @@ still pay their stated prices. A fenced example is prose however its lines are
 introduced, in a blockquote or a list item as readily as at the start of a line,
 so a fenced `Log:` line runs with a credential in the fence still refusing on the
 api routes; unfenced, `Log:` and a pasted Python snippet pay api prices an issue
-doesn't. Ranges, dollar amounts, an elision in front of a plural possessive and
-an international or bare intranet protocol-relative address don't shelter an
-out-of-range number either, and the shape reader knows the whole comment marker
-list in front of a document, carriage returns included, although a control byte
+doesn't. Ranges, dollar amounts, an elision in front of a plural possessive and an
+international, emoji or bare intranet protocol-relative address don't shelter an
+out-of-range number either, a hex float and underscores where Rust allows them
+belong to the one number scan both readers share, and the shape reader knows the
+whole comment marker list in front of a document, carriage returns included.
+Block comments nest where Rust and OCaml nest them beside that, an unbalanced
+block ends at its first closer and HTML doesn't nest, so a leftover or stray
+closer is prose that shelters what's behind it, although a control byte
 such as `\x01` before a container still travels, a tight `//note,` reads as the
-address it looks like, and an elision the reader's list doesn't know can still
-pair with a possessive. Unmarked wide bytes are text when at least half their
-units carry the pattern, so two zero-width spaces won't shelter a container in
-any route, while bytes whose units mostly don't fit aren't read as wide text. Quoted
+address it looks like, `_1e999` isn't a number, and an elision the reader's list
+doesn't know can still pair with a possessive. Unmarked wide bytes are text when
+at least half their units carry the pattern, spacing units included, so spacing
+in any quantity won't shelter a container in any route, while bytes whose units
+mostly don't fit — a mostly CJK document or sparse binary — aren't read as wide
+text, and a marked wide nested-null field file refuses at 64 where its UTF-8
+spelling runs. Wide reading covers containers and shape rather than
+credentials in prose, since wide prose carrying a plain `token:` still runs.
+Quoted
 YAML flow isn't all readable as config, though. A quoted variable reference standing
 whole as a mapping value reads as config, canonical Actions steps included, while
 clean flow without a reference, a reference in an array, a complex expression and
@@ -182,8 +215,9 @@ spellings aren't folded, a space before `]` doesn't hide a nested mutation,
 `{"!!!":1}` in the variables stays data, `query.py:12` still writes and a valueless
 `query` on the endpoint writes beside it. A bracketed log time reads the same way,
 so `query [12:30] is:issue` and `query [::1] is:issue` run paginated at the
-default budgets, while `query[12:30]` with no space is a bracketed name and still
-writes. The child environment takes directories
+default budgets, while `query[12:30]` with no space is a bracketed name and
+still writes; `query [12]:1` in two stringified levels reads as a backslash port
+beside that, pre-existing and carrying no mutation cheaply. The child environment takes directories
 of scripts, binaries, runtimes, compilers, packages, vendors, code, tools, trust
 anchors, apps, programs, software, services, installs, venvs, classes, jars,
 functions, macros, keys, secrets and credentials in either number beside that,

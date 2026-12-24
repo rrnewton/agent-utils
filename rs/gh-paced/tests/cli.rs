@@ -145,12 +145,18 @@ if [ -n "${FAKE_GH_STDOUT_HEAD:-}" ]; then printf '%s' "$FAKE_GH_STDOUT_HEAD"; f
 if [ -n "${FAKE_GH_STDOUT_STEPS:-}" ]; then
   # Write each part (separated by the unit separator, 0x1f) with no line end after it, logging
   # "step N" after part N and pausing a second before the next, as gh writing in pieces would.
+  # FAKE_GH_STEPS_GO replaces that pause with a release file (at most ten minutes), for a test
+  # that has to watch the wrapper read one part before the next one exists: a second can't
+  # promise that on a hot host, and parts that pile up in the pipe arrive as one read.
   rest="$FAKE_GH_STDOUT_STEPS"; i=0
   while :; do
     part="${rest%%$'\037'*}"; printf '%s' "$part"; i=$((i + 1))
     echo "$(date +%s.%N) step $i" >> "$log"
     [ "$part" = "$rest" ] && break
-    rest="${rest#*$'\037'}"; sleep 1
+    rest="${rest#*$'\037'}"
+    if [ -n "${FAKE_GH_STEPS_GO:-}" ]; then
+      j=0; while [ ! -e "$FAKE_GH_STEPS_GO" ] && [ "$j" -lt 12000 ]; do sleep 0.05; j=$((j + 1)); done
+    else sleep 1; fi
   done
 fi
 if [ -n "${FAKE_GH_STDOUT_BYTES:-}" ]; then head -c "$FAKE_GH_STDOUT_BYTES" /dev/zero | tr '\0' x; echo; fi
@@ -655,47 +661,57 @@ fn only_one_write_in_flight_per_account() {
 
 #[test]
 fn sleeps_within_the_bound_and_refuses_beyond_it() {
-    // A write every 10 s, so scheduling the refusal can't spend the
-    // interval the refusal is about. The recorded admission is then
-    // moved back before the sleeping half, which keeps that half short
-    // without asking this test's clock to prove anything.
-    let cfg = r#"{"write": {"per_minute": 6, "burst": 1, "per_hour": 30, "max_in_flight": 1}}"#;
+    // The bucket is frozen rather than refilling (see
+    // `freeze_bucket`), so neither half has an interval the test must
+    // arrive inside. The old form ran both halves against one
+    // ten-second interval and claimed scheduling couldn't spend it,
+    // which wasn't true: moving the window entry back before the
+    // sleeping half left the bucket's `updated` and level where they
+    // were, and twelve seconds of simulated deschedule failed it
+    // while production behaved correctly. The lock and the bound are
+    // an hour, because the call below may wake while this test holds
+    // the lock to free its token, and a test descheduled before it
+    // frees one only costs the call another identical sleep.
+    let cfg = r#"{"lock_wait_secs": 3600, "max_wait_secs": 3600, "write": {"per_minute": 30, "burst": 1, "per_hour": 30, "max_in_flight": 1}}"#;
     let sb = Sandbox::new("bound", cfg);
     let args = ["pr", "comment", "1", "--body", "short note"];
     let o = sb.run(&args, &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    // Next slot is most of 10 s away: a 1 s bound refuses without running gh,
-    // and the message carries the computed wait that put it beyond the bound.
+    freeze_bucket(&sb, "write");
+    // The next slot computes to 2 s on every pass, so a 1 s bound
+    // refuses without running gh however late this process started,
+    // and the message carries that computed wait.
     let o = sb.run(&args, &[("GH_PACED_MAX_WAIT", "1")]);
     assert_eq!(o.status.code(), Some(75), "{}", stderr(&o));
     let err = stderr(&o);
     assert!(
-        err.contains("GH-PACED REFUSED [test] write budget 1 per 10 s (burst 1) per host reached"),
+        err.contains("GH-PACED REFUSED [test] write budget 30/min (burst 1) per host reached"),
         "{err}"
     );
-    assert!(err.contains("the next slot is in "), "{err}");
+    assert!(err.contains("the next slot is in 2 s"), "{err}");
     assert!(err.contains("beyond GH_PACED_MAX_WAIT=1 s"), "{err}");
     assert_eq!(sb.starts().len(), 1);
-    // Leave a few seconds of the interval standing, then the default
-    // bound sleeps, warns, and runs. The warning's own computed wait
-    // is the proof it slept.
-    let mut st: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(sb.path("state/test.json")).unwrap())
-            .unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
-    st["buckets"]["write"]["window"][0][0] = serde_json::json!(now - 7.0);
-    std::fs::write(sb.path("state/test.json"), st.to_string()).unwrap();
-    let o = sb.run(&args, &[]);
+    // Within the bound the call sleeps and warns. Its throttle record
+    // is the event this test waits for, and only then does the token
+    // come back, so the re-check after the sleep is what runs gh.
+    let child = sb
+        .cmd(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_budget_sleep(&sb);
+    free_bucket(&sb, "write");
+    let o = child.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let err = stderr(&o);
     assert!(
-        err.contains("GH-PACED WARNING [test] write budget 1 per 10 s (burst 1) per host reached"),
+        err.contains(
+            "GH-PACED WARNING [test] write budget 30/min (burst 1) per host reached; sleeping 2 s"
+        ),
         "{err}"
     );
-    assert!(err.contains("sleeping") && err.contains(" ET)"), "{err}");
+    assert!(err.contains(" ET)"), "{err}");
     assert_eq!(sb.starts().len(), 2);
 }
 
@@ -790,13 +806,24 @@ fn credential_helper_is_refused_at_once_during_a_cooldown() {
 /// at once with `quit=1`, and within it the call waits and runs.
 #[test]
 fn credential_helper_wait_is_bounded_by_its_own_knob() {
+    // The bucket is frozen (see `freeze_bucket`), where the old form
+    // spent the only token at one a second and then needed the next
+    // process to reach admission inside that second, start-up and
+    // identity capture included. Two seconds between the calls
+    // refilled the token and left nothing to refuse. The replay
+    // suite pins the bound's arithmetic under a fake clock; what a
+    // real process adds is the environment knob, `quit=1`, and a
+    // sleep that re-checks and runs gh. The general bound and the
+    // lock stand far past the credential one below, so the knob
+    // under test is the smaller of them and the one named.
     let sb = Sandbox::new(
         "cred-bound",
-        r#"{"git_credential": {"per_minute": 60, "burst": 1, "per_hour": 120}}"#,
+        r#"{"lock_wait_secs": 3600, "max_wait_secs": 604800, "git_credential": {"per_minute": 30, "burst": 1, "per_hour": 120}}"#,
     );
     let o = sb.run(&["auth", "git-credential", "get"], &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(stdout(&o), "");
+    freeze_bucket(&sb, "git_credential");
     let o = sb.run(
         &["auth", "git-credential", "get"],
         &[("GH_PACED_GIT_MAX_WAIT", "0")],
@@ -804,11 +831,32 @@ fn credential_helper_wait_is_bounded_by_its_own_knob() {
     let err = stderr(&o);
     assert_eq!(o.status.code(), Some(75), "{err}");
     assert_eq!(stdout(&o), "quit=1\n", "{err}");
+    assert!(err.contains("the next slot is in 2 s"), "{err}");
     assert!(err.contains("beyond GH_PACED_GIT_MAX_WAIT=0 s"), "{err}");
     assert_eq!(sb.starts().len(), 1, "{:?}", sb.log());
-    let o = sb.run(&["auth", "git-credential", "get"], &[]);
+    // Within an hour of its own knob the call sleeps for the token.
+    // The throttle record says it met the empty bucket, and the
+    // token comes back only after that, so the re-check runs gh
+    // however many identical sleeps a deschedule cost in between.
+    let child = sb
+        .cmd(&["auth", "git-credential", "get"])
+        .env("GH_PACED_GIT_MAX_WAIT", "3600")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_budget_sleep(&sb);
+    free_bucket(&sb, "git_credential");
+    let o = child.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(stdout(&o), "");
+    assert!(
+        stderr(&o).contains(
+            "GH-PACED WARNING [test] git_credential budget 30/min (burst 1) per host reached; sleeping 2 s"
+        ),
+        "{}",
+        stderr(&o)
+    );
     assert_eq!(sb.starts().len(), 2, "{:?}", sb.log());
 }
 
@@ -1171,6 +1219,59 @@ fn wait_for_in_flight_wait(sb: &Sandbox) {
     );
 }
 
+/// Replace one class's bucket in the saved state: this level, brought
+/// up to date then, with no hourly history. The caller holds the
+/// account lock, or no call is running.
+fn set_bucket(sb: &Sandbox, class: &str, level: f64, updated: f64) {
+    let mut st: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sb.path("state/test.json")).unwrap())
+            .unwrap();
+    st["buckets"][class] = serde_json::json!({"level": level, "updated": updated, "window": []});
+    std::fs::write(sb.path("state/test.json"), st.to_string()).unwrap();
+}
+
+/// Leave `class` with no token that time can refill.
+///
+/// A bucket brings itself up to date from its own `updated`, and a
+/// clock reading before that time refills nothing (`Bucket::refresh`
+/// in the library, which is how a system clock set backwards answers
+/// too), so an empty bucket stamped a week ahead computes the same
+/// wait on every pass, however late a process reaches admission.
+/// That's the synchronization a refill can't be. The stalled-stderr
+/// test below says why in so many words, while the credential test
+/// raced a one-second refill one file section away from it and the
+/// budget test claimed an immunity its ten-second interval hadn't
+/// got, since moving the window entry back never moved `updated` or
+/// the level. The refill arithmetic itself belongs to the unit and
+/// replay suites under a fake clock; what only a real process shows
+/// here is the knob, the refusal, the warning and the re-check that
+/// runs gh once a token stands there, which [`free_bucket`] arranges.
+fn freeze_bucket(sb: &Sandbox, class: &str) {
+    set_bucket(sb, class, 0.0, epoch_now() + 604_800.0);
+}
+
+/// Give `class` its token back, under the account lock, while a call
+/// sleeps for it. Taking the lock is what makes this safe rather
+/// than lucky: the sleeping call dropped the lock before it slept,
+/// and a call that wakes early waits for the lock within the hour
+/// these tests allow, then reads the state this wrote. A test
+/// descheduled before it gets here only costs the call another
+/// identical sleep, up to the bound the test chose for it.
+fn free_bucket(sb: &Sandbox, class: &str) {
+    let held = hold_account_lock(sb);
+    set_bucket(sb, class, 1.0, epoch_now());
+    drop(held);
+}
+
+/// Wait until the audit log shows a call that decided to sleep for a
+/// budget. The throttle record is written under the account lock on
+/// that pass, before the warning is flushed and the sleep begins, so
+/// seeing it proves the call met the empty bucket — the event a
+/// fixed delay or a refill used to be asked to guarantee.
+fn wait_for_budget_sleep(sb: &Sandbox) {
+    wait_for_file_text(&sb.path("state/test.audit.jsonl"), r#""event":"throttle""#);
+}
+
 /// A release file for a fake gh or its background helper, created when
 /// the test says so and again on drop, so a failed assertion in between
 /// doesn't leave a helper polling a deleted sandbox for ten minutes.
@@ -1391,6 +1492,44 @@ fn wait_for_late_signal_loop(child: &std::process::Child) {
         assert!(
             begun.elapsed() < std::time::Duration::from_secs(300),
             "gh-paced never reached its late-signal loop; its main thread waits in {wchan:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Wait until a reader stands in the pushback hook, waiting for the
+/// account lock this test holds.
+///
+/// The hook is the only thing that opens the lock file while gh runs:
+/// admission dropped its guard before the spawn, and the bookkeeping
+/// hasn't started. So a descriptor in `/proc/<pid>/fd` pointing at
+/// that file is a reader inside `lock_within`, which opens the file
+/// first and then polls the lock for as long as its bound allows —
+/// an hour in these tests, so the descriptor stands until the test
+/// lets go. Nothing weaker proves the reader read anything. The
+/// fake's log line, the reap and the main thread's sleep can all
+/// happen while the reader was never scheduled, and in that case a
+/// rescan covers everything and the test still passes, so its proof
+/// quietly changed subject. The callers arrange for the stdout
+/// reader to be the only one that can stand here: in one the rest of
+/// stdout doesn't exist yet and stderr is still open and empty, and
+/// in the other stderr's signal hasn't changed since its own hook
+/// returned.
+fn wait_for_pushback_hook(sb: &Sandbox, child: &std::process::Child) {
+    let lock = sb.path("state/test.lock");
+    let begun = Instant::now();
+    loop {
+        let held = std::fs::read_dir(format!("/proc/{}/fd", child.id())).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| std::fs::read_link(entry.path()).is_ok_and(|target| target == lock))
+        });
+        if held {
+            return;
+        }
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(300),
+            "no reader reached the pushback hook; gh-paced holds no descriptor for {lock:?}"
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -1785,10 +1924,6 @@ fn include_headers_on_stdout_set_the_cooldown() {
         "body text is not headers: {}",
         state()
     );
-    let before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
     let o = sb.run(&["api", "-i", "repos/o/r/issues"], &env);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert_eq!(stdout(&o), format!("{response}\n"), "stdout passes through");
@@ -1797,12 +1932,12 @@ fn include_headers_on_stdout_set_the_cooldown() {
         "{}",
         stderr(&o)
     );
-    let until = state()["cooldown"]["until"].as_f64().unwrap();
-    assert!(
-        until - before >= 3599.0 && until - before < 3700.0,
-        "cooldown {} s",
-        until - before
-    );
+    // The record's own duration, not a distance from a reading this
+    // test took first: that comparison had to allow a hundred
+    // seconds of drift for a descheduled call.
+    let cd = &state()["cooldown"];
+    let secs = cd["until"].as_f64().unwrap() - cd["set_at"].as_f64().unwrap();
+    assert!((secs - 3600.0).abs() < 1.0, "cooldown {secs} s");
 }
 
 /// A long `Retry-After` is never shortened: two days are recorded as two days (one day before),
@@ -1814,21 +1949,15 @@ fn a_long_retry_after_is_never_shortened() {
         serde_json::from_str(&std::fs::read_to_string(sb.path(name)).unwrap()).unwrap()
     };
     let sb = Sandbox::new("retry-after-long", FAST);
-    let before = epoch_now();
     let two_days = "HTTP/2.0 429 Too Many Requests\r\nRetry-After: 172800\r\n\r\n{}";
     let o = sb.run(
         &["api", "-i", "repos/o/r"],
         &[("FAKE_GH_STDOUT", two_days), ("FAKE_GH_EXIT", "1")],
     );
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
-    let until = state(&sb, "state/test.json")["cooldown"]["until"]
-        .as_f64()
-        .unwrap();
-    assert!(
-        until - before >= 172_799.0 && until - before < 172_900.0,
-        "cooldown {} s",
-        until - before
-    );
+    let cd = state(&sb, "state/test.json")["cooldown"].clone();
+    let secs = cd["until"].as_f64().unwrap() - cd["set_at"].as_f64().unwrap();
+    assert!((secs - 172_800.0).abs() < 1.0, "cooldown {secs} s");
     let o = sb.run(&["api", "repos/o/r"], &[]);
     assert_eq!(o.status.code(), Some(75), "{}", stderr(&o));
     assert_eq!(sb.starts().len(), 1, "{:?}", sb.starts());
@@ -2459,24 +2588,24 @@ fn epoch_now() -> f64 {
 }
 
 /// Wait for the cooldown record while `child`'s consumer reads nothing, then drain it. Returns
-/// the record's `until` (if it appeared within a generous poll), whether gh-paced was still running when it
+/// the record's own duration (if it appeared within a generous poll), whether gh-paced was still running when it
 /// appeared, and the drained output.
 fn cooldown_before_delivery(
     sb: &Sandbox,
     mut child: std::process::Child,
 ) -> (Option<f64>, bool, Output) {
     let begun = Instant::now();
-    let mut until = None;
+    let mut secs = None;
     while begun.elapsed().as_secs_f64() < 300.0 {
         if let Ok(text) = std::fs::read_to_string(sb.path("state/test.cooldown")) {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-            until = v["until"].as_f64();
+            secs = Some(v["until"].as_f64().unwrap() - v["set_at"].as_f64().unwrap());
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let running = child.try_wait().unwrap().is_none();
-    (until, running, child.wait_with_output().unwrap())
+    (secs, running, child.wait_with_output().unwrap())
 }
 
 /// GitHub pushback is recorded as soon as gh-paced reads it, while gh's output is still waiting
@@ -2487,7 +2616,6 @@ fn cooldown_before_delivery(
 fn pushback_is_recorded_before_output_is_delivered() {
     let n: usize = 1 << 20;
     let sb = Sandbox::new("early-stderr", FAST);
-    let before = epoch_now();
     let child = sb
         .cmd(&["pr", "view", "5"])
         .env(
@@ -2500,14 +2628,10 @@ fn pushback_is_recorded_before_output_is_delivered() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let (until, running, o) = cooldown_before_delivery(&sb, child);
-    let until = until.expect("no cooldown record while stderr was undelivered");
+    let (secs, running, o) = cooldown_before_delivery(&sb, child);
+    let secs = secs.expect("no cooldown record while stderr was undelivered");
     assert!(running, "gh-paced had already finished delivering");
-    assert!(
-        until - before >= 899.0 && until - before < 1000.0,
-        "cooldown {} s",
-        until - before
-    );
+    assert!((secs - 900.0).abs() < 1.0, "cooldown {secs} s");
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert!(
         stderr(&o).contains(&format!("\n{}\n", "y".repeat(n))),
@@ -2520,7 +2644,6 @@ fn pushback_is_recorded_before_output_is_delivered() {
 
     let sb = Sandbox::new("early-include", FAST);
     let header = "HTTP/2.0 429 Too Many Requests\nRetry-After: 1200\r\n\r\n";
-    let before = epoch_now();
     let child = sb
         .cmd(&["api", "--include", "repos/o/r"])
         .env("FAKE_GH_STDOUT_HEAD", header)
@@ -2530,14 +2653,10 @@ fn pushback_is_recorded_before_output_is_delivered() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let (until, running, o) = cooldown_before_delivery(&sb, child);
-    let until = until.expect("no cooldown record while stdout was undelivered");
+    let (secs, running, o) = cooldown_before_delivery(&sb, child);
+    let secs = secs.expect("no cooldown record while stdout was undelivered");
     assert!(running, "gh-paced had already finished delivering");
-    assert!(
-        until - before >= 1199.0 && until - before < 1300.0,
-        "cooldown {} s",
-        until - before
-    );
+    assert!((secs - 1200.0).abs() < 1.0, "cooldown {secs} s");
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert!(
         o.stdout == format!("{header}{}\n", "x".repeat(n)).as_bytes(),
@@ -2596,30 +2715,48 @@ fn late_signal_ends_gh_paced_while_the_consumer_is_stalled() {
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{}", stderr(&o));
 }
 
-/// Both records of the cooldown, `test.json` and `test.cooldown`, end two days after `before`,
-/// and gh-paced's own pushback banner gives the two days as the cooldown it recorded. The banner
-/// comes from what gh-paced scanned before it died, while a reader's hook can still write the
-/// state file just before the process ends, so only the banner shows that gh-paced itself saw
-/// the wait. A copy of the scanner without it would print a shorter pause, or the two days with
-/// "an existing longer cooldown stays" (the reader having recorded them first).
-fn assert_two_day_cooldown(sb: &Sandbox, before: f64, err: &str) {
-    let line = err
+/// The audit's pushback record gives the two days as the cooldown
+/// gh-paced's own scanner called for, and both records of the
+/// cooldown, `test.json` and `test.cooldown`, run two days from when
+/// they were set.
+///
+/// The audit carries the part the banner used to. A reader's hook can
+/// still write a cooldown just before the process ends, so the state
+/// files alone don't show that gh-paced itself saw the wait, and the
+/// old form read the pause out of the banner for exactly that reason.
+/// A late signal bounds that banner's stderr write to two seconds
+/// from when the runner returns, though, and the bookkeeping stands
+/// in between: a main thread descheduled past them drops the words
+/// whole while the signal, the rescan and the cooldown are all
+/// correct, which three seconds of simulated deschedule duly failed.
+/// Needing the words inside the bound was a test choice, since the
+/// bound itself is the behaviour. The pushback record now names the
+/// scanner's own cooldown, and only the process that took the
+/// scanner writes one, so a copy without the wait records a shorter
+/// cooldown however the reader's hook did in the state files. The
+/// replay suite pins the warning and banner wording where nothing is
+/// flushed, and the consuming stopped-reader half still sees the
+/// banner in place, unbounded. Durations come from each record's own
+/// `set_at` rather than a reading this test took beforehand, which
+/// also drops the hundred seconds of drift the old comparison had to
+/// allow a descheduled bookkeeping.
+fn assert_two_day_cooldown(sb: &Sandbox, err: &str) {
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl"))
+        .unwrap_or_else(|e| panic!("audit: {e}\n{err}"));
+    let details: Vec<String> = audit
         .lines()
-        .find(|l| l.contains("is paused for "))
-        .unwrap_or_else(|| panic!("no pause in the banner:\n{err}"));
-    let secs: u64 = line
-        .split("is paused for ")
-        .nth(1)
-        .and_then(|rest| rest.split(' ').next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("unreadable pause: {line}\n{err}"));
-    assert!(
-        (172_790..172_900).contains(&secs),
-        "the banner gives {secs} s:\n{err}"
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|r| r["event"] == "pushback")
+        .map(|r| r["detail"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        details.len(),
+        1,
+        "one pushback record, from the process that took the scanner: {details:?}\n{err}"
     );
     assert!(
-        !err.contains("an existing longer cooldown stays"),
-        "gh-paced recorded a shorter cooldown than the reader's:\n{err}"
+        details[0].contains("; cooldown 172800 s"),
+        "gh-paced's own scanner didn't see the two days: {details:?}\n{err}"
     );
     for (file, key) in [
         ("state/test.json", Some("cooldown")),
@@ -2632,10 +2769,13 @@ fn assert_two_day_cooldown(sb: &Sandbox, before: f64, err: &str) {
         let until = cd["until"]
             .as_f64()
             .unwrap_or_else(|| panic!("{file}: {v}\n{err}"));
+        let set_at = cd["set_at"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{file}: {v}\n{err}"));
         assert!(
-            until - before >= 172_790.0 && until - before < 172_900.0,
+            (until - set_at - 172_800.0).abs() < 1.0,
             "{file}: cooldown {} s\n{err}",
-            until - before
+            until - set_at
         );
     }
 }
@@ -2652,7 +2792,10 @@ fn assert_two_day_cooldown(sb: &Sandbox, before: f64, err: &str) {
 /// that had already finished correctly. Nothing here is on that clock now. A stderr 429 comes
 /// first, and its cooldown record is the event the test waits for before it takes the account
 /// lock; the stdout reader then scans the open block and stands in the pushback hook, because
-/// the scanner already holds a signal and the lock it needs is the test's. The reader only
+/// the scanner already holds a signal and the lock it needs is the test's, and the test waits
+/// for the hook's lock descriptor before it signals (`wait_for_pushback_hook`), so that
+/// standing reader is observed rather than assumed. Stderr's signal hasn't changed since its
+/// own hook returned, which is what makes the descriptor the stdout reader's. The reader only
 /// looks at the cutoff once the hook returns, so it stands there however long the host takes, and the
 /// helper's lines keep the writer blocked if the reader runs ahead of the signal's bookkeeping.
 #[test]
@@ -2685,10 +2828,10 @@ fn a_late_signal_keeps_the_wait_from_a_header_block_already_read() {
     wait_for_file_text(&sb.path("state/test.cooldown"), "until");
     let held = hold_account_lock(&sb);
     go.release();
+    wait_for_pushback_hook(&sb, &child);
     wait_for_log(&sb, "end api -i repos/o/r");
     wait_for_gh_reaped(&child);
     wait_for_late_signal_loop(&child);
-    let before = epoch_now();
     // SAFETY: signalling our own child, which has not been reaped.
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
@@ -2696,11 +2839,14 @@ fn a_late_signal_keeps_the_wait_from_a_header_block_already_read() {
     drop(held);
     let (status, err) = exit_and_stderr(&mut child);
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{err}");
-    assert!(
-        err.contains("signal 15 arrived while its output was still being delivered"),
-        "the signal did not arrive while gh-paced was still reading: {err}"
-    );
-    assert_two_day_cooldown(&sb, before, &err);
+    // No words from the late banner: its stderr write gets two
+    // seconds from when the runner returns, and a descheduled main
+    // thread drops them whole through no fault of the signal. The
+    // waits above put gh-paced in its late-signal loop with delivery
+    // blocked, dying by TERM with the audit and cooldown below is
+    // what a signal that wasn't late couldn't produce, and the
+    // replay suite pins the wording where nothing is flushed.
+    assert_two_day_cooldown(&sb, &err);
 }
 
 /// After a late signal gh-paced still scans output gh wrote that it had not read. The test holds
@@ -2725,8 +2871,12 @@ fn a_late_signal_waits_for_a_reader_held_up_by_the_state_lock() {
 
 /// The two tests above: gh writes two 429 pages while the stdout reader waits for the account
 /// lock, which the test holds for at least `hold_after_signal_ms` after it sends TERM. gh
-/// writes nothing until the test holds the lock, so the reader's hook for the first page
-/// always waits.
+/// writes nothing until the test holds the lock, and the second page doesn't exist until the
+/// test has seen the reader standing in the first page's hook
+/// (`wait_for_pushback_hook`, with stderr still open and empty, so no other reader can stand
+/// there). Pages a second apart couldn't promise that, since a reader the host hadn't
+/// scheduled would find both in the pipe and scan them as one read, leaving the rescan
+/// nothing to do while the test still passed.
 ///
 /// The signal itself isn't in a timed loop any more. The old loop computed its deadline
 /// before it sent anything, so a test thread descheduled for the short caller's 100 ms sent
@@ -2745,10 +2895,12 @@ fn assert_late_signal_scans_the_unread_page(name: &str, hold_after_signal_ms: u6
     ]
     .join("\u{1f}");
     let hold_go = ReleaseFile::new(&sb, "hold-go");
+    let steps_go = ReleaseFile::new(&sb, "steps-go");
     let mut child = sb
         .cmd(&["api", "-i", "--paginate", "repos/o/r"])
         .env("FAKE_GH_GO", sb.path("go"))
         .env("FAKE_GH_STDOUT_STEPS", &steps)
+        .env("FAKE_GH_STEPS_GO", steps_go.path())
         .env("FAKE_GH_EXIT", "1")
         .env("FAKE_GH_HOLD_LINES", "512")
         .env("FAKE_GH_HOLD_GO", hold_go.path())
@@ -2759,10 +2911,12 @@ fn assert_late_signal_scans_the_unread_page(name: &str, hold_after_signal_ms: u6
     wait_for_log(&sb, "start api");
     let held = hold_account_lock(&sb);
     std::fs::write(sb.path("go"), "").unwrap();
+    wait_for_log(&sb, "step 1");
+    wait_for_pushback_hook(&sb, &child);
+    steps_go.release();
     wait_for_log(&sb, "end api");
     wait_for_gh_reaped(&child);
     wait_for_late_signal_loop(&child);
-    let before = epoch_now();
     // SAFETY: signalling our own child, which has not been reaped.
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
@@ -2773,11 +2927,14 @@ fn assert_late_signal_scans_the_unread_page(name: &str, hold_after_signal_ms: u6
     drop(held);
     let (status, err) = exit_and_stderr(&mut child);
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{err}");
-    assert!(
-        err.contains("signal 15 arrived while its output was still being delivered"),
-        "the signal did not arrive while gh-paced was still reading: {err}"
-    );
-    assert_two_day_cooldown(&sb, before, &err);
+    // No words from the late banner: its stderr write gets two
+    // seconds from when the runner returns, and a descheduled main
+    // thread drops them whole through no fault of the signal. The
+    // waits above put gh-paced in its late-signal loop with delivery
+    // blocked, dying by TERM with the audit and cooldown below is
+    // what a signal that wasn't late couldn't produce, and the
+    // replay suite pins the wording where nothing is flushed.
+    assert_two_day_cooldown(&sb, &err);
 }
 
 /// Take the account lock, as another gh-paced process recording a cooldown would hold it.
@@ -2838,7 +2995,7 @@ fn wait_for_reader_stopped(child: &std::process::Child) {
             None => panic!("gh-paced exited before its reader stopped"),
         }
         assert!(
-            begun.elapsed().as_secs_f64() < 120.0,
+            begun.elapsed().as_secs_f64() < 300.0,
             "the stdout reader never stopped (tee threads seen: {tee_threads_seen})"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2859,9 +3016,9 @@ fn wait_for_reader_stopped(child: &std::process::Child) {
 /// correctly. A helper's stderr now leaves that writer blocked on a pipe nobody reads, so
 /// the bookkeeping hasn't started however late the test runs, and draining stderr after the
 /// lock is free is what starts it. With `late`, the terminal is never read and does the same
-/// work, so gh-paced is still delivering when TERM arrives after the lock is let go; that
-/// half keeps stderr small, because a late banner has its own bound and shouldn't have to
-/// wait for a drain. Either way the cooldown must be the two days of the third page; before round 13 it
+/// work, so gh-paced is still delivering when TERM arrives after the lock is let go, and that
+/// half asks nothing of the late banner's words, whose two-second stderr bound starts when
+/// the runner returns. Either way the cooldown must be the two days of the third page; before round 13 it
 /// was the 1,200 s of the second, because a reader stopped at a cutoff
 /// handed the rest of stdout to a drainer that does not scan it, or, after a late signal, dropped
 /// it.
@@ -2916,7 +3073,6 @@ fn assert_stopped_reader_scans_what_gh_wrote(name: &str, late: bool) {
     // a copy through the bookkeeping's whole three-second wait, and no
     // probe after the fact can give that wait its time back.
     drop(held);
-    let before = epoch_now();
     // Reading stderr is what lets the consuming half's bookkeeping
     // start, and the lock is already free by then. The late half's
     // terminal is still blocked, so its TERM is late whenever it lands.
@@ -2935,15 +3091,32 @@ fn assert_stopped_reader_scans_what_gh_wrote(name: &str, late: bool) {
     let status = exit_within(&mut child, 300.0).expect("gh-paced never exited");
     let err = drain.join().unwrap();
     if late {
+        // The blocked terminal is what puts TERM after gh's exit, and
+        // the audit below is what shows the scan. The banner's words
+        // get two seconds a descheduled main thread can spend whole,
+        // so this half doesn't need them; the replay suite pins the
+        // wording where nothing is flushed.
         assert_eq!(status.signal(), Some(libc::SIGTERM), "{err}");
-        assert!(
-            err.contains("signal 15 arrived while its output was still being delivered"),
-            "the signal did not arrive while gh-paced was still delivering: {err}"
-        );
     } else {
         assert_eq!(status.code(), Some(1), "{err}");
+        // No late signal, so nothing bounds this banner: the drain
+        // above read it however long the host took. This is the
+        // in-place wording proof the late halves can't honestly ask
+        // for, pause included, and no reader's hook got the lock
+        // first here, since the test held it until the reader stopped.
+        assert!(
+            err.contains("GH-PACED PUSHBACK [test] GitHub refused or throttled"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "every paced gh call for this account on this host is paused for 172800 s, until "
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("an existing longer cooldown stays"), "{err}");
     }
-    assert_two_day_cooldown(&sb, before, &err);
+    assert_two_day_cooldown(&sb, &err);
     if let Some(reader) = reader {
         // What the reader took before it stopped was delivered too, in order.
         let seen = reader.join().unwrap();
@@ -4577,11 +4750,14 @@ fn an_admin_only_endpoint_is_refused_before_github() {
 }
 
 /// #592: the unknown-403 wait holds only a call that failed, is capped by GH_PACED_MAX_WAIT,
-/// and ends when the caller sends a signal, which gh-paced then dies by.
+/// and ends when the caller sends a signal, which gh-paced then dies by. The wait is the
+/// longest the configuration allows, because the signal has to land inside it: thirty seconds
+/// was a window this test had chosen for itself, and three hundred is the same question with
+/// the host left out of it.
 #[test]
 fn the_unknown_403_wait_is_bounded_and_interruptible() {
     let config = r#"{"read": {"per_minute": 60, "burst": 10, "per_hour": 500},
-                     "unknown_403_backoff_secs": 30}"#;
+                     "unknown_403_backoff_secs": 300}"#;
     let sb = Sandbox::new("unknown-403-bounds", config);
     let unknown = ("FAKE_GH_STDERR", "gh: HTTP 403");
     // gh succeeded despite the 403 text: no wait, and the message
@@ -4605,7 +4781,7 @@ fn the_unknown_403_wait_is_bounded_and_interruptible() {
         stderr(&o)
     );
 
-    // A TERM during the 30 s wait ends it, and gh-paced dies by TERM.
+    // A TERM during the 300 s wait ends it, and gh-paced dies by TERM.
     let mut c = sb.cmd(&["api", "repos/o/r"]);
     c.env(unknown.0, unknown.1)
         .env("FAKE_GH_EXIT", "1")
@@ -4616,7 +4792,7 @@ fn the_unknown_403_wait_is_bounded_and_interruptible() {
     // The banner is flushed before the wait begins.
     let mut seen = String::new();
     let mut buf = [0u8; 4096];
-    while !seen.contains("this call alone waits 30 s") {
+    while !seen.contains("this call alone waits 300 s") {
         let n = std::io::Read::read(&mut err, &mut buf).unwrap();
         assert!(n > 0, "stderr ended early: {seen}");
         seen.push_str(&String::from_utf8_lossy(&buf[..n]));
@@ -8074,7 +8250,12 @@ fn process_running(pid: u32) -> bool {
 
 /// Ctrl-C while a capture holds: the fake logs its own process ID and a descendant's, then never
 /// answers. The test waits for that line rather than for a clock, writes the terminal's interrupt
-/// character, and then polls with bounds far past anything the work needs.
+/// character, and then polls with bounds far past anything the work needs. The interrupt itself
+/// still has to land inside the capture it interrupts, and that window is the production bound
+/// rather than anything this test chose: ten seconds for the identity proof, which no setting
+/// moves, while the refresh below is given an hour so its twenty isn't a window at all. A test
+/// thread descheduled past the identity bound finds the capture already timed out and its group
+/// gone, and the assertions say so rather than passing for another reason.
 ///
 /// A pseudo-terminal is the point. The capture sits in its own process group so a timeout can stop
 /// a descendant too, which means the terminal signals gh-paced alone; reusing the interactive
@@ -8082,7 +8263,8 @@ fn process_running(pid: u32) -> bool {
 /// ignores a terminal-generated signal on the grounds that the terminal already signalled
 /// everybody. A signal sent by a process passes with that mistake in place.
 fn assert_terminal_interrupt_ends_a_capture(name: &str, hold_var: &str, hold_event: &str) {
-    let sb = Sandbox::new(name, FAST);
+    let config = FAST.replacen('{', r#"{"rate_limit_timeout_secs": 3600, "#, 1);
+    let sb = Sandbox::new(name, &config);
     let mut cmd = sb.cmd(&["pr", "view", "5"]);
     cmd.env(hold_var, "1")
         .stdin(Stdio::null())
@@ -9827,6 +10009,139 @@ fn audit_text(sb: &Sandbox) -> String {
         .join("\n")
 }
 
+/// Error labels, an escaped named credential and a literal
+/// `\u0074oken:` in a search, with the same spellings where api data
+/// stands beside them.
+///
+/// The guide said the shipped tests carried `search issues` for these
+/// spellings when no shipped test named one of them: the search cases
+/// that stood here were named keys and bearer spellings, so the
+/// prices rested on probes in every route. Gh's own search commands
+/// never refuse a credential, which is why `TokenError:` travels in
+/// the query while it refuses as data, and what the searched audit
+/// keeps is the separate half of each case. This table carries
+/// `search issues`, an api search field (`api search/issues -f q=`)
+/// and a field file. The other search commands, an api search
+/// endpoint or `--input`, a GraphQL search variable and the rest of
+/// the api routes still answer through probes.
+#[test]
+fn error_labels_and_search_spellings_keep_their_prices() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    // One spelling, whether the searched audit keeps the value, and
+    // whether api data refuses it. A search runs every one of them,
+    // and the fake has to hold the value for that to mean travel
+    // rather than a call that quietly didn't happen.
+    let cases: Vec<(&str, String, bool, bool)> = vec![
+        // A traceback names the key it couldn't find, and a
+        // hash-shaped cache key can't be told from a secret somebody
+        // named one with.
+        ("key", format!("KeyError: '{FAKE}'"), true, false),
+        ("value", format!("ValueError: {FAKE}"), true, false),
+        ("error", format!("Error: {FAKE}"), true, false),
+        // Where the bargain stops: data refuses these, and a search
+        // scrubs them out of its record.
+        ("token-error", format!("TokenError: {FAKE}"), false, true),
+        ("auth-error", format!("AuthError: {FAKE}"), false, true),
+        (
+            "escaped",
+            format!(r#"["{{\"token\":\"{FAKE}\"}}"] # note"#),
+            true,
+            true,
+        ),
+        ("literal", format!(r"\u0074oken: {FAKE}"), true, false),
+        ("bare-comment", format!("# {FAKE}"), true, false),
+        ("alone", FAKE.to_string(), true, false),
+        // The named control, so a scrubber that stopped scrubbing
+        // searches altogether couldn't pass this table.
+        ("named", format!("token={FAKE}"), false, true),
+    ];
+    for (name, query, audit_keeps, api_refuses) in &cases {
+        let sb = Sandbox::new(&format!("label-search-{name}"), ROOMY);
+        let o = sb.run(&["search", "issues", query], &[]);
+        assert_eq!(o.status.code(), Some(0), "{name} search: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), 1, "{name} search: {:?}", sb.log());
+        assert!(
+            what_the_fake_held(&sb).contains(FAKE),
+            "{name} search: the value never reached gh"
+        );
+        assert_eq!(
+            audit_text(&sb).contains(FAKE),
+            *audit_keeps,
+            "{name} search audit: {}",
+            audit_text(&sb)
+        );
+
+        // An api search field and a field file answer as data does,
+        // and neither leaves the value in a record.
+        let sb = Sandbox::new(&format!("label-api-search-{name}"), ROOMY);
+        let field = format!("q={query}");
+        let o = sb.run(&["api", "search/issues", "-f", &field], &[]);
+        if *api_refuses {
+            assert_eq!(
+                o.status.code(),
+                Some(64),
+                "{name} api search: {}",
+                stderr(&o)
+            );
+            assert_eq!(route_starts(&sb), 0, "{name} api search ran gh");
+        } else {
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "{name} api search: {}",
+                stderr(&o)
+            );
+            assert_eq!(route_starts(&sb), 1, "{name} api search: {:?}", sb.log());
+            assert!(
+                what_the_fake_held(&sb).contains(FAKE),
+                "{name} api search: the value never reached gh"
+            );
+        }
+        assert!(
+            !audit_text(&sb).contains(FAKE),
+            "{name} api search audit: {}",
+            audit_text(&sb)
+        );
+
+        let (sb, o) = run_body_route("field-file", &format!("{query}\n"));
+        if *api_refuses {
+            assert_eq!(
+                o.status.code(),
+                Some(64),
+                "{name} field file: {}",
+                stderr(&o)
+            );
+            assert_eq!(route_starts(&sb), 0, "{name} field file ran gh");
+        } else {
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "{name} field file: {}",
+                stderr(&o)
+            );
+            assert_eq!(route_starts(&sb), 1, "{name} field file");
+            assert!(
+                what_the_fake_held(&sb).contains(FAKE),
+                "{name} field file: the value never reached gh"
+            );
+        }
+        assert!(
+            !audit_text(&sb).contains(FAKE),
+            "{name} field file audit: {}",
+            audit_text(&sb)
+        );
+    }
+    // Ordinary tracebacks beside them, in the search and as data.
+    for query in ["KeyError: 'session123'", "KeyError: 'abc123456'"] {
+        let sb = Sandbox::new("label-ordinary-search", ROOMY);
+        let o = sb.run(&["search", "issues", query], &[]);
+        assert_eq!(o.status.code(), Some(0), "{query}: {}", stderr(&o));
+        let (sb, o) = run_body_route("field-file", &format!("{query}\n"));
+        assert_eq!(o.status.code(), Some(0), "{query} field: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), 1, "{query} field");
+    }
+}
+
 /// The escaped stringified limit every document names, pinned where
 /// the documents put it. `"{\"token\": \"FAKE-…\"}"` under a heading or
 /// inside a fence travels as a field file, as `--input` and inside a
@@ -10026,8 +10341,13 @@ fn the_credential_joins_refuse_api_data_while_prose_routes_carry_it() {
 /// splits belong here too, since they're the claim: the same `Log:`
 /// line unfenced and a shaped word behind a tight marker pay the
 /// api price and travel as prose, with the audit clean either way.
-/// Unit tests over field files and body strings carried all of this
-/// before, which left the route behaviour resting on a probe.
+/// The content joins that came after stand here too: a hex float, a
+/// nested block comment in both markers, an emoji host and a Hangul
+/// blank inside a loose container refuse on every route, their
+/// ordinary neighbours run, and a second document behind a nested
+/// comment keeps the api and prose exits apart. Unit tests over
+/// field files and body strings carried all of this before, which
+/// left the route behaviour resting on a probe.
 #[test]
 fn this_rounds_joins_answer_on_every_body_route() {
     const FAKE: &str = "FAKE-SYNTH-123456";
@@ -10113,5 +10433,316 @@ fn this_rounds_joins_answer_on_every_body_route() {
                 route.name
             );
         }
+    }
+    for content in [
+        "[x, 0x1.8p9999]",
+        "(* (* c *) *) [1e999]",
+        "/* /* c */ */ [1e999]",
+        "[x, //\u{1f600}.com, 1e999]",
+        "[x,\u{3164}1e999]",
+    ] {
+        for route in BODY_ROUTES {
+            let (sb, o) = run_body_route(route.name, content);
+            assert_eq!(
+                o.status.code(),
+                Some(65),
+                "{} {content:?}: {}",
+                route.name,
+                stderr(&o)
+            );
+            assert_eq!(route_starts(&sb), 0, "{} {content:?}", route.name);
+        }
+    }
+    for content in ["[x, 0x1.8p1]", "(* (* c *) *) [1]"] {
+        for route in BODY_ROUTES {
+            let (sb, o) = run_body_route(route.name, content);
+            assert_eq!(
+                o.status.code(),
+                Some(0),
+                "{} {content:?}: {}",
+                route.name,
+                stderr(&o)
+            );
+            assert_eq!(route_starts(&sb), 1, "{} {content:?}", route.name);
+        }
+    }
+    for route in BODY_ROUTES {
+        let (sb, o) = run_body_route(route.name, "[1] (* (*c*) *) [2]");
+        assert_eq!(
+            o.status.code(),
+            Some(if route.api { 64 } else { 65 }),
+            "{}: {}",
+            route.name,
+            stderr(&o)
+        );
+        assert_eq!(route_starts(&sb), 0, "{}", route.name);
+    }
+}
+
+/// A target's query goes whole on the command routes that carry
+/// one, and a query's `+` is a space only where a query stands.
+/// The routes here are a clone, a homepage, a gist clone, issue
+/// and run URLs, `-R`, an api endpoint, `search/issues`, a
+/// header and a search query's audit; title, gist, workflow and
+/// recover content rests on probes, since those routes meet the
+/// content guard alone.
+#[test]
+fn a_target_query_goes_whole_and_its_plus_is_a_space() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    let run = |args: Vec<String>| {
+        let sb = Sandbox::new("query-seat", ROOMY);
+        let shown: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let o = sb.run(&shown, &[]);
+        (sb, o)
+    };
+    let refuse: Vec<Vec<String>> = vec![
+        vec![
+            "repo".into(),
+            "clone".into(),
+            format!("https://github.com/o/r?x=Bearer {FAKE}"),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            format!("https://github.com/o/r?x=Bearer+{FAKE}"),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            format!("https://github.com/o/r?x=Digest realm=\"r\", response=\"{FAKE}\""),
+        ],
+        vec![
+            "repo".into(),
+            "edit".into(),
+            "o/r".into(),
+            "--homepage".into(),
+            format!("https://e.com/x?y=Bearer {FAKE}"),
+        ],
+        vec![
+            "gist".into(),
+            "clone".into(),
+            format!("https://gist.github.com/o/abc?x=Bearer+{FAKE}"),
+        ],
+        vec![
+            "issue".into(),
+            "view".into(),
+            format!("https://github.com/o/r/issues/1?x=Bearer {FAKE}"),
+        ],
+        vec![
+            "run".into(),
+            "view".into(),
+            format!("https://github.com/o/r/actions/runs/1?x=Bearer+{FAKE}"),
+        ],
+        vec![
+            "issue".into(),
+            "list".into(),
+            "-R".into(),
+            format!("github.com/o/r?x=Bearer {FAKE}"),
+        ],
+        vec!["api".into(), format!("user?x=Bearer+{FAKE}")],
+        vec!["api".into(), format!("search/issues?q=Bearer+{FAKE}")],
+        vec!["api".into(), format!("user?x=1;y=Bearer+{FAKE}")],
+        vec![
+            "api".into(),
+            format!("user?x=Digest+realm=\"r\",+response=\"{FAKE}\""),
+        ],
+        vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: https://e.com/x?y=Bearer+{FAKE}"),
+        ],
+    ];
+    for args in refuse {
+        let (sb, o) = run(args.clone());
+        assert_eq!(o.status.code(), Some(64), "{args:?}: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), 0, "{args:?}");
+        assert!(!audit_text(&sb).contains(FAKE), "{args:?} audit");
+        assert!(!stderr(&o).contains(FAKE), "{args:?} stderr");
+    }
+    // The seats nothing form-decodes keep their `+`, ordinary
+    // queries run, and the arguments beside a query keep their
+    // words because each one is scrubbed on its own first.
+    let run_cases: Vec<Vec<String>> = vec![
+        vec!["api".into(), format!("user#x=Bearer+{FAKE}")],
+        vec!["api".into(), format!("repos/o/Bearer+{FAKE}")],
+        vec!["api".into(), format!("user;x=Bearer+{FAKE}")],
+        vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: Bearer+{FAKE}"),
+        ],
+        vec!["api".into(), "user?x=oauth+2.0+flows".into()],
+        vec!["api".into(), "search/issues?q=hello+world".into()],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "https://github.com/o/r?x=1".into(),
+            "mydir".into(),
+        ],
+    ];
+    for args in run_cases {
+        let (sb, o) = run(args.clone());
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), 1, "{args:?}");
+        if args.iter().any(|a| a == "mydir") {
+            assert!(
+                audit_text(&sb).contains("mydir"),
+                "the next argument went too"
+            );
+        }
+    }
+    // The searched audit beside them: invisible spacing behind a
+    // name scrubs clean, and a fragment costs the rest of its
+    // own query, which is the stated price of taking it whole.
+    for query in [
+        format!("token\u{200b}{FAKE}"),
+        format!("machine h login u password\u{202a}{FAKE}"),
+        format!("curl\u{3164}-u user:{FAKE}"),
+        format!("https://github.com/o/r?x=Bearer {FAKE}"),
+    ] {
+        let (sb, o) = run(vec!["search".into(), "issues".into(), query.clone()]);
+        assert_eq!(o.status.code(), Some(0), "{query:?}");
+        assert!(
+            what_the_fake_held(&sb).contains(FAKE),
+            "{query:?} never reached gh"
+        );
+        assert!(!audit_text(&sb).contains(FAKE), "{query:?} audit");
+    }
+    let (sb, o) = run(vec![
+        "search".into(),
+        "issues".into(),
+        "see https://e.com/a#section and details".into(),
+        "--limit".into(),
+        "5".into(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(audit_text(&sb).contains("see https://e.com/a"));
+    assert!(!audit_text(&sb).contains("details"));
+}
+
+/// Both sides of an atom's punctuation answer on the api routes
+/// a field takes, with ordinary shapes and scheme prose running
+/// beside them. This test carries a field file, an inline field,
+/// `--input`, a header and a search query's audit; the other
+/// body routes rest on probes.
+#[test]
+fn atoms_base64_and_scheme_prose_answer_on_api_routes() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    const B64: &str = "dXNlcjpwYXNz";
+    let field = |content: &str, route: &str| {
+        let sb = Sandbox::new("atom-route", ROOMY);
+        let file = sb.path("content.txt");
+        std::fs::write(&file, content).unwrap();
+        let file_s = file.display().to_string();
+        let files_seen = sb.path("files.out");
+        let args: Vec<String> = match route {
+            "field-file" => vec![
+                "api".into(),
+                "-X".into(),
+                "POST".into(),
+                "repos/o/r/issues".into(),
+                "-F".into(),
+                format!("data=@{file_s}"),
+            ],
+            "input" => vec![
+                "api".into(),
+                "-X".into(),
+                "POST".into(),
+                "repos/o/r/issues".into(),
+                "--input".into(),
+                file_s,
+            ],
+            _ => vec![
+                "api".into(),
+                "user".into(),
+                "-f".into(),
+                format!("data={content}"),
+            ],
+        };
+        let shown: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let o = sb.run(
+            &shown,
+            &[("FAKE_GH_FILES_FILE", files_seen.to_str().unwrap())],
+        );
+        (sb, o)
+    };
+    let shaped = [
+        format!("token: $TOKEN python3 {FAKE}:20\n"),
+        format!("token: expired {FAKE}=no\n"),
+        format!("oauth 2.0 {FAKE}:20\n"),
+        format!("token: expired # {FAKE}:20\n"),
+        format!("token: expired, {FAKE}:20\n"),
+        "token: expired syntheticsecret1.2\n".to_string(),
+        format!("oauth 2.0 {B64}\n"),
+        format!("basic caf\u{e9} {B64}\n"),
+        format!("Bearer $TOKEN {B64}\n"),
+        format!("token: expired # {B64}\n"),
+    ];
+    for content in &shaped {
+        for route in ["field-file", "inline"] {
+            let (sb, o) = field(content, route);
+            assert_eq!(
+                o.status.code(),
+                Some(64),
+                "{route} {content:?}: {}",
+                stderr(&o)
+            );
+            assert_eq!(route_starts(&sb), 0, "{route} {content:?}");
+            assert!(!audit_text(&sb).contains(FAKE), "{route} {content:?} audit");
+            assert!(!audit_text(&sb).contains(B64), "{route} {content:?} audit");
+        }
+        let sb = Sandbox::new("atom-search", ROOMY);
+        let o = sb.run(&["search", "issues", content.trim()], &[]);
+        assert_eq!(o.status.code(), Some(0), "{content:?}");
+        assert!(
+            !audit_text(&sb).contains(FAKE),
+            "{content:?} searched audit"
+        );
+        assert!(!audit_text(&sb).contains(B64), "{content:?} searched audit");
+    }
+    let (sb, o) = field(&format!("token: expired # {FAKE}:20\n"), "input");
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert_eq!(route_starts(&sb), 0);
+    for header in [
+        format!("Accept: token: expired # {FAKE}:20"),
+        format!("Accept: token: expired # {B64}"),
+        "Accept: jwt hs256 tokens".to_string(),
+    ] {
+        let sb = Sandbox::new("atom-header", ROOMY);
+        let o = sb.run(&["api", "user", "-H", &header], &[]);
+        assert_eq!(o.status.code(), Some(64), "{header:?}: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), 0, "{header:?}");
+        assert!(!audit_text(&sb).contains(FAKE), "{header:?} audit");
+    }
+    for content in [
+        "token: $TOKEN docker run python:3.12-slim\n",
+        "token: $TOKEN docker run postgres:16.2-alpine3.19\n",
+        "token: $TOKEN docker run python:3.12.4-slim-bookworm\n",
+        "token: $TOKEN python3 test123.py\n",
+        "token: $TOKEN curl --socks5 host https://e.com/a\n",
+        "token: $TOKEN curl --output=response2024.json https://e.com/a\n",
+        "token: $TOKEN tar --file=backup2024.tar .\n",
+        "token: expired openssl3\n",
+        "token: expired sqlite3\n",
+        "token: expired x86_64\n",
+        "token: expired aarch64\n",
+        "token: expired sha-256\n",
+        "jwt hs256 tokens\n",
+        "digest sha256 hashes\n",
+        "basic utf8\n",
+        "kerberos krb5 tickets\n",
+        "ntlm ntlmv2 hashes\n",
+        "oauth 2.0\u{2014}flows\n",
+    ] {
+        let (sb, o) = field(content, "field-file");
+        assert_eq!(o.status.code(), Some(0), "{content:?}: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), 1, "{content:?}");
+        assert!(
+            what_the_fake_held(&sb).contains(content.trim()),
+            "{content:?} never reached gh: {:?}",
+            what_the_fake_held(&sb)
+        );
     }
 }
