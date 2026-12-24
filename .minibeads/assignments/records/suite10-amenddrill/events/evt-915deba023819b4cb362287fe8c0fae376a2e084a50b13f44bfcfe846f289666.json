@@ -1,0 +1,40 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-915deba023819b4cb362287fe8c0fae376a2e084a50b13f44bfcfe846f289666",
+  "op_id": "op-adrill-claim",
+  "op_fingerprint": "452b7a8d7b3a3521560c5206b25e558e399e293e8dbafb7450bc1b546b4ddfdb",
+  "assignment_id": "suite10-amenddrill",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 269,
+  "causal_predecessors": [
+    "evt-c87b416ccf44c81c233e36060717d0ced0a3c59743cff06b28a0eabfd2a0d90b"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-adrill-worker",
+    "agent_generation_digest": "sha256:adrill-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T13:10:31.138953910Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "claimed",
+    "payload": {
+      "claim": {
+        "schema": "mb-assignment-claim/1",
+        "assignment_id": "suite10-amenddrill",
+        "holder": {
+          "registry": "dev-agent-utils",
+          "lane": "suite10-adrill-worker",
+          "agent_generation_digest": "sha256:adrill-worker-20261224"
+        },
+        "generation": 1,
+        "claimed_at": "2026-12-24T13:10:31.138953910Z",
+        "until": "2026-12-24T17:10:31.138953910Z",
+        "op_id": "op-adrill-claim"
+      },
+      "to_state": "working"
+    }
+  },
+  "hash": "6131b5ca1be49b0806f325af8dc6a282eed85f7f5d91a4152f72564d202499fc"
+}

@@ -8,6 +8,7 @@ runs in a component suite that builds nothing.
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import os
 import subprocess
@@ -22,7 +23,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def test_drills_name_every_receipt() -> None:
     text = (REPO_ROOT / "scripts/suite10_drills.py").read_text()
     for name in ("expired holder", "torn event", "outbox replay",
-                 "merge conflict", "rollback", "moved store"):
+                 "merge conflict", "rollback", "moved store",
+                 "amend widens", "amend narrows"):
         assert name in text
 
 
@@ -46,6 +48,37 @@ def test_the_receipt_total_matches_the_script() -> None:
     for name in drills.SKIPPABLE:
         assert f"def {name}(" in text, name
     assert set(drills.host_skips()) <= set(drills.SKIPPABLE)
+
+
+def test_every_drill_that_prints_a_receipt_is_run() -> None:
+    """The receipt total counts `self.receipt(` calls, so a drill that is
+    written but left out of `run_all` would still be counted. Hold the two to
+    each other: the methods that print a receipt are exactly the ones
+    `run_all` calls, and the amend drills are among them."""
+    tree = ast.parse((REPO_ROOT / "scripts/suite10_drills.py").read_text())
+    drill = next(node for node in tree.body
+                 if isinstance(node, ast.ClassDef) and node.name == "Drill")
+    methods = {node.name: node for node in drill.body
+               if isinstance(node, ast.FunctionDef)}
+
+    def self_calls(function: ast.FunctionDef) -> set[str]:
+        return {node.func.attr for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "self"}
+
+    def self_refs(function: ast.FunctionDef) -> set[str]:
+        return {node.attr for node in ast.walk(function)
+                if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"}
+
+    printing = {name for name, function in methods.items()
+                if "receipt" in self_calls(function)}
+    assert {"amend_widens", "amend_narrows"} <= printing
+    run = self_refs(methods["run_all"]) & set(methods)
+    assert printing <= run, sorted(printing - run)
 
 
 def test_a_host_without_strace_skips_by_name_and_says_so(
@@ -90,6 +123,11 @@ def test_drills_live(tmp_path: Path) -> None:
     # count that assumed every tool: passes plus skips is every receipt.
     assert sorted(skipped) == sorted(drills.host_skips()), proc.stdout
     assert len(passed) + len(skipped) == drills.RECEIPTS, proc.stdout
+    # Neither amend drill needs a tool the host might lack, so both pass
+    # everywhere instead of being skipped by name.
+    for name in ("amend widens the bound", "amend narrows the bound"):
+        assert any(line.startswith(f"{name}: PASS — ") for line in passed), \
+            proc.stdout
     assert lines[-1].startswith(f"drills: {len(passed)} passed, "
                                 f"{len(skipped)} skipped"), lines[-1]
 

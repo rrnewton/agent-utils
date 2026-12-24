@@ -14,6 +14,18 @@ prints one receipt per drill. What each one really does:
   live work (it keeps everything), then the store is moved to a new directory.
   Neither of those interrupts anything. An earlier version of this docstring
   promised interrupted redaction and recycling; it did not deliver them.
+- amend widens: a lane whose check refused a file outside its writable set
+  can't widen its own bound, reports blocked, and waits for the coordinator,
+  who widens it with a reason. Amending doesn't resume the lane; the lane
+  does that itself. The check recorded before the amendment stops counting
+  (the finish is refused naming the amendment and its reason), a fresh check
+  passes, and the finish passes. Finished work can't be amended.
+- amend narrows: a coordinator takes a prefix back out. A pass recorded on the
+  wider set doesn't carry the finish, even though the set is back to its
+  original spelling; a fresh check refuses the path the amendment shut, and
+  the verb itself refuses to remove a prefix the set doesn't hold, one a
+  broader prefix still covers, or the last one. The lane then finishes on
+  what it may still write.
 - interrupted recycle (after the delete): the one real interruption. The
   recycle runs under `strace` with the journal's `fsync` stalled for ten
   minutes, and the drill SIGKILLs it once the allocation directory is gone,
@@ -68,7 +80,7 @@ LATER = "2026-12-23T14:00:00Z"
 #: Receipts the drills print when every tool is present, and which of the
 #: drills may be skipped (and why) when one isn't. The test holds the output
 #: to these, so a drill can't be dropped or skipped silently.
-RECEIPTS = 10
+RECEIPTS = 12
 SKIPPABLE = ("interrupted_recycle", "pid_namespace", "masked_proc_namespace")
 
 #: How long a stalled syscall sleeps. It is not a timing the drills depend
@@ -340,6 +352,150 @@ class Drill:
         self.receipt("redaction dry run and moved store",
                      "dry run wrote nothing; relative scratch travelled")
 
+    def amendable(self, name: str, *files: str) -> Path:
+        """A claimed lane whose writable set is `src`, with `files` written
+        under its worktree root (the store's parent) for its outputs to name."""
+        store = self.fresh(name)
+        self.dispatch(store, **{"--writable": "src"})
+        self.run(store, "assignment", "claim", "a", "--op", "k1",
+                 "--at", T0, lane="w1")
+        for rel in files:
+            path = store.parent / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("data\n")
+        return store
+
+    def check_writable(self, store: Path, op: str, *paths: str,
+                       expect: int) -> subprocess.CompletedProcess[str]:
+        return self.run(store, "assignment", "check-writable", "a", "--op", op,
+                        "--claim-generation", "1", "--root", ".", *paths,
+                        lane="w1", expect=expect)
+
+    def finish(self, store: Path, op: str,
+               expect: int) -> subprocess.CompletedProcess[str]:
+        return self.run(store, "assignment", "report", "a", "--kind",
+                        "finished", "--op", op, "--claim-generation", "1",
+                        "--non-code-output", "a report", "--handoff-ref",
+                        "h.md", "--validation-ref", "read back",
+                        "--declared-outputs-collected", lane="w1",
+                        expect=expect)
+
+    def amend(self, store: Path, op: str, reason: str, *prefixes: str,
+              lane: str = "coord", expect: int = 0
+              ) -> subprocess.CompletedProcess[str]:
+        """`prefixes` are the flags and values, e.g. `--add-prefix`, `docs`."""
+        return self.run(store, "assignment", "amend", "a", "--op", op,
+                        "--reason", reason, *prefixes, lane=lane,
+                        expect=expect)
+
+    def view(self, store: Path) -> dict:
+        return json.loads(
+            self.run(store, "assignment", "show", "a", "--json").stdout)
+
+    @staticmethod
+    def said(proc: subprocess.CompletedProcess[str]) -> str:
+        """What a command told the caller. Which stream carries a refusal is
+        the tool's business; the drills hold it to the words."""
+        return proc.stdout + proc.stderr
+
+    def amend_widens(self) -> None:
+        reason = "the lockfile has to move with the version bump"
+        store = self.amendable("amend-widen", "src/lib.rs", "Cargo.lock")
+        outputs = ("src/lib.rs", "Cargo.lock")
+        # The lane's work touches a file its dispatch didn't list, so its own
+        # check refuses and the finish door keeps that verdict.
+        refused = self.check_writable(store, "k2", *outputs, expect=65)
+        assert ("Cargo.lock is outside the declared writable set"
+                in self.said(refused)), self.said(refused)
+        self.finish(store, "f1", expect=75)
+        # A lane that could widen its own bound would have none.
+        own = self.amend(store, "a0", "mine", "--add-prefix", "Cargo.lock",
+                         lane="w1", expect=1)
+        assert "not-the-coordinator" in self.said(own), self.said(own)
+        self.run(store, "assignment", "report", "a", "--kind", "blocked",
+                 "--op", "b1", "--claim-generation", "1",
+                 "--actor-needed", "coord", "--need",
+                 "Cargo.lock in the writable set", "--reachability", "alive",
+                 lane="w1")
+        assert self.view(store)["state"] == "blocked-actor"
+        line = self.amend(store, "a1", reason,
+                          "--add-prefix", "Cargo.lock").stdout
+        assert "writable-set-amended=1" in line and "drill/w1" in line, line
+        widened = self.view(store)
+        assert widened["facts"]["writable_set"]["prefixes"] == [
+            "src", "Cargo.lock"], widened["facts"]["writable_set"]
+        amendment = widened["writable_amendments"][0]
+        assert amendment["added"] == ["Cargo.lock"], amendment
+        assert amendment["reason"] == reason, amendment
+        assert widened["claim"]["generation"] == 1, "the lane lost its claim"
+        # The coordinator moved the bound, not the lane: it is still blocked
+        # until it resumes itself.
+        assert widened["state"] == "blocked-actor", widened["state"]
+        self.run(store, "assignment", "state", "a", "--to", "working", "--op",
+                 "s1", "--claim-generation", "1", "--reason",
+                 "the coordinator widened the bound", lane="w1")
+        assert self.view(store)["state"] == "working"
+        # The verdict on record judged the old set, whichever way it went.
+        stale = self.said(self.finish(store, "f2", expect=75))
+        assert "amended" in stale and reason in stale, stale
+        passed = self.check_writable(store, "k3", *outputs, expect=0)
+        assert "2 paths inside the declared writable set" in passed.stdout, \
+            passed.stdout
+        done = self.finish(store, "f3", expect=0).stdout
+        assert done.startswith("DONE: a"), done
+        late = self.amend(store, "a2", "too late", "--add-prefix", "docs",
+                          expect=1)
+        assert "not-live" in self.said(late), self.said(late)
+        self.run(store, "assignment", "doctor")
+        self.receipt("amend widens the bound",
+                     "a blocked lane's check refused Cargo.lock (65) and it "
+                     "couldn't widen its own bound; the coordinator did, with "
+                     "a reason, and the lane stayed blocked until it resumed; "
+                     "the old check stopped counting (the finish named the "
+                     "amendment and its reason), a fresh check passed, the "
+                     "finish passed, and finished work wouldn't amend")
+
+    def amend_narrows(self) -> None:
+        reason = "docs belongs to another lane"
+        store = self.amendable("amend-narrow", "src/lib.rs", "docs/n.md")
+        self.amend(store, "n1", "docs too", "--add-prefix", "docs")
+        # A pass on the wider set, recorded while it was the bound.
+        self.check_writable(store, "c1", "src/lib.rs", "docs/n.md", expect=0)
+        narrowed = self.amend(store, "n2", reason, "--remove-prefix", "docs")
+        assert "writable-set-amended=2" in narrowed.stdout, narrowed.stdout
+        # The verb refuses what narrowing can't mean, and writes nothing.
+        for op, prefix, words in (
+                ("n3", "docs", "prefix-not-in-set"),
+                ("n4", "src/lib.rs", "still covers it"),
+                ("n5", "src", "at least one path prefix")):
+            refusal = self.amend(store, op, "refused", "--remove-prefix",
+                                 prefix, expect=1)
+            assert words in self.said(refusal), self.said(refusal)
+        view = self.view(store)
+        assert view["facts"]["writable_set"]["prefixes"] == ["src"], view
+        assert len(view["writable_amendments"]) == 2, view
+        # The set reads as the dispatch wrote it, yet the pass on the wider
+        # one still doesn't carry the finish: amending retires it, not a
+        # comparison of sets.
+        stale = self.said(self.finish(store, "f1", expect=75))
+        assert "amended" in stale and reason in stale, stale
+        shut = self.check_writable(store, "c2", "src/lib.rs", "docs/n.md",
+                                   expect=65)
+        assert ("docs/n.md is outside the declared writable set [src]"
+                in self.said(shut)), self.said(shut)
+        self.finish(store, "f2", expect=75)
+        self.check_writable(store, "c3", "src/lib.rs", expect=0)
+        done = self.finish(store, "f3", expect=0).stdout
+        assert done.startswith("DONE: a"), done
+        self.run(store, "assignment", "doctor")
+        self.receipt("amend narrows the bound",
+                     "after the coordinator took docs back out, the pass "
+                     "recorded on the wider set no longer carried the finish "
+                     "though the set read as dispatched, a fresh check refused "
+                     "docs/n.md (65), the verb refused a prefix the set "
+                     "doesn't hold, one a broader prefix covers, and the last "
+                     "one, and the lane finished on src alone")
+
     def finished_with_allocation(self, name: str) -> Path:
         """A closed, harvested assignment whose allocation holds one file."""
         store = self.fresh(name)
@@ -561,7 +717,8 @@ class Drill:
     def run_all(self) -> int:
         for drill in (self.expired_holder, self.torn_and_pending,
                       self.outbox_replay, self.merge_and_rollback,
-                      self.interrupted_and_moved, self.interrupted_recycle,
+                      self.interrupted_and_moved, self.amend_widens,
+                      self.amend_narrows, self.interrupted_recycle,
                       self.lock_identity, self.pid_namespace,
                       self.masked_proc_namespace):
             try:
