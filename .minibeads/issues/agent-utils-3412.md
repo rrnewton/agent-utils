@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - agentctl
 created_at: 2026-12-23T21:37:00+00:00
-updated_at: 2026-12-24T06:30:00+00:00
+updated_at: 2026-12-24T07:12:00+00:00
 ---
 
 # Description
@@ -98,21 +98,27 @@ this number is fully claimed, and this number appeared in none of them.
   claim, typing, proof, and commit keep their current bounds.
 - Both editions carry the parser and the managed drain loop, since Python
   is live parity for this code.
-- The hint table catches up with a reworded ghost, which a finished
-  pane exposed while this stack waited for its farm: a later Muse
+- The hint table catches up with a ghost it never listed, which a
+  finished pane exposed while this stack waited for its farm: Muse
   draws "Paste an image file path or URL into the prompt" in an empty
-  152-column editor, the plain status read held that pane staged, and
-  three prompts queued behind text nobody typed while the terminal
-  host said done. Both editions' tables carry the captured wording
-  beside the earlier one rather than swapping it, because panes run
-  more than one Muse at a time. The frame was intact — decorated
+  152-column editor on a Linux host without a desktop clipboard, the
+  plain status read held that pane staged, and three prompts queued
+  behind text nobody typed while the terminal host said done. It
+  isn't a rewording. The installed Muse's embedded hint table is
+  exactly the 24 strings both editions now carry, Ctrl+V wording
+  included, so one Muse chooses between the two image-paste
+  sentences by clipboard availability and neither can retire while
+  Muse draws it. The frame was intact — decorated
   top rule, bottom rule, one footer — so the settings-notice repair
   and its redraw don't belong here, and the queue semantics above
   don't move: status and the readiness gate simply stop calling the
   ghost a draft, so a patched drain types the queued prompts in their
-  ordinary order. Real text keeps failing closed, including the
-  ghost's own words in default intensity where an ANSI read can see
-  the styling.
+  ordinary order. Real text keeps failing closed. Rust's ANSI
+  editor read still decides first where it gets styling, so the
+  ghost's own words in default intensity stay typed text there;
+  Python has no ANSI editor-emptiness path, and the plain status
+  read doesn't either, which is why the table has to carry the
+  sentence at all.
 
 # Acceptance Criteria
 
@@ -141,13 +147,21 @@ this number is fully claimed, and this number appeared in none of them.
 - Paths this change doesn't reroute are named as follow-up with their
   bounds, rather than left for the next stall to find.
 - The captured image-paste frame reads idle in both editions and in
-  the cross differential, the earlier wording still reads idle, and
+  the cross differential, the Ctrl+V wording still reads idle, and
   words around the ghost, a near-miss plural, its opening words in a
   wide pane, a collapsed paste and an ordinary draft all stay staged;
   a progress row above the ghost is a running turn, and the watcher's
-  generic draft read agrees. No live pane is drained to prove it: the
-  held queue moves only once a patched build is deployed and someone
-  with the authority drains it, which this change doesn't do.
+  generic draft read agrees. A live dogfood then overtook the
+  original no-drain wording here, so this criterion records what
+  actually happened: patched Python read the finished pane idle and
+  a bounded patched drain delivered its oldest prompt with screen
+  proof, after which the installed older Rust build delivered the
+  other three in order with journal proof. That proves the
+  classifier and a patched Python drain on the real pane. It doesn't
+  prove patched Rust live, since the installed build predates this
+  stack, and nothing was deployed; the settings-notice lane's queue
+  still moves only under a patched build someone is authorized to
+  run.
 
 # Notes
 

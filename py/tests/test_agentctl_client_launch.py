@@ -416,8 +416,8 @@ def test_word_wrapped_hints_on_narrow_panes_read_empty() -> None:
 
 
 def test_the_image_paste_hint_is_not_a_staged_draft() -> None:
-    # #3412: a later Muse reworded its image-paste ghost, and the plain
-    # status read held a finished 152-column pane staged with prompts
+    # #3412: Muse's clipboard-less image-paste ghost wasn't listed, and
+    # the plain status read held a finished 152-column pane staged with prompts
     # queued behind text nobody typed. The frame itself is intact — a
     # decorated top rule, the bottom rule and one footer — so no repair
     # or redraw belongs here; the versioned table is what was stale.
@@ -434,8 +434,8 @@ def test_the_image_paste_hint_is_not_a_staged_draft() -> None:
     assert not client_module.muse_frame_needs_repair(screen)
     assert client_module.is_muse_placeholder_hint(hint)
     assert client_module.is_muse_hint_text(hint)
-    # The wording the table already knew stays known: panes run more
-    # than one Muse at a time, so the table is a union, not a swap.
+    # The Ctrl+V wording stays known too: one Muse chooses between
+    # the sentences by clipboard availability, so this isn't a swap.
     assert muse_verified_process_idle_composer(
         frame("❯ Paste an image with Ctrl+V — file paths and URLs work too")
     )

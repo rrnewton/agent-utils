@@ -21,17 +21,18 @@
 use std::collections::BTreeSet;
 
 /// Placeholder hints Muse draws dim inside an empty composer a few seconds after a turn
-/// settles (`crates/tui/src/state/prompt_hint.rs` in Muse 1.4.23, read from the installed
-/// `muse.real` strings, plus the image-paste wording a later Muse draws, captured on a
-/// finished pane the plain read held staged, #3412 agentctl-muse-settings-notice). One
-/// table, versioned with Muse: a new Muse release that changes its hints updates this
-/// list in the same change, and the list stays a union across releases, because panes
-/// run more than one Muse at a time and a reworded ghost doesn't retire the old words
-/// on the panes still drawing them. A capture returns a hint as plain text,
-/// so a text read cannot tell it from typed text by styling; an ANSI read can (see
-/// [`muse_ansi_composer_is_empty`]). Only an exact whole-editor match counts: anything
-/// longer, or any other text, is a draft and fails closed (#1773
-/// agentctl-muse-placeholder-hint-as-draft).
+/// settles (`crates/tui/src/state/prompt_hint.rs` in Muse 1.4.23; the installed Muse
+/// embeds exactly these 24 strings, both image-paste sentences included, since it
+/// chooses between the Ctrl+V wording and the clipboard-less one by whether the host
+/// has a desktop clipboard, #3412 agentctl-muse-settings-notice). One table, pinned to
+/// the same strings in both editions: a Muse that changes its hints updates this list
+/// in the same change. A capture returns a hint as plain text, so a text read cannot
+/// tell it from typed text by styling; Rust's ANSI read can (see
+/// [`muse_ansi_composer_is_empty`]). A whole hint counts, and so does a bounded
+/// truncation of one — ellipsis-ended, filling its row to the edge, word-clipped at a
+/// narrow frame's inner edge, or a bare prefix long enough under the floors below.
+/// Shorter prefixes, anything longer, and any other text are a draft and fail closed
+/// (#1773 agentctl-muse-placeholder-hint-as-draft, #1888, #1902).
 pub(crate) const MUSE_PROMPT_HINTS: [&str; 24] = [
     "Type @ to search and insert workspace file paths",
     "Start a message with ! to run a shell command yourself",
@@ -128,9 +129,10 @@ fn is_hint_prefix(text: &str, at_edge: bool, clip: Option<(usize, usize)>) -> bo
     })
 }
 
-/// Whether generic draft `text` is exactly one hint or an ellipsis-truncated
-/// one (no pane width is known on that path, so a bare or wrapped prefix
-/// never qualifies).
+/// Whether generic draft `text` is exactly one hint or a qualifying
+/// truncation of one. No pane width is known on that path, so an edge or
+/// word-clipped prefix can't qualify; an ellipsis cut and a long bare
+/// prefix still can.
 pub(crate) fn is_muse_hint_text(text: &str) -> bool {
     is_muse_placeholder_hint(text) || is_hint_prefix(text, false, None)
 }
@@ -147,9 +149,10 @@ pub(crate) fn muse_divider_width(screen: &str) -> Option<usize> {
 
 /// Whether the editor region `editor` holds exactly one placeholder hint and
 /// nothing else: the whole hint (wrapped rows join with a space or with
-/// nothing, as [`muse_editor_matches`] allows), or the hint truncated at the
-/// pane edge (`width` is the frame's rule width; a hint row filling it proves
-/// the cut), or cut with an ellipsis. Anything else is a draft.
+/// nothing, as [`muse_editor_matches`] allows), or a bounded truncation —
+/// cut with an ellipsis, truncated at the pane edge (`width` is the frame's
+/// rule width; a hint row filling it proves the cut), word-clipped, or a
+/// long bare prefix. Anything else is a draft.
 fn muse_editor_is_hint_w(editor: &str, width: Option<usize>) -> bool {
     let Some(segments) = muse_editor_segments(editor) else {
         return false;
@@ -2474,9 +2477,9 @@ mod tests {
 
     #[test]
     fn the_image_paste_hint_is_not_a_staged_draft() {
-        // #3412 agentctl-muse-settings-notice: a later Muse reworded its
-        // image-paste ghost, and the plain status read held a finished
-        // 152-column pane staged with prompts queued behind text nobody
+        // #3412 agentctl-muse-settings-notice: Muse's clipboard-less
+        // image-paste ghost wasn't listed, and the plain status read held
+        // a finished 152-column pane staged with prompts queued behind text nobody
         // typed. The frame itself is intact -- a decorated top rule, the
         // bottom rule and one footer — so no repair or redraw belongs
         // here; the versioned table is what was stale.
@@ -2502,8 +2505,8 @@ mod tests {
             MusePasteDrawn::Nothing
         );
         assert!(crate::harness_tui::muse::MuseTui::editor_empty(&screen));
-        // The wording the table already knew stays known: panes run more
-        // than one Muse at a time, so the table is a union, not a swap.
+        // The Ctrl+V wording stays known too: one Muse chooses between
+        // the sentences by clipboard availability, so this isn't a swap.
         let old = frame("❯ Paste an image with Ctrl+V — file paths and URLs work too");
         assert_eq!(muse_verified_pane_status("done", &old), "idle");
         // A progress row above the same ghost is a running turn.
@@ -2537,7 +2540,7 @@ mod tests {
                 "{draft}"
             );
         }
-        // Where styling is available it still decides first: the ghost's
+        // Rust's ANSI read still decides first where it gets styling: the ghost's
         // own words in default intensity are typed text, not an empty
         // editor, so a person who really typed the sentence keeps it.
         let grey = format!(

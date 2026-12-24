@@ -3375,7 +3375,7 @@ def _muse14_status(harness: Harness, report: Report) -> None:
     settings_notice = ("old transcript\n" + "── ctrl+o to expand " + "─" * 132
                        + f"\n{joined}\n" + footer)
     settings_split = settings_notice.replace(joined, joined[:152] + "\n" + joined[152:])
-    # A later Muse reworded its image-paste ghost (#3412): the intact
+    # Muse's clipboard-less image-paste ghost (#3412): the intact
     # 152-column frame read staged in the plain status read while the
     # terminal host said done, and real words after the ghost stay staged.
     image_hint = ("old transcript\n" + "── ctrl+o to expand " + "─" * 132

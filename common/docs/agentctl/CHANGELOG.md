@@ -7,6 +7,26 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.7] - 2026-12-24
+
+### Fixed
+
+- The hint-table prose says what the code and the live dogfood
+  actually showed (#3412 agentctl-muse-settings-notice), the three
+  corrections cold review left for the combined tree. The 0.50.5
+  entries and the support matrix no longer call the clipboard-less
+  image-paste sentence a later rewording or the table a union across
+  releases, since one Muse carries both sentences and chooses by
+  clipboard availability. The issue's criterion records the patched
+  Python drain that did deliver the oldest prompt, rather than
+  claiming no live pane was drained, and it still doesn't credit
+  that dogfood to patched Rust. The table comments in both editions
+  also stop saying only an exact whole-editor match counts, a line
+  the prefix rules below them have contradicted since the truncated
+  hints landed: a whole hint counts, and so do the bounded
+  ellipsis, edge, word-clipped and long bare prefixes. No behaviour
+  changed.
+
 ## [0.50.6] - 2026-12-24
 
 ### Fixed
@@ -39,27 +59,28 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ### Fixed
 
-- A finished Muse pane drawing the reworded image-paste ghost reads
-  idle again, instead of staged with its queue held behind text
-  nobody typed (#3412 agentctl-muse-settings-notice). A later Muse
-  draws "Paste an image file path or URL into the prompt" where the
-  release the hint table was read from had other words, and the plain
-  status read — the one status, the readiness gate and the typing
-  baselines share — can't tell an unlisted ghost from a draft by
-  styling, so it failed closed as designed and the watcher's draft
-  read agreed with it. Both editions' tables carry the captured
-  wording now, pinned to the same 24 strings, and the table stays a
-  union across releases because panes still drawing the earlier
-  words haven't stopped existing. The frame needed no repair: its
+- A finished Muse pane drawing the clipboard-less image-paste ghost
+  reads idle again, instead of staged with its queue held behind
+  text nobody typed (#3412 agentctl-muse-settings-notice). Muse
+  draws "Paste an image file path or URL into the prompt" on a Linux
+  host without a desktop clipboard, where the table only knew the
+  Ctrl+V sentence, and the plain status read — the one status, the
+  readiness gate and the typing baselines share — can't tell an
+  unlisted ghost from a draft by styling, so it failed closed as
+  designed and the watcher's draft read agreed with it. Both
+  editions' tables carry both sentences now, pinned to the same 24
+  strings the installed Muse embeds, because one Muse chooses
+  between them by clipboard availability rather than a release
+  replacing one with the other. The frame needed no repair: its
   decorated top rule, bottom rule and footer were intact, and only
   the table was stale. Real text keeps its answers — words before or
   after the ghost, a near-miss plural, the ghost's opening words in a
   wide pane and a collapsed paste all stay staged, a progress row
-  above the ghost is a running turn, and where an ANSI read is
-  available the ghost's own words in default intensity are still
-  typed text rather than an empty editor. Nothing here drains or
-  deploys anything; a patched build still has to reach the host
-  before a held queue moves.
+  above the ghost is a running turn. Rust's ANSI editor read still
+  decides first where it gets styling, so the ghost's own words in
+  default intensity are typed text there; Python and the plain
+  status read have no styling to consult. The change itself deploys
+  nothing.
 
 ## [0.50.4] - 2026-12-23
 

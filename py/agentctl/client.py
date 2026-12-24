@@ -551,13 +551,15 @@ def _muse_pretrust_candidates(
 
 
 # Placeholder hints Muse draws dim inside an empty composer (Muse 1.4.23,
-# `crates/tui/src/state/prompt_hint.rs`, plus the image-paste wording a later
-# Muse draws, captured on a finished pane the plain read held staged); one
-# versioned table shared with the Rust reader in principle and pinned to the
-# same strings. The table is a union across releases, because panes run more
-# than one Muse at a time and a reworded ghost doesn't retire the old words
-# on the panes still drawing them. Only an exact whole-editor match is a
-# ghost; anything else is a draft (#1773, #3412).
+# `crates/tui/src/state/prompt_hint.rs`; the installed Muse embeds exactly
+# these 24 strings, both image-paste sentences included, since it chooses
+# between the Ctrl+V wording and the clipboard-less one by whether the host
+# has a desktop clipboard, #3412). One table, pinned to the same strings in
+# both editions. A whole hint is a ghost, and so is a bounded truncation of
+# one — ellipsis-ended, filling its row to the edge, word-clipped at a
+# narrow frame's inner edge, or a bare prefix long enough under the floors
+# below; shorter prefixes and any other text are a draft (#1773, #1888,
+# #1902).
 _MUSE_PROMPT_HINTS: tuple[str, ...] = (
     "Type @ to search and insert workspace file paths",
     "Start a message with ! to run a shell command yourself",
@@ -659,8 +661,10 @@ def _muse_divider_width(screen: str) -> int | None:
 def _muse_editor_is_hint(editor: str, width: int | None = None) -> bool:
     """Whether `editor` holds exactly one placeholder hint and nothing else.
 
-    The whole hint (wrapped rows joined either way), an ellipsis cut, or a
-    prefix filling its row to the pane edge (`width`) counts; else a draft.
+    The whole hint (wrapped rows joined either way) counts, and so does a
+    bounded truncation: an ellipsis cut, a prefix filling its row to the
+    pane edge (`width`), a word-clipped row, or a long bare prefix. Else a
+    draft.
     """
     segments = _muse_editor_segments(editor)
     if not segments:
@@ -691,7 +695,11 @@ def is_muse_placeholder_hint(text: str) -> bool:
 
 
 def is_muse_hint_text(text: str) -> bool:
-    """Whether draft `text` is one hint or an ellipsis-truncated one."""
+    """Whether draft `text` is one hint or a qualifying truncation of one.
+
+    No pane width is known on that path, so an edge or word-clipped prefix
+    can't qualify; an ellipsis cut and a long bare prefix still can.
+    """
     return is_muse_placeholder_hint(text) or _muse_is_hint_prefix(text, at_edge=False)
 
 

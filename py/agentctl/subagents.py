@@ -11079,7 +11079,6 @@ class ManagedAgents:
             attempt["deadline"] = max(0.001, deadline - (monotonic() - started))
         return attempt
 
-
     def send(self, name: str, text: str, *, message_id: str | None = None, expected_token: str | None = None, **options: object) -> agent.QueueResult:
         """Serialize against stop, then use the existing durable submission transport.
 
@@ -11088,7 +11087,6 @@ class ManagedAgents:
         return self._send_kind(name, text, send_kind="ordinary",
                                message_id=message_id,
                                expected_token=expected_token, **options)
-
 
     def _send_kind(self, name: str, text: str, *, send_kind: str, message_id: str | None = None, expected_token: str | None = None, **options: object) -> agent.QueueResult:
         """Queue, then type once the pane is ready, holding no lock while waiting.

@@ -1366,7 +1366,7 @@ pub(crate) mod tests {
         for hint in [
             "Ask to monitor a running build or log and get pinged on changes",
             "Tab queues or steers while a run is active",
-            // The reworded image-paste ghost (#3412): the watcher's draft
+            // The clipboard-less image-paste ghost (#3412): the watcher's draft
             // read must not report the finished pane as holding a draft.
             "Paste an image file path or URL into the prompt",
         ] {
