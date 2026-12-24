@@ -1609,11 +1609,18 @@ fn a_proof_settlement_that_refuses_leaves_every_copy_unwritten() {
     assert!(!archive.contains_key("transcript_proof"));
     assert!(!root.join("processed/teach.json").exists());
 
-    // A requeue beside a pending copy refuses by name in the same way.
+    // A requeue beside a claim refuses by name in the same way; a
+    // pending copy beside the filing heals into it instead, which
+    // the resend tests below drive through a real send.
     let directory = TestDirectory::new("order-duplicate-requeue-refusal");
     let root = directory.path();
     prepare(root).unwrap();
     put(root, "teach", 2.0, "the orientation", barrier(0));
+    fs::rename(
+        root.join("inbox/teach.json"),
+        root.join("inflight/teach.json"),
+    )
+    .unwrap();
     put_failed(root, "failed", "teach", "the orientation", barrier(0));
     let error = requeue_failed_id(
         root,
@@ -1694,4 +1701,900 @@ fn receipts_ask_the_settled_barrier_question_expiry_asks() {
             && resend.contains("works beside the journal"),
         "{resend}"
     );
+}
+
+fn plant_copy(root: &Path, lane: &str, id: &str, mut document: Value) {
+    let directory = root.join(lane);
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    if document.get("id").is_none() {
+        document["id"] = json!(id);
+    }
+    fs::write(directory.join(format!("{id}.json")), document.to_string()).unwrap();
+}
+
+fn copy_document(text: &str, order: Option<Value>) -> Value {
+    let mut document = json!({"text": text, "queued_at": 2.0, "delivery_attempts": 0});
+    if let Some(order) = order {
+        document["delivery_order"] = order;
+    }
+    document
+}
+
+fn unsafe_filing(text: &str, order: Option<Value>) -> Value {
+    let mut document = copy_document(text, order);
+    document["delivery_attempts"] = json!(1);
+    document["possibly_submitted"] = json!(true);
+    document["typing_began"] = json!(true);
+    document["paste_written_at"] = json!(2.0);
+    document["delivery_error"] = json!("possibly submitted");
+    document["reached_target"] = json!("unproven");
+    document["reached_pane"] = json!("yes");
+    document
+}
+
+fn lanes_holding(root: &Path, id: &str) -> Vec<String> {
+    let mut lanes: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().join(format!("{id}.json")).exists())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    lanes.sort();
+    lanes
+}
+
+#[test]
+fn a_pending_duplicate_of_typed_work_settles_or_holds_never_types() {
+    // A processed record settles the set, barrier and ordinary
+    // alike, and the work around it goes in the same drain.
+    for (label, order) in [("barrier", barrier(0)), ("ordinary", None)] {
+        let directory = TestDirectory::new(&format!("dup-processed-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        put(root, "older", 1.0, "older work", None);
+        plant_copy(
+            root,
+            "inbox",
+            "teach",
+            copy_document("the orientation", order.clone()),
+        );
+        let mut processed = copy_document("the orientation", order);
+        processed["confirmed_at"] = json!(3.0);
+        plant_copy(root, "processed", "teach", processed);
+        let fake = FakeAgent::with_pane(&["idle"], &format!("w1:p-dup-proc-{label}"));
+        let result = drain(&fake, &format!("w1:p-dup-proc-{label}"), root, quick());
+        assert_eq!(fake.runs(), ["older work"], "{label}: {result:?}");
+        assert_eq!(result.reclassified, ["teach"], "{label}");
+        assert!(result.delivered.contains(&"teach".to_owned()), "{label}");
+        assert_eq!(lanes_holding(root, "teach"), ["processed"], "{label}");
+    }
+
+    // A clean claim beside a failed barrier doesn't come back to
+    // pending: recovery consolidates it into the filing, and the
+    // queue stays held rather than typing the teaching again.
+    let directory = TestDirectory::new("dup-never-typed");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older work", None);
+    let mut claim = copy_document("the orientation", barrier(0));
+    claim["paste_tracking"] = json!(true);
+    claim["inflight_from"] = json!("inbox");
+    plant_copy(root, "inflight", "teach", claim);
+    plant_copy(
+        root,
+        "failed",
+        "teach",
+        unsafe_filing("the orientation", barrier(0)),
+    );
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-dup-never");
+    let result = drain(&fake, "w1:p-dup-never", root, quick());
+    assert!(fake.runs().is_empty(), "{result:?}");
+    assert_eq!(result.pending, ["older"]);
+    assert_eq!(lanes_holding(root, "teach"), ["failed"]);
+
+    // An ordinary decisive filing holds just its own prompt, in words
+    // the result names; ordinary work passes it. An unsafe archive
+    // does the same, and a pending barrier beside its holding filing
+    // ranks as the filing, so nothing behind it goes either.
+    for (label, lane, order, older_goes) in [
+        ("failed", "failed", None, true),
+        ("unsafe-archive", "failed-archive-1", None, true),
+        ("failed-barrier", "failed", barrier(0), false),
+    ] {
+        let directory = TestDirectory::new(&format!("dup-held-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        put(root, "older", 1.0, "older work", None);
+        plant_copy(
+            root,
+            "inbox",
+            "teach",
+            copy_document("the orientation", order.clone()),
+        );
+        plant_copy(root, lane, "teach", unsafe_filing("the orientation", order));
+        let fake = FakeAgent::with_pane(&["idle"], &format!("w1:p-dup-{label}"));
+        let result = drain(&fake, &format!("w1:p-dup-{label}"), root, quick());
+        assert_eq!(result.outcome, QueueOutcome::Pending, "{label}: {result:?}");
+        assert_eq!(
+            fake.runs(),
+            if older_goes {
+                vec!["older work"]
+            } else {
+                Vec::new()
+            },
+            "{label}"
+        );
+        assert!(result.pending.contains(&"teach".to_owned()), "{label}");
+        let blocked = result.blocked.as_deref().unwrap_or_default();
+        assert!(
+            blocked.contains(&format!(
+                "held by duplicate queue copies: teach also stands filed failed ({}), so \
+                 this drain won't type its pending copy; resend under the same id to \
+                 recheck arrival, or cancel it with the Rust edition's cancel verb",
+                root.join(lane).join("teach.json").display()
+            )),
+            "{label}: {blocked}"
+        );
+        if !older_goes {
+            assert!(blocked.contains("held by delivery order"), "{blocked}");
+        }
+    }
+
+    // A safe archive doesn't bar a fresh copy, and the delivery
+    // consolidates it away.
+    let directory = TestDirectory::new("dup-safe-archive");
+    let root = directory.path();
+    prepare(root).unwrap();
+    plant_copy(
+        root,
+        "inbox",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    let mut archive = copy_document("the orientation", None);
+    archive["delivery_error"] = json!("blocked: nothing was typed");
+    archive["reached_target"] = json!("proven_not");
+    plant_copy(root, "failed-archive-1", "teach", archive);
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-dup-safe");
+    let result = drain(&fake, "w1:p-dup-safe", root, quick());
+    assert_eq!(fake.runs(), ["the orientation"], "{result:?}");
+    assert_eq!(lanes_holding(root, "teach"), ["processed"]);
+
+    // A live claim holds its pending copy without stopping the drain,
+    // and a tombstone beside a filing is still the escape.
+    let directory = TestDirectory::new("dup-inflight");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older work", None);
+    plant_copy(
+        root,
+        "inbox",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    plant_copy(
+        root,
+        "inflight",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    let _claim = agent_queue::queue::take_claim_lock(
+        &QueueDirectories::new(root),
+        std::ffi::OsStr::new("teach.json"),
+    )
+    .unwrap()
+    .unwrap();
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-dup-inflight");
+    let result = drain(&fake, "w1:p-dup-inflight", root, quick());
+    assert_eq!(fake.runs(), ["older work"], "{result:?}");
+    assert!(
+        result
+            .blocked
+            .as_deref()
+            .is_some_and(|why| why.contains("also stands in flight")
+                && why.contains("wait for that claim to settle, then drain again")),
+        "{result:?}"
+    );
+    drop(_claim);
+
+    let directory = TestDirectory::new("dup-cancel-escape");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older work", None);
+    plant_copy(
+        root,
+        "inbox",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    plant_copy(
+        root,
+        "failed",
+        "teach",
+        unsafe_filing("the orientation", None),
+    );
+    plant_copy(
+        root,
+        "cancel",
+        "teach",
+        json!({"reason": "go without it", "cancelled_at": 4.0}),
+    );
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-dup-cancel");
+    let result = drain(&fake, "w1:p-dup-cancel", root, quick());
+    assert_eq!(fake.runs(), ["older work"], "{result:?}");
+    assert_eq!(result.cancelled, ["teach"]);
+    assert_eq!(lanes_holding(root, "teach"), ["cancelled", "failed"]);
+}
+
+#[test]
+fn two_pending_lanes_merge_once_and_a_duplicate_candidate_ends_a_batch() {
+    // Canonical lane, seen where a refusing pane leaves the copy: an
+    // ordering item in inbox/, anything else that needed v2 in v2.
+    for (label, order, canonical) in [
+        ("ordinary", None, "inbox.v2"),
+        ("barrier", barrier(0), "inbox"),
+    ] {
+        let directory = TestDirectory::new(&format!("dup-two-lanes-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        plant_copy(
+            root,
+            "inbox",
+            "teach",
+            copy_document("the orientation", order.clone()),
+        );
+        let mut v2 = copy_document("the orientation", order);
+        v2["delivery_attempts"] = json!(1);
+        plant_copy(root, "inbox.v2", "teach", v2);
+        let fake = FakeAgent::with_pane(&["blocked"], &format!("w1:p-dup-lanes-{label}"));
+        let result = drain(&fake, &format!("w1:p-dup-lanes-{label}"), root, quick());
+        assert_eq!(
+            lanes_holding(root, "teach"),
+            [canonical],
+            "{label}: {result:?}"
+        );
+        assert_eq!(result.pending, ["teach"], "{label}");
+        assert_eq!(
+            load_message(&root.join(canonical).join("teach.json")).unwrap()["delivery_attempts"],
+            1,
+            "{label}: the merged record keeps the careful count"
+        );
+        // And it types once when the pane frees, with no ENOENT after.
+        let idle = FakeAgent::with_pane(&["idle"], &format!("w1:p-dup-lanes-{label}"));
+        assert_eq!(
+            drain(&idle, &format!("w1:p-dup-lanes-{label}"), root, quick()).delivered,
+            ["teach"],
+            "{label}"
+        );
+        assert_eq!(lanes_holding(root, "teach"), ["processed"], "{label}");
+    }
+
+    // Two lanes that merge into an ordering item carrying a deadline
+    // refuse by name with nothing moved, as a disagreeing or torn
+    // duplicate does.
+    for label in ["order-deadline", "disagree", "torn"] {
+        let directory = TestDirectory::new(&format!("dup-refuse-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        put(root, "older", 1.0, "older work", None);
+        match label {
+            "order-deadline" => {
+                plant_copy(
+                    root,
+                    "inbox",
+                    "teach",
+                    copy_document("the orientation", barrier(0)),
+                );
+                let mut v2 = copy_document("the orientation", barrier(0));
+                v2["not_after"] = json!(9_999_999_999_999_u64);
+                plant_copy(root, "inbox.v2", "teach", v2);
+            }
+            "disagree" => {
+                plant_copy(
+                    root,
+                    "inbox",
+                    "teach",
+                    copy_document("the orientation", None),
+                );
+                let mut filing = copy_document("a different prompt", None);
+                filing["delivery_error"] = json!("blocked");
+                plant_copy(root, "failed", "teach", filing);
+            }
+            _ => {
+                plant_copy(
+                    root,
+                    "inbox",
+                    "teach",
+                    copy_document("the orientation", None),
+                );
+                let archive = root.join("failed-archive-1");
+                fs::create_dir_all(&archive).unwrap();
+                fs::set_permissions(&archive, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::write(archive.join("teach.json"), "{torn").unwrap();
+            }
+        }
+        let before = lanes_holding(root, "teach");
+        let fake = FakeAgent::with_pane(&["idle"], &format!("w1:p-dup-refuse-{label}"));
+        let error = drain_with_runtime(
+            &fake,
+            &target_for(&format!("w1:p-dup-refuse-{label}")),
+            root,
+            quick(),
+            &FakeRuntime::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(lanes_holding(root, "teach"), before, "{label}: {error}");
+        assert!(
+            !fake.runs().iter().any(|run| run.contains("orientation")),
+            "{label}: {error}"
+        );
+        if label == "order-deadline" {
+            assert!(
+                error.contains("merge into a delivery_order item carrying not_after")
+                    && error.contains("nothing was moved"),
+                "{error}"
+            );
+        } else if label == "disagree" {
+            assert!(error.contains("disagree on text"), "{error}");
+        }
+    }
+
+    // A duplicated candidate ends a working batch and takes its own
+    // turn, even when that turn finds it clear beside a safe archive.
+    let directory = TestDirectory::new("dup-batch");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "note-a", 1.0, "[from a via agentctl] note a", None);
+    put(root, "note-b", 2.0, "[from b via agentctl] note b", None);
+    let mut teach = copy_document("the orientation", None);
+    teach["queued_at"] = json!(3.0);
+    plant_copy(root, "inbox", "teach", teach);
+    let mut archive = copy_document("the orientation", None);
+    archive["delivery_error"] = json!("blocked: nothing was typed");
+    archive["reached_target"] = json!("proven_not");
+    plant_copy(root, "failed-archive-1", "teach", archive);
+    let screen = crate::submission::fake::FakeScreen::new("claude", true);
+    let (fake, target) = working_claude(screen);
+    let fake = fake.on_pane("w1:p-dup-batch");
+    let target = Target {
+        pane_id: Some("w1:p-dup-batch".to_owned()),
+        ..target
+    };
+    let result = drain_with_runtime(
+        &fake,
+        &target,
+        root,
+        while_working_batched(),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.delivered,
+        ["note-a", "note-b", "teach"],
+        "{result:?}"
+    );
+    let pastes = fake.screen.as_ref().unwrap().state().pastes.clone();
+    assert_eq!(pastes.len(), 2, "{pastes:?}");
+    assert!(!pastes[0].contains("the orientation"), "{pastes:?}");
+    assert_eq!(lanes_holding(root, "teach"), ["processed"]);
+}
+
+#[test]
+fn expiry_never_mislabels_an_aged_duplicate() {
+    // Aged and already delivered: expiry settles it and the drain
+    // counts it, rather than ending it as untyped work.
+    let directory = TestDirectory::new("dup-expiry-processed");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", unix_seconds(), "older work", None);
+    plant_copy(
+        root,
+        "inbox",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    plant_copy(
+        root,
+        "processed",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-dup-expiry-proc");
+    let result = drain(&fake, "w1:p-dup-expiry-proc", root, expiring());
+    assert!(result.cancelled.is_empty(), "{result:?}");
+    assert_eq!(result.reclassified, ["teach"]);
+    assert_eq!(fake.runs(), ["older work"]);
+
+    // Aged and filed: the claim holds it by name, and expiry doesn't
+    // set it aside first. A retired aged copy keeps its own reason.
+    for (label, lane, document) in [
+        ("filed", "failed", unsafe_filing("the orientation", None)),
+        (
+            "retired",
+            "cancel",
+            json!({"reason": "go without it", "cancelled_at": 4.0}),
+        ),
+    ] {
+        let directory = TestDirectory::new(&format!("dup-expiry-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        plant_copy(
+            root,
+            "inbox",
+            "teach",
+            copy_document("the orientation", None),
+        );
+        plant_copy(root, lane, "teach", document);
+        assert!(
+            expire_pending(root, Duration::from_secs(60), now_millis())
+                .unwrap()
+                .is_empty(),
+            "{label}"
+        );
+        assert!(root.join("inbox/teach.json").exists(), "{label}");
+    }
+
+    // Clear shapes still expire once, at the canonical copy.
+    for label in ["two-lanes", "safe-archive"] {
+        let directory = TestDirectory::new(&format!("dup-expiry-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        plant_copy(
+            root,
+            "inbox",
+            "teach",
+            copy_document("the orientation", None),
+        );
+        if label == "two-lanes" {
+            plant_copy(
+                root,
+                "inbox.v2",
+                "teach",
+                copy_document("the orientation", None),
+            );
+        } else {
+            let mut archive = copy_document("the orientation", None);
+            archive["delivery_error"] = json!("blocked: nothing was typed");
+            archive["reached_target"] = json!("proven_not");
+            plant_copy(root, "failed-archive-1", "teach", archive);
+        }
+        assert_eq!(
+            expire_pending(root, Duration::from_secs(60), now_millis()).unwrap(),
+            ["teach"],
+            "{label}"
+        );
+        assert!(root.join("cancelled/teach.json").exists(), "{label}");
+        assert!(!root.join("inbox/teach.json").exists(), "{label}");
+        assert!(!root.join("inbox.v2/teach.json").exists(), "{label}");
+    }
+}
+
+#[test]
+fn a_resend_reads_every_phase_pair_in_one_precedence() {
+    fn name(existing: &Option<ExistingId>) -> &'static str {
+        match existing {
+            None => "none",
+            Some(ExistingId::Delivered) => "delivered",
+            Some(ExistingId::Pending) => "pending",
+            Some(ExistingId::Inflight) => "inflight",
+            Some(ExistingId::Failed { .. }) => "failed",
+            Some(ExistingId::Cancelled(_)) => "cancelled",
+        }
+    }
+    fn plant(root: &Path, lane: &str) {
+        let mut document = copy_document("the orientation", None);
+        match lane {
+            "failed" | "failed-archive-1" => document = unsafe_filing("the orientation", None),
+            "cancelled" => {
+                document["cancel_reason"] = json!("cancelled");
+                document["cancel_detail"] = json!("go without it");
+            }
+            _ => {}
+        }
+        plant_copy(root, lane, "teach", document);
+    }
+    // Every pair of phases, plus both pending lanes: a claim, then a
+    // processed record, then a decisive filing, then a retirement.
+    for (lanes, expected) in [
+        (vec!["inbox", "inflight"], "inflight"),
+        (vec!["inbox", "processed"], "delivered"),
+        (vec!["inbox", "failed"], "failed"),
+        (vec!["inbox", "cancelled"], "cancelled"),
+        (vec!["inflight", "processed"], "inflight"),
+        (vec!["inflight", "failed"], "inflight"),
+        (vec!["inflight", "cancelled"], "inflight"),
+        (vec!["processed", "failed"], "delivered"),
+        (vec!["processed", "cancelled"], "delivered"),
+        (vec!["failed", "cancelled"], "failed"),
+        (vec!["inbox", "inbox.v2"], "pending"),
+        (vec!["inbox", "failed-archive-1"], "failed"),
+        (vec!["processed", "failed-archive-1"], "delivered"),
+        (vec!["failed-archive-1"], "none"),
+    ] {
+        let directory = TestDirectory::new(&format!("dup-pair-{}", lanes.join("-")));
+        let root = directory.path();
+        prepare(root).unwrap();
+        for lane in &lanes {
+            plant(root, lane);
+        }
+        assert_eq!(
+            name(&existing_id(root, "teach").unwrap()),
+            expected,
+            "{lanes:?}"
+        );
+    }
+    // Archives by their safety, a torn lone archive, and sets that
+    // refuse: ordinary archives alone stay acknowledged, a barrier
+    // archive still answers, and a safe archive beside live work
+    // doesn't outrank it.
+    let safe = || {
+        let mut document = copy_document("the orientation", None);
+        document["delivery_error"] = json!("blocked: nothing was typed");
+        document["reached_target"] = json!("proven_not");
+        document
+    };
+    for (label, setup, expected) in [
+        ("barrier-archive", 0, "failed"),
+        ("safe-pending", 1, "pending"),
+        ("safe-cancelled", 2, "cancelled"),
+        ("torn-archive", 3, "none"),
+    ] {
+        let directory = TestDirectory::new(&format!("dup-archive-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        match setup {
+            0 => plant_copy(
+                root,
+                "failed-archive-1",
+                "teach",
+                unsafe_filing("the orientation", barrier(0)),
+            ),
+            1 => {
+                plant_copy(root, "failed-archive-1", "teach", safe());
+                plant(root, "inbox");
+            }
+            2 => {
+                plant_copy(root, "failed-archive-1", "teach", safe());
+                plant(root, "cancelled");
+            }
+            _ => {
+                let archive = root.join("failed-archive-1");
+                fs::create_dir_all(&archive).unwrap();
+                fs::set_permissions(&archive, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::write(archive.join("teach.json"), "{torn").unwrap();
+            }
+        }
+        assert_eq!(
+            name(&existing_id(root, "teach").unwrap()),
+            expected,
+            "{label}"
+        );
+        if label == "safe-pending" {
+            let (receipt, _) = receipt(root, "teach").unwrap();
+            assert_eq!(receipt["state"], "pending", "{receipt}");
+            assert_eq!(
+                receipt["record"],
+                root.join("inbox/teach.json").display().to_string()
+            );
+        }
+        if label == "barrier-archive" {
+            let (receipt, _) = receipt(root, "teach").unwrap();
+            assert_eq!(receipt["state"], "failed", "{receipt}");
+            assert_eq!(receipt["acknowledged"], true, "{receipt}");
+        }
+    }
+    for label in ["torn-duplicate", "disagree"] {
+        let directory = TestDirectory::new(&format!("dup-existing-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        plant(root, "inbox");
+        if label == "torn-duplicate" {
+            fs::write(root.join("failed/teach.json"), "{torn").unwrap();
+        } else {
+            plant_copy(
+                root,
+                "failed",
+                "teach",
+                unsafe_filing("a different prompt", None),
+            );
+        }
+        assert!(existing_id(root, "teach").is_err(), "{label}");
+    }
+    // Ordinary archives alone stay acknowledged before any merge,
+    // so copies a merge would refuse still leave the id free for a
+    // fresh send, exactly as the other edition answers them.
+    let directory = TestDirectory::new("dup-archives-disagree");
+    let root = directory.path();
+    prepare(root).unwrap();
+    let mut first = unsafe_filing("the orientation", None);
+    first["send_kind"] = json!("brief");
+    plant_copy(root, "failed-archive-1", "teach", first);
+    let mut second = unsafe_filing("a different prompt", None);
+    second["send_kind"] = json!("orientation");
+    plant_copy(root, "failed-archive-2", "teach", second);
+    assert_eq!(name(&existing_id(root, "teach").unwrap()), "none");
+    // A lone archive naming another prompt isn't torn forensic
+    // material, though: it refuses by name.
+    let directory = TestDirectory::new("dup-archive-misnamed");
+    let root = directory.path();
+    prepare(root).unwrap();
+    let mut misnamed = unsafe_filing("the orientation", None);
+    misnamed["id"] = json!("other");
+    plant_copy(root, "failed-archive-1", "teach", misnamed);
+    assert!(existing_id(root, "teach")
+        .unwrap_err()
+        .to_string()
+        .contains("different message id"),);
+    // Internal work counts any filing, safe archive included, and a
+    // processed copy beside one is done for the caller to settle.
+    let directory = TestDirectory::new("dup-internal");
+    let root = directory.path();
+    prepare(root).unwrap();
+    let stamps = EnqueueStamps {
+        no_derived_sender: true,
+        ..EnqueueStamps::default()
+    };
+    let item = InternalQueueItem {
+        id: "teach",
+        text: "the orientation",
+        stamps: &stamps,
+        kind: SendKind::Orientation,
+    };
+    let mut archive = copy_document("the orientation", None);
+    archive["delivery_error"] = json!("blocked");
+    archive["reached_target"] = json!("proven_not");
+    plant_copy(root, "failed-archive-1", "teach", archive.clone());
+    let directories = QueueDirectories::new(root);
+    assert!(
+        internal_item_standing(&directories, &item).is_err(),
+        "any filing counts"
+    );
+    plant_copy(
+        root,
+        "processed",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    assert!(internal_item_standing(&directories, &item).unwrap());
+}
+
+#[test]
+fn a_resend_settles_or_heals_the_pending_copy_it_finds() {
+    // Processed beside a filing: delivered, with the filing gone, in
+    // both the draining and the queue-only answer.
+    for label in ["draining", "queue-only"] {
+        let directory = TestDirectory::new(&format!("dup-resend-proc-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        plant_copy(
+            root,
+            "processed",
+            "teach",
+            copy_document("the orientation", barrier(0)),
+        );
+        plant_copy(
+            root,
+            "failed",
+            "teach",
+            unsafe_filing("the orientation", barrier(0)),
+        );
+        let result = if label == "draining" {
+            let (fake, target) = claude_order_fake("w1:p-dup-resend-proc");
+            send_identified_with_runtime(
+                &fake,
+                &target,
+                root,
+                "the orientation",
+                quick(),
+                &FakeRuntime::default(),
+                Some("teach"),
+            )
+            .unwrap()
+        } else {
+            queue_identified_managed(
+                &target(),
+                root,
+                "the orientation",
+                None,
+                None,
+                Some("teach"),
+                &EnqueueStamps::default(),
+                SendKind::Orientation,
+            )
+            .unwrap()
+        };
+        assert_eq!(result.delivered, ["teach"], "{label}");
+        assert_eq!(lanes_holding(root, "teach"), ["processed"], "{label}");
+    }
+
+    // Transcript proof beside a pending copy settles the set, and a
+    // proven non-arrival heals that copy into the one requeued prompt
+    // this send then types once.
+    for label in ["proof", "proven-not"] {
+        let directory = TestDirectory::new(&format!("dup-resend-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        plant_copy(
+            root,
+            "inbox.v2",
+            "teach",
+            copy_document("the orientation", None),
+        );
+        let mut filing = unsafe_filing("the orientation", None);
+        filing["inflight_at"] = json!(1.0);
+        if label == "proven-not" {
+            filing["reached_target"] = json!("proven_not");
+            filing["reached_pane"] = json!("no");
+            filing["reached_pane_evidence"] = json!("nothing was typed");
+            filing.as_object_mut().unwrap().remove("paste_written_at");
+        }
+        plant_copy(root, "failed", "teach", filing);
+        let (fake, target) = claude_order_fake(&format!("w1:p-dup-resend-{label}"));
+        if label == "proof" {
+            fake.state.lock().unwrap().transcript_proof =
+                Some("the fake transcript records the prompt".to_owned());
+        }
+        let result = send_identified_with_runtime(
+            &fake,
+            &target,
+            root,
+            "the orientation",
+            quick(),
+            &FakeRuntime::default(),
+            Some("teach"),
+        )
+        .unwrap();
+        assert_eq!(result.delivered, ["teach"], "{label}: {result:?}");
+        assert_eq!(lanes_holding(root, "teach"), ["processed"], "{label}");
+        let submitted = fake.screen.as_ref().unwrap().state().submitted.clone();
+        assert_eq!(
+            submitted.len(),
+            usize::from(label == "proven-not"),
+            "{label}: {submitted:?}"
+        );
+        if label == "proven-not" {
+            assert_eq!(
+                load_message(&root.join("processed/teach.json")).unwrap()["requeues"],
+                1
+            );
+        }
+    }
+
+    // A cancelled copy outranks pending, and a claim beside a filing
+    // refuses a direct requeue with its remedy named.
+    let directory = TestDirectory::new("dup-resend-cancelled");
+    let root = directory.path();
+    prepare(root).unwrap();
+    plant_copy(
+        root,
+        "inbox",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    let mut cancelled = copy_document("the orientation", None);
+    cancelled["cancel_reason"] = json!("cancelled");
+    cancelled["cancel_detail"] = json!("go without it");
+    plant_copy(root, "cancelled", "teach", cancelled);
+    let error = queue_identified_managed(
+        &target(),
+        root,
+        "the orientation",
+        None,
+        None,
+        Some("teach"),
+        &EnqueueStamps::default(),
+        SendKind::Orientation,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("set aside untyped"), "{error}");
+
+    plant_copy(
+        root,
+        "failed",
+        "teach",
+        unsafe_filing("the orientation", None),
+    );
+    plant_copy(
+        root,
+        "inflight",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    let error = requeue_failed_id(
+        root,
+        "teach",
+        &root.join("failed/teach.json"),
+        &SystemRuntime::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("also stands outside its failed filings")
+            && error.contains("remove the stale one before resending under the same id"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_processed_barrier_settles_without_a_target_and_receipts_read_the_set() {
+    // No transcript look is owed, so an unresolved target can't keep
+    // a typed barrier holding; the ordinary work still needs its pane.
+    let directory = TestDirectory::new("dup-unresolved");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older work", None);
+    plant_copy(
+        root,
+        "processed",
+        "teach",
+        copy_document("the orientation", barrier(0)),
+    );
+    plant_copy(
+        root,
+        "failed-archive-1",
+        "teach",
+        unsafe_filing("the orientation", barrier(0)),
+    );
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-someone-else");
+    let result = drain(&fake, "w1:p-dup-gone", root, quick());
+    assert_eq!(result.reclassified, ["teach"], "{result:?}");
+    assert!(result.delivered.contains(&"teach".to_owned()));
+    assert_eq!(lanes_holding(root, "teach"), ["processed"]);
+    // The retry choice doesn't spend itself on a held duplicate.
+    plant_copy(root, "inbox", "held", copy_document("held work", None));
+    plant_copy(root, "failed", "held", unsafe_filing("held work", None));
+    assert_ne!(
+        pacing_retry_candidate(root, None, &quick()).0.as_deref(),
+        Some("held")
+    );
+
+    // Receipts: unsafe beside pending is failed, two lanes answer
+    // merged at the first pending copy, and a claim outranks proof.
+    let directory = TestDirectory::new("dup-receipts");
+    let root = directory.path();
+    prepare(root).unwrap();
+    plant_copy(
+        root,
+        "inbox",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    plant_copy(
+        root,
+        "failed-archive-1",
+        "teach",
+        unsafe_filing("the orientation", None),
+    );
+    let (failed, code) = receipt(root, "teach").unwrap();
+    assert_eq!(
+        (failed["state"].as_str(), code),
+        (Some("failed"), RECEIPT_FAILED)
+    );
+    assert_eq!(failed["acknowledged"], true);
+    fs::remove_dir_all(root.join("failed-archive-1")).unwrap();
+    let mut v2 = copy_document("the orientation", None);
+    v2["queued_at"] = json!(1.0);
+    plant_copy(root, "inbox.v2", "teach", v2);
+    let (pending, _) = receipt(root, "teach").unwrap();
+    assert_eq!(pending["state"], "pending", "{pending}");
+    assert_eq!(pending["queued_at"], 1.0, "the lanes merged");
+    assert_eq!(
+        pending["record"],
+        root.join("inbox/teach.json").display().to_string()
+    );
+    plant_copy(
+        root,
+        "processed",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    plant_copy(
+        root,
+        "inflight",
+        "teach",
+        copy_document("the orientation", None),
+    );
+    assert_eq!(receipt(root, "teach").unwrap().0["state"], "inflight");
 }

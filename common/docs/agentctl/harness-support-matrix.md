@@ -295,8 +295,11 @@ typed: a pane copy names the journal alone, while a wrapper copy may
 keep its barrier reason and claims less, because the wrapper never
 checks these journals. An in-flight barrier holds
 everything; otherwise pending and failed barriers rank together, so a
-pending sequence 0 goes before a failed sequence 1 and nothing types
-when the failed barrier is the head. A headless queue takes the queue
+different pending sequence 0 goes before a failed sequence 1 and
+nothing types when the failed barrier is the head. A pending copy
+beside its own holding filing ranks as the filing, and the claim
+holds it by name, so it can't type past a teaching that may already
+have landed. A headless queue takes the queue
 reader's own document for pending and in-flight items, so a teaching
 waiting on its slash and everything behind an ambiguous in-flight
 barrier read `held` with the reason named, while settled phases keep
@@ -329,7 +332,9 @@ or stamped work, naming the receipt for the gate detail; held work no
 pass has stamped yet can still read as ordinary in a notice, though,
 pre-stamp settled case included, because the watcher runs neither the
 gate nor the settled scan, and expiry never applies the bound to any of
-it. A failed receipt merges every filing copy, and an attempt-bound
+it. A receipt answers copies in the resend's order, archives alone
+still failed and acknowledged, a safe archive beside pending still
+pending, and a failed answer merges its filings first; an attempt-bound
 filing's advice says proof can reclassify it and nothing can requeue it,
 waiting for the rerun beside a journal. A malformed order keeps
 holding after its invalid filing, from pending, in flight, failed and the
@@ -862,23 +867,67 @@ chat retire's longest valid tombstone reason is 2,238 bytes, so the bound
 cuts only an operator's unbounded note. Acknowledging a
 failure is tidying only and an archived barrier holds exactly as before,
 so the ack doesn't release anything — cancel does. Copies an older queue
-already holds settle as one prompt in both queue layers: the merge can
-only get more careful, so a paste stamp outranks a proven non-arrival,
-while copies that disagree on the text, the original text, the delivery
-order or raw-slash provenance refuse by name with nothing moved, as an
-unreadable duplicate does beside a readable one. Recovery consolidates a
-claim with `failed/` and every archive, cancelled barrier included, a
-Rust or wrapper claim returning to a pending lane merges with the copy
-there, and a confirmed delivery removes the stale filing, pending and
-cancelled copies after stamping the work a settled barrier held,
-consuming only a tombstone the state check calls spent. An in-flight copy
-other than the one settling refuses a delivery, while the proof scan
-skips that live claim; a lone torn filing stays forensic and a lone
-delivery moves without a reread. Withdrawal takes every pending copy.
-There's no requeue verb: a same-id resend rechecks the merged filing, so
-an archive's stamps decide beside a blocked `failed/` copy, proof and
-requeue move the whole set, a processed record beside a holding archive
-needs no transcript look, and a requeue beside another phase refuses.
+already holds settle as one prompt in both queue layers, and no cell
+diverges here, since this is queue code rather than a screen anyone
+reads. The merge can only get more careful, so a paste stamp outranks
+a proven non-arrival and the latest release stands with its own
+reason, while copies that disagree on the identifier, the text, the
+original text, the delivery order, raw-slash provenance or a
+`send_kind` both carry refuse by name with nothing written or moved,
+as an unreadable duplicate and a copy naming a different id than its
+file do; a kind only one copy carries wins over an absent or `null`
+one, and a missing `id` leaves the file name in charge. The claim
+judges the set before typing in every column that drains — a pane
+drain at the item's turn and again after readiness, the wrapper in
+its scan and again under the lock, batches included. A processed
+record with no claim in flight settles the set, a tombstone or a
+cancelled copy retires it, and a claim in flight or a decisive filing
+holds just that item, with the pane drain's result naming the first
+duplicate hold still pending rather than claiming the queue delivered
+around it. Decisive means any copy in `failed/`, any barrier filing
+released or not, or an ordinary archive that's unsafe; a safe
+ordinary archive alone doesn't bar a fresh pending copy, which types
+without importing filing stamps while the delivery consolidates the
+archive away. Rust merges two pending lanes into their canonical
+lane and refuses a merged ordering item carrying a deadline, a
+supersede key or raw-slash provenance, while Python won't drain
+`inbox.v2/` at all, a copy landing there before the claim included.
+Recovery judges every copy on the claim's original bytes before any
+rewrite, so a torn or disagreeing set refuses with the claim
+identical and an unreadable claim beside other copies refuses by
+name, while a lone torn claim keeps its raw quarantine. A processed
+copy settles the claim against itself; otherwise recovery
+consolidates it with `failed/` and every archive, cancelled barrier
+included. A never-typed or stranded Rust claim, and a wrapper input
+the transcript proves unread, stay for recovery beside a decisive
+filing, a processed record or a cancelled copy, and a claim that
+does return merges with the copy in its lane. A failed barrier a
+processed record answers settles at the start of a pane drain and in
+the wrapper scan, target or none, which is what a headless queue
+needed, since it runs no proof scan. A confirmed delivery removes
+the stale filing, pending and cancelled copies after stamping the
+work a settled barrier held, consuming only a tombstone the state
+check calls spent. An in-flight copy other than the one settling
+refuses a delivery, while the proof scan skips that live claim; a
+lone torn filing stays forensic and a lone delivery moves without a
+reread. Withdrawal takes every pending copy, and expiry judges
+duplicates once per identifier rather than relabelling typed or filed
+work expired.
+There's no requeue verb, and there's no multiple-phase limit in a
+resend either: both editions read every copy and answer a claim in
+flight, a processed record, a decisive filing, a cancelled copy and
+only then pending, where Rust used to refuse several phases outright
+and Python took whichever sorted first. Ordinary archives alone stay
+acknowledged for a resend, while a receipt still answers them failed
+and acknowledged, a safe archive beside pending reads pending, and
+an unsafe one reads failed. A same-id resend rechecks the merged
+filing, so an archive's stamps decide beside a blocked `failed/`
+copy, proof moves the whole set, a requeue on proven non-arrival
+heals a held pending copy into the one pending prompt, and only a
+claim, a processed record or a cancelled copy refuses that requeue
+by name. A processed record beside a holding archive needs no
+transcript look, and agentctl's own internal work counts any filing,
+a safe archive included.
 The scan judges every copy before it rewrites anything and lets a failed
 settlement reach the drain. Transcript proof reclassifies the filing
 delivered, only proven non-arrival requeues, and reached or unproven
@@ -890,8 +939,9 @@ count isn't one. A headless lane has no
 same-id failed recheck or requeue path at all, which leaves the Rust cancel
 as its guaranteed escape, and quarantine isn't an ending there either:
 recovery changes an in-flight barrier to failed and the queue stays held
-until a cancel or a valid release, a pending sequence 0 still going before
-a failed sequence 1. An incomplete revive or rename journal doesn't
+until a cancel or a valid release, a different pending sequence 0
+still going before a failed sequence 1 and a pending copy of the
+filing itself held with it. An incomplete revive or rename journal doesn't
 fence the verb in any column: a published revive and a moved rename take
 no lifecycle lock, every other state only tries the locks and re-reads
 under them, a busy lock defers the cancel with the cancel's own rerun as
@@ -2238,8 +2288,11 @@ direct-report cap check rather than at the launch.
   (`rs/agentctl/src/subagents.rs`, `subagents/revive.rs`,
   `subagents/headless/turnover.rs`). The revive queues its barrier, its
   auto-fresh notice and the carried queue inside the journal, so a
-  crash leaves work a rerun finishes whichever caller or edition runs
-  it; a replace's first prompt is a barrier of sequence 0, and a legacy
+  crash leaves work a rerun finishes rather than a queue nobody
+  revisits. Python can finish that revive journal where no restart
+  journal or coordination makes the lane Rust's, while a switch or
+  replace journal is Rust's alone; a replace's first prompt is a
+  barrier of sequence 0, and a legacy
   in-flight replace gets a teaching barrier of sequence 0 in front of its
   undelivered brief at sequence 1, pending or failed alike. A legacy brief
   already delivered gets no late barrier: it carries whole to `processed/`,
@@ -2307,8 +2360,12 @@ harness the record names — the switch and replace rows above name the
 verbs — because a published switch has already made the harnesses equal,
 and the old comparison let a plain restart overwrite the owed handoff and
 remove it on success. A pending revive beside it isn't an exception:
-only its owner may finish it, so the dry plan, restore row and team
-shutdown row block or refuse while naming the handoff still owed. The
+only its owner may finish it. Rust's dry plan blocks with a handoff
+note, restore copies that note where it reaches the plan (its
+`launch_failed` row carries the rerun in its reason alone), and a
+failed shutdown row for a running lane with a pane carries one too;
+Python's pending-pair fence adds neither the note nor the inspected
+escape, as its cell below says. The
 recovery ladder's restart, automatic abandonment and promote meet the
 same fence — promote rewrites pinned bytes, so its refusal names the
 rerun — an explicit `--abandon-candidate` still ends an unproven
@@ -2361,8 +2418,11 @@ stamp that keeps held work past the pending bound, and an older revive may
 carry the old ordering or teach again. An older restart is worse beside a
 switch journal, because it can overwrite and remove the owed handoff
 outright, an older ladder can relaunch through one, and an older drainer
-moves one duplicate copy, refuses a recovery whose destination stands,
-and reads a receipt deadline from the stamp alone, so finish or inspect
+doesn't judge a claim's copies at all, so it can type work a processed
+record or a possibly-submitted filing already answers, error after
+typing a two-inbox prompt, rewrite a claim before refusing it, move
+one duplicate and leave the rest, and read a receipt deadline from
+the stamp alone, so finish or inspect
 those journals with a current build first. Drain the queues to completion, or stop the drainers and accept the
 untaught backlog explicitly. An older binary also can't finish a turnover
 once the oriented prompt stands, although it leaves the bytes intact.
@@ -3531,20 +3591,27 @@ differential lockstep for the interactive core, but it is not identical:
   it didn't journal, by name and pointing at the Rust revive, because its
   revive would resume the old conversation and the finish would then teach
   it as fresh from the stopped record's mark. A journal Rust already wrote
-  still finishes here, and the mark fallback for a journal with no `fresh`
+  still finishes here where no restart journal or coordination makes
+  the lane Rust's, and the mark fallback for a journal with no `fresh`
   field needs the candidate's agreement in both editions, so a candidate
   that asserted the old conversation isn't taught while an older Rust
   candidate and a harness that mints its own ids still count as fresh. This
-  edition refuses a standing switch or replace journal the same way — its
-  revive plan and `revive --all` report the lane blocked, its restart
-  refuses before the session checks, and the words name the Rust rerun and
-  its inspected escape — and it refuses `--orientation-inspected` itself.
+  edition refuses a standing switch or replace journal too. On its own
+  that journal blocks the revive plan and `revive --all` and refuses a
+  restart before the session checks, with the Rust rerun and its
+  inspected escape named; beside a pending revive, though, the
+  neighbour fence runs first and its words only say to rerun that
+  restart, switch or replace with the same flags in Rust, with no
+  profile, token, inspected escape or handoff note. It refuses
+  `--orientation-inspected` itself either way.
   It has no recovery ladder and no candidate abandonment, a duplicate
   journal keeps fencing it, and its explicit promote refuses while
   naming the owed handoff and the Rust rerun. Carrying isn't draining,
   though: once a queue holds `inbox.v2/` work this edition won't drain it
   at all, the `inbox/` teaching included, and everything stays pending for
-  a Rust drainer. `herdr-subagents`,
+  a Rust drainer, which is why merging two pending lanes into their
+  canonical lane is Rust's job alone. A copy landing in `inbox.v2/`
+  between this edition's lane check and its claim refuses the same way. `herdr-subagents`,
   `reset`, attach-self and `anchor --new-conversation` stay untaught.
 - `agentctl adv delivery receipt NAME ID` is real in this edition now,
   through the same reader as `status --message`, `--json` and exit

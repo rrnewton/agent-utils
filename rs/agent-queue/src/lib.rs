@@ -54,14 +54,26 @@
 //! reads every copy, dated archives included ([`queue::queue_copies_for`],
 //! [`queue::failed_filings_for`]), and merges them into the record that can only get more
 //! careful ([`queue::merge_queue_copies`]): typing stamps join, attempt counts take their
-//! maximum, an operator's release stands, and the reach verdict keeps the answer that bars
-//! the most. Copies that disagree on the prompt itself refuse by name with nothing moved, as
-//! an unreadable duplicate does beside a readable one, while a lone torn filing stays forensic
-//! material and a lone delivery moves without a reread. Recovery and quarantine consolidate
-//! through [`queue::transition_into_failed`], a confirmed delivery removes the stale copies
-//! through [`queue::transition_into_processed`] and refuses an in-flight copy another drain
-//! may be typing, and a claim returning to a pending lane merges with the copy there. The
-//! delivery move stamps the work a settled barrier held before it deletes the tombstone or
+//! maximum, the latest operator release stands with its own reason, and the reach verdict
+//! keeps the answer that bars the most. Copies that disagree on the prompt itself — its
+//! identifier, text, original text, delivery order, raw-slash provenance or a `send_kind`
+//! both carry — refuse by name with nothing written or moved, as an unreadable duplicate and
+//! a copy naming a different id than its file do; a kind only one copy carries wins over an
+//! absent or `null` one, and a lone torn filing stays forensic material while a lone delivery
+//! moves without a reread. Recovery judges every copy on the claim's original bytes before
+//! any rewrite ([`queue::judged_inflight_copies`]), settles a claim a processed record
+//! answers, and otherwise consolidates through [`queue::transition_into_failed`]; a confirmed
+//! delivery removes the stale copies through [`queue::transition_into_processed`] and refuses
+//! an in-flight copy another drain may be typing. A claim another copy bars from returning
+//! stays for recovery ([`queue::inflight_copies_block_repend`]), and one that does return
+//! merges with the copy in its lane. The claim judges the set before typing
+//! ([`queue::judge_pending_claim`]): a processed record with no claim in flight settles it, a
+//! retirement sets it aside, a claim in flight or a decisive filing
+//! ([`queue::failed_filings_decisive`]) holds just that prompt, and clear pending copies merge
+//! into their canonical lane without filing stamps, so a duplicate of work that's already
+//! typed never types again while a safe ordinary archive alone doesn't bar a fresh copy. The
+//! single-phase lookup keeps its own contract: [`queue::message_state`] still errors on
+//! several ordinary phases, so a caller answering duplicates reads the copies itself. The delivery move stamps the work a settled barrier held before it deletes the tombstone or
 //! cancelled copy proving that hold, then consumes only a tombstone
 //! [`queue::tombstone_state`] calls spent. Withdrawal judges and deletes every pending copy,
 //! so its identifier may be queued again: the queue is not a permanent record of every
@@ -78,7 +90,9 @@
 //! One exception is provable: a tracking drainer stamps `paste_tracking: true` and its origin
 //! lane as `inflight_from` with the barrier, and `paste_started_at` immediately before its first
 //! terminal input; a tracked item with no `paste_started_at` was never typed, so recovery
-//! returns it to its origin lane (stamps stripped) instead of quarantining it.
+//! returns it to its origin lane (stamps stripped) instead of quarantining it, unless a
+//! decisive filing, a processed record or a cancelled copy already answers the prompt, in
+//! which case recovery settles or files the set as one record.
 //!
 //! **Queue order** ([`queue::inbox_in_queue_order`]): ascending numeric `queued_at`, then file
 //! name; items without a numeric `queued_at` (or unreadable ones, which the drain quarantines)

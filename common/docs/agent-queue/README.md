@@ -9,7 +9,8 @@ enqueues, a status reader) share one on-disk format:
 - `queue`: the queue directory and its phases (`inbox/`, `inflight/`,
   `processed/`, `failed/`), message identifiers, enqueue with a duplicate check
   across every phase, state lookup, withdrawal, queue order, quarantine, and
-  the settlement that consolidates duplicate copies an older queue may hold.
+  the claim judgement and settlement that consolidate duplicate copies an
+  older queue may hold.
 - `fsio`: owner-only directories and locks, crash-safe JSON writes, and renames
   that never replace a file.
 - `identity`: the identity of a process generation (`boot_id`, `pid`,
@@ -21,7 +22,8 @@ enqueues, a status reader) share one on-disk format:
   finds the same agents in either layout.
 
 An item moves to `inflight/` before it is typed, so a crash can never cause a
-second paste: an item found there afterwards is quarantined, not replayed.
+second paste: an item found there afterwards is quarantined, not replayed,
+unless its stamps prove no input began and no other copy answers it first.
 
 One identifier should stand in one phase, and enqueue refuses a second one,
 but older writers could leave copies behind — a resend that wrote `failed/`
@@ -29,24 +31,55 @@ beside a dated archive, two archives, an in-flight claim beside a filing.
 A decisive settlement therefore reads every copy (`queue_copies_for`,
 `failed_filings_for`) and merges them into the record that can only get more
 careful (`merge_queue_copies`): typing stamps and possibly-submitted flags
-join, attempt counts take their maximum, an operator's release stands, and
-the reach verdict keeps the answer that bars the most. Copies that disagree
-on the prompt itself — its text, its original text, its delivery order, or
-its raw-slash provenance — refuse by name with nothing moved, as an unreadable
-duplicate does beside a readable one. Recovery consolidates a claim with
-`failed/` and every archive through `transition_into_failed` instead of
-refusing its destination on every drain, a claim returning to a pending lane
-merges with the copy there, and `transition_into_processed` removes the stale
+join, attempt counts take their maximum, the latest operator release stands
+with its own reason, and the reach verdict keeps the answer that bars the
+most. Copies that disagree on the prompt itself — its identifier, text,
+original text, delivery order, raw-slash provenance, or a `send_kind` both
+carry — refuse by name with nothing written or moved, as an unreadable
+duplicate and a copy naming a different id than its file do. A kind only
+one copy carries wins over an absent or `null` one, `typed_as` isn't
+identity, and a missing `id` leaves the file name in charge.
+
+`judge_pending_claim` is the piece a drainer calls before typing, with the
+delivery lock held. A processed record with no claim in flight settles the
+set, a tombstone or a cancelled copy retires it, and a claim in flight or a
+decisive filing (`failed_filings_decisive`) holds just that item in words
+the result can name. Decisive means any copy in `failed/`, any barrier
+filing released or not, or an ordinary archive that's unsafe; a safe
+ordinary archive alone doesn't bar a fresh pending copy, whose pending
+copies merge without filing stamps into their canonical lane. A merged
+ordering item carrying `not_after`, a supersede key or raw-slash provenance
+refuses instead. `pending_duplicate_hold` reads that hold without writing,
+`other_copy_or_tombstone` lets a batch end before a candidate whose own turn
+must judge it, and `settle_processed_failed_barriers` clears a failed
+barrier a processed record answers where no proof scan runs.
+
+Recovery judges every copy on the claim's original bytes before any rewrite
+(`judged_inflight_copies`), so a refusal leaves the claim identical and an
+unreadable claim beside other copies refuses by name, while a lone torn
+claim keeps its raw quarantine. A processed copy settles the claim against
+itself; otherwise recovery consolidates it with `failed/` and every archive
+through `transition_into_failed` instead of refusing its destination on
+every drain. `inflight_copies_block_repend` keeps a never-typed, stranded
+or provably unread claim for recovery beside a decisive filing, a processed
+record or a cancelled copy, and a claim that does return to a pending lane
+merges with the copy there. `transition_into_processed` removes the stale
 filing, pending and cancelled copies beside a confirmed delivery, refusing an
 in-flight copy another drain may be typing. Before that move deletes anything
 it stamps the work a settled barrier held, since the tombstone or cancelled
 copy proving the hold is what the move takes away, and only a tombstone the
 state check calls spent goes with it. A lone torn filing stays forensic
 material, a lone delivery moves without a reread, and withdrawal judges and
-removes every pending copy. The crate is at 0.2.0 for this stack: `QueueItem`
-grew public delivery-order fields, cancel, recovery and withdrawal changed
-behaviour, and this machinery is new public API. It's an internal library, so
-it keeps no changelog of its own and its consumers record the effects.
+removes every pending copy. The single-phase lookup hasn't changed its
+contract, though: `message_state` and `settled_message_state` still error
+on an identifier in several ordinary phases, so a caller that has to answer
+duplicates — agentctl's resend and receipt do — reads the copies itself
+rather than asking there. The crate is at 0.2.0 for this stack, and that
+unlanded minor carries the claim judgement too rather than earning another
+bump: `QueueItem` grew public delivery-order fields, cancel, recovery and
+withdrawal changed behaviour, and this machinery is new public API. It's an
+internal library, so it keeps no changelog of its own and its consumers
+record the effects.
 
 Prompts can also expire, be cancelled, or supersede an older copy. An item in
 the second pending directory, `inbox.v2/`, may carry `not_after`; a tombstone
@@ -72,7 +105,8 @@ touch.
 An `inbox/` item may also carry a delivery order: a barrier with a sequence,
 or a dependency on a named item. Writers can't combine an order with
 `not_after`, and the crate's lane rule refuses the shape. An in-flight barrier
-holds everything; otherwise pending and failed barriers rank together, so a
+holds everything; otherwise pending and failed barriers rank together, a
+pending copy beside its own holding filing ranking as the filing, so a
 failed head — in `failed/` or a dated archive, a malformed order included —
 means nothing types until transcript proof, a proven non-arrival, or an
 operator's cancel ends the hold. Only barriers join the gate from `failed/`,

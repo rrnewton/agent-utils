@@ -690,6 +690,7 @@ fn ordered_pending(
     items: Vec<selection::PendingItem>,
     inflight: &[(String, Map<String, Value>)],
     failed: &[queue::FailedBarrier],
+    held_duplicates: &HashSet<String>,
 ) -> std::result::Result<Vec<selection::PendingItem>, MalformedHead> {
     // The file name is the identity a dependency names, as the pane
     // gate reads it; a name no identifier can be read from falls back
@@ -765,10 +766,14 @@ fn ordered_pending(
         }
         return Ok(items.into_iter().nth(head).into_iter().collect());
     }
+    // A prompt another copy holds isn't offered, but it's still
+    // pending, so a teaching that follows it waits exactly as the
+    // pane gate has it wait.
     let standing: HashSet<String> = items
         .iter()
         .filter_map(|(path, _)| queue::message_id_from_path(path).ok())
         .chain(inflight.iter().map(|(id, _)| id.clone()))
+        .chain(held_duplicates.iter().cloned())
         .collect();
     Ok(items
         .into_iter()
@@ -1647,7 +1652,18 @@ impl Wrapper {
                 // prompt-only proof — stays for the sweep or a later settle, never replayed
                 // on a guess.
                 let group = group_of(&document);
+                // Another copy can bar the return as it bars a pane
+                // repend — a decisive filing, a processed record, a
+                // retirement — and a set that can't be judged stays
+                // for recovery, which refuses it by name.
+                let copies_block = queue::message_id_from_path(&path).is_ok_and(|identifier| {
+                    !matches!(
+                        queue::inflight_copies_block_repend(&self.directories, &identifier),
+                        Ok(false)
+                    )
+                });
                 let unread = verdict == TranscriptVerdict::Absent
+                    && !copies_block
                     && !document.contains_key("harness_queued_at")
                     && !(document.contains_key("batch_id")
                         && !self.config.adapter.transcript_proof_names_input_id())
@@ -1723,6 +1739,10 @@ impl Wrapper {
                 continue;
             }
             let queue_id = queue::message_id_from_path(&path)?;
+            // The set as it stands, before the rewrite below strips
+            // the claim's stamps: a torn or disagreeing duplicate
+            // refuses with the claim identical, as recovery has it.
+            queue::judged_inflight_copies(&self.directories, &path)?;
             strip_stamps(&mut document);
             document.insert("delivery_state".to_owned(), json!("processed"));
             document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
@@ -1765,10 +1785,45 @@ impl Wrapper {
             let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
             queue::record_delivery_order_holds(&self.directories)?;
         }
+        // Copies before selection, under the lock only when a
+        // duplicate or a processed barrier stands. A headless queue
+        // runs no proof scan, so a processed record beside a failed
+        // barrier settles here or waits for a cancel forever; a
+        // pending copy another copy holds or settles never reaches
+        // selection, because a claim-time hold alone would spin the
+        // rescan loop on the same item.
+        let mut held_duplicates: HashSet<String> = HashSet::new();
+        let duplicate_standing = queue::processed_failed_barrier_standing(&self.directories)
+            || pending_in_queue_order(&self.directories).is_ok_and(|paths| {
+                paths.iter().any(|path| {
+                    queue::message_id_from_path(path).is_ok_and(|identifier| {
+                        queue::queue_copy_paths(&self.directories, &identifier).len() > 1
+                    })
+                })
+            });
+        if duplicate_standing {
+            let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+            queue::record_delivery_order_holds(&self.directories)?;
+            queue::settle_processed_failed_barriers(&self.directories)?;
+            for path in pending_in_queue_order(&self.directories)? {
+                if let queue::PendingClaim::Held(_) =
+                    queue::judge_pending_claim(&self.directories, &path)?
+                {
+                    if let Ok(identifier) = queue::message_id_from_path(&path) {
+                        held_duplicates.insert(identifier);
+                    }
+                }
+            }
+        }
         let scan_now = queue::now_millis();
         let mut items = Vec::new();
         let mut dead: Vec<(PathBuf, Map<String, Value>, &'static str, String)> = Vec::new();
         for path in pending_in_queue_order(&self.directories)? {
+            if queue::message_id_from_path(&path)
+                .is_ok_and(|identifier| held_duplicates.contains(&identifier))
+            {
+                continue;
+            }
             let loaded = queue::load_message(&path);
             // #2838: a proved bare slash command needs an interactive
             // pane. One found here (a record that changed mode, a copied
@@ -1891,6 +1946,7 @@ impl Wrapper {
             .iter()
             .filter(|(path, document)| effective_priority(path, document) == Priority::Normal)
             .filter_map(|(path, _)| queue::message_id_from_path(path).ok())
+            .chain(held_duplicates.iter().cloned())
             .collect();
         self.normal_seen_at
             .retain(|identifier, _| present.contains(identifier));
@@ -1932,7 +1988,7 @@ impl Wrapper {
                 .collect();
         loop {
             let failed = queue::holding_failed_barriers(&self.directories);
-            match ordered_pending(items, &inflight, &failed) {
+            match ordered_pending(items, &inflight, &failed, &held_duplicates) {
                 Ok(eligible) => return Ok(eligible),
                 Err((standing, path, why)) => {
                     items = standing
@@ -2055,14 +2111,31 @@ impl Wrapper {
 
     /// Hand one pending item to the harness. Returns false when it was set aside or vanished.
     fn deliver(&mut self, path: &Path, mut document: Map<String, Value>) -> Result<bool> {
+        let mut path = path.to_path_buf();
         let lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
         if !path.exists() {
             return Ok(false);
         }
-        let queue_id = queue::message_id_from_path(path)?;
+        let queue_id = queue::message_id_from_path(&path)?;
         if self.consume.contains_key(&queue_id) {
-            self.consume_item(path, &queue_id)?;
+            self.consume_item(&path, &queue_id)?;
             return Ok(false);
+        }
+        // The copies again, under the lock: a filing or a second lane
+        // may have arrived since selection. A clear set replaces the
+        // snapshot with its canonical copy; anything else answers
+        // false, and the rescan is what excludes, settles or files it,
+        // so the loop still moves.
+        match queue::judge_pending_claim(&self.directories, &path)? {
+            queue::PendingClaim::Alone => {}
+            queue::PendingClaim::Clear {
+                path: canonical,
+                document: merged,
+            } => {
+                path = canonical;
+                document = merged;
+            }
+            _ => return Ok(false),
         }
         // The decisive delivery-order check (owner 358): selection
         // read a snapshot, and a barrier or a dependency can arrive
@@ -2074,7 +2147,7 @@ impl Wrapper {
         }
         let filename = path.file_name().expect("queued path has a file name");
         let inflight = self.directories.inflight.join(filename);
-        transition(path, &inflight)?;
+        transition(&path, &inflight)?;
         if let Some((reason, detail)) =
             set_aside_reason(&self.directories, &queue_id, &document, queue::now_millis())
         {
@@ -2100,7 +2173,7 @@ impl Wrapper {
             .adapter
             .new_input_id()
             .map_err(|error| io_fail("make an input ID", error))?;
-        let attempts = queue::delivery_attempts(&document, path).unwrap_or(0);
+        let attempts = queue::delivery_attempts(&document, &path).unwrap_or(0);
         document.insert("possibly_submitted".to_owned(), json!(true));
         document.insert("delivery_state".to_owned(), json!("inflight"));
         document.insert("inflight_at".to_owned(), json!(unix_seconds()));
@@ -2139,7 +2212,7 @@ impl Wrapper {
             queue_id,
             uuid,
             inflight,
-            lane: path.to_path_buf(),
+            lane: path.clone(),
             document,
             written_at: Instant::now(),
             queued_at: None,
@@ -2170,10 +2243,33 @@ impl Wrapper {
     /// not stop a batchable prefix that is still valid.
     fn deliver_batch(
         &mut self,
-        group: Vec<(PathBuf, Map<String, Value>)>,
+        mut group: Vec<(PathBuf, Map<String, Value>)>,
         mandatory_head: bool,
     ) -> Result<bool> {
         let lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
+        // Every member's copies, before any of them moves and before
+        // the gate reads their documents: a clear set replaces its
+        // snapshot, and a held, settled or retired member sends the
+        // caller back to a scan that no longer offers it.
+        for (path, document) in &mut group {
+            if !path.exists()
+                || queue::message_id_from_path(path)
+                    .is_ok_and(|identifier| self.consume.contains_key(&identifier))
+            {
+                continue;
+            }
+            match queue::judge_pending_claim(&self.directories, path)? {
+                queue::PendingClaim::Alone => {}
+                queue::PendingClaim::Clear {
+                    path: canonical,
+                    document: merged,
+                } => {
+                    *path = canonical;
+                    *document = merged;
+                }
+                _ => return Ok(false),
+            }
+        }
         // As in `deliver`, before any member moves: a barrier that
         // arrived during selection holds the whole group, and the
         // rescan offers the barrier instead.

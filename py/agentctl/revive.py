@@ -1641,11 +1641,14 @@ def _identity(journal: dict[str, object], prefix: str) -> tuple[int | None, int]
     return None, cast(int, journal[f"{prefix}_directory_inode"])
 
 
-#: What a result says when a replace that began under an older
-#: agentctl can't be given a barrier any more, because its brief --
-#: which carried no orientation -- has already been delivered. The
-#: Rust edition carries the same words, and the harness matrix has
-#: to say the same thing in prose.
+#: What the owning rerun's result says when a replace that began
+#: under an older agentctl can't be given a barrier any more,
+#: because its brief -- which carried no orientation -- has
+#: already been delivered. The prompt that proves that lives in
+#: the restart journal, and a journal standing at the neighbour
+#: fence refuses this edition's completion, so a public Python
+#: revive doesn't name this gap; the Rust rerun does. The harness
+#: matrix has to say the same thing in prose.
 _LEGACY_REPLACE_ORIENTATION_GAP = (
     "this replace began under an older agentctl whose first prompt carried no orientation, "
     "and that brief had already been delivered when its journal was finished, so the fresh "
@@ -1709,8 +1712,9 @@ def _switch_journal(manager: ManagedAgents, name: str) -> dict[str, object] | No
     parse and takes the first match it finds, so a caller that
     refuses or reports on its answer asks the strict restart
     reader first. The replace queue work is the one other caller,
-    and the neighbour fence has already judged the journals
-    beside that revive before it runs.
+    and the neighbour fence has already refused any restart
+    journal that stood beside that revive before it runs, so a
+    match there isn't an owned pair this edition may finish.
     """
     directory = manager.registry / ".restarts"
     if not directory.is_dir():
@@ -1993,7 +1997,9 @@ def _ensure_replace_brief(
     A brief an older build composed without an orientation takes a
     teaching barrier in front of it, unless it's already been
     delivered, in which case the gap is named instead. A cancelled
-    or failed brief keeps its phase for its caller to judge.
+    or failed brief keeps its phase for its caller to judge. A
+    restart journal standing at the neighbour fence doesn't reach
+    this helper, because that pair belongs to the Rust rerun.
     """
     standing = _standing_item(queue, identifier)
     if standing is not None:
@@ -2051,16 +2057,22 @@ def _finish_queue(
 
     The journal decides the teaching, never the caller and never the
     edition. This edition plans no fresh revive of its own, but it
-    finishes Rust journals, and a published candidate skips candidate
-    verification here -- exactly where a missing-proof lane whose
-    orientation hadn't queued yet used to lose its journal and drain
-    the old queue untaught. A replace's brief carries its
-    orientation under the new name, so no generic barrier stands
-    beside it; an older build's brief takes a teaching barrier in
-    front of it unless it's already been delivered, and then the
-    gap is named. An enqueue or carry failure propagates and leaves
-    the journal standing, where the old order unlinked it first and
-    caught the carry's ``OSError`` into a result field.
+    finishes a Rust journal with no neighbour it doesn't own, and a
+    published candidate skips candidate verification here -- exactly
+    where a missing-proof lane whose orientation hadn't queued yet
+    used to lose its journal and drain the old queue untaught. A
+    restart journal beside that journal has already refused at the
+    neighbour fence, so this queue work isn't a switch or replace
+    rerun. When the published journal's ``fresh`` field names a
+    replace brief, that brief carries its orientation, so no generic
+    barrier stands beside it and the carry gives it its barrier in
+    the phase it keeps. The journalled prompt ordinarily lives in
+    the fenced restart journal, which leaves judging an older
+    build's brief -- a teaching barrier in front of it, or the gap
+    where it already delivered -- to the Rust rerun that owns it.
+    An enqueue or carry failure propagates and leaves the journal
+    standing, where the old order unlinked it first and caught the
+    carry's ``OSError`` into a result field.
     """
     name = candidate.name
     queue = manager._directory(name) / "queue"
@@ -2090,8 +2102,8 @@ def _finish_queue(
                 legacy = not _brief_carries_orientation(prompt)
                 if legacy and delivered:
                     gap = _LEGACY_REPLACE_ORIENTATION_GAP
-                    # The carry still brings the delivered brief over,
-                    # or the switch rerun would queue the task again.
+                    # The carry still brings the delivered brief over
+                    # whole, as the proof that the task already ran.
                     brief = (brief_id, 1)
                 else:
                     if legacy:
@@ -2120,8 +2132,9 @@ def _finish_queue(
             # in behind a teaching nobody has answered. Checking
             # standing first here carried and completed where Rust
             # refused, and the edition shouldn't decide the outcome.
-            # The replace brief differs on purpose, because its
-            # switch journal still stands to judge the phase it keeps.
+            # The replace brief differs on purpose, because the
+            # journal names it and a failed or acknowledged copy
+            # keeps its phase and its hold through the carry.
             identifier = f"orientation-{hashlib.sha256(session.encode()).hexdigest()[:16]}"
             items = [agent.InternalQueueItem(
                 identifier, _orientation_text(manager, candidate, name),
@@ -2465,8 +2478,8 @@ def _carry_over_queue_locked(
     # their barriers and this conversation's brief too, in the
     # same-named directory: acknowledging a digest is tidying, so
     # it mustn't drop a hold the gate still ranks, and a judged
-    # brief only the archive held would otherwise read as missing
-    # to the switch rerun, which would queue it again. Ordinary
+    # brief only the archive held would otherwise be lost while
+    # the queue behind it typed on. Ordinary
     # acknowledged failures have no force left and stay forensic.
     # failed/ wins a duplicated id, and a release stamp rides
     # inside the document, so a cancel still releases afterwards.
@@ -2571,9 +2584,8 @@ def _carry_over_queue_locked(
                          "detail": str(document.get("cancel_detail") or "set aside before revive")})
     if brief is not None:
         # Processed items don't carry, except this conversation's
-        # own replace brief: the switch journal still stands beside
-        # it, and a rerun that couldn't find it in the new queue
-        # would queue a delivered task again. Whole, barrier or not.
+        # own replace brief: it's the proof that the task already
+        # ran, so the new queue keeps it whole, barrier or not.
         path = old_queue / "processed" / f"{brief[0]}.json"
         document = read(path) if path.is_file() else None
         if document is not None and _standing_item(new_queue, brief[0]) is None:

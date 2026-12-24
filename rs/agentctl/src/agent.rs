@@ -3151,6 +3151,23 @@ pub(crate) fn enqueued_item(identifier: &str, text: &str, raw: bool) -> Value {
     item
 }
 
+/// Count prompts a settlement proved delivered without this drain
+/// typing them, once each however many passes saw the proof.
+fn count_reclassified(
+    delivered: &mut Vec<String>,
+    reclassified: &mut Vec<String>,
+    identifiers: Vec<String>,
+) {
+    for identifier in identifiers {
+        if !reclassified.contains(&identifier) {
+            reclassified.push(identifier.clone());
+        }
+        if !delivered.contains(&identifier) {
+            delivered.push(identifier);
+        }
+    }
+}
+
 /// Serialize and drain a FIFO with production timing.
 pub fn drain<A: AgentApi + ?Sized>(
     client: &A,
@@ -3415,17 +3432,25 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // A cancel that couldn't take the lock left its tombstone on a failed
     // barrier; this drain records the release on the filing itself.
     agent_queue::queue::settle_cancelled_failed_barriers(&directories)?;
+    let mut reclassified = Vec::new();
+    // A processed record beside a failed barrier needs no transcript
+    // look, and this scan runs whether or not the target resolves
+    // below: recovery alone, or a pane nobody can resolve, used to
+    // leave that barrier holding for want of a proof scan.
+    count_reclassified(
+        &mut delivered,
+        &mut reclassified,
+        agent_queue::queue::settle_processed_failed_barriers(&directories)?,
+    );
+    quarantined.retain(|id| !reclassified.contains(id));
     let mut cancelled = Vec::new();
     // Prompts that waited past the pending bound without ever being typed end here, set aside
     // and never typed, before this drain types anything (#2874): a blocked head no longer keeps
     // the prompts behind it waiting forever.
     if let Some(bound) = options.pending_expiry {
-        cancelled.extend(expire_pending_locked(
-            root,
-            &directories,
-            bound,
-            now_millis(),
-        )?);
+        let (expired, settled) = expire_pending_locked(root, &directories, bound, now_millis())?;
+        cancelled.extend(expired);
+        count_reclassified(&mut delivered, &mut reclassified, settled);
     }
     // A digest item recovered in flight is best-effort, at most once: set
     // it aside in cancelled/, never filed to failed/ or retried (#903).
@@ -3457,7 +3482,6 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // The result names these apart from the prompts this drain types, and an item
     // recovery had just quarantined leaves that list too, because it isn't retained
     // in failed/ any more (#1434).
-    let mut reclassified = Vec::new();
     // Resolving a Muse pane costs several Herdr subprocesses, and most
     // probes need neither result: pacing is off outside the watcher, and a
     // queue whose filings reclassification couldn't touch has nothing
@@ -3474,9 +3498,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         // Tier0's idle gate rests on the pane this drain resolved,
         // not the watcher's earlier observation (#3131).
         options.pacing_recipient_idle = matches!(info.status.as_str(), "idle" | "done");
-        reclassified = reclassify_unproven_locked(client, &info, root, runtime)?;
-        quarantined.retain(|id| !reclassified.contains(id));
-        delivered.extend(reclassified.iter().cloned());
+        let proved = reclassify_unproven_locked(client, &info, root, runtime)?;
+        quarantined.retain(|id| !proved.contains(id));
+        count_reclassified(&mut delivered, &mut reclassified, proved);
     }
     // Recovery, expiry and reclassification above can each settle the
     // last copy a tombstone named, and an older revive could leave
@@ -3496,6 +3520,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // The first prompt a delivery order held, so the result can name the
     // gate even when a readiness refusal stopped the drain first.
     let mut held_order: Option<(String, String)> = None;
+    // The first prompt another copy of itself held, so the result
+    // never claims delivered while that copy stands pending unnamed.
+    let mut held_duplicate: Option<(String, String)> = None;
     // Burst pacing (#731 agentctl-paste-tail-flush): deliveries the last
     // pace already followed, and when the last one confirmed.
     let mut burst_delivered_seen = 0usize;
@@ -3554,7 +3581,11 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // Prompts a working-pane batch already typed as one combined prompt.
     let mut batched: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     'message: for path_ref in &pending_paths {
-        let path = path_ref.clone();
+        // Selection's copy, which keeps this item's place in
+        // `pending_paths`; the claim judgment may move the canonical
+        // copy to the other lane under it.
+        let selected_path = path_ref.clone();
+        let mut path = selected_path.clone();
         if batched.contains(&path) {
             continue 'message;
         }
@@ -3617,10 +3648,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 ));
                 break 'message;
             }
-            let (mut document, attempts) = match load_message(&path).and_then(|document| {
-                let attempts = delivery_attempts(&document, &path)?;
-                Ok((document, attempts))
-            }) {
+            let mut document = match load_message(&path) {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     let identifier = quarantine_raw(
@@ -3634,6 +3662,53 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 }
             };
             let filename_id = message_id_from_path(&path)?;
+            // Every copy of this identifier, before the raw-slash
+            // filing, the set-aside, the gate and the attempt bound:
+            // a pending duplicate of work that's already typed must
+            // settle or hold here, never type again, and two lanes
+            // merge into the one copy this turn claims. A retirement
+            // falls through to the checks below at its canonical
+            // copy, so a cancel stays the escape beside a filing and
+            // a typed raw slash still files possibly submitted.
+            match agent_queue::queue::judge_pending_claim(&directories, &path)? {
+                agent_queue::queue::PendingClaim::Alone => {}
+                agent_queue::queue::PendingClaim::Clear {
+                    path: canonical,
+                    document: merged,
+                }
+                | agent_queue::queue::PendingClaim::Retired {
+                    path: canonical,
+                    document: merged,
+                } => {
+                    path = canonical;
+                    document = merged;
+                }
+                agent_queue::queue::PendingClaim::Settled => {
+                    count_reclassified(
+                        &mut delivered,
+                        &mut reclassified,
+                        vec![filename_id.clone()],
+                    );
+                    continue 'message;
+                }
+                agent_queue::queue::PendingClaim::Held(detail) => {
+                    held_duplicate.get_or_insert((filename_id.clone(), detail));
+                    continue 'message;
+                }
+            }
+            let attempts = match delivery_attempts(&document, &path) {
+                Ok(attempts) => attempts,
+                Err(error) => {
+                    let identifier = quarantine_raw(
+                        &path,
+                        &directories.failed,
+                        "invalid_message",
+                        &error.to_string(),
+                    )?;
+                    quarantined.push(identifier);
+                    continue 'message;
+                }
+            };
             let identifier = document
                 .get("id")
                 .and_then(Value::as_str)
@@ -3831,7 +3906,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 && !(raw_prompt(&document) && owner_prompt(&identifier, &document))
                 && pending_paths
                     .iter()
-                    .position(|later| later == &path)
+                    .position(|later| later == &selected_path)
                     .is_some_and(|at| {
                         pending_paths[at + 1..].iter().any(|later| {
                             !batched.contains(later)
@@ -4060,12 +4135,62 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 Ok(reloaded) => document = reloaded,
                 Err(_) => continue 'message,
             }
+            // The copies again, under the retaken lock: a filing, a
+            // claim or a second lane may have arrived while the lock
+            // was dropped, and the decisive gate below can't see an
+            // ordinary duplicate of this very prompt.
+            let mut retired = false;
+            match agent_queue::queue::judge_pending_claim(&directories, &path)? {
+                agent_queue::queue::PendingClaim::Alone => {}
+                agent_queue::queue::PendingClaim::Clear {
+                    path: canonical,
+                    document: merged,
+                } => {
+                    path = canonical;
+                    document = merged;
+                }
+                agent_queue::queue::PendingClaim::Retired {
+                    path: canonical,
+                    document: merged,
+                } => {
+                    path = canonical;
+                    document = merged;
+                    retired = true;
+                }
+                agent_queue::queue::PendingClaim::Settled => {
+                    count_reclassified(
+                        &mut delivered,
+                        &mut reclassified,
+                        vec![filename_id.clone()],
+                    );
+                    continue 'message;
+                }
+                agent_queue::queue::PendingClaim::Held(detail) => {
+                    held_duplicate.get_or_insert((filename_id.clone(), detail));
+                    continue 'message;
+                }
+            }
             // The reloaded document is what would be claimed, so the raw
             // slash gate runs on it too (#2838): an edit made during the
             // readiness wait is filed, never typed on the earlier look.
             if file_untypable_raw_slash(&directories, &path, &document)? {
                 quarantined.push(identifier.clone());
                 continue 'message;
+            }
+            if retired {
+                if let Some((reason, detail)) =
+                    set_aside_reason(&directories, &filename_id, &document, now_millis())
+                {
+                    cancelled.push(set_aside(
+                        root,
+                        &directories,
+                        &path,
+                        document,
+                        reason,
+                        &detail,
+                    )?);
+                    continue 'message;
+                }
             }
             // The decisive delivery-order check, under the retaken lock
             // and on the reloaded document. The lock dropped during the
@@ -4116,7 +4241,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     identifier.clone(),
                     filename_id.clone(),
                 )];
-                if let Some(position) = pending_paths.iter().position(|p| p == &path) {
+                if let Some(position) = pending_paths.iter().position(|p| p == &selected_path) {
                     for candidate in &pending_paths[position + 1..] {
                         if members.len() >= BATCH_MAX || batched.contains(candidate) {
                             break;
@@ -4136,9 +4261,17 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             .get("id")
                             .and_then(Value::as_str)
                             .map_or(candidate_filename.clone(), str::to_owned);
-                        // A prompt the drain would file as undeliverable ends the batch, so it
-                        // is filed on its own turn and never refuses the combined prompt (#2804).
-                        if candidate_attempts >= options.max_attempts
+                        // A candidate with any other copy or a tombstone
+                        // ends the batch too: its own turn judges the
+                        // set, where a combined claim would type past a
+                        // filing or a second lane. A prompt the drain
+                        // would file as undeliverable does the same, so
+                        // it never refuses the combined prompt (#2804).
+                        if agent_queue::queue::other_copy_or_tombstone(
+                            &directories,
+                            &candidate_filename,
+                            candidate,
+                        ) || candidate_attempts >= options.max_attempts
                             || message_text(&candidate_document).is_ok_and(|text| {
                                 stored_undeliverable(
                                     &text,
@@ -5355,13 +5488,56 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     }
 
     let mut pending = identifiers(&directories.inbox)?;
-    pending.extend(identifiers_if_directory(&directories.inbox_v2)?);
+    for identifier in identifiers_if_directory(&directories.inbox_v2)? {
+        if !pending.contains(&identifier) {
+            pending.push(identifier);
+        }
+    }
     if blocked.is_none() {
         if let Some((identifier, detail)) =
             held_slash.filter(|(identifier, _)| pending.contains(identifier))
         {
             blocked = Some(detail);
             blocked_id = Some(identifier);
+        }
+    }
+    // Name the first duplicate hold, whatever else blocked: a drain
+    // that typed the work around it hasn't delivered the queue, and
+    // claiming delivered with that copy pending would hide the one
+    // prompt an operator has to answer.
+    let held_duplicate = held_duplicate
+        .filter(|(identifier, _)| pending.contains(identifier))
+        .or_else(|| {
+            // A limit, a deadline or a refusing pane can stop this
+            // drain before the held prompt's turn, as the gate rescan
+            // below already allows for.
+            pending_paths.iter().find_map(|path| {
+                let id = message_id_from_path(path).ok()?;
+                if !pending.contains(&id) {
+                    return None;
+                }
+                let filename = format!("{id}.json");
+                let current = [
+                    path.clone(),
+                    directories.inbox.join(&filename),
+                    directories.inbox_v2.join(&filename),
+                ]
+                .into_iter()
+                .find(|candidate| candidate.exists())?;
+                agent_queue::queue::pending_duplicate_hold(&directories, &current)
+                    .map(|detail| (id, detail))
+            })
+        });
+    if let Some((identifier, detail)) = held_duplicate {
+        match &mut blocked {
+            None => {
+                blocked = Some(detail);
+                blocked_id = Some(identifier);
+            }
+            Some(standing) if !standing.contains("held by duplicate queue copies") => {
+                standing.push_str(&format!("; {detail}"));
+            }
+            Some(_) => {}
         }
     }
     // Name the gate too. A drain the pane refused at the barrier never
@@ -5377,7 +5553,13 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     if !pending.contains(&id) {
                         return None;
                     }
-                    let document = load_message(path).ok()?;
+                    // The canonical copy may have moved lanes under
+                    // selection's path at its claim.
+                    let filename = format!("{id}.json");
+                    let document = load_message(path)
+                        .or_else(|_| load_message(&directories.inbox.join(&filename)))
+                        .or_else(|_| load_message(&directories.inbox_v2.join(&filename)))
+                        .ok()?;
                     match delivery_order_gate(&directories, &id, &document) {
                         OrderGate::Held(detail) => Some((id, detail.render(ReceiptContext::Pane))),
                         _ => None,
@@ -5572,12 +5754,16 @@ pub(crate) fn id_still_queued(root: &Path, message_id: &str) -> bool {
     if message_id.is_empty() {
         return false;
     }
-    matches!(
-        agent_queue::queue::message_state(root, message_id),
-        Ok(Some(
-            agent_queue::queue::MessageState::Pending | agent_queue::queue::MessageState::Inflight
-        ))
-    )
+    agent_queue::queue::validate_message_id(message_id).is_ok()
+        && agent_queue::queue::queue_copy_paths(&QueueDirectories::new(root), message_id)
+            .iter()
+            .any(|(_, state)| {
+                matches!(
+                    state,
+                    agent_queue::queue::MessageState::Pending
+                        | agent_queue::queue::MessageState::Inflight
+                )
+            })
 }
 
 /// Where an explicit id already stands in its queue, for a same-id resend (#2874): the
@@ -5605,70 +5791,133 @@ pub(crate) enum ExistingId {
     Cancelled(Map<String, Value>),
 }
 
+/// The copies of one state, in copies order.
+fn copies_in_state(
+    copies: &[agent_queue::queue::QueueCopy],
+    state: agent_queue::queue::MessageState,
+) -> Vec<agent_queue::queue::QueueCopy> {
+    copies
+        .iter()
+        .filter(|copy| copy.state == state)
+        .cloned()
+        .collect()
+}
+
+/// Whether `copy` is a dated archive filing rather than `failed/` itself.
+fn archived_copy(directories: &QueueDirectories, copy: &agent_queue::queue::QueueCopy) -> bool {
+    copy.state == agent_queue::queue::MessageState::Failed
+        && copy.path.parent() != Some(directories.failed.as_path())
+}
+
+/// Every copy of `message_id`, or `None` for a lone unreadable dated
+/// archive, which stays acknowledged forensic material. An unreadable
+/// duplicate beside anything else refuses by name, because a resend
+/// or a journal rerun mustn't outrun it.
+fn copies_or_lone_archive(
+    directories: &QueueDirectories,
+    message_id: &str,
+) -> AgentResult<Option<Vec<agent_queue::queue::QueueCopy>>> {
+    match agent_queue::queue::queue_copies_for(directories, message_id) {
+        Ok(copies) => Ok(Some(copies)),
+        Err(error) => {
+            let standing = agent_queue::queue::queue_copy_paths(directories, message_id);
+            if let [(path, agent_queue::queue::MessageState::Failed)] = standing.as_slice() {
+                // Only a copy nobody can read stays forensic. One that
+                // reads whole and names another prompt refuses by
+                // name, here and in the other edition.
+                if path.parent() != Some(directories.failed.as_path())
+                    && agent_queue::queue::load_message(path).is_err()
+                {
+                    return Ok(None);
+                }
+            }
+            Err(error.into())
+        }
+    }
+}
+
+/// A failed answer's document: the filings merge first, then the
+/// other copies in copies order, so a pending duplicate's stamps can
+/// only make the record more careful and the filing stays the base.
+fn failed_copies_document(
+    message_id: &str,
+    copies: &[agent_queue::queue::QueueCopy],
+) -> AgentResult<Map<String, Value>> {
+    let mut ordered = copies_in_state(copies, agent_queue::queue::MessageState::Failed);
+    ordered.extend(
+        copies
+            .iter()
+            .filter(|copy| copy.state != agent_queue::queue::MessageState::Failed)
+            .cloned(),
+    );
+    Ok(agent_queue::queue::merge_queue_copies(
+        message_id, &ordered,
+    )?)
+}
+
 /// The existing state of `message_id` in the queue at `root`, or `None` when the queue
 /// never held it.
+///
+/// Copies decide together, in one precedence: a claim in flight, a
+/// processed record, a decisive filing, a cancelled copy, then
+/// pending. An identifier in several phases used to refuse with no
+/// paths and no remedy in this edition alone, although the drain and
+/// the other edition already settled some of those shapes. Ordinary
+/// dated archives alone stay acknowledged, whatever their stamps,
+/// because `failed ack` is tidying and a fresh send under that id is
+/// the established flow; a pending copy beside an unsafe archive
+/// answers failed instead, since the archive may already have typed.
 pub(crate) fn existing_id(root: &Path, message_id: &str) -> AgentResult<Option<ExistingId>> {
     use agent_queue::queue::MessageState;
+    agent_queue::queue::validate_message_id(message_id)?;
+    if fs::symlink_metadata(root).is_err() {
+        return Ok(None);
+    }
+    validate_existing_queue(root)?;
     let directories = QueueDirectories::new(root);
-    // Every filing copy decides a failed answer together: the
-    // recheck must see an archive's typing stamps beside a blocked
-    // `failed/` copy, and the settlement then moves the whole set.
-    let failed = |copies: Vec<agent_queue::queue::QueueCopy>| -> AgentResult<Option<ExistingId>> {
-        let Some(first) = copies.first() else {
-            return Ok(None);
-        };
-        Ok(Some(ExistingId::Failed {
-            path: first.path.clone(),
-            document: agent_queue::queue::merge_queue_copies(message_id, &copies)?,
-        }))
+    let Some(copies) = copies_or_lone_archive(&directories, message_id)? else {
+        return Ok(None);
     };
-    let Some(state) = agent_queue::queue::message_state(root, message_id)? else {
-        // An acknowledged barrier still holds its queue, so a same-id
-        // resend must answer (and possibly requeue) that filing rather
-        // than queue a second teaching beside it. Ordinary archives
-        // stay acknowledged, and several barrier archives answer as
-        // the one filing they are.
-        let copies = match agent_queue::queue::failed_filings_for(&directories, message_id) {
-            Ok(copies) => copies,
-            Err(error) => {
-                // A lone torn archive stays acknowledged forensic
-                // material; an unreadable duplicate refuses by name.
-                let standing = agent_queue::queue::failed_directories(&directories)
-                    .into_iter()
-                    .filter(|directory| {
-                        fs::symlink_metadata(directory.join(format!("{message_id}.json"))).is_ok()
-                    })
-                    .count();
-                if standing > 1 {
-                    return Err(error.into());
-                }
-                return Ok(None);
-            }
-        };
-        if !copies
+    if copies.is_empty() {
+        return Ok(None);
+    }
+    // Acknowledged ordinary archives answer before the merge, as
+    // in the other edition: copies that disagree there shouldn't
+    // turn the established fresh send under that id into a refusal.
+    if copies.iter().all(|copy| archived_copy(&directories, copy))
+        && !copies
             .iter()
             .any(|copy| barrier_rank(&copy.document, message_id).is_some())
-        {
-            return Ok(None);
-        }
-        return failed(copies);
-    };
-    if state == MessageState::Failed {
-        return failed(agent_queue::queue::failed_filings_for(
-            &directories,
-            message_id,
-        )?);
+    {
+        return Ok(None);
     }
-    let filename = format!("{message_id}.json");
-    Ok(Some(match state {
-        MessageState::Processed => ExistingId::Delivered,
-        MessageState::Pending => ExistingId::Pending,
-        MessageState::Inflight => ExistingId::Inflight,
-        MessageState::Failed => unreachable!("failed answered above"),
-        MessageState::Cancelled => {
-            ExistingId::Cancelled(load_message(&directories.cancelled.join(&filename))?)
-        }
-    }))
+    agent_queue::queue::merge_queue_copies(message_id, &copies)?;
+    if !copies_in_state(&copies, MessageState::Inflight).is_empty() {
+        return Ok(Some(ExistingId::Inflight));
+    }
+    if !copies_in_state(&copies, MessageState::Processed).is_empty() {
+        return Ok(Some(ExistingId::Delivered));
+    }
+    let filings = copies_in_state(&copies, MessageState::Failed);
+    if agent_queue::queue::failed_filings_decisive(&directories, message_id, &filings)? {
+        return Ok(Some(ExistingId::Failed {
+            path: filings[0].path.clone(),
+            document: failed_copies_document(message_id, &copies)?,
+        }));
+    }
+    if let Some(cancelled) = copies_in_state(&copies, MessageState::Cancelled)
+        .into_iter()
+        .next()
+    {
+        return Ok(Some(ExistingId::Cancelled(cancelled.document)));
+    }
+    if !copies_in_state(&copies, MessageState::Pending).is_empty() {
+        // The queue-only answer needs only the state; the drain a
+        // draining resend starts judges and merges the pending copies
+        // under its lock, where they can't move meanwhile.
+        return Ok(Some(ExistingId::Pending));
+    }
+    Ok(None)
 }
 
 /// Remove the stale copies beside a processed record, with the
@@ -5981,20 +6230,35 @@ pub(crate) fn requeue_failed_id(
     )?;
     let filename = format!("{message_id}.json");
     // The caller names the filing it rechecked, archive included,
-    // and every filing copy settles with it: moving one copy alone
-    // left the rest holding the queue the requeue meant to release.
-    // A copy in another phase refuses by name instead, because a
-    // pending, in-flight, processed or cancelled duplicate each
-    // contradicts the proven non-arrival in its own way.
+    // and the filings settle with any pending copy: proven
+    // non-arrival is exactly what lets this heal the held duplicate
+    // into the one pending prompt, rather than leaving a pending
+    // copy the drain holds and a filing no resend can move. A claim
+    // in flight, a processed record or a cancelled copy still
+    // refuses by name, because each contradicts that proof in its
+    // own way.
     agent_queue::queue::record_delivery_order_holds(&directories)?;
     let copies = agent_queue::queue::queue_copies_for(&directories, message_id)?;
-    let (filings, other): (Vec<_>, Vec<_>) = copies
-        .into_iter()
-        .partition(|copy| copy.state == agent_queue::queue::MessageState::Failed);
+    if !copies.is_empty() {
+        agent_queue::queue::merge_queue_copies(message_id, &copies)?;
+    }
+    let filings = copies_in_state(&copies, agent_queue::queue::MessageState::Failed);
+    let pending = copies_in_state(&copies, agent_queue::queue::MessageState::Pending);
+    let other: Vec<_> = copies
+        .iter()
+        .filter(|copy| {
+            !matches!(
+                copy.state,
+                agent_queue::queue::MessageState::Failed
+                    | agent_queue::queue::MessageState::Pending
+            )
+        })
+        .collect();
     if !other.is_empty() {
         return Err(AgentError::delivery(format!(
             "message {message_id} also stands outside its failed filings ({}), so it will \
-             not be requeued until those copies are settled; nothing was moved",
+             not be requeued until those copies are settled; nothing was moved, so inspect \
+             the copies and remove the stale one before resending under the same id",
             other
                 .iter()
                 .map(|copy| copy.path.display().to_string())
@@ -6009,7 +6273,8 @@ pub(crate) fn requeue_failed_id(
         )));
     }
     let failed_path = filings[0].path.clone();
-    let mut document = agent_queue::queue::merge_queue_copies(message_id, &filings)?;
+    let healed: Vec<_> = filings.iter().chain(&pending).cloned().collect();
+    let mut document = agent_queue::queue::merge_queue_copies(message_id, &healed)?;
     // #2838, weighed before the stamps below are cleared: a slash command
     // typing may have reached is never requeued, whatever verdict a caller
     // brought. One never typed goes back to `inbox.v2/` with its provenance.
@@ -6088,10 +6353,10 @@ pub(crate) fn requeue_failed_id(
     } else {
         &directories.inbox
     };
-    // The cleaned record is durable on the canonical copy before
-    // the duplicates go, so a crash here leaves a set a rerun can
-    // still merge and finish.
-    for copy in &filings[1..] {
+    // The cleaned record is durable on the canonical filing before
+    // the other filings and the pending copies go, so a crash here
+    // leaves a set a rerun can still merge and finish.
+    for copy in filings[1..].iter().chain(&pending) {
         agent_queue::queue::remove_queue_copy(&copy.path)?;
     }
     transition(&failed_path, &lane.join(&filename))?;
@@ -6407,41 +6672,51 @@ pub(crate) struct InternalQueueItem<'a> {
 
 /// Whether `item` already stands in this queue as itself, for a rerun of
 /// [`queue_internal_items`]. The caller holds the delivery lock, so the
-/// look needs no retries; it already errors on torn JSON, a mismatched
-/// stored id, and an id in two phases.
+/// look needs no retries; the copies readers error on a torn or
+/// misnamed duplicate, and the merge errors on copies that aren't one
+/// prompt.
 fn internal_item_standing(
-    root: &Path,
     directories: &QueueDirectories,
     item: &InternalQueueItem<'_>,
 ) -> AgentResult<bool> {
     use agent_queue::queue::MessageState;
-    let found = match agent_queue::queue::message_artifact(root, item.id)? {
-        Some(found) => Some(found),
-        // An acknowledged failure isn't absent: queueing the item again
-        // beside it would leave two teachings, one of them holding.
-        None => {
-            let copies = match agent_queue::queue::failed_filings_for(directories, item.id) {
-                Ok(copies) => copies,
-                Err(error) => {
-                    let standing = agent_queue::queue::failed_directories(directories)
-                        .into_iter()
-                        .filter(|directory| {
-                            fs::symlink_metadata(directory.join(format!("{}.json", item.id)))
-                                .is_ok()
-                        })
-                        .count();
-                    if standing > 1 {
-                        return Err(error.into());
-                    }
-                    Vec::new()
-                }
-            };
-            if copies.is_empty() {
-                None
-            } else {
+    // Every copy decides, with any filing counting here however safe
+    // an archive reads: an acknowledged failure isn't absent, and
+    // queueing the item again beside it would leave two teachings,
+    // one of them holding. A claim in flight comes first, then a
+    // processed record — which the caller settles against a stale
+    // filing — then a filing, a cancelled copy, and pending last.
+    let found = match copies_or_lone_archive(directories, item.id)? {
+        None => None,
+        Some(copies) if copies.is_empty() => None,
+        Some(copies) => {
+            agent_queue::queue::merge_queue_copies(item.id, &copies)?;
+            let filings = copies_in_state(&copies, MessageState::Failed);
+            if let Some(copy) = copies_in_state(&copies, MessageState::Inflight)
+                .into_iter()
+                .next()
+            {
+                Some((MessageState::Inflight, copy.document))
+            } else if let Some(copy) = copies_in_state(&copies, MessageState::Processed)
+                .into_iter()
+                .next()
+            {
+                Some((MessageState::Processed, copy.document))
+            } else if !filings.is_empty() {
                 Some((
                     MessageState::Failed,
-                    agent_queue::queue::merge_queue_copies(item.id, &copies)?,
+                    agent_queue::queue::merge_queue_copies(item.id, &filings)?,
+                ))
+            } else if let Some(copy) = copies_in_state(&copies, MessageState::Cancelled)
+                .into_iter()
+                .next()
+            {
+                Some((MessageState::Cancelled, copy.document))
+            } else {
+                let pending = copies_in_state(&copies, MessageState::Pending);
+                Some((
+                    MessageState::Pending,
+                    agent_queue::queue::merge_queue_copies(item.id, &pending)?,
                 ))
             }
         }
@@ -6571,7 +6846,7 @@ pub(crate) fn queue_internal_items(
     // Every standing copy first, so a bad rerun never leaves half a pair.
     let already: Vec<bool> = items
         .iter()
-        .map(|item| internal_item_standing(root, &directories, item))
+        .map(|item| internal_item_standing(&directories, item))
         .collect::<AgentResult<_>>()?;
     // A processed item beside a stale filing is done, and the
     // filing mustn't hold the queue this work is about to join.
@@ -7682,31 +7957,64 @@ pub(crate) fn expire_pending(
     ) else {
         return Ok(Vec::new());
     };
-    expire_pending_locked(root, &directories, bound, now_millis)
+    // The standalone shape stays the identifiers set aside; a set
+    // this pass settled against a processed record is the drain's
+    // to count, and no drain is running here to count it.
+    Ok(expire_pending_locked(root, &directories, bound, now_millis)?.0)
 }
 
-/// [`expire_pending`] with the queue's delivery lock already held.
+/// [`expire_pending`] with the queue's delivery lock already held,
+/// also naming the identifiers whose copies settled against a
+/// processed record, so the drain counts those delivered rather than
+/// letting this pass swallow them.
 fn expire_pending_locked(
     root: &Path,
     directories: &QueueDirectories,
     bound: Duration,
     now_millis: u64,
-) -> AgentResult<Vec<String>> {
+) -> AgentResult<(Vec<String>, Vec<String>)> {
     // A standalone expiry pass records the hold itself, as a drain
     // does before it can settle the barrier.
     agent_queue::queue::record_delivery_order_holds(directories)?;
     let mut expired = Vec::new();
+    let mut settled_ids = Vec::new();
     let mut settled: Option<Option<f64>> = None;
     for path in pending_in_queue_order(directories)? {
-        let Ok(mut document) = load_message(&path) else {
+        let Ok(document) = load_message(&path) else {
             continue;
+        };
+        let Ok(identifier) = message_id_from_path(&path) else {
+            continue;
+        };
+        // Copies first, as at a claim: an aged prompt that's already
+        // delivered, filed, claimed or retired mustn't end as expired
+        // untyped work, and two lanes or a safe archive proceed at the
+        // canonical copy. A set that refuses stays for the claim,
+        // which names the error in the drain result.
+        let (path, mut document) = match agent_queue::queue::judge_pending_claim(directories, &path)
+        {
+            Ok(agent_queue::queue::PendingClaim::Alone) => {
+                if fs::symlink_metadata(directories.cancel.join(format!("{identifier}.json")))
+                    .is_ok()
+                {
+                    continue;
+                }
+                (path, document)
+            }
+            Ok(agent_queue::queue::PendingClaim::Clear { path, document }) => (path, document),
+            Ok(agent_queue::queue::PendingClaim::Settled) => {
+                settled_ids.push(identifier);
+                continue;
+            }
+            Ok(
+                agent_queue::queue::PendingClaim::Held(_)
+                | agent_queue::queue::PendingClaim::Retired { .. },
+            )
+            | Err(_) => continue,
         };
         if ever_typed(&document) {
             continue;
         }
-        let Ok(identifier) = message_id_from_path(&path) else {
-            continue;
-        };
         let own =
             agent_queue::queue::set_aside_reason(directories, &identifier, &document, now_millis)
                 .filter(|(reason, _)| *reason == "expired");
@@ -7774,7 +8082,7 @@ fn expire_pending_locked(
             )?);
         }
     }
-    Ok(expired)
+    Ok((expired, settled_ids))
 }
 
 /// `agentctl receipt` exit status for a prompt still in transit (pending or inflight).
@@ -7813,43 +8121,63 @@ pub(crate) fn receipt_for(
     context: ReceiptContext,
 ) -> AgentResult<(Value, i32, Option<GateKind>)> {
     agent_queue::queue::validate_message_id(message_id)?;
-    let filename = format!("{message_id}.json");
     let directories = QueueDirectories::new(root);
-    let mut found: Option<(QueueMessageState, PathBuf, bool)> = None;
-    if fs::symlink_metadata(root).is_ok() {
-        for (directory, state) in directories.states() {
-            let path = directory.join(&filename);
-            if path.is_file() {
-                found = Some((state, path, false));
-                break;
+    // Copies answer in the resend's precedence — a claim, a processed
+    // record, a decisive filing, a cancelled copy, then pending —
+    // with one difference: dated archives alone still answer failed
+    // and acknowledged here, where a resend treats ordinary ones as
+    // tidied away. A safe archive beside pending work is pending,
+    // because the drain will type that copy; an unsafe one is failed.
+    let found = if fs::symlink_metadata(root).is_ok() {
+        let copies = agent_queue::queue::queue_copies_for(&directories, message_id)?;
+        if copies.is_empty() {
+            None
+        } else {
+            agent_queue::queue::merge_queue_copies(message_id, &copies)?;
+            let filings = copies_in_state(&copies, QueueMessageState::Failed);
+            let pending = copies_in_state(&copies, QueueMessageState::Pending);
+            let cancelled = copies_in_state(&copies, QueueMessageState::Cancelled);
+            let decisive =
+                agent_queue::queue::failed_filings_decisive(&directories, message_id, &filings)?;
+            let single = |state: QueueMessageState| {
+                copies_in_state(&copies, state)
+                    .into_iter()
+                    .next()
+                    .map(|copy| (state, copy.path, false, copy.document))
+            };
+            if let Some(found) = single(QueueMessageState::Inflight) {
+                Some(found)
+            } else if let Some(found) = single(QueueMessageState::Processed) {
+                Some(found)
+            } else if decisive
+                || (!filings.is_empty() && cancelled.is_empty() && pending.is_empty())
+            {
+                Some((
+                    QueueMessageState::Failed,
+                    filings[0].path.clone(),
+                    filings.iter().all(|copy| archived_copy(&directories, copy)),
+                    failed_copies_document(message_id, &copies)?,
+                ))
+            } else if let Some(copy) = cancelled.into_iter().next() {
+                Some((
+                    QueueMessageState::Cancelled,
+                    copy.path,
+                    false,
+                    copy.document,
+                ))
+            } else {
+                Some((
+                    QueueMessageState::Pending,
+                    pending[0].path.clone(),
+                    false,
+                    agent_queue::queue::merge_queue_copies(message_id, &pending)?,
+                ))
             }
         }
-        if found.is_none() {
-            // An acknowledged failure (`agentctl failed ack`) moved to a dated archive.
-            // The archives are sorted, as Python sorts them and as
-            // `failed_directories` does, so a duplicated id answers
-            // from the same copy in both editions rather than from
-            // whatever order the directory happened to read in.
-            found = fs::read_dir(root).ok().and_then(|entries| {
-                let mut archives: Vec<PathBuf> = entries
-                    .flatten()
-                    .filter(|entry| {
-                        entry
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with("failed-archive-")
-                    })
-                    .map(|entry| entry.path().join(&filename))
-                    .collect();
-                archives.sort();
-                archives
-                    .into_iter()
-                    .find(|path| path.is_file())
-                    .map(|path| (QueueMessageState::Failed, path, true))
-            });
-        }
-    }
-    let Some((state, path, acknowledged)) = found else {
+    } else {
+        None
+    };
+    let Some((state, path, acknowledged, document)) = found else {
         return Ok((
             json!({
                 "message_id": message_id,
@@ -7859,15 +8187,6 @@ pub(crate) fn receipt_for(
             RECEIPT_UNKNOWN,
             None,
         ));
-    };
-    // A failed answer merges every filing copy, as the recheck
-    // does, so an archive's stamps can't hide behind a blocked
-    // `failed/` copy or the other way round.
-    let document = if state == QueueMessageState::Failed {
-        let copies = agent_queue::queue::failed_filings_for(&directories, message_id)?;
-        agent_queue::queue::merge_queue_copies(message_id, &copies)?
-    } else {
-        load_message(&path)?
     };
     let text_field = |key: &str| document.get(key).and_then(Value::as_str).map(str::to_owned);
     let text = agent_queue::text::original(&document).unwrap_or_default();
@@ -11201,7 +11520,8 @@ pub(crate) fn pacing_retry_candidate(
         if matches!(
             delivery_order_gate(&directories, &id, &document),
             OrderGate::Held(_)
-        ) {
+        ) || agent_queue::queue::pending_duplicate_hold(&directories, &path).is_some()
+        {
             continue;
         }
         if pacing_due(&id, &document, &processed, now, options, false, 0) {
@@ -11545,16 +11865,22 @@ fn delivery_order_gate(
             phase: StandingPhase::Pending,
         }),
     }
-    standing.extend(
-        agent_queue::queue::holding_failed_barriers(directories)
-            .into_iter()
-            .map(|barrier| StandingItem {
-                id: barrier.id,
-                path: barrier.path,
-                document: barrier.document,
-                phase: StandingPhase::Failed,
-            }),
-    );
+    let failed = agent_queue::queue::holding_failed_barriers(directories);
+    // A pending copy beside its own holding filing ranks as the
+    // filing, never beside it. Older recovery and requeue paths left
+    // exactly that shape, and letting the pending head through typed
+    // a teaching its filing said may already have landed; the claim
+    // holds that item by name, and the gate holds everything behind
+    // the filing here.
+    standing.retain(|item| {
+        item.phase != StandingPhase::Pending || !failed.iter().any(|barrier| barrier.id == item.id)
+    });
+    standing.extend(failed.into_iter().map(|barrier| StandingItem {
+        id: barrier.id,
+        path: barrier.path,
+        document: barrier.document,
+        phase: StandingPhase::Failed,
+    }));
     if let Some(head) = barriers_in_order(&standing, &[StandingPhase::Inflight]).first() {
         return barrier_hold(identifier, head);
     }
@@ -11563,8 +11889,8 @@ fn delivery_order_gate(
             .first()
             .copied()
     {
-        // The phase counts beside the id: a hand-made duplicate could put
-        // the same id pending and failed, and only the pending head may type.
+        // Only a pending head may type; a failed head holds its own
+        // pending copy with everything else.
         if head.id != identifier || head.phase != StandingPhase::Pending {
             return barrier_hold(identifier, head);
         }

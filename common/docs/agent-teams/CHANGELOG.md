@@ -10,12 +10,18 @@ the change that earns it, with every version copy (manifests, runtime constants,
 ### Changed
 
 - The path constraint moves to `agent-queue` 0.2.0, whose delivery-order
-  fields and duplicate-settlement machinery belong to agentctl 0.51.0
-  through 0.51.4. Nothing here changes behaviour: this tool's only queue
-  cancel writes the short internal reason `retracted`, well inside the
-  crate's new 2,400-byte bound, and it doesn't call recovery, withdrawal
-  or a `QueueItem` literal. The patch exists because a manifest can change
-  what ships, so the version rule doesn't let the constraint ride alone.
+  fields, duplicate settlement and claim judgement belong to agentctl
+  0.51.0 through 0.51.5. That minor is still unlanded in the same stack,
+  so the claim judgement growing its public API in 0.51.5 earns neither
+  the crate another bump nor this tool another patch: the constraint
+  didn't move again. Nothing here changes behaviour either. This tool's
+  only queue cancel writes the short internal reason `retracted`, well
+  inside the crate's new 2,400-byte bound, its queue work otherwise
+  enqueues and asks the single-phase lookup, which still errors on an
+  identifier in several ordinary phases, and it doesn't call the claim
+  judgement, recovery, withdrawal or a `QueueItem` literal. The patch
+  exists because a manifest can change what ships, so the version rule
+  doesn't let the constraint ride alone.
 
 ## [0.6.2] - 2026-12-22
 

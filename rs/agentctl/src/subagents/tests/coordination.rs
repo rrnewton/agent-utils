@@ -3196,6 +3196,141 @@ fn work_claimed_or_filed_failed_during_the_pass_cancels_a_dead_stamp() {
 }
 
 #[test]
+fn a_pending_duplicate_of_processed_work_isnt_waiting_work() {
+    use super::super::coordination::{queue_phase_scan, QueuePhase};
+    // The claim settles a pending copy against the processed record
+    // beside it, so the scan mustn't let that stale copy cancel a
+    // verdict at any age. The neighbouring shapes stay: a filing a
+    // resend can heal, a claim that may be typing, a set the copies
+    // can't judge, and both pending lanes, whose raw stamps the
+    // callers already dedupe by identifier.
+    let fixture = stamp_fixture();
+    let now = unix_seconds();
+    let anchor = now - 600.0;
+    let processed = json!({
+        "send_kind": "ordinary", "delivery_state": "processed",
+        "queued_at": now - 1000.0, "confirmed_at": now - 900.0,
+    });
+    for lane in ["inbox", "inbox.v2"] {
+        queue_doc(
+            &fixture,
+            "lead",
+            lane,
+            "settled",
+            json!({"send_kind": "ordinary", "queued_at": now - 1000.0}),
+        );
+    }
+    queue_doc(&fixture, "lead", "processed", "settled", processed.clone());
+    queue_doc(
+        &fixture,
+        "lead",
+        "inbox",
+        "held",
+        json!({"send_kind": "ordinary", "queued_at": now - 1000.0}),
+    );
+    queue_doc(
+        &fixture,
+        "lead",
+        "failed",
+        "held",
+        json!({
+            "send_kind": "ordinary", "queued_at": now - 1000.0,
+            "inflight_at": now - 900.0, "possibly_submitted": true,
+            "delivery_error": "possibly submitted",
+        }),
+    );
+    queue_doc(
+        &fixture,
+        "lead",
+        "inbox",
+        "claimed",
+        json!({"send_kind": "ordinary", "queued_at": now - 1000.0}),
+    );
+    queue_doc(&fixture, "lead", "processed", "claimed", processed.clone());
+    queue_doc(
+        &fixture,
+        "lead",
+        "inflight",
+        "claimed",
+        json!({
+            "send_kind": "ordinary", "queued_at": now - 1000.0,
+            "inflight_at": now - 60.0, "possibly_submitted": true,
+        }),
+    );
+    // Copies that disagree on the kind refuse the claim by name, and
+    // a torn processed record can't decide anything: both pending
+    // copies stay rather than read as settled.
+    queue_doc(
+        &fixture,
+        "lead",
+        "inbox",
+        "disagreeing",
+        json!({"send_kind": "brief", "queued_at": now - 1000.0}),
+    );
+    let mut other_kind = processed.clone();
+    other_kind["send_kind"] = json!("orientation");
+    queue_doc(&fixture, "lead", "processed", "disagreeing", other_kind);
+    queue_doc(
+        &fixture,
+        "lead",
+        "inbox",
+        "torn",
+        json!({"send_kind": "ordinary", "queued_at": now - 1000.0}),
+    );
+    broken_queue_doc(&fixture, "lead", "processed", "torn", now - 900.0);
+    queue_doc(
+        &fixture,
+        "lead",
+        "inbox",
+        "two-lanes",
+        json!({"send_kind": "ordinary", "queued_at": now - 1000.0}),
+    );
+    queue_doc(
+        &fixture,
+        "lead",
+        "inbox.v2",
+        "two-lanes",
+        json!({
+            "send_kind": "ordinary", "queued_at": now - 1000.0,
+            "stranded_at": now - 60.0, "paste_written_at": now - 60.0,
+        }),
+    );
+
+    let queue = directory(&fixture, "lead").join("queue");
+    let scan = queue_phase_scan(&queue, now, Some(anchor));
+    let phases = |id: &str| {
+        scan.items
+            .iter()
+            .filter(|item| item.id == id)
+            .map(|item| item.phase)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(phases("settled"), [QueuePhase::Processed], "{scan:?}");
+    assert!(phases("held").contains(&QueuePhase::Pending), "{scan:?}");
+    assert!(phases("claimed").contains(&QueuePhase::Pending), "{scan:?}");
+    assert!(
+        phases("disagreeing").contains(&QueuePhase::Pending),
+        "{scan:?}"
+    );
+    assert_eq!(phases("torn"), [QueuePhase::Pending], "{scan:?}");
+    // The stranded lane's typing stamps survive the other lane's
+    // plain copy, and the identifier still answers once.
+    assert_eq!(
+        scan.work_after(anchor, &[QueuePhase::Pending]),
+        ["two-lanes"],
+        "{scan:?}"
+    );
+    // Nothing here cancels a verdict through the settled copy: its
+    // processed record stands before the anchor, like the filing.
+    assert!(
+        !scan
+            .work_after(anchor, &[QueuePhase::Processed, QueuePhase::Failed])
+            .contains(&"settled".to_owned()),
+        "{scan:?}"
+    );
+}
+
+#[test]
 fn a_busy_delivery_lock_sends_the_round_around_and_the_move_is_seen_whole() {
     use super::super::coordination::{queue_phase_scan, QueuePhase, NARROW_TRANSACTION_BOUND};
     // The production bound itself, stated once: the rounds below

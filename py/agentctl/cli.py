@@ -749,7 +749,7 @@ def parser() -> argparse.ArgumentParser:
         "agentctl send reviewer 'Please check the cancellation path too'", named=True)
     _message(send)
     _delivery(send)
-    send.add_argument("--message-id", metavar="ID", help="caller-selected interactive request ID; reusing an existing ID answers that prompt's definite state and types nothing new (a failed filing is rechecked and requeued only on proven non-arrival)")
+    send.add_argument("--message-id", metavar="ID", help="caller-selected interactive request ID; an existing ID queues no second copy and answers the state every copy decides together (a claim, a processed record, a decisive filing, a cancelled copy, then pending), with a failed filing rechecked and requeued only on proven non-arrival, which heals a held pending copy into that one prompt")
     send.add_argument("--supersede-key", metavar="KEY",
         help="interactive only: key naming what this prompt is the latest word on, within the target's queue; queueing sets aside every still-pending prompt with the same key untyped (kept in cancelled/ as superseded, named in the output's superseded list), so only the newest copy of a periodic notice is typed (default: no key)")
     send.add_argument("--model", metavar="MODEL", help="model override for this headless turn only")
@@ -760,8 +760,17 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--raw-slash", action="store_true",
         help="deliver one trimmed slash line bare, without the sender header, only for a positively proven sender (the owner console proof, or a coordinator proved by registry identity, never the environment alone or the text), idle-gated and proved taken by a new harness answer row (an error or intermediate row counts, so delivered never means it succeeded or completed); the Rust edition only, so this edition refuses it before relaying, migrating or queueing anything (default: off; slash-shaped text is attributed text) (#2838)")
     drain = command("drain", "Deliver safely pending interactive requests; never replay uncertain submissions. "
+        "Every copy of an identifier is judged at its claim, and again after a readiness wait, so a "
+        "pending copy of typed or filed work never types again: a processed record settles the set, "
+        "a tombstone or a cancelled copy retires it, and a claim in flight or a decisive filing "
+        "holds just that item while other ordinary work may pass, with the result naming the "
+        "duplicate hold. A safe ordinary archive alone doesn't bar a fresh copy, copies that "
+        "disagree on the prompt itself refuse by name with nothing written or moved, and recovery "
+        "judges a claim's copies on its original bytes before rewriting it. This edition still "
+        "won't drain inbox.v2/ at all, a copy landing there before the claim included, so merging "
+        "two pending lanes is the Rust edition's job. "
         "Exit 0 when every examined prompt was confirmed, 75 when prompts remain pending "
-        "(not ready, a bound reached, or a lock timeout), 76 when one was quarantined as "
+        "(not ready, held, a bound reached, or a lock timeout), 76 when one was quarantined as "
         "possibly submitted, 65 when every examined prompt was set aside untyped, and 1 "
         "when one's queue state is unknown; a quarantine outranks a remainder (#3091).",
         "agentctl drain reviewer --ready-timeout 0", named=True)
@@ -785,8 +794,14 @@ def parser() -> argparse.ArgumentParser:
         "keeps that exemption for good — its delivery_order_held_at stamp, or work queued no later "
         "than when the latest barrier settled under a build that wrote no stamp, the question this "
         "receipt and expiry share — so its deadline stays null in flight any more than pending, "
-        "after the release too, apart from its own not_after. Every failed filing copy answers "
-        "merged, copies that disagree on the prompt itself error by name, and an attempt-bound "
+        "after the release too, apart from its own not_after. Copies of one id answer together, "
+        "in a resend's order — a claim in flight, a processed record, a decisive filing, a "
+        "cancelled copy, then pending — except that dated archives alone still answer failed and "
+        "acknowledged here, a safe archive beside pending reads pending, and an unsafe one reads "
+        "failed; there's no multiple-phase limit in either edition. The filings answer merged "
+        "first, copies that disagree on the prompt itself or name a different id than their file "
+        "error by name, a pending copy beside a decisive filing won't type on its own, since the "
+        "claim holds it, and an attempt-bound "
         "filing's advice says proof can reclassify it delivered and nothing can requeue it, "
         "waiting for the rerun beside a journal. There's no requeue verb and this "
         "edition has no cancel or failed ack either: the Rust edition's `agentctl cancel` always "

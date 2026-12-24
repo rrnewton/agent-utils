@@ -1117,6 +1117,357 @@ def _agent_orientation(harness: Harness, report: Report) -> None:
             and _queue_texts(root, "worker", "inbox") == [_ORIENTATION_WORKER]
             for root in (tabbed.python_root, tabbed.rust_root)),
         "prose above a tab goal turned a working goal into ordinary text")
+    _queue_duplicates(harness, report)
+
+
+def _queue_duplicates(harness: Harness, report: Report) -> None:
+    """Queue4: a claim, a resend and recovery judge every copy of an id.
+
+    Each case plants the same documents in both roots, so `_pair`
+    compares the whole result document — a hold the editions word
+    differently shows up at once — and the queue snapshot compares
+    what survived. The two-inbox shape can't be a pair, since Python
+    refuses that lane, so it lives in `_queue_lanes` instead.
+    """
+    quiet = {"empty_environment": ["AGENTCTL_AGENT"]}
+    now = time.time()
+    archive = "failed-archive-2026-12-16"
+    barrier_order: dict[str, object] = {"delivery_order": {"kind": "barrier", "sequence": 0}}
+
+    def plant(root: Path, lane: str, identifier: str = "teach-1",
+              text: str = "the teaching", extra: Mapping[str, object] | None = None,
+              **fields: object) -> None:
+        directory = root / "registry/agents/worker/queue" / lane
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / f"{identifier}.json"
+        path.write_text(json.dumps({
+            "id": identifier, "text": text, "queued_at": now - 60,
+            "delivery_attempts": 0, **(extra or {}), **fields}), encoding="utf-8")
+        os.chmod(path, 0o600)
+
+    def unsafe(**fields: object) -> dict[str, object]:
+        return {"delivery_attempts": 1, "possibly_submitted": True,
+                "typing_began": True, "paste_written_at": 2.0,
+                "delivery_error": "it may have been submitted",
+                "reached_target": "unproven", "reached_pane": "yes", **fields}
+
+    def fresh(label: str) -> PairCase:
+        case = harness.case(f"primary-agent-orientation-duplicates-{label}", state=quiet)
+        _pair(harness, report, case, f"primary/orientation/duplicates-{label}-start", (
+            "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+            "--resume", f"session-{label}", *_COMMON))
+        return case
+
+    def roots(case: PairCase) -> tuple[Path, Path]:
+        return case.python_root, case.rust_root
+
+    def carried(root: Path) -> None:
+        plant(root, "inbox", "old-1", "carried work", queued_at=now - 3600)
+
+    def lanes(root: Path, identifier: str = "teach-1") -> list[str]:
+        queue = root / "registry/agents/worker/queue"
+        return sorted(path.parent.name for path in queue.glob(f"*/{identifier}.json"))
+
+    def document(outcome: Outcome) -> dict[str, object]:
+        value = _json(outcome)
+        return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+    def stored(root: Path, lane: str, identifier: str = "teach-1") -> dict[str, object]:
+        path = root / f"registry/agents/worker/queue/{lane}/{identifier}.json"
+        return cast(dict[str, object], json.loads(path.read_text(encoding="utf-8"))) \
+            if path.is_file() else {}
+
+    def identical(case: PairCase, label: str) -> None:
+        report.require(
+            f"primary/orientation/duplicates-{label}-queue-identical",
+            _queue_snapshot(case.python_root, "registry/agents/worker/queue")
+            == _queue_snapshot(case.rust_root, "registry/agents/worker/queue"),
+            "the duplicate sets settled into different queue documents")
+
+    def receipt(case: PairCase, label: str, code: int, state: str) -> None:
+        outcomes = _pair(harness, report, case,
+                         f"primary/orientation/duplicates-{label}-receipt", (
+                             "adv", "delivery", "receipt", "worker", "teach-1",
+                             *_COMMON), code)
+        report.require(
+            f"primary/orientation/duplicates-{label}-receipt-state",
+            all(document(outcome).get("state") == state for outcome in outcomes),
+            f"the receipt didn't read the whole set as {state}: {outcomes!r}")
+
+    # A processed record settles its pending duplicate, barrier and
+    # ordinary alike: the teaching never types again, the work around
+    # it goes in the same drain, and the result counts both.
+    for label, order in (("processed-barrier", barrier_order),
+                         ("processed-ordinary", {})):
+        case = fresh(label)
+        for root in roots(case):
+            carried(root)
+            plant(root, "inbox", extra=order)
+            plant(root, "processed", confirmed_at=now, extra=order)
+        outcomes = _pair(harness, report, case,
+                         f"primary/orientation/duplicates-{label}-drain",
+                         ("drain", "worker", *_COMMON))
+        report.require(
+            f"primary/orientation/duplicates-{label}",
+            all(_submitted(root) == ["carried work"] and lanes(root) == ["processed"]
+                for root in roots(case))
+            and all({"teach-1", "old-1"} <= set(cast(list[str],
+                                                     document(outcome).get("delivered", [])))
+                    for outcome in outcomes),
+            f"a pending duplicate of typed work typed again or held the queue: {outcomes!r}")
+        identical(case, label)
+
+    # A decisive filing holds just its own pending copy, in the exact
+    # words below. Ordinary work passes an ordinary hold, an unsafe
+    # archive's included; a pending barrier ranks as its holding
+    # filing, so nothing behind it goes and the attempt bound never
+    # gets to file the pending copy either.
+    held_cases: tuple[tuple[str, str, dict[str, object], bool], ...] = (
+        ("failed-ordinary", "failed", {}, True),
+        ("unsafe-archive", archive, {}, True),
+        ("failed-barrier", "failed", barrier_order, False))
+    for label, lane, order, older_goes in held_cases:
+        case = fresh(label)
+        for root in roots(case):
+            carried(root)
+            bound: dict[str, object] = ({"delivery_attempts": 3, "tui_delivery_attempts": 3}
+                                        if order else {})
+            plant(root, "inbox", extra={**order, **bound})
+            plant(root, lane, extra=unsafe(**order))
+        receipt(case, label, 76, "failed")
+        outcomes = _pair(harness, report, case,
+                         f"primary/orientation/duplicates-{label}-drain",
+                         ("drain", "worker", *_COMMON), 75)
+        hold = (f"held by duplicate queue copies: teach-1 also stands filed failed "
+                f"(<ROOT>/registry/agents/worker/queue/{lane}/teach-1.json), so this "
+                "drain won't type its pending copy; resend under the same id to "
+                "recheck arrival, or cancel it with the Rust edition's cancel verb")
+        report.require(
+            f"primary/orientation/duplicates-{label}",
+            all(_submitted(root) == (["carried work"] if older_goes else [])
+                and lanes(root) == sorted(["inbox", lane])
+                and (older_goes or (root / "registry/agents/worker/queue/inbox/old-1.json")
+                     .is_file())
+                for root in roots(case))
+            and all("teach-1" in cast(list[str], document(outcome).get("pending", []))
+                    and hold in str(document(outcome).get("blocked"))
+                    and (older_goes
+                         or "held by delivery order" in str(document(outcome).get("blocked")))
+                    for outcome in outcomes),
+            f"a decisive filing didn't hold its pending copy by name: {outcomes!r}")
+        identical(case, label)
+
+    # A safe ordinary archive doesn't bar a fresh copy. The copy types
+    # without importing the filing's stamps, and delivery
+    # consolidation removes the archive.
+    case = fresh("safe-archive")
+    for root in roots(case):
+        plant(root, "inbox")
+        plant(root, archive, delivery_error="blocked: nothing was typed",
+              reached_target="proven_not", reached_pane="no")
+    receipt(case, "safe-archive", 75, "pending")
+    outcomes = _pair(harness, report, case, "primary/orientation/duplicates-safe-drain",
+                     ("drain", "worker", *_COMMON))
+    report.require(
+        "primary/orientation/duplicates-safe-archive",
+        all(_submitted(root) == ["the teaching"] and lanes(root) == ["processed"]
+            and "reached_target" not in stored(root, "processed")
+            and "delivery_error" not in stored(root, "processed")
+            for root in roots(case)),
+        f"a safe archive barred the copy, or its stamps rode into it: {outcomes!r}")
+    identical(case, "safe-archive")
+
+    # A live claim holds its pending copy without erroring the drain.
+    # The harness holds the per-item claim lock itself, which is what
+    # makes the claim live rather than recovery's to quarantine.
+    case = fresh("inflight")
+    locks: list[int] = []
+    try:
+        for root in roots(case):
+            carried(root)
+            plant(root, "inbox")
+            plant(root, "inflight", possibly_submitted=True)
+            lock = os.open(root / "registry/agents/worker/queue/inflight/teach-1.json.claim",
+                           os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locks.append(lock)
+        receipt(case, "inflight", 75, "inflight")
+        outcomes = _pair(harness, report, case,
+                         "primary/orientation/duplicates-inflight-drain",
+                         ("drain", "worker", *_COMMON), 75)
+        hold = ("held by duplicate queue copies: teach-1 also stands in flight "
+                "(<ROOT>/registry/agents/worker/queue/inflight/teach-1.json), so this "
+                "drain won't type its pending copy; wait for that claim to settle, "
+                "then drain again")
+        report.require(
+            "primary/orientation/duplicates-inflight",
+            all(_submitted(root) == ["carried work"]
+                and lanes(root) == ["inbox", "inflight"] for root in roots(case))
+            and all(hold in str(document(outcome).get("blocked")) for outcome in outcomes),
+            f"a live claim didn't hold its pending copy by name: {outcomes!r}")
+    finally:
+        for lock in locks:
+            os.close(lock)
+
+    # Copies that aren't one prompt refuse by name with the same exit
+    # and the same words in both editions, and every copy keeps its
+    # bytes whole. `send_kind` is identity here on purpose: a teaching
+    # and an ordinary prompt that happen to share a text aren't the
+    # same prompt, and merging them would let one producer's kind
+    # answer for another's work.
+    def copies_bytes(case: PairCase) -> list[dict[str, bytes]]:
+        return [{path.parent.name: path.read_bytes() for path in sorted(
+            (root / "registry/agents/worker/queue").glob("*/teach-1.json"))}
+            for root in roots(case)]
+
+    def refused(case: PairCase, label: str, needle: str,
+                before: list[dict[str, bytes]]) -> None:
+        outcomes = harness.invoke(case, ("drain", "worker", *_COMMON))
+        report.require(
+            f"primary/orientation/duplicates-{label}",
+            outcomes[0].returncode == outcomes[1].returncode != 0
+            and outcomes[0].stdout == outcomes[1].stdout
+            and outcomes[0].stderr == outcomes[1].stderr
+            and needle in outcomes[0].stderr
+            and all(_submitted(root) == [] for root in roots(case))
+            and copies_bytes(case) == before,
+            f"the set didn't refuse identically with nothing moved: {outcomes!r}")
+
+    queue_path = "<ROOT>/registry/agents/worker/queue"
+    disagree_cases: tuple[tuple[str, dict[str, object], dict[str, object], str], ...] = (
+        ("disagree-text", {}, {"text": "a different prompt"},
+         f"message teach-1 has duplicate queue copies that disagree on text "
+         f"({queue_path}/inbox/teach-1.json, {queue_path}/failed/teach-1.json); "
+         "nothing was moved, so inspect the copies and remove the one that "
+         "isn't this prompt"),
+        ("disagree-send-kind", {"send_kind": "orientation"}, {"send_kind": "ordinary"},
+         "duplicate queue copies that disagree on send_kind"))
+    for label, pending_fields, filing_fields, needle in disagree_cases:
+        case = fresh(label)
+        text = str(filing_fields.pop("text", "the teaching"))
+        for root in roots(case):
+            plant(root, "inbox", extra=pending_fields)
+            plant(root, "failed", text=text, extra={**unsafe(), **filing_fields})
+        refused(case, label, needle, copies_bytes(case))
+
+    # A copy whose document names another prompt is the same refusal,
+    # caught by the reader before any merge can trust it.
+    case = fresh("id-mismatch")
+    for root in roots(case):
+        plant(root, "inbox")
+        plant(root, "failed", extra=unsafe(id="other-1"))
+    refused(case, "id-mismatch",
+            f'queue artifact {queue_path}/failed/teach-1.json contains a different '
+            'message id "other-1" than its file name "teach-1"; nothing was moved, '
+            "so inspect the copy and remove or rename the one that isn't this prompt",
+            copies_bytes(case))
+
+    # Recovery judges the copies before it rewrites the claim. This
+    # used to strip the tracking stamps first, so removing the wrong
+    # filing left a quarantine where the claim could have settled;
+    # the in-flight bytes now compare identical afterward.
+    case = fresh("recovery-disagree")
+    for root in roots(case):
+        plant(root, "inflight", text="a different prompt", paste_tracking=True,
+              inflight_from="inbox", paste_started_at=2.0, extra=barrier_order)
+        plant(root, "failed", extra=barrier_order)
+    before = copies_bytes(case)
+    refused(case, "recovery-disagree", "disagree on text", before)
+    report.require(
+        "primary/orientation/duplicates-recovery-bytes",
+        all(copies.get("inflight") == before[at].get("inflight")
+            for at, copies in enumerate(copies_bytes(case))),
+        "recovery rewrote the claim before it judged the copies")
+
+    # The latest release is observable where recovery consolidates a
+    # claim with every filing: the latest finite stamp wins with its
+    # own reason, a tie keeps the first copy in copies order, and the
+    # released barrier holds nothing behind it.
+    case = fresh("latest-release")
+    for root in roots(case):
+        carried(root)
+        plant(root, "inflight", paste_tracking=True, inflight_from="inbox",
+              extra=unsafe(**barrier_order))
+        for lane, at, reason in (("failed", 1000.0, "early"),
+                                 (archive, 9000.0, "late"),
+                                 ("failed-archive-2026-12-17", 9000.0, "tie")):
+            plant(root, lane, delivery_order_released_at=at,
+                  delivery_order_release_reason=reason, extra=unsafe(**barrier_order))
+    outcomes = harness.invoke(case, ("drain", "worker", *_COMMON))
+    report.require(
+        "primary/orientation/duplicates-latest-release",
+        # The quarantine's exit isn't shared yet, as the duplicate
+        # case above has it; what both editions owe is the document.
+        all(outcome.returncode in (75, 76) for outcome in outcomes)
+        and all(_submitted(root) == ["carried work"] and lanes(root) == ["failed"]
+                and stored(root, "failed").get("delivery_order_released_at") == 9000.0
+                and stored(root, "failed").get("delivery_order_release_reason") == "late"
+                for root in roots(case)),
+        f"the consolidated filing didn't keep the latest release: {outcomes!r}")
+
+    # A same-id resend reads the same precedence the claim does. A
+    # processed record beside a filing answers delivered and takes
+    # the filing with it, queue-only and draining alike, rather than
+    # whichever phase a reader happened to list first.
+    case = fresh("resend-processed")
+    for root in roots(case):
+        plant(root, "failed", "note-1", "the note", extra=unsafe())
+        plant(root, "processed", "note-1", "the note", confirmed_at=now)
+        plant(root, "failed", extra=unsafe(**barrier_order))
+        plant(root, "processed", confirmed_at=now, extra=barrier_order)
+    queued = _pair(harness, report, case,
+                   "primary/orientation/duplicates-resend-processed-queue-only", (
+                       "send", "worker", "the note", "--message-id", "note-1",
+                       "--queue-only", *_COMMON))
+    outcomes = _pair(harness, report, case,
+                     "primary/orientation/duplicates-resend-processed-send", (
+                         "send", "worker", "the teaching", "--message-id", "teach-1",
+                         *_COMMON))
+    report.require(
+        "primary/orientation/duplicates-resend-processed",
+        all(_submitted(root) == [] and lanes(root) == ["processed"]
+            and lanes(root, "note-1") == ["processed"] for root in roots(case))
+        and all(document(outcome).get("outcome") == "delivered"
+                for outcome in (*queued, *outcomes)),
+        f"a resend didn't settle the filing beside its processed record: "
+        f"{queued!r} {outcomes!r}")
+    identical(case, "resend-processed")
+
+    # The escape a duplicate hold names, exercised. Proof the pane
+    # took the prompt settles the whole set without typing the
+    # pending copy — the fixture's transcript already shows it, so a
+    # second copy in _submitted is the retype this bars — while a
+    # readable, settled composer that doesn't hold it proves
+    # non-arrival, which heals the pending copy into the one requeued
+    # prompt this send types once.
+    for label in ("resend-proof", "resend-heal"):
+        case = fresh(label)
+        for root in roots(case):
+            plant(root, "inbox")
+            if label == "resend-proof":
+                plant(root, "failed", extra=unsafe())
+            else:
+                filing = unsafe()
+                # A written paste stamp proves arrival, so a heal
+                # needs the submission the composer can clear.
+                del filing["paste_written_at"]
+                plant(root, "failed", extra=filing)
+        if label == "resend-proof":
+            _change(case, {"submitted": ["the teaching"]})
+        outcomes = _pair(harness, report, case,
+                         f"primary/orientation/duplicates-{label}-send", (
+                             "send", "worker", "the teaching", "--message-id",
+                             "teach-1", *_COMMON))
+        report.require(
+            f"primary/orientation/duplicates-{label}",
+            all(_submitted(root) == ["the teaching"] and lanes(root) == ["processed"]
+                and (label == "resend-proof"
+                     or stored(root, "processed").get("requeues") == 1)
+                for root in roots(case))
+            and all(document(outcome).get("outcome") == "delivered"
+                    for outcome in outcomes),
+            f"the same-id recheck didn't settle or heal the set once: {outcomes!r}")
+        identical(case, label)
 
 
 def _adv_orientation(harness: Harness, report: Report) -> None:
@@ -4135,6 +4486,87 @@ def _queue_lanes(harness: Harness, report: Report) -> None:
         and (root / "registry/agents/worker/queue/processed/lane.json").is_file()
         and (root / "registry/agents/worker/queue/cancelled/gone.json").is_file() for root in roots),
         "the Rust drain did not type the expiring prompt once, or the cancelled one left cancelled/")
+
+    # Queue4's two inboxes: one prompt standing in inbox/ and
+    # inbox.v2/ at once, the shape a crash between lanes leaves. It
+    # can't be a _pair, because Python refuses the second lane
+    # outright and should; Rust merges the pending copies into the
+    # canonical lane — inbox/ for an ordering item, inbox.v2/ for
+    # anything else that needed it — and types the prompt once, where
+    # it used to type one copy and then error on the other.
+    now = time.time()
+    two_lane_cases: tuple[tuple[str, dict[str, object], str | None], ...] = (
+        ("ordinary", {}, "inbox.v2"),
+        ("barrier", {"delivery_order": {"kind": "barrier", "sequence": 0}}, "inbox"),
+        ("order-deadline", {"delivery_order": {"kind": "barrier", "sequence": 0}}, None))
+    for label, order, canonical in two_lane_cases:
+        case = harness.case(f"primary-queue-lanes-two-{label}")
+        if not _start(harness, report, case, f"primary/lanes/two-{label}-start"):
+            continue
+        roots = (case.python_root, case.rust_root)
+
+        def both_roots(command: Sequence[str], name: str, arguments: Sequence[str],
+                       expected: int) -> tuple[Outcome, Outcome]:
+            first = harness._invoke_one(command, case.python_root, arguments)
+            second = harness._invoke_one(command, case.rust_root, arguments)
+            report.require(name, first.returncode == second.returncode == expected,
+                           f"expected rc {expected}; first={first!r} second={second!r}")
+            return first, second
+
+        def holding(root: Path) -> list[str]:
+            queue = root / "registry/agents/worker/queue"
+            return sorted(path.parent.name for path in queue.glob("*/teach-1.json"))
+
+        for root in roots:
+            for lane, attempts in (("inbox", 0), ("inbox.v2", 1)):
+                directory = root / "registry/agents/worker/queue" / lane
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fields: dict[str, object] = (
+                    {"not_after": 9999999999999}
+                    if label == "order-deadline" and lane == "inbox.v2" else {})
+                (directory / "teach-1.json").write_text(json.dumps({
+                    "id": "teach-1", "text": "the teaching", "queued_at": now - 60,
+                    "delivery_attempts": attempts, **order, **fields}), encoding="utf-8")
+                os.chmod(directory / "teach-1.json", 0o600)
+        refused = both_roots(python, f"primary/lanes/two-{label}-python-refuses",
+                             ("drain", "worker", *_COMMON), 75)
+        report.require(f"primary/lanes/two-{label}-python-untouched", all(
+            "only the Rust edition of agentctl honours" in outcome.stderr
+            for outcome in refused)
+            and all(_submitted(root) == [] and holding(root) == ["inbox", "inbox.v2"]
+                    for root in roots),
+            f"Python typed or moved a two-inbox prompt: {refused!r}")
+        if canonical is None:
+            # Two lanes that merge into an ordering item carrying a
+            # deadline refuse by name, with both copies where they were.
+            drained = tuple(harness._invoke_one(rust, root, ("drain", "worker", *_COMMON))
+                            for root in roots)
+            report.require("primary/lanes/two-order-deadline-refused", all(
+                outcome.returncode != 0
+                and "merge into a delivery_order item carrying not_after" in outcome.stderr
+                and "nothing was moved" in outcome.stderr for outcome in drained)
+                and all(_submitted(root) == [] and holding(root) == ["inbox", "inbox.v2"]
+                        for root in roots),
+                f"Rust merged a deadline into an ordering item: {drained!r}")
+            continue
+        # A refusing pane shows the canonical lane the merge chose,
+        # with the careful attempt count, before the prompt can type.
+        _change(case, {"status": "working", "screen": "unrecognized terminal layout\n"})
+        both_roots(rust, f"primary/lanes/two-{label}-canonical",
+                   ("drain", "worker", "--ready-timeout", "0", *_COMMON), 75)
+        report.require(f"primary/lanes/two-{label}-merged", all(
+            holding(root) == [canonical]
+            and json.loads((root / f"registry/agents/worker/queue/{canonical}/teach-1.json")
+                           .read_text(encoding="utf-8")).get("delivery_attempts") == 1
+            for root in roots),
+            f"the two lanes didn't merge once into {canonical}")
+        _change(case, {"status": "idle", "screen": ""})
+        both_roots(rust, f"primary/lanes/two-{label}-drain",
+                   ("drain", "worker", *_COMMON), 0)
+        report.require(f"primary/lanes/two-{label}-typed-once", all(
+            _submitted(root) == ["the teaching"] and holding(root) == ["processed"]
+            for root in roots),
+            "the merged prompt didn't type exactly once")
 
 
 def _queue_supersede(harness: Harness, report: Report) -> None:

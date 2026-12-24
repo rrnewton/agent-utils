@@ -115,8 +115,14 @@ verb: a same-id resend requeues only on proven non-arrival, transcript proof rec
 filing delivered, and `agentctl adv delivery cancel NAME ID` in the Rust edition is the
 guaranteed escape, filed headless barriers included, and a holding filing gets released beside
 any other copy, with at most 2,400 bytes of reason kept. Copies an older queue left behind
-settle as one prompt in recovery, a resend, proof and delivery, or refuse by name where they
-disagree on the prompt itself, so don't hand-delete one to make a drain pass. An attempt-bound
+are judged as one prompt at the claim and in recovery, a resend, proof, expiry and delivery:
+a processed record settles a pending duplicate without typing it, a claim or a decisive
+filing holds just that item, and a safe ordinary archive alone doesn't bar a fresh copy.
+There's no multiple-phase resend limit in either edition, and proven non-arrival heals a
+held pending copy into the one prompt it requeues. Copies that disagree on the prompt itself
+refuse by name with nothing written or moved, recovery judging them before it rewrites a
+claim, so don't hand-delete one to make a drain pass — the hold or error names the paths and
+the remedy. An attempt-bound
 filing never requeues, and its receipt says proof can only reclassify it, so don't promise a
 resend there. Work a barrier holds or has held doesn't expire under the pending bound, because
 the queue stamps that exemption before anything can settle the barrier and the receipt shares
@@ -133,13 +139,15 @@ and closes whole. Inspect the pane and
 rerun that switch with `--orientation-inspected`, or that replace with `--brief-inspected`,
 which covers the teaching and the brief together. Only settled filings close that way, since a
 pending, held or in-flight one can still land, and the rerun revives a lane that died meanwhile. Python refuses the journal and a
-fresh-revive mark it didn't journal, naming the Rust command that works, so don't hand-edit either
-one away. Read `agentctl adv delivery receipt NAME ID` before you conclude a lane is
+fresh-revive mark it didn't journal, so don't hand-edit either one away; its pending-pair
+fence doesn't name the exact Rust rerun, inspected escape or handoff note, though, so run
+the Rust plan where you want that command. Read `agentctl adv delivery receipt NAME ID` before you conclude a lane is
 merely backlogged: it says `held` and names the journal and the order where both apply, with each queue's own escape, for a headless wrapper lane as well as a
 pane; beside an incomplete revive or rename journal the Rust cancel works, so cancel the failed barrier and rerun, while a receipt for a name that isn't live under such a journal errors rather than answering from an archive. Don't roll a bridge, watcher or wrapper back over a registry that still holds ordering
 items, either. Drain the queues to completion, or stop the drainers and accept explicitly that
-an older one will type the backlog untaught, move one duplicate copy and leave the rest, or
-relaunch through a switch journal; cancelling the ordering items first isn't a safe shortcut.
+an older one will type the backlog untaught, type a pending duplicate of work that's already
+typed or filed, or relaunch through a switch journal; cancelling the ordering items first
+isn't a safe shortcut.
 
 What it teaches is short. When an agent stops working on an assignment, its reply opens with one
 word for the state, and progress notes while it's still working need no such line. Other agents

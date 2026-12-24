@@ -508,13 +508,29 @@ pub struct QueueCopy {
 /// that can't read a duplicate mustn't delete or outrun it.
 ///
 /// # Errors
-/// A copy stands in a lane but isn't a readable queue item.
+/// A copy stands in a lane but isn't a readable queue item, or its
+/// document names a different identifier than its file.
 pub fn queue_copies_for(
     directories: &QueueDirectories,
     identifier: &str,
 ) -> Result<Vec<QueueCopy>> {
+    queue_copy_paths(directories, identifier)
+        .into_iter()
+        .map(|(path, state)| load_queue_copy(path, state, identifier))
+        .collect()
+}
+
+/// The files holding copies of `identifier`, in [`queue_copies_for`]'s
+/// order, with the phase each stands in. Presence alone, for a caller
+/// deciding whether a duplicate stands before it reads anything: a
+/// lone item keeps its established path (a quarantine, a claim), and
+/// only a set of copies is judged as one prompt.
+#[must_use]
+pub fn queue_copy_paths(
+    directories: &QueueDirectories,
+    identifier: &str,
+) -> Vec<(PathBuf, MessageState)> {
     let filename = format!("{identifier}.json");
-    let mut copies = Vec::new();
     let mut lanes: Vec<(PathBuf, MessageState)> = directories
         .states()
         .into_iter()
@@ -526,17 +542,50 @@ pub fn queue_copies_for(
             .skip(1)
             .map(|directory| (directory, MessageState::Failed)),
     );
-    for (directory, state) in lanes {
-        let path = directory.join(&filename);
-        if fs::symlink_metadata(&path).is_ok() {
-            copies.push(QueueCopy {
-                state,
-                document: load_message(&path)?,
-                path,
-            });
+    lanes
+        .into_iter()
+        .map(|(directory, state)| (directory.join(&filename), state))
+        .filter(|(path, _)| fs::symlink_metadata(path).is_ok())
+        .collect()
+}
+
+/// One copy as the copies readers read it. A document naming a
+/// different identifier than its file isn't this prompt, whatever
+/// else it carries, so a settlement mustn't merge or remove it under
+/// this name. A missing `id` stays allowed: the file name wins, as it
+/// does for a dependency and a claim.
+fn load_queue_copy(path: PathBuf, state: MessageState, identifier: &str) -> Result<QueueCopy> {
+    let document = load_message(&path)?;
+    if let Some(found) = document.get("id").and_then(Value::as_str) {
+        if found != identifier {
+            return Err(Error::invalid(format!(
+                "queue artifact {} contains a different message id \"{found}\" than its \
+                 file name \"{identifier}\"; nothing was moved, so inspect the copy and \
+                 remove or rename the one that isn't this prompt",
+                path.display()
+            )));
         }
     }
-    Ok(copies)
+    Ok(QueueCopy {
+        state,
+        path,
+        document,
+    })
+}
+
+/// Whether a copy other than `path`, or a tombstone, also stands for
+/// `identifier`, by presence alone. A batch candidate in that shape
+/// ends the batch, because its own turn is where the set gets judged.
+#[must_use]
+pub fn other_copy_or_tombstone(
+    directories: &QueueDirectories,
+    identifier: &str,
+    path: &Path,
+) -> bool {
+    fs::symlink_metadata(directories.cancel.join(format!("{identifier}.json"))).is_ok()
+        || queue_copy_paths(directories, identifier)
+            .iter()
+            .any(|(copy, _)| copy != path)
 }
 
 /// The failed filings of `identifier`, `failed/` first and then the
@@ -554,11 +603,7 @@ pub fn failed_filings_for(
     for directory in failed_directories(directories) {
         let path = directory.join(&filename);
         if fs::symlink_metadata(&path).is_ok() {
-            copies.push(QueueCopy {
-                state: MessageState::Failed,
-                document: load_message(&path)?,
-                path,
-            });
+            copies.push(load_queue_copy(path, MessageState::Failed, identifier)?);
         }
     }
     Ok(copies)
@@ -587,8 +632,11 @@ fn duplicate_conflict(identifier: &str, copies: &[QueueCopy], field: &str) -> Er
 /// and the reach verdict keeps the answer that bars the most (a
 /// proven arrival over an unproven one, an unproven one over a
 /// proven non-arrival). Copies that disagree on the prompt itself
-/// — its text, its delivery order, or its raw-slash provenance —
-/// aren't one prompt, so they refuse rather than lose a copy.
+/// — its identifier, its text, its delivery order, its raw-slash
+/// provenance, or a `send_kind` both copies carry — aren't one
+/// prompt, so they refuse rather than lose a copy. A kind only one
+/// copy carries wins over an absent or `null` one, since the other
+/// copy may simply predate the field.
 ///
 /// # Errors
 /// The copies disagree on the prompt itself, or no copy was given.
@@ -598,7 +646,11 @@ pub fn merge_queue_copies(identifier: &str, copies: &[QueueCopy]) -> Result<Map<
             "message {identifier} has no queue copy to settle"
         )));
     };
-    for field in ["text", "raw_text", DELIVERY_ORDER, "raw_slash"] {
+    // `typed_as` isn't identity, and neither is the sender: a batch's
+    // composition legitimately changes what one copy was typed as,
+    // and a sender stamp is provenance beside the prompt, not the
+    // prompt itself.
+    for field in ["id", "text", "raw_text", DELIVERY_ORDER, "raw_slash"] {
         let mut seen: Option<&Value> = None;
         for copy in copies {
             if let Some(value) = copy.document.get(field) {
@@ -609,6 +661,27 @@ pub fn merge_queue_copies(identifier: &str, copies: &[QueueCopy]) -> Result<Map<
             }
         }
     }
+    // The kind is identity only where a copy actually carries one.
+    // Two different raw values refuse, unknown strings and values
+    // that aren't strings included, because different producers
+    // aren't provably one prompt and decoding both to `unknown`
+    // would hide that. An absent or `null` kind loses instead: a
+    // legacy copy beside a stamped one is still that prompt, and
+    // no copy carrying a kind leaves the field absent rather than
+    // inventing `ordinary` for it.
+    let mut send_kind: Option<&Value> = None;
+    for copy in copies {
+        if let Some(value) = copy
+            .document
+            .get("send_kind")
+            .filter(|value| !value.is_null())
+        {
+            if send_kind.is_some_and(|seen| seen != value) {
+                return Err(duplicate_conflict(identifier, copies, "send_kind"));
+            }
+            send_kind = Some(value);
+        }
+    }
     let mut merged = first.document.clone();
     // A field only another copy carries still belongs to the prompt:
     // a barrier's order, a sender stamp and a writer's bound can't
@@ -616,6 +689,17 @@ pub fn merge_queue_copies(identifier: &str, copies: &[QueueCopy]) -> Result<Map<
     for copy in &copies[1..] {
         for (field, value) in &copy.document {
             merged.entry(field.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    // The fill above can only add a kind the base lacked, so a base
+    // carrying `null` needs the judged kind written over it, and a
+    // set where no copy carried one drops the field whole.
+    match send_kind {
+        Some(kind) => {
+            merged.insert("send_kind".to_owned(), kind.clone());
+        }
+        None => {
+            merged.remove("send_kind");
         }
     }
     // One copy saying typing may have reached the prompt settles it
@@ -676,13 +760,23 @@ pub fn merge_queue_copies(identifier: &str, copies: &[QueueCopy]) -> Result<Map<
     {
         merged.insert(NOT_AFTER.to_owned(), json!(bound));
     }
-    // An operator's release is a word about the prompt, so the copy
-    // that carries one decides it, with its reason beside the time.
-    if let Some(released) = copies.iter().find(|copy| {
-        copy.document
+    // An operator's release is a word about the prompt, so the latest
+    // word decides it, with its reason beside the time; a tie keeps
+    // the first copy, so the editions can't pick different reasons.
+    let mut released: Option<(&QueueCopy, f64)> = None;
+    for copy in copies {
+        if let Some(at) = copy
+            .document
             .get(DELIVERY_ORDER_RELEASED_AT)
-            .is_some_and(Value::is_number)
-    }) {
+            .and_then(Value::as_f64)
+            .filter(|at| at.is_finite())
+        {
+            if released.is_none_or(|(_, seen)| at > seen) {
+                released = Some((copy, at));
+            }
+        }
+    }
+    if let Some((released, _)) = released {
         merged.insert(
             DELIVERY_ORDER_RELEASED_AT.to_owned(),
             released.document[DELIVERY_ORDER_RELEASED_AT].clone(),
@@ -981,6 +1075,298 @@ pub fn transition_into_processed(directories: &QueueDirectories, path: &Path) ->
     // meanwhile from losing its tombstone to this move.
     consume_spent_tombstone(directories, &identifier)?;
     Ok(destination)
+}
+
+/// Whether the failed filings of one prompt decide its fate, so no
+/// pending copy beside them may type. A copy in `failed/` itself
+/// always decides it, and so does a barrier in any filing, released
+/// or not: a drain mustn't invent a requeue for a teaching an
+/// operator already answered. An ordinary dated archive decides it
+/// only when the merged filings are unsafe — an attempt-bound error,
+/// a proven or unproven reach verdict, or typing that may have
+/// reached the prompt without a proven non-arrival beside it. A safe
+/// archive alone (proven not to have arrived, or blocked with nothing
+/// typed) doesn't bar a fresh pending copy, and the delivery that
+/// types that copy consolidates the archive away.
+///
+/// # Errors
+/// The filings disagree on the prompt itself.
+pub fn failed_filings_decisive(
+    directories: &QueueDirectories,
+    identifier: &str,
+    filings: &[QueueCopy],
+) -> Result<bool> {
+    if filings.is_empty() {
+        return Ok(false);
+    }
+    if filings.iter().any(|copy| {
+        copy.path.parent() == Some(directories.failed.as_path())
+            || delivery_barrier_rank(&copy.document, identifier).is_some()
+    }) {
+        return Ok(true);
+    }
+    let merged = merge_queue_copies(identifier, filings)?;
+    let verdict = ReachedTarget::from_document(&merged);
+    Ok(merged
+        .get("delivery_error")
+        .and_then(Value::as_str)
+        .is_some_and(crate::text::is_out_of_attempts)
+        || matches!(
+            verdict,
+            Some(ReachedTarget::Proven | ReachedTarget::Unproven)
+        )
+        || (typing_may_have_reached(&merged) && verdict != Some(ReachedTarget::ProvenNot)))
+}
+
+/// What a drainer may do with a pending item once every copy of its
+/// identifier has been judged as one prompt.
+#[derive(Clone, Debug)]
+pub enum PendingClaim {
+    /// No other copy stands, so the item keeps its established path
+    /// exactly: a lone torn item still quarantines, and a lone
+    /// malformed order still files at its own turn.
+    Alone,
+    /// The pending copy may proceed, at its canonical path with the
+    /// document the pending copies merged into. A safe archive may
+    /// still stand beside it; the delivery consolidates that away.
+    Clear {
+        /// The canonical pending path.
+        path: PathBuf,
+        /// The merged pending document.
+        document: Map<String, Value>,
+    },
+    /// A tombstone or a cancelled copy retired the prompt, at its
+    /// canonical pending path. The caller sets it aside as it would a
+    /// lone retirement, which is what keeps a cancel the escape
+    /// beside a filing.
+    Retired {
+        /// The canonical pending path.
+        path: PathBuf,
+        /// The merged pending document.
+        document: Map<String, Value>,
+    },
+    /// A processed record proved the delivery and the whole set has
+    /// settled against it, so there's nothing left to type.
+    Settled,
+    /// Another copy bars typing this one, in words the drain result
+    /// names. The item stays pending where it stands.
+    Held(String),
+}
+
+enum ClaimClass {
+    Alone,
+    Clear(Vec<QueueCopy>),
+    Retired(Vec<QueueCopy>),
+    Processed(QueueCopy),
+    Held(String),
+}
+
+fn copy_paths_words(copies: &[QueueCopy]) -> String {
+    copies
+        .iter()
+        .map(|copy| copy.path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// [`judge_pending_claim`]'s reading, with nothing written or moved:
+/// every copy read and the whole set merged for identity first, then
+/// the copies weighed in the one order.
+fn classify_pending_claim(directories: &QueueDirectories, path: &Path) -> Result<ClaimClass> {
+    let identifier = message_id_from_path(path)?;
+    let standing = queue_copy_paths(directories, &identifier);
+    if standing.iter().all(|(copy, _)| copy == path) {
+        return Ok(ClaimClass::Alone);
+    }
+    let copies = queue_copies_for(directories, &identifier)?;
+    merge_queue_copies(&identifier, &copies)?;
+    let in_state = |state: MessageState| {
+        copies
+            .iter()
+            .filter(|copy| copy.state == state)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let pending = in_state(MessageState::Pending);
+    if pending.is_empty() {
+        return Ok(ClaimClass::Alone);
+    }
+    let inflight = in_state(MessageState::Inflight);
+    if inflight.is_empty() {
+        if let Some(processed) = in_state(MessageState::Processed).into_iter().next() {
+            return Ok(ClaimClass::Processed(processed));
+        }
+    }
+    if fs::symlink_metadata(directories.cancel.join(format!("{identifier}.json"))).is_ok()
+        || !in_state(MessageState::Cancelled).is_empty()
+    {
+        return Ok(ClaimClass::Retired(pending));
+    }
+    if let Some(claim) = inflight.first() {
+        return Ok(ClaimClass::Held(format!(
+            "held by duplicate queue copies: {identifier} also stands in flight ({}), so \
+             this drain won't type its pending copy; wait for that claim to settle, then \
+             drain again",
+            claim.path.display()
+        )));
+    }
+    let filings = in_state(MessageState::Failed);
+    if failed_filings_decisive(directories, &identifier, &filings)? {
+        return Ok(ClaimClass::Held(format!(
+            "held by duplicate queue copies: {identifier} also stands filed failed ({}), \
+             so this drain won't type its pending copy; resend under the same id to \
+             recheck arrival, or cancel it with the Rust edition's cancel verb",
+            copy_paths_words(&filings)
+        )));
+    }
+    Ok(ClaimClass::Clear(pending))
+}
+
+/// The canonical pending copy of `pending`, merged from the pending
+/// copies alone so no filing stamp is ever imported into work that's
+/// about to type. One copy isn't rewritten at all. Two lanes merge
+/// into `inbox/` when the item carries a delivery order, since only
+/// that lane is visible to every drainer, and into `inbox.v2/`
+/// otherwise, since one copy already needed that lane's rules.
+fn canonical_pending(
+    directories: &QueueDirectories,
+    identifier: &str,
+    pending: Vec<QueueCopy>,
+    enforce_order_lane: bool,
+) -> Result<(PathBuf, Map<String, Value>)> {
+    if let [only] = pending.as_slice() {
+        return Ok((only.path.clone(), only.document.clone()));
+    }
+    let mut merged = merge_queue_copies(identifier, &pending)?;
+    if enforce_order_lane && merged.contains_key(DELIVERY_ORDER) {
+        for field in [NOT_AFTER, SUPERSEDE_KEY, "raw_slash"] {
+            if merged.get(field).is_some_and(|value| !value.is_null()) {
+                return Err(Error::new(
+                    ErrorKind::Duplicate,
+                    format!(
+                        "message {identifier} has pending queue copies that merge into a \
+                         delivery_order item carrying {field} ({}); nothing was moved, so \
+                         inspect the copies and remove the one that isn't this prompt",
+                        copy_paths_words(&pending)
+                    ),
+                ));
+            }
+        }
+    }
+    let lane = if merged.contains_key(DELIVERY_ORDER) {
+        &directories.inbox
+    } else {
+        &directories.inbox_v2
+    };
+    let path = lane.join(format!("{identifier}.json"));
+    merged.insert("delivery_state".to_owned(), json!("pending"));
+    atomic_json(&path, &Value::Object(merged.clone()))?;
+    for copy in &pending {
+        if copy.path != path {
+            remove_queue_copy(&copy.path)?;
+        }
+    }
+    Ok((path, merged))
+}
+
+/// Judge the pending item at `path` against every copy of its
+/// identifier, with the delivery lock held, before a drainer types,
+/// files or expires anything of it.
+///
+/// The whole set merges for identity first, so a torn, disagreeing or
+/// misnamed duplicate refuses by name with nothing written or moved.
+/// Then, in order: a processed record with no claim in flight settles
+/// the set against itself (the work a barrier held takes its stamp
+/// first); a tombstone or a cancelled copy retires it; a claim in
+/// flight, or a decisive filing, holds just this item while other
+/// work may pass an ordinary hold; and anything left is clear, its
+/// pending copies merged into their canonical lane. A retirement
+/// canonicalizes its pending copies too, without the order's lane
+/// rule, because selection offers an identifier once and setting one
+/// lane aside would leave the other queued.
+///
+/// # Errors
+/// A duplicate can't be read, the copies disagree on the prompt, two
+/// pending lanes merge into an ordering item carrying a deadline, a
+/// supersede key or raw-slash provenance, or a move can't be done.
+pub fn judge_pending_claim(directories: &QueueDirectories, path: &Path) -> Result<PendingClaim> {
+    let identifier = message_id_from_path(path)?;
+    Ok(match classify_pending_claim(directories, path)? {
+        ClaimClass::Alone => PendingClaim::Alone,
+        ClaimClass::Processed(processed) => {
+            transition_into_processed(directories, &processed.path)?;
+            PendingClaim::Settled
+        }
+        ClaimClass::Held(detail) => PendingClaim::Held(detail),
+        ClaimClass::Clear(pending) => {
+            let (path, document) = canonical_pending(directories, &identifier, pending, true)?;
+            PendingClaim::Clear { path, document }
+        }
+        ClaimClass::Retired(pending) => {
+            let (path, document) = canonical_pending(directories, &identifier, pending, false)?;
+            PendingClaim::Retired { path, document }
+        }
+    })
+}
+
+/// Why a duplicate bars the pending item at `path`, when one does,
+/// reading without writing or moving anything. A retry choice asks
+/// this so it doesn't spend itself on a prompt the drain it starts
+/// would hold; a set the drain would settle, retire or refuse by name
+/// still counts, because that drain has work to do there.
+#[must_use]
+pub fn pending_duplicate_hold(directories: &QueueDirectories, path: &Path) -> Option<String> {
+    match classify_pending_claim(directories, path) {
+        Ok(ClaimClass::Held(detail)) => Some(detail),
+        _ => None,
+    }
+}
+
+/// Settle every failed barrier a processed record already proves
+/// delivered, released or not, and return their identifiers. A pane
+/// drain's transcript scan covers some of this when its target
+/// resolves, but a headless wrapper runs no proof scan and an
+/// unresolved target proves nothing, so both drainers ask here at
+/// the start of a scan. A claim in flight is left to its drain, and
+/// every copy is judged before anything moves. The caller holds the
+/// delivery lock.
+///
+/// # Errors
+/// A duplicate can't be read, the copies disagree, or a move can't
+/// be done.
+pub fn settle_processed_failed_barriers(directories: &QueueDirectories) -> Result<Vec<String>> {
+    let mut settled: Vec<String> = Vec::new();
+    for barrier in failed_barrier_copies(directories) {
+        let identifier = barrier.id;
+        if settled.contains(&identifier) {
+            continue;
+        }
+        let filename = format!("{identifier}.json");
+        let processed = directories.processed.join(&filename);
+        if fs::symlink_metadata(&processed).is_err()
+            || fs::symlink_metadata(directories.inflight.join(&filename)).is_ok()
+        {
+            continue;
+        }
+        let copies = queue_copies_for(directories, &identifier)?;
+        merge_queue_copies(&identifier, &copies)?;
+        transition_into_processed(directories, &processed)?;
+        settled.push(identifier);
+    }
+    Ok(settled)
+}
+
+/// Whether a processed record stands beside a failed barrier no
+/// claim is in flight for, by presence alone, so a frequent scanner
+/// takes the delivery lock only when
+/// [`settle_processed_failed_barriers`] has something to settle.
+#[must_use]
+pub fn processed_failed_barrier_standing(directories: &QueueDirectories) -> bool {
+    failed_barrier_copies(directories).iter().any(|barrier| {
+        let filename = format!("{}.json", barrier.id);
+        fs::symlink_metadata(directories.processed.join(&filename)).is_ok()
+            && fs::symlink_metadata(directories.inflight.join(&filename)).is_err()
+    })
 }
 
 /// Record an operator's release on every failed copy of `identifier`,
@@ -1925,6 +2311,7 @@ pub fn pending_identifiers(root: &Path) -> Result<Vec<String>> {
     let mut identifiers = identifiers_if_directory(&directories.inbox)?;
     identifiers.extend(identifiers_if_directory(&directories.inbox_v2)?);
     identifiers.sort();
+    identifiers.dedup();
     Ok(identifiers)
 }
 
@@ -2106,6 +2493,88 @@ fn repend_into_lane(
     Ok(())
 }
 
+/// Every copy of the in-flight claim at `path`, judged from the
+/// bytes as they stand, or `None` when the claim is alone. Recovery
+/// asks this before it rewrites anything: the old order stripped the
+/// claim's stranded proof first and merged afterwards, so an operator
+/// who removed the wrong filing, as the refusal instructs, got a
+/// quarantine where the claim could have gone back as stranded. A
+/// claim that can't be read beside other copies refuses by name for
+/// the same reason; a lone torn claim keeps its raw quarantine,
+/// since its bytes are the record.
+///
+/// # Errors
+/// The claim is unreadable beside other copies, a duplicate can't be
+/// read, or the copies disagree on the prompt. Nothing is written.
+pub fn judged_inflight_copies(
+    directories: &QueueDirectories,
+    path: &Path,
+) -> Result<Option<Vec<QueueCopy>>> {
+    let identifier = message_id_from_path(path)?;
+    let others: Vec<PathBuf> = queue_copy_paths(directories, &identifier)
+        .into_iter()
+        .map(|(copy, _)| copy)
+        .filter(|copy| copy != path)
+        .collect();
+    if others.is_empty() {
+        return Ok(None);
+    }
+    if load_message(path).is_err() {
+        return Err(Error::invalid(format!(
+            "message {identifier} has an unreadable in-flight copy at {} beside other \
+             queue copies ({}); nothing was moved, so inspect the copies and remove the \
+             one that isn't this prompt",
+            path.display(),
+            others
+                .iter()
+                .map(|copy| copy.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let copies = queue_copies_for(directories, &identifier)?;
+    merge_queue_copies(&identifier, &copies)?;
+    Ok(Some(copies))
+}
+
+/// Whether another copy bars returning the in-flight claim
+/// `identifier` to a pending lane: a cancelled or processed copy,
+/// or a decisive filing. Returning it beside any of
+/// those would queue work that's already typed, retired or filed in
+/// a shape only an operator may answer, which is how a clean claim
+/// beside a possibly-submitted barrier used to type the teaching
+/// again. A safe archive doesn't bar it, exactly as it doesn't bar a
+/// pending copy, and the delivery consolidates that archive away. A
+/// tombstone alone isn't asked here, because the callers read it
+/// differently: a pane pass leaves a cancelled claim for recovery,
+/// while a transcript that proves a headless input unread returns
+/// it to its lane, where the next scan sets it aside as cancelled.
+///
+/// # Errors
+/// A duplicate can't be read, or the copies disagree on the prompt.
+pub fn inflight_copies_block_repend(
+    directories: &QueueDirectories,
+    identifier: &str,
+) -> Result<bool> {
+    let claim = directories.inflight.join(format!("{identifier}.json"));
+    let Some(copies) = judged_inflight_copies(directories, &claim)? else {
+        return Ok(false);
+    };
+    if copies.iter().any(|copy| {
+        matches!(
+            copy.state,
+            MessageState::Processed | MessageState::Cancelled
+        )
+    }) {
+        return Ok(true);
+    }
+    let filings: Vec<QueueCopy> = copies
+        .into_iter()
+        .filter(|copy| copy.state == MessageState::Failed)
+        .collect();
+    failed_filings_decisive(directories, identifier, &filings)
+}
+
 /// A pre-typing refusal on an item with no delivery attempt recorded:
 /// provably untyped, even if a stale paste stamp survived.
 fn never_typed_error(document: &Map<String, Value>) -> bool {
@@ -2160,6 +2629,14 @@ fn repend_never_typed(directories: &QueueDirectories, path: &Path) -> Result<boo
     };
     // A pre-typing refusal must be retried, never "possibly submitted".
     if !provably_never_typed(&document) {
+        return Ok(false);
+    }
+    // No repend beside a decisive filing, a processed record or a
+    // cancelled copy, as the stranded pass has it: this claim's own
+    // stamps prove it never typed, but the other copy says the
+    // prompt may already have landed, and recovery consolidates the
+    // pair instead of queueing it again.
+    if inflight_copies_block_repend(directories, &message_id_from_path(path)?)? {
         return Ok(false);
     }
     if never_typed_error(&document) {
@@ -2234,12 +2711,16 @@ pub fn repend_stranded_inflight(directories: &QueueDirectories) -> Result<Vec<St
         if !lane.is_dir() {
             continue;
         }
-        // A filing beside the claim already says the prompt may have
-        // been typed, so recovery quarantines the pair as one
-        // record below rather than this pass returning a stranded
-        // copy that can only collide with the filing later.
-        if !failed_filings_for(directories, &message_id_from_path(&path)?)?.is_empty() {
-            continue;
+        // A decisive filing, a processed record or a cancelled copy
+        // beside the claim already answers the prompt, so recovery
+        // settles or quarantines the set as one record below rather
+        // than this pass returning a stranded copy that can only
+        // collide with it later. A set that can't be judged stays
+        // for recovery too, which refuses it by name with the claim's
+        // bytes identical.
+        match inflight_copies_block_repend(directories, &message_id_from_path(&path)?) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => continue,
         }
         if !document.contains_key("stranded_at") {
             let stranded_at = document
@@ -2493,9 +2974,13 @@ fn ambiguous_cancelled_inflight(document: &Map<String, Value>) -> bool {
 /// or set aside when a tombstone names it, and is not returned. A
 /// tombstone is no recall: a cancelled item whose delivery is ambiguous,
 /// and a `raw_slash` command typing may already have reached, quarantine
-/// like the rest. A claim beside a filing an older queue already holds
-/// consolidates with it through [`transition_into_failed`] rather than
-/// refusing its destination on every drain. Only the holder of the
+/// like the rest. Every copy of a claim is judged from its original
+/// bytes before anything is rewritten, so a torn or disagreeing set
+/// refuses by name with the claim identical; a processed copy settles
+/// the set against itself, and a claim beside a filing an older queue
+/// already holds consolidates with it through
+/// [`transition_into_failed`] rather than refusing its destination on
+/// every drain. Only the holder of the
 /// delivery lock may call this.
 pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
     // An inflight barrier holds everything pending until this
@@ -2512,6 +2997,22 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
             .file_name()
             .is_some_and(|filename| claim_owner_alive(directories, filename))
         {
+            continue;
+        }
+        // Judge the set before any rewrite, and let a processed
+        // record settle it: recovery alone used to leave a processed
+        // barrier holding beside the claim it had just quarantined.
+        let judged = judged_inflight_copies(directories, &path)?;
+        if judged.is_some_and(|copies| {
+            copies
+                .iter()
+                .any(|copy| copy.state == MessageState::Processed)
+        }) {
+            transition_into_processed(directories, &path)?;
+            if let Some(filename) = path.file_name() {
+                let filename = filename.to_owned();
+                remove_claim_lock(directories, &filename);
+            }
             continue;
         }
         // A cancelled item is never written back to a pending lane
@@ -2645,15 +3146,31 @@ pub fn inbox_in_queue_order(inbox: &Path) -> Result<Vec<PathBuf>> {
 
 /// Every pending item of the queue, `inbox/` and `inbox.v2/` merged, in the order of
 /// [`inbox_in_queue_order`]; for one `queued_at` and file name, the `inbox/` item first.
+/// An identifier standing in both lanes appears once, at the copy queue order puts first:
+/// selection must never offer both lanes of one prompt, because its one turn is where the
+/// copies are judged and merged into their canonical lane.
 pub fn pending_in_queue_order(directories: &QueueDirectories) -> Result<Vec<PathBuf>> {
-    if fs::symlink_metadata(&directories.inbox_v2).is_ok() {
+    let paths = if fs::symlink_metadata(&directories.inbox_v2).is_ok() {
         // A second inbox another writer created with a wider mode is made private here, as
         // `prepare` does for the four phases.
         validate_private_directory(&directories.inbox_v2, "queue lane directory", true)?;
-        in_queue_order(&[&directories.inbox, &directories.inbox_v2])
+        in_queue_order(&[&directories.inbox, &directories.inbox_v2])?
     } else {
-        in_queue_order(&[&directories.inbox])
-    }
+        in_queue_order(&[&directories.inbox])?
+    };
+    let mut seen: Vec<std::ffi::OsString> = Vec::new();
+    Ok(paths
+        .into_iter()
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_owned();
+            if seen.contains(&name) {
+                false
+            } else {
+                seen.push(name);
+                true
+            }
+        })
+        .collect())
 }
 
 fn in_queue_order(directories: &[&Path]) -> Result<Vec<PathBuf>> {
@@ -5191,5 +5708,304 @@ mod tests {
         }
         assert!(withdraw(&queue.0, "work", &Blocking).unwrap());
         assert!(queue_copies_for(&directories, "work").unwrap().is_empty());
+    }
+    #[test]
+    fn copies_name_their_file_and_the_latest_release_wins() {
+        let queue = TestQueue::new();
+        let directories = prepare(&queue.0).unwrap();
+        let mut wrong = barrier_item("teach-1");
+        wrong["id"] = json!("other");
+        atomic_json(&directories.failed.join("teach-1.json"), &wrong).unwrap();
+        for error in [
+            queue_copies_for(&directories, "teach-1").unwrap_err(),
+            failed_filings_for(&directories, "teach-1").unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "queue artifact {} contains a different message id \"other\" than its \
+                     file name \"teach-1\"; nothing was moved, so inspect the copy and \
+                     remove or rename the one that isn't this prompt",
+                    directories.failed.join("teach-1.json").display()
+                )
+            );
+        }
+        // A missing id stays allowed, and identity still refuses two
+        // copies naming different prompts when a caller merges them
+        // directly. What a batch typed one copy as isn't identity.
+        let mut unnamed = barrier_item("teach-1");
+        unnamed.as_object_mut().unwrap().remove("id");
+        atomic_json(&directories.failed.join("teach-1.json"), &unnamed).unwrap();
+        assert_eq!(queue_copies_for(&directories, "teach-1").unwrap().len(), 1);
+        let copy = |lane: &str, document: Value| QueueCopy {
+            state: MessageState::Failed,
+            path: PathBuf::from(format!("/{lane}/teach-1.json")),
+            document: document.as_object().unwrap().clone(),
+        };
+        let mut a = barrier_item("teach-1");
+        a["typed_as"] = json!("teaching");
+        a[DELIVERY_ORDER_RELEASED_AT] = json!(9000.0);
+        a[DELIVERY_ORDER_RELEASE_REASON] = json!("the later word");
+        let mut b = barrier_item("teach-1");
+        b["typed_as"] = json!("2 queued messages: teaching");
+        b["sender_agent"] = json!("someone-else");
+        b[DELIVERY_ORDER_RELEASED_AT] = json!(1000.0);
+        b[DELIVERY_ORDER_RELEASE_REASON] = json!("the earlier word");
+        let merged = merge_queue_copies(
+            "teach-1",
+            &[copy("archive", b.clone()), copy("failed", a.clone())],
+        )
+        .unwrap();
+        assert_eq!(merged[DELIVERY_ORDER_RELEASED_AT], 9000.0);
+        assert_eq!(merged[DELIVERY_ORDER_RELEASE_REASON], "the later word");
+        b[DELIVERY_ORDER_RELEASED_AT] = json!(9000.0);
+        let merged =
+            merge_queue_copies("teach-1", &[copy("archive", b), copy("failed", a)]).unwrap();
+        assert_eq!(
+            merged[DELIVERY_ORDER_RELEASE_REASON], "the earlier word",
+            "a tie keeps the first copy"
+        );
+        let mut other = barrier_item("teach-1");
+        other["id"] = json!("other");
+        assert!(merge_queue_copies(
+            "teach-1",
+            &[
+                copy("failed", barrier_item("teach-1")),
+                copy("archive", other)
+            ],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("disagree on id"));
+
+        // Selection offers an identifier in both lanes once, at the
+        // copy queue order puts first.
+        prepare_lane(&queue.0, &directories.inbox_v2).unwrap();
+        let mut later = plain_item("work", "work");
+        later["queued_at"] = json!(9.0);
+        atomic_json(&directories.inbox.join("work.json"), &later).unwrap();
+        let mut earlier = plain_item("work", "work");
+        earlier["queued_at"] = json!(1.0);
+        atomic_json(&directories.inbox_v2.join("work.json"), &earlier).unwrap();
+        assert_eq!(
+            pending_in_queue_order(&directories).unwrap(),
+            [directories.inbox_v2.join("work.json")]
+        );
+        assert_eq!(pending_identifiers(&queue.0).unwrap(), ["work"]);
+    }
+
+    #[test]
+    fn recovery_judges_the_set_before_it_rewrites_the_claim() {
+        // A disagreeing filing and a torn one both refuse with the
+        // claim's bytes identical, stranded proof and all; a torn
+        // claim beside other copies names them, while a lone torn
+        // claim keeps its raw quarantine.
+        for label in ["disagree", "torn-filing", "torn-claim", "lone-torn"] {
+            let queue = TestQueue::new();
+            let directories = prepare(&queue.0).unwrap();
+            let claim = directories.inflight.join("teach-1.json");
+            let mut document = barrier_item("teach-1");
+            document["paste_tracking"] = json!(true);
+            document["paste_started_at"] = json!(2.0);
+            document["inflight_from"] = json!("inbox");
+            if matches!(label, "torn-claim" | "lone-torn") {
+                fs::write(&claim, "{torn").unwrap();
+            } else {
+                atomic_json(&claim, &document).unwrap();
+            }
+            if label == "disagree" {
+                let mut filing = barrier_item("teach-1");
+                filing["text"] = json!("a different prompt");
+                atomic_json(&directories.failed.join("teach-1.json"), &filing).unwrap();
+            } else if label != "lone-torn" {
+                if label == "torn-filing" {
+                    fs::write(directories.failed.join("teach-1.json"), "{torn").unwrap();
+                } else {
+                    atomic_json(
+                        &directories.failed.join("teach-1.json"),
+                        &barrier_item("teach-1"),
+                    )
+                    .unwrap();
+                }
+            }
+            let before = fs::read(&claim).unwrap();
+            let outcome = recover_inflight(&directories);
+            if label == "lone-torn" {
+                assert_eq!(outcome.unwrap(), ["teach-1"]);
+                assert!(directories.failed.join("teach-1.json").exists());
+                continue;
+            }
+            let error = outcome.unwrap_err().to_string();
+            assert_eq!(fs::read(&claim).unwrap(), before, "{label}: {error}");
+            if label == "torn-claim" {
+                assert_eq!(
+                    error,
+                    format!(
+                        "message teach-1 has an unreadable in-flight copy at {} beside \
+                         other queue copies ({}); nothing was moved, so inspect the \
+                         copies and remove the one that isn't this prompt",
+                        claim.display(),
+                        directories.failed.join("teach-1.json").display()
+                    )
+                );
+            }
+        }
+
+        // A processed record settles the claim and its filing, rather
+        // than recovery quarantining typed work beside the proof.
+        let queue = TestQueue::new();
+        let directories = prepare(&queue.0).unwrap();
+        for lane in [
+            &directories.processed,
+            &directories.inflight,
+            &directories.failed,
+        ] {
+            atomic_json(&lane.join("teach-1.json"), &barrier_item("teach-1")).unwrap();
+        }
+        assert!(recover_inflight(&directories).unwrap().is_empty());
+        assert_eq!(queue_copies_for(&directories, "teach-1").unwrap().len(), 1);
+        assert!(directories.processed.join("teach-1.json").exists());
+
+        // The decisive rule in one table: failed/ and barriers always,
+        // an ordinary archive only when its merged record is unsafe.
+        let archive = |document: Value| QueueCopy {
+            state: MessageState::Failed,
+            path: queue.0.join("failed-archive-1/teach-1.json"),
+            document: document.as_object().unwrap().clone(),
+        };
+        let ordinary = |extra: Value| {
+            let mut document = json!({"id": "teach-1", "text": "teaching"});
+            document
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            document
+        };
+        for (label, document, decisive) in [
+            (
+                "blocked",
+                ordinary(json!({"delivery_error": "blocked"})),
+                false,
+            ),
+            (
+                "proven-not-typed",
+                ordinary(json!({"possibly_submitted": true, "reached_target": "proven_not"})),
+                false,
+            ),
+            (
+                "unproven",
+                ordinary(json!({"reached_target": "unproven"})),
+                true,
+            ),
+            (
+                "proven",
+                ordinary(json!({"reached_target": "proven"})),
+                true,
+            ),
+            (
+                "attempt-bound",
+                ordinary(json!({"delivery_error": "out_of_attempts: bound",
+                                "reached_target": "proven_not"})),
+                true,
+            ),
+            (
+                "typing-no-verdict",
+                ordinary(json!({"paste_written_at": 2.0})),
+                true,
+            ),
+            ("barrier", barrier_item("teach-1"), true),
+        ] {
+            assert_eq!(
+                failed_filings_decisive(&directories, "teach-1", &[archive(document)]).unwrap(),
+                decisive,
+                "{label}"
+            );
+        }
+        let mut safe = archive(ordinary(json!({"delivery_error": "blocked"})));
+        safe.path = directories.failed.join("teach-1.json");
+        assert!(failed_filings_decisive(&directories, "teach-1", &[safe]).unwrap());
+    }
+
+    #[test]
+    fn a_send_kind_both_copies_carry_is_identity() {
+        let copy = |lane: &str, kind: Option<Value>| {
+            let mut document = barrier_item("teach-1");
+            if let Some(kind) = kind {
+                document["send_kind"] = kind;
+            }
+            QueueCopy {
+                state: MessageState::Failed,
+                path: PathBuf::from(format!("/{lane}/teach-1.json")),
+                document: document.as_object().unwrap().clone(),
+            }
+        };
+        let merged = |a: Option<Value>, b: Option<Value>| {
+            merge_queue_copies("teach-1", &[copy("failed", a), copy("archive", b)])
+        };
+        // A carried kind wins over a legacy copy in either order,
+        // whether that copy predates the field or spells it `null`,
+        // and copies naming the same kind agree even where this
+        // build doesn't know it.
+        for (label, a, b, expected) in [
+            ("absent-first", None, Some(json!("brief")), json!("brief")),
+            ("absent-second", Some(json!("brief")), None, json!("brief")),
+            (
+                "null-first",
+                Some(Value::Null),
+                Some(json!("orientation")),
+                json!("orientation"),
+            ),
+            (
+                "null-second",
+                Some(json!("orientation")),
+                Some(Value::Null),
+                json!("orientation"),
+            ),
+            (
+                "same-unknown",
+                Some(json!("from-the-future")),
+                Some(json!("from-the-future")),
+                json!("from-the-future"),
+            ),
+            ("same-raw", Some(json!(3)), Some(json!(3)), json!(3)),
+            ("raw-over-null", Some(Value::Null), Some(json!(3)), json!(3)),
+        ] {
+            assert_eq!(merged(a, b).unwrap()["send_kind"], expected, "{label}");
+        }
+        // No copy carrying a kind leaves it absent, `null` spellings
+        // included, rather than materialising the ordinary default.
+        for (a, b) in [
+            (None, None),
+            (Some(Value::Null), None),
+            (None, Some(Value::Null)),
+        ] {
+            assert!(!merged(a, b).unwrap().contains_key("send_kind"));
+        }
+        // Different raw values refuse by name with every path, and
+        // comparing decoded kinds wouldn't do: two unknown strings
+        // both decode to `unknown`, as a number does.
+        let error = merged(Some(json!("brief")), Some(json!("orientation")))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "message teach-1 has duplicate queue copies that disagree on send_kind \
+             (/failed/teach-1.json, /archive/teach-1.json); nothing was moved, so inspect \
+             the copies and remove the one that isn't this prompt"
+        );
+        for (label, a, b) in [
+            (
+                "unknown-pair",
+                json!("from-the-future"),
+                json!("other-future"),
+            ),
+            ("unknown-known", json!("from-the-future"), json!("brief")),
+            ("number-string", json!(3), json!("3")),
+            ("number-pair", json!(3), json!(4)),
+            ("bool-known", json!(true), json!("brief")),
+        ] {
+            let error = merged(Some(a), Some(b)).unwrap_err().to_string();
+            assert!(error.contains("disagree on send_kind"), "{label}: {error}");
+        }
     }
 }

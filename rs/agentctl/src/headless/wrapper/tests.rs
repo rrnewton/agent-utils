@@ -7591,3 +7591,152 @@ fn a_relay_that_never_acknowledges_is_ended_by_the_deadline() {
     );
     fixture.stop(handle);
 }
+
+#[test]
+fn duplicate_copies_settle_hold_and_merge_in_the_headless_scan() {
+    fn plant(fixture: &Fixture, lane: &str, id: &str, extra: Value) {
+        let directory = fixture.queue().join(lane);
+        fs::create_dir_all(&directory).unwrap();
+        let mut document = json!({"id": id, "text": "teaching", "queued_at": 2,
+            "delivery_attempts": 0, "from": "agentctl", "priority": "normal",
+            "deliver": "turn-boundary"});
+        document
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        atomic_json(&directory.join(format!("{id}.json")), &document).unwrap();
+    }
+    let barrier = json!({"delivery_order": {"kind": "barrier", "sequence": 0}});
+    let filing = |order: Value| {
+        let mut extra = json!({"delivery_attempts": 1, "possibly_submitted": true,
+            "typing_began": true, "paste_written_at": 2.0,
+            "delivery_error": "possibly submitted", "reached_target": "unproven"});
+        extra
+            .as_object_mut()
+            .unwrap()
+            .extend(order.as_object().unwrap().clone());
+        extra
+    };
+
+    // A processed record beside a failed barrier settles in the scan
+    // itself: a headless queue runs no proof scan, so anything else
+    // holds it until an operator cancels typed work.
+    let fixture = Fixture::new("dup-wrapper-processed", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n1",
+        "one",
+        json!({"queued_at": 1}),
+    );
+    plant(&fixture, "processed", "orientation-1", barrier.clone());
+    plant(&fixture, "failed", "orientation-1", filing(barrier.clone()));
+    let mut wrapper = bare_wrapper(&fixture);
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["n1".to_owned()]));
+    assert!(!fixture.queue().join("failed/orientation-1.json").exists());
+
+    // A pending copy its filing holds never reaches selection, so
+    // the rescan loop moves on to ordinary work instead of spinning;
+    // a teaching that follows it waits with it.
+    let fixture = Fixture::new("dup-wrapper-held", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n1",
+        "one",
+        json!({"queued_at": 1}),
+    );
+    plant(&fixture, "inbox", "orientation-1", json!({"queued_at": 2}));
+    plant(&fixture, "failed", "orientation-1", filing(json!({})));
+    plant_ordered(
+        &fixture,
+        queue::Lane::Inbox,
+        "notice-1",
+        "after it",
+        json!({"queued_at": 3, "delivery_order": {"kind": "after", "id": "orientation-1"}}),
+    );
+    let mut wrapper = bare_wrapper(&fixture);
+    let pending = wrapper.pending().unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|(_, d)| d["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["n1"],
+        "the held copy and its dependent both wait"
+    );
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["n1".to_owned()]));
+    assert_eq!(drive_idle(&mut wrapper), None);
+
+    // Two lanes merge at the scan and go once. A filing that arrives
+    // between a snapshot and its claim refuses the single delivery
+    // and the batch alike, and the rescan no longer offers it.
+    let fixture = Fixture::new("dup-wrapper-lanes", "normal");
+    plant(&fixture, "inbox", "orientation-1", json!({"queued_at": 2}));
+    plant(
+        &fixture,
+        "inbox.v2",
+        "orientation-1",
+        json!({"queued_at": 2, "delivery_attempts": 1}),
+    );
+    let mut wrapper = bare_wrapper(&fixture);
+    assert_eq!(wrapper.pending().unwrap().len(), 1);
+    assert!(!fixture.queue().join("inbox/orientation-1.json").exists());
+    assert_eq!(
+        drive_idle(&mut wrapper),
+        Some(vec!["orientation-1".to_owned()])
+    );
+
+    let fixture = Fixture::new("dup-wrapper-claim", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n1",
+        "one",
+        json!({"queued_at": 1}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n2",
+        "two",
+        json!({"queued_at": 2}),
+    );
+    let mut wrapper = bare_wrapper(&fixture);
+    let snapshot = wrapper.pending().unwrap();
+    let mut document = json!({"id": "n1", "text": "one", "queued_at": 1,
+        "delivery_attempts": 1, "possibly_submitted": true,
+        "delivery_error": "possibly submitted", "reached_target": "unproven"});
+    document["from"] = json!("agentctl");
+    atomic_json(&fixture.queue().join("failed/n1.json"), &document).unwrap();
+    assert!(!wrapper
+        .deliver(&snapshot[0].0, snapshot[0].1.clone())
+        .unwrap());
+    assert!(!wrapper.deliver_batch(snapshot, false).unwrap());
+    assert_eq!(drive_idle(&mut wrapper), Some(vec!["n2".to_owned()]));
+
+    // A clear second lane at claim time replaces the snapshot
+    // instead: the batch goes at the canonical copy.
+    let fixture = Fixture::new("dup-wrapper-batch", "normal");
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n1",
+        "one",
+        json!({"queued_at": 1}),
+    );
+    plant_ordered(
+        &fixture,
+        queue::Lane::InboxV2,
+        "n2",
+        "two",
+        json!({"queued_at": 2}),
+    );
+    let mut wrapper = bare_wrapper(&fixture);
+    let snapshot = wrapper.pending().unwrap();
+    let copy = queue::load_message(&fixture.queue().join("inbox.v2/n2.json")).unwrap();
+    atomic_json(&fixture.queue().join("inbox/n2.json"), &Value::Object(copy)).unwrap();
+    assert!(wrapper.deliver_batch(snapshot, false).unwrap());
+    assert!(!fixture.queue().join("inbox/n2.json").exists());
+    assert!(fixture.queue().join("inflight/n2.json").exists());
+}

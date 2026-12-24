@@ -98,9 +98,16 @@ Use the installed command as the authority:
   the same id only to recheck arrival, since there's no requeue verb and only proven non-arrival
   requeues, while transcript proof reclassifies a filing delivered; an attempt-bound filing
   can only be reclassified that way, and its receipt says so) or set aside. Duplicate copies
-  an older queue left behind settle as one prompt in recovery, a resend, proof and delivery,
-  or refuse by name where they disagree on the prompt itself, so don't hand-delete one to make
-  a drain pass — read the error, which names the field and every path. A failed
+  an older queue left behind are judged as one prompt at the claim and in recovery, a resend,
+  proof, expiry and delivery. A pending copy beside a processed record settles without typing,
+  one beside a claim or a decisive filing holds just that item while other ordinary work may
+  pass, and a safe ordinary archive alone doesn't bar a fresh copy; there's no multiple-phase
+  resend limit in either edition, and proven non-arrival heals a held pending copy into the
+  one prompt it requeues. Copies that disagree on the prompt itself — a `send_kind` both carry
+  or an `id` naming another prompt included — refuse by name with nothing written or moved,
+  and recovery judges them before rewriting a claim, so don't hand-delete one to make a drain
+  pass. Read the hold or the error instead: it names the paths and says whether to wait,
+  resend under the same id, cancel in Rust, or inspect the copies. A failed
   teaching barrier keeps holding its queue, archived or not and beside any other copy, an
   attempt-bound filing never requeues, and `agentctl adv delivery cancel
   NAME ID` in the Rust edition is the escape, and it works beside an incomplete revive or

@@ -633,13 +633,49 @@ fn delivery_group(id: &str, document: &Value) -> String {
     format!("item:{id}")
 }
 
+/// Whether a processed record already decides `id`, so no pending
+/// copy of it may type again. This is the claim's own first answer,
+/// read without moving anything: every copy has to read and merge
+/// as one prompt, and a claim in flight outranks the record. The
+/// processed file's presence gates the copies read, since an
+/// ordinary pending queue shouldn't pay for a duplicate question
+/// nothing raised; that read is also what keeps an old processed
+/// record deciding here where the crossed lanes' file-time skip
+/// won't examine it.
+fn pending_already_processed(directories: &agent_queue::queue::QueueDirectories, id: &str) -> bool {
+    use agent_queue::queue::MessageState;
+    if agent_queue::queue::validate_message_id(id).is_err()
+        || fs::symlink_metadata(directories.processed.join(format!("{id}.json"))).is_err()
+    {
+        return false;
+    }
+    let Ok(copies) = agent_queue::queue::queue_copies_for(directories, id) else {
+        return false;
+    };
+    agent_queue::queue::merge_queue_copies(id, &copies).is_ok()
+        && copies
+            .iter()
+            .any(|copy| copy.state == MessageState::Processed)
+        && !copies
+            .iter()
+            .any(|copy| copy.state == MessageState::Inflight)
+}
+
 /// Scan every phase of one queue at `now`, the one judgement the
 /// stamp transaction, the notice-only clearing and the
 /// drain-then-flush withdrawal all share.
 ///
 /// Pending work keeps the queue crate's own set-aside judgement,
 /// because a tombstone or a passed deadline really does mean a
-/// drain will never type or flush it. A stranded paste that no
+/// drain will never type or flush it. A pending duplicate beside a
+/// processed record, with no claim in flight, isn't waiting work
+/// either: the claim judges the whole set and settles it against
+/// that record, so the scan lets the processed copy answer at its
+/// own date instead of letting the stale copy cancel a verdict at
+/// any age. A filing or a claim beside the pending copy doesn't get
+/// that treatment, because a resend can still heal the one and the
+/// other may be typing, and a set the copies can't judge keeps its
+/// pending copy rather than guessing it away. A stranded paste that no
 /// tombstone recalled is the one pending shape that crossed the
 /// barrier already: recovery strips its claim stamps when paste
 /// tracking proves the text may sit in the composer, and an
@@ -722,6 +758,10 @@ pub(crate) fn queue_phase_scan(
     }
     let directories = agent_queue::queue::QueueDirectories::new(queue);
     let mut scan = QueuePhaseScan::default();
+    // An identifier in both pending lanes asks the copies question
+    // once, whichever way it answers.
+    let mut settled: BTreeSet<String> = BTreeSet::new();
+    let mut judged: BTreeSet<String> = BTreeSet::new();
     for lane in [&directories.inbox, &directories.inbox_v2] {
         for (id, _, document) in
             queue_lane_documents(lane, QueuePhase::Pending, None, &mut scan.unreadable)
@@ -731,6 +771,12 @@ pub(crate) fn queue_phase_scan(
                 continue;
             }
             if agent_queue::queue::set_aside_reason(&directories, &id, map, now_millis).is_some() {
+                continue;
+            }
+            if judged.insert(id.clone()) && pending_already_processed(&directories, &id) {
+                settled.insert(id.clone());
+            }
+            if settled.contains(&id) {
                 continue;
             }
             let stranded_at = queue_time(&document, "stranded_at");

@@ -1407,11 +1407,13 @@ def test_a_tombstone_that_still_has_work_keeps_refusing(
     assert (root / "cancel/hold-1.json").exists()
 
 
-def test_expiry_consumes_only_a_spent_tombstone(tmp_path: Path) -> None:
-    # Expiry set a tombstoned prompt aside expired and left the
-    # tombstone standing beside its cancelled copy. Consuming it
-    # blindly would be its own bug, though: a live duplicate in
-    # another lane is exactly what the tombstone still stops.
+def test_expiry_leaves_a_tombstoned_prompt_for_the_claim(tmp_path: Path) -> None:
+    # Expiry used to set a tombstoned prompt aside expired, which
+    # relabelled an operator's cancel and, beside a live claim, work
+    # that may already be typed. It judges every copy now and skips
+    # a retirement for the claim to name. Setting the pending copy
+    # aside still consumes only a spent tombstone, though: a live
+    # duplicate in another lane is exactly what one still stops.
     import time
 
     root = tmp_path / "queue"
@@ -1423,9 +1425,14 @@ def test_expiry_consumes_only_a_spent_tombstone(tmp_path: Path) -> None:
         document["queued_at"] = time.time() - 3600
         path.write_text(json.dumps(document), encoding="utf-8")
         _write_tombstone(root, identifier)
-    _write_queue_doc(root, "inflight", "dup-1")
-    expired = agent_api.expire_pending(str(root), 60.0, time.time())
-    assert sorted(expired) == ["dup-1", "old-1"]
+    _write_queue_doc(root, "inflight", "dup-1", text="duplicated work")
+    assert agent_api.expire_pending(str(root), 60.0, time.time()) == []
+    assert (root / "inbox/old-1.json").exists()
+    assert (root / "inbox/dup-1.json").exists()
+    for identifier in ("old-1", "dup-1"):
+        path = root / "inbox" / f"{identifier}.json"
+        agent_api._set_aside_retired(
+            str(root), str(path), json.loads(path.read_text(encoding="utf-8")))
     assert not (root / "cancel/old-1.json").exists()
     assert (root / "cancel/dup-1.json").exists()
 

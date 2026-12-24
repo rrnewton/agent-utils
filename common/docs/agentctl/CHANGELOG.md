@@ -5,8 +5,8 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
-0.51.1 through 0.51.4 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.4 are one unlanded stack over 0.50.9, so nobody
+0.51.1 through 0.51.5 are breaking patches, which doesn't contradict that
+rule. 0.51.0 through 0.51.5 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
@@ -15,6 +15,142 @@ commit below it. Once 0.51 lands, a breaking change needs a new minor
 again.
 
 ## [Unreleased]
+
+## [0.51.5] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. A drain no
+  longer types a pending copy beside a processed record, a claim in
+  flight or a decisive filing: it settles the first shape and holds
+  just that item in the other two, with the result naming the hold
+  instead of claiming the queue delivered around it, where both pane
+  editions and the wrapper could type work that's already typed and
+  a two-inbox prompt could error after delivery. A same-id resend and
+  a receipt answer copies in one order in both editions, so Rust's
+  multiple-phase refusal and Python's first-phase answer are both
+  gone, a requeue on proven non-arrival heals a held pending copy
+  instead of refusing another phase, and expiry won't relabel an aged
+  duplicate expired. Recovery judges a claim's copies before it
+  rewrites anything, refuses an unreadable claim beside other copies,
+  and settles a claim a processed record answers rather than
+  quarantining it. A copy naming a different id than its file, copies
+  disagreeing on the identifier or on a `send_kind` both carry, and a
+  merged ordering item carrying a deadline, a supersede key or
+  raw-slash provenance all refuse by name now, while the latest
+  operator release wins with its own reason. The internal
+  `agent-queue` crate stays at 0.2.0, because that minor is still
+  unlanded in this same stack and already carries the breaking API;
+  the claim judgement grows it further without earning another bump,
+  and agent-teams needs no new patch for a constraint that didn't move.
+
+- The claim judges every copy before typing (owner 358 review). The
+  shape wasn't hand-made, whatever the old comments said: returning a
+  clean claim beside any filing, or an older requeue, left a pending
+  copy the proof scan never saw and the gate let through beside its
+  own failed copy, so the drain typed a teaching again and then typed
+  the work behind it. A pane drain now merges the whole set for
+  identity at the item's turn, before set-asides, the gate, pacing or
+  the attempt bound, and again on the reloaded item after readiness;
+  the wrapper judges duplicates in its scan and again under the lock,
+  batches included, and a batch candidate with any other copy or a
+  tombstone ends the batch. A processed record with no claim in flight
+  settles the set and counts delivered, a tombstone or a cancelled
+  copy retires it so the Rust cancel stays the escape beside a filing,
+  and a claim or a decisive filing holds just that item. Other work
+  may pass an ordinary hold, while a pending barrier beside its own
+  holding filing ranks as the filing, so the gate holds everything
+  behind it. The result names the first duplicate hold still pending
+  and dedupes its pending ids, since ordinary work passing a held
+  prompt mustn't let the drain read delivered. Decisive means any copy
+  in `failed/`, any barrier filing released or not, or an ordinary
+  dated archive that's unsafe — an attempt-bound error, a proven or
+  unproven verdict, or typing that may have reached the prompt without
+  a proven non-arrival. A safe ordinary archive alone doesn't bar a
+  fresh pending copy, which types without importing filing stamps
+  while delivery consolidates the archive away. Rust merges two
+  pending lanes into `inbox/` for an ordering item and `inbox.v2/`
+  otherwise, refusing a merged order carrying `not_after`, a supersede
+  key or raw-slash provenance; Python still won't drain `inbox.v2/`,
+  a copy landing there before the claim included. Expiry judges each
+  identifier once, so only a clear canonical copy faces the bound, and
+  a failed barrier a processed record answers settles at the start of
+  a pane drain and in the wrapper scan, released or not and target or
+  none, because a headless queue runs no proof scan.
+
+- A resend reads copies, with no multiple-phase limit in either
+  edition (owner 358 review). Rust's named limit understated itself,
+  since its lookup errored on any two ordinary phases with no paths or
+  remedy, while Python took whichever phase sorted first and could let
+  a pending copy outrank its filing. Both now merge the whole set for
+  identity and answer a claim in flight, a processed record, a
+  decisive filing, a cancelled copy and only then pending, draining
+  and `--queue-only` alike, although queue-only still drains and
+  rechecks nothing. Ordinary dated archives alone stay acknowledged
+  whatever their stamps say, because `failed ack` is tidying and a
+  fresh send under that id is the established flow; a pending copy
+  beside an unsafe archive answers failed, and one beside a safe
+  archive answers pending. Proof moves the whole set, and proven
+  non-arrival heals a held pending copy into the one prompt the
+  requeue writes, rather than leaving a pending copy the drain holds
+  and a filing no resend can move. A claim, a processed record or a
+  cancelled copy still refuses that requeue by name, paths included.
+  A receipt uses the same order with one difference: archives alone
+  still answer failed and acknowledged, a pending answer merges only
+  the pending copies, and a failed answer merges its filings first.
+  Agentctl's own internal work counts any filing, a safe archive
+  included, since an acknowledged teaching isn't absent. The queue
+  crate's single-phase lookup keeps its contract and still errors on
+  several ordinary phases, so callers answering duplicates read the
+  copies themselves; that's why agent-teams, whose queue work only
+  enqueues, cancels and asks that lookup, sees no behaviour change here.
+
+- Recovery judges before it rewrites (owner 358 review). Both
+  editions stripped the claim's tracking stamps and only then merged,
+  so \"nothing moved\" wasn't the whole story: an operator who removed
+  the wrong filing, as the error instructs, got a quarantine where the
+  claim could have gone back as stranded. A readable claim's whole set
+  now judges on its original bytes first, a torn or disagreeing set
+  refuses with the in-flight bytes identical, and an unreadable claim
+  beside other copies refuses by name while a lone torn claim keeps
+  its raw quarantine. A processed copy settles the claim against
+  itself before any cancel, return or quarantine, and that prompt
+  counts as neither recovered nor quarantined. A never-typed or
+  stranded Rust claim, and a wrapper input the transcript proves
+  unread, stay for recovery beside a decisive filing, a processed
+  record or a cancelled copy, since their own stamps don't answer what
+  the other copy may have typed; a safe archive doesn't bar the
+  return, and the wrapper judges the set before rewriting a received
+  input too. Python has no return of its own, so its recovery settles
+  a processed claim and otherwise files the judged set as it did.
+
+- Identity covers the copies a merge used to trust (owner 358
+  review). The reader refuses a document whose `id` names a different
+  prompt than its file, in the copies and filings-only readings alike,
+  while a missing `id` stays allowed and the file name wins. The
+  merge adds the identifier and `send_kind` to identity: two different
+  kinds refuse as raw values, unknown strings included, since
+  different producers aren't provably one prompt and decoding both to
+  unknown would hide that, while an absent or `null` kind loses to one
+  a copy carries. `typed_as` and the sender stay out, because a batch
+  legitimately changes what one typing carried and a sender stamp is
+  provenance beside the prompt. Two releases keep the latest finite
+  time with its own reason, a tie keeping the first copy so the
+  editions can't pick different words. Teaching that queues as its
+  own item remains the non-work `orientation` kind, and the auto-fresh
+  notice behind its barrier remains `brief`, since it tells the lane
+  to continue its previous task; a brief copy beside an orientation
+  copy therefore refuses rather than merging into whichever came
+  first. The queue crate's new public claim judgement
+  (`judge_pending_claim`, `PendingClaim`, `failed_filings_decisive`,
+  the recovery and processed-barrier helpers beside them) rides the
+  unlanded 0.2.0 above. The guide also stops saying either edition can
+  finish a switch, stops promising a handoff note on every restore or
+  shutdown row, and names Python's pending-pair fence for what it is:
+  it runs before the switch wording, so it gives no exact rerun,
+  inspected escape or note. The matrix, quickstart, skills, queue docs
+  and CLI help in both editions say the same, with the 0.51.4 entry
+  corrected where its settlement sentences weren't true of that commit.
 
 ## [0.51.4] - 2026-12-24
 
@@ -38,8 +174,12 @@ again.
   by name with nothing moved, where recovery, a resend, proof, a
   requeue, a delivery
   settlement or a failed receipt could move, outrun or quietly skip one
-  copy; a requeue beside a copy in another phase refuses too, a failed
-  settlement reaches the drain instead of being swallowed, and withdrawal
+  copy; a requeue beside a copy in another phase refuses too (0.51.5
+  heals a pending copy on proven non-arrival instead, and it also
+  closes the claim this commit hadn't judged, makes a resend read
+  copies in both editions, and judges recovery before any rewrite,
+  since "nothing moved" here still allowed a rewritten claim), a
+  failed settlement reaches the drain instead of being swallowed, and withdrawal
   takes every pending copy rather than one lane. A cancel reason keeps at
   most 2,400 bytes and truncates with a marker, where an operator's note
   travelled onto a filing uncapped. Receipt deadlines and advice change
@@ -102,7 +242,9 @@ again.
   layers read every copy of an identifier, dated archives included, and
   merge them into the record that can only get more careful: typing
   stamps and possibly-submitted flags join, attempt counts take their
-  maximum, an operator's release stands, and the reach verdict keeps the
+  maximum, an operator's release stands (the first copy's here;
+  0.51.5 keeps the latest with its reason, and adds the identifier
+  and `send_kind` to identity), and the reach verdict keeps the
   answer that bars the most, so a claim's paste stamp outranks a filing's
   proven non-arrival. Copies that disagree on the text, the original
   text, the delivery order or raw-slash provenance aren't one prompt, so
@@ -128,8 +270,12 @@ again.
   stamps decide beside a blocked `failed/` copy, and proof and requeue
   then move the whole set. A processed record beside a holding archive
   needs no transcript look: the scan, a delivered resend and agentctl's
-  own internal work all settle the stale copies, which is also what keeps
-  a pending duplicate from typing the prompt again. The proof scan judges
+  own internal work all settle the stale copies. That didn't keep a
+  pending duplicate from typing the prompt again, though, whatever
+  this entry first said: the scan saw filings rather than claims, a
+  clean claim beside a filing returned to pending, and Rust's resend
+  refused any two ordinary phases while Python's took the first.
+  0.51.5 judges the claim, the resend and recovery whole. The proof scan judges
   every copy before it rewrites anything, where the old scan rewrote an
   archive as queued, dropped its possibly-submitted flag and swallowed
   the transition's failure, so no later scan would even try it. A lone

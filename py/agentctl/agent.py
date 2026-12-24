@@ -199,6 +199,15 @@ class _ArtifactTooLarge(AgentDeliveryError):
     """A configured serialized-artifact limit would be exceeded."""
 
 
+class _CopyIdMismatch(AgentDeliveryError):
+    """A queue copy names a different message id than its file name.
+
+    Kept apart from a torn copy, because a lone torn archive stays
+    forensic while a copy that isn't the prompt its name claims
+    refuses by name wherever copies are read.
+    """
+
+
 _MESSAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
 
 #: What kind of prompt a producer queued, stamped at enqueue as
@@ -389,7 +398,7 @@ class _StandingItem:
     id: str
     path: str
     document: dict[str, object]
-    phase: str  # "pending", "inflight" or "failed" (barriers only)
+    phase: str  # "pending", "inflight", "delivered", "failed" or "cancelled"
 
 
 def _queue_order_key(path: str, document: dict[str, object] | None) -> tuple[bool, float, str, int]:
@@ -740,7 +749,16 @@ def _delivery_order_gate(
     else:
         standing.append(_StandingItem(
             identifier, os.path.join(root, "inbox", f"{identifier}.json"), document, "pending"))
-    standing.extend(_holding_failed_barriers(root, max_artifact_bytes))
+    holding = _holding_failed_barriers(root, max_artifact_bytes)
+    # A pending barrier beside its own holding failed barrier ranks as
+    # the filing, never as a head that may type: an older requeue or a
+    # recovery that returned a claim can leave both copies standing,
+    # and only the claim check's hold (or a resend's recheck) may
+    # settle that pair.
+    held_ids = {item.id for item in holding}
+    standing = [item for item in standing
+                if not (item.phase == "pending" and item.id in held_ids)]
+    standing.extend(holding)
 
     def hold(item: _StandingItem) -> _OrderGate:
         order, _problem = _parsed_delivery_order(item.document, item.id)
@@ -757,8 +775,8 @@ def _delivery_order_gate(
         return hold(inflight[0])
     heads = _barriers_in_order(standing, ("pending", "failed"))
     if heads:
-        # The phase counts beside the id: a hand-made duplicate could put
-        # the same id pending and failed, and only the pending head may type.
+        # The phase counts beside the id: a duplicate pending copy of a
+        # holding filing was dropped above, so only a pending head may type.
         if heads[0].id != identifier or heads[0].phase != "pending":
             return hold(heads[0])
         _order, problem = _parsed_delivery_order(document, identifier)
@@ -2654,24 +2672,26 @@ def _internal_item_standing(
     journal standing with a clear error beats a held queue with no record
     of why the revive didn't finish.
     """
-    found = _phase_paths(root, item.id)
-    if len(found) > 1:
-        raise AgentDeliveryError(f"message id {item.id!r} exists in multiple queue phases")
-    if not found:
-        try:
-            copies = _failed_filings_for(root, item.id, max_artifact_bytes)
-        except AgentDeliveryError:
-            if sum(os.path.lexists(os.path.join(directory, f"{item.id}.json"))
-                   for directory in _failed_directories(root)) > 1:
-                raise
+    paths = _queue_copy_paths(root, item.id)
+    if not paths:
+        return False
+    try:
+        copies = _queue_copies_for(root, item.id, max_artifact_bytes)
+    except _CopyIdMismatch:
+        raise
+    except AgentDeliveryError:
+        # A lone torn archive stays forensic; a duplicate refuses.
+        if len(paths) == 1 and _is_archive_copy(paths[0][1]):
             return False
-        if not copies:
-            return False
-        state, document = "failed", _merge_queue_copies(item.id, copies)
-        path = copies[0].path
-    else:
-        state, path = found[0]
-        document = _load(path, max_artifact_bytes=max_artifact_bytes)
+        raise
+    # Every copy counts here, any archive included, and the set
+    # merges for identity before its state is chosen: a processed
+    # copy beside a filing is standing (the caller settles the pair),
+    # where counting phases used to refuse the rerun outright.
+    _merge_queue_copies(item.id, copies)
+    found = _copies_state(item.id, copies, any_filing=True)
+    assert found is not None
+    state, document, path = found
     if document.get("id") != item.id:
         raise AgentDeliveryError(f"queue artifact {path} contains a different message id")
     if ((state == "cancelled" and document.get("cancel_reason") == "cancelled")
@@ -3839,6 +3859,46 @@ def _failed_metadata(
     )
 
 
+def _queue_copy_paths(root: str, message_id: str) -> list[tuple[str, str]]:
+    """``(phase, path)`` for every copy of ``message_id``, in copies order."""
+    filename = f"{message_id}.json"
+    lanes = [
+        ("pending", os.path.join(root, "inbox")),
+        ("pending", os.path.join(root, "inbox.v2")),
+        ("inflight", os.path.join(root, "inflight")),
+        ("delivered", os.path.join(root, "processed")),
+        ("failed", os.path.join(root, "failed")),
+        ("cancelled", os.path.join(root, "cancelled")),
+    ]
+    lanes += [("failed", directory) for directory in _failed_directories(root)[1:]]
+    return [(phase, os.path.join(directory, filename)) for phase, directory in lanes
+            if os.path.lexists(os.path.join(directory, filename))]
+
+
+def _load_queue_copy(
+    path: str, message_id: str, max_artifact_bytes: int | None = None,
+) -> dict[str, object]:
+    """One copy's document, refused when it isn't the prompt its name claims.
+
+    A missing ``id`` stays allowed, because the file name is what a
+    claim moves and a dependency names; a present one that disagrees
+    means the copy belongs to another prompt, so no settlement may
+    move, merge or delete it under this name.
+    """
+    document = _load(path, max_artifact_bytes=max_artifact_bytes)
+    found = document.get("id")
+    if found is not None and found != message_id:
+        raise _CopyIdMismatch(
+            f'queue artifact {path} contains a different message id "{found}" than '
+            f'its file name "{message_id}"; nothing was moved, so inspect the copy '
+            "and remove or rename the one that isn't this prompt")
+    return document
+
+
+def _is_archive_copy(path: str) -> bool:
+    return os.path.basename(os.path.dirname(path)).startswith("failed-archive-")
+
+
 def _queue_copies_for(
     root: str, message_id: str, max_artifact_bytes: int | None = None,
 ) -> list[_StandingItem]:
@@ -3852,24 +3912,9 @@ def _queue_copies_for(
     error rather than an absence, because a settlement that can't
     read a duplicate mustn't delete or outrun it.
     """
-    filename = f"{message_id}.json"
-    lanes = [
-        ("pending", os.path.join(root, "inbox")),
-        ("pending", os.path.join(root, "inbox.v2")),
-        ("inflight", os.path.join(root, "inflight")),
-        ("delivered", os.path.join(root, "processed")),
-        ("failed", os.path.join(root, "failed")),
-        ("cancelled", os.path.join(root, "cancelled")),
-    ]
-    lanes += [("failed", directory) for directory in _failed_directories(root)[1:]]
-    copies = []
-    for phase, directory in lanes:
-        path = os.path.join(directory, filename)
-        if os.path.lexists(path):
-            copies.append(_StandingItem(
-                message_id, path,
-                _load(path, max_artifact_bytes=max_artifact_bytes), phase))
-    return copies
+    return [_StandingItem(message_id, path,
+                          _load_queue_copy(path, message_id, max_artifact_bytes), phase)
+            for phase, path in _queue_copy_paths(root, message_id)]
 
 
 def _failed_filings_for(
@@ -3886,7 +3931,7 @@ def _failed_filings_for(
         if os.path.lexists(path):
             copies.append(_StandingItem(
                 message_id, path,
-                _load(path, max_artifact_bytes=max_artifact_bytes), "failed"))
+                _load_queue_copy(path, message_id, max_artifact_bytes), "failed"))
     return copies
 
 
@@ -3902,17 +3947,33 @@ def _merge_queue_copies(message_id: str, copies: list[_StandingItem]) -> dict[st
     """
     if not copies:
         raise AgentDeliveryError(f"message {message_id} has no queue copy to settle")
-    for field in ("text", "raw_text", DELIVERY_ORDER, "raw_slash"):
-        seen = [copy.document[field] for copy in copies if field in copy.document]
+    # ``typed_as`` isn't identity, because batch composition
+    # legitimately changes the text one typing carried, and neither
+    # is the sender, which is provenance rather than the prompt.
+    # ``send_kind`` is identity, because copies two producers stamped
+    # differently aren't provably one prompt. It's compared exactly
+    # as written, so a kind this build doesn't know still has to
+    # match itself, while an absent or null kind is a copy that
+    # predates the stamp and loses to one that carries it.
+    kind: object = None
+    for field in ("id", "text", "raw_text", DELIVERY_ORDER, "raw_slash", "send_kind"):
+        seen = [copy.document[field] for copy in copies if field in copy.document
+                and not (field == "send_kind" and copy.document[field] is None)]
         if any(value != seen[0] for value in seen[1:]):
             raise AgentDeliveryError(
                 f"message {message_id} has duplicate queue copies that disagree on "
                 f"{field} ({', '.join(copy.path for copy in copies)}); nothing was "
                 "moved, so inspect the copies and remove the one that isn't this prompt")
+        if field == "send_kind" and seen:
+            kind = seen[0]
     merged = dict(copies[0].document)
     for copy in copies[1:]:
         for field, value in copy.document.items():
             merged.setdefault(field, value)
+    if kind is not None:
+        merged["send_kind"] = kind
+    else:
+        merged.pop("send_kind", None)
     for field in ("possibly_submitted", "typing_began", "probable_misroute",
                   "recipient_changed"):
         if any(copy.document.get(field) is True for copy in copies):
@@ -3935,9 +3996,12 @@ def _merge_queue_copies(message_id: str, copies: list[_StandingItem]) -> dict[st
               and cast(int, copy.document["not_after"]) >= 0]
     if bounds:
         merged["not_after"] = min(cast(list[int], bounds))
-    released = next((copy for copy in copies if isinstance(
-        copy.document.get(DELIVERY_ORDER_RELEASED_AT), (int, float))
-        and not isinstance(copy.document.get(DELIVERY_ORDER_RELEASED_AT), bool)), None)
+    # The latest release wins, with its own reason; a tie keeps the
+    # first copy in copies order. Only a finite numeric stamp counts.
+    releases = [(seconds, -at, copy) for at, copy in enumerate(copies)
+                if (seconds := _finite_seconds(
+                    copy.document.get(DELIVERY_ORDER_RELEASED_AT))) is not None]
+    released = max(releases, key=lambda entry: (entry[0], entry[1]))[2] if releases else None
     if released is not None:
         merged[DELIVERY_ORDER_RELEASED_AT] = released.document[DELIVERY_ORDER_RELEASED_AT]
         if DELIVERY_ORDER_RELEASE_REASON in released.document:
@@ -3983,6 +4047,87 @@ def _merge_queue_copies(message_id: str, copies: list[_StandingItem]) -> dict[st
     return merged
 
 
+#: The stamps typing evidence reads, beside ``typing_began`` itself,
+#: as the queue crate lists them.
+_TYPING_EVIDENCE_KEYS = (
+    "paste_started_at", "paste_written_at", "key_sent_at", "prompt_written_at",
+    "stranded_at", "second_enter_at", "typed_as", "paste_label",
+)
+
+
+def _typing_may_have_reached(document: dict[str, object]) -> bool:
+    """Whether typing may already have reached ``document``, as in Rust.
+
+    Its typing-evidence stamps, or the ``possibly_submitted`` flag
+    alone: a copy can carry the flag with no stamp beside it, and it
+    is no more typeable for lacking the stamps.
+    """
+    return (document.get("typing_began") is True
+            or any(key in document for key in _TYPING_EVIDENCE_KEYS)
+            or document.get("possibly_submitted") is True)
+
+
+def _decisive_filing(message_id: str, filings: list[_StandingItem]) -> bool:
+    """Whether these filings bar a fresh pending copy from typing.
+
+    Any copy in ``failed/`` itself does, and so does any barrier
+    filing however safe it looks, because a drain mustn't invent the
+    requeue only a same-id resend's proven non-arrival may make. A
+    safe ordinary archive alone — proven not to have arrived, with
+    no attempt-bound error — doesn't: the acknowledgement already
+    settled it, and delivery consolidation removes it when the
+    pending copy types. A possibly-submitted or typed ordinary
+    archive still holds, since typing the duplicate could duplicate
+    work the archive can't prove never landed.
+    """
+    if not filings:
+        return False
+    if any(not _is_archive_copy(copy.path) for copy in filings):
+        return True
+    if any(_barrier_rank(copy.document, message_id) is not None for copy in filings):
+        return True
+    merged = _merge_queue_copies(message_id, filings)
+    error = merged.get("delivery_error")
+    if isinstance(error, str) and error.startswith("out_of_attempts:"):
+        return True
+    verdict = reached_target_of(merged)
+    return (verdict in (REACHED_PROVEN, REACHED_UNPROVEN)
+            or (_typing_may_have_reached(merged) and verdict != REACHED_PROVEN_NOT))
+
+
+def _copies_state(
+    message_id: str, copies: list[_StandingItem], *, any_filing: bool = False,
+    archives_alone_failed: bool = False,
+) -> tuple[str, dict[str, object], str] | None:
+    """The one state a judged set of copies answers as, in both editions.
+
+    In flight first, since a drain may be typing it now, then the
+    processed record, then a decisive filing, a cancelled copy, and
+    only then pending. Internal work counts any filing, archives
+    included, as it always has, and a receipt answers archives alone
+    as the acknowledged failure they are. The caller merges the
+    whole set for identity first; a set of non-decisive archives with
+    nothing beside them answers ``None`` here.
+    """
+    filings = [copy for copy in copies if copy.phase == "failed"]
+    for phase in ("inflight", "delivered"):
+        copy = next((item for item in copies if item.phase == phase), None)
+        if copy is not None:
+            return phase, copy.document, copy.path
+    if filings and (any_filing or _decisive_filing(message_id, filings)
+                    or (archives_alone_failed and len(filings) == len(copies))):
+        others = [copy for copy in copies if copy.phase != "failed"]
+        return ("failed", _merge_queue_copies(message_id, [*filings, *others]),
+                filings[0].path)
+    cancelled = next((copy for copy in copies if copy.phase == "cancelled"), None)
+    if cancelled is not None:
+        return "cancelled", cancelled.document, cancelled.path
+    pending = [copy for copy in copies if copy.phase == "pending"]
+    if pending:
+        return "pending", _merge_queue_copies(message_id, pending), pending[0].path
+    return None
+
+
 def _remove_queue_copy(path: str) -> None:
     """Remove one copy and its sidecar; a copy already gone is done."""
     changed = False
@@ -4017,7 +4162,7 @@ def _transition_into_failed(
         _transition(path, destination, max_artifact_bytes=max_artifact_bytes)
         return destination
     source = _StandingItem(
-        message_id, path, _load(path, max_artifact_bytes=max_artifact_bytes), "failed")
+        message_id, path, _load_queue_copy(path, message_id, max_artifact_bytes), "failed")
     copies = [*filings, source] if filings[0].path == destination else [source, *filings]
     merged = _merge_queue_copies(message_id, copies)
     if os.path.isfile(destination):
@@ -4064,7 +4209,7 @@ def _transition_into_processed(
     source = next((copy for copy in copies if copy.path == path), None)
     if source is None:
         source = _StandingItem(
-            message_id, path, _load(path, max_artifact_bytes=max_artifact_bytes),
+            message_id, path, _load_queue_copy(path, message_id, max_artifact_bytes),
             "delivered")
     inflight = next((copy for copy in copies
                      if copy.phase == "inflight" and copy.path != path), None)
@@ -4105,10 +4250,158 @@ def _settle_processed_copies(
     stale = len(copies) > 1 or os.path.isfile(
         os.path.join(root, "cancel", f"{message_id}.json"))
     if stale:
+        _merge_queue_copies(message_id, copies)
         _record_delivery_order_holds(root, max_artifact_bytes)
         _transition_into_processed(
             root, processed.path, max_artifact_bytes=max_artifact_bytes)
     return stale
+
+
+@dataclass(frozen=True)
+class _PendingJudgment:
+    """What every copy of a pending prompt, judged whole, allows.
+
+    ``settled`` typed nothing because a processed record took the
+    set, ``retired`` leaves the caller to set its pending copy aside,
+    ``held`` holds this item alone (other work may pass an ordinary
+    hold, while the barrier gate still holds behind it), and
+    ``clear`` carries the one pending copy that may proceed.
+    """
+
+    kind: str  # "settled", "retired", "held" or "clear"
+    detail: str = ""
+    path: str = ""
+    document: dict[str, object] | None = None
+
+
+def _judge_pending_copies(
+    root: str, message_id: str, max_artifact_bytes: int | None = None, *,
+    canonicalize: bool = False,
+) -> _PendingJudgment:
+    """Judge a pending prompt against every copy, delivery lock held.
+
+    The whole set merges for identity first, so a torn, disagreeing
+    or id-mismatched duplicate errors by name with nothing written
+    or moved. A processed record with no claim in flight then
+    settles the set (held work takes its stamps first), retirement
+    stays the escape beside a filing, and a claim or a decisive
+    filing holds this item rather than erroring the drain, because
+    typing its pending copy could type work that's already typed or
+    being typed. A clear set merges only its pending copies: a safe
+    archive's filing stamps must never ride into the copy that types.
+
+    A claim won't type a set with an ``inbox.v2/`` copy in it, which
+    is the race the drain's initial lane check can't see. Expiry
+    canonicalizes two pending lanes instead, as Rust does, since
+    setting one copy aside while the other stayed pending would
+    lose the bound entirely.
+    """
+    copies = _queue_copies_for(root, message_id, max_artifact_bytes)
+    _merge_queue_copies(message_id, copies)
+    pending = [copy for copy in copies if copy.phase == "pending"]
+    if not pending:
+        raise AgentDeliveryError(f"message {message_id} has no pending queue copy")
+    inflight = next((copy for copy in copies if copy.phase == "inflight"), None)
+    if any(copy.phase == "delivered" for copy in copies) and inflight is None:
+        _settle_processed_copies(root, message_id, max_artifact_bytes)
+        return _PendingJudgment("settled")
+    if (os.path.lexists(os.path.join(root, "cancel", f"{message_id}.json"))
+            or any(copy.phase == "cancelled" for copy in copies)):
+        return _PendingJudgment("retired", path=pending[0].path,
+                                document=pending[0].document)
+    if inflight is not None:
+        return _PendingJudgment("held", (
+            f"held by duplicate queue copies: {message_id} also stands in flight "
+            f"({inflight.path}), so this drain won't type its pending copy; wait "
+            "for that claim to settle, then drain again"))
+    filings = [copy for copy in copies if copy.phase == "failed"]
+    if _decisive_filing(message_id, filings):
+        return _PendingJudgment("held", (
+            f"held by duplicate queue copies: {message_id} also stands filed "
+            f"failed ({', '.join(copy.path for copy in filings)}), so this drain "
+            "won't type its pending copy; resend under the same id to recheck "
+            "arrival, or cancel it with the Rust edition's cancel verb"))
+    if len(pending) == 1:
+        return _PendingJudgment("clear", path=pending[0].path,
+                                document=pending[0].document)
+    if not canonicalize:
+        # Two pending lanes in this edition means inbox/ and
+        # inbox.v2/, and only the Rust edition honours the second.
+        _refuse_queue_lanes(root)
+        raise AgentDeliveryError(
+            f"queue {root} holds {message_id} in inbox.v2/: only the Rust "
+            "edition of agentctl honours it")
+    document = _merge_queue_copies(message_id, pending)
+    if DELIVERY_ORDER in document:
+        for field in ("not_after", "supersede_key", "raw_slash"):
+            if document.get(field) is not None:
+                raise AgentDeliveryError(
+                    f"message {message_id} has pending queue copies that merge into "
+                    f"a delivery_order item carrying {field} "
+                    f"({', '.join(copy.path for copy in pending)}); nothing was "
+                    "moved, so inspect the copies and remove the one that isn't "
+                    "this prompt")
+    lane = ("inbox" if DELIVERY_ORDER in document
+            else "inbox.v2" if any(
+                os.path.basename(os.path.dirname(copy.path)) == "inbox.v2"
+                for copy in pending)
+            else "inbox")
+    destination = os.path.join(root, lane, f"{message_id}.json")
+    document["delivery_state"] = "pending"
+    os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
+    _atomic_json(destination, document, max_artifact_bytes=max_artifact_bytes)
+    for copy in pending:
+        if copy.path != destination:
+            _remove_queue_copy(copy.path)
+    return _PendingJudgment("clear", path=destination, document=document)
+
+
+def _has_duplicate_copies(root: str, message_id: str) -> bool:
+    """Whether anything beside one pending copy needs judging."""
+    return (len(_queue_copy_paths(root, message_id)) > 1
+            or os.path.lexists(os.path.join(root, "cancel", f"{message_id}.json")))
+
+
+def _settle_processed_failed_barriers(
+    root: str, max_artifact_bytes: int | None = None,
+) -> list[str]:
+    """Settle failed barriers a processed record already answers.
+
+    The proof scan only sees holding barriers, and only when the
+    target resolves, so a released archive beside a processed
+    record (or any such barrier while the pane can't be read) used
+    to wait for a cancel. This scan runs at the start of a drain
+    instead and needs no target at all. A filing no reader can parse
+    ranks as no barrier, as the gate has it; once a readable barrier
+    names the id, every copy is judged whole before anything moves.
+    """
+    settled: list[str] = []
+    identifiers: list[str] = []
+    for directory in _failed_directories(root):
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for name in names:
+            if (name.endswith(".json") and _MESSAGE_ID.fullmatch(name[:-5]) is not None
+                    and name[:-5] not in identifiers):
+                try:
+                    document = _load(os.path.join(directory, name),
+                                     max_artifact_bytes=max_artifact_bytes)
+                except (AgentDeliveryError, OSError):
+                    continue
+                if _barrier_rank(document, name[:-5]) is not None:
+                    identifiers.append(name[:-5])
+    for identifier in identifiers:
+        filename = f"{identifier}.json"
+        if (not os.path.lexists(os.path.join(root, "processed", filename))
+                or os.path.lexists(os.path.join(root, "inflight", filename))):
+            continue
+        copies = _queue_copies_for(root, identifier, max_artifact_bytes)
+        _merge_queue_copies(identifier, copies)
+        if _settle_processed_copies(root, identifier, max_artifact_bytes):
+            settled.append(identifier)
+    return settled
 
 
 def _quarantine_raw(
@@ -4641,6 +4934,35 @@ def _recover_inflight(inflight: str, failed: str, *, max_artifact_bytes: int | N
             document = _load(source, max_artifact_bytes=max_artifact_bytes)
         except AgentDeliveryError:
             document = None
+        root = os.path.dirname(inflight)
+        if document is None:
+            # A lone torn claim keeps its raw quarantine, since its
+            # bytes are the record. Beside another copy those bytes
+            # can't be judged against it, and filing them over the
+            # set would lose whichever prompt wasn't this one.
+            others = [path for _phase, path in _queue_copy_paths(root, name[:-5])
+                      if path != source]
+            if others:
+                raise AgentDeliveryError(
+                    f"message {name[:-5]} has an unreadable in-flight copy at "
+                    f"{source} beside other queue copies ({', '.join(others)}); "
+                    "nothing was moved, so inspect the copies and remove the "
+                    "one that isn't this prompt")
+        else:
+            # Every copy, on the claim's original bytes, before any
+            # rewrite: stripping the tracking stamps first meant a
+            # refusal left an operator who removed the wrong filing
+            # with a quarantine where the claim could have settled.
+            copies = _queue_copies_for(root, name[:-5], max_artifact_bytes)
+            _merge_queue_copies(name[:-5], copies)
+            if any(copy.phase == "delivered" for copy in copies):
+                # The processed record is the answer, so the claim
+                # settles against it rather than filing beside it,
+                # and it wasn't recovered or quarantined at all.
+                _transition_into_processed(
+                    root, source, max_artifact_bytes=max_artifact_bytes)
+                _remove_claim_lock(inflight, name)
+                continue
         if document is not None:
             verdict, evidence = _recovered_reach(document)
             _record_reach(
@@ -4715,28 +5037,32 @@ def existing_id(
             "message id must be 1-255 ASCII letters, digits, dots, underscores, or hyphens "
             "and must start with a letter or digit"
         )
-    found = _phase_paths(root, message_id)
-    if not found:
+    paths = _queue_copy_paths(root, message_id)
+    if not paths:
+        return None
+    try:
+        copies = _queue_copies_for(root, message_id, max_artifact_bytes)
+    except _CopyIdMismatch:
+        raise
+    except AgentDeliveryError:
+        # A lone torn archive stays forensic; a duplicate refuses.
+        if len(paths) == 1 and _is_archive_copy(paths[0][1]):
+            return None
+        raise
+    if all(_is_archive_copy(copy.path) for copy in copies):
         # An acknowledged barrier still holds its queue, so a same-id
         # resend answers that filing rather than queue a second
-        # teaching. Ordinary archives stay acknowledged, and several
-        # barrier archives answer as the one filing they are.
-        try:
-            copies = _failed_filings_for(root, message_id, max_artifact_bytes)
-        except AgentDeliveryError:
-            # A lone torn archive stays forensic; a duplicate refuses.
-            if sum(os.path.lexists(os.path.join(directory, f"{message_id}.json"))
-                   for directory in _failed_directories(root)) > 1:
-                raise
-            return None
+        # teaching. Ordinary archives alone stay acknowledged,
+        # whatever stamps they carry, and several barrier archives
+        # answer as the one filing they are.
         if any(_barrier_rank(copy.document, message_id) is not None for copy in copies):
             return "failed", _merge_queue_copies(message_id, copies), copies[0].path
         return None
-    state, path = found[0]
-    if state == "failed":
-        copies = _failed_filings_for(root, message_id, max_artifact_bytes)
-        return "failed", _merge_queue_copies(message_id, copies), copies[0].path
-    return state, _load(path, max_artifact_bytes=max_artifact_bytes), path
+    # Every copy decides together, in the shared precedence: taking
+    # the first phase let a pending copy outrank the filing beside it,
+    # so the resend drained work the filing said may already be typed.
+    _merge_queue_copies(message_id, copies)
+    return _copies_state(message_id, copies)
 
 
 def id_still_queued(root: str, message_id: str) -> bool:
@@ -4899,17 +5225,7 @@ def _receipt_document(
     prompt needs beside it. The classification stays out of the JSON:
     the managed receipt spends it on its journal sentence and drops it,
     rather than re-reading a queue that may have moved."""
-    found = _phase_paths(root, message_id)
-    acknowledged = False
-    if not found and os.path.isdir(root):
-        for name in sorted(os.listdir(root)):
-            if name.startswith("failed-archive-"):
-                path = os.path.join(root, name, f"{message_id}.json")
-                if os.path.isfile(path):
-                    found = [("failed", path)]
-                    acknowledged = True
-                    break
-    if not found:
+    if not _queue_copy_paths(root, message_id):
         return (
             {
                 "message_id": message_id, "state": "unknown",
@@ -4917,12 +5233,20 @@ def _receipt_document(
             },
             RECEIPT_UNKNOWN, None,
         )
-    state, path = found[0]
-    # A failed answer merges every filing copy, as the recheck does.
-    document = (_merge_queue_copies(
-        message_id, _failed_filings_for(root, message_id, max_artifact_bytes))
-        if state == "failed"
-        else _load(path, max_artifact_bytes=max_artifact_bytes))
+    # The resend's precedence, over every copy judged whole, except
+    # that archives alone are the acknowledged failure a receipt
+    # exists to name. The decisive-filing rule does the rest: a safe
+    # archive beside pending work reads pending, because the next
+    # drain types it, while an unsafe one reads failed, because no
+    # drain will. The record is the state's canonical copy, and a
+    # failed or pending answer merges its copies as the recheck does.
+    copies = _queue_copies_for(root, message_id, max_artifact_bytes)
+    _merge_queue_copies(message_id, copies)
+    found = _copies_state(message_id, copies, archives_alone_failed=True)
+    assert found is not None
+    state, document, path = found
+    acknowledged = (state == "failed" and not any(
+        copy.phase == "failed" and not _is_archive_copy(copy.path) for copy in copies))
     receipt: dict[str, object] = {
         "message_id": message_id,
         "sender": _sender_of(document),
@@ -5089,24 +5413,31 @@ def requeue_failed_id(
     holds the queue's delivery lock (the send paths serialize explicit ids).
     """
     # The caller names the filing it rechecked, archive included,
-    # and every filing copy settles with it. A copy in another phase
-    # refuses by name instead, because each one contradicts the
-    # proven non-arrival in its own way.
+    # and every filing copy settles with it. Proven non-arrival is
+    # also what heals a pending duplicate a drain had to hold beside
+    # the filing, so those copies merge in rather than refusing the
+    # one remedy the hold named. A claim, a processed record or a
+    # cancelled copy still refuses by name, because each contradicts
+    # the proven non-arrival in its own way.
     _record_delivery_order_holds(root, max_artifact_bytes)
     copies = _queue_copies_for(root, message_id, max_artifact_bytes)
+    _merge_queue_copies(message_id, copies)
     filings = [copy for copy in copies if copy.phase == "failed"]
-    other = [copy for copy in copies if copy.phase != "failed"]
+    pending = [copy for copy in copies if copy.phase == "pending"]
+    other = [copy for copy in copies if copy.phase not in ("failed", "pending")]
     if other:
         raise AgentDeliveryError(
             f"message {message_id} also stands outside its failed filings "
             f"({', '.join(copy.path for copy in other)}), so it will not be "
-            "requeued until those copies are settled; nothing was moved")
+            "requeued until those copies are settled; nothing was moved, so "
+            "inspect the copies and remove the stale one before resending "
+            "under the same id")
     if not any(copy.path == filing for copy in filings):
         raise AgentDeliveryError(
             f"message {message_id} has no failed filing at {filing}, so nothing "
             "was requeued")
     failed_path = filings[0].path
-    document = _merge_queue_copies(message_id, filings)
+    document = _merge_queue_copies(message_id, [*filings, *pending])
     if "raw_slash" in document:
         # #2838, defence in depth beside arrival_recheck: stripping a typed
         # filing's stamps here would hand a later Rust drain a command to
@@ -5154,7 +5485,7 @@ def requeue_failed_id(
     _atomic_json(failed_path, document, max_artifact_bytes=max_artifact_bytes)
     # The cleaned record is durable on the canonical copy before the
     # duplicates go, so a crash here leaves a set a rerun can finish.
-    for copy in filings[1:]:
+    for copy in [*filings[1:], *pending]:
         _remove_queue_copy(copy.path)
     _transition(failed_path, destination, max_artifact_bytes=max_artifact_bytes)
     try:
@@ -5281,6 +5612,8 @@ def reclassify_unproven(
     for identifier in identifiers:
         try:
             copies = _queue_copies_for(root, identifier, max_artifact_bytes)
+        except _CopyIdMismatch:
+            raise
         except AgentDeliveryError:
             # A lone torn filing stays filed. An unreadable duplicate
             # beside a readable one refuses by name instead, because
@@ -5556,76 +5889,111 @@ def expire_pending(
 
     The caller holds the queue's delivery lock. Returns the identifiers set aside.
     """
+    return _expire_pending(
+        root, bound_seconds, now_seconds, max_artifact_bytes=max_artifact_bytes)[0]
+
+
+def _expire_pending(
+    root: str, bound_seconds: float, now_seconds: float, *,
+    max_artifact_bytes: int | None = None,
+) -> tuple[list[str], list[str]]:
+    """``expire_pending``, with the duplicates a processed record settled.
+
+    An aged pending copy of work that's already typed or filed must
+    never be relabelled expired, so each identifier is judged whole
+    once: a processed record settles it for the drain to count
+    delivered, a hold, a retirement or an error skips it for the
+    claim to name, and only a clear canonical copy faces the bound.
+    """
     _record_delivery_order_holds(root, max_artifact_bytes)
     expired: list[str] = []
+    settled_ids: list[str] = []
     settled: float | None = None
     settled_read = False
     cancelled = os.path.join(root, "cancelled")
+    identifiers: list[str] = []
     for lane in ("inbox", "inbox.v2"):
         lane_path = os.path.join(root, lane)
         if not os.path.isdir(lane_path):
             continue
         for name in sorted(entry for entry in os.listdir(lane_path) if entry.endswith(".json")):
-            path = os.path.join(lane_path, name)
+            if name[:-5] not in identifiers:
+                identifiers.append(name[:-5])
+    for identifier in identifiers:
+        name = f"{identifier}.json"
+        if _has_duplicate_copies(root, identifier):
+            try:
+                judgment = _judge_pending_copies(
+                    root, identifier, max_artifact_bytes, canonicalize=True)
+            except AgentDeliveryError:
+                continue
+            if judgment.kind == "settled":
+                settled_ids.append(identifier)
+                continue
+            if judgment.kind != "clear" or judgment.document is None:
+                continue
+            path, document = judgment.path, judgment.document
+        else:
+            path = next(path for _phase, path in _queue_copy_paths(root, identifier))
             try:
                 document = _load(path, max_artifact_bytes=max_artifact_bytes)
             except AgentDeliveryError:
                 continue
-            if _ever_typed(document):
+        if _ever_typed(document):
+            continue
+        detail: str | None = None
+        not_after = document.get("not_after")
+        if isinstance(not_after, (int, float)) and not isinstance(not_after, bool):
+            if float(not_after) <= now_seconds * 1000.0:
+                detail = "expired: not_after passed; never typed"
+        queued_at = document.get("queued_at")
+        # The pending bound never ends an ordering item, or work a
+        # barrier holds or has held: a paused or long-blocked lane
+        # would otherwise lose its teaching after the bound and then
+        # drain its queue untaught, and a failed barrier can hold
+        # carried work for as long as an operator takes to answer it.
+        # The held stamp survives the barrier, so cancelling it can't
+        # expire the work it was meant to release. An item's own
+        # not_after above still ends it, because that deadline was its
+        # writer's explicit word.
+        if (detail is None and DELIVERY_ORDER not in document
+                and not _delivery_order_held(document)
+                and _delivery_order_gate(
+                    root, name[:-5], document, max_artifact_bytes).kind != "held"
+                and isinstance(queued_at, (int, float))
+                and not isinstance(queued_at, bool)):
+            waited = now_seconds - float(queued_at)
+            if waited >= bound_seconds:
+                detail = (
+                    f"pending_expiry: queued {waited:.0f} s before, past the registry's "
+                    f"pending_expiry_seconds of {bound_seconds:.0f}; never typed"
+                )
+        if detail is None:
+            continue
+        if detail.startswith("pending_expiry:"):
+            # A barrier that settled under a build that wrote no held
+            # stamp still held this work, and its artifact says when.
+            if not settled_read:
+                settled = _latest_settled_barrier(root, max_artifact_bytes)
+                settled_read = True
+            if _settled_barrier_held(document, settled):
+                document[DELIVERY_ORDER_HELD_AT] = now_seconds
+                _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
                 continue
-            detail: str | None = None
-            not_after = document.get("not_after")
-            if isinstance(not_after, (int, float)) and not isinstance(not_after, bool):
-                if float(not_after) <= now_seconds * 1000.0:
-                    detail = "expired: not_after passed; never typed"
-            queued_at = document.get("queued_at")
-            # The pending bound never ends an ordering item, or work a
-            # barrier holds or has held: a paused or long-blocked lane
-            # would otherwise lose its teaching after the bound and then
-            # drain its queue untaught, and a failed barrier can hold
-            # carried work for as long as an operator takes to answer it.
-            # The held stamp survives the barrier, so cancelling it can't
-            # expire the work it was meant to release. An item's own
-            # not_after above still ends it, because that deadline was its
-            # writer's explicit word.
-            if (detail is None and DELIVERY_ORDER not in document
-                    and not _delivery_order_held(document)
-                    and _delivery_order_gate(
-                        root, name[:-5], document, max_artifact_bytes).kind != "held"
-                    and isinstance(queued_at, (int, float))
-                    and not isinstance(queued_at, bool)):
-                waited = now_seconds - float(queued_at)
-                if waited >= bound_seconds:
-                    detail = (
-                        f"pending_expiry: queued {waited:.0f} s before, past the registry's "
-                        f"pending_expiry_seconds of {bound_seconds:.0f}; never typed"
-                    )
-            if detail is None:
-                continue
-            if detail.startswith("pending_expiry:"):
-                # A barrier that settled under a build that wrote no held
-                # stamp still held this work, and its artifact says when.
-                if not settled_read:
-                    settled = _latest_settled_barrier(root, max_artifact_bytes)
-                    settled_read = True
-                if _settled_barrier_held(document, settled):
-                    document[DELIVERY_ORDER_HELD_AT] = now_seconds
-                    _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
-                    continue
-            os.makedirs(cancelled, mode=0o700, exist_ok=True)
-            _validate_private_directory(cancelled, "queue state directory", tighten=True)
-            document["delivery_state"] = "cancelled"
-            document["cancel_reason"] = "expired"
-            document["cancel_detail"] = detail
-            document["cancelled_at"] = now_seconds
-            _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
-            _transition(path, os.path.join(cancelled, name), max_artifact_bytes=max_artifact_bytes)
-            # Expiry used to leave a tombstone standing beside the
-            # cancelled copy it had just made; a live duplicate or a
-            # barrier filing still keeps it.
-            _consume_spent_tombstone(root, name)
-            expired.append(name[:-5])
-    return expired
+        os.makedirs(cancelled, mode=0o700, exist_ok=True)
+        _validate_private_directory(cancelled, "queue state directory", tighten=True)
+        document["delivery_state"] = "cancelled"
+        document["cancel_reason"] = "expired"
+        document["cancel_detail"] = detail
+        document["cancelled_at"] = now_seconds
+        _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+        _transition(path, os.path.join(cancelled, name), max_artifact_bytes=max_artifact_bytes)
+        # Expiry used to leave a tombstone standing beside the
+        # cancelled copy it had just made; a live duplicate or a
+        # barrier filing still keeps it.
+        _consume_spent_tombstone(root, name)
+        expired.append(name[:-5])
+    return expired, settled_ids
 
 
 def _load(path: str, *, max_artifact_bytes: int | None = None) -> dict[str, object]:
@@ -6176,6 +6544,23 @@ def _file_out_of_attempts(
                      max_artifact_bytes=max_artifact_bytes)
 
 
+def _count_reclassified(
+    delivered: list[str], reclassified: list[str], identifiers: list[str],
+) -> None:
+    """Count work this drain proved delivered without typing it.
+
+    The probe loop's merge needs the split, so an earlier probe's
+    quarantine leaves the list whatever settled the prompt: transcript
+    proof, a processed record, expiry's settlement, or the claim's
+    duplicate judgment (#3412).
+    """
+    for identifier in identifiers:
+        if identifier not in reclassified:
+            reclassified.append(identifier)
+        if identifier not in delivered:
+            delivered.append(identifier)
+
+
 def drain(
     client: HerdrClient,
     target: Target,
@@ -6277,6 +6662,10 @@ def _drain(
     # The first prompt a delivery order held, so the result can name
     # the gate even when a readiness refusal stopped the drain first.
     held_order: tuple[str, str] | None = None
+    # The first prompt duplicate copies held: other work may pass an
+    # ordinary hold, so the result has to name it rather than reading
+    # delivered with the prompt still pending.
+    held_duplicate: tuple[str, str] | None = None
     pending_paths: list[str] = []
     descriptor = _open_private_lock(lock_path, "queue delivery lock")
     target_lock: _TargetLock | None = None
@@ -6364,12 +6753,22 @@ def _drain(
         # lanes it doesn't honour, so no inbox.v2 copy is written here.
         _record_delivery_order_holds(root, max_artifact_bytes)
         quarantined.extend(_recover_inflight(inflight, failed, max_artifact_bytes=max_artifact_bytes))
+        # A failed barrier a processed record already answers settles
+        # here, released or not and target or none, since the proof
+        # scan below needs a readable pane and sees holding barriers
+        # alone.
+        _count_reclassified(
+            delivered, reclassified,
+            _settle_processed_failed_barriers(root, max_artifact_bytes))
+        quarantined[:] = [i for i in quarantined if i not in reclassified]
         # Prompts past the pending bound end set aside untyped before this drain
         # types anything (#2874), and a filing the transcript now proves delivered
         # is reclassified (#2875).
         if pending_expiry is not None:
-            cancelled.extend(expire_pending(
-                root, pending_expiry, time.time(), max_artifact_bytes=max_artifact_bytes))
+            expired, settled_ids = _expire_pending(
+                root, pending_expiry, time.time(), max_artifact_bytes=max_artifact_bytes)
+            cancelled.extend(expired)
+            _count_reclassified(delivered, reclassified, settled_ids)
         try:
             # A queue whose filings reclassification couldn't touch has
             # nothing for it to do, and resolving the pane costs several
@@ -6385,12 +6784,12 @@ def _drain(
             # rather than leaving a rewritten archive nobody retries.
             proof_info = None
         if proof_info is not None:
-            reclassified.extend(reclassify_unproven(
-                client, proof_info, root, max_artifact_bytes=max_artifact_bytes))
+            proved = reclassify_unproven(
+                client, proof_info, root, max_artifact_bytes=max_artifact_bytes)
             # An item recovery had just quarantined leaves that list
             # too, because it isn't retained in failed/ any more.
-            quarantined[:] = [i for i in quarantined if i not in reclassified]
-            delivered.extend(reclassified)
+            quarantined[:] = [i for i in quarantined if i not in proved]
+            _count_reclassified(delivered, reclassified, proved)
         # Recovery, expiry and reclassification above can each settle
         # the last copy a tombstone named, and an older revive could
         # leave one standing beside a settled copy outright. The
@@ -6411,8 +6810,36 @@ def _drain(
                 break
             stop_seen = os.path.basename(path)[:-5] == stop_after
             _check_artifact_size(path, max_artifact_bytes)
+            # Every duplicate copy, judged at the item's own turn and
+            # before set-asides, the gate, pacing or the attempt bound:
+            # a pending copy of work that's already typed, being typed
+            # or filed where it may have typed must never type again,
+            # and a torn or disagreeing set errors with nothing moved
+            # rather than quarantining one side of it. A lone item
+            # keeps the quarantine below, since its bytes are the record.
+            document: dict[str, object] | None = None
+            if _has_duplicate_copies(root, os.path.basename(path)[:-5]):
+                judgment = _judge_pending_copies(
+                    root, os.path.basename(path)[:-5], max_artifact_bytes)
+                if judgment.kind == "settled":
+                    _count_reclassified(
+                        delivered, reclassified, [os.path.basename(path)[:-5]])
+                    continue
+                if judgment.kind == "held":
+                    if held_duplicate is None:
+                        held_duplicate = (os.path.basename(path)[:-5], judgment.detail)
+                    continue
+                if judgment.kind == "retired":
+                    assert judgment.document is not None
+                    _set_aside_retired(
+                        root, path, judgment.document,
+                        max_artifact_bytes=max_artifact_bytes)
+                    cancelled.append(os.path.basename(path)[:-5])
+                    continue
+                document = judgment.document
             try:
-                document = _load(path, max_artifact_bytes=max_artifact_bytes)
+                if document is None:
+                    document = _load(path, max_artifact_bytes=max_artifact_bytes)
                 attempts = _delivery_attempts(document, path)
             except AgentDeliveryError as exc:
                 quarantined.append(
@@ -6682,6 +7109,31 @@ def _drain(
                     attempts = _delivery_attempts(document, path)
                 except AgentDeliveryError:
                     break
+                # The copies again on the reloaded item, before the
+                # decisive gate: the lock dropped during readiness, so
+                # a claim, a filing or a processed record for this very
+                # prompt can have landed meanwhile, and existence in
+                # inbox/ proves nothing about any of them.
+                if _has_duplicate_copies(root, os.path.basename(path)[:-5]):
+                    judgment = _judge_pending_copies(
+                        root, os.path.basename(path)[:-5], max_artifact_bytes)
+                    if judgment.kind == "settled":
+                        _count_reclassified(delivered, reclassified, [identifier])
+                        break
+                    if judgment.kind == "held":
+                        if held_duplicate is None:
+                            held_duplicate = (identifier, judgment.detail)
+                        break
+                    if judgment.kind == "retired":
+                        assert judgment.document is not None
+                        _set_aside_retired(
+                            root, path, judgment.document,
+                            max_artifact_bytes=max_artifact_bytes)
+                        cancelled.append(identifier)
+                        break
+                    if judgment.document is not None:
+                        document = judgment.document
+                        attempts = _delivery_attempts(document, path)
                 # The decisive delivery-order check, under the retaken
                 # lock and on the reloaded document. The lock dropped
                 # during the readiness wait, so a barrier may have
@@ -7015,9 +7467,20 @@ def _drain(
         if delivery_outer:
             _release_flock(descriptor, False)
         os.close(descriptor)
-    pending = tuple(name[:-5] for name in sorted(os.listdir(inbox)) if name.endswith(".json"))
+    pending = tuple(dict.fromkeys(
+        name[:-5] for name in sorted(os.listdir(inbox)) if name.endswith(".json")))
     if blocked is None and held_slash is not None and pending:
         blocked = held_slash
+    # Name the first duplicate hold still pending, whatever else
+    # blocked, and ahead of the gate below, as the Rust edition
+    # orders the clauses: ordinary work passing it hasn't delivered
+    # the queue, and claiming delivered with that copy pending would
+    # hide the one prompt an operator has to answer.
+    if held_duplicate is not None and held_duplicate[0] in pending:
+        if blocked is None:
+            blocked = held_duplicate[1]
+        elif "held by duplicate queue copies" not in blocked:
+            blocked = f"{blocked}; {held_duplicate[1]}"
     # Name the gate too. A drain the pane refused at the barrier
     # never visited the prompts behind it, so the standing queue is
     # asked once more about the prompts this drain meant to take --
@@ -7354,6 +7817,28 @@ def _send_outcome(
 ) -> QueueResult:
     """How a send's own prompt came out of the drain that produced ``result``."""
     filename = f"{identifier}.json"
+    # A prompt the drain itself set aside, or one a cancel reached
+    # while it ran, in the Rust edition's words: an existing-id check
+    # answers a cancelled copy before the drain, but nothing before
+    # this look can see either race, and both used to read as a
+    # prompt that disappeared without a terminal artifact.
+    cancelled_path = os.path.join(root, "cancelled", filename)
+    if identifier in result.cancelled or os.path.lexists(cancelled_path):
+        reason = "cancelled"
+        try:
+            cancelled_document = _load(
+                cancelled_path, max_artifact_bytes=max_artifact_bytes)
+        except AgentDeliveryError:
+            cancelled_document = None
+        if cancelled_document is not None:
+            recorded_reason = cancelled_document.get("cancel_reason")
+            recorded_detail = cancelled_document.get("cancel_detail")
+            reason = (
+                f"{recorded_reason if isinstance(recorded_reason, str) else 'cancelled'}: "
+                f"{recorded_detail if isinstance(recorded_detail, str) else ''}")
+        raise AgentDeliveryError(_bounded_error(
+            f"message {identifier} was set aside untyped ({reason}); "
+            f"it is retained under {root}/cancelled", max_artifact_bytes))
     failed_path = os.path.join(root, "failed", filename)
     if identifier in result.quarantined or os.path.lexists(failed_path):
         detail = "unknown delivery failure"
