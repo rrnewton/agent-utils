@@ -7,6 +7,34 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.6] - 2026-12-24
+
+### Fixed
+
+- A redraw reaches Muse's TUI instead of only its launcher (#3412
+  agentctl-muse-settings-notice). The live lane that exposed this had
+  the exact settings notice over its bottom rule, a completed turn in
+  its transcript, and prompts still queued, yet a bounded patched drain
+  typed nothing because the notice survived the redraw and could
+  therefore be a draft. It wasn't one: the pinned launcher doesn't
+  catch SIGWINCH, the TUI under it in the same foreground group does,
+  and the notice row held the notice plus the rule tail it overwrote,
+  which an editor draft doesn't produce. Both editions now signal the
+  pinned generation's whole process group, as a terminal resize reaches
+  a pane's foreground group. One coherent observation has to show the
+  exact pinned generation first, so a reused pid can't hand over its
+  group, and the caller's own group refuses by name. The recovery
+  ladder's redraw in Rust had the same defect and takes the same path,
+  with the group in its evidence line.
+  A disposable Muse TUI in a pty settled what the earlier entries
+  overstated. A signal to the launcher alone produced no output, the
+  group signal repainted the whole frame at the same size, damaged
+  cells an outside writer left over the rule cleared, and the same
+  words pasted as a real draft stayed wrapped inside the editor and
+  survived the redraw. Real process groups in both test suites now pin
+  the signal itself, since fakes repaint however a test tells them to.
+  Nothing here drains, stops, cancels or deploys anything.
+
 ## [0.50.5] - 2026-12-23
 
 ### Fixed
@@ -79,7 +107,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
 ### Fixed
 
 - Nothing types into a Muse frame the settings-notice repair set
-  aside, which is the defect cold review proved on a disposable pane
+  aside, which is the defect cold review simulated from the changed cells
   (#3412 agentctl-muse-settings-notice). Muse repaints only changed
   cells, so the paste left notice remnants beside it, the composer
   stayed unreadable, and the queued prompt would have been quarantined

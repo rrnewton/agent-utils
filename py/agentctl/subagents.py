@@ -4407,8 +4407,9 @@ class _WorkspaceClient:
 
         Muse repaints only changed cells, so a paste into that damaged frame leaves
         notice remnants beside the paste, the composer unreadable, and the prompt
-        quarantined as possibly submitted (#3412 agentctl-muse-settings-notice,
-        proved on a disposable pane). The baseline forces a redraw of the pinned
+        quarantined as possibly submitted (#3412 agentctl-muse-settings-notice;
+        the cell-diff shape was simulated in review, and a disposable TUI
+        later proved the redraw). The baseline forces a redraw of the pinned
         process instead, re-verifies it around every re-read, and types only into a
         frame that no longer needs repair. A real draft that happens to be the notice
         text survives the redraw, so the re-read separates it from damage and the

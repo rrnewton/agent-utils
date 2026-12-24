@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - agentctl
 created_at: 2026-12-23T21:37:00+00:00
-updated_at: 2026-12-24T05:10:00+00:00
+updated_at: 2026-12-24T06:30:00+00:00
 ---
 
 # Description
@@ -49,14 +49,22 @@ this number is fully claimed, and this number appeared in none of them.
   turn is running. Styling can't judge default-intensity notice text, so
   the styled empty-editor proof hands a repaired frame back to the text.
   Status may read that repair, but nothing types on it: Muse repaints
-  only changed cells, as a disposable pane proved in review, so a paste
+  only changed cells, as review simulated from that cell diff, so a paste
   into the damaged frame leaves notice remnants beside the paste and
   quarantines the prompt. Every Muse typing baseline, the live model
-  command included, forces a redraw of the pinned process, re-verifies it
-  around the re-read, and pastes only into a frame that no longer needs
-  repair. A real draft that happens to be the notice text survives the
-  redraw, so the re-read separates it from damage; a redraw or re-read
-  that fails leaves the prompt pending.
+  command included, forces a redraw, re-verifies the pin around the
+  re-read, and pastes only into a frame that no longer needs repair.
+  The signal goes to the pinned generation's whole process group, the
+  way a terminal resize reaches a pane's foreground group, because the
+  first live drain proved the pinned pid wasn't enough: it names Muse's
+  launcher, which doesn't catch SIGWINCH, while the TUI under it in the
+  same group does. One coherent observation re-proves the exact
+  generation before anything is signalled, and the caller's own group
+  refuses. A real draft that happens to be the notice text survives the
+  redraw wrapped inside the editor, so the re-read separates it from
+  damage; a redraw or re-read that fails leaves the prompt pending.
+  The recovery ladder's redraw had the same pid-only defect and takes
+  the same group path.
 - Managed drains poll readiness without locks. One locked attempt does the
   housekeeping and types what it can, and while the pane isn't ready the
   caller waits lock-free, retaking the locks only when the pane looks
@@ -125,6 +133,11 @@ this number is fully claimed, and this number appeared in none of them.
 - A baseline that sees a repaired frame doesn't paste until a clean
   re-read, in both editions, and the Python probe merge keeps every result
   fact the Rust merge keeps, a waiting send's superseded list included.
+- The redraw itself reaches a process that isn't the pinned one: a real
+  process group in each edition shows the catcher seeing SIGWINCH, a
+  stale generation signalling nothing, and the caller's own group
+  refusing. Fakes that repaint on request can't prove this, which is
+  exactly how the pid-only signal passed review.
 - Paths this change doesn't reroute are named as follow-up with their
   bounds, rather than left for the next stall to find.
 - The captured image-paste frame reads idle in both editions and in
@@ -138,8 +151,22 @@ this number is fully claimed, and this number appeared in none of them.
 
 # Notes
 
-A redraw does clear the damaged cells, with no resize at all, and the
-typing baselines now ask for one themselves; the parser is still what lets
+A group redraw does clear the damaged cells, with no resize at all, and
+the typing baselines now ask for one themselves. A disposable Muse TUI
+in a pty is the evidence rather than an assertion: SIGWINCH to its
+launcher alone produced no output, SIGWINCH to the group repainted the
+whole frame at the same size, cells an outside writer damaged over the
+bottom rule cleared, and the notice's own words pasted as a real draft
+stayed in the editor, wrapped inside both rules, after the same signal.
+The live lane behind this delta showed the damage shape too — the
+152-column unwrapped read was one 304-character line, the notice plus
+the rule tail it overwrote, with a completed turn as the transcript's
+last event and no notice anywhere in that transcript. Its queue wasn't
+touched to learn any of this, and it still needs a patched build run by
+someone authorized to drain it; restart and revive aren't the repair,
+since neither is needed once the TUI can repaint and both would spend a
+live session's background work on a screen defect. The parser is still
+what lets
 status and the readiness gate see the pane at all. Panes under about 95
 columns lose the footer too and can't be repaired, which this issue doesn't
 ask for. Nothing here deploys a patched build.

@@ -5,7 +5,9 @@ import copy
 import json
 import os
 import re
+import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -2518,6 +2520,61 @@ def test_a_repaired_muse_frame_redraws_before_anything_pastes_into_it(
             assert len(result.delivered) == 1, result
             assert pastes == ["\x1b[200~hello\x1b[201~"]
         assert redraws == [fake.custom_identity.pid]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="pinned identities are Linux procfs")
+def test_a_redraw_signals_the_harness_group_not_only_its_launcher(tmp_path: Path) -> None:
+    # #3412 live: the pin names Muse's launcher, which doesn't catch
+    # SIGWINCH at all, while the TUI that does runs under it in the pane's
+    # foreground group. Signalling the pinned pid alone therefore repainted
+    # nothing, and the typing baseline called the surviving damage a
+    # possible draft. A real group proves the signal reaches a catcher
+    # that isn't the pinned process; a terminal resize reaches the whole
+    # foreground group the same way.
+    hits = tmp_path / "hits"
+    ready = tmp_path / "ready"
+    launcher = subprocess.Popen(["/bin/sleep", "300"], preexec_fn=os.setpgrp)
+    catcher = subprocess.Popen(
+        ["/bin/sh", "-c",
+         "trap 'printf x >> \"$1\"' WINCH; printf ready > \"$2\"; "
+         "while :; do sleep 1; done",
+         "sh", str(hits), str(ready)],
+        preexec_fn=lambda: os.setpgid(0, launcher.pid),
+    )
+    own = subprocess.Popen(["/bin/sleep", "300"])
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            assert time.monotonic() < deadline, "the catcher never installed its trap"
+            time.sleep(0.02)
+        client = HerdrClient(
+            run=lambda command: subprocess.CompletedProcess(list(command), 0, "", ""))
+        observed = client._process_identity(launcher.pid)
+        assert observed is not None and observed[1] == launcher.pid
+        # A generation that isn't the live pinned process signals nothing,
+        # and neither does a pin in this process's own group.
+        with pytest.raises(HerdrUnavailable, match="no longer the pinned process"):
+            client.redraw_harness_process(
+                replace(observed[0], starttime_ticks=observed[0].starttime_ticks + 1))
+        own_observed = client._process_identity(own.pid)
+        assert own_observed is not None and own_observed[1] == os.getpgrp()
+        with pytest.raises(HerdrUnavailable, match="own process group"):
+            client.redraw_harness_process(own_observed[0])
+        client.redraw_harness_process(observed[0])
+        deadline = time.monotonic() + 30
+        while not hits.exists():
+            assert time.monotonic() < deadline, "the group catcher never saw SIGWINCH"
+            time.sleep(0.02)
+        assert hits.read_text() == "x"
+    finally:
+        own.kill()
+        own.wait()
+        try:
+            os.killpg(launcher.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        catcher.wait()
+        launcher.wait()
 
 
 def test_a_visible_wrap_after_a_space_falls_back_to_the_unwrapped_frame(

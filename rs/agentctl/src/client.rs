@@ -552,6 +552,59 @@ pub(crate) fn reexecuted_command(
     })
 }
 
+/// SIGWINCH the pinned process's whole process group, returning that
+/// group: the way a terminal resize reaches a pane's foreground group,
+/// because the pin often names a launcher rather than the TUI under it.
+///
+/// Muse's launcher doesn't catch SIGWINCH at all, so signalling the
+/// pinned pid alone repainted nothing on a live lane and the typing
+/// baseline read the surviving settings notice as a possible draft
+/// (#3412 agentctl-muse-settings-notice). A disposable Muse TUI settled
+/// the shapes: the group signal cleared cells an outside writer had
+/// damaged, while the same words pasted as a real draft stayed in the
+/// editor, wrapped inside its rules. Nothing is signalled unless one
+/// coherent observation still shows the exact pinned generation, so a
+/// reused pid can't hand its group to this call, and a pin in the
+/// caller's own group refuses rather than repainting the caller and
+/// everything beside it.
+pub(crate) fn redraw_process_group(identity: &CustomProcessIdentity) -> Result<u64> {
+    let observed = agent_queue::identity::observe(identity.pid)
+        .ok()
+        .filter(|observed| observed.identity == *identity)
+        .ok_or_else(|| {
+            AdapterError::unavailable(format!(
+                "harness pid {} is no longer the pinned process, so nothing was \
+                 signalled to redraw it",
+                identity.pid
+            ))
+        })?;
+    let group = observed.process_group_id;
+    // SAFETY: getpgrp has no preconditions and only reads this process's group.
+    let own = u64::try_from(unsafe { libc::getpgrp() }).unwrap_or(0);
+    if group <= 1 || group == own {
+        return Err(AdapterError::unavailable(format!(
+            "harness pid {} runs in process group {group}, which is agentctl's own \
+             process group or no group a redraw may signal",
+            identity.pid
+        )));
+    }
+    let group_id = i32::try_from(group).map_err(|_| {
+        AdapterError::unavailable(format!(
+            "harness process group {group} is not a Linux process group"
+        ))
+    })?;
+    // SAFETY: killpg with SIGWINCH has no memory-safety preconditions; the
+    // group came from a coherent observation of the exact pinned generation.
+    if unsafe { libc::killpg(group_id, libc::SIGWINCH) } != 0 {
+        return Err(AdapterError::unavailable(format!(
+            "SIGWINCH to harness process group {group} (pinned pid {}) failed: {}",
+            identity.pid,
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(group)
+}
+
 /// SIGTERM the pinned process `identity` and every process under it, deepest first, then wait
 /// up to `timeout` for all of them to exit; returns whether they did. A wrapper that only
 /// launches the real runtime (as Muse's does) would otherwise die alone and orphan it, so the
@@ -5565,6 +5618,85 @@ mod tests {
         // only the first one after the panic.
         drop(lock_fixture(&fixture));
         drop(lock_fixture(&fixture));
+    }
+
+    /// #3412 agentctl-muse-settings-notice, live: the pin names Muse's
+    /// launcher, which doesn't catch SIGWINCH at all, while the TUI that
+    /// does runs under it in the pane's foreground group. Signalling the
+    /// pinned pid alone therefore repainted nothing, and the typing
+    /// baseline called the surviving damage a possible draft. A real
+    /// group proves the signal reaches a catcher that isn't the pinned
+    /// process; a terminal resize reaches the whole foreground group the
+    /// same way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_redraw_signals_the_harness_group_not_only_its_launcher() {
+        let fixture = FakeExecutable::new("{}");
+        let hits = fixture.root.join("hits");
+        let ready = fixture.root.join("ready");
+        let mut leader_command = Command::new("/bin/sleep");
+        leader_command.arg("300").process_group(0);
+        let leader = ChildGuard(leader_command.spawn().expect("start the launcher"));
+        let group = leader.0.id();
+        let _group = ProcessGroupGuard(group as libc::pid_t);
+        let mut catcher_command = Command::new("/bin/sh");
+        catcher_command
+            .args([
+                "-c",
+                "trap 'printf x >> \"$1\"' WINCH; printf ready > \"$2\"; \
+                 while :; do sleep 1; done",
+                "sh",
+            ])
+            .arg(&hits)
+            .arg(&ready)
+            .process_group(group as i32);
+        let _catcher = ChildGuard(catcher_command.spawn().expect("start the catcher"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the catcher never installed its trap"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let observed = agent_queue::identity::observe(u64::from(group)).unwrap();
+        assert_eq!(observed.process_group_id, u64::from(group));
+        // A generation that isn't the live pinned process signals nothing,
+        // and neither does a pin in this process's own group.
+        let mut stale = observed.identity.clone();
+        stale.starttime_ticks += 1;
+        let error = redraw_process_group(&stale).unwrap_err();
+        assert!(
+            error.to_string().contains("no longer the pinned process"),
+            "{error}"
+        );
+        let own = ChildGuard(
+            Command::new("/bin/sleep")
+                .arg("300")
+                .spawn()
+                .expect("start a process in the caller's group"),
+        );
+        let own_observed = agent_queue::identity::observe(u64::from(own.0.id())).unwrap();
+        // SAFETY: getpgrp has no preconditions.
+        assert_eq!(
+            own_observed.process_group_id,
+            u64::try_from(unsafe { libc::getpgrp() }).unwrap()
+        );
+        let error = redraw_process_group(&own_observed.identity).unwrap_err();
+        assert!(error.to_string().contains("own process group"), "{error}");
+        assert_eq!(
+            redraw_process_group(&observed.identity).unwrap(),
+            u64::from(group)
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !hits.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the group catcher never saw SIGWINCH"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_to_string(&hits).unwrap(), "x");
     }
 
     /// #933 agentctl-agentcloud-viewer-identity: a viewer upgraded in place, its file replaced and

@@ -3640,20 +3640,46 @@ class HerdrClient:
         return self._pane_process_identity(info, None, expected) is not None
 
     def redraw_harness_process(self, identity: CustomProcessIdentity) -> None:
-        """Force the pinned harness process to repaint its whole frame, and give it a
+        """Force the pinned harness to repaint its whole frame, and give it a
         moment to do so: SIGWINCH works with no resize at all.
 
-        A typing baseline asks for this when the frame repair set a settings notice
-        aside, because Muse repaints only changed cells and a paste into the damaged
-        frame would leave notice remnants beside it (#3412
-        agentctl-muse-settings-notice). The caller verified the pin immediately
-        before this.
+        The signal goes to the pinned process's whole process group, the
+        way a terminal resize reaches a pane's foreground group, because
+        the pin often names a launcher rather than the TUI under it.
+        Muse's launcher doesn't catch SIGWINCH at all, so signalling the
+        pinned pid alone repainted nothing on a live lane and the typing
+        baseline read the surviving settings notice as a possible draft
+        (#3412 agentctl-muse-settings-notice). A disposable Muse TUI
+        settled the shapes: the group signal cleared cells an outside
+        writer had damaged, while the same words pasted as a real draft
+        stayed in the editor, wrapped inside its rules.
+
+        Nothing is signalled unless the pin is still the live process
+        generation it names, so a reused pid can't hand its group to this
+        call, and a pin in the caller's own group refuses rather than
+        repainting the caller and everything beside it. A typing baseline
+        asks for this when the frame repair set a settings notice aside,
+        because Muse repaints only changed cells and a paste into the
+        damaged frame would leave notice remnants beside it.
         """
+        observed = self._process_identity(identity.pid)
+        if observed is None or observed[0] != identity:
+            raise HerdrUnavailable(
+                f"harness pid {identity.pid} is no longer the pinned process, "
+                "so nothing was signalled to redraw it"
+            )
+        group = observed[1]
+        if group <= 1 or group == os.getpgrp():
+            raise HerdrUnavailable(
+                f"harness pid {identity.pid} runs in process group {group}, which "
+                "is agentctl's own process group or no group a redraw may signal"
+            )
         try:
-            os.kill(identity.pid, signal.SIGWINCH)
+            os.killpg(group, signal.SIGWINCH)
         except OSError as exc:
             raise HerdrUnavailable(
-                f"SIGWINCH to harness pid {identity.pid} failed: {exc}"
+                f"SIGWINCH to harness process group {group} "
+                f"(pinned pid {identity.pid}) failed: {exc}"
             ) from exc
         time.sleep(0.3)
 

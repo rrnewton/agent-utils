@@ -494,6 +494,9 @@ edition still has no turn object.
   any other editor text stays a draft, and nothing types on the repair
   alone, because Muse repaints only changed cells — a typing baseline
   forces a redraw and pastes only into a clean re-read, in both editions.
+  The redraw signals the pinned generation's whole process group, since
+  the pin names Muse's launcher and only the TUI under it catches
+  SIGWINCH; a real draft survives that redraw wrapped inside the editor.
   Restart uses the same verified status, not the
   raw host report, on the captured record's
   exact pane, with the pane, generation token, and harness bound on

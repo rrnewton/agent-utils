@@ -1882,24 +1882,19 @@ pub trait ManagedApi: AgentApi {
     fn muse_journal_path(&self, _pane: &str) -> Option<PathBuf> {
         None
     }
-    /// Force the pinned harness process to repaint its whole frame, and
-    /// give it a moment to do so: SIGWINCH works with no resize at all,
-    /// as `ManagedAgents::redraw_pane` proved. A typing baseline asks for
-    /// this when the frame repair set a settings notice aside, because
-    /// Muse repaints only changed cells and a paste into the damaged
-    /// frame would leave notice remnants beside it (#3412
-    /// agentctl-muse-settings-notice). Test doubles repaint their own
-    /// model instead of signalling a pid that isn't theirs.
+    /// Force the pinned harness to repaint its whole frame, and give it
+    /// a moment to do so: SIGWINCH works with no resize at all, once it
+    /// reaches the TUI. The signal goes to the pin's whole process
+    /// group through `crate::client::redraw_process_group`, because
+    /// Muse's launcher, which the pin names, doesn't catch SIGWINCH and
+    /// the TUI under it does (#3412 agentctl-muse-settings-notice). A
+    /// typing baseline asks for this when the frame repair set a settings
+    /// notice aside, because Muse repaints only changed cells and a
+    /// paste into the damaged frame would leave notice remnants beside
+    /// it. Test doubles repaint their own model instead of signalling a
+    /// group that isn't theirs.
     fn redraw_harness_process(&self, identity: &CustomProcessIdentity) -> crate::error::Result<()> {
-        // SAFETY: kill(2) with SIGWINCH has no memory-safety preconditions;
-        // the pid is the record's pinned harness process, verified by the
-        // caller immediately before this.
-        if unsafe { libc::kill(identity.pid as i32, libc::SIGWINCH) } != 0 {
-            return Err(AdapterError::unavailable(format!(
-                "SIGWINCH to harness pid {} failed",
-                identity.pid
-            )));
-        }
+        crate::client::redraw_process_group(identity)?;
         std::thread::sleep(Duration::from_millis(300));
         Ok(())
     }
@@ -4196,8 +4191,9 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
     /// only changed cells, so a paste into that damaged frame leaves notice
     /// remnants beside the paste, the composer unreadable, and the prompt
     /// quarantined as possibly submitted (#3412
-    /// agentctl-muse-settings-notice, proved on a disposable pane). The
-    /// baseline forces a redraw of the pinned process instead, re-verifies
+    /// agentctl-muse-settings-notice; the cell-diff shape was simulated
+    /// in review, and a disposable TUI later proved the redraw). The
+    /// baseline forces a redraw of the pinned group instead, re-verifies
     /// it around every re-read, and types only into a frame that no longer
     /// needs repair. A real draft that happens to be the notice text
     /// survives the redraw, so the re-read separates it from damage and the
@@ -22041,8 +22037,9 @@ its drain would also type, so it was not queued",
     }
 
     /// Force a redraw of `agent_name`'s TUI (recovery ladder step 2):
-    /// SIGWINCH to the pinned harness process makes every harness here
-    /// repaint; the screen is re-read and returned as evidence.
+    /// SIGWINCH to the pinned harness's process group reaches the TUI
+    /// under its launcher, which the pinned pid alone didn't (#3412);
+    /// the screen is re-read and returned as evidence.
     pub fn redraw_pane(&self, agent_name: &str) -> Result<String> {
         let _lock = self.lock(agent_name)?;
         let record = self.load(agent_name)?;
@@ -22055,18 +22052,13 @@ its drain would also type, so it was not queued",
                 "agent {agent_name} has no pinned harness process to redraw"
             ))
         })?;
-        // SAFETY: kill(2) with SIGWINCH has no memory-safety preconditions;
-        // the pid is the record's pinned harness process.
-        if unsafe { libc::kill(identity.pid as i32, libc::SIGWINCH) } != 0 {
-            return Err(fail(format!(
-                "agent {agent_name}: SIGWINCH to harness pid {} failed",
-                identity.pid
-            )));
-        }
+        let group = crate::client::redraw_process_group(identity)
+            .map_err(|error| fail(format!("agent {agent_name}: {error}")))?;
         std::thread::sleep(Duration::from_millis(300));
         let screen = self.turn_screen(&record)?;
         Ok(format!(
-            "sent SIGWINCH to {agent_name}'s harness (pid {}) in pane {pane_id}; screen now {} bytes",
+            "sent SIGWINCH to {agent_name}'s harness process group {group} \
+             (pinned pid {}) in pane {pane_id}; screen now {} bytes",
             identity.pid,
             screen.len()
         ))
