@@ -4,8 +4,11 @@ Seeds 24 paste documents through the reply route, then at phone 412x915 and
 desktop 1280, in light and dark: with a document open mid-scroll, toggling
 Documents -> channel -> Documents restores the same document with its top
 paragraph within 3px; with no document open, the list returns at its prior
-place; and Back from the document after such a toggle lands on the list's
-own place. Screenshots (with --screenshots DIR) are taken before the toggle
+place once its scope stands still; and Back from the document after such a
+toggle lands on the list's own place. The first return is asserted on its own,
+since `#3417` makes it a scope change: the first visit is All, so coming back
+from the one channel adopts it, clears the recorded place and lands at the
+newest end by design. Screenshots (with --screenshots DIR) are taken before the toggle
 and after the return, with BUILD.txt. No documents API is stubbed.
 """
 
@@ -142,25 +145,36 @@ def wait_top_card(page: Page, want: tuple[str, float], label: str, what: str) ->
     back), so a one-shot read can catch the list mid-landing; poll for the
     settled place itself, then assert on a final read.
     """
-    page.wait_for_function(
-        """(want) => {
-          const root = document.getElementById('scroll-area');
-          if (!root || document.getElementById('docs-list-view').hidden) return false;
-          const band = root.getBoundingClientRect();
-          const found = [...document.querySelectorAll('#documents-list .doc-card')]
-            .find((el) => el.getBoundingClientRect().bottom > band.top);
-          return !!found && found.getAttribute('data-key') === want.key
-            && Math.abs(found.getBoundingClientRect().top - band.top - want.offset) <= 3;
-        }""",
-        arg={"key": want[0], "offset": want[1]},
-        timeout=20_000,
-    )
+    try:
+        page.wait_for_function(
+            """(want) => {
+              const root = document.getElementById('scroll-area');
+              if (!root || document.getElementById('docs-list-view').hidden) return false;
+              const band = root.getBoundingClientRect();
+              const found = [...document.querySelectorAll('#documents-list .doc-card')]
+                .find((el) => el.getBoundingClientRect().bottom > band.top);
+              return !!found && found.getAttribute('data-key') === want.key
+                && Math.abs(found.getBoundingClientRect().top - band.top - want.offset) <= 3;
+            }""",
+            arg={"key": want[0], "offset": want[1]},
+            timeout=20_000,
+        )
+    except Exception as error:
+        # Name where the list actually stood: a bare timeout can't tell a
+        # fresh landing at the newest end from a list that never moved.
+        raise AssertionError(
+            f"{label}: {what} wanted {want}, the list stands at {top_card(page)} "
+            f"with scroll {scroll_state(page)}") from error
     back = top_card(page)
     check(back is not None, f"{label}: {what} left no card at the top")
     back = cast(tuple[str, float], back)
     check(back[0] == want[0] and abs(back[1] - want[1]) <= 3,
           f"{label}: {what} landed at {back}, not the list's place {want}")
     return back
+
+
+def scope(page: Page) -> object:
+    return page.evaluate("() => document.getElementById('discord-channel').value")
 
 
 def wait_settled(page: Page) -> None:
@@ -229,20 +243,48 @@ def walk(page: Page, base: str, has_touch: bool, label: str, shots: Path | None)
           return root.scrollTop + root.clientHeight >= root.scrollHeight - 2;
         }""", timeout=20_000)
 
-    # The list mid-way, for both list checks below.
-    page.evaluate("""() => {
-      const root = document.getElementById('scroll-area');
-      root.scrollTop = Math.floor(root.scrollHeight / 3);
-    }""")
-    page.wait_for_function(
-        """(want) => Math.abs(document.getElementById('scroll-area').scrollTop - want) <= 2""",
-        arg=int(scroll_state(page)["height"] // 3), timeout=20_000)
-    list_place_opt = top_card(page)
-    check(list_place_opt is not None, f"{label}: no list card at the top to anchor on")
-    list_place = cast(tuple[str, float], list_place_opt)
+    def anchor_mid_list() -> tuple[str, float]:
+        page.evaluate("""() => {
+          const root = document.getElementById('scroll-area');
+          root.scrollTop = Math.floor(root.scrollHeight / 3);
+        }""")
+        page.wait_for_function(
+            """(want) => Math.abs(document.getElementById('scroll-area').scrollTop - want) <= 2""",
+            arg=int(scroll_state(page)["height"] // 3), timeout=20_000)
+        place = top_card(page)
+        check(place is not None, f"{label}: no list card at the top to anchor on")
+        return cast(tuple[str, float], place)
+
+    # The first visit is All (`#3417`), so this place names All's cards.
+    check(page.evaluate("() => document.getElementById('discord-channel').value") == "*",
+          f"{label}: the first visit isn't All")
+    anchor_mid_list()
     shoot("list-before")
 
-    # (A) No document open: toggle to the channel and back; the list returns.
+    # (A0) Returning from the one channel adopts it. That's a scope
+    # change, so the recorded place goes and the list lands at its
+    # newest end — asserted as itself rather than preseeded away.
+    show_pane(page, "pane-discord", has_touch, label)
+    show_pane(page, "pane-docs", has_touch, label)
+    page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
+    try:
+        page.wait_for_function(
+            """(channel) => {
+              const root = document.getElementById('scroll-area');
+              return document.getElementById('discord-channel').value === channel
+                && root.scrollTop + root.clientHeight >= root.scrollHeight - 2;
+            }""", arg=CHANNEL, timeout=20_000)
+    except Exception as error:
+        raise AssertionError(
+            f"{label}: the All-to-channel return didn't adopt and land fresh: "
+            f"scope {scope(page)}, "
+            f"top {top_card(page)}, scroll {scroll_state(page)}") from error
+    check(page.locator("#documents-list .doc-card").count() == DOCS,
+          f"{label}: the channel scope doesn't hold its documents")
+
+    # (A) The scope standing still from here, so #2005 is what's under
+    # test again: anchor mid-list, toggle to the channel and back.
+    list_place = anchor_mid_list()
     show_pane(page, "pane-discord", has_touch, label)
     show_pane(page, "pane-docs", has_touch, label)
     page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
