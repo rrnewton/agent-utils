@@ -8411,7 +8411,7 @@ pub fn match_uncertain_part(
 /// fingerprint and a count, stays inside the 128 characters a bridge nonce may have.
 pub const IDEMPOTENCY_KEY_MAX_CHARS: usize = 64;
 
-fn validate_idempotency_key(key: &str) -> Result<(), OpError> {
+pub(crate) fn validate_idempotency_key(key: &str) -> Result<(), OpError> {
     if key.is_empty()
         || key.len() > IDEMPOTENCY_KEY_MAX_CHARS
         || !key
