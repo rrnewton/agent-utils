@@ -2157,8 +2157,14 @@ test("on a desk the pickers show their names, and the channel's holds longest", 
   const phoneCap = lengthPx(cssValue(cssBlockOutside(DESKTOP_QUERY, ".bar-select"), "max-width"));
   const deskCap = lengthPx(cssValue(select, "max-width"));
   assert.ok(deskCap > phoneCap, `the pickers are capped at ${deskCap}px on a desk, no wider than a phone's`);
-  // A name that does not fit says so.
-  assert.match(select, /text-overflow:\s*ellipsis/, "a cut name is clipped mid-letter instead of ending in …");
+  // A name that does not fit says so, in every regime (`#3433 clipped-stills`): stated for
+  // a desk alone, a phone's pack cut "lead team" mid-letter under the arrow, at 107.8px and
+  // 89.8px of the 118.8px the name wants. The desk inherits the unconditional rule.
+  assert.match(
+    cssRules(CSS_UNCONDITIONAL, ".bar-select").join("\n"),
+    /text-overflow:\s*ellipsis/,
+    "a cut name is clipped mid-letter instead of ending in …"
+  );
   // Thirty characters of a 16px face at a generous 0.6em each, plus the padding and the arrow:
   // room for the name the owner's picker cut off at nine rem.
   const channel = cssBlockIn(DESKTOP_QUERY, "#discord-channel");

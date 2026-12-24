@@ -7456,6 +7456,50 @@ SPLIT_PANES_JS = (
     ".every((id) => inside(document.getElementById(id))); })()"
 )
 
+# `#3433 clipped-stills`, measured in scene 74 and 76's own frames. The composer whole inside
+# the panel is the claim a short floating panel broke (192px of panel, the composer sliced at
+# its foot in dark and entirely below it in light, where clearing the Summarize row said
+# nothing because that row stands near the top on a desk). The summary is never a sliver: its
+# border alone where it gave way, else at least its sticky header row, which a phone's half
+# sheet had cut to 12.1px of letter-tops. And each pane's fade marks say exactly which edges
+# have more past them, with a mask on those edges and none at a scroll end — geometry and
+# computed style, never pixels. The summary and Latest fade only their foot, because their
+# sticky headers stand at the top; the timeline's header stands outside its scroller.
+DISCUSS_COMPOSER_INSIDE_JS = (
+    "(() => { const p = document.getElementById('discuss-panel').getBoundingClientRect(); "
+    "const parts = [document.querySelector('.discuss-compose'), "
+    "...['discuss-followup', 'discuss-save-draft', 'discuss-send'].map((id) => document.getElementById(id))]; "
+    "return parts.every((el) => { if (!el) return false; const r = el.getBoundingClientRect(); "
+    "return r.height > 0 && r.top >= p.top - 1 && r.bottom <= p.bottom + 1 "
+    "&& r.left >= p.left - 1 && r.right <= p.right + 1; }); })()"
+)
+
+DISCUSS_NO_SLIVER_JS = (
+    "(() => { const r = document.getElementById('discuss-current-section').getBoundingClientRect(); "
+    "const head = document.getElementById('discuss-current-head').getBoundingClientRect(); "
+    "return r.height <= 1 || r.height >= head.height + 1; })()"
+)
+
+DISCUSS_FADES_JS = (
+    "(() => [['discuss-current-section', false], ['discuss-timeline', true], ['discuss-latest', false]]"
+    ".every(([id, topFades]) => { const e = document.getElementById(id); "
+    "if (!e || e.clientHeight <= 1) return true; "
+    "const top = e.scrollTop > 1; const bottom = e.scrollTop + e.clientHeight < e.scrollHeight - 1; "
+    "const mask = getComputedStyle(e).maskImage; "
+    "return e.hasAttribute('data-clip-top') === top && e.hasAttribute('data-clip-bottom') === bottom "
+    "&& ((bottom || (topFades && top)) ? mask.includes('linear-gradient') : mask === 'none'); }))()"
+)
+
+# Scene 74's dark phone frame held 467px in a 457px panel, so its sticky composer covered the
+# timeline's last 4px. Where the panel fits, no pane may stand under the composer at all.
+DISCUSS_NO_COVER_JS = (
+    "(() => { const c = document.querySelector('.discuss-compose').getBoundingClientRect(); "
+    "return ['discuss-current-section', 'discuss-timeline-section', 'discuss-latest']"
+    ".every((id) => { const e = document.getElementById(id); "
+    "if (!e || e.hidden || e.getClientRects().length === 0) return true; "
+    "return e.getBoundingClientRect().bottom <= c.top + 1; }); })()"
+)
+
 
 def _split_ask(driver: Driver, question: str) -> None:
     """One follow-up through the real route; it lands open in the Latest block."""
@@ -9708,6 +9752,19 @@ SCENES: tuple[Scene, ...] = (
                 "the channel does not overflow the screen sideways",
                 "(() => { const a = document.getElementById('scroll-area'); "
                 "return a.scrollWidth <= a.clientWidth + 1; })()",
+            ),
+            (
+                # `#3433 clipped-stills`: this frame's iPhones give "lead team" 107.8px and
+                # 89.8px of the 118.8px it wants, and the picker clipped the last letter
+                # under its arrow because only a desk asked for an ellipsis. Computed style
+                # on both pickers, with the channel's really standing in the bar, since a
+                # hidden control would satisfy the style half alone.
+                "the bar's pickers elide a name that doesn't fit instead of cutting it",
+                "(() => { const channel = document.getElementById('discord-channel'); "
+                "const r = channel.getBoundingClientRect(); "
+                "return r.width > 20 && r.left >= -1 && r.right <= window.innerWidth + 1 "
+                "&& [...document.querySelectorAll('.bar-select')]"
+                ".every((s) => getComputedStyle(s).textOverflow === 'ellipsis'); })()",
             ),
         ),
     ),
@@ -12584,6 +12641,15 @@ SCENES: tuple[Scene, ...] = (
                 "&& document.getElementById('discuss-terms-list').children.length >= 2 "
                 "&& document.getElementById('discuss-terms-summary').textContent.includes(\"Terms I didn't understand\")",
             ),
+            # `#3433 clipped-stills`: the panes fit the panel that holds them, so no sticky
+            # box has anything to cover, a pane ending mid-line fades that edge, and the
+            # summary keeps at least its header row.
+            ("the panes stand inside the panel, which does not scroll", SPLIT_PANES_JS),
+            ("the whole composer stands inside the panel", DISCUSS_COMPOSER_INSIDE_JS),
+            ("the sticky composer covers no pane", DISCUSS_NO_COVER_JS),
+            ("the summary is its border alone or at least its header row, never a sliver",
+             DISCUSS_NO_SLIVER_JS),
+            ("each pane's fade marks exactly the edges with more past them", DISCUSS_FADES_JS),
             (
                 "no fixture refusal is showing for Discuss",
                 "!document.getElementById('discuss-panel').textContent.includes('not served by this check') "
@@ -12635,6 +12701,15 @@ SCENES: tuple[Scene, ...] = (
                 "return ask.top < send.top || (send.bottom <= ask.top + 1 && field.bottom <= ask.top + 1 "
                 "&& draft.bottom <= ask.top + 1); })()",
             ),
+            # `#3433 clipped-stills`: clearing that row never said the composer was in the
+            # panel, which on a desk it wasn't. It stands whole inside it now, the summary
+            # keeps its header on a phone and gives way to its border on a desk, and the
+            # panes that still scroll fade the edges with more past them. The panel itself
+            # may scroll here: its fixed rows alone are more than a 192px floating panel.
+            ("the whole composer stands inside the panel", DISCUSS_COMPOSER_INSIDE_JS),
+            ("the summary is its border alone or at least its header row, never a sliver",
+             DISCUSS_NO_SLIVER_JS),
+            ("each pane's fade marks exactly the edges with more past them", DISCUSS_FADES_JS),
             ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),

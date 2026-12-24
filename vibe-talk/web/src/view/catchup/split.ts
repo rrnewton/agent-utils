@@ -7,7 +7,8 @@
 //
 // This module owns the timeline pane's size and fold (kept per device through the injected
 // keeps, never sent to the server), the boundary's pointer and keyboard handling, the
-// collapsed header's count and new-summary hint, and the scroll-owner helpers the panel
+// collapsed header's count and new-summary hint, the clipped-edge marks the panes' fades
+// read (`#3433 clipped-stills`), and the scroll-owner helpers the panel
 // draws through: nothing here writes the summary pane's scroll position, and a timeline
 // redraw keeps the reader's row where it stood (owner request 370). The stylesheet lays the
 // panes out (22-discuss.css); this code only states the choices on the elements.
@@ -164,6 +165,9 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
   let headRows = 0;
   let headSummaries = 0;
   let drag: { startY: number; startPx: number; startScroll: number; max: number; moved: boolean; wasFolded: boolean; px: number } | null = null;
+  // The clipped-edge observers stand once per split, as the Latest watcher does;
+  // a remount only re-adds the scroll listeners its teardown took down.
+  let clipsWatched = false;
 
   const el = (id: string): SplitElement | null => deps.maybe(id) as unknown as SplitElement | null;
 
@@ -494,6 +498,74 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     }
   }
 
+  /**
+   * `#3433 clipped-stills`: mark one pane's clipped edges for the stylesheet's fade, from
+   * where it stands scrolled now, as a document read marks its rows (`#2266 vibe-talk-doc-reader-navigator-campaign`,
+   * view/documents/reader.ts). A pixel of tolerance keeps the ends honest, since a browser
+   * reports a scroller at its foot a fraction short of it; a pane with no scrollport to speak
+   * of — hidden, or shrunk to its border in a short panel — clips nothing. Only a changed
+   * mark is written, so scrolling a long summary doesn't restyle it on every event.
+   */
+  function markScrollerClip(box: SplitElement): void {
+    const { scrollTop, clientHeight, scrollHeight } = box;
+    if (typeof scrollTop !== "number" || typeof clientHeight !== "number"
+        || typeof scrollHeight !== "number") return;
+    const shown = clientHeight > 1;
+    const marks: [string, boolean][] = [
+      ["data-clip-top", shown && scrollTop > 1],
+      ["data-clip-bottom", shown && scrollTop + clientHeight < scrollHeight - 1],
+    ];
+    for (const [name, on] of marks) {
+      if ((box.getAttribute(name) !== null) === on) continue;
+      if (on) box.setAttribute(name, "");
+      else box.removeAttribute?.(name);
+    }
+  }
+
+  /**
+   * Keep those marks current. Scrolling is only one way an edge starts or stops clipping:
+   * a redraw, a fold opening, the keyboard and a dragged boundary all do it with no scroll
+   * event of the pane's own, so a resize and a mutation inside the pane mark it again too.
+   * The mutation filter names the attributes that change height and never the marks
+   * themselves, or marking a pane would wake its own observer.
+   */
+  function watchScrollerClips(listen: (el: HTMLElement, type: string, handler: (event: never) => void) => void): void {
+    const boxes: { node: HTMLElement; box: SplitElement }[] = [];
+    for (const id of ["discuss-current-section", "discuss-timeline", "discuss-latest"]) {
+      const node = deps.maybe(id);
+      if (node !== null) boxes.push({ node, box: node as unknown as SplitElement });
+    }
+    if (boxes.length === 0) return;
+    const markAll = (): void => {
+      for (const { box } of boxes) markScrollerClip(box);
+    };
+    markAll();
+    for (const { node, box } of boxes) listen(node, "scroll", (() => markScrollerClip(box)) as never);
+    if (clipsWatched) return;
+    clipsWatched = true;
+    const globals = globalThis as unknown as {
+      ResizeObserver?: new (cb: () => void) => { observe(target: unknown): void };
+      MutationObserver?: new (cb: () => void) => { observe(target: unknown, options: unknown): void };
+    };
+    try {
+      if (typeof globals.ResizeObserver === "function") {
+        const sizes = new globals.ResizeObserver(markAll);
+        for (const { node } of boxes) sizes.observe(node);
+      }
+      if (typeof globals.MutationObserver === "function") {
+        const content = new globals.MutationObserver(markAll);
+        for (const { node } of boxes) {
+          content.observe(node, {
+            childList: true, subtree: true, characterData: true,
+            attributes: true, attributeFilter: ["open", "hidden", "class", "style"],
+          });
+        }
+      }
+    } catch {
+      // No observers in this host: the scroll listeners still mark the edges.
+    }
+  }
+
   /** Whether a press lands on the fold-all toggle, which keeps its own click and never drags. */
   function onToggle(target: unknown): boolean {
     const node = target as SplitElement | null;
@@ -566,6 +638,7 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
   function mount(listen: (el: HTMLElement, type: string, handler: (event: never) => void) => void): void {
     mountComposing(listen);
     watchLatest();
+    watchScrollerClips(listen);
     const head = deps.maybe("discuss-timeline-head");
     const fold = deps.maybe("discuss-timeline-fold");
     const grip = deps.maybe("discuss-split");

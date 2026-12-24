@@ -3696,6 +3696,39 @@ test("split: on a phone's half sheet a Latest pair collapses the timeline by def
   }
 });
 
+test("split: a pane's fade marks say which edges have more past them, and a scroll end carries none (#3433 clipped-stills)", () => {
+  const fx = splitFixture();
+  const current = fx.els["discuss-current-section"];
+  const timeline = fx.els["discuss-timeline"];
+  // Scene 74's own phone geometry: the summary at its head with more below it, and the
+  // timeline's 47px body standing 89px into 167px, clipped at both edges.
+  Object.assign(current, { scrollTop: 0, clientHeight: 133, scrollHeight: 512 });
+  Object.assign(timeline, { scrollTop: 89, clientHeight: 47, scrollHeight: 167 });
+  fx.split.mount((el, type, handler) => el.addEventListener(type, handler));
+  const marks = (el) => [el.hasAttribute("data-clip-top"), el.hasAttribute("data-clip-bottom")];
+  assert.deepEqual(marks(current), [false, true], "the summary's sliced foot was not marked");
+  assert.deepEqual(marks(timeline), [true, true], "the timeline was not marked at both edges");
+  // Its foot, a fraction short as a browser reports one: nothing is past it, so the fade
+  // that would hide the last line goes, while the top keeps its own.
+  timeline.scrollTop = 119.6;
+  fire(timeline, "scroll");
+  assert.deepEqual(marks(timeline), [true, false], "a pane at its foot kept a fade over its last line");
+  timeline.scrollTop = 0;
+  fire(timeline, "scroll");
+  assert.deepEqual(marks(timeline), [false, true]);
+  // Content that fits clips nothing, and neither does a pane shrunk to its border in a
+  // short panel, however much it holds.
+  Object.assign(current, { scrollTop: 0, clientHeight: 133, scrollHeight: 133 });
+  fire(current, "scroll");
+  assert.deepEqual(marks(current), [false, false], "a summary that fits kept a fade");
+  Object.assign(current, { scrollTop: 40, clientHeight: 0, scrollHeight: 512 });
+  fire(current, "scroll");
+  assert.deepEqual(marks(current), [false, false], "a pane with no scrollport was marked as clipping");
+  // Latest is watched too; unmeasured in this fixture, it simply carries no mark.
+  assert.deepEqual(marks(fx.els["discuss-latest"]), [false, false]);
+  assert.ok((fx.els["discuss-latest"].listeners.scroll || []).length > 0, "Latest has no scroll listener");
+});
+
 test("catchup: a preview timeout enters the capped backoff, a landed bound is not cleared, and only the GETs are timed (#3207)", async () => {
   const timedOut = () => Object.assign(new Error("Discord did not answer within 20 seconds."), { timedOut: true });
   { // First preview (channel scope too) times out, then lands with its own bound.

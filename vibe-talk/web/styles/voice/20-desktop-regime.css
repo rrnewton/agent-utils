@@ -616,14 +616,14 @@
      title — and where a browser lacks it, the longest option is the size, under the same caps.
      The caps are the "sensible max": a channel name of thirty-odd characters, a thread label of
      its age, replies and twenty-eight characters of name. A name that does not fit ends in an
-     ellipsis, so a cut name says it was cut.
+     ellipsis, so a cut name says it was cut — stated for every regime now, in
+     18-control-bar.css (`#3433 clipped-stills`), because a phone's pack cuts one sooner.
      Still sixteen pixels: an iPad with a trackpad can be in this regime, and iPadOS zooms on a
      smaller field exactly as iOS does. */
   .bar-select {
     min-height: 2.25rem;
     max-width: 20rem;
     field-sizing: content;
-    text-overflow: ellipsis;
     border-radius: 0.6rem;
   }
 

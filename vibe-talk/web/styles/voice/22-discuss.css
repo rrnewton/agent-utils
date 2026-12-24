@@ -1913,6 +1913,38 @@ stay its owner's (#1524). The pane itself already ends above the
   overscroll-behavior: contain;
 }
 
+/* `#3433 clipped-stills`: a pane that ends mid-line fades that edge, as the
+ * channel list fades under its header (05-inbox-view.css) and a document
+ * read's rows fade where they clip (21-documents.css). The split marks the
+ * clipped sides from where each scroller stands now (`data-clip-top` /
+ * `data-clip-bottom`, view/catchup/split.ts), so an edge with nothing past
+ * it carries no fade and the last line is never hidden at the scroll end.
+ * Only the foot fades in the summary and Latest, because their sticky
+ * headers stand at the top and a mask there would fade the header itself;
+ * the timeline's header stands outside its scroller, so both its edges can.
+ * Three quarters of a rem, shorter than the channel list's fade, because
+ * these panes are often only a few lines tall. */
+#discuss-panel {
+  --discuss-fade: 0.75rem;
+}
+
+#discuss-current-section[data-clip-bottom],
+#discuss-latest[data-clip-bottom],
+#discuss-timeline[data-clip-bottom]:not([data-clip-top]) {
+  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - var(--discuss-fade)), transparent);
+  mask-image: linear-gradient(to bottom, black calc(100% - var(--discuss-fade)), transparent);
+}
+
+#discuss-timeline[data-clip-top]:not([data-clip-bottom]) {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, black var(--discuss-fade));
+  mask-image: linear-gradient(to bottom, transparent, black var(--discuss-fade));
+}
+
+#discuss-timeline[data-clip-top][data-clip-bottom] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, black var(--discuss-fade), black calc(100% - var(--discuss-fade)), transparent);
+  mask-image: linear-gradient(to bottom, transparent, black var(--discuss-fade), black calc(100% - var(--discuss-fade)), transparent);
+}
+
 @media (min-width: 900px) and (pointer: fine) {
   #discuss-panel {
     --discuss-timeline-head-height: 2.5rem;
@@ -1982,6 +2014,21 @@ stay its owner's (#1524). The pane itself already ends above the
     padding-top: 4px;
     padding-bottom: 4px;
   }
+
+  /* `#3433 clipped-stills`: on a half sheet the summary's floor is its
+   * header, counts line wrapped included, not the 9rem a taller pane keeps.
+   * The panes' floors together were 10px more than a 457.5px half sheet
+   * holds, so the panel scrolled and its sticky composer covered the
+   * timeline's last 4px (scrolled its full 10px, the sticky head sliced
+   * the scope line instead). A floor only binds when room runs short — the
+   * summary still grows into what the sheet has — so this gives back
+   * exactly the overflow, and an opened status explanation or search takes
+   * its room from the summary rather than pushing the panel into scroll.
+   * A dragged boundary keeps its own floor, and a Latest pair has its
+   * rule next. */
+  #discuss-panel[data-sheet="half"]:not([data-timeline-size="kept"]) > #discuss-current-section {
+    min-height: 4rem;
+  }
 }
 
 /* A phone's half sheet with a Latest pair: the Latest pair has the room (liaison), so the
@@ -2034,7 +2081,10 @@ stay its owner's (#1524). The pane itself already ends above the
 @media (max-height: 600px) {
   #discuss-panel > #discuss-current-section,
   #discuss-panel[data-timeline-size="kept"] > #discuss-current-section,
-  #discuss-panel > #discuss-timeline-section {
+  #discuss-panel > #discuss-timeline-section,
+  /* `#3433 clipped-stills`: collapsed included. Its header floor out-specified
+     the line above, so the shrink below could never take it under that row. */
+  #discuss-panel > #discuss-timeline-section[data-collapsed="true"] {
     min-height: 0;
   }
 
@@ -2053,10 +2103,77 @@ stay its owner's (#1524). The pane itself already ends above the
   }
 }
 
+/* `#3433 clipped-stills`: the short-pane rules win for a floating desk panel
+ * too. Its cap-measured floors (the summary's 44px, the timeline's 88px) are
+ * stated through #screen-main, so they out-specified the block above and a
+ * 192px panel — the 12rem floor its lift over the channel composer leaves —
+ * held 253px or more, with the static composer sliced at the panel's foot or
+ * standing entirely below it. The same selectors, restated here, are what
+ * make the short rules reach it.
+ *
+ * Floors alone aren't enough there, because the fixed rows (head, ask, scope,
+ * status, composer) still come to more than 192px. So the composer sticks to
+ * the panel's foot, as a phone's already does above its Summarize bar: it
+ * stands whole and visible however short the panel gets, on its own solid
+ * ground, and the panel scrolls the rest between it and the sticky head. A
+ * sticky box only moves when its own place is past the foot, so a roomier
+ * short panel, a draft note or a Retry under the composer included, lays out
+ * exactly as it did. Its old top margin becomes padding, or scrolled text
+ * would show through the gap above it. Docked and maximized columns keep
+ * their static composer: their height is the screen's, not a cap the
+ * composer's lift can squeeze. */
+@media (min-width: 900px) and (pointer: fine) and (max-height: 600px) {
+  #screen-main:not([data-discuss]) > #discuss-panel > #discuss-current-section,
+  #screen-main:not([data-discuss]) > #discuss-panel:not([data-timeline-size="kept"]) > #discuss-timeline-section:not([data-collapsed="true"]) {
+    min-height: 0;
+  }
+
+  #screen-main:not([data-discuss]) > #discuss-panel {
+    /* Scrolled-to content clears the stuck composer, not just the foot. */
+    scroll-padding-bottom: 5.5rem;
+  }
+
+  #screen-main:not([data-discuss]) > #discuss-panel > .discuss-compose {
+    position: sticky;
+    bottom: 0;
+    z-index: 1;
+    background: var(--panel);
+    margin-top: 0;
+    padding-top: 6px;
+  }
+}
+
 /* Composing on a phone with the keyboard up, the timeline's header row (below the summary)
  * steps aside too, back on blur: a sliver of it was all a shrink could leave there, and the
  * Latest pair needs the room for two whole lines of its answer (liaison). */
 @media (not ((min-width: 900px) and (pointer: fine))) and (max-height: 600px) {
+  /* `#3433 clipped-stills`: a phone's summary keeps its header row or steps
+   * aside cleanly, never a sliver of it. The generic short floor of nothing
+   * left a 289.5px half sheet a 12.1px summary — 7px of its heading's
+   * letter-tops — while the timeline kept its whole 45px header, because
+   * the summary's basis is nothing and the timeline's is its header. So the
+   * summary's floor here is that header, wrapped counts included (4rem, the
+   * half sheet's floor above, for a full sheet and a dragged boundary too),
+   * and on a half sheet the timeline steps aside instead, whoever holds the
+   * keyboard: the channel composer's keyboard shrinks the sheet exactly as
+   * the follow-up's does, and only the second sets `data-composing`. */
+  #discuss-panel > #discuss-current-section,
+  #discuss-panel[data-timeline-size="kept"] > #discuss-current-section {
+    min-height: 4rem;
+  }
+
+  #discuss-panel[data-sheet="half"] > #discuss-timeline-section {
+    display: none;
+  }
+
+  /* With a Latest pair on that half sheet, the summary is the one that steps
+   * aside, whole. That room is the pair's two lines: before, the flex layout
+   * happened to leave the summary nothing there, and a header floor with no
+   * exception would have taken the answer's lines back. */
+  #discuss-panel[data-sheet="half"]:has(> #discuss-latest:not([hidden])) > #discuss-current-section {
+    display: none;
+  }
+
   #discuss-panel[data-composing="true"] > #discuss-timeline-section {
     display: none;
   }

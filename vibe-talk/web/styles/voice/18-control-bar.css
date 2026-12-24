@@ -260,7 +260,12 @@
  * `select` `flex: 1`, and a member of the pack that grows would take the leftover width the pack
  * exists to hold — pushing the buttons `#59` and `#60` put here off the right-hand edge on a 375px
  * phone. It may SHRINK, because a long channel name must cost the other members nothing; a `select`
- * elides its own label, so shrinking costs characters rather than reachability.
+ * elides its own label, so shrinking costs characters rather than reachability. `#3433
+ * clipped-stills`: that elision has to be asked for, and only a desk asked. A phone's pack gives
+ * "lead team" 107.8px of the 118.8px it wants on an iPhone 15 and 89.8px on an SE, so the name
+ * read "lead tear" under the arrow, cut mid-letter instead of ending in an ellipsis. The caps
+ * don't move, and `field-sizing` stays a desk's: a phone's pack already gives the channel every
+ * pixel it can, so sizing to the shown option wouldn't find it any more.
  *
  * SIXTEEN PIXELS, for exactly the reason the message boxes are: iOS Safari zooms the whole frame
  * when a control smaller than 16px takes focus, and this page is a fixed 100dvh grid — a zoomed
@@ -272,6 +277,7 @@
   min-height: 2.4rem;
   padding: 0 0.5rem;
   font-size: 16px;
+  text-overflow: ellipsis;
   background: var(--panel);
   color: var(--ink);
   border: 1px solid var(--edge);
