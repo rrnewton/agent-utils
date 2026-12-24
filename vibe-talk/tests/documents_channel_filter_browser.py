@@ -3,11 +3,14 @@
 
 Two writable channels are configured, and five paste documents are mentioned
 through the fake upstream's real reply routes: two in alpha alone, two in beta
-alone, and one in both, with alpha mentioning the shared document before its
-newest own document. The server's own answers are checked first, so a scoped
+alone, and one in both. The server's own answers are checked first, so a scoped
 list can't pass here by merely hiding cards: each channel's list is exactly its
-documents in that channel's mention order, and the shared row carries only the
-mention from the channel asked about.
+documents, its total is its own, and the shared row carries only the mention
+from the channel asked about. Order isn't this walk's to prove, because the
+fake's snowflakes put every mention in one created millisecond and the server's
+key tie-break decides what arrives; the Rust test
+`a_channel_scope_orders_counts_and_searches_by_its_own_mentions` proves order
+and paging from explicit times instead.
 
 A fresh context then walks Channel, Documents, Channel and Documents again at
 375x667 (touch) and 1280x800, in light and dark. The first Documents visit is
@@ -64,9 +67,12 @@ BETA = "100000000000000002"
 ALL = "*"
 READ_TOKEN = "documents-channel-filter-read-token-not-a-real-credential"
 WRITE_TOKEN = "documents-channel-filter-write-token-not-a-real-credential"
-# Mention order is the point. The fake upstream dates each post a minute after
-# the last, so the shared document is alpha's middle card (mentioned there
-# before alpha-two) and beta's newest, while All sorts it by beta's mention.
+# The fake dates each post a minute after the last, but `Message::created_ms()`
+# prefers the snowflake, and the fake mints ids as 10^18+seq. Every mention
+# therefore shares one created millisecond, so these lists stand in the
+# server's key tie-break rather than in mention order. What they prove is the
+# scoped sets, their totals and their mentions; widening the fake's snowflake
+# spacing to recover order here would move half the walks in the repo.
 POSTS = (
     (ALPHA, "alpha-one", "Alpha one for the filter"),
     (BETA, "beta-one", "Beta one for the filter"),
@@ -75,8 +81,8 @@ POSTS = (
     (ALPHA, "alpha-two", "Alpha two for the filter"),
     (BETA, "shared-doc", "The shared document, in beta"),
 )
-ALL_CARDS = ["alpha-one", "beta-one", "beta-two", "alpha-two", "shared-doc"]
-ALPHA_CARDS = ["alpha-one", "shared-doc", "alpha-two"]
+ALL_CARDS = ["alpha-one", "alpha-two", "beta-one", "beta-two", "shared-doc"]
+ALPHA_CARDS = ["alpha-one", "alpha-two", "shared-doc"]
 BETA_CARDS = ["beta-one", "beta-two", "shared-doc"]
 CHANNEL_OPTIONS = [[ALPHA, "alpha team"], [BETA, "beta team"]]
 DOCS_OPTIONS = [[ALL, "All"], *CHANNEL_OPTIONS]
