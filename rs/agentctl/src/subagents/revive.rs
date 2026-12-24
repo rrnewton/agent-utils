@@ -6873,6 +6873,78 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(())
     }
 
+    /// Move this operation's journal into `handoff` under
+    /// `token`, whole apart from the phase, and answer the path
+    /// it stands at now. A journal already there isn't rewritten.
+    ///
+    /// The document deliberately keeps naming the generation the
+    /// operation started under, its departure account included:
+    /// the phase and the path are what prove a revive of `token`
+    /// this operation's and what send a severing rerun down the
+    /// handoff branch, where the account names the tokens whose
+    /// markers clear and nobody is prepared again. The copy lands
+    /// before the old unlink on purpose, since the other order
+    /// could lose the journal whole; a crash or a failed unlink
+    /// between them leaves a duplicate, which the rerun reads past
+    /// (the exact-token handoff comes first) and success sweeps.
+    /// A copy of this same operation already standing in
+    /// `handoff` at the destination wins, because a concurrent
+    /// rerun may have patched facts into it that this copy can't
+    /// know. Anything else there is another journal, and the
+    /// move refuses rather than landing over it, with this
+    /// operation's journal left where it stood.
+    fn move_switch_journal_to_handoff(&self, journal_path: &Path, token: &str) -> Result<PathBuf> {
+        let retry = self
+            .registry
+            .join(".restarts")
+            .join(format!("{token}.json"));
+        let bytes = fs::read(journal_path)
+            .map_err(|error| fail(format!("switch journal could not be read back: {error}")))?;
+        let mut document: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| fail(format!("switch journal could not be parsed: {error}")))?;
+        if retry == journal_path && document["phase"] == "handoff" {
+            return Ok(retry);
+        }
+        if retry != journal_path {
+            match fs::read(&retry) {
+                Ok(standing) => {
+                    let standing: Option<Value> = serde_json::from_slice(&standing).ok();
+                    match standing.filter(|standing| {
+                        super::coordination::same_switch_operation(&document, standing)
+                    }) {
+                        Some(standing) if standing["phase"] == "handoff" => {
+                            let _ = fs::remove_file(journal_path);
+                            return Ok(retry);
+                        }
+                        Some(_) => {}
+                        None => {
+                            return Err(fail(
+                                "a different journal stands where this operation's \
+                                 handoff journal belongs; it wasn't overwritten, and \
+                                 this operation's journal remains where it stood, so \
+                                 finish the journal that's in the way (or have an \
+                                 operator remove it) and rerun the command",
+                            ));
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(fail(format!(
+                        "the journal standing where this handoff belongs could not be \
+                         read: {error}"
+                    )));
+                }
+            }
+        }
+        document["phase"] = json!("handoff");
+        agent::atomic_json(&retry, &document)?;
+        if retry != journal_path {
+            let _ = fs::remove_file(journal_path);
+        }
+        Ok(retry)
+    }
+
     /// The rerun that finishes one standing switch or replace
     /// journal, in the words every refusal and owed note shares.
     /// The escape rides beside it, because a fence without one
@@ -10202,6 +10274,31 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // about a launch that already happened.
         let handoff_revive = handoff_pending
             && (revive_pending || self.revive_liveness(&record) == ProcessLiveness::Dead);
+        if handoff_pending {
+            // The journal takes its handoff form at this record's
+            // token before anything revives the lane, rather than
+            // only after a revive returns. A crash between the
+            // original revive and that later move — the designed
+            // "landed in another pane" error returns before it
+            // too — leaves the only copy in `exited` under the
+            // original token, and `handoff_pending` reads it as a
+            // handoff only while no revive stands. A dead lane's
+            // rerun then started a revive beside that copy, and a
+            // crash inside it erased both facts at once: the
+            // standing revive flipped `handoff_pending` off, and
+            // the claim's ownership proof wants `handoff` at the
+            // revive's old token, which neither the phase nor the
+            // path satisfied, so the lane wedged with no verb at
+            // `ready`. Moving the journal here carries the
+            // ownership and the departure decision together. The
+            // claim already proved this journal the lane's own
+            // under its locks and refused every stranger reserving
+            // its names, so a handoff standing away from a pending
+            // revive still refuses there and never reaches this
+            // move; a journal already in handoff form isn't
+            // rewritten.
+            journal_path = self.move_switch_journal_to_handoff(&journal_path, &record.token)?;
+        }
         if handoff_pending && !handoff_revive {
             // The harness already runs in the pane; only the slot
             // rebind or handoff is owed, so nothing is revived again.
@@ -10268,28 +10365,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // rebind or handoff then leaves the same reachable rerun a
             // returned error does, and success deletes it below. A
             // journal this call just wrote that won't read back is an
-            // error, never a rerun printed over nothing. The copy
-            // lands before the old unlink on purpose, since the other
-            // order could lose the journal whole; a crash or a failed
-            // unlink between them leaves a duplicate, which the rerun
-            // reads past (the exact-token handoff comes first) and
-            // success sweeps below.
-            let retry = self
-                .registry
-                .join(".restarts")
-                .join(format!("{}.json", new.token));
-            if retry != journal_path {
-                let bytes = fs::read(&journal_path).map_err(|error| {
-                    fail(format!("switch journal could not be read back: {error}"))
-                })?;
-                let mut doc: Value = serde_json::from_slice(&bytes).map_err(|error| {
-                    fail(format!("switch journal could not be parsed: {error}"))
-                })?;
-                doc["phase"] = json!("handoff");
-                agent::atomic_json(&retry, &doc)?;
-                let _ = fs::remove_file(&journal_path);
-                journal_path = retry;
-            }
+            // error, never a rerun printed over nothing, and a
+            // journal already at the new token still takes the
+            // `handoff` phase, which the old path comparison skipped.
+            journal_path = self.move_switch_journal_to_handoff(&journal_path, &new.token)?;
         }
         if let Some(tab) = &new.tab_id {
             let _ = self.client.rename_tab(tab, name);

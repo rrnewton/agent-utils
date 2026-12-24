@@ -5,8 +5,8 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
-0.51.1 through 0.51.6 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.6 are one unlanded stack over 0.50.9, so nobody
+0.51.1 through 0.51.7 are breaking patches, which doesn't contradict that
+rule. 0.51.0 through 0.51.7 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
@@ -15,6 +15,104 @@ commit below it. Once 0.51 lands, a breaking change needs a new minor
 again.
 
 ## [Unreleased]
+
+## [0.51.7] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. A switch or
+  replace rerun puts its journal into `handoff` at the record's token
+  before it revives the lane, so a crash inside that revive no longer
+  wedges a lane whose only journal still stood in `exited` under the
+  original token — the window 0.51.6's ownership proof didn't reach,
+  where no verb could finish either journal at `ready` — and a
+  different journal already standing where the handoff belongs now
+  refuses by name instead of being landed over. Python reads a
+  passed or invalid `not_after` in `inbox/` as Rust does, standing
+  at its turn or landing during a wait, so the prompt goes aside
+  expired instead of filing a spent one possibly submitted, typing
+  a clear one, or refusing the queue before selection; only a
+  future hand edit there still refuses whole, since writers put a
+  real deadline in `inbox.v2/`.
+  The internal `agent-queue` crate stays at its unlanded 0.2.0,
+  because no crate code or constraint moved, so agent-teams needs no
+  new patch either.
+
+- The handoff journal takes its handoff form first (owner 358
+  review). 0.51.6 proved a handoff revive by the journal standing in
+  `handoff` at the revive's old token, but a crash between the
+  original revive and the journal move — the designed "landed in
+  another pane" error returns before that move too — leaves the only
+  copy in `exited` under the original token, and nothing moved it
+  before a dead lane's rerun revived the lane. A crash inside that
+  revive then erased both facts at once: the standing revive stopped
+  the journal reading as a handoff, and neither the phase nor the
+  path satisfied the ownership proof. The rerun now
+  normalizes the journal before anything revives the lane, which
+  carries the ownership and the departure decision together, since
+  the document keeps naming the generation the operation started
+  under, its departure account included: a severing rerun still
+  takes the handoff branch and prepares nobody, and an unproven
+  `launching` candidate still needs the explicit
+  `--abandon-candidate`. A journal already in handoff form isn't
+  rewritten, the copy lands before the old unlink so a crash between
+  them leaves a duplicate the rerun reads past, and the same helper
+  serves the move after a revive mints a new token, where a journal
+  already at that token now takes the `handoff` phase the old path
+  comparison skipped. A copy of this same operation already standing
+  at the destination wins, because a concurrent rerun may have
+  patched facts into it; anything else there is another journal, and
+  the move refuses rather than landing over it, with this operation's
+  journal left where it stood. One limit stays: a departure marker
+  for the current token beside a crashed handoff revive still
+  refuses at the claim's pin, with its escape named, even though the
+  handoff would clear that token later. The committed matrix gains
+  the pre-move shape for a replace and a switch at `launching`,
+  `launched` and `ready`, a duplicate and a nested handoff, the
+  no-crash controls, a planted departure marker on disk beside
+  another lane's, and the strangers, the journal in the way included.
+
+- Python's set-aside reading learns the deadline (owner 358 review).
+  Rust's attempt bound asks `set_aside_reason`, which covers a passed
+  or invalid `not_after` beside the retirement, while Python asked
+  `_retired` alone, so the two editions didn't give the same answer
+  in the same words the way 0.51.6 claimed. `_set_aside_reason` is
+  the queue crate's reading in its order and its words: a cancelled
+  copy outranks a tombstone, which keeps its own reason where it can
+  be read, and both outrank the deadline; a null or future deadline
+  is no deadline, equality has passed, and anything that isn't whole
+  unsigned milliseconds expires as invalid, because typing on a
+  guessed reading of a damaged bound is the one answer its writer
+  didn't allow. The drain asks it wherever it judges a prompt it
+  selected itself — the item's turn, the attempt bound spent or clear, a
+  readiness refusal, the last look before typing, and the returns
+  from typing that didn't stage or misrouted — so a deadline that
+  lands during a wait, or passes during one, ends `expired` in
+  `cancelled/` with Rust's detail, bounded at 2,400 bytes, under the
+  identifier the file name carries. Work behind it goes on, a barrier
+  set aside this way holds nothing where one filed at the bound goes
+  on holding, and under a caller's smaller budget the deadline still
+  wins rather than stopping the drain pending. Selection follows
+  the same reading: a passed or invalid `not_after` in `inbox/` no
+  longer refuses the queue, so a standing spent, clear, invalid or
+  typed document gets the answer Rust gives it — a clean copy in the
+  expiry pass, which now asks the same reading instead of spelling a
+  passed deadline a second way, and a typed one at its turn before
+  the gate — while `inbox.v2/` and a future hand edit in `inbox/`
+  still refuse whole. The cross differential covers the spent, clear
+  and invalid races, those standing shapes, and the future split,
+  rather than typing the expired prompt in its control.
+
+- One guide sentence takes its real scope, and no code changed for
+  it. `drain --deadline` isn't
+  quite "starts no prompt after that many seconds" in Python, where
+  an idle pane's zero-length readiness probe still succeeds, so a
+  drain whose deadline has already passed can type there; Rust stops
+  at its loop head. The guide, matrix, queue docs and Rust CLI help
+  carry all of it — the quickstart, skills and Python help already
+  stated the handoff and the bound at a scope that's true now — and
+  the 0.51.6 entry is corrected below where its sentences weren't
+  true of that commit.
 
 ## [0.51.6] - 2026-12-24
 
@@ -120,7 +218,14 @@ again.
   barrier with no claim for the drain scans to settle. The guide,
   matrix, quickstart, skills, queue docs and CLI help in both editions
   carry all of it, with the 0.51.5 entry corrected below where its
-  sentences weren't true of that commit.
+  sentences weren't true of that commit. (Two of the four weren't
+  whole here, and 0.51.7 closes them. The handoff proof reached only
+  a journal the move had already put in `handoff`, so a crash between
+  the original revive and that move, then another inside the rerun's
+  revive, wedged the lane with no verb at `ready`; and Python's bound
+  asked about a retirement alone, so a `not_after` landing during the
+  wait filed a spent prompt possibly submitted and typed a clear one,
+  and a queue holding one at selection refused whole.)
 
 ## [0.51.5] - 2026-12-24
 

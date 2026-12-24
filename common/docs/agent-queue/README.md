@@ -149,7 +149,14 @@ consuming program's guide states which filings may requeue. That bound
 does have to follow the claim, though: a drainer that reloads and merges
 copies after a readiness wait re-derives the count from the merged
 document and judges it again, as agentctl's editions do, or a copy
-arriving during the wait could type work whose attempts are spent. The
+arriving during the wait could type work whose attempts are spent. That
+judgement has to ask the set-aside reading first, retirement and a
+passed or invalid `not_after` alike, or the spent copy files
+possibly submitted and a clear one types too late. Selection has
+to agree with that judgement, or the standing document gets no
+answer where the racing one does: agentctl's Python edition drains
+a passed or invalid `inbox/` deadline expired and refuses only the
+lane writers use, `inbox.v2/`, beside a future hand edit. The
 closing duplicate-hold rescan is the drainer's too, over the paths it
 selected, since only it knows what that drain was asked to take.
 

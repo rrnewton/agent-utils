@@ -2879,6 +2879,191 @@ def test_the_attempt_bound_is_judged_again_on_the_reloaded_item(
     assert sidecar["outcome"] == "invalid_message", sidecar
     assert "invalid nonnegative integer delivery_attempts" in sidecar["error"]
 
+    # A deadline a hand edit landed during the wait wins over the
+    # bound, as Rust's `set_aside_reason` has it. This edition asked
+    # `_retired` alone here, so a spent copy filed possibly submitted
+    # where Rust set it aside expired, and a clear copy typed a
+    # prompt whose writer had already said it was too late for it.
+    # The same documents standing at selection get the same answer
+    # below, which is what makes this a shared judgement rather than
+    # a race-only repair.
+    expired_cases: tuple[tuple[str, dict[str, object], dict[str, object], bool], ...] = (
+        ("race-expired-spent", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                                "not_after": 1000}, {}, False),
+        ("race-expired-clear", {"not_after": 1000}, {}, False),
+        ("race-invalid-spent", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                                "not_after": "soon"}, {}, False),
+        ("race-invalid-clear", {"not_after": []}, {}, False),
+        # Under a caller's smaller budget the deadline still wins, so
+        # the drain goes on rather than stopping pending.
+        ("race-expired-budget", {"delivery_attempts": 2, "tui_delivery_attempts": 2,
+                                 "not_after": 1000}, {"max_attempts": 2}, False),
+        # A barrier set aside this way holds nothing behind it, where
+        # one filed at the bound above goes on holding.
+        ("race-expired-barrier", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                                  "not_after": 1000}, {}, True),
+    )
+    for label, fields, options, barrier in expired_cases:
+        def landing(q: Path, edit: dict[str, object] = fields) -> None:
+            _edit(q / "inbox/teach-1.json", **edit)
+
+        fake, queue, result = racing(label, landing, barrier=barrier, **options)
+        assert fake.submitted == ["later work"], (label, result)
+        assert result.cancelled == ("teach-1",) and result.quarantined == (), (label, result)
+        assert result.delivered == ("later-1",) and result.pending == (), (label, result)
+        assert result.outcome == "delivered" and result.blocked is None, (label, result)
+        assert _copies(queue, "teach-1") == [queue / "cancelled/teach-1.json"], label
+        aside = json.loads((queue / "cancelled/teach-1.json").read_text())
+        assert aside["delivery_state"] == "cancelled", (label, aside)
+        assert aside["cancel_reason"] == "expired", (label, aside)
+        if fields["not_after"] == 1000:
+            detail = str(aside["cancel_detail"])
+            assert detail.startswith("not_after 1000 passed at "), (label, aside)
+            assert detail.removeprefix("not_after 1000 passed at ").isdigit(), (label, aside)
+        else:
+            assert aside["cancel_detail"] == (
+                'invalid not_after "soon"' if fields["not_after"] == "soon"
+                else "invalid not_after []"), (label, aside)
+        # Nothing typed it, so neither the at-most-once stamps nor a
+        # transcript baseline rides into the record Rust writes.
+        assert "possibly_submitted" not in aside, (label, aside)
+        assert "transcript_baseline" not in aside, (label, aside)
+        assert aside.get("delivery_attempts", 0) == fields.get("delivery_attempts", 0)
+
+    # A deadline that hasn't passed, and a null one, are no reason to
+    # set anything aside: both copies type in their order.
+    for label, not_after in (("race-future", int((time.time() + 3600) * 1000)),
+                             ("race-null", None)):
+        def timely(q: Path, value: object = not_after) -> None:
+            _edit(q / "inbox/teach-1.json", not_after=value)
+
+        fake, queue, result = racing(label, timely)
+        assert fake.submitted == ["the teaching", "later work"], (label, result)
+        assert result.cancelled == () and result.outcome == "delivered", (label, result)
+        assert _copies(queue, "teach-1") == [queue / "processed/teach-1.json"], label
+
+    # Standing at selection, the same documents get the same
+    # answer, as Rust gives them. A clean copy ends in the managed
+    # drain's expiry pass and a copy carrying typing evidence, which
+    # that pass must skip, ends at its own turn before the gate; both
+    # say expired in the one set-aside reading's words. Only a future
+    # `not_after` in `inbox/` still refuses the queue whole, since
+    # writers put a real deadline in `inbox.v2/`.
+    standing_cases: tuple[tuple[str, dict[str, object], dict[str, object]], ...] = (
+        ("standing-spent", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                            "not_after": 1000}, {}),
+        ("standing-clear", {"not_after": 1000}, {}),
+        ("standing-invalid", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                              "not_after": "soon"}, {}),
+        ("standing-invalid-clear", {"not_after": []}, {}),
+        ("standing-typed", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                            "not_after": 1000, "possibly_submitted": True,
+                            "paste_written_at": 2.0}, {}),
+        ("standing-barrier", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                              "not_after": 1000, "possibly_submitted": True,
+                              "delivery_order": _BARRIER}, {}),
+        ("standing-budget", {"delivery_attempts": 2, "tui_delivery_attempts": 2,
+                             "not_after": 1000, "possibly_submitted": True},
+         {"max_attempts": 2}),
+    )
+    for label, fields, options in standing_cases:
+        manager, fake, queue = _worker(tmp_path, monkeypatch, label)
+        _queue_doc(queue, "inbox", "teach-1", "the teaching",
+                   queued_at=time.time() - 120, **fields)
+        _queue_doc(queue, "inbox", "later-1", "later work")
+        result = manager.drain("worker", **options)
+        assert fake.submitted == ["later work"], (label, result)
+        assert result.cancelled == ("teach-1",) and result.quarantined == (), (label, result)
+        assert result.delivered == ("later-1",) and result.pending == (), (label, result)
+        assert result.outcome == "delivered" and result.blocked is None, (label, result)
+        assert _copies(queue, "teach-1") == [queue / "cancelled/teach-1.json"], label
+        aside = json.loads((queue / "cancelled/teach-1.json").read_text())
+        assert aside["cancel_reason"] == "expired", (label, aside)
+        if fields["not_after"] == 1000:
+            detail = str(aside["cancel_detail"])
+            assert detail.startswith("not_after 1000 passed at "), (label, aside)
+            assert detail.removeprefix("not_after 1000 passed at ").isdigit(), (label, aside)
+        else:
+            assert aside["cancel_detail"] == (
+                'invalid not_after "soon"' if fields["not_after"] == "soon"
+                else "invalid not_after []"), (label, aside)
+        assert "possibly_submitted" not in aside, (label, aside)
+
+    # A gate doesn't keep an expired typed copy pending either: the
+    # turn asks the set-aside reading before it, as Rust does, so the
+    # filing that would have held it holds only the work behind it.
+    manager, fake, queue = _worker(tmp_path, monkeypatch, "standing-held")
+    _queue_doc(queue, "failed", "bar-1", "a filing", queued_at=time.time() - 3600,
+               delivery_order=_BARRIER, possibly_submitted=True,
+               delivery_error="the paste may have been submitted")
+    _queue_doc(queue, "inbox", "teach-1", "the teaching", queued_at=time.time() - 120,
+               not_after=1000, possibly_submitted=True)
+    result = manager.drain("worker")
+    assert fake.submitted == [] and result.cancelled == ("teach-1",), result
+    assert _copies(queue, "teach-1") == [queue / "cancelled/teach-1.json"]
+
+    # Null is no deadline standing either, and a future hand edit
+    # is the one shape selection still refuses, byte for byte.
+    manager, fake, queue = _worker(tmp_path, monkeypatch, "standing-null")
+    _queue_doc(queue, "inbox", "teach-1", "the teaching", not_after=None)
+    assert manager.drain("worker").delivered == ("teach-1",)
+    assert fake.submitted == ["the teaching"]
+    manager, fake, queue = _worker(tmp_path, monkeypatch, "standing-future")
+    _queue_doc(queue, "inbox", "teach-1", "the teaching",
+               not_after=int((time.time() + 3600) * 1000))
+    _queue_doc(queue, "inbox", "later-1", "later work")
+    before = {path.name: path.read_bytes() for path in (queue / "inbox").glob("*.json")}
+    with pytest.raises(AgentDeliveryError, match="which carries not_after"):
+        manager.drain("worker")
+    assert fake.submitted == []
+    assert {path.name: path.read_bytes()
+            for path in (queue / "inbox").glob("*.json")} == before
+
+
+def test_the_set_aside_reason_reads_a_deadline_as_rust_does(tmp_path: Path) -> None:
+    # The queue crate's table, in its words: retirement outranks a
+    # deadline, a null or future one is no deadline, equality has
+    # passed, and anything that isn't whole unsigned milliseconds
+    # expires as invalid rather than typing on a guess.
+    queue = tmp_path / "queue"
+    queue.mkdir(mode=0o700)
+    reason = delivery._set_aside_reason
+    assert reason(str(queue), "teach-1.json", {}, 1000) is None
+    assert reason(str(queue), "teach-1.json", {"not_after": None}, 2**64 - 1) is None
+    assert reason(str(queue), "teach-1.json", {"not_after": 1001}, 1000) is None
+    assert reason(str(queue), "teach-1.json", {"not_after": 1000}, 1000) == (
+        "expired", "not_after 1000 passed at 1000")
+    for value, shown in (("soon", '"soon"'), (-1, "-1"), (1.5, "1.5"), (1000.0, "1000.0"),
+                         (True, "true"), ([], "[]"), ({"b": 1, "a": 2}, '{"a":2,"b":1}')):
+        assert reason(str(queue), "teach-1.json", {"not_after": value}, 1000) == (
+            "expired", f"invalid not_after {shown}"), value
+    # Past u64 isn't a deadline serde could have read either.
+    past = reason(str(queue), "teach-1.json", {"not_after": 2**64}, 1000)
+    assert past is not None and past[0] == "expired" and past[1].startswith(
+        "invalid not_after "), past
+    # A tombstone keeps its own words, a torn one says nothing, and
+    # the cancelled copy outranks both the tombstone and the deadline.
+    _tombstone(queue, "teach-1", reason="go without it")
+    assert reason(str(queue), "teach-1.json", {"not_after": 1000}, 2000) == (
+        "cancelled", "go without it")
+    (queue / "cancel/torn-1.json").write_text("{torn", encoding="utf-8")
+    assert reason(str(queue), "torn-1.json", {"not_after": 1000}, 2000) == ("cancelled", "")
+    _queue_doc(queue, "cancelled", "teach-1", "the teaching",
+               cancel_reason="cancelled", cancel_detail="go without it")
+    assert reason(str(queue), "teach-1.json", {"not_after": 1000}, 2000) == (
+        "cancelled", "already retired")
+    # Expiry asks the same reading, invalid included, so a managed
+    # drain doesn't spell a standing prompt a second way.
+    for label, value, detail in (("past", 1000, "not_after 1000 passed at 100000000"),
+                                 ("invalid", "soon", 'invalid not_after "soon"'),
+                                 ("float", 1000.0, "invalid not_after 1000.0")):
+        aged = tmp_path / f"expiry-{label}"
+        _queue_doc(aged, "inbox", "w-1", "work", queued_at=99999.0, not_after=value)
+        assert delivery.expire_pending(str(aged), 60.0, 100000.0) == ["w-1"], label
+        aside = json.loads((aged / "cancelled/w-1.json").read_text())
+        assert aside["cancel_reason"] == "expired", (label, aside)
+        assert aside["cancel_detail"] == detail, (label, aside)
+
 
 def test_a_drain_names_a_duplicate_hold_it_never_reached(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

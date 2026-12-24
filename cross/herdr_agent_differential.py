@@ -375,6 +375,26 @@ def after_write(text):
     # A typed goal command opens its replacement picker.
     if state.get("goal_menu") and text.startswith("/goal "):
         state["picker_open"] = True
+    # A hand edit that lands in this case's queue while a drain is
+    # typing the prompt ahead of it (owner 358): selection has
+    # already happened, which is exactly the window a drain-start
+    # refusal can't see. One edit, on the named submission, and only
+    # inside the case directory.
+    edit = state.get("queue_edit_on_submit")
+    if isinstance(edit, dict) and edit.get("text") == text:
+        state.pop("queue_edit_on_submit", None)
+        path = os.path.realpath(os.path.join(root, str(edit["path"])))
+        if os.path.commonpath((path, root)) != root:
+            print("queue edit outside the case", file=sys.stderr)
+            save()
+            raise SystemExit(1)
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+        document.update(edit["fields"])
+        temporary = f"{path}.{os.getpid()}.tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(document, handle)
+        os.replace(temporary, path)
     # Injected transport behavior once a prompt has reached the agent.
     if state.get("run_mode") == "gate":
         save()

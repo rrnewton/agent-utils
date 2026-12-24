@@ -3717,8 +3717,14 @@ def queue_lane_refusal(root: str) -> str | None:
 
     A queue with prompts in ``inbox.v2/`` (where a proved
     ``raw_slash`` command, #2838), a waiting tombstone in ``cancel/``, or an inbox prompt
-    that carries ``not_after`` or ``raw_slash`` holds prompts this edition would type
-    without honouring their expiry, tombstone or sender proof. Prompts already set aside
+    that carries a future ``not_after`` or ``raw_slash`` holds prompts this edition
+    would type without honouring their expiry, tombstone or sender proof. A passed
+    or invalid ``not_after`` in ``inbox/`` blocks nothing: the drain sets that prompt
+    aside expired in Rust's order and words, standing at its turn just as it does a
+    deadline that lands during a wait, and a null one is no deadline at all. Writers
+    still put a real deadline in ``inbox.v2/``, so the future value this refuses is
+    a hand edit, and typing it here would promise a deadline across a wait this
+    edition never selected it for. Prompts already set aside
     in ``cancelled/`` need nothing from this edition, so they alone do not block it;
     ``_enqueue`` still refuses their identifiers. A spent tombstone doesn't
     block it either, since only settled copies stand beside one and the
@@ -3758,9 +3764,11 @@ def queue_lane_refusal(root: str) -> str | None:
         except (OSError, ValueError):
             continue
         if isinstance(document, dict):
-            for key in ("not_after", "raw_slash"):
-                if key in document:
-                    return f"queue {root} holds {name}, which carries {key}"
+            if "raw_slash" in document:
+                return f"queue {root} holds {name}, which carries raw_slash"
+            not_after = document.get("not_after")
+            if (type(not_after) is int and _now_millis() < not_after <= _U64_MAX):
+                return f"queue {root} holds {name}, which carries not_after"
     return None
 
 
@@ -3811,16 +3819,78 @@ def _retired(root: str, basename: str) -> bool:
             or os.path.lexists(os.path.join(root, "cancelled", basename)))
 
 
-def _set_aside_retired(root: str, source: str, document: dict[str, object], *,
-                       max_artifact_bytes: int | None = None) -> None:
-    """Move the untyped item at `source` to ``cancelled/`` as retired, or
-    remove it when the authoritative cancelled copy already exists (#2022)."""
+def _now_millis() -> int:
+    """The current time in Unix milliseconds, the unit of ``not_after``."""
+    return max(0, time.time_ns() // 1_000_000)
+
+
+def _set_aside_reason(root: str, basename: str, document: dict[str, object],
+                      now_millis: int) -> tuple[str, str] | None:
+    """Why `basename` must not type at `now_millis`, or None.
+
+    The queue crate's ``set_aside_reason`` in its order and its words:
+    a copy already in ``cancelled/`` outranks a tombstone, which keeps
+    its own reason where it can be read, and both outrank the item's
+    ``not_after``. A null deadline is no deadline, equality has
+    passed, and anything that isn't whole unsigned milliseconds
+    expires as invalid, because typing on a guessed reading of a
+    damaged bound is the one answer its writer didn't allow. The drain
+    asks it of a document standing at its turn and of one a hand edit
+    landed during a wait alike; only a future ``not_after`` in
+    ``inbox/`` still refuses the queue whole at selection.
+    """
+    if os.path.lexists(os.path.join(root, "cancelled", basename)):
+        return "cancelled", "already retired"
+    tombstone = os.path.join(root, "cancel", basename)
+    if os.path.lexists(tombstone):
+        try:
+            found = _read_queue_json(tombstone, "queue tombstone", require_private=False)
+        except (AgentDeliveryError, OSError):
+            found = None
+        reason = found.get("reason") if isinstance(found, dict) else None
+        return "cancelled", reason if isinstance(reason, str) else ""
+    not_after = document.get("not_after")
+    if not_after is None:
+        return None
+    if type(not_after) is int and 0 <= not_after <= _U64_MAX:
+        if not_after > now_millis:
+            return None
+        return "expired", f"not_after {not_after} passed at {now_millis}"
+    try:
+        shown = json.dumps(not_after, ensure_ascii=False, separators=(",", ":"),
+                           sort_keys=True)
+    except RecursionError:
+        shown = "a deeply nested value"
+    return "expired", f"invalid not_after {shown}"
+
+
+def _bounded_cancel_reason(reason: str) -> str:
+    """`reason` within the queue crate's 2,400 bytes, cut and marked."""
+    marker = "… [truncated]"
+    encoded = reason.encode("utf-8")
+    if len(encoded) <= 2400:
+        return reason
+    end = 2400 - len(marker.encode("utf-8"))
+    return encoded[:end].decode("utf-8", errors="ignore") + marker
+
+
+def _set_aside(root: str, source: str, document: dict[str, object],
+               reason: str, detail: str, *,
+               max_artifact_bytes: int | None = None) -> str:
+    """Move the untyped item at `source` to ``cancelled/``, or remove it
+    when the authoritative cancelled copy already exists (#2022).
+
+    The queue crate's ``set_aside``, field for field, and it returns
+    the identifier the file name carries: a lone misnamed item goes
+    aside under the name a claim would have moved, not the one its
+    document claims.
+    """
     for field in ("possibly_submitted", "inflight_at", "paste_tracking",
                   "inflight_from", "paste_started_at", "delivery_claimed_at"):
         document.pop(field, None)
     document["delivery_state"] = "cancelled"
-    document["cancel_reason"] = "cancelled"
-    document["cancel_detail"] = "already retired"
+    document["cancel_reason"] = reason
+    document["cancel_detail"] = _bounded_cancel_reason(detail)
     document["cancelled_at"] = time.time()
     _atomic_json(source, document, max_artifact_bytes=max_artifact_bytes)
     cancelled = os.path.join(root, "cancelled")
@@ -3837,7 +3907,16 @@ def _set_aside_retired(root: str, source: str, document: dict[str, object], *,
     # would leave no item for a Rust drain to clear it with. Only a
     # spent one goes, since a live duplicate in another lane, or a
     # barrier filing whose release hasn't settled, still needs it.
+    _remove_claim_lock(os.path.join(root, "inflight"), os.path.basename(source))
     _consume_spent_tombstone(root, os.path.basename(source))
+    return os.path.basename(source).removesuffix(".json")
+
+
+def _set_aside_retired(root: str, source: str, document: dict[str, object], *,
+                       max_artifact_bytes: int | None = None) -> None:
+    """Set an untyped retired item aside, as this edition always has."""
+    _set_aside(root, source, document, "cancelled", "already retired",
+               max_artifact_bytes=max_artifact_bytes)
 
 
 def _failure_document(
@@ -5994,11 +6073,12 @@ def _expire_pending(
                 continue
         if _ever_typed(document):
             continue
-        detail: str | None = None
-        not_after = document.get("not_after")
-        if isinstance(not_after, (int, float)) and not isinstance(not_after, bool):
-            if float(not_after) <= now_seconds * 1000.0:
-                detail = "expired: not_after passed; never typed"
+        # The one set-aside reading, as Rust's expiry asks it: a
+        # passed or invalid deadline ends here in the drain's own
+        # words, so a managed drain doesn't spell the same standing
+        # prompt differently from the turn behind it.
+        aside = _set_aside_reason(root, name, document, int(now_seconds * 1000))
+        detail = aside[1] if aside is not None and aside[0] == "expired" else None
         queued_at = document.get("queued_at")
         # The pending bound never ends an ordering item, or work a
         # barrier holds or has held: a paused or long-blocked lane
@@ -6037,7 +6117,7 @@ def _expire_pending(
         _validate_private_directory(cancelled, "queue state directory", tighten=True)
         document["delivery_state"] = "cancelled"
         document["cancel_reason"] = "expired"
-        document["cancel_detail"] = detail
+        document["cancel_detail"] = _bounded_cancel_reason(detail)
         document["cancelled_at"] = now_seconds
         _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
         _transition(path, os.path.join(cancelled, name), max_artifact_bytes=max_artifact_bytes)
@@ -6625,22 +6705,32 @@ def _attempt_bound(
     document the reload judgment left after the readiness wait, when
     a copy that arrived while the lock was dropped can have spent
     the count — and both asks have to give the same answer, so they
-    share this one reading. Rust's ``attempt_bound`` is the same
-    judgment in the same words. Returns ``clear``, ``filed``,
-    ``cancelled``, or ``blocked`` with the words the drain result
-    carries, so a spent prompt can never end pending under a result
-    that reads delivered.
+    share this one reading. Rust's ``attempt_bound`` gives the same
+    answer in the same words, though it asks about a clear count's
+    deadline at its last look before typing instead; asking here
+    keeps a transcript baseline and the at-most-once stamps out of a
+    record nothing typed. Returns ``clear``, ``filed``,
+    ``cancelled`` with the identifier it went aside under, or
+    ``blocked`` with the words the drain result carries, so a spent
+    prompt can never end pending under a result that reads delivered.
     """
+    # A retirement or a deadline that landed while this item was read
+    # wins over the bound, spent or clear: filing it, writing it
+    # pending, or typing it would each answer against the word that
+    # settled it (#2022). Rust asks `set_aside_reason`, which covers
+    # a passed or invalid `not_after` beside the retirement; this
+    # edition asked `_retired` alone, so a hand edit during the
+    # readiness wait filed a spent prompt possibly submitted and
+    # typed a clear one whose writer had said it was too late.
+    aside = _set_aside_reason(root, os.path.basename(path), document, _now_millis())
+    if aside is not None:
+        reason, detail = aside
+        return "cancelled", (
+            _set_aside(root, path, document, reason, detail,
+                       max_artifact_bytes=max_artifact_bytes)
+            if os.path.exists(path) else identifier)
     if attempts < max_attempts:
         return "clear", None
-    # A retirement that landed while this item was read wins over the
-    # bound: filing it, or writing pending here, would
-    # resurrect it (#2022).
-    if _retired(root, os.path.basename(path)):
-        if os.path.exists(path):
-            _set_aside_retired(root, path, document,
-                               max_artifact_bytes=max_artifact_bytes)
-        return "cancelled", None
     # At the queue's own bound the prompt is filed, in both editions,
     # and the prompts behind an ordinary one go on. Behind a barrier
     # they don't: the gate ranks the filing beside the pending
@@ -6961,11 +7051,17 @@ def _drain(
             if isinstance(recorded_error, str):
                 document["delivery_error"] = _bounded_error(recorded_error, max_artifact_bytes)
             identifier = str(document.get("id", os.path.basename(path)[:-5]))
-            # A retired prompt (tombstone, or a copy already in cancelled/)
-            # is set aside untyped, never typed or written back (#2022).
-            if _retired(root, os.path.basename(path)):
-                _set_aside_retired(root, path, document, max_artifact_bytes=max_artifact_bytes)
-                cancelled.append(identifier)
+            # A retired or expired prompt is set aside untyped, never
+            # typed or written back (#2022), in Rust's order: its own
+            # turn asks this before the gate, so a deadline that landed
+            # after selection isn't held or filed malformed instead.
+            # The reload below keeps Rust's other order, gate first.
+            aside = _set_aside_reason(
+                root, os.path.basename(path), document, _now_millis())
+            if aside is not None:
+                cancelled.append(_set_aside(
+                    root, path, document, aside[0], aside[1],
+                    max_artifact_bytes=max_artifact_bytes))
                 continue
             # The delivery orders, judged before pacing, the attempt
             # bound or any readiness wait, and keyed by the file name
@@ -6974,7 +7070,7 @@ def _drain(
             # pass it failed, and the next drain derives it again. A
             # malformed head files invalid here, at its own turn, and
             # then keeps holding the queue from failed/. An
-            # explicit cancellation above still wins over both.
+            # cancellation or deadline above still wins over both.
             gate = _delivery_order_gate(
                 root, os.path.basename(path)[:-5], document, max_artifact_bytes)
             if gate.kind == "held":
@@ -7004,7 +7100,7 @@ def _drain(
                 quarantined.append(identifier)
                 continue
             if bound == "cancelled":
-                cancelled.append(identifier)
+                cancelled.append(detail or identifier)
                 continue
             if bound == "blocked":
                 blocked = detail
@@ -7132,11 +7228,15 @@ def _drain(
                     # A tombstone or cancelled copy can land while the
                     # pane is yielded and leave the inbox item behind,
                     # because cancellation cannot take delivery then
-                    # (#2640).  Set it aside, never write it back as
-                    # pending or count a blocked pass for it.
-                    if _retired(root, os.path.basename(path)):
-                        _set_aside_retired(root, path, document, max_artifact_bytes=max_artifact_bytes)
-                        cancelled.append(identifier)
+                    # (#2640), and a deadline this drain already read can
+                    # pass during the wait.  Set it aside, never write it
+                    # back as pending or count a blocked pass for it.
+                    aside = _set_aside_reason(
+                        root, os.path.basename(path), document, _now_millis())
+                    if aside is not None:
+                        cancelled.append(_set_aside(
+                            root, path, document, aside[0], aside[1],
+                            max_artifact_bytes=max_artifact_bytes))
                         blocked = None
                         break
                     # Write back only what changed: an unchanged busy
@@ -7257,9 +7357,9 @@ def _drain(
                     break
                 # The attempt bound again, on the reloaded count: a
                 # copy that arrived during the wait gets the answer
-                # the same document standing at its turn would have
-                # got, rather than staying pending under a result
-                # that reads delivered.
+                # that same document standing at its turn would have
+                # got, deadline included, rather than staying pending
+                # under a result that reads delivered.
                 bound, detail = _attempt_bound(
                     root, path, failed, document, identifier, attempts,
                     max_attempts, max_artifact_bytes=max_artifact_bytes)
@@ -7267,7 +7367,7 @@ def _drain(
                     if bound == "filed":
                         quarantined.append(identifier)
                     elif bound == "cancelled":
-                        cancelled.append(identifier)
+                        cancelled.append(detail or identifier)
                     else:
                         blocked = detail
                     break
@@ -7310,20 +7410,26 @@ def _drain(
                     else:
                         _transition(inflight_path, path, max_artifact_bytes=max_artifact_bytes)
                     break
-                # The last retirement look before typing, after the
-                # inflight move and the claim (#2640, as in Rust): a
-                # tombstone or cancelled copy that landed during the
-                # readiness wait or the pane yield can leave the inbox
-                # item behind, because cancellation could not take
+                # The last look before typing, after the inflight
+                # move and the claim (#2640, as in Rust): a tombstone
+                # or cancelled copy that landed during the readiness
+                # wait or the pane yield can leave the inbox item
+                # behind, because cancellation could not take
                 # delivery then, so existence and a reload prove
-                # nothing about retirement.
-                if _retired(root, os.path.basename(path)):
+                # nothing about retirement. The same reading catches
+                # a deadline that passed while the baseline above was
+                # being read, which the bound couldn't have seen yet.
+                aside = _set_aside_reason(
+                    root, os.path.basename(path), document, _now_millis())
+                if aside is not None:
                     try:
-                        _set_aside_retired(root, inflight_path, document, max_artifact_bytes=max_artifact_bytes)
+                        gone = _set_aside(
+                            root, inflight_path, document, aside[0], aside[1],
+                            max_artifact_bytes=max_artifact_bytes)
                     finally:
                         os.close(claim_descriptor)
                     _remove_claim_lock(inflight, os.path.basename(path))
-                    cancelled.append(identifier)
+                    cancelled.append(gone)
                     break
                 try:
                     # Typing runs without the queue lock (#1480); the item is
@@ -7398,11 +7504,15 @@ def _drain(
                         document["delivery_error"] = blocked
                         document["delivery_blocked_at"] = time.time()
                         _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                        # A retirement that landed while typing wins over
+                        # A retirement, or a deadline that passed, while
+                        # typing wins over
                         # the return to inbox (#2022).
-                        if _retired(root, os.path.basename(path)):
-                            _set_aside_retired(root, inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                            cancelled.append(identifier)
+                        aside = _set_aside_reason(
+                            root, os.path.basename(path), document, _now_millis())
+                        if aside is not None:
+                            cancelled.append(_set_aside(
+                                root, inflight_path, document, aside[0], aside[1],
+                                max_artifact_bytes=max_artifact_bytes))
                             retained_path = os.path.join(root, "cancelled", os.path.basename(path))
                         else:
                             _transition(inflight_path, path, max_artifact_bytes=max_artifact_bytes)
@@ -7470,11 +7580,15 @@ def _drain(
                         document["delivery_state"] = "pending"
                         document["delivery_error"] = _bounded_error(str(misroute_error), max_artifact_bytes)
                         _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                        # A retirement that landed while typing wins over
+                        # A retirement, or a deadline that passed, while
+                        # typing wins over
                         # the return to inbox (#2022).
-                        if _retired(root, os.path.basename(path)):
-                            _set_aside_retired(root, inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                            cancelled.append(identifier)
+                        aside = _set_aside_reason(
+                            root, os.path.basename(path), document, _now_millis())
+                        if aside is not None:
+                            cancelled.append(_set_aside(
+                                root, inflight_path, document, aside[0], aside[1],
+                                max_artifact_bytes=max_artifact_bytes))
                             retained_path = os.path.join(root, "cancelled", os.path.basename(path))
                             break
                         _transition(inflight_path, path, max_artifact_bytes=max_artifact_bytes)

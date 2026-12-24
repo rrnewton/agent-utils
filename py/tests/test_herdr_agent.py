@@ -1226,7 +1226,7 @@ def test_queues_using_rust_only_lanes_are_refused_before_anything_is_typed(
     if lane == "not_after":
         item = root / "inbox" / "first.json"
         document = json.loads(item.read_text(encoding="utf-8"))
-        document["not_after"] = 1
+        document["not_after"] = 4_102_444_800_000  # future: passed ones drain expired
         item.write_text(json.dumps(document), encoding="utf-8")
     else:
         (root / lane).mkdir(mode=0o700)

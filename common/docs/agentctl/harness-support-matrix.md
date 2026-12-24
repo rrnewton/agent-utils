@@ -213,8 +213,17 @@ exact original in `raw_text` (else `text`).
   reload merged after readiness, through the same judgement as at the
   turn, so a copy arriving during the unlocked wait with a spent count
   files, stays pending under a smaller budget, or goes aside where a
-  retirement or a passed `not_after` wins; it never types or starts a
-  batch, and no harness cell diverges here. Watch tells the
+  retirement, or a passed or invalid `not_after`, wins over the
+  bound spent or clear, in the queue crate's order and words; it
+  never types or starts a batch, and no harness cell diverges here.
+  A standing passed or invalid `not_after` in `inbox/` gets that
+  same answer in both editions too, clean in the expiry pass or
+  typed at its turn; Python refuses only `inbox.v2/` and a future
+  hand edit in `inbox/`, since writers put a real deadline in the
+  second lane. A drain's own
+  `--deadline` splits them too, since Rust stops at its loop head
+  where Python's idle pane still types once that deadline has
+  passed. Watch tells the
   sender and the coordinator once each (`report_undelivered` in
   `rs/agentctl/src/agent_watch.rs`), and names the prompt a drain stops at
   by id, age and reason.
@@ -2419,7 +2428,15 @@ under ordinary revive rules, which is what makes a dead legacy replace
 reachable, and it finishes the revive its own handoff started where a
 crash interrupted that revive. The handoff journal standing at the
 revive's old token proves that revive this operation's, even beside a
-crash copy, a re-prepared departure or a marker success already cleared;
+crash copy, a re-prepared departure or a marker success already cleared,
+because the rerun normalizes the journal into `handoff` at the
+record's token before it revives anything — the copy a crash left in
+`exited` under the original token included, its departure account
+kept, so ownership and the departure decision travel together and a
+different journal already standing where the handoff belongs refuses
+by name instead of being landed over. A departure marker for the
+current token beside a crashed handoff revive still refuses at the
+claim's pin, escape named;
 a bare revive before the target save stays a stranger's, a severing
 handoff prepares nobody, and an unproven candidate still needs the
 explicit abandonment. A handoff-phase journal never takes the exit path, with

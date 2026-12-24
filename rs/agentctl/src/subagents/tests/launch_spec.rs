@@ -6866,8 +6866,9 @@ fn finish_crashed_handoff(fixture: &Fixture, record: &AgentRecord, label: &str) 
     assert!(
         crate::subagents::coordination::read_departures(&fixture.root.join("registry"))
             .markers
-            .is_empty(),
-        "{label}: a departure marker stands: {result}"
+            .iter()
+            .all(|marker| marker.agent != "mu-worker"),
+        "{label}: a departure marker for this lane stands: {result}"
     );
     let live = fixture.manager().load("mu-worker").unwrap();
     assert_ne!(live.token, record.token, "{label}: {result}");
@@ -6941,6 +6942,359 @@ fn a_switch_handoff_finishes_the_revive_its_own_crash_left() {
     let live = fixture.manager().load("worker").unwrap();
     assert_ne!(live.token, after.token, "{result}");
     assert!(!live.extra.contains_key("harness_switch"), "{live:?}");
+}
+
+/// The journal one window earlier than a crash copy: the original
+/// revive minted the live token and saved the marker, but a crash
+/// (or the designed "landed in another pane" error, which returns
+/// before the move too) kept the move from ever running. The only
+/// copy therefore stands in `exited` under the original token.
+/// `handoff_pending`'s second disjunct reads it as a handoff while
+/// no revive stands, which is exactly the fact a crash inside the
+/// rerun's revive used to erase.
+fn pre_move_journal(fixture: &Fixture, journal: &Path, original: &str) -> PathBuf {
+    let mut document = agent::read_private_json(journal).unwrap();
+    assert_eq!(document["token"], json!(original));
+    document["phase"] = json!("exited");
+    let path = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{original}.json"));
+    agent::atomic_json(&path, &document).unwrap();
+    fs::remove_file(journal).unwrap();
+    path
+}
+
+/// After a crash inside the rerun's revive, the journal already
+/// stands where the next run can prove that revive its own:
+/// `handoff` at the revive's old token, with the document still
+/// naming the generation the operation started under.
+fn assert_journal_normalized(
+    fixture: &Fixture,
+    record: &AgentRecord,
+    original: &str,
+    label: &str,
+) -> PathBuf {
+    let journal = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{}.json", record.token));
+    let document = agent::read_private_json(&journal)
+        .unwrap_or_else(|error| panic!("{label}: no journal at the record's token: {error}"));
+    assert_eq!(document["phase"], json!("handoff"), "{label}: {document}");
+    assert_eq!(document["token"], json!(original), "{label}: {document}");
+    journal
+}
+
+#[test]
+fn a_pre_move_replace_journal_finishes_the_revive_its_rerun_crashes() {
+    // The rerun treats the pre-move journal as its own handoff
+    // whenever the lane is dead and no revive stands, and a
+    // rerun nothing crashes finishes that way. A crash
+    // inside its revive flipped the shape, though: a revive now
+    // stood, so the second disjunct went false, and the ownership
+    // proof wants `handoff` at the live token, neither of which
+    // held. The replace sent the operator to a bare revive, the
+    // bare revive sent them back here, and at `ready` explicit
+    // abandon wasn't a verb either. Normalizing the journal
+    // before the revive carries the ownership and the departure
+    // decision together, where widening ownership alone would
+    // have left a severing rerun repreparing a departure its
+    // handoff had already settled.
+    for point in ["launching", "launched", "ready"] {
+        let label = format!("pre-move replace {point}");
+        let (fixture, record, journal) = realistic_handoff(true);
+        let departure = agent::read_private_json(&journal).unwrap()["replace"]["departure"].clone();
+        let old = pre_move_journal(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN);
+        crash_handoff_revive(&fixture, &record, point);
+        let journal = assert_journal_normalized(&fixture, &record, HANDOFF_ORIGINAL_TOKEN, &label);
+        assert_eq!(
+            agent::read_private_json(&journal).unwrap()["replace"]["departure"],
+            departure,
+            "{label}: the move changed the departure account"
+        );
+        assert!(!old.exists(), "{label}: the pre-move copy stands");
+        finish_crashed_handoff(&fixture, &record, &label);
+    }
+}
+
+#[test]
+fn a_pre_move_switch_journal_finishes_the_revive_its_rerun_crashes() {
+    // The switch half wedged identically, from a journal a real
+    // switch wrote. Nothing severs here, so the departure half of
+    // the normalization is the replace test's to prove; what this
+    // one owes is that the same move earns the switch its own
+    // revive back at every point the crash can land, the explicit
+    // abandon an unproven `launching` candidate still needs
+    // included.
+    for point in ["launching", "launched", "ready"] {
+        let label = format!("pre-move switch {point}");
+        let (fixture, after, journal) = owed_switch();
+        let original = agent::read_private_json(&journal).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(original, after.token, "{label}");
+        let old = pre_move_journal(&fixture, &journal, &original);
+        kill_lane(&fixture, &after);
+        forget_typed(&fixture);
+        super::super::revive::fail_once(point);
+        let error = switch_rerun(&fixture, &after.token, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("injected interruption"), "{label}: {error}");
+        let journal = assert_journal_normalized(&fixture, &after, &original, &label);
+        assert!(!old.exists(), "{label}: the pre-move copy stands");
+        let error = fixture
+            .manager()
+            .revive("worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("interrupted harness switch"),
+            "{label}: {error}"
+        );
+        let result = match switch_rerun(&fixture, &after.token, true) {
+            Ok(result) => result,
+            Err(error) if error.to_string().contains("refusing another launch") => {
+                let error = error.to_string();
+                assert!(error.contains("--abandon-candidate"), "{label}: {error}");
+                let error = fixture
+                    .manager()
+                    .revive_with("worker", false, None, TIMEOUT, true)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("candidate was abandoned")
+                        && error.contains("interrupted harness switch"),
+                    "{label}: {error}"
+                );
+                switch_rerun(&fixture, &after.token, true).unwrap_or_else(|error| {
+                    panic!("{label}: the rerun after the abandon refused: {error}")
+                })
+            }
+            Err(error) => panic!("{label}: the switch rerun refused: {error}"),
+        };
+        assert_eq!(result["notes"], json!([]), "{label}: {result}");
+        assert!(!journal.exists() && !old.exists(), "{label}: {result}");
+        assert_eq!(
+            fs::read_dir(fixture.root.join("registry/.restarts"))
+                .map(|entries| entries.count())
+                .unwrap_or_default(),
+            0,
+            "{label}: a restart journal stands: {result}"
+        );
+        assert!(
+            !fixture
+                .root
+                .join("registry/.revives")
+                .join(format!("{}.json", after.token))
+                .exists(),
+            "{label}: the revive journal stands: {result}"
+        );
+        let live = fixture.manager().load("worker").unwrap();
+        assert_ne!(live.token, after.token, "{label}: {result}");
+        assert!(
+            !live.extra.contains_key("harness_switch"),
+            "{label}: {live:?}"
+        );
+        assert_nothing_typed(&fixture, &["/exit"]);
+    }
+}
+
+#[test]
+fn a_planted_departure_marker_clears_and_the_handoff_prepares_nobody() {
+    // A departure account in the document isn't a marker on disk,
+    // and the matrix only carried the account. This plants the
+    // real thing for the original token, beside an unrelated
+    // lane's: the pre-move rerun clears its own before the revive
+    // it crashes in, a marker standing again after that crash
+    // clears on the finishing rerun rather than sending it back
+    // through the earlier phases' reprepare, and the other lane's
+    // marker survives both. `finish_crashed_handoff` holds the
+    // rest, no departure in either result included.
+    use crate::subagents::coordination::{read_departures, write_departure};
+    let other_token = "1798000000000000008-1111111";
+    let (fixture, record, journal) = realistic_handoff(true);
+    let registry = fixture.root.join("registry");
+    let old = pre_move_journal(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN);
+    write_departure(&registry, "mu-worker", HANDOFF_ORIGINAL_TOKEN).unwrap();
+    write_departure(&registry, "other-lane", other_token).unwrap();
+    crash_handoff_revive(&fixture, &record, "ready");
+    let journal = assert_journal_normalized(
+        &fixture,
+        &record,
+        HANDOFF_ORIGINAL_TOKEN,
+        "planted departure marker",
+    );
+    assert!(!old.exists());
+    let markers: Vec<(String, String)> = read_departures(&registry)
+        .markers
+        .iter()
+        .map(|marker| (marker.agent.clone(), marker.token.clone()))
+        .collect();
+    assert_eq!(
+        markers,
+        vec![("other-lane".to_owned(), other_token.to_owned())],
+        "the crash left this lane's marker standing"
+    );
+    write_departure(&registry, "mu-worker", HANDOFF_ORIGINAL_TOKEN).unwrap();
+    finish_crashed_handoff(&fixture, &record, "ready beside a planted departure marker");
+    assert!(!journal.exists());
+    let markers: Vec<(String, String)> = read_departures(&registry)
+        .markers
+        .iter()
+        .map(|marker| (marker.agent.clone(), marker.token.clone()))
+        .collect();
+    assert_eq!(
+        markers,
+        vec![("other-lane".to_owned(), other_token.to_owned())],
+        "the finishing rerun took another lane's marker, or left its own"
+    );
+}
+
+#[test]
+fn a_pre_move_journal_never_lands_over_another_journal() {
+    // Normalizing earlier mustn't widen what the move may
+    // destroy. The post-revive move wrote its destination blind,
+    // which a freshly minted token made hard to reach; the
+    // record's token is a path another journal can already hold,
+    // so the move refuses there and both journals stand byte for
+    // byte, with no revive started behind the refusal.
+    let (fixture, record, journal) = realistic_handoff(true);
+    let old = pre_move_journal(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN);
+    let mut other = agent::read_private_json(&old).unwrap();
+    other["name"] = json!("other-lane");
+    other["session"] = json!("22222222-2222-4222-8222-222222222222");
+    other["harness_switch"]["session"] = json!("22222222-2222-4222-8222-222222222222");
+    let destination = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{}.json", record.token));
+    agent::atomic_json(&destination, &other).unwrap();
+    let before = (fs::read(&old).unwrap(), fs::read(&destination).unwrap());
+    kill_lane(&fixture, &record);
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("a different journal stands"), "{error}");
+    assert!(error.contains("wasn't overwritten"), "{error}");
+    assert_eq!(
+        (fs::read(&old).unwrap(), fs::read(&destination).unwrap()),
+        before
+    );
+    assert!(
+        !fixture
+            .root
+            .join("registry/.revives")
+            .join(format!("{}.json", record.token))
+            .exists(),
+        "a revive started behind the refusal"
+    );
+}
+
+#[test]
+fn a_pre_move_duplicate_and_a_nested_handoff_finish_and_strangers_refuse() {
+    // The shapes around the pre-move matrix. A same-operation copy
+    // under a third token is still a copy, so normalization and
+    // success sweep it with the rest; a journal already in
+    // `handoff` under the token a finished revive replaced — a
+    // crash between that revive and its move, one handoff later —
+    // normalizes the same way, because the phase alone was never
+    // the proof. The no-crash controls prove the rerun really
+    // treats both as its own handoff, dead or alive, and a second
+    // operation beside a pre-move journal refuses at the claim
+    // with every journal byte for byte and no normalization behind
+    // the refusal.
+    let (fixture, record, journal) = realistic_handoff(true);
+    let old = pre_move_journal(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN);
+    let duplicate = crash_duplicate(&fixture, &old, "1798000000000000003-1111111");
+    crash_handoff_revive(&fixture, &record, "ready");
+    assert_journal_normalized(
+        &fixture,
+        &record,
+        HANDOFF_ORIGINAL_TOKEN,
+        "pre-move duplicate",
+    );
+    assert!(duplicate.exists() && !old.exists());
+    finish_crashed_handoff(&fixture, &record, "pre-move duplicate");
+    assert!(!duplicate.exists());
+
+    let (fixture, record, journal) = realistic_handoff(true);
+    let nested = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{HANDOFF_ORIGINAL_TOKEN}.json"));
+    fs::rename(&journal, &nested).unwrap();
+    assert_eq!(
+        agent::read_private_json(&nested).unwrap()["phase"],
+        json!("handoff")
+    );
+    crash_handoff_revive(&fixture, &record, "ready");
+    assert_journal_normalized(&fixture, &record, HANDOFF_ORIGINAL_TOKEN, "nested handoff");
+    assert!(!nested.exists());
+    finish_crashed_handoff(&fixture, &record, "nested handoff");
+
+    // Dead with no crash, the pre-move rerun finishes straight
+    // through; alive, it normalizes and does only the handoff, so
+    // the token a revive minted stands.
+    let (fixture, record, journal) = realistic_handoff(true);
+    let old = pre_move_journal(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN);
+    kill_lane(&fixture, &record);
+    forget_typed(&fixture);
+    finish_crashed_handoff(&fixture, &record, "pre-move control");
+    assert!(!old.exists());
+    let (fixture, record, journal) = realistic_handoff(true);
+    let old = pre_move_journal(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN);
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap();
+    assert!(!old.exists(), "{result}");
+    assert_eq!(
+        fs::read_dir(fixture.root.join("registry/.restarts"))
+            .map(|entries| entries.count())
+            .unwrap_or_default(),
+        0,
+        "a live pre-move handoff left a journal: {result}"
+    );
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        record.token
+    );
+
+    let (fixture, record, journal) = realistic_handoff(true);
+    let old = pre_move_journal(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN);
+    let mut other = agent::read_private_json(&old).unwrap();
+    other["session"] = json!("22222222-2222-4222-8222-222222222222");
+    other["harness_switch"]["session"] = json!("22222222-2222-4222-8222-222222222222");
+    other["started_at"] = json!(9999.0);
+    let stranger = fixture
+        .root
+        .join("registry/.restarts/1798000000000000009-1111111.json");
+    agent::atomic_json(&stranger, &other).unwrap();
+    let before = (fs::read(&old).unwrap(), fs::read(&stranger).unwrap());
+    kill_lane(&fixture, &record);
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("doesn't own"), "{error}");
+    assert_eq!(
+        (fs::read(&old).unwrap(), fs::read(&stranger).unwrap()),
+        before
+    );
+    assert!(
+        !fixture
+            .root
+            .join("registry/.restarts")
+            .join(format!("{}.json", record.token))
+            .exists(),
+        "a stranger refusal normalized the journal anyway"
+    );
 }
 
 #[test]

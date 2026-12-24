@@ -1518,6 +1518,138 @@ def _queue_duplicates(harness: Harness, report: Report) -> None:
             f"the same-id recheck didn't settle or heal the set once: {outcomes!r}")
         identical(case, label)
 
+    # A deadline that lands while a drain is already running wins
+    # over the attempt bound in both editions. The fixture edits the
+    # teaching as the work ahead of it submits, so selection has
+    # happened, so no drain-start check can see it; its own
+    # tests pin the narrower window, an edit during the teaching's
+    # readiness wait, where the reloaded document is judged again.
+    # Rust set a spent copy aside expired here while Python filed it
+    # possibly submitted, and Python typed a clear one outright.
+    # `_pair` compares the whole drain document. The cancelled record
+    # itself carries each root's clock twice, in `cancelled_at` and
+    # in the reading a passed deadline names, so the case asserts its
+    # fields and that reading's shape rather than masking clocks in
+    # the shared queue snapshot for every other case.
+    deadline_cases: tuple[tuple[str, dict[str, object]], ...] = (
+        ("deadline-spent", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                            "not_after": 1000}),
+        ("deadline-clear", {"not_after": 1000}),
+        ("deadline-invalid", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                              "not_after": "soon"}),
+    )
+    for label, fields in deadline_cases:
+        case = fresh(label)
+        for root in roots(case):
+            plant(root, "inbox", "aaa-1", "first work", queued_at=now - 3600)
+            plant(root, "inbox", queued_at=now - 120)
+            plant(root, "inbox", "later-1", "later work", queued_at=now - 30)
+        _change(case, {"queue_edit_on_submit": {
+            "text": "first work",
+            "path": "registry/agents/worker/queue/inbox/teach-1.json",
+            "fields": fields}})
+        outcomes = _pair(harness, report, case,
+                         f"primary/orientation/duplicates-{label}-drain",
+                         ("drain", "worker", *_COMMON))
+        detail = ('invalid not_after "soon"' if fields["not_after"] == "soon"
+                  else r"not_after 1000 passed at \d+")
+        report.require(
+            f"primary/orientation/duplicates-{label}",
+            all(_submitted(root) == ["first work", "later work"]
+                and lanes(root) == ["cancelled"]
+                and stored(root, "cancelled").get("delivery_state") == "cancelled"
+                and stored(root, "cancelled").get("cancel_reason") == "expired"
+                and re.fullmatch(detail, str(
+                    stored(root, "cancelled").get("cancel_detail"))) is not None
+                and stored(root, "cancelled").get("delivery_attempts", 0)
+                == fields.get("delivery_attempts", 0)
+                and "possibly_submitted" not in stored(root, "cancelled")
+                and "transcript_baseline" not in stored(root, "cancelled")
+                for root in roots(case))
+            and all(document(outcome).get("outcome") == "delivered"
+                    and document(outcome).get("cancelled") == ["teach-1"]
+                    and document(outcome).get("quarantined") == []
+                    and document(outcome).get("delivered") == ["aaa-1", "later-1"]
+                    for outcome in outcomes),
+            f"a deadline that landed mid-drain didn't win over the bound: {outcomes!r}")
+
+    # Standing at selection, the same documents get the same
+    # answer in both editions too, which is the claim the race
+    # alone couldn't make: Python used to refuse the queue before
+    # selecting anything, so a standing spent and expired prompt
+    # got no Python answer at all. A clean copy ends in the expiry
+    # pass and a typed one at its turn, in the same words either
+    # way, and work behind it goes on.
+    standing_cases: tuple[tuple[str, dict[str, object]], ...] = (
+        ("deadline-standing", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                               "not_after": 1000}),
+        ("deadline-standing-clear", {"not_after": 1000}),
+        ("deadline-standing-invalid", {"delivery_attempts": 99,
+                                       "tui_delivery_attempts": 99,
+                                       "not_after": "soon"}),
+        ("deadline-standing-typed", {"delivery_attempts": 99,
+                                     "tui_delivery_attempts": 99, "not_after": 1000,
+                                     "possibly_submitted": True,
+                                     "paste_written_at": 2.0}),
+    )
+    for label, fields in standing_cases:
+        case = fresh(label)
+        for root in roots(case):
+            plant(root, "inbox", queued_at=now - 120, extra=fields)
+            plant(root, "inbox", "later-1", "later work", queued_at=now - 30)
+        outcomes = _pair(harness, report, case,
+                         f"primary/orientation/duplicates-{label}-drain",
+                         ("drain", "worker", *_COMMON))
+        detail = ('invalid not_after "soon"' if fields["not_after"] == "soon"
+                  else r"not_after 1000 passed at \d+")
+        report.require(
+            f"primary/orientation/duplicates-{label}",
+            all(_submitted(root) == ["later work"]
+                and lanes(root) == ["cancelled"]
+                and stored(root, "cancelled").get("cancel_reason") == "expired"
+                and re.fullmatch(detail, str(
+                    stored(root, "cancelled").get("cancel_detail"))) is not None
+                and "possibly_submitted" not in stored(root, "cancelled")
+                for root in roots(case))
+            and all(document(outcome).get("outcome") == "delivered"
+                    and document(outcome).get("cancelled") == ["teach-1"]
+                    and document(outcome).get("delivered") == ["later-1"]
+                    for outcome in outcomes),
+            f"a standing deadline didn't get one answer: {outcomes!r}")
+
+    # A future hand edit in `inbox/` is the one split left, since
+    # writers put a real deadline in `inbox.v2/`: Python refuses it
+    # whole at selection and Rust types it in order. The same
+    # edition runs in both projects at each step, as `_queue_lanes`
+    # has it.
+    case = fresh("deadline-future")
+    for root in roots(case):
+        plant(root, "inbox", queued_at=now - 120,
+              not_after=int((now + 3600) * 1000))
+        plant(root, "inbox", "later-1", "later work", queued_at=now - 30)
+    future_refused = tuple(harness._invoke_one(harness.python, root, ("drain", "worker", *_COMMON))
+                    for root in roots(case))
+    report.require(
+        "primary/orientation/duplicates-deadline-future-python",
+        all(outcome.returncode == 75
+            and "which carries not_after" in outcome.stderr
+            and "only the Rust edition of agentctl honours" in outcome.stderr
+            for outcome in future_refused)
+        and all(_submitted(root) == [] and lanes(root) == ["inbox"]
+                for root in roots(case)),
+        f"Python selected a future inbox deadline: {future_refused!r}")
+    drained = tuple(harness._invoke_one(harness.rust, root, ("drain", "worker", *_COMMON))
+                    for root in roots(case))
+    report.require(
+        "primary/orientation/duplicates-deadline-future-rust",
+        all(outcome.returncode == 0
+            and document(outcome).get("cancelled") == []
+            and document(outcome).get("delivered") == ["teach-1", "later-1"]
+            for outcome in drained)
+        and all(_submitted(root) == ["the teaching", "later work"]
+                and lanes(root) == ["processed"] for root in roots(case)),
+        f"Rust didn't type a future inbox deadline in order: {drained!r}")
+
 
 def _adv_orientation(harness: Harness, report: Report) -> None:
     """#3351 agentctl-cli-slice2: the `adv` groups, their prefixes, and the old spellings.

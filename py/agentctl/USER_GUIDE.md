@@ -1710,7 +1710,23 @@ that sends you back here. The proof is exact. The original relaunch
 stands beside the marker its saved target carries, naming the
 generation the document names, while a handoff revive is proved by
 the journal itself standing in `handoff` at that revive's old token,
-since only a saved target and a minted token put it there. The marker
+since only a saved target and a minted token put it there. The rerun
+puts it there before it revives anything, which is what covers the
+journal a crash left in `exited` under the original token, between
+the original revive and the move — the "landed in another pane"
+error returns before that move too, so no process death is even
+needed to reach it. Normalizing first carries the ownership and the
+departure decision together: the document keeps naming the
+generation the operation started under, its departure account
+included, so a crash inside the rerun's revive still leaves a
+handoff the next rerun owns, and a severing rerun prepares nobody. A
+copy of the same operation already standing where the handoff
+belongs wins, while a different journal there refuses by name rather
+than being landed over, with this operation's journal left where it
+stood. One limit stays: a departure marker for the current token
+beside a crashed handoff revive still refuses at the claim's pin,
+with its escape named, even though the handoff would clear that
+token later. The marker
 can't be part of that second proof, because success clears it before
 unlinking the journal and a crash in that window leaves no marker at
 all. A bare revive before any target was saved stays a stranger's, and
@@ -6586,8 +6602,11 @@ valid release ends the hold, with a different pending sequence 0
 still going before a failed sequence 1; a pending copy of the
 failed barrier itself ranks as the filing, so it can't type past it.
 
-`drain --deadline SECONDS` starts no prompt after that many seconds (a prompt
-being typed is never interrupted, and readiness waits end by then); `--max-items
+`drain --deadline SECONDS` ends the waits before typing after that many
+seconds, and Rust starts no prompt past them; Python isn't quite
+that, since an idle pane's zero-length readiness probe still
+succeeds, so a drain whose deadline has already passed can type
+there (a prompt being typed is never interrupted either way); `--max-items
 N` types at most N prompts; `--lock-timeout SECONDS` gives up with exit 75 and
 nothing typed when the queue's delivery lock or the host-wide target lock stays
 held that long. Prompts left over stay pending.
@@ -6701,8 +6720,21 @@ pending and naming the count rather than reading delivered. Both
 editions ask twice through one shared judgement, at the item's turn
 and again on the document the reload merged after readiness, so a
 copy arriving during the unlocked wait with a spent count gets the
-answer that same document standing at its turn would have got. A
-retirement or a passed `not_after` still wins over the bound, a spent
+answer that same document standing at its turn would have got, in
+both editions. A passed or invalid `not_after` in `inbox/` doesn't
+refuse selection in Python any more: a clean standing copy ends in
+the expiry pass and one carrying typing evidence at its turn before
+the gate, in the same words either way, while work in `inbox.v2/` and
+a future hand edit in `inbox/` still refuse the queue whole, since
+writers put a real deadline in the second lane. A retirement
+outranks the deadline, and a passed or invalid
+`not_after` then wins over the bound spent or clear — the prompt
+goes aside `expired` in Rust's words and work behind it goes on, a
+barrier set aside this way holding nothing, rather than filing
+possibly submitted, stopping pending under a smaller budget, or
+typing a clear prompt too late. A null or future deadline is no deadline, equality has
+passed, and anything that isn't whole unsigned milliseconds expires
+as invalid. A spent
 prompt never starts a batch, and a count that isn't a count quarantines
 the raw bytes. The claim judgement above
 runs first either way, so a copy a processed record settles or a
@@ -6992,8 +7024,10 @@ and ignores the additive `raw_slash` key and types the command under its old
 semantics, without the answer-row proof, so keep drainers current. The
 Python edition refuses to drain, send, or queue a caller's work into a
 queue with prompts in `inbox.v2/`, a tombstone in `cancel/` that isn't
-spent, or an `inbox/` prompt that carries `not_after` or `raw_slash`,
-and says to use the Rust edition. agentctl's own internal items are
+spent, or an `inbox/` prompt that carries a future `not_after` or
+`raw_slash`, and says to use the Rust edition. A passed or invalid
+`not_after` there blocks nothing, because the drain sets that prompt
+aside expired as Rust does, and a null one is no deadline at all. agentctl's own internal items are
 the one queueing exception: a journal's teaching and brief, or a
 paused restart's notice, queue without that check, waiting tombstone
 included, because refusing them left a revive journal standing on the
