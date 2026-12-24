@@ -2,15 +2,13 @@
 
 Every fresh conversation gets this text once, and ``agentctl
 orientation`` prints it again on request. One renderer serves both,
-so the injected text and the command can't drift apart, and the Rust
-edition renders the same bytes for the same inputs (the cross
-differential pins the literal). Resumed conversations, ordinary
-sends, batches, and chat requests never repeat it.
+so the injected text and the command can't drift apart. Resumed
+conversations, ordinary sends, batches, and chat requests never
+repeat it.
 
-This edition starts interactive and turn-runner lanes only, so the
-cloud paragraph here is never injected by a Python start; the
-renderer still carries it whole, because the text is one contract
-rather than one per edition.
+Starts here launch interactive and turn-runner lanes only, so one
+never injects the cloud paragraph; the renderer still carries it
+whole, because the text is one contract.
 """
 from __future__ import annotations
 
@@ -86,11 +84,8 @@ def validate_markers(words: Sequence[str]) -> str | None:
     included), and a first character that isn't whitespace, ``*``,
     ``_``, ``#``
     or a reply bullet. A marker that's a prefix of another still
-    matches, so it isn't refused. The Rust edition holds the same
-    rule in the same words, and its pinned ``--done-marker`` flag
-    takes it too, as a usage error rather than a fallback; this
-    edition has no watcher, so a Python start simply has to teach
-    words that watcher can hear.
+    matches, so it isn't refused. A start here runs no watcher, so
+    it simply has to teach words a watcher can hear.
     """
     if not words or len(words) > MAX_MARKERS:
         return f"it must hold 1 to {MAX_MARKERS} markers, got {len(words)}"
@@ -124,12 +119,11 @@ def markers(registry: Path) -> tuple[list[str], str | None]:
 
     A missing file or key, and a damaged file too, is the default
     without comment -- :func:`agentctl.profiles.setting_value` can't
-    tell damaged from absent, and the Rust edition stays silent
-    there as well, which is what keeps the editions identical --
-    because a damaged settings file must never stop a start or a
-    help command. A value that's present but unusable (not a list of
-    strings :func:`validate_markers` accepts) is the default whole,
-    with the warning naming why, since teaching words nothing
+    tell damaged from absent -- because a damaged settings file must
+    never stop a start or a help command. A value that's present but
+    unusable (not a list of strings :func:`validate_markers` accepts)
+    is the default whole, with the warning naming why, since teaching
+    words nothing
     listens for must never fail silently. There's no silent wrapper,
     because a wrapper would invite a caller to drop the warning.
     """
@@ -233,10 +227,10 @@ def slash_brief(brief: str) -> bool:
     because the goal parser accepts ``/goal\\tfix it`` and a brief used
     to travel bare whatever it held, so prose above that form would
     turn a working goal into ordinary text. A path such as
-    ``/tmp/build.log`` or a second line is not one. The shape matches
-    the Rust edition's ``is_slash_command`` over the trimmed brief,
-    trimmed with Rust's own set; widening that predicate didn't widen
-    raw slash, whose control check still refuses a tab.
+    ``/tmp/build.log`` or a second line is not one. The brief is
+    trimmed first with the Unicode ``White_Space`` set alone, so a
+    leading ``\\x1c`` stays and the brief isn't a command. A tab here
+    doesn't widen raw slash, whose control check still refuses one.
     """
     line = brief.strip(RUST_WHITESPACE).lstrip(" \t")
     if "\n" in line or "\r" in line or not line.startswith("/"):

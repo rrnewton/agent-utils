@@ -160,11 +160,11 @@ def _settings_json(text: str) -> object:
 def setting_value(registry: Path, key: str) -> object:
     """One key of ``registry/settings.json``, or ``None``, read tolerantly.
 
-    The bounds match the Rust edition's ``setting_value``: a missing
-    file, key or ``null`` is ``None``, and so is an unreadable,
-    oversized, non-JSON or non-object file. Callers that warn about a
-    damaged file read it themselves (:func:`direct_report_cap`); a
-    caller whose default is always safe, such as the orientation's
+    A missing file, key or ``null`` is ``None``, and so is an
+    unreadable, oversized, non-JSON or non-object file. Callers that
+    warn about a damaged file read it themselves
+    (:func:`direct_report_cap`); a caller whose default is always
+    safe, such as the orientation's
     verdict words, takes this quiet form so a damaged settings file
     never stops a start or a help command.
     """
@@ -692,7 +692,7 @@ def raw_resume_selector(harness: str, argv: tuple[str, ...] | list[str]) -> bool
     and the agy and Pi selectors. Pi's ``--no-session`` isn't one, because
     an ephemeral run is fresh, and Claude's ``--session-id`` isn't either,
     since agentctl assigns it for new conversations. Freshness and the
-    structured-resume conflict share this, as they do in Rust.
+    structured-resume conflict share this test.
     """
     arguments = tuple(argv)
     keys = [item.split("=", 1)[0] for item in arguments]

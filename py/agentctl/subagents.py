@@ -8216,10 +8216,10 @@ class ManagedAgents:
         Promote launches and resumes nothing, but it rewrites the record,
         and a journal pins that record's exact bytes until the operation
         that wrote it completes. The pin therefore wins here as it does
-        for every other non-owner writer, in both editions: promoting
-        behind a switch journal would make its rerun refuse bytes it can
-        no longer prove. The refusal names the owed handoff and the Rust
-        rerun, since this edition has neither verb.
+        for every other non-owner writer: promoting behind a switch
+        journal would make its rerun refuse bytes it can no longer
+        prove. The refusal names the owed handoff and the rerun that
+        finishes it, since neither verb is available here.
         """
         from agentctl.revive import _switch_journal_refusal, refuse_pending
         _name(name)

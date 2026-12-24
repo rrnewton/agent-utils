@@ -6,15 +6,30 @@ as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
 0.51.1 through 0.51.11 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.11 are one unlanded stack over 0.50.9, so nobody
+rule. 0.51.0 through 0.51.12 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
-batch exception, and each entry names its breaks as breaking against the
+batch exception, and each entry names any breaks as breaking against the
 commit below it. Once 0.51 lands, a breaking change needs a new minor
 again.
 
 ## [Unreleased]
+
+## [0.51.12] - 2026-12-24
+
+### Fixed
+
+- Twelve public docstrings in the Python package no longer name Rust
+  or lean on the other edition, which the published-package check
+  refuses (owner 358 review). Each one says the behaviour in its own
+  terms instead: the slash brief's Unicode `White_Space` trim, the
+  watcher words a start has to teach, the queue lanes this package
+  won't touch, and the rerun a refused promotion names. The code,
+  comments and runtime refusals don't move, so nothing behaves
+  differently. No crate code moved either, so the internal
+  `agent-queue` crate stays at its unlanded 0.2.0 and agent-teams
+  needs no new patch.
 
 ## [0.51.11] - 2026-12-24
 

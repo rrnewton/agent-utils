@@ -105,7 +105,7 @@ Use the installed command as the authority:
   duplicate hold among the prompts it selected even where a refusing pane or a limit stopped
   it first, a copy arriving during readiness can't bypass the attempt bound, and expiry won't
   call a clear copy carrying any typing evidence untyped; there's no multiple-phase
-  resend or receipt limit in either edition, though the queue crate's single-phase
+  resend or receipt limit in either edition, though the shared queue's single-phase
   `message_artifact` lookup still errors there and agent-teams still asks it, and proven
   non-arrival heals a held pending copy into the
   one prompt it requeues. Copies in a judged set that disagree on the prompt itself — a

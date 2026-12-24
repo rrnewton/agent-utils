@@ -2675,9 +2675,8 @@ class InternalQueueItem:
     Every item names its own ``send_kind``, because a pair isn't one
     prompt: the teaching behind a slash brief is an orientation and
     the brief beside it is the work, so no single kind for the whole
-    call could say both. It's keyword-only and has no default, the
-    way the Rust edition's ``SendKind`` field can't be left out, so
-    a producer can't inherit a kind by silence and the positional
+    call could say both. It's keyword-only and has no default, so
+    a producer can't inherit a kind by silence, and the positional
     fields keep the positions they had.
     """
 
@@ -3743,21 +3742,21 @@ def _sweep_spent_tombstones(root: str) -> list[str]:
 
 
 def queue_lane_refusal(root: str) -> str | None:
-    """Why this edition must not drain, deliver, or enqueue in ``root``, or None.
+    """Why this package must not drain, deliver, or enqueue in ``root``, or None.
 
     A queue with prompts in ``inbox.v2/`` (where a proved
     ``raw_slash`` command, #2838), a waiting tombstone in ``cancel/``, or an inbox prompt
-    that carries a future ``not_after`` or ``raw_slash`` holds prompts this edition
+    that carries a future ``not_after`` or ``raw_slash`` holds prompts this package
     would type without honouring their expiry, tombstone or sender proof. A passed
     or invalid ``not_after`` in ``inbox/`` blocks nothing at selection: the drain judges
-    that prompt in Rust's order once the claim judgement leaves it clear -- expiry where
+    that prompt in this order once the claim judgement leaves it clear -- expiry where
     that pass reaches a clean copy, else the count parse and then the reading at its
     turn, which isn't quite the answer a deadline landing during a wait gets -- and a
     null one is no deadline at all. Writers
     still put a real deadline in ``inbox.v2/``, so the future value this refuses is
     a hand edit, and typing it here would promise a deadline across a wait this
-    edition never selected it for. Prompts already set aside
-    in ``cancelled/`` need nothing from this edition, so they alone do not block it;
+    package never selected it for. Prompts already set aside
+    in ``cancelled/`` need nothing from this package, so they alone do not block it;
     ``_enqueue`` still refuses their identifiers. A spent tombstone doesn't
     block it either, since only settled copies stand beside one and the
     next drain removes it under the delivery lock. This check stays
@@ -6293,8 +6292,8 @@ def _shown_text(text: str, message_id: str | None) -> str:
 def enqueue_refusal(text: str, limit: int | None = MAX_TYPED_PROMPT_BYTES) -> str | None:
     """Why ``text`` can't be queued for an interactive agent, if it can't.
 
-    The exact refusal the Rust enqueue applies (#2804), sized with
-    the longest message identifier so the check holds whatever
+    The exact refusal a start applies before it queues (#2804), sized
+    with the longest message identifier so the check holds whatever
     identifier the queue gives it: blank, or too large once the text
     rule has escaped its control characters. Measuring the raw brief
     instead would miss that expansion, which is how a near-limit
@@ -6825,7 +6824,7 @@ def drain(
     With `deadline` (seconds from the call), the delivery-lock,
     pane-lock and readiness waits before typing give up by then
     (#2036, #2640), the first pane lock included. It isn't a loop-head
-    stop, as Rust's is: a lock wait attempts before it checks the
+    stop: a lock wait attempts before it checks the
     deadline and readiness keeps a zero-length probe, so free locks
     and an idle pane can still type past it. A refusal isn't pending
     by promise either, since the set-aside reading asks first and a
@@ -8027,8 +8026,7 @@ def drain_queued(
     before anything drains, and this stops after the brief, so the
     start's timing and outcome stay what they were -- a brief left
     pending still fails it, with the teaching beside it for a later
-    drain to type in order. The Rust start takes a priority drain of
-    the brief instead, whose closure likewise excludes the dependent.
+    drain to type in order.
     """
     max_artifact_bytes = kwargs.get("max_artifact_bytes")
     result = drain(client, target, root, stop_after=identifier, **kwargs)  # type: ignore[arg-type]

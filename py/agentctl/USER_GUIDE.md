@@ -6284,7 +6284,7 @@ as below; the Rust edition routes keyed prompts to `inbox.v2/` like
 `--ttl`, and its enqueue supersedes keyed prompts pending in either inbox.
 Agentcloud sends refuse both flags, as they journal at once. Writers can't
 put `not_after` on an ordering item (see "Delivery order" below): enqueue
-refuses the combination in both editions, and the queue crate's lane rule
+refuses the combination in both editions, and the shared queue's lane rule
 refuses it too.
 
 `agentctl adv delivery cancel NAME ID` is the Rust edition's verb alone.
@@ -6545,7 +6545,7 @@ acknowledged barrier, and carrying one filing path then fixed a lone
 archive without fixing copies that already existed: a resend could still
 leave an archive holding beside a processed record and a receipt saying
 delivered. There's no multiple-phase limit left in either edition's
-resend or receipt, either, and that scope matters. The queue crate's
+resend or receipt, either, and that scope matters. The shared queue's
 single-phase lookup (`message_artifact`, and `message_state` and
 `settled_message` over it) keeps its own contract and still errors
 with no paths when an identifier stands in several ordinary phases, or
