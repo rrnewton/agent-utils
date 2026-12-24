@@ -1617,6 +1617,115 @@ def _queue_duplicates(harness: Harness, report: Report) -> None:
                     for outcome in outcomes),
             f"a standing deadline didn't get one answer: {outcomes!r}")
 
+    # A tombstone that lands while the work ahead of it types, in
+    # the window selection can't see. The copy judgment answers
+    # retired, and Python used to set the prompt aside there in
+    # hardcoded words, so the operator's reason survived in Rust
+    # alone and a count that isn't a count never quarantined. Both
+    # editions now let the judgment fall through to the count and
+    # the one set-aside reading. The readiness reload is each
+    # edition's own tests, as the deadline cases above have it,
+    # since this fixture can only write on a submission.
+    tombstone = {"path": "registry/agents/worker/queue/cancel/teach-1.json",
+                 "document": {"id": "teach-1", "reason": "go without it",
+                              "cancelled_at": now}}
+    tomb_cases: tuple[tuple[str, dict[str, object]], ...] = (
+        ("tombstone-reason", {}),
+        ("tombstone-spent", {"delivery_attempts": 99, "tui_delivery_attempts": 99,
+                             "not_after": 1000}))
+    for label, fields in tomb_cases:
+        case = fresh(label)
+        for root in roots(case):
+            plant(root, "inbox", "aaa-1", "first work", queued_at=now - 3600)
+            plant(root, "inbox", queued_at=now - 120)
+            plant(root, "inbox", "later-1", "later work", queued_at=now - 30)
+        _change(case, {"queue_edit_on_submit": {
+            "text": "first work",
+            **({"path": "registry/agents/worker/queue/inbox/teach-1.json",
+                "fields": fields} if fields else {}),
+            "writes": [tombstone]}})
+        outcomes = _pair(harness, report, case,
+                         f"primary/orientation/duplicates-{label}-drain",
+                         ("drain", "worker", *_COMMON))
+        report.require(
+            f"primary/orientation/duplicates-{label}",
+            all(_submitted(root) == ["first work", "later work"]
+                and lanes(root) == ["cancelled"]
+                and stored(root, "cancelled").get("cancel_reason") == "cancelled"
+                and stored(root, "cancelled").get("cancel_detail") == "go without it"
+                and stored(root, "cancelled").get("delivery_attempts", 0)
+                == fields.get("delivery_attempts", 0)
+                and "possibly_submitted" not in stored(root, "cancelled")
+                and "transcript_baseline" not in stored(root, "cancelled")
+                for root in roots(case))
+            and all(document(outcome).get("outcome") == "delivered"
+                    and document(outcome).get("cancelled") == ["teach-1"]
+                    and document(outcome).get("delivered") == ["aaa-1", "later-1"]
+                    for outcome in outcomes),
+            f"a tombstone didn't keep its own reason at the turn: {outcomes!r}")
+    case = fresh("tombstone-invalid-attempts")
+    for root in roots(case):
+        plant(root, "inbox", "aaa-1", "first work", queued_at=now - 3600)
+        plant(root, "inbox", queued_at=now - 120)
+        plant(root, "inbox", "later-1", "later work", queued_at=now - 30)
+    _change(case, {"queue_edit_on_submit": {
+        "text": "first work",
+        "path": "registry/agents/worker/queue/inbox/teach-1.json",
+        "fields": {"delivery_attempts": "many"},
+        "writes": [tombstone]}})
+    outcomes = _pair(harness, report, case,
+                     "primary/orientation/duplicates-tombstone-invalid-attempts-drain",
+                     ("drain", "worker", *_COMMON), 76)
+    report.require(
+        "primary/orientation/duplicates-tombstone-invalid-attempts",
+        all(_submitted(root) == ["first work", "later work"]
+            and lanes(root) == ["cancel", "failed"]
+            and stored(root, "failed").get("delivery_attempts") == "many"
+            and json.loads((root / "registry/agents/worker/queue/failed"
+                            / "teach-1.json.error").read_text(
+                                encoding="utf-8")).get("outcome") == "invalid_message"
+            for root in roots(case))
+        and all(document(outcome).get("quarantined") == ["teach-1"]
+                and not document(outcome).get("cancelled")
+                for outcome in outcomes),
+        f"an invalid count beside a tombstone didn't quarantine: {outcomes!r}")
+
+    # A damaged deadline standing in the queue. Serde refuses a
+    # lone surrogate and deep nesting outright, while Python's
+    # reader accepted both and the drain raised out of expiry or
+    # its atomic write, leaving the prompt standing. Both editions
+    # now quarantine the raw bytes and go on; the sidecar's words
+    # are each reader's own, so only its outcome is compared.
+    for label, damaged in (("surrogate", r'"bad \ud800"'),
+                           ("deep", "[" * 10000 + "]" * 10000)):
+        case = fresh(f"deadline-damaged-{label}")
+        raw = (json.dumps({"id": "teach-1", "text": "the teaching",
+                           "queued_at": now - 120, "delivery_attempts": 0})[:-1]
+               + ',"not_after":' + damaged + "}")
+        for root in roots(case):
+            plant(root, "inbox", "later-1", "later work", queued_at=now - 30)
+            planted = root / "registry/agents/worker/queue/inbox/teach-1.json"
+            planted.write_text(raw, encoding="utf-8")
+            os.chmod(planted, 0o600)
+        outcomes = _pair(harness, report, case,
+                         f"primary/orientation/duplicates-deadline-damaged-{label}-drain",
+                         ("drain", "worker", *_COMMON), 76)
+        report.require(
+            f"primary/orientation/duplicates-deadline-damaged-{label}",
+            all(_submitted(root) == ["later work"] and lanes(root) == ["failed"]
+                and (root / "registry/agents/worker/queue/failed/teach-1.json"
+                     ).read_text(encoding="utf-8") == raw
+                and json.loads((root / "registry/agents/worker/queue/failed"
+                                / "teach-1.json.error").read_text(
+                                    encoding="utf-8")).get("outcome")
+                == "invalid_message"
+                for root in roots(case))
+            and all(document(outcome).get("quarantined") == ["teach-1"]
+                    and not document(outcome).get("cancelled")
+                    and document(outcome).get("delivered") == ["later-1"]
+                    for outcome in outcomes),
+            f"a damaged deadline didn't quarantine raw: {outcomes!r}")
+
     # A future hand edit in `inbox/` is the one split left, since
     # writers put a real deadline in `inbox.v2/`: Python refuses it
     # whole at selection and Rust types it in order. The same
@@ -1643,7 +1752,7 @@ def _queue_duplicates(harness: Harness, report: Report) -> None:
     report.require(
         "primary/orientation/duplicates-deadline-future-rust",
         all(outcome.returncode == 0
-            and document(outcome).get("cancelled") == []
+            and not document(outcome).get("cancelled")
             and document(outcome).get("delivered") == ["teach-1", "later-1"]
             for outcome in drained)
         and all(_submitted(root) == ["the teaching", "later work"]

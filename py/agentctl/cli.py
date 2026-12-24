@@ -384,7 +384,7 @@ def _message(parser: argparse.ArgumentParser) -> None:
 
 def _delivery(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--deadline", type=_ascii_float, default=600.0, metavar="SECONDS",
-        help="interactive only: wall-clock limit for the whole send or drain; the delivery and pane lock waits and readiness before typing end by then and an untyped prompt stays pending, but a prompt already being typed is finished and committed first (default: 600 seconds)")
+        help="interactive only: wall-clock limit for the waits before typing in a send or drain; the delivery and pane lock waits and readiness end by then, but this edition doesn't stop at its loop head, so where the locks are free and an idle pane's zero-length readiness probe succeeds, a delivery whose deadline has already passed can still type, while a prompt that doesn't get through that probe stays pending and a prompt already being typed is finished and committed first (default: 600 seconds)")
     parser.add_argument("--ready-timeout", type=_ascii_float, default=900.0, metavar="SECONDS",
         help="interactive only: maximum readiness wait; 0 leaves busy work queued (default: 900 seconds)")
     parser.add_argument("--working-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",

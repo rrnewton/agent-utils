@@ -994,17 +994,35 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, ob
     return document
 
 
-def _validate_json_depth(value: object, *, maximum: int = 64) -> None:
-    """Refuse pathologically nested JSON after its encoded bytes were bounded."""
+def _validate_json_depth(value: object, *, maximum: int = 64, finite: bool = True) -> None:
+    """Refuse JSON no queue reader could have written or read back.
+
+    Python's reader accepts a lone surrogate and nesting far past
+    any recursion limit, where serde refuses the whole document.
+    Letting either through only moved the refusal: a surrogate
+    deadline or tombstone reason raised ``UnicodeEncodeError``
+    out of the drain, and a deeply nested one raised
+    ``RecursionError`` in the atomic write, each leaving the item
+    where it stood. Refusing both here gives a damaged document
+    the answer a torn one already gets at every site — the raw
+    bytes quarantine at its turn, an unreadable tombstone says
+    nothing — because every caller already handles that error.
+    Only the bounded readers also refuse a non-finite number: the
+    generic queue has always typed a prompt whose ``queued_at``
+    overflows a float, taking it as untimed.
+    """
     pending: list[tuple[object, int]] = [(value, 0)]
     while pending:
         current, depth = pending.pop()
         if depth > maximum:
             raise ValueError(f"JSON nesting exceeds {maximum} levels")
-        if isinstance(current, float) and not math.isfinite(current):
+        if finite and isinstance(current, float) and not math.isfinite(current):
             raise ValueError("JSON numbers must be finite")
+        if isinstance(current, str) and re.search(r"[\ud800-\udfff]", current):
+            raise ValueError("JSON strings must not carry a lone surrogate")
         if isinstance(current, dict):
             pending.extend((item, depth + 1) for item in current.values())
+            pending.extend((key, depth + 1) for key in current)
         elif isinstance(current, (list, tuple)):
             pending.extend((item, depth + 1) for item in current)
 
@@ -1459,11 +1477,15 @@ def _read_queue_json(
             raise AgentDeliveryError(f"unsafe {purpose}: {display_path(path)}")
         if require_private and stat.S_IMODE(metadata.st_mode) & 0o077:
             raise AgentDeliveryError(f"{purpose} is not private: {display_path(path)}")
-        # Preserve the generic queue's historical unlimited mode. Chat and
-        # other bounded callers take the strict helper above.
+        # Preserve the generic queue's historical unlimited mode:
+        # no byte bound, but the shape bound the strict helper
+        # applies, since a surrogate or a deeply nested value is
+        # no more readable for being in an unbounded queue.
         with os.fdopen(descriptor, encoding="utf-8") as handle:
             descriptor = -1
-            return json.load(handle, parse_constant=_reject_json_constant)
+            decoded = json.load(handle, parse_constant=_reject_json_constant)
+        _validate_json_depth(decoded, finite=False)
+        return decoded
     except AgentDeliveryError:
         raise
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
@@ -2446,7 +2468,8 @@ def _supersede_pending(
                 continue
             with open(path, encoding="utf-8") as handle:
                 document = json.load(handle)
-        except (OSError, ValueError):
+            _validate_json_depth(document, finite=False)
+        except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(document, dict) or document.get("supersede_key") != key:
             continue
@@ -3761,7 +3784,8 @@ def queue_lane_refusal(root: str) -> str | None:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
             with os.fdopen(descriptor, encoding="utf-8") as handle:
                 document = json.load(handle)
-        except (OSError, ValueError):
+            _validate_json_depth(document, finite=False)
+        except (OSError, ValueError, RecursionError):
             continue
         if isinstance(document, dict):
             if "raw_slash" in document:
@@ -3865,11 +3889,16 @@ def _set_aside_reason(root: str, basename: str, document: dict[str, object],
 
 
 def _bounded_cancel_reason(reason: str) -> str:
-    """`reason` within the queue crate's 2,400 bytes, cut and marked."""
+    """`reason` within the queue crate's 2,400 bytes, cut and marked.
+
+    The reader refuses a lone surrogate, so one can only arrive
+    from a document built in memory; replacing it keeps even
+    that reason writable rather than raising out of the drain.
+    """
     marker = "… [truncated]"
-    encoded = reason.encode("utf-8")
+    encoded = reason.encode("utf-8", errors="replace")
     if len(encoded) <= 2400:
-        return reason
+        return encoded.decode("utf-8")
     end = 2400 - len(marker.encode("utf-8"))
     return encoded[:end].decode("utf-8", errors="ignore") + marker
 
@@ -4341,9 +4370,10 @@ class _PendingJudgment:
     """What every copy of a pending prompt, judged whole, allows.
 
     ``settled`` typed nothing because a processed record took the
-    set, ``retired`` leaves the caller to set its pending copy aside,
-    ``held`` holds this item alone (other work may pass an ordinary
-    hold, while the barrier gate still holds behind it), and
+    set, ``retired`` carries its pending copy on to the caller's
+    count parse and set-aside reading, ``held`` holds this item
+    alone (other work may pass an ordinary hold, while the barrier
+    gate still holds behind it), and
     ``clear`` carries the one pending copy that may proceed.
     """
 
@@ -7015,6 +7045,11 @@ def _drain(
             # and a torn or disagreeing set errors with nothing moved
             # rather than quarantining one side of it. A lone item
             # keeps the quarantine below, since its bytes are the record.
+            # A retirement falls through with a clear set, as Rust's
+            # does: a count that isn't a count still quarantines the
+            # raw bytes, and the set-aside reading below keeps a
+            # tombstone's own reason, where setting it aside here
+            # hardcoded "already retired" over the operator's words.
             document: dict[str, object] | None = None
             if _has_duplicate_copies(root, os.path.basename(path)[:-5]):
                 judgment = _judge_pending_copies(
@@ -7026,13 +7061,6 @@ def _drain(
                 if judgment.kind == "held":
                     if held_duplicate is None:
                         held_duplicate = (os.path.basename(path)[:-5], judgment.detail)
-                    continue
-                if judgment.kind == "retired":
-                    assert judgment.document is not None
-                    _set_aside_retired(
-                        root, path, judgment.document,
-                        max_artifact_bytes=max_artifact_bytes)
-                    cancelled.append(os.path.basename(path)[:-5])
                     continue
                 document = judgment.document
             try:
@@ -7303,7 +7331,11 @@ def _drain(
                 # decisive gate: the lock dropped during readiness, so
                 # a claim, a filing or a processed record for this very
                 # prompt can have landed meanwhile, and existence in
-                # inbox/ proves nothing about any of them.
+                # inbox/ proves nothing about any of them. A retirement
+                # is remembered rather than answered here, as Rust
+                # remembers it, so the count below keeps its
+                # precedence over the tombstone's reason.
+                retired = False
                 if _has_duplicate_copies(root, os.path.basename(path)[:-5]):
                     judgment = _judge_pending_copies(
                         root, os.path.basename(path)[:-5], max_artifact_bytes)
@@ -7314,13 +7346,7 @@ def _drain(
                         if held_duplicate is None:
                             held_duplicate = (identifier, judgment.detail)
                         break
-                    if judgment.kind == "retired":
-                        assert judgment.document is not None
-                        _set_aside_retired(
-                            root, path, judgment.document,
-                            max_artifact_bytes=max_artifact_bytes)
-                        cancelled.append(identifier)
-                        break
+                    retired = judgment.kind == "retired"
                     if judgment.document is not None:
                         document = judgment.document
                 # The count comes from that same document, as at the
@@ -7338,6 +7364,21 @@ def _drain(
                         )
                     )
                     break
+                # The retirement the judgment remembered, through the
+                # one reading and before the gate, as Rust asks it: a
+                # tombstone keeps its own reason and a cancelled copy
+                # outranks it, while a deadline alone still meets the
+                # gate first below. A retirement that vanished between
+                # the judgment and here reads as no reason at all, so
+                # the item simply goes on to that gate.
+                if retired:
+                    aside = _set_aside_reason(
+                        root, os.path.basename(path), document, _now_millis())
+                    if aside is not None:
+                        cancelled.append(_set_aside(
+                            root, path, document, aside[0], aside[1],
+                            max_artifact_bytes=max_artifact_bytes))
+                        break
                 # The decisive delivery-order check, under the retaken
                 # lock and on the reloaded document. The lock dropped
                 # during the readiness wait, so a barrier may have
@@ -7403,10 +7444,17 @@ def _drain(
                 claim_descriptor = _take_claim_lock(inflight, os.path.basename(path))
                 if claim_descriptor is None:
                     # A retirement that landed while claimed wins over
-                    # the return to inbox (#2022).
-                    if _retired(root, os.path.basename(path)):
-                        _set_aside_retired(root, inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                        cancelled.append(identifier)
+                    # the return to inbox (#2022), in the tombstone's
+                    # own words where it has any. A deadline alone
+                    # doesn't, so the reading is asked only of a
+                    # retired item and the rest still go back.
+                    aside = (_set_aside_reason(root, os.path.basename(path), document,
+                                               _now_millis())
+                             if _retired(root, os.path.basename(path)) else None)
+                    if aside is not None:
+                        cancelled.append(_set_aside(
+                            root, inflight_path, document, aside[0], aside[1],
+                            max_artifact_bytes=max_artifact_bytes))
                     else:
                         _transition(inflight_path, path, max_artifact_bytes=max_artifact_bytes)
                     break
@@ -7485,6 +7533,22 @@ def _drain(
                     _remove_claim_lock(inflight, os.path.basename(path))
                     if isinstance(delivery_error, _NotStaged):
                         staged_error = delivery_error
+                        # A retirement, or a deadline that passed while
+                        # typing, wins before the blocked passes are
+                        # counted, as Rust asks it: counting first filed
+                        # a prompt at the permanent bound in the pane's
+                        # words where its writer or an operator had
+                        # already settled it. Nothing was typed, so the
+                        # record goes aside from inflight and the work
+                        # behind it goes on.
+                        aside = _set_aside_reason(
+                            root, os.path.basename(path), document, _now_millis())
+                        if aside is not None:
+                            cancelled.append(_set_aside(
+                                root, inflight_path, document, aside[0], aside[1],
+                                max_artifact_bytes=max_artifact_bytes))
+                            retained_path = os.path.join(root, "cancelled", os.path.basename(path))
+                            break
                         # Nothing reached the composer: undo the at-most-once barrier so the
                         # prompt stays pending. A crash before the rename still quarantines it.
                         blocked = _bounded_error(str(staged_error), max_artifact_bytes)
@@ -7504,9 +7568,10 @@ def _drain(
                         document["delivery_error"] = blocked
                         document["delivery_blocked_at"] = time.time()
                         _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                        # A retirement, or a deadline that passed, while
-                        # typing wins over
-                        # the return to inbox (#2022).
+                        # Asked again, as Rust asks again: reading the
+                        # settled screen above took a pane look, and a
+                        # tombstone or a deadline that landed in it
+                        # still wins over the return to inbox (#2022).
                         aside = _set_aside_reason(
                             root, os.path.basename(path), document, _now_millis())
                         if aside is not None:
@@ -7514,6 +7579,7 @@ def _drain(
                                 root, inflight_path, document, aside[0], aside[1],
                                 max_artifact_bytes=max_artifact_bytes))
                             retained_path = os.path.join(root, "cancelled", os.path.basename(path))
+                            blocked = None
                         else:
                             _transition(inflight_path, path, max_artifact_bytes=max_artifact_bytes)
                             retained_path = path

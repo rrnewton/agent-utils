@@ -22,7 +22,7 @@ import pytest
 
 from agentctl import agent as delivery
 from agentctl import cli, orientation
-from agentctl.client import HerdrClient
+from agentctl.client import AgentPaneInfo, HerdrClient
 from agentctl.errors import AgentDeliveryError, AgentPending, AgentRefused
 from agentctl.sessions import Sessions
 from agentctl.subagents import AgentRecord, ManagedAgents
@@ -3063,6 +3063,272 @@ def test_the_set_aside_reason_reads_a_deadline_as_rust_does(tmp_path: Path) -> N
         aside = json.loads((aged / "cancelled/w-1.json").read_text())
         assert aside["cancel_reason"] == "expired", (label, aside)
         assert aside["cancel_detail"] == detail, (label, aside)
+
+
+def test_a_retirement_keeps_its_reason_and_a_damaged_deadline_quarantines(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A tombstone alone makes the copy judgment answer retired, and
+    # both drain sites used to hardcode "already retired" over the
+    # operator's words, while the reading that keeps them went
+    # unasked. A damaged deadline was worse: this edition's reader
+    # accepts a lone surrogate and deep nesting where serde refuses
+    # the document, so the drain raised out of expiry or the atomic
+    # write. Rust's order answers all of it, and a deadline that
+    # passes during typing ends expired rather than filing at the
+    # permanent-block bound.
+    def racing(label: str, *, edit: Callable[[Path], None] | None = None,
+               baseline: Callable[[Path], None] | None = None,
+               deliver: Callable[[Path], None] | None = None,
+               screen: Callable[[Path], str] | None = None,
+               clock: list[int] | None = None,
+               claim: bool = False,
+               ) -> tuple[FakeManagedClient, Path, delivery.QueueResult]:
+        manager, fake, queue = _worker(tmp_path, monkeypatch, label)
+        _queue_doc(queue, "inbox", "teach-1", "the teaching",
+                   queued_at=time.time() - 120)
+        _queue_doc(queue, "inbox", "later-1", "later work")
+        landed: list[bool] = []
+        descriptor: int | None = None
+        with monkeypatch.context() as patch:
+            def landing_read(*_args: object, **_kwargs: object) -> str:
+                if not landed:
+                    landed.append(True)
+                    if edit is not None:
+                        edit(queue)
+                return _WORKING
+
+            fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+            patch.setattr(fake, "read", landing_read)
+            if clock is not None:
+                patch.setattr(delivery, "_now_millis", lambda: clock[0])
+            if screen is not None:
+                patch.setattr(delivery, "_settled_screen_hash",
+                              lambda *_args: screen(queue))
+            if baseline is not None:
+                original_baseline = delivery._capture_transcript_baseline
+
+                def landing_baseline(client: HerdrClient,
+                                     info: AgentPaneInfo,
+                                     typed: str) -> dict[str, object]:
+                    if "teaching" in typed:
+                        baseline(queue)
+                    return original_baseline(client, info, typed)
+
+                patch.setattr(delivery, "_capture_transcript_baseline",
+                              landing_baseline)
+            if deliver is not None:
+                original_deliver = delivery._deliver_one
+
+                def landing_deliver(client: HerdrClient,
+                                    info: AgentPaneInfo, text: str, *,
+                                    working_timeout: float) -> tuple[bool, str | None]:
+                    if "teaching" in text:
+                        deliver(queue)
+                    return original_deliver(client, info, text,
+                                            working_timeout=working_timeout)
+
+                patch.setattr(delivery, "_deliver_one", landing_deliver)
+            if claim:
+                (queue / "inflight").mkdir(mode=0o700, exist_ok=True)
+                descriptor = delivery._take_claim_lock(
+                    str(queue / "inflight"), "teach-1.json")
+            try:
+                result = manager.drain("worker", ready_timeout=30.0)
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+        return fake, queue, result
+
+    def turning(label: str, act: Callable[[Path], None],
+                ) -> tuple[FakeManagedClient, Path, delivery.QueueResult]:
+        manager, fake, queue = _worker(tmp_path, monkeypatch, label)
+        _queue_doc(queue, "inbox", "aaa-1", "first work", queued_at=time.time() - 3600)
+        _queue_doc(queue, "inbox", "teach-1", "the teaching", queued_at=time.time() - 120)
+        _queue_doc(queue, "inbox", "later-1", "later work", queued_at=time.time() - 30)
+        done: list[bool] = []
+
+        def before_effect(_pane: str) -> None:
+            if not done:
+                done.append(True)
+                act(queue)
+
+        fake.before_effect = before_effect
+        return fake, queue, manager.drain("worker")
+
+    def tombstoned(queue: Path, **fields: object) -> None:
+        if fields:
+            _edit(queue / "inbox/teach-1.json", **fields)
+        _tombstone(queue, "teach-1", reason="go without it")
+
+    def aside(queue: Path) -> dict[str, object]:
+        return cast(dict[str, object],
+                    json.loads((queue / "cancelled/teach-1.json").read_text()))
+
+    # At the item's turn and on the reload alike, the tombstone's
+    # words survive, a spent and expired copy included. On the
+    # reload a retirement also wins over a malformed order, where a
+    # deadline alone meets the gate first; the control below the
+    # cases is what proves this harness really reloads.
+    tomb_cases: tuple[tuple[str, dict[str, object]], ...] = (
+        ("plain", {}), ("spent", {"delivery_attempts": 99, "not_after": 1000}))
+    for label, fields in tomb_cases:
+        def act(queue: Path, fields: dict[str, object] = fields) -> None:
+            tombstoned(queue, **fields)
+
+        for site in ("turn", "race"):
+            if site == "turn":
+                fake, queue, result = turning(f"{site}-tomb-{label}", act)
+                typed = ["first work", "later work"]
+            else:
+                fake, queue, result = racing(f"{site}-tomb-{label}", edit=act)
+                typed = ["later work"]
+            assert fake.submitted == typed, (label, site, result)
+            assert result.cancelled == ("teach-1",) and result.outcome == "delivered"
+            assert _copies(queue, "teach-1") == [queue / "cancelled/teach-1.json"]
+            assert aside(queue)["cancel_reason"] == "cancelled", aside(queue)
+            assert aside(queue)["cancel_detail"] == "go without it", aside(queue)
+    fake, queue, result = racing(
+        "race-tomb-malformed",
+        edit=lambda q: tombstoned(q, delivery_order={"kind": "barrier"}))
+    assert fake.submitted == ["later work"] and result.cancelled == ("teach-1",), result
+    assert aside(queue)["cancel_detail"] == "go without it", aside(queue)
+    fake, queue, result = racing(
+        "race-malformed-expired",
+        edit=lambda q: _edit(q / "inbox/teach-1.json", not_after=1000,
+                             delivery_order={"kind": "barrier"}))
+    assert fake.submitted == [] and result.quarantined == ("teach-1",), result
+    assert _copies(queue, "teach-1") == [queue / "failed/teach-1.json"]
+
+    # The count keeps its precedence over the reason at both sites:
+    # a count that isn't a count quarantines the raw bytes, and the
+    # tombstone stands beside the filing it couldn't settle.
+    for site in ("turn", "race"):
+        if site == "turn":
+            fake, queue, result = turning(
+                "turn-tomb-invalid",
+                lambda q: tombstoned(q, delivery_attempts="many"))
+        else:
+            fake, queue, result = racing(
+                "race-tomb-invalid",
+                edit=lambda q: tombstoned(q, delivery_attempts="many"))
+        assert result.quarantined == ("teach-1",) and result.cancelled == (), result
+        assert _copies(queue, "teach-1") == [queue / "cancel/teach-1.json",
+                                             queue / "failed/teach-1.json"], site
+        sidecar = json.loads((queue / "failed/teach-1.json.error").read_text())
+        assert sidecar["outcome"] == "invalid_message", sidecar
+        assert "invalid nonnegative integer delivery_attempts" in sidecar["error"]
+        assert json.loads((queue / "failed/teach-1.json").read_text())[
+            "delivery_attempts"] == "many"
+
+    # A cancelled copy outranks a tombstone, and an occupied claim
+    # lock keeps the tombstone's words too.
+    fake, queue, result = turning(
+        "turn-cancelled-copy",
+        lambda q: _queue_doc(q, "cancelled", "teach-1", "the teaching",
+                             cancel_reason="cancelled", cancel_detail="operator word"))
+    assert result.cancelled == ("teach-1",), result
+    assert aside(queue)["cancel_detail"] == "operator word", aside(queue)
+    fake, queue, result = racing(
+        "claim-tomb", claim=True,
+        baseline=lambda q: _tombstone(q, "teach-1", reason="go without it"))
+    assert fake.submitted == ["later work"] and result.cancelled == ("teach-1",), result
+    assert aside(queue)["cancel_detail"] == "go without it", aside(queue)
+
+    # A damaged deadline standing in a managed queue gets a torn
+    # file's answer, raw bytes intact, and later work goes on. The
+    # deep shapes split by interpreter — one reader hits its own
+    # recursion limit, a newer one hands the value to the shape
+    # bound — so only the surrogate's words are pinned here.
+    for label, damaged in (("surrogate", r'"bad \ud800"'),
+                           ("deep", "[" * 500 + "]" * 500),
+                           ("deepest", "[" * 10000 + "]" * 10000)):
+        manager, fake, queue = _worker(tmp_path, monkeypatch, f"damaged-{label}")
+        _queue_doc(queue, "inbox", "later-1", "later work", queued_at=time.time() - 30)
+        raw = (json.dumps({"id": "teach-1", "text": "the teaching",
+                           "queued_at": time.time() - 120})[:-1]
+               + ',"not_after":' + damaged + "}")
+        planted = queue / "inbox/teach-1.json"
+        planted.write_text(raw, encoding="utf-8")
+        os.chmod(planted, 0o600)
+        result = manager.drain("worker")
+        assert fake.submitted == ["later work"], (label, result)
+        assert result.quarantined == ("teach-1",) and result.cancelled == (), result
+        assert _copies(queue, "teach-1") == [queue / "failed/teach-1.json"], label
+        assert (queue / "failed/teach-1.json").read_text(encoding="utf-8") == raw
+        sidecar = json.loads((queue / "failed/teach-1.json.error").read_text())
+        assert sidecar["outcome"] == "invalid_message", (label, sidecar)
+        if label == "surrogate":
+            assert "lone surrogate" in sidecar["error"], sidecar
+    # The bound itself stays writable on a reason built in memory.
+    assert delivery._bounded_cancel_reason(
+        str(json.loads(r'"bad \ud800 end"'))) == "bad ? end"
+
+    # A tombstone whose reason doesn't read says nothing rather
+    # than crashing the last look and stranding the item in flight
+    # under its claim file.
+    def surrogate_tombstone(queue: Path) -> None:
+        lane = queue / "cancel"
+        lane.mkdir(mode=0o700, exist_ok=True)
+        planted = lane / "teach-1.json"
+        planted.write_text(r'{"id":"teach-1","reason":"bad \ud800 end"}',
+                           encoding="utf-8")
+        os.chmod(planted, 0o600)
+
+    fake, queue, result = racing("surrogate-tomb", baseline=surrogate_tombstone)
+    assert fake.submitted == ["later work"] and result.cancelled == ("teach-1",), result
+    assert aside(queue)["cancel_detail"] == "", aside(queue)
+    assert not (queue / "inflight/teach-1.json.claim").exists()
+
+    # A deadline that passes during typing ends expired, because
+    # the not-staged return asks the reading before it counts a
+    # blocked pass. The control is the same prompt without the
+    # deadline, and it files at the bound, which is what makes the
+    # order observable.
+    for label, expired in (("expired", True), ("control", False)):
+        clock = [2000]
+
+        def counted(queue: Path, expired: bool = expired) -> None:
+            fields: dict[str, object] = {
+                "blocked_reason": "foreign_draft", "blocked_passes": 2,
+                "blocked_screen": "screen"}
+            if expired:
+                fields["not_after"] = 3000
+            _edit(queue / "inbox/teach-1.json", **fields)
+
+        def unstaged(_queue: Path, clock: list[int] = clock) -> None:
+            clock[0] = 4000
+            raise delivery._NotStaged(
+                "composer already holds unsubmitted text; refusing to append")
+
+        fake, queue, result = racing(f"notstaged-{label}", edit=counted,
+                                     deliver=unstaged, clock=clock,
+                                     screen=lambda _q: "screen")
+        assert fake.submitted == ["later work"], (label, result)
+        if expired:
+            assert result.cancelled == ("teach-1",) and result.quarantined == ()
+            assert result.outcome == "delivered" and result.blocked is None, result
+            assert aside(queue)["cancel_reason"] == "expired", aside(queue)
+            assert aside(queue)["cancel_detail"] == "not_after 3000 passed at 4000"
+            assert aside(queue)["blocked_passes"] == 2, aside(queue)
+        else:
+            assert result.quarantined == ("teach-1",) and result.cancelled == ()
+            filed = json.loads((queue / "failed/teach-1.json").read_text())
+            assert filed["blocked_passes"] == 3, filed
+            assert str(filed["delivery_error"]).startswith("blocked_foreign_draft:")
+
+    # The second ask covers a tombstone that lands while the settled
+    # screen is being read, so the prompt isn't returned to inbox.
+    def late_tombstone(queue: Path) -> str:
+        _tombstone(queue, "teach-1", reason="late word")
+        return "screen"
+
+    def unreadable(_queue: Path) -> None:
+        raise delivery._NotStaged("composer_unreadable: nothing reached")
+
+    fake, queue, result = racing("notstaged-late-tomb", deliver=unreadable,
+                                 screen=late_tombstone)
+    assert fake.submitted == ["later work"] and result.cancelled == ("teach-1",), result
+    assert result.blocked is None and aside(queue)["cancel_detail"] == "late word"
 
 
 def test_a_drain_names_a_duplicate_hold_it_never_reached(

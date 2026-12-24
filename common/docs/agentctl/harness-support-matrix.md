@@ -210,17 +210,35 @@ exact original in `raw_text` (else `text`).
   keeps holding. A smaller per-call budget keeps the prompt pending and
   stops that drain instead, with the result saying pending rather than
   delivered. Both editions judge the count again on the document the
-  reload merged after readiness, through the same judgement as at the
-  turn, so a copy arriving during the unlocked wait with a spent count
-  files, stays pending under a smaller budget, or goes aside where a
-  retirement, or a passed or invalid `not_after`, wins over the
-  bound spent or clear, in the queue crate's order and words; it
-  never types or starts a batch, and no harness cell diverges here.
-  A standing passed or invalid `not_after` in `inbox/` gets that
-  same answer in both editions too, clean in the expiry pass or
-  typed at its turn; Python refuses only `inbox.v2/` and a future
-  hand edit in `inbox/`, since writers put a real deadline in the
-  second lane. A drain's own
+  reload merged after readiness, through the same bound judgement as
+  at the turn, so a copy arriving during the unlocked wait with a
+  spent count never types or starts a batch. The sites still order
+  the delivery-order gate differently in both editions, and no harness
+  cell diverges there: expiry, where that drain runs it, and the turn
+  ask the set-aside reading before the gate, while the reload asks it
+  for a remembered retirement after the count parse and before the
+  gate, then runs the gate before a deadline alone. A spent, expired
+  document with a malformed order expires standing and files malformed
+  when the edit lands during the wait, and one the gate holds expires
+  standing and stays pending on the reload. The claim judgement comes
+  first, so a processed record settles its copy, a decisive filing
+  holds one pending, and a torn duplicate errors with nothing moved.
+  A retirement falls through to the count and the one reading at both
+  sites, so a tombstone keeps the operator's reason in Python too and
+  a count that isn't a count quarantines the raw bytes; the
+  not-staged return likewise asks before it counts a permanent
+  blocked pass. A readable standing `not_after` in `inbox/` that the
+  judgement leaves clear ends expired where expiry runs or at its
+  turn, while a document the reader won't read — a lone surrogate or
+  nesting past its bound — quarantines raw. Python's selection still
+  refuses `inbox.v2/`, a waiting tombstone, an `inbox/` `raw_slash`,
+  and a valid future hand edit there, meaning a whole number of
+  unsigned milliseconds within 64 bits, since writers put a real
+  deadline in the second lane; a future float is invalid. A readiness
+  refusal judges the stale pre-wait document and its write-back can
+  land over a hand edit that arrived meanwhile, and an occupied claim
+  lock returns a deadline alone to its pending lane in both editions.
+  A drain's own
   `--deadline` splits them too, since Rust stops at its loop head
   where Python's idle pane still types once that deadline has
   passed. Watch tells the
@@ -2432,11 +2450,15 @@ crash copy, a re-prepared departure or a marker success already cleared,
 because the rerun normalizes the journal into `handoff` at the
 record's token before it revives anything — the copy a crash left in
 `exited` under the original token included, its departure account
-kept, so ownership and the departure decision travel together and a
-different journal already standing where the handoff belongs refuses
-by name instead of being landed over. A departure marker for the
+kept, so ownership and the departure decision travel together. A
+same-operation copy already standing in `handoff` at the destination
+wins, while one there in any other phase is written over, and a
+different journal there refuses instead of being landed over, though
+that error doesn't name the journal's path. A departure marker for the
 current token beside a crashed handoff revive still refuses at the
-claim's pin, escape named;
+claim's pin, escape named, and a registry an older build already
+wedged, with the revive standing beside the `exited` original, isn't
+rescued and still refuses in the old circle;
 a bare revive before the target save stays a stranger's, a severing
 handoff prepares nobody, and an unproven candidate still needs the
 explicit abandonment. A handoff-phase journal never takes the exit path, with

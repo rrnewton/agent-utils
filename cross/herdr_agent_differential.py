@@ -379,22 +379,35 @@ def after_write(text):
     # typing the prompt ahead of it (owner 358): selection has
     # already happened, which is exactly the window a drain-start
     # refusal can't see. One edit, on the named submission, and only
-    # inside the case directory.
+    # inside the case directory. The edit may also write whole
+    # files, a tombstone being the case a field edit can't spell,
+    # and then the path and fields are optional.
     edit = state.get("queue_edit_on_submit")
     if isinstance(edit, dict) and edit.get("text") == text:
         state.pop("queue_edit_on_submit", None)
-        path = os.path.realpath(os.path.join(root, str(edit["path"])))
-        if os.path.commonpath((path, root)) != root:
-            print("queue edit outside the case", file=sys.stderr)
-            save()
-            raise SystemExit(1)
-        with open(path, encoding="utf-8") as handle:
-            document = json.load(handle)
-        document.update(edit["fields"])
-        temporary = f"{path}.{os.getpid()}.tmp"
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(document, handle)
-        os.replace(temporary, path)
+        writes = []
+        if edit.get("path"):
+            writes.append((str(edit["path"]), None, edit["fields"]))
+        for planted in edit.get("writes") or []:
+            writes.append((str(planted["path"]), planted.get("document"), None))
+        for relative, planted, fields in writes:
+            path = os.path.realpath(os.path.join(root, relative))
+            if os.path.commonpath((path, root)) != root:
+                print("queue edit outside the case", file=sys.stderr)
+                save()
+                raise SystemExit(1)
+            if fields is not None:
+                with open(path, encoding="utf-8") as handle:
+                    document = json.load(handle)
+                document.update(fields)
+            else:
+                document = planted
+                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            temporary = f"{path}.{os.getpid()}.tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(document, handle)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
     # Injected transport behavior once a prompt has reached the agent.
     if state.get("run_mode") == "gate":
         save()
@@ -1390,10 +1403,11 @@ def _stored_goal_commands(document: bytes) -> list[object]:
 
     try:
         json.loads(document, object_pairs_hook=pairs)
-    except ValueError:
+    except (ValueError, RecursionError):
         # Not JSON to this parser, so not to the Python edition, which reads records with the same
         # parser, or to the Rust edition, whose parser accepts less: neither can run a command
-        # from it.
+        # from it. Nesting past this parser's recursion limit is the same refusal, and a case
+        # that plants a damaged queue document mustn't crash the guard before either edition runs.
         return []
     return found
 
@@ -2073,7 +2087,7 @@ def _queue_snapshot(root: Path, queue: str) -> dict[str, object]:
         if path.suffix == ".json" or path.name.endswith(".json.error"):
             try:
                 value: object = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
+            except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
                 snapshot[_MESSAGE_ID.sub("<MESSAGE_ID>", relative)] = path.read_bytes().hex()
                 continue
             if isinstance(value, dict):

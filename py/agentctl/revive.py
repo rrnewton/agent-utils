@@ -2441,7 +2441,11 @@ def _carry_over_queue_locked(
     def read(path: Path) -> dict[str, object] | None:
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            # The queue reader's shape bound: a surrogate or a
+            # deeply nested deadline is a torn document here too,
+            # where carrying it would crash the atomic write.
+            agent._validate_json_depth(document, finite=False)
+        except (OSError, ValueError, RecursionError):
             return None
         return cast(dict[str, object], document) if isinstance(document, dict) else None
 
@@ -2618,7 +2622,7 @@ def _carried_order(path: Path) -> tuple[bool, float, str]:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
         queued_at = document.get("queued_at") if isinstance(document, dict) else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         queued_at = None
     numeric = float(queued_at) if isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool) else None
     return (numeric is None, numeric if numeric is not None else 0.0, path.name)

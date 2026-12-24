@@ -99,7 +99,10 @@ while keeping their terminals available for direct inspection.
    the plan is blocked and names the rerun that finishes its handoff, with
    the inspected escape for a teaching or brief an operator already
    answered, and that rerun is what brings a dead lane back, the revive
-   its own handoff started and a crash interrupted included. One
+   its own handoff started and a crash interrupted included. It doesn't
+   rescue a registry an older build already wedged, with the revive
+   standing beside the `exited` original; that shape still refuses in
+   the old circle. One
    fence is plainer than that, though: where a pending revive stands
    beside a restart journal, the edition without those verbs gives no
    exact rerun, inspected escape or handoff note, so `agentctl

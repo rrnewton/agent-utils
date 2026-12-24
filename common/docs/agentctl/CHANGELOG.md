@@ -5,8 +5,8 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
-0.51.1 through 0.51.7 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.7 are one unlanded stack over 0.50.9, so nobody
+0.51.1 through 0.51.8 are breaking patches, which doesn't contradict that
+rule. 0.51.0 through 0.51.8 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
@@ -15,6 +15,106 @@ commit below it. Once 0.51 lands, a breaking change needs a new minor
 again.
 
 ## [Unreleased]
+
+## [0.51.8] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. A tombstone
+  Python meets at a prompt's turn or on the readiness reload keeps the
+  operator's own reason, where the drain used to hardcode "already
+  retired" at those two sites, and a count that isn't a count beside
+  one quarantines the raw bytes. A queue document Python's reader used
+  to accept but no write could carry back — a lone surrogate, or a
+  deadline nested past the reader's bound — quarantines raw rather
+  than crashing the drain out of expiry or its atomic write, and a
+  tombstone that won't read settles its prompt with no detail instead
+  of stranding it in flight. A deadline that passes while typing ends
+  expired on the not-staged return rather than filing at the
+  permanent-block bound. No crate code moved, so the internal
+  `agent-queue` crate stays at its unlanded 0.2.0 and agent-teams needs
+  no new patch.
+
+- The drain asks the set-aside reading where the claim judgement left
+  it (owner 358 review). A tombstone alone makes that judgement answer
+  retired, and both Python sites then set the prompt aside in hardcoded
+  words, so the reading that keeps the operator's reason went unasked
+  exactly where the review looked first. Rust lets the judgement fall
+  through, and Python does now too: at the turn the retirement reaches
+  the count parse and then the one reading, and on the reload the drain
+  remembers it, asks the reading after the count and before the
+  delivery-order gate, and lets a deadline alone meet the gate first.
+  That order keeps the count's precedence, since a count that isn't a
+  count quarantines the raw bytes with the tombstone standing beside
+  the filing it couldn't settle, while a cancelled copy still
+  outranks the tombstone and a retirement still wins over a malformed
+  order. An occupied claim lock in Python likewise settles a retirement
+  in the tombstone's words. The not-staged return had the smaller
+  sibling: it counted a permanent blocked pass first and filed at the
+  bound, so it asks the reading before that count now, and again after
+  reading the settled screen, as Rust asks twice. A committed Python
+  test drives both sites plain, spent and expired, the malformed
+  retirement beside its deadline-alone control, the invalid count, the
+  cancelled copy, the claim lock and the not-staged bound with its
+  filing control, and the cross differential gains a tombstone landing
+  while the work ahead of it types.
+
+- A damaged deadline gets a torn file's answer (owner 358 review).
+  Selection used to refuse any `not_after` key, which at least answered
+  a standing surrogate or a 10,000-deep deadline; judging them moved
+  the refusal somewhere worse, because Python's JSON reader accepts a
+  lone surrogate where serde refuses the document, so the cancel
+  reason raised out of expiry and deep nesting raised in the atomic
+  write. The queue reader's shape bound refuses both now, in a string
+  or a key, and the generic queue takes that bound without taking a
+  byte bound — a `queued_at` that overflows a float still types as
+  untimed, since only the bounded readers refuse a non-finite number.
+  Every caller already handled the error, so each shape takes the
+  answer its site gives a torn document: a standing prompt quarantines
+  its raw bytes intact with later work going on, an unreadable
+  tombstone says nothing, selection and the supersede scan skip the
+  file, and the revive carry's document reader and carried order treat
+  it as torn. The reason bound also replaces a surrogate built in
+  memory rather than raising. The cross cases compare the outcome and
+  the raw bytes, since the sidecar's words are each reader's own.
+
+- Three sentences take the scope both editions actually have, and the
+  code keeps Rust's order. The guide no longer says a racing document
+  gets the answer the standing one would have got, because expiry and
+  the turn ask the reading before the gate while the reload runs the
+  gate before a deadline alone: a spent, expired document with a
+  malformed order expires standing and files malformed when the edit
+  lands during the wait, and one the gate holds expires standing and
+  stays pending on the reload. A deadline that lands during a wait
+  doesn't always end expired either, since a readiness refusal judges
+  the stale pre-wait document and its write-back can land over the hand
+  edit, while an occupied claim lock returns a deadline alone to its
+  pending lane in both editions. Python's selection doesn't refuse
+  "only" a future hand edit, because `inbox.v2/`, a waiting tombstone
+  and an `inbox/` `raw_slash` still refuse the queue, and future means
+  a whole number of unsigned milliseconds within 64 bits, so a future
+  float is invalid. The same care reaches the neighbouring claims: the
+  claim judgement comes first, so a processed record settles its copy,
+  a decisive filing holds one pending and a torn duplicate errors with
+  nothing moved, expiry only answers where that drain runs it, and a
+  readable invalid deadline is what expires as invalid.
+
+- The handoff limits and Python's own help say the rest plainly. Normalizing
+  the journal first doesn't rescue a registry an older build already
+  wedged, with the revive standing beside the `exited` original; that
+  shape still refuses in the old circle, so the current-token marker
+  isn't the one limit left. A same-operation copy wins only when it's
+  already in `handoff` at the destination, while one there in any other
+  phase is written over, and the different-journal error describes the
+  escape without naming the journal's path. Python's `--deadline` help
+  no longer promises that an untyped prompt stays pending, since this
+  edition doesn't stop at its loop head and an idle pane's zero-length
+  readiness probe can still succeed past the deadline where Rust stops.
+  The queue crate's README states the drainer's obligation without
+  naming an edition, which is what its standalone check wanted, with
+  the gate order and the other selection refusals in the same paragraph.
+  The 0.51.7 entry is corrected below where its sentences weren't true
+  of that commit.
 
 ## [0.51.7] - 2026-12-24
 
@@ -112,7 +212,26 @@ again.
   carry all of it — the quickstart, skills and Python help already
   stated the handoff and the bound at a scope that's true now — and
   the 0.51.6 entry is corrected below where its sentences weren't
-  true of that commit.
+  true of that commit. (Several claims weren't whole here, and 0.51.8
+  answers them. The drain didn't ask the reading at the turn or the
+  reload where a tombstone alone made the claim judgement answer
+  retired, so it hardcoded \"already retired\" and never quarantined an
+  invalid count there; a standing lone surrogate or deeply nested
+  deadline crashed the drain rather than expiring as invalid, and the
+  not-staged return filed at the permanent-block bound before asking.
+  The gate's order also made the wider sentences false in both
+  editions, since a spent, expired document expires standing yet can
+  file malformed or stay held on the reload, a readiness refusal judges
+  the stale document and can write it back over a hand edit, and an
+  occupied claim lock returns a deadline alone pending. Python didn't
+  refuse only a future hand edit either — a waiting tombstone and an
+  `inbox/` `raw_slash` refuse too, and a future float is invalid — its
+  `--deadline` help still promised an untyped prompt pending, and the
+  queue README named an edition its standalone check refuses. The
+  handoff claims were prospective in a way \"one limit stays\" hid: an
+  already-wedged registry still refuses in the old circle, a
+  same-operation copy wins only in `handoff`, and \"refuses by name\"
+  names no journal path.)
 
 ## [0.51.6] - 2026-12-24
 

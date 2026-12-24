@@ -1720,13 +1720,21 @@ departure decision together: the document keeps naming the
 generation the operation started under, its departure account
 included, so a crash inside the rerun's revive still leaves a
 handoff the next rerun owns, and a severing rerun prepares nobody. A
-copy of the same operation already standing where the handoff
-belongs wins, while a different journal there refuses by name rather
-than being landed over, with this operation's journal left where it
-stood. One limit stays: a departure marker for the current token
-beside a crashed handoff revive still refuses at the claim's pin,
-with its escape named, even though the handoff would clear that
-token later. The marker
+copy of the same operation already standing in `handoff` where the
+handoff belongs wins, since a concurrent rerun may have patched facts
+into it, while the move writes over a same-operation copy there in any
+other phase. A different journal there refuses rather than being
+landed over, with this operation's journal left where it stood; that
+error describes the journal in the way and the escape, but it doesn't
+name the journal's path, so an operator still has to find
+`.restarts/<token>.json` themselves. Two limits stay. A departure
+marker for the current token beside a crashed handoff revive still
+refuses at the claim's pin, with its escape named, even though the
+handoff would clear that token later. And a registry an older build
+already wedged isn't rescued: where that build left the revive
+standing beside the `exited` original, this build still refuses in the
+old circle, because normalization only protects a revive a current
+rerun is about to start. The marker
 can't be part of that second proof, because success clears it before
 unlinking the journal and a crash in that window leaves no marker at
 all. A bare revive before any target was saved stays a stranger's, and
@@ -6717,28 +6725,63 @@ while a filed barrier goes on holding its queue. A smaller per-call budget
 doesn't file anything: the prompt stays pending and that drain stops,
 leaving the next ordinary drain to judge it, with the result saying
 pending and naming the count rather than reading delivered. Both
-editions ask twice through one shared judgement, at the item's turn
-and again on the document the reload merged after readiness, so a
-copy arriving during the unlocked wait with a spent count gets the
-answer that same document standing at its turn would have got, in
-both editions. A passed or invalid `not_after` in `inbox/` doesn't
-refuse selection in Python any more: a clean standing copy ends in
-the expiry pass and one carrying typing evidence at its turn before
-the gate, in the same words either way, while work in `inbox.v2/` and
-a future hand edit in `inbox/` still refuse the queue whole, since
-writers put a real deadline in the second lane. A retirement
-outranks the deadline, and a passed or invalid
-`not_after` then wins over the bound spent or clear — the prompt
-goes aside `expired` in Rust's words and work behind it goes on, a
-barrier set aside this way holding nothing, rather than filing
-possibly submitted, stopping pending under a smaller budget, or
-typing a clear prompt too late. A null or future deadline is no deadline, equality has
-passed, and anything that isn't whole unsigned milliseconds expires
-as invalid. A spent
-prompt never starts a batch, and a count that isn't a count quarantines
-the raw bytes. The claim judgement above
-runs first either way, so a copy a processed record settles or a
-decisive filing holds isn't filed again at the bound. Two more `settings.json` keys
+editions ask twice through one shared bound judgement, at the item's
+turn and again on the document the reload merged after readiness, so
+a copy arriving during the unlocked wait with a spent count can't
+bypass the bound or start a batch. That still isn't the answer the
+same document standing at its turn would have got, because the sites
+order the delivery-order gate differently in both editions. Expiry,
+where that drain runs it, and the turn ask the set-aside reading
+before the gate. The reload remembers a retirement from the claim
+judgement and asks that reading for it after the count parse and
+before the gate, but a deadline alone meets the gate first there. A
+spent, expired document with a malformed order therefore expires
+standing and files malformed when the edit lands during the wait,
+while a spent, expired document the gate holds expires standing and
+stays pending on the reload. The claim judgement comes before all of
+that, so a processed record still settles its copy, a decisive filing
+still holds one pending, and a torn duplicate still errors with
+nothing moved; Rust's untypable raw-slash filing also keeps its
+precedence at the turn and the reload.
+
+A retirement falls through that judgement to the count and then the
+one set-aside reading at the turn and the reload alike, so a tombstone
+keeps the operator's own reason, a cancelled copy outranks it, and a
+count that isn't a count quarantines the raw bytes before either
+words can settle the prompt. A passed or invalid `not_after` in
+`inbox/` doesn't refuse selection in Python any more. Where the claim
+judgement leaves it clear, a clean standing copy ends in the expiry
+pass where that pass runs, or at its turn where it doesn't, and one
+carrying typing evidence ends at its turn before the gate. Python's
+other selection refusals stand, though: work in `inbox.v2/`, a waiting
+tombstone, an `inbox/` `raw_slash`, and a valid future hand edit in
+`inbox/` still refuse the queue whole, since writers put a real
+deadline in the second lane. Future means a whole number of unsigned
+milliseconds within 64 bits; a future float or a larger integer is
+invalid, not future. Once a deadline reaches the bound, it wins spent
+or clear — the prompt goes aside `expired` in Rust's words and work
+behind it goes on, a barrier set aside this way holding nothing,
+rather than filing possibly submitted, stopping pending under a
+smaller budget, or typing a clear prompt too late. A null or future
+deadline is no deadline, and equality has passed. A readable value
+that isn't whole unsigned milliseconds expires as invalid, while a
+document the reader won't read at all — a lone surrogate, or nesting
+past its bound — quarantines its raw bytes as a torn file, and a
+tombstone that won't read settles its prompt cancelled with no detail
+rather than stranding it in flight.
+
+A wait isn't a promise that every deadline ends expired, either. A
+readiness refusal judges the document the drain read before the wait,
+so a deadline it already read and that passed meanwhile ends expired,
+while a hand edit that landed during the wait isn't seen there and
+the stale document's write-back can land over it. An occupied claim
+lock likewise returns a prompt with a deadline alone to its pending
+lane in both editions, for a later drain to judge; Python does settle
+a retirement there in the tombstone's words. The not-staged return
+does ask again, before it counts a permanent blocked pass and again
+after reading the settled screen, so a deadline that passed during
+typing ends expired rather than filing at that bound; a misroute that
+still has a retry left asks before it returns the prompt to pending. Two more `settings.json` keys
 bound the states that still wait for an ending, and transcript proof
 belongs beside them, since a filing the transcript proves arrived ends
 delivered rather than failed:
@@ -7024,10 +7067,13 @@ and ignores the additive `raw_slash` key and types the command under its old
 semantics, without the answer-row proof, so keep drainers current. The
 Python edition refuses to drain, send, or queue a caller's work into a
 queue with prompts in `inbox.v2/`, a tombstone in `cancel/` that isn't
-spent, or an `inbox/` prompt that carries a future `not_after` or
-`raw_slash`, and says to use the Rust edition. A passed or invalid
-`not_after` there blocks nothing, because the drain sets that prompt
-aside expired as Rust does, and a null one is no deadline at all. agentctl's own internal items are
+spent, or an `inbox/` prompt that carries a valid future `not_after`
+— a whole number of unsigned milliseconds within 64 bits — or
+`raw_slash`, and says to use the Rust edition. A passed or readable
+invalid `not_after` there blocks nothing at selection, because the
+drain judges it in Rust's order once the claim judgement leaves it
+clear, and a null one is no deadline at all; a document the reader
+won't read quarantines raw instead. agentctl's own internal items are
 the one queueing exception: a journal's teaching and brief, or a
 paused restart's notice, queue without that check, waiting tombstone
 included, because refusing them left a revive journal standing on the

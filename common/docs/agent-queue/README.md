@@ -149,16 +149,30 @@ consuming program's guide states which filings may requeue. That bound
 does have to follow the claim, though: a drainer that reloads and merges
 copies after a readiness wait re-derives the count from the merged
 document and judges it again, as agentctl's editions do, or a copy
-arriving during the wait could type work whose attempts are spent. That
-judgement has to ask the set-aside reading first, retirement and a
-passed or invalid `not_after` alike, or the spent copy files
-possibly submitted and a clear one types too late. Selection has
-to agree with that judgement, or the standing document gets no
-answer where the racing one does: agentctl's Python edition drains
-a passed or invalid `inbox/` deadline expired and refuses only the
-lane writers use, `inbox.v2/`, beside a future hand edit. The
-closing duplicate-hold rescan is the drainer's too, over the paths it
-selected, since only it knows what that drain was asked to take.
+arriving during the wait could type work whose attempts are spent. A
+retirement has to fall through the claim judgement to that count and
+then the set-aside reading, at the item's turn and the reload alike, or
+a tombstone loses the operator's reason to hardcoded words and a count
+that isn't a count never quarantines its raw bytes. A deadline that
+reaches the bound likewise wins over it, but the sites order the
+delivery-order gate differently: expiry and the turn ask the reading
+before the gate, while the reload asks it for a remembered retirement
+before the gate and then runs the gate before a deadline alone, so a
+spent, expired document can expire standing yet file malformed or stay
+held when the edit lands during the wait. A readiness refusal that
+judges the stale pre-wait document, and an occupied claim lock that
+returns the prompt pending, don't end that deadline expired either.
+Selection still has to agree with the reading, or the standing
+document gets no answer where the racing one does: a drainer that won't
+take the lane writers use, `inbox.v2/`, a waiting tombstone, an
+`inbox/` `raw_slash`, or a valid future hand edit in `inbox/` — a whole
+number of unsigned milliseconds within 64 bits, since a future float
+is invalid — still drains a readable passed or invalid deadline there
+expired once the claim judgement leaves it clear. A document its
+reader won't read at all, a lone surrogate or very deep nesting
+included, quarantines raw rather than expiring. The closing
+duplicate-hold rescan is the drainer's too, over the paths it selected,
+since only it knows what that drain was asked to take.
 
 The queue item, cancellation tombstone and quarantine sidecar formats are
 defined once by the types in `src/schema.rs`; the JSON Schemas generated

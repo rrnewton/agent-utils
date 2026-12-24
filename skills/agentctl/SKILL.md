@@ -129,7 +129,9 @@ Use the installed command as the authority:
   switch or replace journal fences restart, bare revive, restore, `revive --all`, the recovery
   ladder's restart and automatic candidate abandonment, all by name and before anything
   changes; only the journal's owner may finish a pending revive under it, the revive its
-  own handoff started and a crash interrupted included, an explicit
+  own handoff started and a crash interrupted included, though a registry an older build
+  already wedged, with the revive beside the `exited` original, still refuses in the old
+  circle, an explicit
   `--abandon-candidate` still ends an unproven attempt before the relaunch refuses, and
   promote refuses pinned bytes while naming the owed handoff. Inspect the pane and rerun that switch with `--orientation-inspected` or that replace with
   `--brief-inspected`, which covers the pair and closes settled filings only, since a pending,
