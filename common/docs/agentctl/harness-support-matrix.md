@@ -436,7 +436,12 @@ draft, and to feed the backstop above.
   captured mid-draw, or word-clipped at a narrow frame's inner edge
   (#1773, #1888 agentctl-muse-placeholder-hint-reads-as-staged, #1902
   agentctl-muse-hint-wordwrap-clip); shorter prefixes and any other
-  text still read as a draft.
+  text still read as a draft. The table is a union across Muse
+  releases, so the reworded image-paste ghost and the earlier wording
+  both read empty while panes draw either one (#3412
+  agentctl-muse-settings-notice); where styling is available it still
+  decides first, and the ghost's words in default intensity stay typed
+  text.
 - **Unknown TUI**: none. There is no composer to read; readiness is
   screen quiet for two seconds with clock digits and spinner glyphs
   masked (`rs/agentctl/src/unknown_harness.rs`,

@@ -551,13 +551,18 @@ def _muse_pretrust_candidates(
 
 
 # Placeholder hints Muse draws dim inside an empty composer (Muse 1.4.23,
-# `crates/tui/src/state/prompt_hint.rs`); one versioned table shared with the Rust
-# reader in principle and pinned to the same strings. Only an exact whole-editor
-# match is a ghost; anything else is a draft (#1773).
+# `crates/tui/src/state/prompt_hint.rs`, plus the image-paste wording a later
+# Muse draws, captured on a finished pane the plain read held staged); one
+# versioned table shared with the Rust reader in principle and pinned to the
+# same strings. The table is a union across releases, because panes run more
+# than one Muse at a time and a reworded ghost doesn't retire the old words
+# on the panes still drawing them. Only an exact whole-editor match is a
+# ghost; anything else is a draft (#1773, #3412).
 _MUSE_PROMPT_HINTS: tuple[str, ...] = (
     "Type @ to search and insert workspace file paths",
     "Start a message with ! to run a shell command yourself",
     "Paste an image with Ctrl+V — file paths and URLs work too",
+    "Paste an image file path or URL into the prompt",
     "Press Alt+V to dictate instead of typing",
     "Tab queues or steers while a run is active",
     "Press ? on an empty composer to see keyboard shortcuts",

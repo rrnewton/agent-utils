@@ -330,7 +330,7 @@ def test_muse_placeholder_hint_tables_agree() -> None:
     block = rust.split("MUSE_PROMPT_HINTS", 1)[1].split("];", 1)[0]
     rust_hints = re.findall(r'"((?:[^"\\]|\\.)*)"', block)
     assert rust_hints == list(client_module._MUSE_PROMPT_HINTS)
-    assert len(rust_hints) == 23
+    assert len(rust_hints) == 24
 
 
 def test_a_muse_placeholder_hint_is_an_empty_editor() -> None:
@@ -413,6 +413,52 @@ def test_word_wrapped_hints_on_narrow_panes_read_empty() -> None:
     wide = "─" * 141
     draft = f"◆ prior answer\n{wide}\n❯ Paste an image with Ctrl+V — file\n{wide}\n{footer}"
     assert not muse_verified_process_idle_composer(draft)
+
+
+def test_the_image_paste_hint_is_not_a_staged_draft() -> None:
+    # #3412: a later Muse reworded its image-paste ghost, and the plain
+    # status read held a finished 152-column pane staged with prompts
+    # queued behind text nobody typed. The frame itself is intact — a
+    # decorated top rule, the bottom rule and one footer — so no repair
+    # or redraw belongs here; the versioned table is what was stale.
+    hint = "Paste an image file path or URL into the prompt"
+    top = "── ctrl+o to expand " + "─" * 132
+    footer = "  model · xhigh · /work/project · Launch overrides\n"
+    assert len(top) == 152
+
+    def frame(editor: str, transcript: str = "◆ prior answer") -> str:
+        return f"{transcript}\n{top}\n{editor}\n{'─' * 152}\n{footer}"
+
+    screen = frame(f"❯ {hint}")
+    assert muse_verified_process_idle_composer(screen)
+    assert not client_module.muse_frame_needs_repair(screen)
+    assert client_module.is_muse_placeholder_hint(hint)
+    assert client_module.is_muse_hint_text(hint)
+    # The wording the table already knew stays known: panes run more
+    # than one Muse at a time, so the table is a union, not a swap.
+    assert muse_verified_process_idle_composer(
+        frame("❯ Paste an image with Ctrl+V — file paths and URLs work too")
+    )
+    # A progress row above the same ghost is a running turn, never idle.
+    working = frame(
+        f"❯ {hint}", transcript="◇ Thinking (3s · esc to interrupt)"
+    )
+    assert muse_verified_process_turn_running(working)
+    assert not muse_verified_process_idle_composer(working)
+    # Real text around the ghost's words stays a draft, as does a
+    # person stopping after its opening words in a wide pane.
+    for draft in (
+        f"{hint} please",
+        f"please {hint}",
+        "Paste an image file path or URL into the prompts",
+        "Paste an image file path",
+        "owner draft",
+        "[Pasted Content 1700 chars]",
+    ):
+        staged = frame(f"❯ {draft}")
+        assert muse_verified_process_composer(staged), draft
+        assert not muse_verified_process_idle_composer(staged), draft
+        assert not client_module.is_muse_hint_text(draft), draft
 
 
 def test_every_muse_hint_and_a_long_bare_prefix_read_empty() -> None:

@@ -7,6 +7,32 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.5] - 2026-12-23
+
+### Fixed
+
+- A finished Muse pane drawing the reworded image-paste ghost reads
+  idle again, instead of staged with its queue held behind text
+  nobody typed (#3412 agentctl-muse-settings-notice). A later Muse
+  draws "Paste an image file path or URL into the prompt" where the
+  release the hint table was read from had other words, and the plain
+  status read — the one status, the readiness gate and the typing
+  baselines share — can't tell an unlisted ghost from a draft by
+  styling, so it failed closed as designed and the watcher's draft
+  read agreed with it. Both editions' tables carry the captured
+  wording now, pinned to the same 24 strings, and the table stays a
+  union across releases because panes still drawing the earlier
+  words haven't stopped existing. The frame needed no repair: its
+  decorated top rule, bottom rule and footer were intact, and only
+  the table was stale. Real text keeps its answers — words before or
+  after the ghost, a near-miss plural, the ghost's opening words in a
+  wide pane and a collapsed paste all stay staged, a progress row
+  above the ghost is a running turn, and where an ANSI read is
+  available the ghost's own words in default intensity are still
+  typed text rather than an empty editor. Nothing here drains or
+  deploys anything; a patched build still has to reach the host
+  before a held queue moves.
+
 ## [0.50.4] - 2026-12-23
 
 ### Fixed

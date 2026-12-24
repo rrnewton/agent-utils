@@ -22,16 +22,21 @@ use std::collections::BTreeSet;
 
 /// Placeholder hints Muse draws dim inside an empty composer a few seconds after a turn
 /// settles (`crates/tui/src/state/prompt_hint.rs` in Muse 1.4.23, read from the installed
-/// `muse.real` strings). One table, versioned with Muse: a new Muse release that changes
-/// its hints updates this list in the same change. A capture returns a hint as plain text,
+/// `muse.real` strings, plus the image-paste wording a later Muse draws, captured on a
+/// finished pane the plain read held staged, #3412 agentctl-muse-settings-notice). One
+/// table, versioned with Muse: a new Muse release that changes its hints updates this
+/// list in the same change, and the list stays a union across releases, because panes
+/// run more than one Muse at a time and a reworded ghost doesn't retire the old words
+/// on the panes still drawing them. A capture returns a hint as plain text,
 /// so a text read cannot tell it from typed text by styling; an ANSI read can (see
 /// [`muse_ansi_composer_is_empty`]). Only an exact whole-editor match counts: anything
 /// longer, or any other text, is a draft and fails closed (#1773
 /// agentctl-muse-placeholder-hint-as-draft).
-pub(crate) const MUSE_PROMPT_HINTS: [&str; 23] = [
+pub(crate) const MUSE_PROMPT_HINTS: [&str; 24] = [
     "Type @ to search and insert workspace file paths",
     "Start a message with ! to run a shell command yourself",
     "Paste an image with Ctrl+V — file paths and URLs work too",
+    "Paste an image file path or URL into the prompt",
     "Press Alt+V to dictate instead of typing",
     "Tab queues or steers while a run is active",
     "Press ? on an empty composer to see keyboard shortcuts",
@@ -2465,6 +2470,91 @@ mod tests {
         assert!(!muse_verified_process_idle_composer(&screen), "{screen}");
         assert!(muse_verified_process_editor_draft(&screen).is_some());
         assert_eq!(muse_verified_pane_status("idle", &screen), "staged");
+    }
+
+    #[test]
+    fn the_image_paste_hint_is_not_a_staged_draft() {
+        // #3412 agentctl-muse-settings-notice: a later Muse reworded its
+        // image-paste ghost, and the plain status read held a finished
+        // 152-column pane staged with prompts queued behind text nobody
+        // typed. The frame itself is intact -- a decorated top rule, the
+        // bottom rule and one footer — so no repair or redraw belongs
+        // here; the versioned table is what was stale.
+        let hint = "Paste an image file path or URL into the prompt";
+        let top = format!("── ctrl+o to expand {}", "─".repeat(132));
+        assert_eq!(top.chars().count(), 152);
+        let footer = "  model · xhigh · /work/project · Launch overrides\n";
+        let frame = |editor: &str| {
+            format!(
+                "◆ prior answer\n{top}\n{editor}\n{}\n{footer}",
+                "─".repeat(152)
+            )
+        };
+        let screen = frame(&format!("❯ {hint}"));
+        assert!(muse_verified_process_idle_composer(&screen));
+        assert_eq!(muse_verified_pane_status("done", &screen), "idle");
+        assert!(muse_verified_process_editor_draft(&screen).is_none());
+        assert!(!muse_frame_needs_repair(&screen));
+        assert!(is_muse_placeholder_hint(hint));
+        assert!(is_muse_hint_text(hint));
+        assert_eq!(
+            muse_verified_process_paste_drawn(&screen, "a real prompt"),
+            MusePasteDrawn::Nothing
+        );
+        assert!(crate::harness_tui::muse::MuseTui::editor_empty(&screen));
+        // The wording the table already knew stays known: panes run more
+        // than one Muse at a time, so the table is a union, not a swap.
+        let old = frame("❯ Paste an image with Ctrl+V — file paths and URLs work too");
+        assert_eq!(muse_verified_pane_status("done", &old), "idle");
+        // A progress row above the same ghost is a running turn.
+        let working = screen.replace("◆ prior answer", "◇ Thinking (3s · esc to interrupt)");
+        assert_eq!(muse_verified_pane_status("idle", &working), "working");
+        assert!(muse_verified_process_editor_draft(&working).is_none());
+        // Real text around the ghost's words stays a draft, as does a
+        // person stopping after its opening words in a wide pane.
+        for draft in [
+            format!("{hint} please"),
+            format!("please {hint}"),
+            "Paste an image file path or URL into the prompts".to_owned(),
+            "Paste an image file path".to_owned(),
+            "owner draft".to_owned(),
+            "[Pasted Content 1700 chars]".to_owned(),
+        ] {
+            let staged = frame(&format!("❯ {draft}"));
+            assert_eq!(
+                muse_verified_pane_status("done", &staged),
+                "staged",
+                "{draft}"
+            );
+            assert!(
+                muse_verified_process_editor_draft(&staged).is_some(),
+                "{draft}"
+            );
+            assert!(!is_muse_hint_text(&draft), "{draft}");
+            assert_eq!(
+                muse_verified_process_paste_drawn(&staged, "a real prompt"),
+                MusePasteDrawn::Other,
+                "{draft}"
+            );
+        }
+        // Where styling is available it still decides first: the ghost's
+        // own words in default intensity are typed text, not an empty
+        // editor, so a person who really typed the sentence keeps it.
+        let grey = format!(
+            "◆ prior answer\n{top}\n\
+             \u{1b}[0m\u{1b}[38;2;90;160;255m❯ \u{1b}[0m\u{1b}[38;2;103;108;116m\
+             {hint}\u{1b}[0m\n{}\n\
+             \u{1b}[38;2;103;108;116m{footer}\u{1b}[0m",
+            "─".repeat(152)
+        );
+        assert_eq!(muse_ansi_composer_is_empty(&grey), Some(true), "{grey:?}");
+        let typed = grey.replace("\u{1b}[38;2;103;108;116mPaste", "Paste");
+        assert_eq!(
+            muse_ansi_composer_is_empty(&typed),
+            Some(false),
+            "{typed:?}"
+        );
+        assert!(!crate::harness_tui::muse::MuseTui::editor_empty(&typed));
     }
 
     #[test]

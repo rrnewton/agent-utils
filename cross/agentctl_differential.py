@@ -3375,12 +3375,21 @@ def _muse14_status(harness: Harness, report: Report) -> None:
     settings_notice = ("old transcript\n" + "── ctrl+o to expand " + "─" * 132
                        + f"\n{joined}\n" + footer)
     settings_split = settings_notice.replace(joined, joined[:152] + "\n" + joined[152:])
+    # A later Muse reworded its image-paste ghost (#3412): the intact
+    # 152-column frame read staged in the plain status read while the
+    # terminal host said done, and real words after the ghost stay staged.
+    image_hint = ("old transcript\n" + "── ctrl+o to expand " + "─" * 132
+                  + "\n❯ Paste an image file path or URL into the prompt\n"
+                  + "─" * 152 + "\n" + footer)
+    image_draft = image_hint.replace("into the prompt\n", "into the prompt please\n")
     frames = (("idle", "done", idle, "idle"), ("staged", "done", staged, "staged"),
               ("paused", "done", paused, "idle"), ("echo", "done", "Goal (paused)\n" + idle, "idle"),
               ("busy-headerless", "working", paused, "idle"), ("busy-headed", "working", headed, "idle"),
               ("headed-paused", "done", headed, "idle"), ("headed-staged", "idle", headed_staged, "staged"), ("collapsed-rule", "done", collapsed, "idle"),
               ("settings-notice", "done", settings_notice, "idle"),
-              ("settings-notice-split", "working", settings_split, "idle"))
+              ("settings-notice-split", "working", settings_split, "idle"),
+              ("image-paste-hint", "done", image_hint, "idle"),
+              ("image-paste-draft", "done", image_draft, "staged"))
     for label, status, screen, expected in frames:
         _change(case, {"status": status, "screen": screen})
         outcomes = _pair(harness, report, case, f"primary/muse14/{label}/status",

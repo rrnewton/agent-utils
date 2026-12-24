@@ -1366,9 +1366,16 @@ pub(crate) mod tests {
         for hint in [
             "Ask to monitor a running build or log and get pinged on changes",
             "Tab queues or steers while a run is active",
+            // The reworded image-paste ghost (#3412): the watcher's draft
+            // read must not report the finished pane as holding a draft.
+            "Paste an image file path or URL into the prompt",
         ] {
             assert_eq!(composer_draft(&format!("❯ {hint}\n────\n")), None, "{hint}");
         }
+        assert_eq!(
+            composer_draft("❯ Paste an image file path or URL into the prompt please\n────\n"),
+            Some("Paste an image file path or URL into the prompt please".to_owned())
+        );
         assert_eq!(
             composer_draft(
                 "❯ Ask to monitor a running build or log and get pinged on changes please\n────\n"

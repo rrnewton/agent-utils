@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - agentctl
 created_at: 2026-12-23T21:37:00+00:00
-updated_at: 2026-12-23T21:37:00+00:00
+updated_at: 2026-12-24T05:10:00+00:00
 ---
 
 # Description
@@ -90,6 +90,21 @@ this number is fully claimed, and this number appeared in none of them.
   claim, typing, proof, and commit keep their current bounds.
 - Both editions carry the parser and the managed drain loop, since Python
   is live parity for this code.
+- The hint table catches up with a reworded ghost, which a finished
+  pane exposed while this stack waited for its farm: a later Muse
+  draws "Paste an image file path or URL into the prompt" in an empty
+  152-column editor, the plain status read held that pane staged, and
+  three prompts queued behind text nobody typed while the terminal
+  host said done. Both editions' tables carry the captured wording
+  beside the earlier one rather than swapping it, because panes run
+  more than one Muse at a time. The frame was intact — decorated
+  top rule, bottom rule, one footer — so the settings-notice repair
+  and its redraw don't belong here, and the queue semantics above
+  don't move: status and the readiness gate simply stop calling the
+  ghost a draft, so a patched drain types the queued prompts in their
+  ordinary order. Real text keeps failing closed, including the
+  ghost's own words in default intensity where an ANSI read can see
+  the styling.
 
 # Acceptance Criteria
 
@@ -112,6 +127,14 @@ this number is fully claimed, and this number appeared in none of them.
   fact the Rust merge keeps, a waiting send's superseded list included.
 - Paths this change doesn't reroute are named as follow-up with their
   bounds, rather than left for the next stall to find.
+- The captured image-paste frame reads idle in both editions and in
+  the cross differential, the earlier wording still reads idle, and
+  words around the ghost, a near-miss plural, its opening words in a
+  wide pane, a collapsed paste and an ordinary draft all stay staged;
+  a progress row above the ghost is a running turn, and the watcher's
+  generic draft read agrees. No live pane is drained to prove it: the
+  held queue moves only once a patched build is deployed and someone
+  with the authority drains it, which this change doesn't do.
 
 # Notes
 
