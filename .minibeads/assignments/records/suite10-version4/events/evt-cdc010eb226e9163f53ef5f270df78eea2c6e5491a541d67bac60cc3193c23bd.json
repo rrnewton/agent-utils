@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-cdc010eb226e9163f53ef5f270df78eea2c6e5491a541d67bac60cc3193c23bd",
+  "op_id": "op-version4-deliv",
+  "op_fingerprint": "8817e0836fed7d38f1dae2816d28bac3802da57b66c0cfe2bba91797c54f9808",
+  "assignment_id": "suite10-version4",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 284,
+  "causal_predecessors": [
+    "evt-200588dd524e69f577922a3a585878787858f181f4fac3722a0fe5e0c59534bc"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T13:33:22.232669682Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "version",
+        "kind": "release",
+        "description": "",
+        "heads": []
+      }
+    }
+  },
+  "hash": "f912a21d0154bae6566b19c9af713e2c4249cd435b9f01699e3be4966bad3d43"
+}
