@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-29dde2817a94bace5c98dac591688252df32ab7f31dcfe051d4aa569f4eb199f",
+  "op_id": "op-adrill-deliverable",
+  "op_fingerprint": "54599c2e43e8aeeeb012b2e5b70f8bfc11885380b5c9f643f724ad53d683b678",
+  "assignment_id": "suite10-amenddrill",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 271,
+  "causal_predecessors": [
+    "evt-3b0998a1e5e9acb6a60d401ab214ea19d9ed9d26822c5e1f0cb6a823f1615911"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-adrill-worker",
+    "agent_generation_digest": "sha256:adrill-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T13:15:13.693782685Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "amend-drill",
+        "kind": "script-and-test",
+        "description": "Amend drill: blocked lane widened by the coordinator, old check retires, finish passes; narrowing refuses a shut path. RECEIPTS 10 to 12. Uncommitted by instruction.",
+        "heads": []
+      }
+    }
+  },
+  "hash": "238a957ba859fb2baee599dc401c33d104f37fd3fd62c7308bc6e9bff36b7af8"
+}
