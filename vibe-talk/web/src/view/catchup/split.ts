@@ -198,6 +198,8 @@ export interface TimelineSplit {
   showLatest(key: string | null): void;
   /** Restate the fold after the sheet or the layout changed (the half-sheet default). */
   restate(): void;
+  /** Decide which panes stand now, for a caller about to focus or scroll into one. */
+  stateRoom(): void;
   /** Wire the boundary (header drag, grip keys, fold button). */
   mount(listen: (el: HTMLElement, type: string, handler: (event: never) => void) => void): void;
 }
@@ -230,8 +232,20 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
   // The summary header as last measured, so its floor survives the pane stepping aside.
   let currentHeadPx: number | null = null;
   let sizeObserver: { observe(target: unknown): void } | null = null;
+  // The Latest pair as last seen whole, so a short answer doesn't reserve two lines it
+  // hasn't got while it's the pane standing aside.
+  let latestNaturalPx: number | null = null;
 
   const el = (id: string): SplitElement | null => deps.maybe(id) as unknown as SplitElement | null;
+
+  function rectOf(node: SplitElement | null): { top: number; bottom: number; height: number } | null {
+    if (node === null || typeof node.getBoundingClientRect !== "function") return null;
+    try {
+      return node.getBoundingClientRect();
+    } catch {
+      return null;
+    }
+  }
 
   function rectHeight(node: SplitElement | null): number | null {
     if (node === null || typeof node.getBoundingClientRect !== "function") return null;
@@ -598,6 +612,7 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     borderTopWidth: string;
     borderBottomWidth: string;
     fontSize: string;
+    boxSizing: string;
   }
 
   function computedRoom(node: unknown): ComputedRoom | null {
@@ -652,7 +667,7 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     const content = client - px(panelStyle.paddingTop) - px(panelStyle.paddingBottom);
     const order = ["discuss-search", "discuss-latest", "discuss-current-section", "discuss-timeline-section"];
     const active = (globalThis as { document?: { activeElement?: unknown } }).document?.activeElement;
-    const asking: (PaneRoom & { node: SplitElement; focused: boolean })[] = [];
+    const asking: (PaneRoom & { node: SplitElement; urgent: boolean; style: ComputedRoom })[] = [];
     let fixed = 0;
     for (const child of Array.from(panel.children ?? [])) {
       const node = child as SplitElement;
@@ -664,26 +679,81 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
         + px(style.marginBottom);
       const id = typeof node.id === "string" ? node.id : "";
       if (order.includes(id)) {
-        if (node.hidden === true) continue;
-        const floor = (cssFloorPx(style.minHeight, content) ?? 0) + margins;
+        if (node.hidden === true) {
+          // Its owner closed it, so no room mark may survive to eat the focus it takes
+          // when it opens again: a search field focused inside `display: none` stays
+          // unfocused after the pane appears.
+          node.removeAttribute?.("data-room-gone");
+          node.removeAttribute?.("data-room-solo");
+          continue;
+        }
+        // The stylesheet sizes everything border-box, so a floor already carries its
+        // padding and border; a content-box pane would stand taller by both, and the
+        // manager counts what the computed sizing says rather than assuming either.
+        const extras = style.boxSizing === "content-box"
+          ? px(style.paddingTop) + px(style.paddingBottom) + px(style.borderTopWidth) + px(style.borderBottomWidth) : 0;
+        const floor = (cssFloorPx(style.minHeight, content) ?? 0) + extras + margins;
+        let want: number | undefined;
+        if (id === "discuss-latest") {
+          if (typeof node.scrollHeight === "number" && node.scrollHeight > 0) {
+            latestNaturalPx = node.scrollHeight + px(style.borderTopWidth) + px(style.borderBottomWidth);
+          }
+          // Its header and two whole lines, reserved before the summary, but never more
+          // than the answer itself stands at or its own cap allows.
+          const cap = cssFloorPx(style.maxHeight, content);
+          want = Math.min(6.5 * (px(panelStyle.fontSize) || 16),
+            latestNaturalPx ?? Number.POSITIVE_INFINITY, cap ?? Number.POSITIVE_INFINITY) + margins;
+        }
         asking.push({
-          id, node, floor,
-          // The Latest pair's header and two whole lines, reserved before the summary.
-          want: id === "discuss-latest" ? 6.5 * (px(panelStyle.fontSize) || 16) + margins : undefined,
-          focused: active !== undefined && active !== null && node.contains?.(active) === true,
+          id, node, floor, want, style,
+          // The focus, an active boundary drag and a block being read aloud all name a
+          // pane the reader is in right now. A pointer drag from a collapsed timeline
+          // doesn't always focus the grip, and a lit block in a hidden summary can't be
+          // scrolled into view, so none of the three may lose its pane to a priority list.
+          urgent: (active !== undefined && active !== null && node.contains?.(active) === true)
+            || (drag !== null && id === "discuss-timeline-section")
+            || node.querySelector?.("[data-reading-block]") != null,
         });
       } else if (style.display !== "none") {
         fixed += (rectHeight(node) ?? 0) + margins;
       }
     }
-    asking.sort((a, b) => Number(b.focused) - Number(a.focused) || order.indexOf(a.id) - order.indexOf(b.id));
+    asking.sort((a, b) => Number(b.urgent) - Number(a.urgent) || order.indexOf(a.id) - order.indexOf(b.id));
     const standing = new Set(panesThatFit(content - fixed, asking));
     for (const pane of asking) {
       const gone = !standing.has(pane.id);
-      if ((pane.node.getAttribute("data-room-gone") !== null) === gone) continue;
-      if (gone) pane.node.setAttribute("data-room-gone", "");
-      else pane.node.removeAttribute?.("data-room-gone");
+      if ((pane.node.getAttribute("data-room-gone") !== null) !== gone) {
+        if (gone) pane.node.setAttribute("data-room-gone", "");
+        else pane.node.removeAttribute?.("data-room-gone");
+      }
+      if (gone || standing.size !== 1) {
+        pane.node.removeAttribute?.("data-room-solo");
+        pane.node.style?.removeProperty?.("--discuss-solo-height");
+      }
     }
+    // One pane in a panel whose fixed rows alone overflow it gets a height worth
+    // reading, not its floor: flex held it there, so its own scroller had about a pixel
+    // to show through under its sticky header and the answer wasn't readable at any panel
+    // scroll position. The window between the sticky head and composer, plus that header,
+    // is the least that lets the panel scroll a full window of body into view, and the
+    // pane's own content is the most it can use.
+    const solo = asking.find((pane) => standing.has(pane.id));
+    if (solo === undefined || standing.size !== 1 || fixed + solo.floor <= content + 1) return;
+    const headRect = rectOf(el("discuss-head"));
+    const compose = panel.querySelector?.(".discuss-compose") as SplitElement | null | undefined;
+    const composeRect = rectOf(compose ?? null);
+    const windowPx = headRect !== null && composeRect !== null
+      ? Math.max(0, composeRect.top - headRect.bottom) : Math.max(0, content);
+    const headerPx = solo.id === "discuss-current-section" ? currentHeadPx ?? 45
+      : solo.id === "discuss-timeline-section" ? rectHeight(el("discuss-timeline-head")) ?? 40
+      : solo.id === "discuss-latest" ? 32 : 48;
+    const timeline = el("discuss-timeline");
+    const natural = solo.id === "discuss-timeline-section"
+      ? headerPx + (timeline?.scrollHeight ?? 0) + 1
+      : (solo.node.scrollHeight ?? 0) + px(solo.style.borderTopWidth) + px(solo.style.borderBottomWidth);
+    const height = Math.max(solo.floor, Math.min(natural > 0 ? natural : Number.POSITIVE_INFINITY, windowPx + headerPx));
+    solo.node.setAttribute("data-room-solo", "");
+    solo.node.style?.setProperty?.("--discuss-solo-height", `${Math.round(height)}px`);
   }
 
   /**
@@ -717,6 +787,19 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
       statePaneRoom();
       for (const { box, header } of boxes) markScrollerClip(box, header());
     };
+    // An observer callback may not write sizes itself: Chromium reports a resize loop as
+    // a page error where hiding a pane also shrinks the floating panel, and a scene fails
+    // on any page error it collects. One animation frame later is also the coalescing the
+    // scroll path needs, since the channel composer's lift lands on the panel as a style
+    // while the channel scrolls at its foot.
+    let queued = false;
+    const schedule = (): void => {
+      if (queued) return;
+      queued = true;
+      const frame = (globalThis as { requestAnimationFrame?: (cb: () => void) => void }).requestAnimationFrame;
+      if (typeof frame === "function") frame(() => { queued = false; observeSizes(); refresh(); });
+      else { queued = false; refresh(); }
+    };
     const observeSizes = (): void => {
       if (sizeObserver === null || panel === null) return;
       sizeObserver.observe(panel);
@@ -736,10 +819,10 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
       MutationObserver?: new (cb: () => void) => { observe(target: unknown, options: unknown): void };
       addEventListener?: (type: string, handler: () => void) => void;
     };
-    globals.addEventListener?.("resize", refresh);
+    globals.addEventListener?.("resize", schedule);
     try {
       if (typeof globals.ResizeObserver === "function") {
-        sizeObserver = new globals.ResizeObserver(refresh);
+        sizeObserver = new globals.ResizeObserver(schedule);
         observeSizes();
       }
     } catch {
@@ -747,13 +830,10 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     }
     try {
       if (panel !== null && typeof globals.MutationObserver === "function") {
-        new globals.MutationObserver(() => {
-          observeSizes();
-          refresh();
-        }).observe(panel, {
+        new globals.MutationObserver(schedule).observe(panel, {
           childList: true, subtree: true, characterData: true,
           attributes: true,
-          attributeFilter: ["open", "hidden", "class", "style", "data-sheet", "data-timeline-size", "data-collapsed", "data-composing"],
+          attributeFilter: ["open", "hidden", "class", "style", "data-sheet", "data-timeline-size", "data-collapsed", "data-composing", "data-reading-block"],
         });
       }
     } catch {
@@ -935,6 +1015,7 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     holdTimelineRow,
     showLatest,
     restate,
+    stateRoom: statePaneRoom,
     mount,
   };
 }

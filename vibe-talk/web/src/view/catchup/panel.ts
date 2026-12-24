@@ -1161,6 +1161,9 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     const target = blocks[at] as HTMLElement;
     target.setAttribute("data-reading-block", "current");
     litElement = target;
+    // `#3433 clipped-stills`: the lit pane keeps its room, stated before the scroll that
+    // needs it standing — a hidden block can't be scrolled into view.
+    split.stateRoom();
     if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
   }
 
@@ -2259,6 +2262,8 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     box.hidden = !box.hidden;
     if (toggle !== null) toggle.setAttribute("aria-expanded", box.hidden ? "false" : "true");
     if (!box.hidden) {
+      // `#3433 clipped-stills`: room first, then the focus the field can only take standing.
+      split.stateRoom();
       drawSearchHits();
       const input = maybe("discuss-search-input") as HTMLInputElement | null;
       if (input !== null && typeof input.focus === "function") input.focus();

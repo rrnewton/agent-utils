@@ -335,7 +335,14 @@ class Walk:
                   f"under a {pane['head']}px header: {json.dumps(state)}")
         check(bool(state["composerInside"]),
               f"{self.tag}: {what}: the composer isn't whole inside the panel: {json.dumps(state)}")
-        if int(state["panel"]["scrollHeight"]) <= int(state["panel"]["clientHeight"]) + 1:
+        standing = [pane_id for pane_id, pane in state["panes"].items() if not pane["gone"]]
+        fits = int(state["panel"]["scrollHeight"]) <= int(state["panel"]["clientHeight"]) + 1
+        # Only the solo case may scroll: a panel keeping more than one pane kept them
+        # because their floors fit, so an overflow there is miscounted accounting — a
+        # border, a padding or a margin the manager didn't charge for.
+        check(fits or len(standing) <= 1,
+              f"{self.tag}: {what}: {standing} stand in a panel that still scrolls: {json.dumps(state)}")
+        if fits:
             check(not state["covered"],
                   f"{self.tag}: {what}: a panel that fits still has rows under its composer: {json.dumps(state)}")
         return state
@@ -351,24 +358,27 @@ class Walk:
           (id) => document.getElementById(id).style.getPropertyValue('--composer-top'))""")
         seen: dict[str, object] = {}
         try:
-            for cap in (481, 460, 420, 380, 340, 300, 270, 250, 230, 210, 192):
-                # The stylesheet's cap at this height: 800 less 6rem less the lift and its 4px.
-                lift = 800 - 96 - 4 - cap
-                page.evaluate("""(lift) => { for (const id of ['discuss-panel', 'discuss-current-section'])
-                  document.getElementById(id).style.setProperty('--composer-top', `${lift}px`); }""", lift)
+            for cap in (481, 460, 448, 420, 380, 360, 340, 300, 270, 250, 230, 210, 192):
+                self.lift_to(cap)
                 state = self.pane_state(f"floating cap {cap}px")
                 check(abs(float(state["panel"]["height"]) - cap) <= 1,
                       f"{self.tag}: the lift left a {state['panel']['height']}px panel, not {cap}px")
                 seen[str(cap)] = {pane_id: ("gone" if pane["gone"] else round(float(pane["height"]), 1))
                                   for pane_id, pane in state["panes"].items()}
-            # At the floor the pane it kept is reachable whole, not merely present: scrolled
-            # to the panel's end it stands between the sticky head and the sticky composer.
+            # At the floor the pane it kept is readable, not merely present. Held to its
+            # floor it would stand at its sticky header and about a pixel, with the answer
+            # unreachable at any panel scroll position; standing alone it takes the window
+            # between the sticky head and composer plus its header, so scrolled to the
+            # panel's end a full window of body shows.
             page.evaluate("() => { const p = document.getElementById('discuss-panel'); p.scrollTop = p.scrollHeight; }")
             state = self.pane_state("floating cap 192px scrolled to its end")
             standing = [pane for pane in state["panes"].values() if not pane["gone"]]
-            check(len(standing) == 1 and float(standing[0]["top"]) >= float(state["headBottom"]) - 1
-                  and float(standing[0]["bottom"]) <= float(state["compose"]["top"]) + 1,
-                  f"{self.tag}: the pane a 192px panel kept can't be scrolled whole into view: {json.dumps(state)}")
+            window_px = float(state["compose"]["top"]) - float(state["headBottom"])
+            visible = (min(float(standing[0]["bottom"]), float(state["compose"]["top"]))
+                       - max(float(standing[0]["top"]), float(state["headBottom"]))) if standing else 0.0
+            check(len(standing) == 1 and float(standing[0]["height"]) >= window_px + float(standing[0]["head"]) - 2
+                  and visible >= window_px - 2,
+                  f"{self.tag}: the pane a 192px panel kept isn't readable at its scroll end: {json.dumps(state)}")
             page.evaluate("() => { document.getElementById('discuss-panel').scrollTop = 0; }")
         finally:
             page.evaluate("""(held) => { ['discuss-panel', 'discuss-current-section'].forEach((id, at) => {
@@ -389,6 +399,77 @@ class Walk:
             seen[str(height_px)] = {pane_id: ("gone" if pane["gone"] else round(float(pane["height"]), 1))
                                     for pane_id, pane in state["panes"].items()}
         self.sidecar[what.replace(' ', '_')] = seen
+
+    def lift_to(self, cap: int) -> None:
+        """Squeeze the floating panel to `cap` by the channel composer's lift alone."""
+        lift = 800 - 96 - 4 - cap
+        self.page.evaluate("""(lift) => { for (const id of ['discuss-panel', 'discuss-current-section'])
+          document.getElementById(id).style.setProperty('--composer-top', `${lift}px`); }""", lift)
+
+    def room_edges(self) -> None:
+        """`#3433 clipped-stills`: the boundaries a plain cap sweep steps over.
+
+        An open search, a pane holding the focus, and a collapsed timeline dragged open
+        where its open floor doesn't fit beside the rest. The search also reopens at a cap
+        that had hidden panes, because a room mark surviving its close would eat the focus
+        its field takes on opening.
+        """
+        page = self.page
+        page.click("#discuss-dock-toggle")
+        page.wait_for_function("() => document.getElementById('screen-main').getAttribute('data-discuss') === null")
+        self.lift_to(300)
+        page.click("#discuss-search-toggle")
+        page.wait_for_function("() => document.activeElement === document.getElementById('discuss-search-input')")
+        page.fill("#discuss-search-input", "Progress")
+        page.wait_for_function("() => document.querySelectorAll('#discuss-search-results .discuss-search-hit').length >= 1")
+        state = self.pane_state("search open at a 300px cap")
+        check(not state["panes"]["discuss-search"]["gone"], f"{self.tag}: an open search lost its room: {json.dumps(state)}")
+        page.click("#discuss-search-toggle")
+        self.lift_to(230)
+        page.click("#discuss-search-toggle")
+        page.wait_for_function("() => document.activeElement === document.getElementById('discuss-search-input')")
+        state = self.pane_state("search reopened at a 230px cap")
+        check(not state["panes"]["discuss-search"]["gone"],
+              f"{self.tag}: a stale room mark ate the search field's focus: {json.dumps(state)}")
+        page.click("#discuss-search-toggle")
+        # The focus outranks the priority list: the summary keeps its room at a cap where
+        # the Latest pair would otherwise take it all.
+        self.lift_to(420)
+        self.pane_state("floating cap 420px before focus")
+        page.focus("#discuss-current-head .discuss-toggle")
+        self.lift_to(230)
+        state = self.pane_state("summary focused at a 230px cap")
+        check(not state["panes"]["discuss-current-section"]["gone"]
+              and bool(page.evaluate("() => document.getElementById('discuss-current-section').contains(document.activeElement)")),
+              f"{self.tag}: shrinking the panel took the focused summary away: {json.dumps(state)}")
+        page.evaluate("document.activeElement.blur()")
+        # A pointer drag from collapsed: the press doesn't focus the grip, so the drag
+        # itself has to keep the timeline standing while it unfolds past its header.
+        self.lift_to(420)
+        self.pane_state("floating cap 420px before the drag")
+        if page.evaluate("document.getElementById('discuss-timeline-section').getAttribute('data-collapsed')") != "true":
+            page.click("#discuss-timeline-fold")
+            page.wait_for_function(
+                "() => document.getElementById('discuss-timeline-section').getAttribute('data-collapsed') === 'true'")
+        page.evaluate("document.activeElement && document.activeElement.blur && document.activeElement.blur()")
+        self.pane_state("collapsed timeline at a 420px cap")
+        box = page.locator("#discuss-timeline-head").bounding_box()
+        check(box is not None, f"{self.tag}: the collapsed timeline header has no box")
+        assert box is not None
+        x = box["x"] + box["width"] * 0.6
+        y = box["y"] + box["height"] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        try:
+            for step in range(1, 6):
+                page.mouse.move(x, y - 10 * step)
+            state = self.pane_state("collapsed timeline mid-drag at a 420px cap")
+            check(not state["panes"]["discuss-timeline-section"]["gone"],
+                  f"{self.tag}: the timeline went away under the pointer dragging it open: {json.dumps(state)}")
+        finally:
+            page.mouse.up()
+        self.lift_to(481)
+        self.pane_state("room edges restored")
 
     def open_discuss(self) -> None:
         page = self.page
@@ -763,6 +844,8 @@ def walk(page: Page, phone: bool, shots: Path | None, tag: str, whole: bool = Tr
             drive.fits("the half sheet")
             drive.composing_blur()
             drive.keyboard_open()
+        else:
+            drive.room_edges()
         drive.write_sidecar()
     finally:
         instance.close()

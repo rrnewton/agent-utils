@@ -2095,6 +2095,19 @@ stay its owner's (#1524). The pane itself already ends above the
   display: none;
 }
 
+/* The one pane an overflowing panel keeps stands at a height worth reading —
+ * the window between the sticky head and composer, plus its own header, capped
+ * at its content — rather than at its floor, where its scroller would show
+ * about a pixel of body. The split states that height; the caps that share a
+ * roomy panel between panes don't apply to a pane standing alone. */
+#discuss-panel > #discuss-search[data-room-solo],
+#discuss-panel > #discuss-current-section[data-room-solo],
+#discuss-panel > #discuss-timeline-section[data-room-solo],
+#discuss-panel > #discuss-latest[data-room-solo] {
+  flex: 0 0 var(--discuss-solo-height, auto);
+  max-height: none;
+}
+
 /* A short window: the summary's floor is its header as measured, not the 9rem
  * a taller docked or full panel keeps or the share of its cap a floating one
  * takes. Its cap-measured floor is stated through #screen-main, so that same

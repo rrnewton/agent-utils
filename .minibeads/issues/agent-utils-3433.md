@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - ui
 created_at: 2026-12-24T05:30:00+00:00
-updated_at: 2026-12-24T06:26:28+00:00
+updated_at: 2026-12-24T06:32:05+00:00
 ---
 
 # Description
@@ -30,8 +30,9 @@ selector cuts the last letter of "lead team" rather than eliding it.
 # Notes
 
 The probe measured every clip in its own frame at 8b20378e, and vibe-talk
-0.22.3 carries the fixes after a cold review found the first cut trading
-the photographed clips for the same clips one size over. What's still owed
+0.22.4 carries the fixes after two cold reviews — the first found the
+opening cut trading the photographed clips for the same clips one size
+over, and the second found the boundaries the new sweeps stepped over. What's still owed
 is the farm run that redraws the stills, so this stays open until somebody
 has opened them.
 
@@ -54,7 +55,16 @@ and the timeline, with a pane holding the focus before all of them. The
 composer sticks to the foot at every desk height, since the fixed rows
 alone are more than 192px; a sticky box only moves when its own place is
 past the foot, so a roomy panel lays out exactly as it did and Retry stands
-below it in view at the panel's scroll end.
+below it in view at the panel's scroll end. The one pane such a panel keeps
+stands at a height worth reading rather than its floor — the window between
+the sticky head and composer plus its own header, capped at its content —
+because a pane at its header and a pixel is present without being readable.
+Observer refreshes land an animation frame later, since a resize callback
+that hides a pane can shrink the panel it watches and Chromium reports that
+loop as a page error, and the same frame coalesces the composer's lift while
+the channel scrolls. A boundary drag and a block being read aloud keep their
+pane as the focus does, a reopened search states its room before it takes
+the focus, and a short Latest answer reserves only what it stands at.
 
 A phone's 289.5px half sheet left the summary 12.1px, 7px of its heading's
 letter-tops, while the timeline kept its whole header. A fixed 4rem floor
@@ -100,9 +110,13 @@ The split browser test sweeps the caps now: a floating panel at every cap
 from 481px down to 192px by the composer's lift alone, with its window 800px
 tall throughout, then the half sheet, full sheet and docked column across
 their heights, 601px included. Each cap asserts every pane gone whole or at
-least its header, the composer whole inside the panel, and nothing under
-that composer where the panel fits; at 192px it also scrolls to the end and
-finds the pane it kept whole between the sticky head and composer. Scenes 74
+least its header, the composer whole inside the panel, and a panel keeping
+more than one pane fitting with nothing under that composer — the check that
+catches a border, a padding or a margin the manager didn't charge for. At
+192px it also scrolls to the end and finds a full window of the kept pane's
+body showing, and the walk opens a search, focuses a summary at a short cap
+and drags a collapsed timeline open where its open floor doesn't fit beside
+the rest. Scenes 74
 and 76 assert the same in their frames, with the phone's keyboard-up sheet
 fitting as its own claim, and their fade check reads which edges the gradient
 is transparent at rather than asking only that a gradient exists. Unit tests

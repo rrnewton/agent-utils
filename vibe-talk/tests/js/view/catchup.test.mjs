@@ -3738,7 +3738,12 @@ test("split: no pane lands between gone and its header at any cap, and Latest ke
 });
 
 test("split: a pane's fade marks say which edges have more past them, and a scroll end carries none (#3433 clipped-stills)", () => {
-  const saved = [globalThis.ResizeObserver, globalThis.MutationObserver];
+  const saved = [globalThis.ResizeObserver, globalThis.MutationObserver, globalThis.requestAnimationFrame];
+  // An observer callback may not write sizes itself, or Chromium reports a resize loop
+  // as a page error: the refresh lands a frame later, which this frame queue stands for.
+  const frames = [];
+  globalThis.requestAnimationFrame = (cb) => { frames.push(cb); };
+  const flush = () => { while (frames.length > 0) frames.shift()(); };
   const watchers = [];
   class FakeObserver {
     constructor(cb) { this.cb = cb; this.seen = []; watchers.push(this); }
@@ -3776,6 +3781,8 @@ test("split: a pane's fade marks say which edges have more past them, and a scro
     assert.ok(watchers[1].seen.some(([target]) => target === fx.els["discuss-panel"]), "the panel isn't size-watched");
     Object.assign(current, { scrollTop: 0, clientHeight: 133, scrollHeight: 133 });
     watchers[1].cb();
+    assert.deepEqual(marks(current), [false, true], "the resize callback wrote sizes in the callback itself");
+    flush();
     assert.deepEqual(marks(current), [false, false], "a summary that came to fit kept a fade");
     // A redraw is the mutation observer's, and its filter never names the marks themselves.
     const filter = watchers[2].seen[0][1].attributeFilter;
@@ -3783,6 +3790,9 @@ test("split: a pane's fade marks say which edges have more past them, and a scro
       "marking a pane would wake its own observer");
     Object.assign(current, { scrollHeight: 512 });
     watchers[2].cb();
+    watchers[2].cb();
+    assert.equal(frames.length, 1, "two mutations didn't coalesce into one frame");
+    flush();
     assert.deepEqual(marks(current), [false, true], "a redrawn summary wasn't marked again");
     // Standing at its header alone, a pane carries no foot fade: there is no content below
     // that header to fade, only the header itself.
@@ -3793,7 +3803,7 @@ test("split: a pane's fade marks say which edges have more past them, and a scro
     fire(current, "scroll");
     assert.deepEqual(marks(current), [false, false], "a pane with no scrollport was marked as clipping");
   } finally {
-    [globalThis.ResizeObserver, globalThis.MutationObserver] = saved;
+    [globalThis.ResizeObserver, globalThis.MutationObserver, globalThis.requestAnimationFrame] = saved;
   }
   // One observer refusing in this host leaves the other standing, and a remount isn't
   // needed to retry it.
@@ -3810,9 +3820,10 @@ test("split: a pane's fade marks say which edges have more past them, and a scro
     assert.equal(seen.length, 1, "a refused size observer took the mutation observer with it");
     fx.els["discuss-latest"].scrollHeight = 300;
     seen[0].cb();
+    flush();
     assert.equal(fx.els["discuss-latest"].hasAttribute("data-clip-bottom"), true);
   } finally {
-    [globalThis.ResizeObserver, globalThis.MutationObserver] = saved;
+    [globalThis.ResizeObserver, globalThis.MutationObserver, globalThis.requestAnimationFrame] = saved;
   }
 });
 test("catchup: a preview timeout enters the capped backoff, a landed bound is not cleared, and only the GETs are timed (#3207)", async () => {
