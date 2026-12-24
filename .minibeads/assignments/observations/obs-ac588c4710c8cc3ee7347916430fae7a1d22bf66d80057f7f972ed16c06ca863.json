@@ -1,0 +1,30 @@
+{
+  "schema": "mb-assignment-observation/1",
+  "observation_id": "obs-ac588c4710c8cc3ee7347916430fae7a1d22bf66d80057f7f972ed16c06ca863",
+  "op_id": "cap-202612242319",
+  "op_fingerprint": "1bd2b95cc7eb88985320a418016c90a0971427fef8e6f4ede61dc348be74d919",
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "observer": "declared-coordinator",
+  "recorded_at": "2026-12-24T23:19:22.793930827Z",
+  "observation": {
+    "kind": "capacity",
+    "payload": {
+      "store_partition": "team-prototype",
+      "idle_partition": "team-prototype",
+      "idle_lanes": 0,
+      "source": "self-report:mu-suite10",
+      "ready": [
+        {
+          "assignment_id": "suite10-conflicts",
+          "ready_since": "2026-12-24T23:19:22.563573974Z",
+          "ready_seconds": 0
+        }
+      ]
+    }
+  },
+  "hash": "d1ac6ea08b5dc07db426749a5b89df5b83ce49686cbe53efda87561bf1bcdf79"
+}
