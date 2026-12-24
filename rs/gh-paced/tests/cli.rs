@@ -12701,3 +12701,125 @@ fn an_escape_context_and_the_core_calls_answer_on_routes() {
     assert_ran(&sb, &o, "assignees search");
     assert!(audit_text(&sb).contains("alice"), "the search record");
 }
+
+/// An unseparated query tail behind a zone, and the placeholder
+/// and Wikipedia seats the guide names, on real routes.
+///
+/// The charged table in the unit tests carries the work; what a
+/// call adds is that the header, the input and the searched
+/// record all finish the tail the review timed, that a real
+/// instant at its end still explains its span, and that shaped
+/// material there still refuses with a clean record. The two
+/// document sentences stand beside it because both overstated
+/// their seats: a bare placeholder runs, and the Wikipedia
+/// sentence doesn't help an input or a header the way it helps
+/// a field.
+#[test]
+fn an_unseparated_tail_and_the_documented_seats_answer_on_routes() {
+    let zone = "b.com 2024-01-01T10:30:00[UTC]?x";
+    let tail = format!("{zone}{}", "?a=1".repeat(800));
+    for text in [
+        tail.clone(),
+        format!("{tail}?b=2024-01-01T10:30:00Z"),
+        format!("{zone}{}", "/a=1".repeat(800)),
+        format!(
+            "b.com x:550e8400-e29b-41d4-a716-446655440000?x{}",
+            "?a=1".repeat(800)
+        ),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_ran(&sb, &o, "unseparated header tail");
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), text.clone()]);
+        assert_ran(&sb, &o, "unseparated searched tail");
+    }
+    // The input tail stays inside the content guard's run
+    // limit, which an api source meets after the credential
+    // check this tail is here for.
+    let (sb, o) = run_body_route("input-file", &format!("{zone}{}", "?a=1".repeat(200)));
+    assert_ran(&sb, &o, "unseparated input tail");
+    let shaped = format!("{tail}?b=abc123456");
+    let (sb, o) = credential_route(vec![
+        "api".into(),
+        "user".into(),
+        "-H".into(),
+        format!("Accept: {shaped}"),
+    ]);
+    assert_refused_clean(&sb, &o, &["abc123456"], "shaped tail header");
+    let (sb, o) = run_body_route("input-file", &shaped);
+    assert_refused_clean(&sb, &o, &["abc123456"], "shaped tail input");
+    assert_search_clean(&shaped, &["abc123456"]);
+
+    // Bare placeholders run in the api seats; a name or a curl
+    // line is what refuses them there, where `Bearer
+    // <YOUR-TOKEN>` refused all along.
+    for content in [
+        "YOUR_TOKEN_HERE",
+        "-u user:xxxxxxxx",
+        r"-u ${USER}:${TOKEN}",
+        "replace YOUR_TOKEN_HERE with yours.",
+    ] {
+        for route in ["input-file", "field-file", "field-inline", "json-string"] {
+            let (sb, o) = run_body_route(route, content);
+            assert_ran(&sb, &o, &format!("{content} {route}"));
+        }
+    }
+    for content in [
+        "Bearer <YOUR-TOKEN>",
+        "token: YOUR_TOKEN_HERE",
+        "curl -u user:xxxxxxxx https://e.com",
+        r"curl -u ${USER}:${TOKEN} https://e.com",
+        "curl YOUR_TOKEN_HERE https://e.com",
+    ] {
+        for route in ["input-file", "field-file", "field-inline"] {
+            let (sb, o) = run_body_route(route, content);
+            assert_eq!(
+                o.status.code(),
+                Some(64),
+                "{content:?} {route}: {}",
+                stderr(&o)
+            );
+            assert_eq!(route_starts(&sb), 0, "{content:?} {route} reached gh");
+        }
+    }
+
+    // The Wikipedia link standing alone, and in a sentence.
+    let wiki = "https://en.wikipedia.org/wiki/Special:Search?search=hello%20world";
+    let sentence = format!("See {wiki} for details.");
+    for route in ["field-file", "field-inline"] {
+        let (sb, o) = run_body_route(route, &sentence);
+        assert_ran(&sb, &o, &format!("wikipedia sentence {route}"));
+    }
+    for (route, content) in [
+        ("input-file", sentence.as_str()),
+        ("input-file", wiki),
+        ("field-file", wiki),
+    ] {
+        let (sb, o) = run_body_route(route, content);
+        assert_eq!(o.status.code(), Some(64), "{route} {content:?}");
+        assert_eq!(route_starts(&sb), 0, "{route} reached gh");
+    }
+    for content in [&sentence, &wiki.to_string()] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {content}"),
+        ]);
+        assert_eq!(o.status.code(), Some(64), "header {content:?}");
+        assert_eq!(route_starts(&sb), 0, "header reached gh");
+    }
+    let (sb, o) = credential_route(vec![
+        "repo".into(),
+        "edit".into(),
+        "o/r".into(),
+        "--homepage".into(),
+        wiki.into(),
+    ]);
+    assert_eq!(o.status.code(), Some(64), "homepage: {}", stderr(&o));
+    assert_eq!(route_starts(&sb), 0, "homepage reached gh");
+}

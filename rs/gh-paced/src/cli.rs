@@ -1066,15 +1066,43 @@ content guard alone; freeing the api seats honestly means one span the authority
 scheme reader and the scrubber all share, which is a follow-up of its own. Every
 Access-Control-Allow-* name refuses in those same api seats, Access-Control-Allow-Origin: *
 included, and a raw TOML inline table refuses there too (x = { a = 1, b = 2 } and a real
-Cargo.toml alike) although the same text fenced or in a sentence runs. Curl placeholders and
-env examples (Bearer <YOUR-TOKEN>, YOUR_TOKEN_HERE, -u user:xxxxxxxx, -u ${USER}:${TOKEN})
-refuse where api data stands and Bearer $TOKEN and <redacted> run, ordinary URLs standing
-alone refuse with them, https://en.wikipedia.org/wiki/Special:Search?search=hello%20world as
-a homepage, a header and in a field among them, where the same link in a sentence runs,
-which doesn't help a homepage, and the search range above stands beside those. A search
+Cargo.toml alike) although the same text fenced or in a sentence runs. Bearer <YOUR-TOKEN>
+refuses where api data stands, but the bare placeholders beside it don't: YOUR_TOKEN_HERE,
+-u user:xxxxxxxx and -u ${USER}:${TOKEN} run in an input, a field file, an inline field and
+a JSON string, and a name or a curl line is what refuses them there (token: YOUR_TOKEN_HERE,
+curl -u user:xxxxxxxx https://e.com), where Bearer $TOKEN and <redacted> run. Ordinary URLs
+standing alone refuse, https://en.wikipedia.org/wiki/Special:Search?search=hello%20world as
+a homepage, a header and in a field among them; the same link in a sentence runs in a field
+file and an inline field, but a sentence still refuses in an --input body and a header,
+which doesn't help a homepage either, and the search range above stands beside those. A search
 always runs and passes its query intact to gh beside them, but its record still scrubs
 ordinary text — email local parts, whole query strings and long arguments truncated, where
 ordinary search syntax and now assignees alice stay intact.
+
+An unseparated query tail behind a zone isn't a square any more, and no answer moves with
+it. The labelled-instant loop cut its items only at spacing and ,;|&, so b.com
+2024-01-01T10:30:00[UTC]?x?a=1?a=1… was one item and the shaped question in front of every
+sign re-judged a growing prefix from that item's head; the review timed a minute past 51 KB
+in a header, the input and the searched record paid it too, a labelled UUID reached the same
+loop, and /a=1 kept what &a=1 and a tail with no sign in it never had. The shipped chain
+couldn't show it, because that chain joins its instants with & and every item there stays
+short. What the questions in one item share settles it now. A plain key stands right behind
+a mark that ends an atom, so the key is its prefix's last atom whole and the atoms in front
+of it were finished by their own marks; those answer once in order, while the key itself, 64
+bytes at most and the one atom that can change its mind once its value joins it, meets the
+predicate each time, which is why a shaped prefix can't simply latch. A joined-base64 window
+spans 39 bytes at most in one spelling and 24 in the other, so a window a later prefix has
+and the last one asked about didn't — its padding can be that question's own sign — stands
+whole in a bounded stretch in front of it, and the stretch's own head is the one start the
+cut can invent. The signs share one colon search across items as well, because a value with
+no colon in the window an instant could stand in holds no instant, and remembering where the
+item ends means an instant a key explained early doesn't make the next one search the tail
+for a separator again. A shipped differential asks the predicate itself about every plain
+key in thousands of generated items, windows ending at the sign and shaped keys included,
+and the unseparated tail stands in the same charged table as the separated chain, in a
+header, an embedded reading, an input and the record, with a real instant and shaped
+material at the end of it. Material at the end of a long tail still refuses with a clean
+record; nothing caps the tail.
 
 Spacing ends a fragment in a one-value seat, because an open query is the only seat that
 needs to read through spacing there. https://a.com#frag b.com?x=Bearer+FAKE-… ran in a

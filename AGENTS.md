@@ -215,7 +215,8 @@ scp-like and tight `uses:` priced in the guide. The labelled-sha price covers an
 lookalike colons, `docs,@FAKE-…`, `ctx = FAKE-…`, a named `sha:` record, five words,
 cross-argument items and a bare `user@FAKE-…` stay residues, beside over-refusals nobody fixed in the api
 data seats: digest images (a body, title, gist or workflow runs one), CORS
-names, raw TOML, curl placeholders, standalone URLs and a search range, whose
+names, raw TOML, curl lines and a named placeholder (the bare ones run), standalone URLs
+(a Wikipedia sentence helps a field, not an input or a header) and a search range, whose
 ship-anyway call belongs to the owner or the lead. Clock chains, sign runs and dense
 `:@` aren't squares or seconds of constant — a suffix index with a shipped differential,
 spans built once per word, charged shapes for each — where api keeps a linear constant, an
@@ -232,6 +233,10 @@ their documented places, with nested tokens, `client_secret`, an impossible seco
 `&sha=abc123456` and a search range still refusing, because `assignees` was a missing
 plural, the payload is a container boundary whose contents still answer, and a labelled
 instant validates in the full text.
+An unseparated query tail behind a zone or a labelled UUID isn't a square either: the
+signs in one item share its finished atoms, a bounded joined-window stretch, one colon
+search and the item's own end, a shipped differential holds that reading to the predicate
+itself, and the tail stands in the same charged table as the separated chain that hid it.
 The guide names that stay
 list at fuller length, and this file carries the ones an agent reading only it needs.
 Don't put a secret in any of those places and expect the pacer to have stopped

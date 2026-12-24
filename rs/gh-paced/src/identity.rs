@@ -16840,6 +16840,113 @@ fn ordinary_sign(before: &str, host: &str) -> bool {
         && (name.contains('/') || revision.len() >= 12)
 }
 
+/// [`shaped_in_text`] about the prefix in front of each plain
+/// key's `=` in one list item, answered in order without
+/// re-reading that prefix at every sign.
+///
+/// The item's separators are spacing and `,;|&`, so an
+/// unseparated `?a=1?a=1…` tail behind a bracketed zone is
+/// one item, and asking the predicate about a growing prefix
+/// at every `=` spent a minute on 51 KB although the `&`
+/// spelling of the same tail was flat, because every item
+/// there stays short. What the questions share settles it.
+/// The item holds no spacing, so the predicate is one shaped
+/// word: a joined-base64 window, or a shaped atom among the
+/// ones `?/@\#` and kin cut. A plain key stands right behind
+/// one of those marks or at the item's head and holds none of
+/// them itself, so the key is the prefix's last atom whole,
+/// and every atom in front of it was already finished by its
+/// mark and can't move when a later question arrives. Those
+/// atoms therefore answer once, in order, while the key —
+/// 64 bytes at most, and the one atom that can still change
+/// its mind once its `=` and value join it, which is why a
+/// shaped answer here can't simply latch — meets
+/// [`strong_shaped_atom`] itself each time.
+///
+/// A joined window is narrower than the gap it can hide in.
+/// Twenty letters across single marks span 39 bytes at most,
+/// and the slash spelling holds its alphabet and marks to 24,
+/// so a window a later prefix has and the last prefix asked
+/// about didn't must end at or behind that question's `=` and
+/// start within 39 bytes in front of it. Its padding can be
+/// that very `=`, which is why the window wasn't there to
+/// find before. The stretch from 40 bytes in front of the
+/// last `=` to this one therefore holds every new window
+/// whole. A window starting at the stretch's own head is the
+/// one thing the cut can invent, by clipping a run that
+/// started earlier, and no new window starts there, since 40
+/// is one more than the bound above; later segments are the
+/// item's own, however the cut fell. A joined answer latches
+/// once it's true, because a longer prefix keeps every window
+/// a shorter one had — the marks inside it don't move, and
+/// padding past its end can only arrive at the `=` a key
+/// stands in front of. Each stretch and each atom charges the
+/// bytes it travelled, so the charged table sees the overlap
+/// rather than a promise about it.
+struct ShapedPrefix<'a> {
+    item: &'a str,
+    /// Where the next unfinished atom in front of a key starts.
+    atom_from: usize,
+    shaped_atom: bool,
+    /// The `=` the joined question last answered for.
+    joined_to: Option<usize>,
+    joined: bool,
+}
+
+impl<'a> ShapedPrefix<'a> {
+    fn new(item: &'a str) -> Self {
+        Self {
+            item,
+            atom_from: 0,
+            shaped_atom: false,
+            joined_to: None,
+            joined: false,
+        }
+    }
+
+    /// [`shaped_in_text`] about `item[..eq]`, where
+    /// `item[key_at..eq]` is a plain key of the shape
+    /// [`shaped_beyond_ordinary_in`] accepts and the questions
+    /// arrive at growing `eq`.
+    fn shaped(&mut self, key_at: usize, eq: usize) -> bool {
+        while !self.shaped_atom && self.atom_from < key_at {
+            let rest = &self.item[self.atom_from..key_at];
+            let (atom, next) = match rest.find([',', ';', '|', '&', '?', '/', '@', '\\', '#']) {
+                Some(at) => (&rest[..at], self.atom_from + at + 1),
+                None => (rest, key_at),
+            };
+            charge_authority(next - self.atom_from);
+            self.shaped_atom = strong_shaped_atom(atom);
+            self.atom_from = next;
+        }
+        let key = &self.item[key_at..eq];
+        charge_authority(key.len());
+        if self.shaped_atom || strong_shaped_atom(key) {
+            return true;
+        }
+        if self.joined {
+            return true;
+        }
+        let from = match self.joined_to {
+            None => 0,
+            Some(last) => {
+                let mut from = last.saturating_sub(40);
+                while from > 0 && !self.item.is_char_boundary(from) {
+                    from -= 1;
+                }
+                from
+            }
+        };
+        charge_authority(eq - from);
+        self.joined = base64_joined_windows(&self.item[from..eq])
+            .1
+            .into_iter()
+            .any(|start| from == 0 || start > 0);
+        self.joined_to = Some(eq);
+        self.joined
+    }
+}
+
 /// Where shaped material stands in `text` that no instant
 /// standing at an item's head and no
 /// pinned revision or character class explains, when any does.
@@ -16854,9 +16961,7 @@ fn ordinary_sign(before: &str, host: &str) -> bool {
 /// behind either one belongs to the readers that name it. A
 /// pin explains only its own span, though: shaped material
 /// glued behind it with a slash, or standing as a bare item
-/// later in the list, still answers here. List items don't
-/// overlap and each instant question is bounded, so a chain
-/// costs its length.
+/// later in the list, still answers here.
 fn shaped_beyond_ordinary(text: &str) -> Option<usize> {
     shaped_beyond_ordinary_in(text, 0, text.len())
 }
@@ -16879,6 +16984,23 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
     let separator =
         |c: char| spacing_char(c) || matches!(compat_mark(c).unwrap_or(c), ',' | ';' | '|' | '&');
     let mut cursor = from;
+    // Where the item the cursor stands in ends, while it still
+    // stands there. An instant a plain key introduced can end
+    // well inside an unseparated item, and searching for the
+    // item's separator again from there re-read the whole tail
+    // at every instant in a `?` chain, which is the same square
+    // the prefix question carried in a cheaper pass. The tail
+    // from a later cursor to that end holds no separator by
+    // construction, and a cursor at or past it — a separator
+    // itself, or an instant whose comma fraction or bracket
+    // reached through one — starts the search again.
+    let mut item_end: Option<usize> = None;
+    // The colon search labelled values share, across items as
+    // well as signs: the window an instant could stand in
+    // crosses a separator as readily as a `?`, so a fresh
+    // search per item made the short-item spelling pay it
+    // where the unseparated one no longer did.
+    let (mut colon_at, mut colon_to) = (None::<usize>, 0usize);
     while cursor < to {
         let rest = &text[cursor..to];
         let first = rest.chars().next().unwrap();
@@ -16895,11 +17017,18 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
                 continue;
             }
         }
-        let end = cursor
-            + rest
-                .char_indices()
-                .find(|(_, c)| separator(*c))
-                .map_or(rest.len(), |(at, _)| at);
+        let end = match item_end.filter(|end| *end > cursor) {
+            Some(end) => end,
+            None => {
+                let end = cursor
+                    + rest
+                        .char_indices()
+                        .find(|(_, c)| separator(*c))
+                        .map_or(rest.len(), |(at, _)| at);
+                item_end = Some(end);
+                end
+            }
+        };
         let item = &text[cursor..end];
         // A plain benign key introducing a validated instant,
         // address or clock explains its own span, comma
@@ -16910,10 +17039,33 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
         // impossible time and shaped material glued to the
         // instant's end keep the answers they had, since the
         // end has to land on a real boundary.
-        if let Some(end) = item.match_indices('=').find_map(|(eq, _)| {
-            let before = &item[..eq];
-            let key_at = before.rfind(['?', '#', '/', '\\']).map_or(0, |at| at + 1);
-            let key = &before[key_at..];
+        // The signs answer in order, and everything the loop
+        // learns about the item travels with it: where a key can
+        // start, which a search behind every `=` re-read whole
+        // where no boundary repeated (`=1=1…`), and whether the
+        // prefix in front of the key is shaped, which
+        // [`ShapedPrefix`] settles from the atoms and joined
+        // windows it hasn't seen yet. Nothing here looks at the
+        // item past the sign it's judging and the bounded window
+        // an instant could stand in, so a key that explains its
+        // span early doesn't pay for the tail behind it either.
+        // A value with no colon in that window holds no instant
+        // at all, and the signs share one colon search the way
+        // they share the rest: asking the prefix question first
+        // made a colonless tail pay the joined overlap at every
+        // sign for candidates no instant could ever explain.
+        let mut prefix = ShapedPrefix::new(item);
+        let (mut key_from, mut scanned) = (0usize, 0usize);
+        let labelled = item.match_indices('=').find_map(|(eq, _)| {
+            charge_authority(eq - scanned);
+            for (at, b) in item.as_bytes()[scanned..eq].iter().enumerate() {
+                if matches!(b, b'?' | b'#' | b'/' | b'\\') {
+                    key_from = scanned + at + 1;
+                }
+            }
+            scanned = eq + 1;
+            let key_at = key_from;
+            let key = &item[key_at..eq];
             if key.is_empty()
                 || key.len() > 64
                 || !key
@@ -16921,11 +17073,23 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
                 || credential_key(key)
                 || method_override_key(key)
-                || shaped_in_text(before)
             {
                 return None;
             }
             let value_at = cursor + eq + 1;
+            let limit = (value_at + 96).min(text.len());
+            if colon_at.is_some_and(|colon| colon < value_at) {
+                colon_at = None;
+            }
+            if colon_at.is_none() && colon_to < limit {
+                let from = colon_to.max(value_at);
+                colon_at = text[from..limit].find(':').map(|at| from + at);
+                colon_to = colon_at.map_or(limit, |colon| colon + 1);
+                charge_authority(colon_to - from);
+            }
+            if colon_at.is_none_or(|colon| colon >= limit) || prefix.shaped(key_at, eq) {
+                return None;
+            }
             let end = ordinary_at(text, value_at)?;
             (end > value_at
                 && text[end..].chars().next().is_none_or(|c| {
@@ -16944,7 +17108,8 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
                         .next()
                         .is_some_and(|c| c.is_alphanumeric())))
             .then_some(end)
-        }) {
+        });
+        if let Some(end) = labelled {
             cursor = end.max(cursor + first.len_utf8());
             continue;
         }
@@ -38949,38 +39114,270 @@ mod tests {
         {
             misses.push("a credential key borrowed its instant".to_string());
         }
-        // A labelled-datetime chain costs its length.
-        let chain = format!(
-            "x?{}",
-            (0..500)
-                .map(|i| format!("k{i}=2024-01-01T10:30:00.123456Z"))
-                .collect::<Vec<_>>()
-                .join("&")
-        );
-        if embedded_url_credential(&chain) {
-            misses.push("the datetime chain refused".to_string());
-        }
-        for seat in ["embedded", "header", "record"] {
-            reset_authority_work();
-            match seat {
-                "embedded" => {
-                    let _ = embedded_url_credential(&chain);
+        // Labelled chains cost their length, separated or not.
+        // The `&` chain alone couldn't say that, which is how
+        // the square it hid beside shipped: every item there
+        // stays short, while a bracketed zone or a labelled
+        // UUID sends one unseparated `?a=1` tail to the deferred
+        // reader whole, and the prefix in front of every sign
+        // used to be judged again from the item's head. The
+        // marks a key can start behind answer beside each
+        // other, with the separated spelling as the control, a
+        // real instant at the end of the tail so the prefix
+        // question is actually asked, signs no boundary
+        // separates, shaped keys, and valid instants joined
+        // the unseparated way, where the item's own end is the
+        // search that used to repeat.
+        let zone = "b.com 2024-01-01T10:30:00[UTC]?x";
+        let chains: Vec<(&str, String, bool)> = vec![
+            (
+                "datetime chain",
+                format!(
+                    "x?{}",
+                    (0..500)
+                        .map(|i| format!("k{i}=2024-01-01T10:30:00.123456Z"))
+                        .collect::<Vec<_>>()
+                        .join("&")
+                ),
+                false,
+            ),
+            (
+                "zone query tail",
+                format!("{zone}{}", "?a=1".repeat(600)),
+                false,
+            ),
+            (
+                "zone path tail",
+                format!("{zone}{}", "/a=1".repeat(600)),
+                false,
+            ),
+            (
+                "zone fragment tail",
+                format!("{zone}{}", "#a=1".repeat(600)),
+                false,
+            ),
+            (
+                "zone backslash tail",
+                format!("{zone}{}", r"\a=1".repeat(600)),
+                false,
+            ),
+            (
+                "zone separated control",
+                format!("{zone}{}", "&a=1".repeat(600)),
+                false,
+            ),
+            (
+                "uuid query tail",
+                format!(
+                    "b.com x:550e8400-e29b-41d4-a716-446655440000?x{}",
+                    "?a=1".repeat(600)
+                ),
+                false,
+            ),
+            (
+                "zone tail, instant last",
+                format!("{zone}{}?b=2024-01-01T10:30:00Z", "?a=1".repeat(600)),
+                false,
+            ),
+            (
+                "zone tail, shaped last",
+                format!("{zone}{}?b=abc123456", "?a=1".repeat(600)),
+                true,
+            ),
+            (
+                "zone sign run",
+                format!("{zone}?a{}", "=1".repeat(2_000)),
+                false,
+            ),
+            (
+                "zone shaped keys",
+                format!("{zone}{}", "?abc123=1".repeat(600)),
+                true,
+            ),
+            (
+                "unseparated instants",
+                format!("{zone}{}", "?a=2024-01-01T10:30:00Z".repeat(300)),
+                false,
+            ),
+            (
+                "failed beside valid",
+                format!("{zone}{}", "?a=1?b=2024-01-01T10:30:00Z".repeat(300)),
+                false,
+            ),
+        ];
+        for (name, chain, refused) in &chains {
+            for seat in ["embedded", "header", "input", "record"] {
+                reset_authority_work();
+                let answer = match seat {
+                    "embedded" => Some(embedded_url_credential(chain)),
+                    "header" => Some(credential_header(&format!("Accept: {chain}")).is_some()),
+                    "input" => Some(api_input_credential(chain.as_bytes()).is_some()),
+                    _ => {
+                        let clean = strip_credentials(chain);
+                        if clean.contains("abc123456") && *refused {
+                            misses.push(format!("{name} record kept the material"));
+                        }
+                        None
+                    }
+                };
+                if answer.is_some_and(|answer| answer != *refused) {
+                    misses.push(format!("{name} {seat} answered {answer:?}"));
                 }
-                "header" => {
-                    let _ = credential_header(&format!("Accept: {chain}"));
+                if authority_work() > chain.len() * 64 {
+                    misses.push(format!(
+                        "{name} {seat}: {} bytes cost {}",
+                        chain.len(),
+                        authority_work()
+                    ));
                 }
-                _ => {
-                    let _ = strip_credentials(&chain);
-                }
-            }
-            if authority_work() > chain.len() * 64 {
-                misses.push(format!(
-                    "datetime chain {seat}: {} bytes cost {}",
-                    chain.len(),
-                    authority_work()
-                ));
             }
         }
         assert!(misses.is_empty(), "{}", misses.join("\n"));
     }
+
+    /// The shaped prefix a labelled instant asks about answers
+    /// like [`shaped_in_text`] itself, however the item's atoms,
+    /// joined windows and keys are arranged.
+    ///
+    /// A speedup that moves an answer isn't one, and the pieces
+    /// here are where the incremental reading could move one:
+    /// a window ending at the sign being judged, a shaped key
+    /// in front of a plain value, wide
+    /// letters at the cut a joined stretch starts from, and
+    /// long plain runs the cut clips. Every plain key in every
+    /// generated item meets the predicate directly, in the order
+    /// the loop asks, beside a long item whose signs all ask, so
+    /// a colonless production tail — which the shared colon
+    /// search now turns away before the prefix question — isn't
+    /// the only evidence the reading costs its length.
+    #[test]
+    fn shaped_prefix_answers_like_the_predicate() {
+        let heads = [
+            "x",
+            "[UTC]",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "dXNlcj/wYXNz",
+            "café",
+            "abc123456",
+            "e.com/docs",
+            "",
+        ];
+        let marks = ["?", "#", "/", "\\", "@", "?", "/"];
+        let keys = [
+            "a",
+            "since",
+            "abc123",
+            "wYXNz",
+            "filter[since]",
+            "k-1.2",
+            "SHA256",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "per_page",
+        ];
+        let values = [
+            "1",
+            "x",
+            "abc123456",
+            "2024-01-01T10",
+            "dXNlcj",
+            "wYXNz",
+            "dXNlcj/wYXNz",
+            "café030",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "Ab1/Cd2/Ef3",
+            "3cda9943ff3f",
+            "1.2.3",
+            "",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut pick = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        let (mut asked, mut shaped, mut clean, mut joined_only) = (0usize, 0usize, 0usize, 0usize);
+        let check = |item: &str,
+                     asked: &mut usize,
+                     shaped: &mut usize,
+                     clean: &mut usize,
+                     joined_only: &mut usize| {
+            let mut prefix = ShapedPrefix::new(item);
+            for (eq, _) in item.match_indices('=') {
+                let before = &item[..eq];
+                let key_at = before.rfind(['?', '#', '/', '\\']).map_or(0, |at| at + 1);
+                let key = &before[key_at..];
+                if key.is_empty()
+                    || key.len() > 64
+                    || !key.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']')
+                    })
+                {
+                    continue;
+                }
+                *asked += 1;
+                let want = shaped_in_text(before);
+                if want {
+                    *shaped += 1;
+                    if !before
+                        .split([',', ';', '|', '&', '?', '/', '@', '\\', '#'])
+                        .any(strong_shaped_atom)
+                    {
+                        *joined_only += 1;
+                    }
+                } else {
+                    *clean += 1;
+                }
+                assert_eq!(
+                    prefix.shaped(key_at, eq),
+                    want,
+                    "prefix of {item:?} in front of the sign at {eq}"
+                );
+            }
+        };
+        for _ in 0..2_000 {
+            let mut item = heads[pick(heads.len())].to_string();
+            for _ in 0..1 + pick(8) {
+                item.push_str(marks[pick(marks.len())]);
+                item.push_str(keys[pick(keys.len())]);
+                item.push('=');
+                item.push_str(values[pick(values.len())]);
+            }
+            check(&item, &mut asked, &mut shaped, &mut clean, &mut joined_only);
+        }
+        // The arrangements by name, where a generated item might
+        // only reach them by luck: a window ending at the sign,
+        // one a clipped run could invent, and a shaped key in
+        // front of plain and shaped values alike.
+        for item in [
+            "dXNlcj/wYXNz=1?a=2024-01-01T10:30:00Z",
+            "x?abc123=1?b=2024-01-01T10:30:00Z",
+            "x?abc123=ordinary?b=2",
+            "café?aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?a=1?b=2",
+            "x?a=dXNlcj/wYXNz?b=2?c=3",
+            "[UTC]?x?a=1/a=1#a=1\\a=1@a=1",
+        ] {
+            check(item, &mut asked, &mut shaped, &mut clean, &mut joined_only);
+        }
+        assert!(asked > 5_000, "only {asked} signs asked");
+        assert!(
+            shaped > 500 && clean > 500,
+            "{shaped} shaped, {clean} clean"
+        );
+        assert!(joined_only > 100, "only {joined_only} joined-only prefixes");
+        // Every sign asks here, colon or no colon.
+        let long = format!("[UTC]?x{}", "?a=1".repeat(2_000));
+        reset_authority_work();
+        let mut prefix = ShapedPrefix::new(&long);
+        for (eq, _) in long.match_indices('=') {
+            assert!(!prefix.shaped(eq - 1, eq));
+        }
+        assert!(
+            authority_work() <= long.len() * 64,
+            "{} bytes cost {} examined across every prefix",
+            long.len(),
+            authority_work()
+        );
+    }
+
 }

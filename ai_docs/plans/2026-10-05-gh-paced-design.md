@@ -2591,13 +2591,16 @@ authority reader, the scheme reader and the scrubber all share, which is a follo
 own. Every `Access-Control-Allow-*` name refuses in those same api seats,
 `Access-Control-Allow-Origin: *` included, and a raw TOML inline table refuses there too (`x
 = { a = 1, b = 2 }` and a real `Cargo.toml` alike) although the same text fenced or in a
-sentence runs. Curl placeholders and env examples (`Bearer <YOUR-TOKEN>`, `YOUR_TOKEN_HERE`,
-`-u user:xxxxxxxx`, `-u ${USER}:${TOKEN}`) refuse where api data stands and `Bearer $TOKEN`
-and `<redacted>` run, ordinary URLs standing alone refuse with them,
+sentence runs. `Bearer <YOUR-TOKEN>` refuses where api data stands, but the bare
+placeholders beside it don't: `YOUR_TOKEN_HERE`, `-u user:xxxxxxxx` and `-u ${USER}:${TOKEN}` run in an input, a
+field file, an inline field and a JSON string, and a name or a curl line is what refuses
+them there (`token: YOUR_TOKEN_HERE`, `curl -u user:xxxxxxxx https://e.com`), where `Bearer
+$TOKEN` and `<redacted>` run. Ordinary URLs standing alone refuse,
 `https://en.wikipedia.org/wiki/Special:Search?search=hello%20world` as a homepage, a header
-and in a field among them, where the same link in a sentence runs, which doesn't help a
-homepage, and the search range above stands beside those. A search always runs and passes
-its query intact to gh beside them, but its record still scrubs ordinary text — email local
+and in a field among them; the same link in a sentence runs in a field file and an inline
+field, but a sentence still refuses in an `--input` body and a header, which doesn't help a
+homepage either, and the search range above stands beside those. A search always runs and
+passes its query intact to gh beside them, but its record still scrubs ordinary text — email local
 parts, whole query strings and long arguments truncated, where ordinary search syntax and
 now `assignees alice` stay intact.
 
@@ -2639,6 +2642,81 @@ suites rather than in a probe beside them, and a probe of every seat confirmed w
 remaining over-refusals actually refuse before the documents stated it. Load ran about 28 to 48 on 316 threads, so none of that is hot-host evidence. The farm stays hard-held until a
 successor delta review of this tree, nobody ran a real gh, and full validate, the gate and
 any landing wait for that review.
+
+Corrections from the CHANGES review of 0.19.0 sit here rather than only in a later round,
+because the round's own loop brought a clean square with it and two sentences above
+overstated their seats. The joint reading, the core calls and the residual pricing all held
+— the reviewer couldn't leak the joint reading or find an endpoint special case in the core
+calls, and the ship-anyway call stays with the owner or the lead — but a labelled instant
+validating in the full text meant asking whether the prefix in front of every plain key was
+shaped, and the loop asked it from the item's head at every sign. One unseparated tail
+behind a bracketed zone therefore cost a minute past 51 KB in a header, where the charged
+chain this round shipped joins its instants with `&`, so every item in it stays short and
+the shape never showed. The placeholder sentence claimed more than the probe had, too:
+`Bearer <YOUR-TOKEN>` refuses where api data stands, while bare `YOUR_TOKEN_HERE`, `-u
+user:xxxxxxxx` and `-u ${USER}:${TOKEN}` run in the api seats and refuse once a name or a
+curl line puts them in context. The Wikipedia link in a sentence runs in a field, but a
+sentence still refuses in an `--input` body and a header. 0.19.1 takes the square out,
+charges the shape that found it, and states both sentences at the seats they describe.
+
+0.19.1 answers that review, and the review drew it as one small round. Both blockers from
+the round before it were genuinely closed, and nobody needs the joint reading, the core
+calls or the residual pricing reopened; what stayed was the quadratic the labelled-instant
+loop brought with it, which kept the farm hard-held on its own, beside two document
+sentences that overstated their seats. It's a patch because no refusal moves in either
+direction — the same calls run, the same material refuses, and a differential holds the
+faster prefix reading to the predicate it replaces. The farm stays hard-held until a
+successor delta review says otherwise, and nobody in this round ran a real gh.
+
+An unseparated query tail behind a zone isn't a square any more, and no answer moves with
+it. The labelled-instant loop cut its items only at spacing and `,;|&`, so `b.com
+2024-01-01T10:30:00[UTC]?x?a=1?a=1…` was one item and the shaped question in front of every
+sign re-judged a growing prefix from that item's head; the review timed a minute past 51 KB
+in a header, the input and the searched record paid it too, a labelled UUID reached the same
+loop, and `/a=1` kept what `&a=1` and a tail with no sign in it never had. The shipped chain
+couldn't show it, because that chain joins its instants with `&` and every item there stays
+short. What the questions in one item share settles it now. A plain key stands right behind
+a mark that ends an atom, so the key is its prefix's last atom whole and the atoms in front
+of it were finished by their own marks; those answer once in order, while the key itself, 64
+bytes at most and the one atom that can change its mind once its value joins it, meets the
+predicate each time, which is why a shaped prefix can't simply latch. A joined-base64 window
+spans 39 bytes at most in one spelling and 24 in the other, so a window a later prefix has
+and the last one asked about didn't — its padding can be that question's own sign — stands
+whole in a bounded stretch in front of it, and the stretch's own head is the one start the
+cut can invent. The signs share one colon search across items as well, because a value with
+no colon in the window an instant could stand in holds no instant, and remembering where the
+item ends means an instant a key explained early doesn't make the next one search the tail
+for a separator again. A shipped differential asks the predicate itself about every plain
+key in thousands of generated items, windows ending at the sign and shaped keys included,
+and the unseparated tail stands in the same charged table as the separated chain, in a
+header, an embedded reading, an input and the record, with a real instant and shaped
+material at the end of it. Material at the end of a long tail still refuses with a clean
+record; nothing caps the tail.
+
+The shipped seats carry the shape rather than a probe of it. The charged table that held the
+separated datetime chain now holds the zone and UUID tails beside it — query, path, fragment
+and backslash spellings, the separated control, a real instant and shaped material at the
+end, signs no boundary separates, shaped keys, and valid instants joined the unseparated way
+— through an embedded reading, a header, an input and the record, with each seat's answer
+asserted beside its work, since a fast wrong answer wouldn't be one. A second test is the
+differential the reading needs and a long item whose every sign asks, because a colonless
+production tail now turns away at the shared colon search and shouldn't be the only evidence
+the prefix question itself costs its length. The cli test takes the tail on the routes the
+review timed and states the corrected seats as calls: bare placeholders running in an input,
+a field file, an inline field and a JSON string where a name or a curl line refuses them,
+and the Wikipedia sentence running in the field seats where the input, the header and the
+homepage refuse.
+
+Verification ran hermetically in one pass with a fake HOME and a PATH that holds no gh,
+Cargo locked and offline, and the logged run is the committed tree's own, since the same
+script ran again after the commit. The combined Rust suite passed 306 library and 147 cli
+tests for gh-paced beside its neighbours and dagrun's focused synchronization tests, the
+graph suite 135, the planner's Python suite 157, and the nine Python suites 243; formatting,
+clippy with warnings denied, strict mypy, the validate self-check and the document checks,
+tool versions included, all passed. Load stayed well under the host's 316 threads, so none
+of that is hot-host evidence. The farm stays hard-held until a successor delta review of
+this tree, nobody ran a real gh, and full validate, the gate and any landing wait for that
+review.
 
 The endpoint's two readings and the priced scan's per-command inventory are
 below, since they belong to classification rather than identity. The identity rounds were checked
