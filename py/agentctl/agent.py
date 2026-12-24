@@ -3800,8 +3800,16 @@ def queue_lane_refusal(root: str) -> str | None:
             if "raw_slash" in document:
                 return f"queue {root} holds {name}, which carries raw_slash"
             not_after = document.get("not_after")
-            if (type(not_after) is int and _now_millis() < not_after <= _U64_MAX):
-                return f"queue {root} holds {name}, which carries not_after"
+            if type(not_after) is int and 0 < not_after <= _U64_MAX:
+                try:
+                    future = _now_millis() < not_after
+                except OSError:
+                    # A deadline this drain can't judge refuses the
+                    # queue, rather than a sentinel deciding it either
+                    # way.
+                    future = True
+                if future:
+                    return f"queue {root} holds {name}, which carries not_after"
     return None
 
 
@@ -3853,13 +3861,19 @@ def _retired(root: str, basename: str) -> bool:
 
 
 def _now_millis() -> int:
-    """The current time in Unix milliseconds, the unit of ``not_after``."""
+    """The current time in Unix milliseconds, the unit of ``not_after``.
+
+    A failure propagates, because only a valid deadline asks for the
+    time and no number stands in for one the drain can't judge: the
+    epoch would type work whose deadline had passed, and the far
+    future would cancel work that may still be live.
+    """
     return max(0, time.time_ns() // 1_000_000)
 
 
 def _set_aside_reason(root: str, basename: str, document: dict[str, object],
-                      now_millis: int) -> tuple[str, str] | None:
-    """Why `basename` must not type at `now_millis`, or None.
+                      now_millis: int | None = None) -> tuple[str, str] | None:
+    """Why `basename` must not type now, or None.
 
     The queue crate's ``set_aside_reason`` in its order: a copy already
     in ``cancelled/`` outranks a tombstone, which keeps its own reason
@@ -3892,6 +3906,12 @@ def _set_aside_reason(root: str, basename: str, document: dict[str, object],
     if not_after is None:
         return None
     if type(not_after) is int and 0 <= not_after <= _U64_MAX:
+        # Only a valid deadline needs the clock, so a prompt without
+        # one isn't stopped by a clock that won't answer, while a
+        # deadline the drain can't judge stops it instead of typing
+        # or cancelling on a guess.
+        if now_millis is None:
+            now_millis = _now_millis()
         if not_after > now_millis:
             return None
         return "expired", f"not_after {not_after} passed at {now_millis}"
@@ -4617,6 +4637,9 @@ def _take_claim_lock(inflight: str, filename: str) -> int | None:
     except BlockingIOError:
         os.close(descriptor)
         return None
+    except BaseException:
+        os.close(descriptor)
+        raise
     return descriptor
 
 
@@ -6769,7 +6792,7 @@ def _attempt_bound(
     # edition asked `_retired` alone, so a hand edit during the
     # readiness wait filed a spent prompt possibly submitted and
     # typed a clear one whose writer had said it was too late.
-    aside = _set_aside_reason(root, os.path.basename(path), document, _now_millis())
+    aside = _set_aside_reason(root, os.path.basename(path), document)
     if aside is not None:
         reason, detail = aside
         return "cancelled", (
@@ -7108,7 +7131,7 @@ def _drain(
             # after selection isn't held or filed malformed instead.
             # The reload below keeps Rust's other order, gate first.
             aside = _set_aside_reason(
-                root, os.path.basename(path), document, _now_millis())
+                root, os.path.basename(path), document)
             if aside is not None:
                 cancelled.append(_set_aside(
                     root, path, document, aside[0], aside[1],
@@ -7283,7 +7306,7 @@ def _drain(
                     # pass during the wait.  Set it aside, never write it
                     # back as pending or count a blocked pass for it.
                     aside = _set_aside_reason(
-                        root, os.path.basename(path), document, _now_millis())
+                        root, os.path.basename(path), document)
                     if aside is not None:
                         cancelled.append(_set_aside(
                             root, path, document, aside[0], aside[1],
@@ -7396,7 +7419,7 @@ def _drain(
                 # the item simply goes on to that gate.
                 if retired:
                     aside = _set_aside_reason(
-                        root, os.path.basename(path), document, _now_millis())
+                        root, os.path.basename(path), document)
                     if aside is not None:
                         cancelled.append(_set_aside(
                             root, path, document, aside[0], aside[1],
@@ -7467,14 +7490,14 @@ def _drain(
                 # Hold the item's claim lock across the unlocked typing below
                 # (#1480). Another live holder means it owns the item.
                 claim_descriptor = _take_claim_lock(inflight, os.path.basename(path))
+                claim_open = claim_descriptor is not None
                 if claim_descriptor is None:
                     # A retirement that landed while claimed wins over
                     # the return to inbox (#2022), in the tombstone's
                     # own words where it has any. A deadline alone
                     # doesn't, so the reading is asked only of a
                     # retired item and the rest still go back.
-                    aside = (_set_aside_reason(root, os.path.basename(path), document,
-                                               _now_millis())
+                    aside = (_set_aside_reason(root, os.path.basename(path), document)
                              if _retired(root, os.path.basename(path)) else None)
                     if aside is not None:
                         cancelled.append(_set_aside(
@@ -7492,14 +7515,25 @@ def _drain(
                 # nothing about retirement. The same reading catches
                 # a deadline that passed while the baseline above was
                 # being read, which the bound couldn't have seen yet.
-                aside = _set_aside_reason(
-                    root, os.path.basename(path), document, _now_millis())
+                try:
+                    aside = _set_aside_reason(
+                        root, os.path.basename(path), document)
+                except BaseException:
+                    # The barrier stays in inflight for recovery to
+                    # quarantine, so the claim must not stay with
+                    # this process: a held flock would make that
+                    # recovery skip it and report a clean empty
+                    # result over stuck work.
+                    claim_open = False
+                    os.close(claim_descriptor)
+                    raise
                 if aside is not None:
                     try:
                         gone = _set_aside(
                             root, inflight_path, document, aside[0], aside[1],
                             max_artifact_bytes=max_artifact_bytes)
                     finally:
+                        claim_open = False
                         os.close(claim_descriptor)
                     _remove_claim_lock(inflight, os.path.basename(path))
                     cancelled.append(gone)
@@ -7554,6 +7588,7 @@ def _drain(
                         # as possibly submitted, never left to a dead
                         # owner.  The claim file goes only under a
                         # delivery lock this drain actually retook.
+                        claim_open = False
                         os.close(claim_descriptor)
                     _remove_claim_lock(inflight, os.path.basename(path))
                     if isinstance(delivery_error, _NotStaged):
@@ -7567,7 +7602,7 @@ def _drain(
                         # record goes aside from inflight and the work
                         # behind it goes on.
                         aside = _set_aside_reason(
-                            root, os.path.basename(path), document, _now_millis())
+                            root, os.path.basename(path), document)
                         if aside is not None:
                             cancelled.append(_set_aside(
                                 root, inflight_path, document, aside[0], aside[1],
@@ -7603,7 +7638,7 @@ def _drain(
                         # the filing above has already spoken, in both
                         # editions.
                         aside = _set_aside_reason(
-                            root, os.path.basename(path), document, _now_millis())
+                            root, os.path.basename(path), document)
                         if aside is not None:
                             cancelled.append(_set_aside(
                                 root, inflight_path, document, aside[0], aside[1],
@@ -7680,7 +7715,7 @@ def _drain(
                         # typing wins over
                         # the return to inbox (#2022).
                         aside = _set_aside_reason(
-                            root, os.path.basename(path), document, _now_millis())
+                            root, os.path.basename(path), document)
                         if aside is not None:
                             cancelled.append(_set_aside(
                                 root, inflight_path, document, aside[0], aside[1],
@@ -7778,6 +7813,8 @@ def _drain(
                     else:
                         raise delivery_error
                 except _ArtifactTooLarge as exc:
+                    if claim_open:
+                        os.close(claim_descriptor)
                     raise AgentPossiblySubmitted(
                         _bounded_error(
                             f"message {identifier} may have been submitted before its delivery record "
@@ -7786,6 +7823,14 @@ def _drain(
                         ),
                         message_id=identifier, artifact=retained_path,
                     ) from exc
+                except BaseException:
+                    if claim_open:
+                        # The claim must not stay with this process
+                        # where anything claimed raises, or recovery
+                        # skips the barrier and the next drain reports
+                        # a clean empty result over it.
+                        os.close(claim_descriptor)
+                    raise
             if blocked is not None:
                 break
     finally:

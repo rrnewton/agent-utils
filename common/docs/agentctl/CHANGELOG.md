@@ -6,7 +6,7 @@ as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
 0.51.1 through 0.51.11 and 0.51.13 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.14 are one unlanded stack over 0.50.9, so nobody
+rule. 0.51.0 through 0.51.15 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
@@ -15,6 +15,28 @@ commit below it. Once 0.51 lands, a breaking change needs a new minor
 again.
 
 ## [Unreleased]
+
+## [0.51.15] - 2026-12-24
+
+### Fixed
+
+- The clock failure the prompt-time renderer swallowed doesn't
+  stop ordinary prompts in Python's drain, because the new
+  set-aside reading took the time on every prompt and let the
+  failure raise where the prompt-time renderer had always
+  swallowed it. A claim whose reading or typing preamble raises
+  closes on the way out too, so the same process can quarantine
+  the barrier instead of reporting a clean empty result over it.
+  The reading asks for the time only
+  where a valid deadline needs one now, so a prompt with no
+  deadline isn't stopped by a missing clock while a deadline the
+  drain can't judge stops it instead of typing or cancelling on a
+  guess, and the service's shutdown signal still propagates.
+  The queue crate's README stands alone beside its rustdoc, an
+  archived receipt's test asks for the advice this stack actually
+  gives, and the standing-prompt turnover test launches its own
+  session rather than refusing a parallel test's wrapper as a
+  second writer.
 
 ## [0.51.14] - 2026-12-24
 

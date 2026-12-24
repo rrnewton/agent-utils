@@ -11,11 +11,11 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 - The path constraint moves to `agent-queue` 0.2.0, whose delivery-order
   fields, duplicate settlement and claim judgement belong to agentctl
-  0.51.0 through 0.51.14. That minor is still unlanded in the same stack,
+  0.51.0 through 0.51.15. That minor is still unlanded in the same stack,
   so the claim judgement growing its public API in 0.51.5 earns neither
   the crate another bump nor this tool another patch. 0.51.6 through
-  0.51.13 moved no crate code, and 0.51.14 changed only the crate's
-  rustdoc and its send-kind schema description, inside that same
+  0.51.13 moved no crate code, and 0.51.14 and 0.51.15 changed only the
+  crate's rustdoc, README and send-kind schema description, inside that same
   unlanded 0.2.0, so the constraint didn't move again. Nothing here changes behaviour either. This tool's
   only queue cancel writes the short internal reason `retracted`, well
   inside the crate's new 2,400-byte bound, its queue work otherwise

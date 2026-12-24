@@ -385,11 +385,14 @@ fn the_receipt_answers_from_the_archive_after_the_agent_is_stopped() {
     assert_eq!(document["archived"], true, "{document}");
     assert_eq!(document["agent"], "lane-a", "{document}");
     assert_eq!(document["reached_pane"], "unproven", "{document}");
+    // Owner 358: an archived recipient offers neither a cancel nor a
+    // same-id recheck, since neither can run against an agent that no
+    // longer exists, so the receipt says to inspect the record.
     assert!(
         document["resend"]
             .as_str()
             .unwrap_or_default()
-            .contains("same id"),
+            .contains("no cancel or same-id recheck can run against it"),
         "{document}"
     );
     assert!(

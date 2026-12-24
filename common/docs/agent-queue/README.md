@@ -43,7 +43,7 @@ identity, and a missing `id` leaves the file name in charge. A drain
 claim isn't that reading, though: `judge_pending_claim` asks about other
 copies by presence first and answers `Alone` for a lone item, so a lone
 misnamed pending item keeps the drainer's established path and types
-under its document's own id in agentctl's editions.
+under its document's own id.
 
 `judge_pending_claim` is the piece a drainer calls before typing, with the
 delivery lock held. A processed record with no claim in flight settles the
@@ -81,9 +81,8 @@ contract, though, and no wider claim covers it: `message_artifact`, and
 still error with no paths
 on an identifier in several ordinary phases, or on a document whose id
 isn't its file name. A caller that has to answer
-duplicates — agentctl's resend and receipt do — reads the copies itself
-rather than asking there, while agent-teams still asks the lookup and
-still meets that limit. The crate is at 0.2.0 for this stack, and that
+duplicates reads the copies itself rather than asking there; a caller
+that still asks the lookup still meets that limit. The crate is at 0.2.0 for this stack, and that
 unlanded minor carries the claim judgement too rather than earning another
 bump: `QueueItem` grew public delivery-order fields, cancel, recovery and
 withdrawal changed behaviour, and this machinery is new public API. It's an
@@ -148,7 +147,7 @@ the arrival recheck aren't the crate's, since they need a pane, so the
 consuming program's guide states which filings may requeue. That bound
 does have to follow the claim, though: a drainer that reloads and merges
 copies after a readiness wait re-derives the count from the merged
-document and judges it again, as agentctl's editions do, or a copy
+document and judges it again, or a copy
 arriving during the wait could type work whose attempts are spent. A
 retirement has to fall through the claim judgement to that count and
 then the set-aside reading, at the item's turn and the reload alike, or

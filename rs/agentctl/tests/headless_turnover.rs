@@ -222,6 +222,10 @@ fn first_input_of(inputs: &[(String, String)], session: &str) -> Vec<String> {
 
 const NONCE: &str = "33333333-3333-4333-8333-333333333333";
 const FRESH: &str = "22222222-2222-4222-8222-222222222222";
+/// The standing-prompt test's own fresh session. The wrapper refuses a
+/// second writer by scanning `/proc` for the session, so two tests
+/// launching FRESH in parallel refuse each other.
+const JOURNALLED: &str = "35835835-8358-4358-8358-358358358358";
 const DRIFTED: &str = "99999999-9999-4999-8999-999999999999";
 
 fn start_no_launch(fixture: &Fixture) {
@@ -1128,9 +1132,10 @@ fn a_standing_prompt_proves_by_the_journalled_words_not_a_fresh_render() {
     let mut journal = crafted(&fixture, "feeding", "mechanical");
     journal["old_session"] = json!(first);
     journal["orientation"] = json!(orientation);
+    journal["new_session"] = json!(JOURNALLED);
     write_journal(&fixture, &journal);
     let mut switched = record(&fixture);
-    switched["headless"]["session"] = json!(FRESH);
+    switched["headless"]["session"] = json!(JOURNALLED);
     switched["headless"]["takeover"] = json!({
         "schema": "agentctl-headless-takeover/v1",
         "token": NONCE,
@@ -1174,9 +1179,9 @@ fn a_standing_prompt_proves_by_the_journalled_words_not_a_fresh_render() {
     let turned = fixture.json(&["turnover", "to-turn", "--wait", "60"]);
     assert_eq!(turned["turned_over"], true, "{turned:#}");
     fixture.wait_for("the fresh session's handoff", || {
-        !first_input_of(&fixture.inputs(), FRESH).is_empty()
+        !first_input_of(&fixture.inputs(), JOURNALLED).is_empty()
     });
-    let seen = first_input_of(&fixture.inputs(), FRESH);
+    let seen = first_input_of(&fixture.inputs(), JOURNALLED);
     assert!(seen[0].contains("answer to old-lead"), "{}", seen[0]);
     assert!(!seen[0].contains("FINISHED:"), "{}", seen[0]);
 }
