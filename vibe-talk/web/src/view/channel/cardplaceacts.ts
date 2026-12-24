@@ -24,7 +24,7 @@ export interface CardPlaceActsDependencies {
   columnsFit(): boolean;
   restoreBeforeColumns(columns: unknown): void;
   setLayout(layout: string): void;
-  chooseOneColumn(place: unknown): void;
+  chooseOneColumn(place: unknown): unknown;
   oneColumnBeforeList(before: { layout: string; columns?: unknown }): unknown;
   settleFocus(): void;
   /** Hold a waiting reply through this destination's transition (`#3359`
@@ -51,7 +51,7 @@ export interface CardPlaceActsDependencies {
   placeHolds(held: HeldListPlace, view: string): boolean;
   keepReaderPlace(place: { readonly pinned: boolean }): boolean;
   scrollToNewest(): void;
-  showOneColumnLeft(): void;
+  showOneColumnLeft(): unknown;
   followIfPinned(): void;
   renderSearchInAll(): void;
   refreshSearchCount(): void;
@@ -68,8 +68,9 @@ export interface CardPlaceActsDependencies {
 /** The card-place acts and the state they own. */
 export interface CardPlaceActs {
   threadListBack(): undefined;
-  openThreadFromList(id: string, summary?: unknown): void;
-  leaveThreadList(next?: string): void;
+  /** `#3416`: the opening's promise, so autoplay can read the thread once it's drawn. */
+  openThreadFromList(id: string, summary?: unknown): unknown;
+  leaveThreadList(next?: string): unknown;
   cardAnchor(): CardPlace | null;
   placeCardAnchor(anchor: CardPlace | null, follow?: boolean): boolean;
   keepingCardPlace(change: () => void, follow?: boolean): void;
@@ -115,19 +116,20 @@ export function createCardPlaceActs(deps: CardPlaceActsDependencies): CardPlaceA
    * Open thread `id` from the thread list: across the window, one column, and Back from it is the list
    * again (`closeThread`). `#281 view-keys`. A card, the picker, and Enter on a card all come here.
    */
-  function openThreadFromList(id: string, summary: unknown = null): void {
+  function openThreadFromList(id: string, summary: unknown = null): unknown {
     // Held at the shared seam, not by each caller (`#3359` review): the
     // picker guarded its own press, while a card's replies button and
     // the arrow into it ran the same transition unguarded, and clearing
     // Pinned en route docked a waiting reply in Main. The thread that
     // drew asks below; one with nothing to draw yet is left ready for
     // the redraw its read brings.
-    deps.holdingPendingReply(() => {
+    return deps.holdingPendingReply(() => {
       const known = summary || deps.threadSummary(id) || null;
       // `#298 thread-card-header`. Its card moves up from the list to the top of the window.
       const from = deps.threadListOnScreen() ? deps.cardFlightStart(String(id)) : null;
-      deps.chooseOneColumn({ view: "thread", thread: String(id), summary: known, origin: "list" });
+      const opened = deps.chooseOneColumn({ view: "thread", thread: String(id), summary: known, origin: "list" });
       deps.flyThreadCard(deps.leftById("thread-card"), from, deps.leftById("pane-discord"));
+      return opened;
     });
   }
 
@@ -135,7 +137,7 @@ export function createCardPlaceActs(deps: CardPlaceActsDependencies): CardPlaceA
    * Out of the thread list: to one column — the view asked for, or the one the channel opens in — or to
    * two columns, Main coming in beside the cards as they are. `#281 view-keys`.
    */
-  function leaveThreadList(next = "one"): void {
+  function leaveThreadList(next = "one"): unknown {
     // `#269 approval-card-inline`. A send card docked under the cards goes back to the foot of the left
     // column's list, its next message, BEFORE that column's view is decided, so that a view drawn afresh
     // (All, a thread) is placed with it in. Main kept behind the list, which nothing redraws, is told as a
@@ -173,7 +175,7 @@ export function createCardPlaceActs(deps: CardPlaceActsDependencies): CardPlaceA
       if (follows) deps.scrollToNewest();
       return follows;
     });
-    if (next === "one") deps.showOneColumnLeft();
+    const opened = next === "one" ? deps.showOneColumnLeft() : undefined;
     const backInAll = next === "one" && held !== null && held.view === "flat" && deps.inMainColumn(() =>
       deps.placeHolds(held, "flat") && deps.keepReaderPlace(held.place));
     if (carded && (backInAll ? !(held as HeldListPlace).place.pinned : !followed && deps.selectionKey() === shown)) {
@@ -181,6 +183,7 @@ export function createCardPlaceActs(deps: CardPlaceActsDependencies): CardPlaceA
     }
     deps.renderSearchInAll();
     deps.refreshSearchCount();
+    return opened;
   }
 
   /** Where the reader is in the cards, and putting them back once the cards are drawn again. */

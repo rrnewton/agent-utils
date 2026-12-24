@@ -83,8 +83,13 @@ export interface AutoplayDependencies<Pane> {
   idsOf(row: HTMLElement): string[];
   /** Whether the message `row` stands for is read, by the rule both read modes share. */
   rowIsRead(row: HTMLElement): boolean;
-  /** `#3327`: own unread ids in a row, and whether anything else can be read. */
-  autoplayRow?(row: HTMLElement): { own: string[]; readable: boolean };
+  /**
+   * `#3327`: own unread ids in a row, and whether anything else can be read.
+   * `#3416`: an archived root's unread replies are readable too, and `leaving`
+   * names the parts just heard, so the row they stand in can still offer the
+   * thread (or a grouped row's rest) they weren't.
+   */
+  autoplayRow?(row: HTMLElement, leaving?: readonly string[]): { own: string[]; readable: boolean };
   markOwnRead?(ids: string[]): void;
   /** The row of `pane` for the message or card `id` as the list is now, or null. */
   paneRowFor(pane: Pane, id: string, card: boolean): HTMLElement | null;
@@ -95,8 +100,11 @@ export interface AutoplayDependencies<Pane> {
    * centred; a read the reader starts is no advance and lands as it always has.
    * A reverse advance lands the same way (`#3220`), because the message is read
    * forwards from its first sentence whichever way the sweep reached it.
+   * `#3416`: `hold` cues the read held, as a jump made while held does (`#434`),
+   * and a row whose thread has to open first answers with a promise of whether
+   * a read started there, so the caller keeps the media keys through the opening.
    */
-  read(row: HTMLElement, advance?: boolean): void;
+  read(row: HTMLElement, advance?: boolean, hold?: boolean): boolean | Promise<boolean> | void;
   /** Say `text` on the status line. */
   setStatus(text: string): void;
 }
@@ -118,7 +126,7 @@ export interface Autoplay {
    * other way — the banner offering the turn, raised at once rather than behind the archive's write. Nothing
    * unread either way says so on the status line, once the archive's own lines are said.
    */
-  nextAfter(parts: readonly string[]): ((archived: Promise<unknown>) => boolean) | null;
+  nextAfter(parts: readonly string[]): ((archived: Promise<unknown>) => boolean | Promise<boolean>) | null;
   /**
    * `#3220`. The banner's one click: switch to the mode it offers and keep playing from the nearest
    * unread message that way, measured again now. Nothing on offer, or nothing left that way, and it
@@ -150,10 +158,12 @@ export interface Autoplay {
   takeForward(): AutoplayTrailEntry | null;
   /**
    * #3416 reverse-autoplay-unread. Back at the top in reverse: read the nearest unread row above `parts`, from its
-   * top, marking nothing read. True in reverse even with nothing above, so Back never falls
-   * through to the archived trail; false outside reverse, where `#2623` stands.
+   * top, marking nothing the reader heard read (the owner's own unread it skips still goes
+   * read, `#3327`), and held where the read it leaves is held (`#434`). True in reverse even
+   * with nothing above, so Back never falls through to the archived trail; false outside
+   * reverse, and false where no pane holds the read at all, where `#2623` stands.
    */
-  previousUnread(parts: readonly string[]): boolean;
+  previousUnread(parts: readonly string[], hold?: boolean): boolean;
 }
 
 /**
@@ -254,7 +264,8 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
   /**
    * `#3220`. The unread rows a sweep running `way` from `at` still has, nearest first, so the first
    * is what it reads next and the length is what the banner counts. The row just heard is never one
-   * of them, which matters here: this is asked before its archive, so it still looks unread. A card,
+   * of them — `nextAfter` asks it separately, for work the read wasn't (`#3416`) — which matters
+   * here: this is asked before its archive, so it still looks unread. A card,
    * which holds no message, is unread while it says its thread has unread replies, as the n key
    * reads it, and the list's own order is the direction — newest at the foot, so forward runs down
    * it and reverse runs up it into older messages.
@@ -264,6 +275,27 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
     (deps.autoplayRow ? deps.autoplayRow(row).readable : true);
   const sweepFrom = (rows: readonly HTMLElement[], at: number, way: Sweep, parts: readonly string[]): HTMLElement[] =>
     (way === "forward" ? rows.slice(at + 1) : rows.slice(0, at).reverse()).filter((row) => stillUnread(row, parts));
+
+  /** `#3327`: the owner's own unread among `rows`, the read standing in one of them left out of its own row. */
+  const ownIn = (rows: readonly HTMLElement[], parts: readonly string[]): string[] => deps.autoplayRow
+    ? [...new Set(rows.flatMap((row) => deps.autoplayRow!(row, holds(row, parts) ? parts : undefined).own))] : [];
+  const markOwnIn = (rows: readonly HTMLElement[], parts: readonly string[]): void => {
+    const own = ownIn(rows, parts);
+    if (own.length > 0) deps.markOwnRead?.(own);
+  };
+
+  /**
+   * `#3416`: read `row` as an advance, found again first — marking the owner's own read, or
+   * archiving what just finished, may have drawn the list again. False where the row has gone
+   * or the page says nothing started; a promise of that where a thread opens first.
+   */
+  const readAdvance = (pane: Pane, row: HTMLElement, hold = false): boolean | Promise<boolean> => {
+    const found = deps.paneRowFor(pane, row.getAttribute("data-id") || "", row.hasAttribute("data-card")) ||
+      (row.isConnected ? row : null);
+    if (found === null) return false;
+    const started = deps.read(found, true, hold);
+    return started instanceof Promise ? started.then((read) => read !== false) : started !== false;
+  };
 
   function setMode(wanted: AutoplayMode): void {
     chosen = wanted === "forward" || wanted === "reverse" ? wanted : "off";
@@ -289,10 +321,14 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
         const rows = deps.paneRows(pane);
         const at = rows.findIndex((row) => holds(row, parts));
         if (at < 0) continue;
-        const own = deps.autoplayRow
-          ? [...new Set(rows.flatMap((row) => holds(row, parts) ? [] : deps.autoplayRow!(row).own))] : [];
+        const own = ownIn(rows, parts);
         const markOwn = () => { if (own.length > 0) deps.markOwnRead?.(own); };
-        const next = sweepFrom(rows, at, way, parts)[0];
+        // `#3416`: the row just heard comes first where it still holds unread work the
+        // read wasn't — a root's thread, above all, or a grouped row's rest. Asking only
+        // the rows either side of it skipped those replies and could call the sweep done
+        // while they stood unread in the row itself.
+        const here = deps.autoplayRow && deps.autoplayRow(rows[at]!, parts).readable ? rows[at] : undefined;
+        const next = here ?? sweepFrom(rows, at, way, parts)[0];
         if (!next) {
           // `#3220`. The sweep has run out, and the same question the other way is the whole feature:
           // older unread behind a forward sweep through recent messages, or newer unread below a
@@ -325,15 +361,10 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
             return false;
           };
         }
-        const id = next.getAttribute("data-id") || "";
-        const card = next.hasAttribute("data-card");
-        // Found again when it is read: marking the last one read may have drawn the list again.
         return () => {
           markOwn();
           clearTurn();
-          const row = deps.paneRowFor(pane, id, card) || (next.isConnected ? next : null);
-          if (row) deps.read(row, true);
-          return row !== null;
+          return readAdvance(pane, next);
         };
       }
       return null;
@@ -352,10 +383,11 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
         : named !== null && stillUnread(named, standing.parts) ? named : null;
       clearTurn();
       if (row === null) return;
+      if (at >= 0) markOwnIn(rows, standing.parts);
       // The mode first, so the strip already says which way the sweep runs when this read starts, and
       // the read after it goes on the new way without another press.
       setMode(standing.to);
-      deps.read(row, true);
+      void readAdvance(standing.pane, row);
     },
     dismissTurn: clearTurn,
     readStarted() {
@@ -389,17 +421,21 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
     takeForward() {
       return forward.pop() ?? null;
     },
-    previousUnread(parts) {
+    previousUnread(parts, hold = false) {
       if (mode() !== "reverse" || parts.length === 0) return false;
       for (const pane of deps.panes()) {
         const rows = deps.paneRows(pane);
         const at = rows.findIndex((row) => holds(row, parts));
         if (at < 0) continue;
         const previous = sweepFrom(rows, at, "reverse", parts)[0];
-        if (previous) { clearTurn(); deps.read(previous, true); }
+        // `#3327` whole: Back marks the owner's own unread it skips, as a natural finish does.
+        markOwnIn(rows, parts);
+        if (previous) { clearTurn(); void readAdvance(pane, previous, hold); }
         return true;
       }
-      return true;
+      // `#3416`: no pane holds the read — a search-hidden row, say — so the sweep can't
+      // measure from it. Back keeps its old meaning there rather than doing nothing.
+      return false;
     },
   };
 }

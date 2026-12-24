@@ -143,11 +143,17 @@ function dressChannelRow(row: HTMLElement, { tally, answered, viewing, inMain, i
   // `#549 own-read-stored`. The reader's own words are no case of their own here: "Mark my own
   // messages as read" decides where their read state STARTS, on the server, and the row is drawn from
   // that state like any other — archived, with Unarchive, or not, with Done.
-  const isReading = readAloudOwner().nowPlaying !== null && (readAloudOwner().nowPlaying as { id: unknown }).id === id;
+  // `#3416`: a read standing anywhere in the row is this row's — autoplay begins a mixed
+  // grouped row at its unread half, and `data-id` still names the archived first message.
+  const playingId = readAloudOwner().nowPlaying !== null
+    ? String((readAloudOwner().nowPlaying as { id: unknown }).id) : null;
+  const isReading = playingId !== null && (playingId === id || ids.includes(playingId));
   // ASKED FOR, but not yet speaking. Distinct from `data-reading` on purpose: this one the
   // reader can still change their mind about, and it is the only thing on screen during a wait
   // that is entirely somebody else's network.
-  setAttributeIfChanged(row, "data-pending", readAloudOwner().pendingRead === id ? "true" : "false");
+  const pendingId = readAloudOwner().pendingRead;
+  setAttributeIfChanged(row, "data-pending",
+    pendingId !== null && pendingId !== undefined && (String(pendingId) === id || ids.includes(String(pendingId))) ? "true" : "false");
   // IS THIS MESSAGE ITSELF AN ANSWER? The opposite direction from `data-replied`, and the more
   // reliable one: that is derived from whatever happens to be loaded and misses an answer
   // further back than the window, whereas the pointer for this is ON the message. Correct

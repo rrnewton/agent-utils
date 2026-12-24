@@ -1902,7 +1902,7 @@ test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the device voice goes
   assert.equal(page.deviceSpeech.utterances.length, spoken + 1, "something else was read after Back");
 });
 
-test("`#3220 vibe-talk-reverse-autoplay`: inside a message nothing reverses — the light and the arrows run forwards, ArrowRight finishes into the older unread, and Back rejoins what was heard before", async () => {
+test("`#3220 vibe-talk-reverse-autoplay`: inside a message nothing reverses — the light and the arrows run forwards, ArrowRight finishes into the older unread, and Back exits to the previous unread", async () => {
   const { page, rows, ids } = await trailRead("reverse");
   await rows[2].dispatch("click", {});
   await page.settle();
@@ -7800,4 +7800,363 @@ test("#3416 reverse-autoplay-unread: K Back presses in reverse land K unread mes
   // Nothing unread above: Back stays, rather than falling through to an archived trail.
   await page.el("read-prev").click(); await page.settle();
   assert.equal(streamedMessages(page).at(-1), ids[0]);
+});
+
+/** #3416: an archived root whose thread goes read, first unread, unread again, beside another thread and a plain row. */
+async function archivedThreadPage(mode, view, dealt = [], options = {}) {
+  const store = new Map([["vibe-talk.voice.autoplay", mode]]);
+  const page = options.cloud ? newPage(store) : devicePage(undefined, store);
+  if (options.cloud) { page.enableStreamedAudio(); page.enableAbort(); }
+  if (options.wide) page.wideDesk = true;
+  if (options.ownerRoot || options.ownerReplies) page.ownerAuthorIds = ["U0OWNER"];
+  if (options.ownerRoot) page.ownDecided.add("201");
+  if (options.ownerReplies) for (const id of ["208", "209"]) page.ownDecided.add(id);
+  const first = { id: "spaces/A/threads/one", root_message_id: "201", is_root: true,
+    reply_count: 3, reply_count_exact: true,
+    ...(options.unheld ? { unread_count: 2, unread_exact: true } : {}) };
+  const second = { id: "spaces/A/threads/two", root_message_id: "203", is_root: true,
+    reply_count: 1, reply_count_exact: true };
+  const messages = [
+    message({ id: "200", author_id: "1000000000000000010", content: "Old plain message." }),
+    message({ id: "201", ...(options.ownerRoot
+      ? { author: "owner", author_id: "U0OWNER", author_is_bot: false }
+      : { author_id: "1000000000000000011" }), content: "Archived thread root.", thread: first }),
+    message({ id: "202", author_id: "1000000000000000012", content: "Archived reply.", thread: { ...first, is_root: false } }),
+    message({ id: "208", ...(options.ownerReplies
+      ? { author: "owner", author_id: "U0OWNER", author_is_bot: false }
+      : { author_id: "1000000000000000013" }), content: "First unread reply.", thread: { ...first, is_root: false } }),
+    message({ id: "209", ...(options.ownerReplies
+      ? { author: "owner", author_id: "U0OWNER", author_is_bot: false }
+      : { author_id: "1000000000000000014" }), content: "Later unread reply.", thread: { ...first, is_root: false } }),
+    message({ id: "203", author_id: "1000000000000000015", content: "Second thread root.", thread: second }),
+    message({ id: "204", author_id: "1000000000000000016", content: "Second thread reply.", thread: { ...second, is_root: false } }),
+    message({ id: "205", author_id: "1000000000000000017", content: "Later plain unread." }),
+  ];
+  page.threadingSupported = true;
+  page.threads = [first, second].map((thread) => ({
+    id: thread.id, root: messages.find((m) => m.id === thread.root_message_id),
+    title: thread.root_message_id === "201" ? "First discussion" : "Second discussion",
+    reply_count: thread.reply_count, reply_count_exact: true,
+    updated_at: messages.filter((m) => m.thread && m.thread.id === thread.id).at(-1).timestamp,
+  }));
+  page.messages = messages;
+  if (options.unheld) {
+    // No view but the thread's own read brings its replies, as a paged All leaves them.
+    const serve = page.timeline;
+    page.timeline = async (path, opts) => {
+      if (new URL(path, "http://fixture.test").searchParams.get("view") === "thread") return serve(path, opts);
+      const all = page.messages;
+      page.messages = all.filter((m) => !m.thread || m.thread.is_root);
+      try { return await serve(path, opts); } finally { page.messages = all; }
+    };
+  }
+  for (const id of ["200", ...(options.rootUnread ? [] : ["201"]), "202", ...dealt]) page.dealtWith.add(id);
+  await signIn(page);
+  await showDiscord(page, messages);
+  await pickThread(page, view);
+  await chooseReadMode(page, options.readMode || "Show read");
+  page.pure("setReadingMode(true)");
+  await page.settle();
+  return page;
+}
+
+const deviceWords = (page) => page.deviceSpeech.utterances.map((utterance) => utterance.text);
+
+test("#3416 reverse-autoplay-unread: Main's archived root opens its thread at the first unread reply, by Back and by the banner", async () => {
+  // Back: the visible root carries unread replies, so Back can't stay put or read the archived root.
+  const page = await archivedThreadPage("reverse", "main", ["203", "204"]);
+  assert.equal(rowWithId(page, "201").getAttribute("data-unread-replies"), "2", "the premise lost the unread replies");
+  await rowWithId(page, "205").dispatch("click", {}); await page.settle();
+  await page.el("read-prev").click(); await page.settle();
+  assert.deepEqual(deviceWords(page), ["Later plain unread.", "First unread reply."],
+    "reverse Back didn't open the thread at its first unread reply");
+  assert.equal(rowWithId(page, "208").getAttribute("data-reading"), "true", "the reply being read isn't the row lit");
+  assert.deepEqual(page.dismissCalls, [], "Back marked something read on its way into the thread");
+  // Reading goes on from there inside the thread: finishing the first unread in reverse
+  // leaves the later one below, and the banner offers exactly that turn.
+  page.deviceSpeech.utterances.at(-1).end(); await page.settle();
+  assert.equal(page.el("autoplay-turn").hidden, false, "the thread's later unread raised no banner");
+  assert.equal(page.el("autoplay-turn-words").text(), "Nothing unread above · 1 unread below");
+  await page.el("autoplay-turn-go").click(); await page.settle();
+  assert.equal(deviceWords(page).at(-1), "Later unread reply.", "the turn didn't read on inside the thread");
+
+  // The banner: a forward sweep that runs out counts the archived root's thread, and its
+  // one click opens that thread rather than claiming nothing is unread.
+  const banner = await archivedThreadPage("1", "main", ["203", "204"]);
+  await rowWithId(banner, "205").dispatch("click", {}); await banner.settle();
+  banner.deviceSpeech.utterances.at(-1).end(); await banner.settle();
+  assert.equal(banner.el("autoplay-turn").hidden, false, "the unread thread above raised no banner");
+  assert.equal(banner.el("autoplay-turn-words").text(), "Nothing unread below · 1 unread above");
+  assert.notEqual(banner.el("status").text(), "Autoplay: nothing unread below.");
+  await banner.el("autoplay-turn-go").click(); await banner.settle();
+  assert.deepEqual(deviceWords(banner), ["Later plain unread.", "First unread reply."],
+    "the banner switch didn't open the thread at its first unread reply");
+});
+
+test("#3416 reverse-autoplay-unread: an archived card root opens its thread, and a paused Back into it stays paused", async () => {
+  const startSecondCard = async (page) => {
+    const cards = [...page.el("side-cards").children].filter((row) => row.hasAttribute("data-card"));
+    assert.equal(cards.length, 2, "the premise lost its cards");
+    assert.equal(cards[0].hasAttribute("data-thread-read"), false, "the archived card's thread isn't unread");
+    await cards[1].descendants().find((node) => node.hasClass("side-card")).click();
+    await page.settle();
+    assert.deepEqual(deviceWords(page), ["Second thread root."]);
+  };
+  // A natural reverse advance: the card isn't read as its archived root and isn't skipped.
+  const page = await archivedThreadPage("reverse", "threads", ["204"]);
+  await startSecondCard(page);
+  page.deviceSpeech.utterances.at(-1).end(); await page.settle();
+  assert.deepEqual(deviceWords(page), ["Second thread root.", "First unread reply."],
+    "the advance didn't open the archived card's thread at its first unread reply");
+  assert.equal(rowWithId(page, "208").getAttribute("data-reading"), "true");
+
+  // Back while held carries the hold through the card path: nothing speaks until Resume.
+  const held = await archivedThreadPage("reverse", "threads", ["204"]);
+  await startSecondCard(held);
+  await held.el("read-aloud").click(); await held.settle();
+  assert.equal(held.el("read-aloud-label").text(), "Resume");
+  await held.el("read-prev").click(); await held.settle();
+  assert.deepEqual(deviceWords(held), ["Second thread root."], "a paused card Back started the device voice");
+  assert.equal(held.el("read-aloud-label").text(), "Resume", "a paused card Back lost the pause");
+  assert.equal(rowWithId(held, "208").getAttribute("data-reading"), "true", "the held reply isn't the row standing read");
+  await held.el("read-aloud").click(); await held.settle();
+  assert.equal(deviceWords(held).at(-1), "First unread reply.", "Resume didn't speak the cued reply");
+});
+
+test("#3416 reverse-autoplay-unread: a paused reverse Back cues the previous unread held on both voices", async () => {
+  const { page, rows, ids } = await trailRead("reverse");
+  await rows[2].dispatch("click", {}); await page.settle();
+  await page.el("read-aloud").click(); await page.settle();
+  assert.equal(page.audio.state, "suspended");
+  assert.equal(page.el("read-aloud-label").text(), "Resume");
+  await page.el("read-prev").click(); await page.settle();
+  assert.equal(streamedMessages(page).at(-1), ids[1], "cloud Back didn't cue the previous unread");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+  assert.equal(page.audio.state, "suspended", "Back started cloud audio nobody pressed Play for");
+  assert.equal(page.el("read-aloud-label").text(), "Resume");
+  await page.el("read-aloud").click(); await page.settle();
+  assert.equal(page.audio.state, "running", "Resume didn't start the cued cloud read");
+  assert.equal(page.el("read-aloud-label").text(), "Pause");
+
+  const device = devicePage(undefined, new Map([["vibe-talk.voice.autoplay", "reverse"]]));
+  await signIn(device);
+  const texts = ["Alpha opens. Alpha goes on.", "Bravo opens. Bravo goes on.", "Charlie opens. Charlie goes on."];
+  const deviceRows = await inReadingMode(device, texts.map((content, at) => message({
+    id: `100000000000000000${at + 1}`, author_id: `100000000000000001${at}`, content,
+    timestamp: `2026-08-19T05:3${at}:00.000Z`,
+  })));
+  await deviceRows[2].dispatch("click", {}); await device.settle();
+  await device.el("read-aloud").click(); await device.settle();
+  const spoken = device.deviceSpeech.utterances.length;
+  await device.el("read-prev").click(); await device.settle();
+  assert.equal(device.deviceSpeech.utterances.length, spoken, "Back spoke the previous message while paused");
+  assert.equal(device.el("read-aloud-label").text(), "Resume");
+  await device.el("read-aloud").click(); await device.settle();
+  assert.match(deviceWords(device).at(-1), /Bravo opens/, "Resume didn't speak the cued device read");
+});
+
+test("#3416 reverse-autoplay-unread: a mixed grouped row keeps its landing and lights its unread part", async () => {
+  const page = newPage(new Map([["vibe-talk.voice.autoplay", "reverse"]]));
+  page.enableStreamedAudio(); page.enableAbort();
+  const archived = "1000000000000000001";
+  const unread = "1000000000000000002";
+  const later = "1000000000000000003";
+  for (const id of [archived, unread, later]) page.speechBlocks[id] = BLOCKED_KINDS;
+  page.dealtWith.add(archived);
+  const fillers = (from, hour) => Array.from({ length: 8 }, (_, at) => {
+    const id = `10000000000000001${String(from + at).padStart(2, "0")}`;
+    page.dealtWith.add(id);
+    return message({ id, author_id: `10000000000000002${String(from + at).padStart(2, "0")}`,
+      content: `Archived filler ${from + at}, with enough words to stand as a row of its own in the list.`,
+      timestamp: `2026-08-19T0${hour}:${String(at * 5).padStart(2, "0")}:00.000Z` });
+  });
+  await signIn(page);
+  await inReadingMode(page, [
+    ...fillers(0, 1),
+    message({ id: archived, author_id: "1000000000000000010", content: "Archived opening.",
+      content_html: "<p>Archived opening.</p>\n<ul>\n<li>archived middle</li>\n<li>archived end</li>\n</ul>\n",
+      timestamp: "2026-08-19T05:30:00.000Z" }),
+    message({ id: unread, author_id: "1000000000000000010", content: "Unread opening.",
+      content_html: "<p>Unread opening.</p>\n<ul>\n<li>unread middle</li>\n<li>unread end</li>\n</ul>\n",
+      timestamp: "2026-08-19T05:30:01.000Z" }),
+    ...fillers(20, 6),
+    message({ id: later, author_id: "1000000000000000011", content: "Later.",
+      content_html: BLOCKED_HTML, timestamp: "2026-08-19T07:40:00.000Z" }),
+  ]);
+  await chooseReadMode(page, "Show read");
+  const grouped = rowWithId(page, unread);
+  assert.equal(grouped.getAttribute("data-ids"), `${archived} ${unread}`, "the premise isn't one mixed grouped row");
+  await rowWithId(page, later).dispatch("click", {}); await page.settle();
+  const area = page.el("scroll-area");
+  area.scrollTop = area.scrollHeight;
+  const before = area.scrollTop;
+  assert.ok(before > 0, "the fixture cannot scroll, so the landing proves nothing");
+  await page.el("read-prev").click(); await page.settle();
+  assert.equal(streamedMessages(page).at(-1), unread, "Back read the archived first half");
+  const landed = rowWithId(page, unread);
+  assert.equal(landed.getAttribute("data-reading"), "true", "the grouped row being read isn't marked reading");
+  assert.equal(litBlock(landed), "p:Unread opening.", "the light didn't start at the unread part");
+  assert.ok(area.scrollTop < before, "the advance landing didn't move the list to the grouped row");
+  // The landing is on the unread part, not the row's archived head above it.
+  const lit = everyElement(landed).find((node) => node.getAttribute && node.getAttribute("data-reading-block") === "current");
+  assert.ok(lit.getBoundingClientRect().top >= area.getBoundingClientRect().top &&
+    lit.getBoundingClientRect().top < area.getBoundingClientRect().top + area.clientHeight,
+    `the unread part landed off screen at ${lit.getBoundingClientRect().top}`);
+  // The identity holds through a jump's paint too, and a tap on the unread part jumps inside it.
+  await page.el("read-next").click(); await page.settle();
+  assert.equal(litBlock(rowWithId(page, unread)), "li:unread middle", "Next lost the unread part's light");
+  const groupedNow = rowWithId(page, unread);
+  const end = everyElement(groupedNow).find((node) => node.text && node.text().trim() === "unread end");
+  await groupedNow.dispatch("click", { target: end }); await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "3 of 3", "a tap on the unread part didn't jump inside the read");
+  assert.equal(litBlock(rowWithId(page, unread)), "li:unread end");
+  // And a tap on the block being read stops it, rather than starting the archived half.
+  const groupedAgain = rowWithId(page, unread);
+  await groupedAgain.dispatch("click", {
+    target: everyElement(groupedAgain).find((node) => node.text && node.text().trim() === "unread end"),
+  });
+  await page.settle();
+  assert.equal(page.el("read-steer").hidden, true, "a tap on the grouped block being read didn't stop it");
+
+  // A natural forward advance into the same shape lights it too, not only Back.
+  const forward = newPage(new Map([["vibe-talk.voice.autoplay", "1"]]));
+  forward.enableStreamedAudio(); forward.enableAbort();
+  for (const id of [archived, unread, later]) forward.speechBlocks[id] = BLOCKED_KINDS;
+  forward.dealtWith.add(archived);
+  await signIn(forward);
+  const forwardRows = await inReadingMode(forward, [
+    message({ id: later, author_id: "1000000000000000011", content: "First.",
+      content_html: BLOCKED_HTML, timestamp: "2026-08-19T05:20:00.000Z" }),
+    message({ id: archived, author_id: "1000000000000000010", content: "Archived opening.",
+      content_html: "<p>Archived opening.</p>\n<ul>\n<li>archived middle</li>\n<li>archived end</li>\n</ul>\n",
+      timestamp: "2026-08-19T05:30:00.000Z" }),
+    message({ id: unread, author_id: "1000000000000000010", content: "Unread opening.",
+      content_html: "<p>Unread opening.</p>\n<ul>\n<li>unread middle</li>\n<li>unread end</li>\n</ul>\n",
+      timestamp: "2026-08-19T05:30:01.000Z" }),
+  ]);
+  await forwardRows[0].dispatch("click", {}); await forward.settle();
+  await finishFromStrip(forward);
+  assert.equal(streamedMessages(forward).at(-1), unread);
+  assert.equal(rowWithId(forward, unread).getAttribute("data-reading"), "true",
+    "a forward advance left the grouped row dark");
+  assert.equal(litBlock(rowWithId(forward, unread)), "p:Unread opening.");
+});
+
+test("#3416 reverse-autoplay-unread: Back marks the owner's own unread it skips, and isn't dead when no pane holds the read", async () => {
+  const page = newPage(new Map([["vibe-talk.voice.autoplay", "reverse"]]));
+  page.ownerAuthorIds = ["U0OWNER"];
+  const ids = [1, 2, 3].map((n) => `100000000000000003${n}`);
+  page.ownDecided.add(ids[1]);
+  await signIn(page);
+  const rows = await inReadingMode(page, ids.map((id, at) => message({ id,
+    ...(at === 1 ? { author: "owner", author_id: "U0OWNER", author_is_bot: false }
+      : { author_id: `100000000000000004${at}` }),
+    content: `message ${at + 1}`, timestamp: `2026-08-19T05:3${at}:00.000Z` })));
+  await rows[2].dispatch("click", {}); await page.settle();
+  await page.el("read-prev").click(); await page.settle();
+  assert.deepEqual(readAloudMessages(page), [ids[2], ids[0]], "Back read the owner's own message");
+  assert.ok(page.dismissCalls.some((call) => call.messages.includes(ids[1])),
+    "Back skipped the owner's own unread without marking it read");
+  assert.ok(!page.dismissCalls.some((call) => call.messages.includes(ids[2])),
+    "Back marked the message it left read");
+
+  // A search-hidden current row is in no pane: Back falls back to what was heard
+  // before rather than doing nothing at all.
+  const hidden = await trailRead("reverse");
+  await hidden.rows[2].dispatch("click", {}); await hidden.page.settle();
+  await finishFromStrip(hidden.page);
+  assert.deepEqual(streamedMessages(hidden.page), [hidden.ids[2], hidden.ids[1]]);
+  const current = rowWithId(hidden.page, hidden.ids[1]);
+  current.className = `${current.className} search-hidden`;
+  await hidden.page.el("read-prev").click(); await hidden.page.settle();
+  assert.equal(streamedMessages(hidden.page).at(-1), hidden.ids[2],
+    "Back was dead when no pane held the current read");
+  assert.equal(hidden.page.el("read-steer-count").text(), "3 of 3",
+    "the fallback didn't rejoin what was heard before at its last chunk");
+});
+
+test("#3416 reverse-autoplay-unread: a natural finish opens the thread too, whoever wrote the root and wherever its replies stand", async () => {
+  // The review's own shape: finishing the plain row in reverse, not Back.
+  const natural = await archivedThreadPage("reverse", "main", ["203", "204"]);
+  await rowWithId(natural, "205").dispatch("click", {}); await natural.settle();
+  natural.deviceSpeech.utterances.at(-1).end(); await natural.settle();
+  assert.deepEqual(deviceWords(natural), ["Later plain unread.", "First unread reply."]);
+  assert.notEqual(natural.el("status").text(), "Autoplay: nothing unread above.");
+
+  // A root heard out itself: its thread is the work its own row still holds, so the
+  // sweep opens it next rather than passing the replies by.
+  const root = await archivedThreadPage("1", "main", ["203", "204", "205"], { rootUnread: true });
+  await rowWithId(root, "201").dispatch("click", {}); await root.settle();
+  root.deviceSpeech.utterances.at(-1).end(); await root.settle();
+  assert.deepEqual(deviceWords(root), ["Archived thread root.", "First unread reply."],
+    "finishing a root passed its unread replies by");
+
+  // The common owner root `#3327` already skipped: his words go read, the answer is read.
+  const own = await archivedThreadPage("reverse", "main", ["203", "204"], { rootUnread: true, ownerRoot: true });
+  await rowWithId(own, "205").dispatch("click", {}); await own.settle();
+  own.deviceSpeech.utterances.at(-1).end(); await own.settle();
+  assert.deepEqual(deviceWords(own), ["Later plain unread.", "First unread reply."],
+    "the owner's own root kept its answer out of the sweep");
+
+  // Replies no view has brought yet: the root's count keeps the thread in the sweep,
+  // and opening it fetches the reply the voice then reads.
+  const unheld = await archivedThreadPage("reverse", "main", ["203", "204"], { unheld: true });
+  assert.ok(rowWithId(unheld, "201").hasAttribute("data-unread-replies"), "the premise lost its unread chip");
+  await rowWithId(unheld, "205").dispatch("click", {}); await unheld.settle();
+  unheld.deviceSpeech.utterances.at(-1).end(); await unheld.settle();
+  assert.deepEqual(deviceWords(unheld), ["Later plain unread.", "First unread reply."],
+    "an unheld reply was claimed as nothing unread");
+
+  // Two columns: the thread opens on the right, and its reply is what's lit there.
+  const desk = await archivedThreadPage("reverse", "columns", ["203", "204"], { wide: true });
+  await rowWithId(desk, "205").dispatch("click", {}); await desk.settle();
+  desk.deviceSpeech.utterances.at(-1).end(); await desk.settle();
+  assert.deepEqual(deviceWords(desk), ["Later plain unread.", "First unread reply."],
+    "two columns didn't open the thread the sweep reached");
+  const side = [...desk.el("side-log").children]
+    .find((row) => (row.getAttribute("data-ids") || "").split(" ").includes("208"));
+  assert.ok(side, "the thread didn't open in the right column");
+  assert.equal(side.getAttribute("data-reading"), "true");
+
+  // A card in the list whose replies nothing has brought: the layout change answers
+  // with the opening, so the read waits for the thread's own read to draw it.
+  const list = await archivedThreadPage("reverse", "threads", ["204"], { unheld: true });
+  const cards = [...list.el("side-cards").children].filter((row) => row.hasAttribute("data-card"));
+  await cards[1].descendants().find((node) => node.hasClass("side-card")).click();
+  await list.settle();
+  list.deviceSpeech.utterances.at(-1).end(); await list.settle();
+  assert.deepEqual(deviceWords(list), ["Second thread root.", "First unread reply."],
+    "the list's opening wasn't waited for, so its unheld reply went unread");
+
+  // The cloud voice, held: Back into the thread cues its reply without starting audio.
+  const cloud = await archivedThreadPage("reverse", "main", ["203", "204"], { cloud: true });
+  await rowWithId(cloud, "205").dispatch("click", {}); await cloud.settle();
+  await cloud.el("read-aloud").click(); await cloud.settle();
+  assert.equal(cloud.audio.state, "suspended");
+  await cloud.el("read-prev").click(); await cloud.settle();
+  assert.equal(rowWithId(cloud, "208").getAttribute("data-reading"), "true",
+    "a held cloud Back didn't land on the thread's first unread reply");
+  assert.equal(cloud.audio.state, "suspended", "Back into a thread started cloud audio while paused");
+  assert.equal(cloud.el("read-aloud-label").text(), "Resume");
+  await cloud.el("read-aloud").click(); await cloud.settle();
+  assert.equal(cloud.audio.state, "running");
+
+  // A thread whose only unread replies are the owner's own isn't opened at all:
+  // they go read (`#3327`), and then nothing really is unread above.
+  const ownOnly = await archivedThreadPage("reverse", "main", ["203", "204"], { ownerReplies: true });
+  await rowWithId(ownOnly, "205").dispatch("click", {}); await ownOnly.settle();
+  ownOnly.deviceSpeech.utterances.at(-1).end(); await ownOnly.settle();
+  assert.deepEqual(deviceWords(ownOnly), ["Later plain unread."]);
+  assert.ok(rowWithId(ownOnly, "205"), "the sweep opened a thread holding only the owner's own words");
+  assert.ok(ownOnly.dismissCalls.some((call) => call.messages.includes("208") && call.messages.includes("209")),
+    "the owner's own unread replies weren't marked read");
+
+  // Under Fold read, the everyday shape: the archived root stands for its chip, and
+  // the thread it opens unfolds at the reply the voice reads.
+  const folded = await archivedThreadPage("reverse", "main", ["203", "204"], { readMode: "Fold read" });
+  await rowWithId(folded, "205").dispatch("click", {}); await folded.settle();
+  folded.deviceSpeech.utterances.at(-1).end(); await folded.settle();
+  assert.deepEqual(deviceWords(folded), ["Later plain unread.", "First unread reply."],
+    "Fold read lost the archived root's thread");
+  assert.equal(rowWithId(folded, "208").getAttribute("data-reading"), "true");
 });

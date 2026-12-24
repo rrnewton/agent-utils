@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-23T23:57:29+00:00
-updated_at: 2026-12-23T23:57:29+00:00
+updated_at: 2026-12-24T03:41:38+00:00
 ---
 
 # Description
@@ -37,16 +37,21 @@ Two paths read archived messages, and the fix names both. Back walked
 `#2623`'s finished trail, which is archived by construction and stays
 standing through a banner switch; in reverse it now asks the sweep
 for the nearest unread row above instead, and with nothing above it
-stays rather than falling through to the trail. Forward and manual
-reads keep `#2623` exactly. The sweep itself could also carry
-archived messages beside unread ones — a grouped row read whole, or
-an archived root whose thread holds unread replies — so an autoplay
-row is readable only for its unread messages, and only those play.
+stays rather than falling through to the trail. The mode decides what
+Back means however the read was started — a message tapped by hand
+counts too — so with autoplay off or forward, `#2623` stands exactly.
+The sweep itself could also carry archived messages beside unread
+ones, in a grouped row read whole, so only a row's unread messages
+play, and the row keeps its landing and its light at the unread part.
+A pause travels through all of it, as `#434` has it for a jump.
 
-A card whose root is archived therefore isn't swept at all, since its
-unread replies aren't loaded as messages to speak. That keeps the
-promise the owner asked for (never archived) at the cost of leaving
-such a thread for a tap, which is the direction this page fails in.
+An archived Main root or card whose thread holds unread replies stays
+in the sweep, because a later agent follow-up under an archived root
+is an ordinary thread shape and calling that sweep done would be
+false. Reaching one opens the thread at its first unread reply, as
+the unread chip does, fetching replies no view has brought yet, and
+the voice reads on from there. The banner counts such a thread too,
+and a root heard out itself offers its thread next.
 
 # Acceptance Criteria
 
@@ -55,5 +60,13 @@ such a thread for a tap, which is the direction this page fails in.
 - K Back presses at the top land K unread messages back, each at its
   top, marking nothing read; nothing unread above stays put.
 - Forward goes chunk by chunk and marks read only past the end, and
-  the `#2623` trail tests still pass outside reverse.
+  the `#2623` trail tests still pass with autoplay off or forward.
+- An archived Main root or card with unread replies opens its thread
+  at the first unread reply and reads from there, by Back, by a natural
+  finish and by the banner, which counts it; nothing says the sweep is
+  done while a reply stands unread.
+- A paused reverse Back cues the previous unread held on both voices,
+  a mixed grouped row lands on screen and lights its unread part, Back
+  marks the owner's own unread read as it skips them, and Back isn't
+  dead where no pane holds the current read.
 - Cold review, then focused farm and stills. No gate or deploy.

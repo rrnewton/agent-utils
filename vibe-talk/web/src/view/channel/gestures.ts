@@ -27,6 +27,8 @@ export interface Tapped {
 /** The reading on now, as far as a tap reads it. */
 export interface PlayingReading {
   readonly id: string | null;
+  /** `#3416`: the messages the read stands for, which may begin inside a grouped row. */
+  readonly parts?: readonly string[];
   readonly segments?: readonly { readonly part?: unknown; readonly block?: unknown }[] | null;
   readonly segment?: number;
 }
@@ -137,10 +139,14 @@ export function createRowGestures(deps: RowGesturesDependencies): RowGestures {
       const playing = deps.nowPlaying();
       // `#376 read-aloud-blocks`. A tap on ANOTHER block of the message being read moves the read
       // there. A tap on the block being read stops it, as a tap on the row always has.
-      if (tapped && tapped.block !== null && playing !== null && playing.segments &&
-          playing.id === li.getAttribute("data-id")) {
+      // `#3416`: the tapped message names the read's part — a read of a grouped row's unread
+      // half counts from there, and the row counts from its archived head.
+      const tappedId = tapped ? deps.idsOf(li)[tapped.part] : undefined;
+      const readPart = playing !== null && tappedId !== undefined
+        ? (playing.parts ?? (playing.id ? [playing.id] : [])).indexOf(tappedId) : -1;
+      if (tapped && tapped.block !== null && playing !== null && playing.segments && readPart >= 0) {
         const index = playing.segments.findIndex((segment) =>
-          segment.part === tapped.part && segment.block === tapped.block);
+          segment.part === readPart && segment.block === tapped.block);
         if (index >= 0 && index !== playing.segment) {
           deps.jumpReading(index);
           return;

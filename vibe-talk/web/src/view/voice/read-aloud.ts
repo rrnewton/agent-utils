@@ -45,7 +45,7 @@ interface Point { x: number; y: number }
  * maps back (`documentModelBlockForListed`). For a message read there is no
  * model and `block` stays the prepared list's own index.
  */
-interface ReadFrom { part: number; block: number | null; piece?: number; offset?: number; recovery?: number; hold?: boolean; chunk?: number; reason?: ReadReason; heardMs?: number; skipHeard?: boolean }
+interface ReadFrom { part: number; block: number | null; piece?: number; offset?: number; recovery?: number; hold?: boolean; chunk?: number; reason?: ReadReason; heardMs?: number; skipHeard?: boolean; /** `#3416`: a fresh autoplay advance cued held, so it still lands as an advance. */ advance?: boolean }
 
 /**
  * `#1838 vibe-talk-reader-continues-into-thread`. A read captured before a view switch, so the
@@ -206,7 +206,7 @@ export interface ReadAloudDependencies<Column = unknown> {
    * `#886 voice-page-autoplay`. A read of `parts` heard to its end, before its messages are archived (which can
    * redraw the list without them): what reads next, or null.
    */
-  nextAfterRead?(parts: string[]): ((archived: Promise<unknown>) => boolean) | null;
+  nextAfterRead?(parts: string[]): ((archived: Promise<unknown>) => boolean | Promise<boolean>) | null;
   /**
    * `#3220 vibe-talk-reverse-autoplay`. A fresh read is starting (not a jump, a retry or a carry),
    * so autoplay takes down any turn still on offer from the sweep before it.
@@ -233,8 +233,8 @@ export interface ReadAloudDependencies<Column = unknown> {
   takePreviousRead?(): { parts: readonly string[]; at: { part: number; block: number | null; chunk: number | null; heardMs?: number } } | null;
   rememberForwardRead?(parts: string[], at: { part: number; block: number | null; chunk: number | null; heardMs?: number }): void;
   takeForwardRead?(): { parts: readonly string[]; at: { part: number; block: number | null; chunk: number | null; heardMs?: number } } | null;
-  /** #3416 reverse-autoplay-unread: in reverse, Back at the top reads the previous unread; false keeps the trail. */
-  previousUnreadRead?(parts: string[]): boolean;
+  /** #3416 reverse-autoplay-unread: in reverse, Back at the top reads the previous unread, held where this read is; false keeps the trail. */
+  previousUnreadRead?(parts: string[], hold?: boolean): boolean;
   /**
    * `#2623`. Make the message `parts` stands for reachable and landed on (its folded run opened, the
    * row placed and held through the one target landing): true where a row was landed on. Reading it
@@ -747,7 +747,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    */
   function jumpToReadingTall(row: HTMLElement): boolean {
     const playing = nowPlaying;
-    if (!playing || row.getAttribute("data-id") !== playing.id) return false;
+    if (!playing || !rowHoldsRead(row, playing.id)) return false;
     let area: HTMLElement | null = null;
     try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
     if (!area || area.clientHeight <= 0) return false;
@@ -757,11 +757,62 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     return followReading(litSentenceRange ?? currentReadingBlock(row) ?? row, 0, true, true);
   }
 
-  /** Every message row drawn for the read whose first message is `id`, in every list. A card is none. */
+  /**
+   * `#3416`: whether message row `row` stands for message `id`, at any place in the row.
+   * Autoplay reads only a mixed grouped row's unread parts, so a read can begin at a later
+   * part while the row's `data-id` still names the archived first one; keying the landing,
+   * the light or the follow on `data-id` alone left every row dark. A card is none.
+   */
+  function rowHoldsRead(row: Element, id: string): boolean {
+    return !row.hasAttribute("data-card") &&
+      (row.getAttribute("data-id") === String(id) || idsOf(row).includes(String(id)));
+  }
+
+  /** Every message row drawn for message `id`, wherever in its row it stands, in every list. */
   function readingRowsOf(id: string) {
-    const wanted = String(id);
-    return READABLE_LISTS.flatMap(listRows)
-      .filter((row) => row.getAttribute("data-id") === wanted && !row.hasAttribute("data-card"));
+    return READABLE_LISTS.flatMap(listRows).filter((row) => rowHoldsRead(row, id));
+  }
+
+  /**
+   * `#3416`: the drawn box of message `id` inside `row` where it isn't the row's first
+   * message, else null. An advance into a mixed grouped row lands on that box, since the
+   * row's own top is the archived half the voice isn't reading.
+   */
+  function laterPartBox(row: Element, id: string): HTMLElement | null {
+    const at = idsOf(row).indexOf(String(id));
+    if (at <= 0) return null;
+    const body = childByClass(row, "body");
+    return body && body.children ? (body.children[at] as HTMLElement | undefined) ?? null : null;
+  }
+
+  /**
+   * A fresh read of message `id` brought to where it starts (`#1588`, `#2721`): an autoplay
+   * advance, and a row taller than the port, top-aligned through the one target landing —
+   * on the part being read where a grouped row begins before it (`#3416`) — and any other
+   * fresh start followed as it always was. Both voices land here, so a device advance or a
+   * held one goes to what the voice will say exactly as a cloud advance does.
+   */
+  function landReadStart(id: string, advance: boolean): void {
+    const row = readingRowsOf(id)[0] as HTMLElement | undefined;
+    if (!row) return;
+    let area: HTMLElement | null = null;
+    try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
+    const rect = row.getBoundingClientRect();
+    const tallerThanPort = area !== null && area.clientHeight > 0 && rect.bottom - rect.top > area.clientHeight;
+    let landed = false;
+    if (deps.landOnTarget && deps.floatingClearance && deps.drawnTop && deps.nudge) {
+      if (area && (advance || tallerThanPort)) {
+        const place = (placed: HTMLElement): void => {
+          const head = deps.floatingClearance!(area!) + REPLY_LANDING_GAP_PX;
+          const part = laterPartBox(placed, id);
+          deps.nudge!(area!, topAlignDelta(part ? part.getBoundingClientRect().top : deps.drawnTop!(placed), head));
+        };
+        landed = deps.landOnTarget(row, id, place);
+      }
+    }
+    // `reader-huge-msg-scroll`: where the landing is not wired or refuses, a huge row
+    // still starts at its top by the tall rule, never centred.
+    if (!landed) followReading(laterPartBox(row, id) ?? row, 0, tallerThanPort);
   }
 
   /**
@@ -783,13 +834,17 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * copy of the card copies it (`#296 copy-highlighted-message`): the server speaks messages, and a
    * summary is not one. The card is marked as its rows are (`markReadingCard`).
    */
-  function readCardAloud(row: Element, advance = false) {
+  function readCardAloud(row: Element, advance = false, hold = false) {
     const root = cardRootOf(row);
     if (!root) {
       deps.setStatus("This thread's first message is not loaded yet; open the thread to read it.");
-      return;
+      return false;
     }
-    deps.guardQuietly(() => readAloud([String(root.id)], null, advance ? "autoplay" : undefined))();
+    // `#3416`: a held Back cues the card's root held too, landing as the advance it is.
+    deps.guardQuietly(() => readAloud([String(root.id)],
+      hold ? { part: 0, block: null, hold: true, advance } : null,
+      advance ? "autoplay" : undefined))();
+    return true;
   }
 
   /** Card `row` says whether its first message is being read, or asked for. Written only where it changes. */
@@ -1028,6 +1083,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       nowPlaying!.stale = false;
       speakPart(nowPlaying!.chunk || 0);
     };
+    // `#3416`: an advance lands on what it will say on this voice too, held or playing;
+    // the rows are drawn first, since a held read speaks no utterance to draw them by.
+    if (docPayload === null && pendingAdvance) {
+      deps.eachColumn(deps.renderChannelRows);
+      landReadStart(id, true);
+    }
     // An engine a stopped held read left paused must not swallow this one (see `audio.pause`).
     if (engine.paused === true && typeof engine.resume === "function") engine.resume();
     if ((docPayload !== null && doc!.from !== null && doc!.from.hold === true) ||
@@ -2457,7 +2518,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   const READING_BLOCK_ATTRIBUTE = "data-reading-block";
 
   /**
-   * The drawn blocks of message `part` of `row`, one per block the server prepared it as, when they
+   * The drawn blocks of message `part` of `row` (`part` counts the row's messages), one per block the server prepared it as, when they
    * are the blocks it was prepared in; null when it was not prepared in blocks or the two disagree.
    *
    * `#486 read-aloud-pieces`. A prepared block is a PIECE of a drawn one (`element`, `piece` of
@@ -2471,12 +2532,15 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const id = idsOf(row)[part]!;
     // The read in progress keeps the blocks it was prepared in; any other row asks what is prepared.
     // `#2058`: a jump in flight keeps them too, though its re-prepare may have forgotten the entry.
-    const playing = nowPlaying !== null && nowPlaying!.blocks! && nowPlaying!.id === row.getAttribute("data-id");
+    // `#3416`: found by the message, never by place — a read of a grouped row's unread parts
+    // counts its parts from the first unread one, and the row counts from its archived head.
+    const kept = (parts: readonly string[] | undefined, blocks: Playing["blocks"]) => {
+      const at = id && parts ? parts.indexOf(String(id)) : -1;
+      return at >= 0 && blocks ? blocks[at] : null;
+    };
     const entry = id ? preparedSpeech.get(String(id)) : null;
-    const listed = playing ? nowPlaying!.blocks![part]!
-      : jumpPaint !== null && jumpPaint.id === row.getAttribute("data-id") && jumpPaint.blocks
-        ? jumpPaint.blocks[part]!
-        : entry && entry.blocks;
+    const listed = kept(nowPlaying?.parts, nowPlaying?.blocks) ||
+      kept(jumpPaint?.parts, jumpPaint?.blocks) || (entry && entry.blocks);
     if (!box || !listed) return null;
     const drawn = readingBlocks(box);
     const elementOf = (block: PreparedBlock, index: number) => (Number.isInteger(block.element) ? block.element as number : index);
@@ -2500,6 +2564,17 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   /**
+   * `#3416`: the drawn blocks of part `part` of a read of `parts`, in `row`. The read's part
+   * becomes the row's by the message it names, so a read beginning at a grouped row's unread
+   * half lights that half, and a tap's row part (`preparedBlocksOf`) keeps its own meaning.
+   */
+  function preparedBlocksOfRead(row: Element, parts: readonly string[], part: number) {
+    const id = parts[part];
+    const at = id ? idsOf(row).indexOf(String(id)) : -1;
+    return at < 0 ? null : preparedBlocksOf(row, at);
+  }
+
+  /**
    * `reader-huge-msg-scroll`. The drawn block the read in progress is on in `row`,
    * where it has one: what a taller-than-port row is followed by where no sentence
    * is lit (no highlight API, or the light between blocks), so a block boundary
@@ -2507,10 +2582,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    */
   function currentReadingBlock(row: Element): HTMLElement | null {
     const playing = nowPlaying;
-    if (playing === null || !playing.segments || playing.id !== row.getAttribute("data-id")) return null;
+    if (playing === null || !playing.segments || !rowHoldsRead(row, playing.id)) return null;
     const segment = playing.segments![playing.segment!]!;
     if (!segment || segment.block === null) return null;
-    const drawn = preparedBlocksOf(row, segment.part);
+    const drawn = preparedBlocksOfRead(row, playing.parts, segment.part);
     const block = drawn ? drawn[segment.block!]! : null;
     return block ? block.element as HTMLElement : null;
   }
@@ -2531,11 +2606,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     }
     // `#2058`: a jump in flight paints its target block from the paint, not the voice.
     const playing = nowPlaying ?? (jumpPaint === null ? null
-      : { id: jumpPaint.id, segments: jumpPaint.segments, segment: jumpPaint.segment });
-    if (playing === null || !playing.segments || playing.id !== row.getAttribute("data-id")) return;
+      : { id: jumpPaint.id, parts: jumpPaint.parts, segments: jumpPaint.segments, segment: jumpPaint.segment });
+    if (playing === null || !playing.segments || !rowHoldsRead(row, playing.id)) return;
     const segment = playing.segments![playing.segment!]!;
     if (!segment || segment.block === null) return;
-    const drawn = preparedBlocksOf(row, segment.part);
+    const drawn = preparedBlocksOfRead(row, playing.parts, segment.part);
     const block = drawn ? drawn[segment.block!]! : null;
     if (!block) return;
     block.element.setAttribute(READING_BLOCK_ATTRIBUTE, "current");
@@ -2944,16 +3019,16 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
 
   /** Light the sentence being said in the block being read, and look again shortly. */
   /**
-   * The rows drawn for read `id`'s `segment`, the rows the reader can see first, each with the sentences
+   * The rows drawn for a read of `parts`' `segment`, the rows the reader can see first, each with the sentences
    * it cuts the segment's block into. `#540 read-aloud-desktop`: in every row drawn for the read (the
    * thread list's, the right column's), not only the left column's list; a row drawn from part of the
    * message (a split card's rest) may cut it into other sentences. Shared by `showReadingSentence` and
    * `relightHeldSentence` (`#2534`), so a held light is found again exactly as it was lit.
    */
-  function litRowsFor(id: string, segment: SpeechSegment) {
-    return readingRowsOf(id)
+  function litRowsFor(parts: readonly string[], segment: SpeechSegment) {
+    return readingRowsOf(parts[segment.part] ?? parts[0] ?? "")
       .sort((one, other) => Number(rowSeen(other)) - Number(rowSeen(one))).map((row) => {
-      const drawn = preparedBlocksOf(row, segment.part);
+      const drawn = preparedBlocksOfRead(row, parts, segment.part);
       const block = drawn ? drawn[segment.block!]! : null;
       // `#486 read-aloud-pieces`. A piece of the block lights its own sentences, or itself whole when it
       // is one; where the page cuts the block otherwise, every sentence of the block. `#847
@@ -2999,7 +3074,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (range && !range.collapsed && range.startContainer.isConnected && range.endContainer.isConnected) return;
     const segment = playing.segments ? playing.segments[playing.segment || 0] : null;
     if (!segment || segment.block === null) return;
-    const rows = litRowsFor(playing.id, segment);
+    const rows = litRowsFor(playing.parts, segment);
     const ranges: Range[] = [];
     for (const one of rows) {
       for (const sentence of one!.sentences) {
@@ -3038,7 +3113,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // not only the left column's list: the same sentence of the same block in each.
     // The rows the reader can see first: the sentence is timed from the first, and a row drawn from
     // part of the message (a split card's rest) may cut it into other sentences.
-    const lit = segment && segment.block !== null ? litRowsFor(playing.id, segment) : [];
+    const lit = segment && segment.block !== null ? litRowsFor(playing.parts, segment) : [];
     const timeline = player && typeof player.timeline === "function" ? player.timeline() : null;
     const piece = lit.length > 0 ? lit[0]!.piece : null;
     const row = lit.length > 0 && lit[0]!.row;
@@ -3133,7 +3208,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (!row) return null;
     const spoken = playing.utterance && typeof playing.utterance.text === "string" ? wordsOf(playing.utterance.text) : "";
     if (spoken !== "") return holding(spoken, childByClass(row, "body"));
-    const drawn = segment && segment.block !== null ? preparedBlocksOf(row, segment.part) : null;
+    const drawn = segment && segment.block !== null ? preparedBlocksOfRead(row, playing.parts, segment.part) : null;
     const block = drawn && segment ? drawn[segment.block!] : null;
     if (block) {
       // `#847 read-aloud-table-rows`. A table's piece is its row, its cells with their headers as said.
@@ -3457,7 +3532,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     for (const row of READABLE_LISTS.flatMap(listRows)) {
       // `#2058`: the painted jump target is the reading row while its voice is in flight.
       const readingId = nowPlaying !== null ? nowPlaying!.id : jumpPaint === null ? null : jumpPaint.id;
-      const reading = readingId !== null && row.getAttribute("data-id") === readingId;
+      const reading = readingId !== null && rowHoldsRead(row, readingId);
       if (!reading && row.getAttribute("data-reading-marked") === null) continue;
       // `#1587`: a new message or block brings its row into the band; the sentence
       // light refines from there. With no sentence light this is the only follow.
@@ -3922,7 +3997,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (!whereItStood && playing !== null && last && last.block !== null && playing.blocks) {
       const listed = playing.blocks[last.part]?.[last.block];
       const chars = Number(listed && listed.chars) || 0;
-      const lit = litRowsFor(playing.id, last);
+      const lit = litRowsFor(playing.parts, last);
       const sentences = lit.length > 0 ? lit[0]!.sentences : [];
       const total = sentences.reduce((sum, one) => sum + one.length, 0);
       if (chars > 0 && total > 0 && sentences.length > 1) {
@@ -3993,23 +4068,29 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * `#886 voice-page-autoplay`. After a read heard to its end and its archive (`archived`): autoplay's next read,
    * or, where none started, the media keys and the audio output given back as an ordinary stop gives them.
    */
-  function goOnAfterRead(next: ((archived: Promise<unknown>) => boolean) | null, archived: Promise<unknown>, finishedParts?: readonly string[]) {
+  function goOnAfterRead(next: ((archived: Promise<unknown>) => boolean | Promise<boolean>) | null, archived: Promise<unknown>, finishedParts?: readonly string[]) {
     if (next === null) return;
     readJumping = true;
-    let started = false;
+    let outcome: boolean | Promise<boolean> = false;
     try {
-      started = next(archived);
+      outcome = next(archived);
     } finally {
       readJumping = false;
     }
-    // `#2623` (liaison 1497): the message just finished stays in place and visible under the
-    // shared hold until the reader moves on; only an advance that started earns it.
-    if (started && finishedParts && deps.holdFinishedRead) deps.holdFinishedRead(finishedParts);
-    // Nothing started (none left below, or the row gone): a read starts by marking itself pending, at once.
-    if (nowPlaying === null && pendingRead === null) {
-      releaseMediaSession();
-      quietReadAloudContext();
-    }
+    const settle = (started: boolean): void => {
+      // `#2623` (liaison 1497): the message just finished stays in place and visible under the
+      // shared hold until the reader moves on; only an advance that started earns it.
+      if (started && finishedParts && deps.holdFinishedRead) deps.holdFinishedRead(finishedParts);
+      // Nothing started (none left below, or the row gone): a read starts by marking itself pending, at once.
+      if (nowPlaying === null && pendingRead === null) {
+        releaseMediaSession();
+        quietReadAloudContext();
+      }
+    };
+    // `#3416`: a thread opening first keeps the media keys and the audio output through
+    // the opening, and settles by whether a read started in it.
+    if (outcome instanceof Promise) void outcome.then(settle, () => settle(false));
+    else settle(outcome);
   }
   /**
    * `#442 read-strip-order`. True from a jump until the block jumped to plays or fails: the bar keeps
@@ -4116,10 +4197,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
 
   function goBackToPrevious(): boolean {
     // #3416 reverse-autoplay-unread: reverse Back exits the top to the previous unread, never the archived trail.
-    // It marks nothing read, because only the first paragraph was heard; K presses land K
-    // unread messages back, each at its top. Forward and manual reads keep `#2623` below.
+    // It marks nothing the reader heard read, because only the first paragraph was heard; K
+    // presses land K unread messages back, each at its top, however the read was started.
+    // A pause travels with it (`#434`): the arrow isn't a Play nobody pressed, on either voice.
+    // With autoplay off or forward, `#2623` below stands exactly.
     const here = effectivePlaying();
-    if (here !== null && here.kind !== "document" && deps.previousUnreadRead?.(here.parts)) return true;
+    if (here !== null && here.kind !== "document" && deps.previousUnreadRead?.(here.parts, readingPaused())) return true;
     if (!deps.takePreviousRead || !deps.landOnPreviousRead) return false;
     const entry = deps.takePreviousRead();
     if (entry === null || entry.parts.length === 0) return false;
@@ -5073,7 +5156,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // scrolled between pressing Read and this start keeps where they scrolled: following is paused
     // for this read, so the redraw (the row being read opening up, out of their view) is held on
     // the reader's place (`readFollowing` is false) instead of left for a follow that will not come.
-    const freshStart = !isDocument && first === 0 && recovery === 0 && !hold;
+    // `#3416`: an advance cued held is still a fresh start, so it lands where it will say.
+    const freshStart = !isDocument && first === 0 && recovery === 0 && (!hold || pendingAdvance);
     const readerScrolledAtStart = startScroll.close(id);
     if (freshStart && readerScrolledAtStart) followPause.pause(id);
     // A document read lights no channel row: there is none of it to redraw.
@@ -5098,38 +5182,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // scroll while playing pauses it (`#1587`), back when the light is in the band again, at the
     // next read, or with the jump-to-reading chip.
     if (freshStart && !readerScrolledAtStart) {
-      const row = readingRowsOf(id)[0] as HTMLElement | undefined;
-      if (row) {
-        // `#2721 vibe-talk-autoplay-advance-top-aligned` (liaison spec, owner thread
-        // 448): EVERY autoplay advance lands TOP-ALIGNED through the one shared
-        // target landing (`#2617`) — message top at the head of the visible area,
-        // below the header and any banner, never centred, short messages included.
-        // `#3220`: a reverse advance is no different, since the message itself
-        // reads forwards whichever way the sweep reached it.
-        // A manual fresh start keeps today's behaviour: centred for a row that
-        // fits (`#837`/`#1588`), and the same top-aligned landing for a row taller
-        // than the port, whose centred start put its first sentence off screen.
-        // The sentence follow refines from either landing.
-        const advanceStart = pendingAdvance;
-        pendingAdvance = false;
-        let landed = false;
-        let area: HTMLElement | null = null;
-        try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
-        const rect = row.getBoundingClientRect();
-        const tallerThanPort = area !== null && area.clientHeight > 0 && rect.bottom - rect.top > area.clientHeight;
-        if (deps.landOnTarget && deps.floatingClearance && deps.drawnTop && deps.nudge) {
-          if (area && (advanceStart || tallerThanPort)) {
-            const place = (placed: HTMLElement): void => {
-              const head = deps.floatingClearance!(area!) + REPLY_LANDING_GAP_PX;
-              deps.nudge!(area!, topAlignDelta(deps.drawnTop!(placed), head));
-            };
-            landed = deps.landOnTarget(row, id, place);
-          }
-        }
-        // `reader-huge-msg-scroll`: where the landing is not wired or refuses, a
-        // huge row still starts at its top by the tall rule, never centred.
-        if (!landed) followReading(row, 0, tallerThanPort);
-      }
+      // `#2721 vibe-talk-autoplay-advance-top-aligned`: EVERY advance lands top-aligned
+      // through the one target landing (`landReadStart`), reverse included (`#3220`); a
+      // manual fresh start keeps its centred or tall-row behaviour there too.
+      const advanceStart = pendingAdvance;
+      pendingAdvance = false;
+      landReadStart(id, advanceStart);
     }
     const begun = startPlayer(first);
     // A jump made while held cues this block up held (`#434 read-aloud-pause`): the hold lands in
@@ -5159,8 +5217,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   async function readAloud(ids: string[], from: ReadFrom | null = null, askedReason?: ReadReason) {
     const tapBegan = speechTimingNow();
     const parts = ids.map(String);
-    // THE ROW'S IDENTITY is its first message, everywhere: the highlight, the pending mark and the
-    // ticket all key on it, so that "which row is speaking" is one question with one answer.
+    // The read's identity is its first message, and `#3416` a row answers for it wherever
+    // in the row it stands (`rowHoldsRead`): autoplay may begin at a grouped row's unread
+    // half, whose row still names the archived first message in `data-id`.
     const id = parts[0]!;
     // A SECOND TAP IS AN ABORT, whether or not the audio has started. Pending counts: the wait is
     // where a mis-tap is noticed — the message is long, the reader realises they did not want it,
@@ -5168,7 +5227,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // made that start a SECOND read instead of cancelling the first.
     //
     // `#376 read-aloud-blocks`. Not a JUMP: `from` moves a read to another of its blocks.
-    const already = from === null && ((nowPlaying !== null && nowPlaying!.id === id) || pendingRead === id);
+    // `#3416`: a tap on the whole grouped row is a tap on the read standing in it, even
+    // where the read began at a later part, so it stops rather than starting the rest.
+    const already = from === null && ((nowPlaying !== null && nowPlaying!.parts.some((part) => parts.includes(part))) ||
+      (pendingRead !== null && parts.includes(pendingRead)));
     // `#2056`: a new read taking the floor from one in flight is a supersede;
     // stopping the read already playing is the reader's own stop.
     noteReadStop(already || (nowPlaying === null && pendingRead === null) ? "user_stop" : "superseded");
@@ -5181,12 +5243,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (!channel) {
       return;
     }
+    // `#3416`: an advance cued held carries a `from` for its hold and is fresh all the same.
+    const fresh = from === null || from.advance === true;
     // `#2527`: from the press on, a scroll of the reader's own cancels this read's start-follow.
-    if (from === null) watchStartScroll(id);
+    if (fresh) watchStartScroll(id);
     // `#3220`: this read is the reader's (or the banner's) next move, so no earlier offer stands.
-    if (from === null) deps.freshReadStarted?.();
-    // `#2721`: only an autoplay advance (`autoplay` reason, from===null) lands top-aligned.
-    pendingAdvance = askedReason === "autoplay" && from === null;
+    if (fresh) deps.freshReadStarted?.();
+    // `#2721`: only an autoplay advance lands top-aligned.
+    pendingAdvance = askedReason === "autoplay" && fresh;
     const ticket = readingTicket;
     // BEFORE the await, and this is the point: everything below is remote, and the reader is owed an
     // answer now rather than when ElevenLabs is finished.

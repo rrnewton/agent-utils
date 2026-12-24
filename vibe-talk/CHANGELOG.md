@@ -18,9 +18,13 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.19.5 — 2026-12-23
+
+Autoplay opens a thread whose root is archived and reads from its first unread reply, in Main and on a card alike, so a sweep never says nothing is unread while a reply stands waiting and the banner counts the thread. Back made while the read is paused cues the previous unread held on both voices, a grouped row that's half archived still lands on screen and lights its unread half, and Back marks your own unread messages read as it skips them. (#3416 reverse-autoplay-unread)
+
 ## 0.19.4 — 2026-12-23
 
-Backwards autoplay doesn't read archived messages any more. Back at the top of a message exits to the previous unread one and starts it at its top, so K presses land K unread messages back, and it marks nothing read, because only the first paragraph was heard. Forward still goes chunk by chunk and marks a message read past its end, a banner switch skips archived messages standing between unread ones, and manual Back still rejoins what was heard before. (#3416 reverse-autoplay-unread)
+Backwards autoplay doesn't read archived messages any more. Back at the top of a message exits to the previous unread one and starts it at its top, so K presses land K unread messages back, and it marks nothing you heard read, because only the first paragraph was heard. Forward still goes chunk by chunk and marks a message read past its end, and a banner switch skips archived messages standing between unread ones. The mode decides what Back means however the read was started, so with autoplay off or forward it still rejoins what was heard before. (#3416 reverse-autoplay-unread)
 
 ## 0.19.3 — 2026-12-23
 

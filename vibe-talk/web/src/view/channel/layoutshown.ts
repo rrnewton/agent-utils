@@ -42,7 +42,7 @@ export interface LayoutShown<Wanted, ListPlace, CardsPlace, LeftPlace> {
    */
   restoring(): boolean;
   /** Run `fn` as the page putting a view back (`restoring`), and stop however it returns. */
-  whileRestoring(fn: () => void): void;
+  whileRestoring<T>(fn: () => T): T;
   /**
    * Where the reader of the left column was as the thread list came up, read by `readerPlace` on Main or
    * All, with a send card at the foot of that column's list still in it, before it is docked; in which of
@@ -143,7 +143,7 @@ export function createLayoutShown<Wanted, ListPlace, CardsPlace, LeftPlace>(): L
     whileRestoring(fn) {
       columnsRestoring = true;
       try {
-        fn();
+        return fn();
       } finally {
         columnsRestoring = false;
       }

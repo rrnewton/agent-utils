@@ -1108,7 +1108,7 @@ function readAloudOwner() {
     takePreviousRead: () => autoplay.takePrevious(),
     rememberForwardRead: (parts, at) => autoplay.rememberForward(parts, at),
     takeForwardRead: () => autoplay.takeForward(),
-    previousUnreadRead: (parts) => autoplay.previousUnread(parts),
+    previousUnreadRead: (parts, hold) => autoplay.previousUnread(parts, hold),
     landOnPreviousRead: (parts) => landOnPreviousRead(parts),
     holdFinishedRead: (parts) => holdFinishedRead(parts),
     get currentView() { return screens.view(); },
@@ -1313,7 +1313,7 @@ const shellNavigation = createPageNavigation({
     const owner = readAloudOwner();
     // Restart from the start where this message is the one already reading:
     // a plain ask would toggle it off (`readAloud`'s second-tap abort).
-    if ((owner.nowPlaying && owner.nowPlaying.id === String(id)) || owner.pendingRead === String(id)) owner.stopReading();
+    if ((owner.nowPlaying && owner.nowPlaying.parts.includes(String(id))) || owner.pendingRead === String(id)) owner.stopReading();
     void guardQuietly(() => owner.readAloud([String(id)]))();
   },
   noteReadJump: ({ id, ms }) => console.info(`[readjump] click-to-reading-start ${Math.round(ms)}ms message=${id}`),
@@ -4541,6 +4541,146 @@ const readerRow = createReaderRow({
 });
 
 /**
+ * `#3416`. One walk over the store for a whole sweep, kept for the task that asks: the
+ * reply tally, and the unread replies the store holds by thread. A thread list asks after
+ * every card, so a tally a card would walk the store as often as there are cards. The read
+ * a sweep settles on clears it, since archiving what finished and marking the owner's own
+ * read both land between the sweep and that read.
+ *
+ * @type {{ channel: string, tally: ReplyTally, unreadReplies: Map<string, any[]> } | null}
+ */
+let autoplayPass = null;
+function autoplayStorePass() {
+  const channel = String(selectedChannelId() || "");
+  if (autoplayPass !== null && autoplayPass.channel === channel) return autoplayPass;
+  const canon = channelStore.current();
+  const unreadReplies = new Map();
+  for (const message of canon.messages) {
+    const id = threadOf(message);
+    if (id === null || message.thread?.is_root === true || !stillToDo(message, canon.dismissed)) continue;
+    const held = unreadReplies.get(id);
+    if (held) held.push(message); else unreadReplies.set(id, [message]);
+  }
+  const pass = { channel, tally: replyTally(), unreadReplies };
+  autoplayPass = pass;
+  void Promise.resolve().then(() => { if (autoplayPass === pass) autoplayPass = null; });
+  return pass;
+}
+
+/**
+ * `#3416 reverse-autoplay-unread`. What one thread still holds for autoplay: the owner's
+ * own unread replies the store holds, and whether anything else is there to read. The
+ * one unread fold (`threadUnread`, `#2632`) says the rest, so replies the page doesn't
+ * hold yet — a server count, or new ones a root reports — keep the thread in the sweep
+ * and its opening fetches them, exactly as a tap on the unread chip does. A thread whose
+ * only unread replies are the owner's own, all of them held, offers nothing to read.
+ *
+ * @param {string} id
+ * @param {any} root
+ * @param {any} summary
+ * @param {ReturnType<typeof autoplayStorePass>} pass
+ */
+function autoplayThreadWork(id, root, summary, pass) {
+  const unread = pass.unreadReplies.get(id) || [];
+  const fold = threadUnread(id, root || null, pass.tally, summary || null);
+  return {
+    id,
+    summary: summary || null,
+    own: unread.filter((message) => ownsMessage(message)).map((message) => String(message.id)),
+    readable: unread.some((message) => !ownsMessage(message)) ||
+      fold.unseen > 0 || fold.unread > unread.length,
+  };
+}
+
+/**
+ * `#3416`. What a row offers autoplay, `leaving` the parts a read just heard where the
+ * row is the one it stands in: its own unread messages that aren't the owner's, the
+ * owner's own unread wherever in it they stand, and the first thread it heads that still
+ * has unread replies. Only a Main root drawn with its unread chip and a card offer a
+ * thread — in All and in a thread the replies are rows of the list already, and the
+ * sweep reaches them where they stand. The store is walked only where such a row asks,
+ * and once for the whole sweep (`autoplayStorePass`).
+ *
+ * @param {HTMLElement} row
+ * @param {readonly string[]} [leaving]
+ */
+function autoplayWork(row, leaving = []) {
+  const card = row.hasAttribute("data-card");
+  const messages = (card ? [cardRootOf(row)].filter(Boolean) : rowMessages(row))
+    .filter((message) => !leaving.includes(String(message.id)));
+  const unread = messages.filter((message) => stillToDo(message));
+  const direct = unread.filter((message) => !ownsMessage(message)).map((message) => String(message.id));
+  const threads = [];
+  if (card || row.hasAttribute("data-unread-replies")) {
+    const pass = autoplayStorePass();
+    if (card) {
+      threads.push(autoplayThreadWork(String(row.getAttribute("data-id") || ""), cardRootOf(row),
+        /** @type {any} */ (row).cardChoice?.summary ?? null, pass));
+    } else {
+      for (const message of rowMessages(row)) {
+        const id = rootThreadOf(message, pass.tally);
+        if (id !== null && !threads.some((thread) => thread.id === id)) {
+          threads.push(autoplayThreadWork(id, message, null, pass));
+        }
+      }
+    }
+  }
+  const thread = threads.find((one) => one.readable) || null;
+  return {
+    direct,
+    thread,
+    own: [...unread.filter((message) => ownsMessage(message)).map((message) => String(message.id)),
+      ...threads.flatMap((one) => one.own)],
+    readable: direct.length > 0 || thread !== null,
+  };
+}
+
+/**
+ * `#3416`. Open a thread autoplay reached by its archived Main root or its card, at its
+ * first unread reply as the unread chip opens it (`openThread`, whose entry lands there
+ * once the thread's read has drawn it, in every layout), and read from that reply. The
+ * read it leaves is stopped first, so the view switch carries nothing into a thread that
+ * doesn't hold it; a channel change, leaving reading mode, or another read starting
+ * while the thread opens each stand the advance down. False where the thread, drawn,
+ * turns out to hold nothing unread that isn't the owner's own — a reported reply can
+ * arrive read — and it says so rather than calling the sweep done.
+ *
+ * @param {{ id: string, summary: any }} thread
+ * @param {boolean} hold
+ */
+async function readAutoplayThread(thread, hold) {
+  const channel = String(selectedChannelId() || "");
+  readAloudOwner().stopReading();
+  const opening = openThread(thread.id, thread.summary);
+  // The switch turned reading mode off with nothing to carry; this advance is the read
+  // going on, so the mode stands unless the reader leaves it while the thread opens.
+  readAloudOwner().readingMode = true;
+  await opening;
+  if (!channel || String(selectedChannelId() || "") !== channel || !readAloudOwner().readingMode ||
+      readAloudOwner().nowPlaying !== null || readAloudOwner().pendingRead !== null) return false;
+  const canon = channelStore.current();
+  const repliesOf = (/** @type {HTMLElement} */ row) => rowMessages(row).filter((message) =>
+    threadOf(message) === thread.id && message.thread?.is_root !== true && stillToDo(message, canon.dismissed));
+  for (const pane of [...new Set([activePane(), ...KEY_PANES].filter(Boolean))]) {
+    const rows = paneRows(pane);
+    const at = rows.findIndex((row) => repliesOf(row).some((message) => !ownsMessage(message)));
+    if (at < 0) continue;
+    // `#3327`: the owner's own unread in the thread as drawn, the ones its opening
+    // brought included, goes read rather than spoken or left standing.
+    const own = [...new Set(rows.flatMap((row) => repliesOf(row)
+      .filter((message) => ownsMessage(message)).map((message) => String(message.id))))];
+    if (own.length > 0) void guardQuietly(() => dismissMessages({ messages: own }))();
+    const ids = repliesOf(rows[at]).filter((message) => !ownsMessage(message))
+      .map((message) => String(message.id));
+    inColumn(pane === sidePane ? columns.side : columns.main, () => guardQuietly(() => readAloudOwner().readAloud(ids,
+      hold ? { part: 0, block: null, hold: true, advance: true } : null, "autoplay"))());
+    return true;
+  }
+  setStatus("That thread has nothing unread.");
+  return false;
+}
+
+/**
  * `#886 voice-page-autoplay`, `#3220 vibe-talk-reverse-autoplay`. A read heard to its end goes on to the nearest
  * unread message its sweep's way, in the view it was read in (the pane the keys moved last first), and a sweep
  * that runs out offers the turn: web/src/view/voice `createAutoplay`, kept on this device.
@@ -4553,22 +4693,29 @@ const autoplay = createAutoplay({
   paneRows: (pane) => paneRows(pane),
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
   rowIsRead: (row) => rowIsRead(row),
-  autoplayRow: (row) => {
-    const messages = row.hasAttribute("data-card")
-      ? [cardRootOf(row)].filter(Boolean) : rowMessages(row);
-    const unread = messages.filter((m) => stillToDo(m));
-    return {
-      own: unread.filter((m) => ownsMessage(m)).map((m) => String(m.id)),
-      // #3416 reverse-autoplay-unread: unread replies don't make an archived root readable.
-      readable: unread.some((m) => !ownsMessage(m)),
-    };
+  autoplayRow: (row, leaving) => {
+    const work = autoplayWork(row, leaving);
+    return { own: work.own, readable: work.readable };
   },
   markOwnRead: (ids) => guardQuietly(() => dismissMessages({ messages: ids }))(),
   paneRowFor: (pane, id, card) => paneRowFor(pane, id, card),
-  read: (row, advance) => (row.hasAttribute("data-card")
-    ? guardQuietly(() => readAloudOwner().readCardAloud(row, advance === true))()
-    : guardQuietly(() => readAloudOwner().readAloud(
-      rowMessages(row).filter((m) => stillToDo(m) && !ownsMessage(m)).map((m) => String(m.id)), null, "autoplay"))()),
+  // `#3416`: only a row's unread messages play, and where it holds none its thread opens
+  // at the first unread reply instead. A hold travels through every one of these paths.
+  read: (row, advance, hold) => {
+    autoplayPass = null;
+    const work = autoplayWork(row);
+    if (work.direct.length === 0 && work.thread !== null) {
+      return guardQuietly(() => readAutoplayThread(work.thread, hold === true))()
+        .then((started) => started === true);
+    }
+    if (work.direct.length === 0) return false;
+    if (row.hasAttribute("data-card")) {
+      return readAloudOwner().readCardAloud(row, advance === true, hold === true);
+    }
+    void guardQuietly(() => readAloudOwner().readAloud(work.direct,
+      hold ? { part: 0, block: null, hold: true, advance: advance === true } : null, "autoplay"))();
+    return true;
+  },
   setStatus: (text) => setStatus(text),
 });
 

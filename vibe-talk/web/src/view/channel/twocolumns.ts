@@ -44,7 +44,7 @@ export interface LayoutShownLike {
   holdListPlace(place: ListPlace | null): void;
   askOneColumn(target: OneColumnView): void;
   takeOneColumn(): OneColumnView | null;
-  whileRestoring(fn: () => void): void;
+  whileRestoring<T>(fn: () => T): T;
   setColumns(on: boolean): void;
   setThreadList(on: boolean): void;
 }
@@ -125,7 +125,7 @@ export interface TwoColumnsDependencies {
   renderSideCards(): void;
   readerPlace(): ReaderPlace;
   keepReaderPlace(place: ReaderPlace): boolean;
-  changeChannelView(view: string, thread?: string | null, summary?: unknown, origin?: string | null, place?: ReaderPlace | null): void;
+  changeChannelView(view: string, thread?: string | null, summary?: unknown, origin?: string | null, place?: ReaderPlace | null): unknown;
   viewOnScreen(): OneColumnView | null;
   rememberView(view: OneColumnView): void;
   settleUiState(): void;
@@ -172,7 +172,7 @@ export interface TwoColumnsDependencies {
   followIfPinned(pinned: boolean, slack: number, view: string): void;
   scrollToNewest(): void;
   pinsView(): { only: boolean };
-  leaveThreadList(next: LayoutName): void;
+  leaveThreadList(next: LayoutName): unknown;
   catchUpHeldView(): boolean;
   readFilterKeeps(): (message: { id: unknown }) => boolean;
   settleAfterRead(messages: readonly { id: unknown }[], options: unknown): void;
@@ -218,24 +218,25 @@ export interface TwoColumns {
   renderColumnToggle(): void;
   sideHasBox(): boolean;
   toggleHasBox(): boolean;
-  renderColumns(): void;
-  moveLayout(now: LayoutName, next: LayoutName, cards?: CardsPlace["place"] | null, left?: LeftColumnPlace | null): void;
+  /** `#3416`: these answer with the opening a layout change started, where one did. */
+  renderColumns(): unknown;
+  moveLayout(now: LayoutName, next: LayoutName, cards?: CardsPlace["place"] | null, left?: LeftColumnPlace | null): unknown;
   leftColumnPlace(): LeftColumnPlace | null;
   keepLeftColumnPlace(left: LeftColumnPlace, back?: LeftColumnPlace | null): void;
   sameLeftPlace(now: LeftColumnPlace, placed: LeftColumnPlace): boolean;
-  setLayout(layout: LayoutName, back?: boolean): void;
+  setLayout(layout: LayoutName, back?: boolean): unknown;
   noteListBefore(): void;
   oneColumnBeforeList(before: ListBefore): OneColumnView;
   columnsFromKeyboard(): boolean;
   toggleColumns(): void;
   chooseView(which: string): void;
-  chooseOneColumn(target: OneColumnView): void;
-  showOneColumnView(target: OneColumnView, record: boolean, place?: ReaderPlace | null): void;
+  chooseOneColumn(target: OneColumnView): unknown;
+  showOneColumnView(target: OneColumnView, record: boolean, place?: ReaderPlace | null): unknown;
   recordViewChoice(): void;
   leftColumnToMain(place?: ReaderPlace | null): void;
   enterColumns(from?: LayoutName, left?: LeftColumnPlace | null): void;
   leaveColumns(next?: LayoutName, left?: LeftColumnPlace | null): (() => void) | null;
-  showOneColumnLeft(place?: ReaderPlace | null): void;
+  showOneColumnLeft(place?: ReaderPlace | null): unknown;
   enterThreadList(from?: LayoutName, left?: LeftColumnPlace | null): void;
   renderSideMode(): void;
   renderSideColumn(): void;
@@ -558,7 +559,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * has a box lays the page out. Off the main screen nothing is decided, so a visit to Settings or
    * Reply comes back to the layout as it was.
    */
-  function renderColumns(): void {
+  function renderColumns(): unknown {
     // From the left column, whichever column asked, as `setLayout` does
     // (`#3359 vibe-talk-mode-popup`). Everything under here reads the left
     // column's selection and changes its view — `moveLayout`, entering and
@@ -594,16 +595,18 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
       }
     }
     // The call's view is one list. Two columns, or the thread list, wait behind it, as they were.
+    let opened: unknown;
     if (deps.view() === "discord") {
       const now = layoutShown.layout();
       const next = want !== null && sideHasBox() ? want : "one";
-      if (next !== now) moveLayout(now, next, cards, left);
+      if (next !== now) opened = moveLayout(now, next, cards, left);
       else if (fitChanged) deps.renderThreadSelect();
     }
     // `#261 two-column-connectors`. The links between the columns, drawn or taken away with them.
     deps.scheduleColumnLinks();
     // `#304 back-gesture-in-app`. The thread list is a level, and two columns are not.
     deps.scheduleBackSync();
+    return opened;
   }
 
   /**
@@ -638,7 +641,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * @param {{newest: boolean, id: string | null, offset: number} | null} [cards]
    * @param {ReturnType<typeof leftColumnPlace>} [left]
    */
-  function moveLayout(now: LayoutName, next: LayoutName, cards: CardsPlace["place"] | null = null, left: LeftColumnPlace | null = null): void {
+  function moveLayout(now: LayoutName, next: LayoutName, cards: CardsPlace["place"] | null = null, left: LeftColumnPlace | null = null): unknown {
     // Spent by this change of layout, whatever it is.
     const held = layoutShown.takeListCards();
     const heldLeft = layoutShown.takeLeftColumn();
@@ -648,7 +651,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     // `#410 inline-reply-editor`. A reply open in a column of the two that go is opened again in the stream
     // once the next layout is drawn under it, where its message is drawn (`leaveColumns`).
     const handOff = now === "two" ? leaveColumns(next, left) : null;
-    if (now === "list") deps.leaveThreadList(next);
+    const opened = now === "list" ? deps.leaveThreadList(next) : undefined;
     if (next === "two") enterColumns(now, left);
     else if (next === "list") enterThreadList(now, left);
     const kept = now !== "one" && next !== "one" ? cards : null;
@@ -681,6 +684,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     // under their hands. Explicit views clear the waiting reply before they get here
     // (`chooseView`), so this never revives one the reader put down.
     else deps.reopenPendingReply({ emptyBoxLetsGo: true });
+    return opened;
   }
 
   /**
@@ -767,14 +771,15 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * @param {"one" | "list" | "two"} layout
    * @param {boolean} [back]
    */
-  function setLayout(layout: LayoutName, back = false): void {
+  function setLayout(layout: LayoutName, back = false): unknown {
     // From the left column, whichever column asked: the layout changes what the left column shows.
     if (deps.columnSide()) return deps.inColumn(deps.mainColumn(), () => setLayout(layout, back));
     deps.noteDeepLinkReaderMove();
     if (layout === "list" && layoutChoice.chosen() !== "list" && !back) noteListBefore();
     layoutChoice.choose(layout);
-    renderColumns();
+    const opened = renderColumns();
     deps.renderThreadSelect();
+    return opened;
   }
 
   /**
@@ -910,14 +915,14 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    *
    * @param {{view: string, thread: string | null, summary: any, origin: string | null}} target
    */
-  function chooseOneColumn(target: OneColumnView): void {
+  function chooseOneColumn(target: OneColumnView): unknown {
     if (deps.columnSide()) return deps.inColumn(deps.mainColumn(), () => chooseOneColumn(target));
     deps.noteDeepLinkReaderMove();
     layoutShown.askOneColumn(target);
-    setLayout("one");
+    const opened = setLayout("one");
     // Already one column: no change of layout showed it.
     const left = layoutShown.takeOneColumn();
-    if (left) showOneColumnView(left, true);
+    return left ? showOneColumnView(left, true) : opened;
   }
 
 
@@ -933,7 +938,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * @param {boolean} record
    * @param {ReturnType<typeof readerPlace> | null} [place]
    */
-  function showOneColumnView(target: OneColumnView, record: boolean, place: ReaderPlace | null = null): void {
+  function showOneColumnView(target: OneColumnView, record: boolean, place: ReaderPlace | null = null): unknown {
     const thread = target.thread === null ? null : String(target.thread);
     const same = target.view === deps.selection().view && thread === (deps.selection().threadId ? String(deps.selection().threadId) : null);
     if (same && !(record && deps.pinsView().only)) {
@@ -944,11 +949,8 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
       return;
     }
     const show = () => deps.changeChannelView(target.view, thread, target.summary, target.origin, place);
-    if (record) {
-      deps.guardQuietly(show)();
-      return;
-    }
-    layoutShown.whileRestoring(deps.guardQuietly(show));
+    if (record) return deps.guardQuietly(show)();
+    return layoutShown.whileRestoring(deps.guardQuietly(show));
   }
 
   /** Keep the view on screen as its channel's choice, in one column, where nothing switched views to do it. */
@@ -1071,14 +1073,11 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    *
    * @param {ReturnType<typeof readerPlace> | null} [place]
    */
-  function showOneColumnLeft(place: ReaderPlace | null = null): void {
+  function showOneColumnLeft(place: ReaderPlace | null = null): unknown {
     const wanted = layoutShown.takeOneColumn();
-    if (wanted) {
-      showOneColumnView(wanted, true, place);
-      return;
-    }
+    if (wanted) return showOneColumnView(wanted, true, place);
     const opening = deps.openingChannelView();
-    showOneColumnView({ view: opening.view, thread: opening.thread, summary: opening.summary, origin: null }, false, place);
+    return showOneColumnView({ view: opening.view, thread: opening.thread, summary: opening.summary, origin: null }, false, place);
   }
 
   /**
