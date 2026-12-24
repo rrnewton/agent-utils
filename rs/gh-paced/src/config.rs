@@ -318,8 +318,11 @@ struct FileConfig {
     max_body_bytes: Option<usize>,
     max_base64_run: Option<usize>,
     display_tz: Option<DisplayTz>,
+    // `JsonValue`, not serde's own `Value`: these keys are buffered through
+    // serde's flatten content, and a private number map or a long decimal in
+    // one of them shouldn't decide whether the file loads by build.
     #[serde(flatten)]
-    unknown: std::collections::BTreeMap<String, serde_json::Value>,
+    unknown: std::collections::BTreeMap<String, crate::identity::JsonValue>,
 }
 
 fn finite_at_least(name: &str, value: f64, min: f64) -> Result<f64, String> {
@@ -854,6 +857,142 @@ mod tests {
         assert!(load(r#"{"paginate_cost": 1000000000000000000000000000000}"#).is_err());
         let (c, _) = load(r#"{"max_wait_secs": 1.5}"#).unwrap();
         assert_eq!(c.max_wait_secs, 1.5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An ulp at a bound and a private number map under a future
+    /// key, in the file that carries both.
+    ///
+    /// Serde's default parser landed some of these spellings an
+    /// ulp from the nearest `f64`, so eight bound candidates
+    /// loaded in one build and refused in the other, and its own
+    /// `Value` refused the whole file over a word in a private
+    /// map this version doesn't even read. This crate declares
+    /// `float_roundtrip` and reads unknown keys as `JsonValue`,
+    /// which makes the nearest `f64` the answer here. Class rates
+    /// stand beside them because a known field doesn't always
+    /// refuse a huge number: the rates clamp, with a warning.
+    #[test]
+    fn a_config_bound_and_a_future_key_answer_the_same_in_either_build() {
+        let dir = std::env::temp_dir().join(format!("gh-paced-bounds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.json");
+        let env = env_of(&[]);
+        let load = |json: &str| {
+            std::fs::write(&path, json).unwrap();
+            Config::load(Some(&path), true, &env)
+        };
+        let key = "$serde_json::private::Number";
+        // Each spelling rounds to the value named, and the bound
+        // judges that value rather than the build.
+        let (c, _) = load(r#"{"halve_below_fraction":1.00000000000000011}"#).unwrap();
+        assert_eq!(c.halve_below_fraction, 1.0);
+        let (c, _) = load(r#"{"cooldown_secs":899.99999999999999}"#).unwrap();
+        assert_eq!(c.cooldown_secs, 900.0);
+        let (c, _) = load(r#"{"read":{"per_minute":0.12345678901234567}}"#).unwrap();
+        assert_eq!(
+            c.read.per_minute.to_bits(),
+            0.12345678901234566_f64.to_bits()
+        );
+        for (json, why) in [
+            (
+                r#"{"halve_below_fraction":0.49999999999999997}"#,
+                "halve_below_fraction must be a finite number in 0.5..=1, got 0.49999999999999994",
+            ),
+            (
+                r#"{"lock_wait_secs":0.09999999999999999}"#,
+                "lock_wait_secs must be a finite number in 0.1..=3600, got 0.09999999999999999",
+            ),
+            (
+                r#"{"block_below_fraction":0.19999999999999998}"#,
+                "block_below_fraction must be a finite number in 0.2..=0.9, got 0.19999999999999998",
+            ),
+            (
+                r#"{"read":{"per_minute":0.009999999999999999}}"#,
+                "read.per_minute must be a finite number >= 0.01, got 0.009999999999999998",
+            ),
+            (
+                r#"{"max_wait_secs":604800.0000000001}"#,
+                "max_wait_secs must be a finite number in 0..=604800, got 604800.0000000001",
+            ),
+        ] {
+            let refused = load(json).unwrap_err();
+            assert!(refused.ends_with(why), "{json}: {refused}");
+        }
+        // A key this version doesn't know keeps its warning
+        // whatever it holds, the private map and a raw-value map
+        // included, since nothing here reads inside it.
+        for json in [
+            format!(r#"{{"future":{{"{key}":"hunter"}}}}"#),
+            format!(r#"{{"future":{{"x":[{{"{key}":"1e999"}},-0]}}}}"#),
+            r#"{"future":{"\u0024serde_json::private::Number":"hunter"}}"#.into(),
+            r#"{"future":{"$serde_json::private::RawValue":"hunter"}}"#.into(),
+            format!(r#"{{"future":{{"{key}":"5000"}}}}"#),
+        ] {
+            let (c, warnings) = load(&json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(c, Config::default(), "{json}");
+            assert_eq!(warnings.len(), 1, "{json}: {warnings:?}");
+            assert!(warnings[0].contains("future"), "{warnings:?}");
+        }
+        // Typed fields stay typed: the private map is a map there,
+        // and `-0` is the integer zero.
+        for json in [
+            format!(r#"{{"max_wait_secs":{{"{key}":"1.5"}}}}"#),
+            format!(r#"{{"paginate_cost":{{"{key}":"5"}}}}"#),
+            format!(r#"{{"read":{{"per_minute":{{"{key}":"1.5"}}}}}}"#),
+        ] {
+            let why = load(&json).unwrap_err();
+            assert!(why.contains("invalid type: map, expected"), "{json}: {why}");
+        }
+        let (c, _) = load(r#"{"paginate_cost":-0,"max_wait_secs":-0.0}"#).unwrap();
+        assert_eq!(c.paginate_cost, 1);
+        assert_eq!(c.max_wait_secs.to_bits(), 0.0_f64.to_bits());
+        let why = load("1.5").unwrap_err();
+        assert!(
+            why.ends_with(
+                "invalid type: floating point `1.5`, expected struct FileConfig at line 1 column 3"
+            ),
+            "{why}"
+        );
+        // Class rates clamp with a warning instead of refusing.
+        // Read, search and write meet GitHub's ceilings, a burst
+        // meets ten minutes of the rate that stands after that,
+        // and git credentials have no documented ceiling at all,
+        // so a huge rate there stands and carries its burst.
+        let huge = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+        let (c, warnings) = load(&format!(
+            r#"{{"read":{{"per_minute":{huge},"burst":{huge}}}}}"#
+        ))
+        .unwrap();
+        assert_eq!((c.read.per_minute, c.read.burst), (900.0, 9000.0));
+        assert_eq!(
+            warnings,
+            [
+                format!(
+                    "config: read per_minute {} exceeds GitHub's documented 900/min; using 900",
+                    f64::MAX
+                ),
+                format!(
+                    "config: read burst {} is more than ten minutes of refill; using 9000",
+                    f64::MAX
+                ),
+            ]
+        );
+        let (c, _) =
+            load(r#"{"search":{"per_minute":1e308},"write":{"per_minute":1e308}}"#).unwrap();
+        assert_eq!((c.search.per_minute, c.write.per_minute), (30.0, 80.0));
+        let (c, warnings) = load(&format!(
+            r#"{{"git_credential":{{"per_minute":{huge},"burst":{huge}}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            (c.git_credential.per_minute, c.git_credential.burst),
+            (f64::MAX, f64::MAX)
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (c, warnings) = load(&format!(r#"{{"git_credential":{{"burst":{huge}}}}}"#)).unwrap();
+        assert_eq!(c.git_credential.burst, 60.0);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

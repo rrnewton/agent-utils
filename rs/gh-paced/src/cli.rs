@@ -126,15 +126,16 @@ in either build beside that. Arbitrary precision handed every float over as a ma
 ordinary {x:1.5} refused in the workspace build and a float among GraphQL variables
 overflowed the stack; the reader takes that map back only when its string is one in-range
 JSON number whole.
-Every JSON entry point judges numbers from their digits, so a config, state file,
-cooldown, rate-limit snapshot or audit line loads or refuses the same way in either build.
-Numbers of at least 1e308 lose their distinction there, which no legitimate value in those
-files needs, a known field still refuses them for standing outside its own range, and
-ordinary floats can still move by an ulp, which no comparison in those files rests on.
-Output order doesn't depend on the workspace either: status prints its classes in paced
-order - read, search, write, git_credential, the order production already printed - and
-every JSON document prints one key order, with the text and JSON outputs matching byte for
-byte between the builds. A
+Every JSON entry point judges numbers from their digits, and it doesn't stop at range any
+more, so one build answers whether a config, state file, cooldown, rate-limit snapshot or
+audit line loads. An exact zero meets serde as 0 or 0.0 by its spelling, the private-number
+map answers through the body reader's own helper in the seats that read a value, and
+gh-paced declares float_roundtrip in its own manifest, so every float is the nearest f64 and
+an ulp doesn't decide a bound or a printed digit. Numbers of at least 1e308 keep their
+distinction now, durations and fractions refuse a huge number for their own range where
+class rates clamp with a warning and git credentials have no ceiling, and a huge negative
+level shows a real wait. Status prints its classes in paced order, with a shipped test
+holding the whole report as exact JSON and exact text. A
 byte-order mark names the encoding, so marked wide text decodes whole however
 many units don't fit the ASCII pattern, with the shared spacing definition in
 both decoders: spacing is spacing and a word is a word in every encoding, so
@@ -729,42 +730,46 @@ variable value, an alias's or extension's positional text and the editor route
 aren't in that cli route table either, so those joins rest on probes there; a
 gist edit refused at 65 for every case probed, clean containers included, so it
 isn't a route those joins can be read on at all without understanding what gh
-would do with the positional first. A password colon under an authority marker says what the span is, whatever punctuation the
-password holds, so its ?, #, / and backslash don't stop the join and no bound decides how
-long a marked password may be; bare, with no marker, four plain White_Space words are the
-bound that remains. A :// doesn't end a query that's already open, a nested link stays in
-the outer query, and a query or lone fragment with no = scrubs where really?basic+checks
-stands, because the record asks the call's own readers. A mark at the end of a word kept
-ordinary sentences back, although a real target's tail still goes whole. GraphQL and the
-curl pair ask the shared spacing predicate, defaults and an empty curl password included,
-without the pair taking the command's own next piece.
+would do with the positional first. Every authority the text actually has answers, not the first marker in it, so a finished
+link in front of a marked password refuses with clean records in a clone, a homepage and a
+searched audit, while a password colon still owns every opening inside the password and no
+bound decides how long a marked password may be. Plain words behind an empty colon are a
+password only where shaped material stands there or the @ word names a host, a known scheme
+needs a boundary in front of its name, and a bare password answers at every colon rather
+than the last one; four plain words are still the bare bound that remains. An open query
+isn't ended by a nested link, and a list's second link refuses for its own query in every
+host spelling, a bare host behind a comma included, where a path, a matrix parameter, a
+fragment and a field's own q= keep their +. GraphQL and the curl pair ask the shared spacing
+predicate, a command stands by its bare name or basename in every piece a shell or list
+separator cuts, and a colon doesn't separate one.
 
-Mixed-case base64 answers in the runs of its own alphabet, and a version tail,
-distribution extra and family tail answer in the case the text wrote them. A budget across
-an atom's segments means chunking doesn't launder a value, assignments and tags counting
-their two sides together and vouched names adding up to fourteen digits at most. Ordinary
-shapes came back by validating what makes them that thing: server.log.1, libc.so.6,
--p8080:80, 1000ms, a CVE, C++ packages, distribution versions, timestamped files and
+Mixed-case base64 answers in the runs of its own alphabet, a slash inside the value
+included, and a version tail, distribution extra and family tail answer in the case the text
+wrote them. A budget across an atom's segments means chunking doesn't launder a value, and a
+distribution version doesn't bypass it whole. Ordinary shapes came back by validating what
+makes them that thing, and the canonical groups meet each other: server.log.1, libc.so.6,
+libstdc++.so.6, access.log.2024-01-15 in a real sentence, -p8080:80, 1000ms, a CVE, C++
+packages and cross compilers, Debian and semver spellings, timestamped files and
 invoice-12345.pdf all run, where a real header stays stricter than a field.
 
-The prices are exact rather than implied. Six-digit build numbers and a five-digit stem
-glued to a word refuse, a chain of one- and two-digit numbers travels as a version, a
-mixed GHSA- identifier refuses where a shouting one runs, and the runtime and family lists
-stay finite and incomplete. One four-digit filename stem is ordinary wherever the filename
-puts it, where a second chunk or a chunk beside a canonical shape doesn't fit. An invalid
-port is a claimed password, five digits before a ? stay the ambiguity, a bare password
-past four plain words and an escaped named credential stay in a searched audit, curl -u
-user: please check refuses, and cert-manager-controller and curl --ciphers still refuse.
-The guide names those prices at fuller length, and this summary doesn't close the list.
+The prices are exact rather than implied. Six-digit build numbers, a five-digit stem glued
+to a word, a mixed GHSA- identifier, k3d5.6, scrypt16384 and app.9f3a.js refuse, a chain of
+one- and two-digit numbers travels as a version, and the runtime and family lists stay
+finite and incomplete. A port with only plain material behind it stays one, a plain empty
+password to an undotted host travels, invisible spacing inside a name or flag runs as a
+field, and a bare password past four plain words and an escaped named credential stay in a
+searched audit. curl --ciphers runs as a field, a body and a header and refuses in a field
+only with a URL behind it, and the cert-manager image refuses under any owner. The guide
+names those prices at fuller length, and this summary doesn't close the list.
 
-The new tests name their seats too. Unit tables carry the scrubber, target reader, field
-files and headers named in their comments, with the authority ? case at all 543 spacing
-spellings; cli tests carry clone and search records, every endpoint spelling with the
-nested link also in a field file and a header, GraphQL through api graphql, and a field
-file for each atom shape they name beside inline, header and searched seats for the
-decisive spellings. The wide tables don't claim those routes, the other 543-spelling
-positions stay probe evidence, and the combined workspace run stands in the verification
-list because one package can't turn another crate's features on.
+The new tests name their seats too. Unit tables carry all 543 spacing spellings in the list,
+every second-link spelling in a target, a field file and a header, canonical joins in real
+sentences, and number shapes in the seats the combined run can judge; cli tests carry clone,
+homepage and search records for a finished link in front of a password and an endpoint,
+field file and header for each second-link spelling. Clean pairs stand through production
+readers where the caller stands. The wide tables don't claim those routes, the other
+543-spelling positions stay probe evidence, and the combined workspace run stands in the
+verification list because one package can't turn another crate's features on.
 
 Everything after `--` arrives exactly apart from five named exceptions in the guide, a
 shell alias's flags moving after its name among them. Output that a process started by gh writes after gh exits is
@@ -1072,22 +1077,21 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   test missed, since it charged the empty reader a flat multiple and called it
   once per shape, so a reader that was already one forward pass stayed green
   while every key inside its container asked it about the levels under that
-  key. A chain of prose nouns isn't a square any more, and neither is a chain of pairs. token is
-  both a noun the strip takes off and the name every scheme caller asks about, so each
-  occurrence used to strip every noun behind it, several times per ask, and the named
-  scrubber had joined that square when it learned the call's span. One strip records where
-  its chain ended for every place it stood, by offset and end, as the anchor strip does;
-  the value behind the nouns shares one scheme answer; and one reading folds a pairs chain
-  from the end and records what the pairs from every pair-start said together. Nothing
-  caps either chain, so a shaped value or pair at the very end still belongs to its
-  scheme, and thousands of pairs cost no stack. In release, 16,000 token nouns took 18.9 s
-  in a field file, 19.7 s in a header and 3.3 s in a search query, and they take 0.06,
-  0.09 and 0.09 s now, at host load about 33–42 on 316 threads; token=token repeated
-  16,000 times took 10.3 s in a field file and takes 0.06 s, at load about 35–36. Neither
-  side is hot-host evidence, and the exits didn't move in any row. The shipped tests
-  replay fourteen noun shapes and sixteen pairs shapes through the call's index and a
-  scrubber-style second index, both inside 32 units per byte, and each sharing mutant went
-  red by orders of magnitude rather than by a margin.
+  key. A chain of prose nouns isn't a square, and neither is a chain of pairs, in the header seat
+  that once paid for both. The header's scheme call builds one index over the value now and
+  shares it through the noun strip, the pairs fold and every trailing question, with
+  anchors, the record's + reading, JSON, XML attributes and GraphQL strings getting the
+  index their text needed beside it; nested XML shares one scan per text, where fifty benign
+  documents once didn't finish in 180 seconds. Nothing caps a chain or a depth. Two
+  adversarial shapes still aren't flat — nested elements whose texts share a start but each
+  add a tail, and many unclosed tokens inside instructions — and the guide names that scope
+  with its numbers. The charged tests need their scope beside them too: fourteen noun shapes
+  and sixteen pairs shapes go through two indexes each test builds itself, which doesn't
+  reach a caller that holds no index, so twenty-two charged shapes now go through production
+  readers where the caller stands, twelve through credential_header itself, beside eighteen
+  XML shapes. The counter sums every line index as it drops and XML scans beside them; it
+  still can't see a reader that examines text without charging either, or anything a whole
+  call does around one line's index.
   The shipped replay asks every credential assignment on the line both
   value questions, excused, material, mismatched, unclosed, quoted-key,
   equals-key, mixed and side-by-side containers included, and asks the anchor
@@ -1097,7 +1101,7 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   the sweep asserts sixteen times the length (11.62 units per byte for a closed
   ${x:? body at 80 KB, 13.20 at 950 KB, the long atom 7.80, 8.20 and 8.60 at 10,
   40 and 160 KB), one line's index asserts 64, the container replay 32, the
-  anchor chains 16, the walk's runs twelve and the block chains eight in each
+  anchor chains 32, the walk's runs twelve and the block chains eight in each
   reader that charges them. The line-index shapes measure, on this tree, token fields
   at 44.86 units per byte (120 KB), tight tokens at 47.33 (56 KB), a late tight = at 37.32 (76 KB), Digest pairs at 14.18 (176 KB), comment cuts at
   34.65 and block comment cuts at 34.80 (84 KB), blocks between fields at
@@ -1106,12 +1110,11 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   at 14.60 (80 KB), with the shapes that already held between 6.50 and 14.60.
   The container replay measures 9.99 to 22.24 against its bound of 32, the
   excused container itself at 21.83 and anchors in front of one at 22.24, and
-  the anchor chains measure 2.00 to 4.54 against 16. The
+  the anchor chains measured 2.00 to 4.54 against 16 before their count honestly included the line index's build and queries, which is why they assert 32 now. The
   line-index counter sees the index build, its queries, each credential field's bounded
   prefix and the shared passes asked through the index, a scheme's prose-noun strips and
   pairs among them; it doesn't see the scheme name search, the spaced-name and value
-  readers beyond those shared passes, a strip or a pairs reading asked about a slice no
-  index holds, the anchor reader's own cache, wide decoding, the number walk's string
+  readers beyond those shared passes, a reader that examines text without charging an index or a scan, the anchor reader's own cache, wide decoding, the number walk's string
   cache, any scrubber pass, since each scrubber builds indexes of its own that no test
   reads, or anything a whole call does around one line's index. The empty nesting, walk
   scans and shape decoding are charged by their own tests rather than by that counter.

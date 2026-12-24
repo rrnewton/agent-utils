@@ -281,6 +281,13 @@ pub fn append(path: &Path, record: &Record) -> Result<(), String> {
 }
 
 /// The last `n` records of a log (unparseable lines are skipped).
+///
+/// Each line reads through `JsonValue`, so its keys come back
+/// sorted at every depth and its numbers as an integer or the
+/// nearest `f64` however they were spelled. Status shouldn't
+/// print the same record two ways by build, and a line shouldn't
+/// vanish from it because a key nobody reads held serde's private
+/// number map with a word in it.
 pub fn tail(path: &Path, n: usize) -> Vec<serde_json::Value> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -289,34 +296,12 @@ pub fn tail(path: &Path, n: usize) -> Vec<serde_json::Value> {
     let start = lines.len().saturating_sub(n);
     lines[start..]
         .iter()
-        .filter_map(|l| crate::identity::parse_json(l.as_bytes()).ok())
-        .map(ordered)
+        .filter_map(|l| {
+            crate::identity::parse_json::<crate::identity::JsonValue>(l.as_bytes())
+                .ok()
+                .map(|value| value.0)
+        })
         .collect()
-}
-
-/// One audit record with its keys sorted and its numbers as
-/// `f64`s or integers, because a parsed `Value` keeps file order
-/// and exact big integers only where another crate in the
-/// workspace turned serde's features on. Status shouldn't print
-/// the same record two ways by build.
-fn ordered(value: serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match value {
-        Value::Object(pairs) => Value::Object(
-            pairs
-                .into_iter()
-                .collect::<std::collections::BTreeMap<_, _>>()
-                .into_iter()
-                .map(|(k, v)| (k, ordered(v)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.into_iter().map(ordered).collect()),
-        Value::Number(n) if n.as_u64().is_none() && n.as_i64().is_none() => n
-            .as_f64()
-            .and_then(serde_json::Number::from_f64)
-            .map_or(Value::Null, Value::Number),
-        other => other,
-    }
 }
 
 #[cfg(test)]
@@ -413,6 +398,46 @@ mod tests {
         let t = tail(&path, 5);
         assert_eq!(t.len(), 3);
         assert_eq!(t[1]["event"], "exit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One hand-edited line's numbers and keys, as exact bytes.
+    /// `"rc":-0` printed `-0.0` alone and `0` combined, a word in
+    /// the private number map made the whole line vanish there,
+    /// a long decimal kept its spelling, and the order was the
+    /// file's in one build and sorted in the other.
+    #[test]
+    fn an_audit_lines_numbers_answer_the_same_in_either_build() {
+        let dir =
+            std::env::temp_dir().join(format!("gh-paced-audit-numbers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("a.audit.jsonl");
+        let key = "$serde_json::private::Number";
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                r#"{"z":1,"rc":-0,"waited_secs":0.12345678901234567,"a":{"y":-0.0,"b":123456789012345678901234567890},"huge":[1e308,1.5e308],"s":"-0"}"#,
+                format_args!(r#"{{"rc":0,"x":{{"{key}":"hunter"}},"y":{{"{key}":"1.5"}},"w":{{"{key}":"1e999"}}}}"#),
+                r#"{"rc":1,"x":1e999}"#
+            ),
+        )
+        .expect("write");
+        // The over-range line still doesn't show, and its
+        // neighbours still do.
+        assert_eq!(
+            tail(&path, 5)
+                .iter()
+                .map(|record| record.to_string())
+                .collect::<Vec<_>>(),
+            [
+                r#"{"a":{"b":1.2345678901234568e+29,"y":0.0},"huge":[1e+308,1.5e+308],"rc":0,"s":"-0","waited_secs":0.12345678901234566,"z":1}"#
+                    .to_string(),
+                format!(
+                    r#"{{"rc":0,"w":{{"{key}":"1e999"}},"x":{{"{key}":"hunter"}},"y":1.5}}"#
+                ),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

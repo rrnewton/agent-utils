@@ -35,7 +35,7 @@ pub const MAX_SNAPSHOT_AGE: f64 = 3600.0;
 
 /// Parse the JSON body of `GET /rate_limit`.
 pub fn parse(body: &[u8], fetched_at: f64) -> Result<Snapshot, String> {
-    let value: serde_json::Value = crate::identity::parse_json(body)
+    let crate::identity::JsonValue(value) = crate::identity::parse_json(body)
         .map_err(|e| format!("rate_limit output is not JSON: {e}"))?;
     let resources = value
         .get("resources")
@@ -179,5 +179,88 @@ mod tests {
         )
         .is_ok());
         assert!(parse(br#"{"resources":{"core":{"limit":1000000000000000000000000000000,"remaining":1,"reset":1}}}"#, 0.0).is_err());
+    }
+
+    /// The snapshot that used to block a call in one build and
+    /// wasn't read at all in the other. `-0` is the integer zero
+    /// here, so core stands with nothing left, while a float
+    /// spelling of zero still isn't a count and that resource
+    /// doesn't stand. The private number map reads the body
+    /// reader's way in this seat too.
+    #[test]
+    fn a_snapshots_numbers_answer_the_same_in_either_build() {
+        let key = "$serde_json::private::Number";
+        let core = |fields: &str| format!(r#"{{"resources":{{"core":{{{fields}}}}}}}"#);
+        let s = parse(
+            core(r#""limit":5000,"remaining":-0,"reset":600"#).as_bytes(),
+            100.0,
+        )
+        .expect("-0 remaining");
+        assert_eq!(s.resources["core"].remaining, 0);
+        assert_eq!(
+            s.pressure(Class::Read, 200.0).expect("pressure").fraction,
+            0.0
+        );
+        let s = parse(
+            core(r#""limit":-0,"remaining":-0,"reset":-0"#).as_bytes(),
+            0.0,
+        )
+        .expect("-0 throughout");
+        assert_eq!(
+            s.resources["core"],
+            Resource {
+                limit: 0,
+                remaining: 0,
+                reset: 0.0
+            }
+        );
+        for fields in [
+            r#""limit":5000,"remaining":-0.0,"reset":600"#,
+            r#""limit":5000,"remaining":-0e5,"reset":600"#,
+            r#""limit":5000.0,"remaining":1,"reset":600"#,
+            r#""limit":18446744073709551616,"remaining":1,"reset":600"#,
+        ] {
+            assert_eq!(
+                parse(core(fields).as_bytes(), 0.0).unwrap_err(),
+                "rate_limit output has no core resource",
+                "{fields}"
+            );
+        }
+        // An unread key can't lose the snapshot, whatever its
+        // private map holds, and a limit spelled that way is the
+        // number it carries.
+        let good = r#""core":{"limit":5000,"remaining":900,"reset":600}"#;
+        for future in [
+            format!(r#"{{"{key}":"hunter"}}"#),
+            format!(r#"{{"{key}":"1e999"}}"#),
+            r#"{"\u0024serde_json::private::Number":"hunter"}"#.into(),
+            r#"{"$serde_json::private::RawValue":"hunter"}"#.into(),
+            format!(r#"[{{"{key}":"01"}},-0]"#),
+        ] {
+            let body = format!(r#"{{"resources":{{{good}}},"future":{future}}}"#);
+            let s = parse(body.as_bytes(), 0.0).unwrap_or_else(|e| panic!("{body}: {e}"));
+            assert_eq!(s.resources["core"].remaining, 900, "{body}");
+        }
+        let s = parse(
+            core(&format!(
+                r#""limit":{{"{key}":"5000"}},"remaining":{{"{key}":"-0"}},"reset":600"#
+            ))
+            .as_bytes(),
+            0.0,
+        )
+        .expect("private limit");
+        assert_eq!(
+            (s.resources["core"].limit, s.resources["core"].remaining),
+            (5000, 0)
+        );
+        // A repeated resource keeps its last reading, and the
+        // resources come back sorted however they arrived.
+        let s = parse(
+            br#"{"resources":{"search":{"limit":30,"remaining":30,"reset":700},"core":{"limit":1,"remaining":0,"reset":1},"core":{"limit":5000,"remaining":900,"reset":600}}}"#,
+            0.0,
+        )
+        .expect("repeated core");
+        assert_eq!(s.resources["core"].limit, 5000);
+        assert_eq!(s.resources.keys().collect::<Vec<_>>(), ["core", "search"]);
     }
 }

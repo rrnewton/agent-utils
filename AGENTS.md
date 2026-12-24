@@ -161,12 +161,20 @@ fragment assignment refuses where query and matrix spellings run,
 `https://[2001:db8::1]/x` refuses on its own shaped atoms beside a token,
 `//café.com/x?sha=abc123456` beside a reference refuses, and `f(*args)` with a
 shaped field behind it refuses where the bare spelling runs; six-digit build numbers and a mixed `GHSA-…` identifier refuse, unlisted runtime and
-family names refuse too, and `cert-manager-controller` beside `curl --ciphers` still does.
-A marked password answers whole however long it runs, an open query isn't ended by a
-nested link, chunking doesn't launder a value across an atom's segments, and
-`server.log.1`, `-p8080:80`, `1000ms` and `invoice-12345.pdf` run for the shapes they
-validate, where a real header stays stricter than a field. The decimal edge is `f64::MAX`
-itself in either build, and status prints one order in both. The guide names that stay
+family names refuse too, and the cert-manager image refuses under any owner, and `curl --ciphers` runs in a field, a body and a header, refusing in a field only with a URL behind it.
+Every authority the text actually has answers rather than the first marker in it, so a
+finished link in front of a marked password refuses with clean records, a list's second
+link refuses for its own query in every host spelling, and a bare password answers at
+every colon while four plain words stay the bare bound. Chunking doesn't launder a value
+across an atom's segments, and the canonical groups meet each other, so `server.log.1`,
+`libstdc++.so.6`, `access.log.2024-01-15` in a real sentence, a cross compiler and Debian
+and semver spellings run for the shapes they validate, where a real header stays stricter
+than a field and `k3d5.6`, `scrypt16384` and `app.9f3a.js` stay prices. The decimal edge is
+`f64::MAX` itself in either build, and a file's numbers don't stop at range: an exact zero,
+the private-number map and float rounding answer the same way in both builds, numbers of at
+least `1e308` keep their distinction, and status prints one order with a shipped test
+holding the whole report. Clean pairs in a header and nested XML share the index and scan
+their text needed, with two adversarial shapes named in the guide rather than capped. The guide names that stay
 list at fuller length, and this file carries the ones an agent reading only it needs.
 Don't put a secret in any of those places and expect the pacer to have stopped
 it.

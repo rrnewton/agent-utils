@@ -1,6 +1,6 @@
 [package]
 name = "gh-paced"
-version = "0.15.0"
+version = "0.16.0"
 description = "Client-side rate limiting, content guard and pushback cooldown for the GitHub CLI"
 publish = false
 edition.workspace = true
@@ -13,7 +13,14 @@ authors.workspace = true
 build-stamp = { version = "0.1.0", path = "../build-stamp" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip` makes serde_json's parser correctly rounded, so a float spelling loads to
+# the nearest f64 in every build. The default parser can land an ulp away, which is enough to
+# move a value across a validation bound or change the bytes status prints, and no rewriting of
+# the spelling fixes that: the default parser doesn't always round-trip the shortest spelling
+# of the number it should return (`123456789.12345679` comes back an ulp high). The features
+# another crate may add (arbitrary precision, preserved order, raw values) stay this crate's own
+# readers' problem, in identity.rs.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [[bin]]
 name = "gh-paced"

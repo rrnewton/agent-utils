@@ -19,12 +19,14 @@ pub const HOUR: f64 = 3600.0;
 pub const EPS: f64 = 1e-6;
 
 /// Round a positive wait up to whole milliseconds, and to at least one millisecond, so that every
-/// sleep moves the clock past the floating-point noise of the boundary it waits for.
+/// sleep moves the clock past the floating-point noise of the boundary it waits for. A wait too
+/// large for milliseconds to hold is already whole at that size, so it stands as it is rather
+/// than overflowing into an infinity status then has to explain.
 pub fn round_up_ms(secs: f64) -> f64 {
     if secs <= 0.0 {
         return 0.0;
     }
-    if !secs.is_finite() {
+    if !(secs * 1000.0).is_finite() {
         return secs;
     }
     ((secs * 1000.0).ceil() / 1000.0).max(0.001)
@@ -335,5 +337,9 @@ mod tests {
         assert_eq!(round_up_ms(2.0001), 2.001);
         assert_eq!(round_up_ms(30.0), 30.0);
         assert!(round_up_ms(f64::INFINITY).is_infinite());
+        // A wait milliseconds can't hold stands as it is, where
+        // multiplying first used to make it infinite.
+        assert_eq!(round_up_ms(1e308), 1e308);
+        assert_eq!(round_up_ms(f64::MAX), f64::MAX);
     }
 }
