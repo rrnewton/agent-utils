@@ -139,6 +139,7 @@
         "py/tests/test_agentctl_submission.py",
         "py/tests/test_agentctl_token_redaction.py",
         "py/tests/test_archive_retarget.py",
+        "py/tests/test_headless_muse_drill.py",
         "py/tests/test_headless_slot_drill.py",
         "py/tests/test_herdr_agent.py",
         "py/tests/test_herdr_chat.py",
