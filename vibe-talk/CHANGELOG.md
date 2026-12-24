@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.22.7 — 2026-12-24
+
+A phone composer sticks to its panel's foot while composing too, which is where the farm found it a hundred pixels below a 200px half sheet. The walk was composing at that height, the Summarize bar had stepped aside, and the rule that unstacked the composer from that bar also made it static, so a solo pane pushed it out of the sheet entirely. It sticks to the foot itself now rather than above a bar that isn't there, and a roomy sheet doesn't move, because a sticky box only moves when its own place is past the foot. The solo height also comes from the sticky rows' heights rather than their positions, since a composer standing past the foot had reported the overflow itself as room and sized that pane at 195px in a 200px sheet. (#3433 clipped-stills)
+
 ## 0.22.6 — 2026-12-24
 
 The timeline stands again in the roomy Discuss panels the base always showed it in. The farm found the room manager evicting it from scene 140's panel and the split walk's 420px cap, because the Latest pair's two-line reservation counted as a floor of its own: the panes' real floors fit both panels comfortably, and the reservation alone pushed the total past them. Where every floor fits, every pane now stands and flex shares what's left exactly as it did before the manager existed, with the reservation only breaking ties under scarcity, where it still keeps the pair's two lines while composing. The containment case also names the desk composer's sticky rule beside its phone twin, since both stick inside the panel's own scroller and escape nothing. Scenes 74 and 76 passed every frame in that farm; the status-detail and Android search reds reproduced on the base control, and 142–146 still haven't drawn on this tip. (#3433 clipped-stills)

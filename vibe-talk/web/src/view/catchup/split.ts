@@ -244,15 +244,6 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
 
   const el = (id: string): SplitElement | null => deps.maybe(id) as unknown as SplitElement | null;
 
-  function rectOf(node: SplitElement | null): { top: number; bottom: number; height: number } | null {
-    if (node === null || typeof node.getBoundingClientRect !== "function") return null;
-    try {
-      return node.getBoundingClientRect();
-    } catch {
-      return null;
-    }
-  }
-
   function rectHeight(node: SplitElement | null): number | null {
     if (node === null || typeof node.getBoundingClientRect !== "function") return null;
     try {
@@ -750,11 +741,16 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     // is the least that lets the panel scroll a full window of body into view, and the
     // pane's own content is the most it can use.
     if (solo === undefined) return;
-    const headRect = rectOf(el("discuss-head"));
+    // The window from the sticky rows' heights, never their positions: a composer
+    // standing past the foot would report the overflow itself as room, which is how a
+    // 200px half sheet once sized its solo pane at 195px.
     const compose = panel.querySelector?.(".discuss-compose") as SplitElement | null | undefined;
-    const composeRect = rectOf(compose ?? null);
-    const windowPx = headRect !== null && composeRect !== null
-      ? Math.max(0, composeRect.top - headRect.bottom) : Math.max(0, content);
+    const ask = panel.querySelector?.(".discuss-ask") as SplitElement | null | undefined;
+    const askStyle = ask === null || ask === undefined ? null : computedRoom(ask);
+    const askPx = askStyle === null || askStyle.display === "none" || askStyle.position !== "sticky" ? 0
+      : (rectHeight(ask ?? null) ?? 0) + Math.min(0, px(askStyle.marginBottom));
+    const windowPx = Math.max(0, client - px(panelStyle.paddingTop) - px(panelStyle.paddingBottom)
+      - (rectHeight(el("discuss-head")) ?? 0) - (rectHeight(compose ?? null) ?? 0) - askPx);
     const headerPx = solo.id === "discuss-current-section" ? currentHeadPx ?? 45
       : solo.id === "discuss-timeline-section" ? rectHeight(el("discuss-timeline-head")) ?? 40
       : solo.id === "discuss-latest" ? 32 : 48;

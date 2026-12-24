@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - ui
 created_at: 2026-12-24T05:30:00+00:00
-updated_at: 2026-12-24T07:51:07+00:00
+updated_at: 2026-12-24T08:32:10+00:00
 ---
 
 # Description
@@ -30,7 +30,7 @@ selector cuts the last letter of "lead team" rather than eliding it.
 # Notes
 
 The probe measured every clip in its own frame at 8b20378e, and vibe-talk
-0.22.6 carries the fixes after three cold reviews and a farm run — the first found the
+0.22.7 carries the fixes after three cold reviews and a farm run — the first found the
 opening cut trading the photographed clips for the same clips one size
 over, and the second found the boundaries the new sweeps stepped over. What's still owed
 is the farm run that redraws the stills, so this stays open until somebody
@@ -142,6 +142,15 @@ Scenes 74 and 76 passed all eight frames in that farm, and scene 10 drew a
 real ellipsis on both iPhone profiles in Chromium. The status-detail timeout
 and the Android search click reproduced identically on the base control, so
 neither belongs to this change, but scenes 142–146 and the rest of 89 still
-haven't drawn on this tip. The next farm owes the split browser test, the
-140–146 stills, the voice_page shard that carries the containment case, and
-the page build; nothing has been gated or deployed.
+haven't drawn on this tip. Scenes 140–146 then drew all 22 frames and voice_page went green whole, but
+the split walk stopped at a 400px viewport, where the phone composer stood
+at 502–581px in a 200px half sheet. The walk was composing at that height,
+and the rule that unstacked the composer from the hidden Summarize bar also
+made it static, so its solo Latest pair pushed it out of the sheet. That
+pane had also been sized at 195px from the composer's position past the
+foot, which reported the overflow itself as room. The composer sticks to
+the foot itself while composing now, and the solo window comes from the
+sticky rows' heights. The grouped 74 partition timed out on a shared server
+where a summary already stood and Summarize was greyed, while all eight
+74/76 frames passed alone; that ordering question is still worth a look
+before anyone trusts a fuller walk. Nothing has been gated or deployed.

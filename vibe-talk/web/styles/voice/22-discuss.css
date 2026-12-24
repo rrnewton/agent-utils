@@ -2065,8 +2065,13 @@ stay its owner's (#1524). The pane itself already ends above the
     display: none;
   }
 
+  /* `#3433 clipped-stills`: it still sticks, only to the foot itself rather than
+   * above a bar that isn't there. Static, a solo pane in a 200px half sheet pushed
+   * the composer a hundred pixels below the panel — the one control the room
+   * manager exists to keep — and a sticky box only moves when its own place is past
+   * the foot, so a roomy sheet lays out exactly as it did. */
   #discuss-panel[data-composing="true"] .discuss-compose {
-    position: static;
+    bottom: 0;
   }
 
   /* Its "Draft saved" line under the composer steps aside too (liaison): below the panes, so
