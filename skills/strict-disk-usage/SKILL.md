@@ -17,7 +17,21 @@ python3 scripts/check.py --team team-a=$HOME/work/team-a \
 ```
 
 It prints, per team, compliant, partial with named gaps, or not started, plus
-host mounts, Eden count, agents working outside slots, and an I/O sample.
+the image mounts it proved, the Eden count, agents working outside slots, and
+an I/O sample. The checker reads each team's configuration the way wrkslots
+reads it for the keys it judges, so a configured `worktrees_dir`, a flat or
+direct layout, and a `.wrkslots.local.yml` that scopes the image to another
+machine all count. A missing or symlinked slots or control directory is a
+named gap, and so is a slot that's a symlink, because a link's writes land
+wherever it points rather than in the image.
+A report always exits 0 however many gaps it names, because the checker
+reports rather than enforces and its scheduled callers judge the JSON;
+`--json` names that same document explicitly. A line it can't read exits 2
+with one JSON error document, and anything it can't check -- a FIFO where a
+config belongs, a missing systemctl, an incomplete I/O sample -- becomes a
+named gap instead of a crash, since a crashed check looks like one nobody
+scheduled. `check.py --help` names every option, its bounds and the exit
+codes.
 
 ## Goal state
 
@@ -52,8 +66,12 @@ per slot until originals are reclaimed, and reclaiming them is its own approval.
 
 ## Checking protocols
 
-- Config, profiles, and units: image sections scoped to the host, build cache on
-  the image, lane profiles boxed, storage units enabled and ordered first.
+- Config, profiles, and units: image sections scoped to the host through the
+  tracked file and its local override alike, the loop backing proved to be
+  the configured image, build cache on an image, lane profiles boxed, and
+  the services it can see persistent rather than transient. Whether those
+  units are enabled, or ordered after the storage mounts, isn't proved here,
+  so nobody should claim it from this report.
 - Live fleet: process trees and open files outside designated areas name the
   lanes that drifted, whatever their folders claim.
 - Background I/O: sample device and cgroup counters, then warn when writes land
