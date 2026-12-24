@@ -9,7 +9,9 @@ and the Rust command must agree, including refusal messages.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol, cast
@@ -17,7 +19,10 @@ from typing import Protocol, cast
 import pytest
 from wrkslots import cli as wrkslots_cli
 
-from tests import adapter_cache
+from tests import adapter_cache, artifact_bundle
+
+import build_stamped  # noqa: E402  (the cache module puts scripts/ on the path)
+from wrkslots.tests import rust_binary
 from wrkslots.tests.rust_binary import main as rust_binary_main
 from wrkslots.tests.rust_binary import rust_wrkslotsd
 
@@ -57,7 +62,6 @@ def test_rust_adapter_build_is_checked_once_per_session(
     binary = tmp_path / "explicit-target" / "release" / "wrkslotsd"
     binary.parent.mkdir(parents=True)
     binary.touch()
-    binary.chmod(0o755)
     builds: list[list[str]] = []
 
     def build(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -111,7 +115,6 @@ def test_build_step_builds_the_adapter_and_names_it(
     binary = tmp_path / "release" / "wrkslotsd"
     binary.parent.mkdir(parents=True)
     binary.touch()
-    binary.chmod(0o755)
     builds: list[list[str]] = []
 
     def build(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -160,6 +163,428 @@ def test_build_step_failure_shows_the_compiler_diagnostics(
     assert rendered in err
     assert "error: could not compile `wrkslotsd`" in err
     assert "Cargo exited 101" in err
+
+
+
+def _adapter_binary(tmp_path: Path, name: str = "wrkslotsd") -> Path:
+    binary = tmp_path / "release" / name
+    binary.parent.mkdir(exist_ok=True)
+    binary.write_bytes(b"executable")
+    return binary
+
+
+def _artifact(path: Path, name: str = "wrkslotsd") -> str:
+    return json.dumps({"reason": "compiler-artifact",
+                       "target": {"name": name, "kind": ["bin"]},
+                       "executable": str(path)})
+
+
+def _cargo_answer(monkeypatch: pytest.MonkeyPatch, lines: list[str],
+                  *, stamp: bool = False) -> list[list[str]]:
+    # The stamp's Git snapshot is the slow part of a fake build, and the
+    # cases above already keep it real. One case below does too, to show
+    # the provenance lands; the rest say there's no HEAD to stamp with,
+    # which is a shape the cache already handles on purpose.
+    if not stamp:
+        monkeypatch.setattr(adapter_cache, "stamp_before", lambda *a, **k: None)
+    calls: list[list[str]] = []
+
+    def build(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, "\n".join(lines))
+
+    monkeypatch.setattr(adapter_cache, "ROOT", None)
+    _fake_cargo(monkeypatch, build)
+    return calls
+
+
+def _no_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("a subprocess ran")
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+
+
+@pytest.mark.parametrize("words", [["--help"], ["-h"]])
+def test_adapter_help_builds_nothing(words: list[str], monkeypatch: pytest.MonkeyPatch,
+                                     capsys: pytest.CaptureFixture[str]) -> None:
+    _no_subprocess(monkeypatch)
+    assert rust_binary_main(words) == 0
+    out = capsys.readouterr().out
+    assert "usage: rust_binary.py [--json] | --help" in out
+    assert "Exit codes:" in out
+    assert "python3 py/wrkslots/tests/rust_binary.py --json" in out
+
+
+@pytest.mark.parametrize("words", [["--bogus"], ["extra"], ["--help", "--json"],
+                                   ["--json", "--json"], ["--"], ["-h", "x"],
+                                   ["--json", "extra"]])
+def test_a_bogus_adapter_command_line_builds_nothing(
+        words: list[str], monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    _no_subprocess(monkeypatch)
+    assert rust_binary_main(words) == 2
+    captured = capsys.readouterr()
+    assert "usage: rust_binary.py" in captured.err
+    if "--json" in words:
+        document = json.loads(captured.out)
+        assert document["schema"] == "wrkslots-adapter-error/v1"
+        assert document["exit_code"] == 2
+    else:
+        assert captured.out == ""
+
+
+def test_the_adapter_script_judges_its_own_arguments(tmp_path: Path) -> None:
+    # The entry point, not just main(): a script that never passed
+    # sys.argv along would build here, and there's no Cargo to build with.
+    script = Path(rust_binary.__file__)
+    env = dict(os.environ, PATH=str(tmp_path), PYTHONDONTWRITEBYTECODE="1",
+               AGENT_UTILS_ADAPTER_CACHE="off")
+    help_run = subprocess.run([sys.executable, str(script), "--help"],
+                              capture_output=True, text=True, env=env, timeout=60)
+    assert help_run.returncode == 0 and "usage:" in help_run.stdout
+    bogus = subprocess.run([sys.executable, str(script), "--bogus", "--json"],
+                           capture_output=True, text=True, env=env, timeout=60)
+    assert bogus.returncode == 2
+    assert json.loads(bogus.stdout)["exit_code"] == 2
+    missing = subprocess.run([sys.executable, str(script)],
+                             capture_output=True, text=True, env=env, timeout=60)
+    assert missing.returncode == 1
+    assert "Traceback" not in missing.stderr and "cargo" in missing.stderr
+
+
+def _run_adapter_script(tmp_path: Path, words: list[str], *,
+                        stdout: bytes, stderr: bytes,
+                        cargo_exit: int) -> subprocess.CompletedProcess[str]:
+    # A real fake Cargo script through the entry point, because a mocked
+    # subprocess.run replaces the decode along with the process and can't
+    # see a strict one. The cache is off, so neither a bundle nor a cache
+    # entry can answer before Cargo runs, while Git stays on the path
+    # behind the fake so the stamp's reads stay real where there's a HEAD.
+    cargo = tmp_path / "cargo"
+    cargo.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        f"sys.stdout.buffer.write({stdout!r})\n"
+        f"sys.stderr.buffer.write({stderr!r})\n"
+        f"sys.exit({cargo_exit})\n", encoding="utf-8")
+    cargo.chmod(0o755)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+               AGENT_UTILS_ADAPTER_CACHE="off", PYTHONIOENCODING="utf-8",
+               PATH=str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+    env.pop("DAGRUN_ARTIFACT_READY_DIR", None)
+    env.pop("DAGRUN_OUTER_RUN", None)
+    return subprocess.run([sys.executable, str(Path(rust_binary.__file__)), *words],
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", env=env, timeout=60)
+
+
+@pytest.mark.parametrize("words", [[], ["--json"]])
+@pytest.mark.parametrize("shape", ["garbled-warning", "garbled-stdout",
+                                   "garbled-diagnostic"])
+def test_cargo_bytes_that_arent_utf8_dont_lose_the_build(
+        shape: str, words: list[str], tmp_path: Path) -> None:
+    binary = _adapter_binary(tmp_path)
+    diagnostic = json.dumps({"reason": "compiler-message", "message": {
+        "rendered": "error[E0425]: cannot find value `x` in this scope\n"}})
+    stdout, stderr, cargo_exit = {
+        # A valid artifact beside a warning in Latin-1: the strict decode
+        # turned this successful build into exit 1 with only a codec line.
+        "garbled-warning": ((_artifact(binary) + "\n").encode(),
+                            b"warning: caf\xe9 path \xff\n", 0),
+        "garbled-stdout": (b"\xff\xfe not utf8\n", b"", 0),
+        "garbled-diagnostic": ((diagnostic + "\n").encode(),
+                               b"error: could not compile caf\xe9 \xff\xfe\n", 101),
+    }[shape]
+    run = _run_adapter_script(tmp_path, words, stdout=stdout, stderr=stderr,
+                              cargo_exit=cargo_exit)
+    assert "Traceback" not in run.stderr and "codec can't decode" not in run.stderr
+    if shape == "garbled-warning":
+        # The build itself survives, in whichever answer was asked for.
+        assert run.returncode == 0
+        if words == ["--json"]:
+            document = json.loads(run.stdout)
+            assert document["schema"] == "wrkslots-adapter-build/v1"
+            assert document["executables"] == {"wrkslotsd": str(binary)}
+            assert document["bundle"] is None
+            assert document["cache_summary"] == "adapter-cache: disabled"
+        else:
+            assert run.stdout == f"{binary}\nadapter-cache: disabled\n"
+        return
+    assert run.returncode == 1
+    if shape == "garbled-stdout":
+        # Garbled stdout reaches the judging and reads as what it is.
+        assert "isn't JSON" in run.stderr
+    else:
+        # The diagnostic itself survives on stderr, replacement
+        # characters and all, beside the one failure line.
+        assert "error[E0425]" in run.stderr
+        assert "error: could not compile caf\ufffd" in run.stderr
+        assert "Cargo exited 101" in run.stderr
+    if words == ["--json"]:
+        document = json.loads(run.stdout)
+        assert document["schema"] == "wrkslots-adapter-error/v1"
+        assert document["exit_code"] == 1
+        expected = "isn't JSON" if shape == "garbled-stdout" else "Cargo exited 101"
+        assert expected in document["message"]
+    else:
+        assert run.stdout == ""
+
+
+@pytest.mark.parametrize("words", [[], ["--json"]])
+def test_a_deeply_nested_cargo_line_doesnt_erase_the_diagnostics(
+        words: list[str], tmp_path: Path) -> None:
+    # _diagnostics runs inside the CalledProcessError handler, where no
+    # sibling handler can rescue it, so a line nested past the recursion
+    # limit used to traceback after printing the first diagnostic.
+    lines = [
+        json.dumps({"reason": "compiler-message",
+                    "message": {"rendered": "error[E0425]: first\n"}}),
+        "[" * 10000,
+        json.dumps({"reason": "compiler-message",
+                    "message": {"rendered": "error[E0308]: second\n"}}),
+    ]
+    run = _run_adapter_script(
+        tmp_path, words, stdout=("\n".join(lines) + "\n").encode(),
+        stderr=b"error: could not compile `wrkslotsd`\n", cargo_exit=101)
+    assert run.returncode == 1
+    assert "Traceback" not in run.stderr and "RecursionError" not in run.stderr
+    assert "error[E0425]: first" in run.stderr
+    assert "error[E0308]: second" in run.stderr
+    assert "error: could not compile `wrkslotsd`" in run.stderr
+    if words == ["--json"]:
+        document = json.loads(run.stdout)
+        assert document["schema"] == "wrkslots-adapter-error/v1"
+        assert document["exit_code"] == 1
+        assert "Cargo exited 101" in document["message"]
+    else:
+        assert run.stdout == "" and "Cargo exited 101" in run.stderr
+
+
+def test_a_deeply_nested_cargo_line_isnt_json_to_a_library_caller(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # RecursionError is a RuntimeError already, so main() relabelled it at
+    # exit 1; a library caller still wants the named refusal instead.
+    _cargo_answer(monkeypatch, ["[" * 10000])
+    with pytest.raises(RuntimeError, match="isn't JSON"):
+        rust_binary._cargo_build({})
+
+
+@pytest.mark.parametrize("lines,words", [
+    (["cargo says hi"], "isn't JSON"),
+    (["42"], "non-object"),
+    (["[]"], "non-object"),
+    ([], "did not report"),
+])
+def test_cargos_answer_is_judged_whole(lines: list[str], words: str,
+                                       monkeypatch: pytest.MonkeyPatch,
+                                       capsys: pytest.CaptureFixture[str]) -> None:
+    _cargo_answer(monkeypatch, lines)
+    rust_wrkslotsd.cache_clear()
+    try:
+        assert rust_binary_main([]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == "" and words in captured.err
+        assert "Traceback" not in captured.err
+    finally:
+        rust_wrkslotsd.cache_clear()
+
+
+def test_a_bad_line_after_the_binary_still_counts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    # Returning at the first match never read the rest of Cargo's answer.
+    binary = _adapter_binary(tmp_path)
+    _cargo_answer(monkeypatch, [_artifact(binary), "cargo says hi"])
+    rust_wrkslotsd.cache_clear()
+    try:
+        assert rust_binary_main([]) == 1
+        assert "isn't JSON" in capsys.readouterr().err
+    finally:
+        rust_wrkslotsd.cache_clear()
+
+
+def test_two_paths_for_wrkslotsd_refuse(tmp_path: Path,
+                                        monkeypatch: pytest.MonkeyPatch,
+                                        capsys: pytest.CaptureFixture[str]) -> None:
+    binary = _adapter_binary(tmp_path)
+    other = _adapter_binary(tmp_path, "other")
+    _cargo_answer(monkeypatch, [_artifact(binary), _artifact(other)])
+    rust_wrkslotsd.cache_clear()
+    try:
+        assert rust_binary_main(["--json"]) == 1
+        document = json.loads(capsys.readouterr().out)
+        assert document["exit_code"] == 1 and "two paths" in document["message"]
+    finally:
+        rust_wrkslotsd.cache_clear()
+
+
+def test_a_repeated_artifact_and_a_blank_line_are_one_executable(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    binary = _adapter_binary(tmp_path)
+    line = _artifact(binary)
+    _cargo_answer(monkeypatch, ["", line, _artifact(binary, "other"), line])
+    assert rust_binary._cargo_build({}) == binary
+
+
+def test_an_executable_we_cant_stat_is_missing(tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    binary = hidden / "wrkslotsd"
+    binary.write_bytes(b"x")
+    _cargo_answer(monkeypatch, [_artifact(binary)])
+    hidden.chmod(0)
+    try:
+        try:
+            present = binary.is_file()
+        except OSError:
+            present = False
+        if present:
+            pytest.skip("this process can stat through a mode-000 parent")
+        with pytest.raises(RuntimeError, match="did not report"):
+            rust_binary._cargo_build({})
+    finally:
+        hidden.chmod(0o755)
+
+
+def test_adapter_json_names_the_executable(tmp_path: Path,
+                                           monkeypatch: pytest.MonkeyPatch,
+                                           capsys: pytest.CaptureFixture[str]) -> None:
+    binary = _adapter_binary(tmp_path)
+    _cargo_answer(monkeypatch, [_artifact(binary)], stamp=True)
+    rust_wrkslotsd.cache_clear()
+    try:
+        assert rust_binary_main(["--json"]) == 0
+        document = json.loads(capsys.readouterr().out)
+        assert document["schema"] == "wrkslots-adapter-build/v1"
+        # The fake Cargo built outside the target, so the export was
+        # declined; a standalone run keeps its success and says so.
+        assert document["bundle"] is None
+        assert document["executables"] == {"wrkslotsd": str(binary)}
+        assert document["cache_summary"] == "adapter-cache: disabled"
+        # The stamp still landed beside the fake's binary, since the
+        # disabled cache isn't a stamp opt-out.
+        assert binary.with_name("wrkslotsd.provenance").is_file()
+    finally:
+        rust_wrkslotsd.cache_clear()
+
+
+def test_the_bundle_leads_the_adapter_text_answer(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    binary = _adapter_binary(tmp_path)
+    _cargo_answer(monkeypatch, [_artifact(binary)])
+    monkeypatch.setattr(artifact_bundle, "export", lambda *a, **k: tmp_path / "bundle")
+    rust_wrkslotsd.cache_clear()
+    try:
+        assert rust_binary_main([]) == 0
+        assert capsys.readouterr().out.splitlines() == [
+            str(tmp_path / "bundle"), str(binary), "adapter-cache: disabled"]
+    finally:
+        rust_wrkslotsd.cache_clear()
+
+
+def test_an_export_the_disk_refused_is_one_line(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    binary = _adapter_binary(tmp_path)
+    _cargo_answer(monkeypatch, [_artifact(binary)])
+
+    def refuse(*args: object, **kwargs: object) -> Path:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(artifact_bundle, "export", refuse)
+    rust_wrkslotsd.cache_clear()
+    try:
+        assert rust_binary_main([]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == "" and "No space left" in captured.err
+    finally:
+        rust_wrkslotsd.cache_clear()
+
+
+def test_a_stamp_refusal_fails_rather_than_rebuilding(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    # A tree that moved during the build has no honest revision. The
+    # script reports that once instead of quietly building again over
+    # the race, and it isn't a traceback.
+    binary = _adapter_binary(tmp_path)
+    calls = _cargo_answer(monkeypatch, [_artifact(binary)])
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise build_stamped.Refusal("HEAD or the build's inputs moved")
+
+    monkeypatch.setattr(adapter_cache, "apply_stamp", refuse)
+    rust_wrkslotsd.cache_clear()
+    try:
+        assert rust_binary_main(["--json"]) == 1
+        captured = capsys.readouterr()
+        assert "moved" in json.loads(captured.out)["message"]
+        assert "Traceback" not in captured.err and len(calls) == 1
+    finally:
+        rust_wrkslotsd.cache_clear()
+
+
+def test_a_bundle_without_wrkslotsd_isnt_handed_to_the_shards(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(adapter_cache, "ROOT", None)
+    monkeypatch.setattr(artifact_bundle, "restore",
+                        lambda *a, **k: {"other": _adapter_binary(tmp_path, "other")})
+    rust_wrkslotsd.cache_clear()
+    try:
+        assert rust_binary_main([]) == 1
+        assert "carries no wrkslotsd" in capsys.readouterr().err
+    finally:
+        rust_wrkslotsd.cache_clear()
+
+
+def test_a_cargo_that_never_finishes_shows_its_diagnostics(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    # A line nested past the recursion limit sits between the warnings,
+    # since _diagnostics runs inside the TimeoutExpired handler too.
+    diagnostic = "\n".join([
+        json.dumps({"reason": "compiler-message",
+                    "message": {"rendered": "warning: slow\n"}}),
+        "[" * 10000,
+        json.dumps({"reason": "compiler-message",
+                    "message": {"rendered": "warning: slower\n"}}),
+    ])
+
+    def hang(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        raise subprocess.TimeoutExpired(command, 900, output=diagnostic,
+                                        stderr="still compiling\n")
+
+    monkeypatch.setattr(adapter_cache, "ROOT", None)
+    monkeypatch.setattr(adapter_cache, "stamp_before", lambda *a, **k: None)
+    _fake_cargo(monkeypatch, hang)
+    rust_wrkslotsd.cache_clear()
+    try:
+        assert rust_binary_main(["--json"]) == 1
+        captured = capsys.readouterr()
+        assert "900 seconds" in json.loads(captured.out)["message"]
+        assert "warning: slow\n" in captured.err and "warning: slower\n" in captured.err
+        assert "still compiling" in captured.err and "RecursionError" not in captured.err
+    finally:
+        rust_wrkslotsd.cache_clear()
+
+
+def test_adapter_output_that_cant_be_written_doesnt_keep_its_exit(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    class Gone:
+        def write(self, text: str) -> int:
+            raise OSError("No space left on device")
+
+        def flush(self) -> None:
+            raise OSError("No space left on device")
+
+    _no_subprocess(monkeypatch)
+    monkeypatch.setattr(sys, "stdout", Gone())
+    assert rust_binary_main(["--help"]) == 2
+    assert rust_binary_main(["--bogus", "--json"]) == 2
 
 
 AU_ROOT = Path(__file__).resolve().parents[3]
