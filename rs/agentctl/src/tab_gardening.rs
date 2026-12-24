@@ -97,9 +97,13 @@ impl PinState {
 /// Read `REGISTRY/tab-hygiene.pin`.
 #[must_use]
 pub fn read_pin(registry: &Path) -> PinState {
-    match fs::read(registry.join(PIN_FILE)) {
-        Ok(bytes) => PinState::Present(String::from_utf8_lossy(&bytes).trim().to_owned()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PinState::Absent,
+    // Unreadable is still an opt-out (#3437 review), so a pipe or
+    // a dangling link lands there instead of hanging a pass or
+    // reading as the absence that lets gardening run. Only true
+    // absence is `Absent`.
+    match crate::subagents::read_regular_file(&registry.join(PIN_FILE)) {
+        Ok(Some(bytes)) => PinState::Present(String::from_utf8_lossy(&bytes).trim().to_owned()),
+        Ok(None) => PinState::Absent,
         Err(error) => PinState::Unreadable(error.to_string()),
     }
 }
@@ -152,13 +156,18 @@ fn write_json_atomic(path: &Path, document: &Value) -> Result<()> {
     write_text_atomic(path, &text)
 }
 
+/// One configuration document, or `None` when nothing stands
+/// there. The config reader's terms (#3437 review): the duty and
+/// unit writers refuse a pipe or a dangling link by name instead
+/// of hanging or replacing it with a fresh document, while
+/// runner detection's own `.ok().flatten()` still degrades to no
+/// recorded units.
 fn read_json_opt(path: &Path) -> Result<Option<Value>> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
+    match crate::restore::read_config_text(path)? {
+        Some(text) => serde_json::from_str(&text)
             .map(Some)
             .map_err(|error| fail(format!("invalid {}: {error}", path.display()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(fail(format!("cannot read {}: {error}", path.display()))),
+        None => Ok(None),
     }
 }
 
@@ -1444,6 +1453,18 @@ const APPLY_FIX: &str = "let the keeper garden it, or run one pass now: agentctl
 const ENABLE_FIX: &str = "run agentctl tabs enable";
 const ENABLE_TIMER_FIX: &str = "run agentctl tabs enable --timer";
 
+// The openings and fixes of the `tab-hygiene` failures
+// `verify_row` can produce, shared with the manifest's closed
+// projection (#3437 review). The projection classifies on these
+// rather than trusting a failing row's text, so the producer and
+// the classifier name the same strings.
+pub(crate) const CONFIG_UNREADABLE_EVIDENCE: &str = "the watch configuration cannot be read";
+pub(crate) const TAB_INVARIANTS_BROKEN_EVIDENCE: &str = "tab invariants broken: ";
+pub(crate) const TAB_INVARIANTS_UNPROVEN_EVIDENCE: &str = "tab invariants cannot be proven: ";
+pub(crate) const CONFIG_UNREADABLE_FIX: &str =
+    "fix watch.json or restore.json in the registry, then rerun agentctl tabs check";
+pub(crate) const TAB_INVARIANTS_FIX: &str = "run agentctl tabs check and fix what it names";
+
 /// The fix for one dead viewer (#2791). A keeper pass heals only
 /// when nothing makes it report-only, so a pin or a duty that is off
 /// is named first; repair recreates a named viewer despite either,
@@ -1539,11 +1560,8 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
         // still stand (#2878 S3).
         unproven.push(CheckRow::new(
             "config-unreadable",
-            format!("the watch configuration cannot be read: {error}"),
-            Some(
-                "fix watch.json or restore.json in the registry, then rerun agentctl tabs check"
-                    .to_owned(),
-            ),
+            format!("{CONFIG_UNREADABLE_EVIDENCE}: {error}"),
+            Some(CONFIG_UNREADABLE_FIX.to_owned()),
         ));
         return finish(violations, held, unproven);
     }
@@ -1798,24 +1816,57 @@ pub fn verify_row(report: &CheckReport) -> Value {
             })
             .unwrap_or_default()
     };
+    // A watch configuration that wouldn't load names its file here,
+    // ahead of the row names (#3437 review). The names alone said
+    // only `config-unreadable`, while the file and the reason are
+    // what an operator has to act on; a runner violation beside it
+    // mustn't be the reason that name goes missing either, since no
+    // live tab was judged at all. That loader text can quote the
+    // file itself, so it belongs to this standalone row only: the
+    // manifest's closed projection replaces the whole line with a
+    // class.
+    let config_error = document["unproven"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["name"] == "config-unreadable"));
     // Held only when nothing is broken and nothing is unproven: a pin
     // holds the runner rows, never the live-tab facts, so a pinned
     // registry with a broken or unprovable tab still fails here exactly
     // as `tabs check` exits nonzero for it.
-    let (status, evidence, fix) = if !names("violations").is_empty() {
+    let (status, evidence, fix) = if let Some(row) = config_error {
+        // The other names ride behind the file, since a dead runner
+        // or an unchecked journal beside it is still a failure the
+        // standalone check names.
+        let mut others = names("violations");
+        others.extend(
+            names("unproven")
+                .into_iter()
+                .filter(|name| name != "config-unreadable"),
+        );
+        let mut evidence = row["evidence"]
+            .as_str()
+            .unwrap_or(CONFIG_UNREADABLE_EVIDENCE)
+            .to_owned();
+        if !others.is_empty() {
+            evidence.push_str(&format!("; also {}", others.join(", ")));
+        }
+        ("fail", evidence, row["fix"].as_str().map(str::to_owned))
+    } else if !names("violations").is_empty() {
         (
             "fail",
-            format!("tab invariants broken: {}", names("violations").join(", ")),
-            Some("run agentctl tabs check and fix what it names".to_owned()),
+            format!(
+                "{TAB_INVARIANTS_BROKEN_EVIDENCE}{}",
+                names("violations").join(", ")
+            ),
+            Some(TAB_INVARIANTS_FIX.to_owned()),
         )
     } else if !names("unproven").is_empty() {
         (
             "fail",
             format!(
-                "tab invariants cannot be proven: {}",
+                "{TAB_INVARIANTS_UNPROVEN_EVIDENCE}{}",
                 names("unproven").join(", ")
             ),
-            Some("run agentctl tabs check and fix what it names".to_owned()),
+            Some(TAB_INVARIANTS_FIX.to_owned()),
         )
     } else if !names("held").is_empty() {
         (
@@ -6994,5 +7045,98 @@ mod tests {
             }),
             UnitProbe::Unknown("systemctl could not run".to_owned())
         );
+    }
+
+    #[test]
+    fn a_piped_restore_config_refuses_tab_unit_writes() {
+        // #3437 review: the unit writers read the configuration
+        // on the loader's terms, so a pipe or a dangling link
+        // refuses instead of hanging or becoming a fresh document
+        // that drops the rest of the configuration. Runner
+        // detection keeps its own degradation: no recorded units.
+        use std::os::unix::fs::FileTypeExt;
+
+        let (root, registry) = scratch("piped-config");
+        let path = registry.join("restore.json");
+        fs::remove_file(&path).unwrap();
+        crate::restore::pipe_at(&path);
+        // One budget per operation that meets the pipe (#3437
+        // review), with the fixture and the fake built outside all
+        // three, so a hot machine can't spend one operation's
+        // budget on another's setup.
+        let health = root.join("watch/health.json");
+        let host = FakeHost::new(&registry, &health);
+        let recorded_registry = registry.clone();
+        let recorded = crate::restore::without_hanging(
+            "record tab unit",
+            std::slice::from_ref(&path),
+            move || {
+                record_restore_unit(&recorded_registry, KEEPER_UNIT)
+                    .unwrap_err()
+                    .to_string()
+            },
+        );
+        let removed_registry = registry.clone();
+        let removed = crate::restore::without_hanging(
+            "remove tab unit",
+            std::slice::from_ref(&path),
+            move || {
+                remove_restore_units(&removed_registry, &[KEEPER_UNIT])
+                    .unwrap_err()
+                    .to_string()
+            },
+        );
+        let detect_registry = registry.clone();
+        let facts = crate::restore::without_hanging(
+            "detect tab runner",
+            std::slice::from_ref(&path),
+            move || detect_runner(&detect_registry, &host, Some(&health)).restore_units,
+        );
+        assert!(recorded.contains("not a regular file"), "{recorded}");
+        assert!(removed.contains("not a regular file"), "{removed}");
+        assert!(
+            facts.is_empty(),
+            "runner detection invented units: {facts:?}"
+        );
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(registry.join("gone"), &path).unwrap();
+        assert!(record_restore_unit(&registry, KEEPER_UNIT).is_err());
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_piped_or_dangling_tab_pin_is_still_an_opt_out() {
+        // #3437 review: unreadable was always an opt-out; what
+        // changed is that a pipe reaches it instead of hanging a
+        // pass, and a dangling link stops reading as the absence
+        // that lets gardening run.
+        let (root, registry) = scratch("piped-pin");
+        let path = registry.join(PIN_FILE);
+        crate::restore::pipe_at(&path);
+        let read_registry = registry.clone();
+        let state = crate::restore::without_hanging(
+            "tab pin read",
+            std::slice::from_ref(&path),
+            move || read_pin(&read_registry),
+        );
+        assert!(matches!(state, PinState::Unreadable(_)), "{state:?}");
+        assert!(state.display_reason().is_some());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(registry.join("gone"), &path).unwrap();
+        let state = read_pin(&registry);
+        assert!(matches!(state, PinState::Unreadable(_)), "{state:?}");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read_pin(&registry), PinState::Absent);
+        fs::write(&path, "  owner said no\n").unwrap();
+        assert_eq!(
+            read_pin(&registry),
+            PinState::Present("owner said no".to_owned())
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

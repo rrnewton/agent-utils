@@ -1490,7 +1490,7 @@ fn promote_accepts_the_printed_marker_and_refuses_it_after_replacement() {
     let (fixture, mut record) = failed_codex_launch();
     let old_marker = crate::subagents::token_marker(&record.token);
     record.token = "replacement-generation".to_owned();
-    fixture.manager().save(&record).unwrap();
+    rewrite_record_raw(&fixture, &record);
     let error = fixture
         .manager()
         .promote("liteinst", Some(&old_marker))
@@ -1530,7 +1530,7 @@ fn bind_profile_accepts_the_printed_marker_and_refuses_it_after_replacement() {
     let mut record = fixture.manager().load("foreign").unwrap();
     let old_token = record.token.clone();
     record.token = "replacement-generation".to_owned();
-    fixture.manager().save(&record).unwrap();
+    rewrite_record_raw(&fixture, &record);
     let error = fixture
         .manager()
         .bind_profile(
@@ -2279,6 +2279,39 @@ fn harness_switch_handoff_journal_is_reachable_by_the_live_token() {
     assert!(!restarts.join(format!("{}.json", before.token)).exists());
     let journal = restarts.join(format!("{}.json", after.token));
     assert!(journal.exists(), "no journal under the live token");
+    // A plain restart refuses the owed handoff instead of journalling
+    // over it (#3437 review). Adoption preserved the journal's other
+    // fields and promised the switch could still be rerun, but the
+    // restart accepts only `exiting` or `exited` as a prior journal,
+    // so the handoff fell through to `planned` and success removed
+    // it: the prompts survived in the carry while the owed slot
+    // rebind and the notice didn't. The refusal names the rerun with
+    // the token's marker, and it leaves every byte where it stood.
+    let standing = fs::read(&journal).unwrap();
+    let error = fixture
+        .manager()
+        .restart("worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "agent 'worker' has an owed harness-switch handoff; rerun `agentctl restart \
+             worker --switch-profile codex-fast --expected-token {}` to finish it instead \
+             of a plain restart, which would journal over it. Nothing changed",
+            crate::subagents::token_marker(&after.token)
+        )),
+        "{error}"
+    );
+    assert!(
+        !error.contains(&after.token) && !error.contains(&before.token),
+        "the refusal printed a raw token: {error}"
+    );
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        standing,
+        "the refusal rewrote the handoff"
+    );
+    assert_eq!(fixture.manager().load("worker").unwrap().token, after.token);
     // The operator's explicit resume is what ends human input
     // ownership, and it's allowed beside a handoff journal alone:
     // a guarded resume would leave the rerun unable to queue the
@@ -2398,6 +2431,7 @@ fn replace_options(brief: &str) -> ReplaceOptions {
         new_name: None,
         bindings: RenameBindings::Refuse,
         brief_inspected: false,
+        abandon_candidate: false,
         keep_checkout: false,
         task: None,
         bases: Vec::new(),
@@ -2429,6 +2463,72 @@ fn typed(fixture: &Fixture) -> Vec<String> {
     }
     walk(&fixture.root.join("registry/agents"), &mut texts);
     texts
+}
+
+/// Every directory and file in a lane's queue, by relative path,
+/// with each one's mode and a file's exact bytes: what a refused
+/// replace has to leave standing, lock files included. The root
+/// itself stands under the empty path, so a lane nobody ever queued
+/// for reads as no queue at all rather than an empty one a refusal
+/// could quietly create.
+type QueueTree = BTreeMap<PathBuf, (u32, Option<Vec<u8>>)>;
+
+fn queue_tree(fixture: &Fixture, name: &str) -> QueueTree {
+    let root = fixture.manager().queue(name).unwrap();
+    let mut tree = BTreeMap::new();
+    match fs::metadata(&root) {
+        Ok(metadata) => {
+            tree.insert(
+                PathBuf::new(),
+                (metadata.permissions().mode() & 0o777, None),
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return tree,
+        Err(error) => panic!("queue root {}: {error}", root.display()),
+    }
+    fn walk(root: &Path, path: &Path, tree: &mut QueueTree) {
+        for entry in fs::read_dir(path).unwrap().filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_owned();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            if path.is_dir() {
+                tree.insert(relative, (mode, None));
+                walk(root, &path, tree);
+            } else {
+                tree.insert(relative, (mode, Some(fs::read(&path).unwrap())));
+            }
+        }
+    }
+    walk(&root, &root, &mut tree);
+    tree
+}
+
+/// Four prompts queued for the old task, one of them in `inbox.v2/`,
+/// and optionally one an earlier cancellation already settled.
+fn queue_old_prompts(fixture: &Fixture, name: &str, settled: bool) {
+    let manager = fixture.manager();
+    for id in ["old-1", "old-2", "old-3"] {
+        manager
+            .queue_identified(name, &format!("also fix {id}"), None, None, Some(id))
+            .unwrap();
+    }
+    manager
+        .queue_identified(
+            name,
+            "also fix old-4 before it expires",
+            Some(agent::now_millis() + 3_600_000),
+            None,
+            Some("old-4"),
+        )
+        .unwrap();
+    if settled {
+        manager
+            .queue_identified(name, "settled earlier", None, None, Some("old-done"))
+            .unwrap();
+        manager
+            .cancel_message(name, "old-done", "set aside earlier")
+            .unwrap();
+    }
 }
 
 #[test]
@@ -2542,6 +2642,41 @@ fn replace_keeps_prompts_queued_for_the_old_task_out_of_the_new_one() {
         result["queued_carried"].as_array().unwrap().len(),
         1,
         "only the brief should carry: {result}"
+    );
+    // A replace that goes through keeps its cancellation, and says
+    // so plainly: the prompt was set aside untyped, it isn't pending
+    // for the new session, and the archived generation holds it in
+    // `cancelled/` with the reason recorded. Custody only ever puts
+    // prompts back when the replace refuses.
+    assert_eq!(
+        result["replace"]["pending_cancelled"][0]["outcome"], "set_aside",
+        "{result}"
+    );
+    assert!(
+        fixture
+            .manager()
+            .pending_prompts("mu-worker")
+            .unwrap()
+            .iter()
+            .all(|(id, _)| id != "old-1"),
+        "a cancelled prompt is pending again after a successful replace"
+    );
+    let archived = fs::read_dir(fixture.root.join("registry/archive"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("queue/cancelled/old-1.json"))
+        .find(|path| path.is_file())
+        .expect("the archived generation doesn't hold the cancelled prompt");
+    let document: Value = serde_json::from_slice(&fs::read(&archived).unwrap()).unwrap();
+    assert_eq!(document["delivery_state"], "cancelled", "{document}");
+    // The words, with the custody set that cancelled it after them:
+    // a concurrent replace writes the same words under its own set,
+    // so the words alone were never this operation's to claim.
+    let detail = document["cancel_detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("queued for the task this replace ended (custody ")
+            && detail.ends_with(')'),
+        "{document}"
     );
 }
 
@@ -3019,8 +3154,15 @@ fn replace_recovers_a_crash_after_the_rename() {
                 "delivery_order": {"kind": "barrier", "sequence": 0}}),
     )
     .unwrap();
+    // Under the published token, where a handoff copy really stands
+    // (#3437 review): the filename is what binds the journal to the
+    // renamed lane, while the document still names the generation
+    // and the name the operation started from. Planting it under
+    // `oldtoken` asked a name scan to find a journal no lineage
+    // names, which is exactly the stale journal that scan used to
+    // lend a later lane.
     agent::atomic_json(
-        &restarts.join("oldtoken.json"),
+        &restarts.join(format!("{}.json", record.token)),
         &json!({
             "schema": "agentctl-restart/v1", "name": "mu-worker",
             "token": "oldtoken", "phase": "handoff", "session": "fresh",
@@ -3235,8 +3377,19 @@ fn slot_the_lane(fixture: &Fixture) {
 /// journal beside the row at the starting generation), `unreadable`
 /// (the recycle dies after ACTIVE and status can't read the journal
 /// it left), `targetless` (it dies before ACTIVE and status couldn't
-/// validate the journal's target) and `no-journals` (status carries
-/// no `interrupted_journals` array at all). The journal reports carry
+/// validate the journal's target), `no-journals` (status carries
+/// no `interrupted_journals` array at all), `dirty-restore-fails`
+/// (the preflight refuses a dirty tree after making the queue's
+/// inbox unwritable once, so the restore's writes fail while
+/// `cancelled/` still takes them), `dirty-journal-stuck` (the
+/// preflight refuses after making the journal directory unwritable
+/// once, so the restore can put the queue back and take the custody
+/// out of its own writable subdirectory, but can't remove the
+/// journal beside it), `brief-arrival` (the recycle
+/// lands somebody else's prompt under the journal's brief id, with
+/// an ordinary arrival beside it) and `brief-tombstone` (the recycle
+/// lands a lone cancellation tombstone for the brief's id instead,
+/// again with an ordinary arrival beside it). The journal reports carry
 /// `recycle_target` exactly as wrkslots now spells it, null on the
 /// finish and unreadable ones, and the pinned recycle's target records
 /// the base commit as its `base_ref`, as the real journal does.
@@ -3276,7 +3429,13 @@ case "$*" in
 '__PREFLIGHT__'|'__PINNED_PREFLIGHT__')
   if [ -e '__LOG__.recycled' ] || [ -e '__LOG__.journal' ]; then
     echo 'preflight after the recycle' >&2; exit 2; fi
-  if [ "$mode" = dirty ] || [ -e '__LOG__.dirty' ]; then
+  if [ "$mode" = dirty ] || [ -e '__LOG__.dirty' ] || [ "$mode" = dirty-restore-fails ] || [ "$mode" = dirty-journal-stuck ]; then
+    if [ "$mode" = dirty-restore-fails ] && [ ! -e '__LOG__.chmodded' ]; then
+      touch '__LOG__.chmodded'
+      chmod 500 '__ROOT__/registry/agents/mu-worker/queue/inbox'; fi
+    if [ "$mode" = dirty-journal-stuck ] && [ ! -e '__LOG__.chmodded' ]; then
+      touch '__LOG__.chmodded'
+      chmod 500 '__ROOT__/registry/.restarts'; fi
     echo '{"message":"checkout product has uncommitted changes; state: REFUSED -- nothing changed","refusal_class":"operator","remedy":"commit or discard them","retryable":true,"schema":1,"status":"refused"}'
     echo 'REFUSED: checkout product has uncommitted changes' >&2; exit 3; fi
   # The markers stand for other work landing after this check.
@@ -3296,6 +3455,25 @@ case "$*" in
     touch '__LOG__.unreadable' '__LOG__.recycled'; exit 86; fi
   if [ "$mode" = targetless ] && [ ! -e '__LOG__.targetless' ]; then
     touch '__LOG__.targetless'; exit 86; fi
+  if [ "$mode" = brief-arrival ]; then python3 -c '
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+journal = next((root / "registry/.restarts").glob("*.json"))
+brief = json.loads(journal.read_text())["replace"]["message_id"]
+queue = root / "registry/agents/mu-worker/queue/inbox"
+for name, text in [(brief, "somebody elses prompt"), ("arrival-2", "also this")]:
+    (queue / f"{name}.json").write_text(json.dumps({"id": name, "text": text, "queued_at": 1760000000.0, "delivery_attempts": 0}) + "\n")
+' '__ROOT__'; fi
+  if [ "$mode" = brief-tombstone ]; then python3 -c '
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+journal = next((root / "registry/.restarts").glob("*.json"))
+brief = json.loads(journal.read_text())["replace"]["message_id"]
+queue = root / "registry/agents/mu-worker/queue"
+(queue / "cancel").mkdir(parents=True, exist_ok=True)
+(queue / "cancel" / f"{brief}.json").write_text(json.dumps({"id": brief, "reason": "not wanted", "cancelled_at": 1760000000.0}) + "\n")
+(queue / "inbox/arrival-2.json").write_text(json.dumps({"id": "arrival-2", "text": "also this", "queued_at": 1760000000.0, "delivery_attempts": 0}) + "\n")
+' '__ROOT__'; fi
   touch '__LOG__.recycled'
   echo '{"schema":1,"status":"recycled","dry_run":false,"preflight":false,"slot":"slot-a","previous":{"agent":"mu-worker","generation":1,"task":"old"},"agent":"mu-parser","generation":2,"task":"parser-fix","owner_process":"unbound","checkouts":[{"name":"product","branch":"mu-parser/parser-fix","base_ref":"1111111111111111111111111111111111111111","base_sha":"1111111111111111111111111111111111111111"}]}' ;;
 '__RECYCLE_OTHER__'|'__PREFLIGHT_OTHER__')
@@ -3983,10 +4161,12 @@ fn replace_judges_prompts_that_arrive_during_the_idle_wait() {
 }
 
 #[test]
-fn a_preflight_refusal_names_the_prompts_already_cancelled() {
-    // The cancellation happens during the wait and the preflight then
-    // refuses the dirty tree, which removes the planned journal. The
-    // error has to name the prompt, because nothing else records it.
+fn a_preflight_refusal_puts_back_prompts_that_arrived_during_the_wait() {
+    // The prompt arrives after the first queue check, the wait cancels
+    // it so no drain types it into the old session, and the preflight
+    // then refuses the dirty tree. Custody puts the arrival back as a
+    // pending prompt rather than leaving the error to name a prompt
+    // the caller has lost, which is what this case used to pin.
     let fixture = finished_muse("mu-worker");
     let (script, log) = slotted_wrkslots(&fixture, "dirty");
     slot_the_lane(&fixture);
@@ -4020,8 +4200,28 @@ fn a_preflight_refusal_names_the_prompts_already_cancelled() {
     });
     let error = result.unwrap_err().to_string();
     assert!(error.contains("uncommitted"), "{error}");
-    assert!(error.contains("arrival-1"), "{error}");
-    assert!(error.contains("already cancelled"), "{error}");
+    assert!(!error.contains("already cancelled"), "{error}");
+    assert_eq!(
+        fixture
+            .manager()
+            .pending_prompts("mu-worker")
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["arrival-1"],
+        "the refused replace kept its cancellation of the arrival"
+    );
+    let tree = queue_tree(&fixture, "mu-worker");
+    assert!(
+        tree.contains_key(Path::new("inbox/arrival-1.json")),
+        "{tree:?}"
+    );
+    assert!(
+        !tree.contains_key(Path::new("cancelled/arrival-1.json"))
+            && !tree.contains_key(Path::new("cancel/arrival-1.json")),
+        "the restore left this replace's cancellation behind: {tree:?}"
+    );
     assert!(
         !fixture
             .client
@@ -4452,6 +4652,980 @@ fn a_replace_settles_a_standing_debt_before_anything_is_typed() {
 }
 
 #[test]
+fn a_dirty_slot_refusal_leaves_the_queue_byte_for_byte_as_it_stood() {
+    // The reported loss: four prompts queued for the old task, a
+    // cancellation that has to run before the exit can judge anything
+    // (it's the fence against a drain), and only then the slot
+    // preflight at the final proof refusing the dirty tree. A live
+    // lane reaches that check through the exit and a dead one right
+    // after its queue is judged, so both paths answer here, and the
+    // whole queue tree — every directory, file, mode and byte —
+    // stands exactly as it did before the call.
+    for dead in [false, true] {
+        let fixture = finished_muse("mu-worker");
+        let (script, _log) = slotted_wrkslots(&fixture, "dirty");
+        slot_the_lane(&fixture);
+        queue_old_prompts(&fixture, "mu-worker", true);
+        if dead {
+            fixture
+                .client
+                .dead_panes
+                .lock()
+                .unwrap()
+                .insert("owned".to_owned());
+            fixture
+                .client
+                .custom_alive
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        let before = queue_tree(&fixture, "mu-worker");
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        let mut options = slotted_replace_options();
+        options.pending = ReplacePending::Cancel;
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script);
+        let error = manager
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("uncommitted"), "dead={dead}: {error}");
+        assert_eq!(
+            queue_tree(&fixture, "mu-worker"),
+            before,
+            "dead={dead}: a refused replace changed the queue"
+        );
+        assert_eq!(
+            fixture
+                .manager()
+                .pending_prompts("mu-worker")
+                .unwrap()
+                .len(),
+            4,
+            "dead={dead}"
+        );
+        assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+        assert!(
+            !fixture
+                .root
+                .join(format!("registry/.restarts/{token}.json"))
+                .exists(),
+            "dead={dead}: a refused replace left a journal"
+        );
+        assert!(
+            !fixture
+                .client
+                .runs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|run| run == "/exit"),
+            "dead={dead}: the session exited for a slot that couldn't recycle"
+        );
+    }
+}
+
+#[test]
+fn a_composer_draft_refusal_leaves_the_queue_byte_for_byte_as_it_stood() {
+    // The screen checks stand at the same final proof as the slot
+    // preflight, and this queue has no `cancel/` or `cancelled/`
+    // before the call, so the restore has to take the empty
+    // directories its own cancellations created back out too.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "cx-worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: strings(&["--yolo"]),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    for flag in [&fixture.client.started, &fixture.client.exit_to_shell] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    *fixture.client.screen.lock().unwrap() =
+        Some("\u{2022} done\n\n\u{bb} a human typed this\n\n  model \u{b7} /work\n".to_owned());
+    queue_old_prompts(&fixture, "cx-worker", false);
+    let before = queue_tree(&fixture, "cx-worker");
+    let mut options = replace_options("New work");
+    options.force = true;
+    options.pending = ReplacePending::Cancel;
+    let error = fixture
+        .manager()
+        .replace("cx-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("draft"), "{error}");
+    assert_eq!(
+        queue_tree(&fixture, "cx-worker"),
+        before,
+        "a refused replace changed the queue"
+    );
+    assert!(!fixture
+        .client
+        .keys_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, k)| k == "ctrl+u"));
+}
+
+#[test]
+fn replace_refuses_a_brief_id_the_queue_already_knows_before_cancelling() {
+    // The brief only queues after the exit, so an id already standing
+    // in the queue would otherwise refuse past the cancellation, the
+    // exit and the recycle. This refusal can move, so it does.
+    let fixture = finished_muse("mu-worker");
+    queue_old_prompts(&fixture, "mu-worker", true);
+    let before = queue_tree(&fixture, "mu-worker");
+    for id in ["old-1", "old-done"] {
+        let mut options = replace_options("New work");
+        options.pending = ReplacePending::Cancel;
+        options.message_id = Some(id.to_owned());
+        let error = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--message-id"), "{id}: {error}");
+        assert!(error.contains(id), "{id}: {error}");
+        assert_eq!(queue_tree(&fixture, "mu-worker"), before, "{id}");
+        // The plan answers the same way, changing nothing either.
+        assert!(fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .is_err());
+        assert_eq!(queue_tree(&fixture, "mu-worker"), before, "{id}");
+    }
+}
+
+/// The lane `name` now answers to, with its harness gone: its
+/// recorded pane rather than the one a revive may have moved it from.
+fn dead_recorded_lane(fixture: &Fixture, name: &str) {
+    let record = fixture.manager().load(name).unwrap();
+    if let Some(pane) = record.pane_id {
+        fixture.client.dead_panes.lock().unwrap().insert(pane);
+    }
+    fixture
+        .client
+        .custom_alive
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A lane whose harness is already gone, pane and pinned process both.
+fn dead_lane(fixture: &Fixture) {
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned());
+    fixture
+        .client
+        .custom_alive
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[test]
+fn a_rerun_after_a_kill_in_the_wait_restores_the_first_runs_prompts() {
+    // The shape memory couldn't cover: the first run cancels the old
+    // task's prompts, writes its planned journal, cancels an arrival
+    // during the idle wait, and dies outright — no refusal path runs,
+    // and the planned journal never learned about the arrival. The
+    // rerun then refuses at the dirty slot, and it has to give back
+    // the whole set rather than only what it cancelled itself.
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "dirty");
+    slot_the_lane(&fixture);
+    queue_old_prompts(&fixture, "mu-worker", true);
+    let before = queue_tree(&fixture, "mu-worker");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    let mut options = slotted_replace_options();
+    options.when_idle = true;
+    options.pending = ReplacePending::Cancel;
+    super::super::revive::kill_once("replace-pending-cancelled");
+    let crashed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("shell-command")
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fixture
+                .manager()
+                .queue_identified(
+                    "mu-worker",
+                    "also fix the old thing",
+                    None,
+                    None,
+                    Some("arrival-1"),
+                )
+                .unwrap();
+            *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+        });
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut manager = fixture.manager();
+            manager.revive_wrkslots_executable = Some(script.clone());
+            manager.replace("mu-worker", &options)
+        }))
+    });
+    assert!(crashed.is_err(), "the kill didn't land");
+    // Exactly what a kill leaves: a planned journal that names the
+    // first cancellations and not the arrival, custody holding the
+    // whole set, and an empty pending queue.
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "planned", "{doc}");
+    assert!(
+        !doc["replace"]["pending_cancelled"]
+            .to_string()
+            .contains("arrival-1"),
+        "the planned journal learned about the arrival: {doc}"
+    );
+    assert!(fs::read_to_string(&custody).unwrap().contains("arrival-1"));
+    assert!(fixture
+        .manager()
+        .pending_prompts("mu-worker")
+        .unwrap()
+        .is_empty());
+
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    let mut after = queue_tree(&fixture, "mu-worker");
+    let arrival = after
+        .remove(Path::new("inbox/arrival-1.json"))
+        .expect("the arrival didn't go back")
+        .1
+        .expect("the arrival isn't a file");
+    assert!(String::from_utf8_lossy(&arrival).contains("also fix the old thing"));
+    assert_eq!(
+        after, before,
+        "the rerun's refusal kept the first run's cancellations"
+    );
+    assert!(!journal.exists(), "a clean refusal left the journal");
+    assert!(!custody.exists(), "a clean refusal left the custody");
+    assert_eq!(
+        fixture
+            .manager()
+            .pending_prompts("mu-worker")
+            .unwrap()
+            .len(),
+        5
+    );
+}
+
+#[test]
+fn custody_before_the_journal_survives_a_kill_in_the_interrupt_window() {
+    // A forced replace used to cancel first and only write `planned`
+    // after its interrupt, so a kill in that window left cancelled
+    // prompts with no journal and no custody at all. The claim
+    // journals `planned` before the locks drop now, and the custody
+    // stands beside it holding the whole cancelled set, so a rerun
+    // finds both and gives the prompts back on its refusal.
+    let fixture = finished_muse("mu-worker");
+    let (script, _log) = slotted_wrkslots(&fixture, "dirty");
+    slot_the_lane(&fixture);
+    queue_old_prompts(&fixture, "mu-worker", true);
+    dead_lane(&fixture);
+    let before = queue_tree(&fixture, "mu-worker");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let mut options = slotted_replace_options();
+    options.pending = ReplacePending::Cancel;
+    super::super::revive::kill_once("replace-initial-cancelled");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script.clone());
+        manager.replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    let planned: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(planned["phase"], "planned", "{planned}");
+    assert!(custody.is_file(), "the cancellations left no custody");
+    assert!(fixture
+        .manager()
+        .pending_prompts("mu-worker")
+        .unwrap()
+        .is_empty());
+
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!journal.exists() && !custody.exists());
+}
+
+#[test]
+fn a_failed_restore_keeps_the_cancelled_copies_and_the_journal() {
+    // The preflight refuses a dirty tree after the inbox stops
+    // taking writes, while `cancelled/` still does. The restore has
+    // to keep every cancelled copy it couldn't replace, and it has
+    // to keep the journal and custody that name the operation, so a
+    // rerun can finish the job once the lane takes writes again.
+    let fixture = finished_muse("mu-worker");
+    let (script, _log) = slotted_wrkslots(&fixture, "dirty-restore-fails");
+    slot_the_lane(&fixture);
+    for id in ["old-1", "old-2", "old-3"] {
+        fixture
+            .manager()
+            .queue_identified("mu-worker", &format!("also fix {id}"), None, None, Some(id))
+            .unwrap();
+    }
+    dead_lane(&fixture);
+    let before = queue_tree(&fixture, "mu-worker");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let mut options = slotted_replace_options();
+    options.pending = ReplacePending::Cancel;
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script.clone());
+    let error = manager
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert!(
+        error.contains("putting the cancelled prompts back also failed"),
+        "{error}"
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    for id in ["old-1", "old-2", "old-3"] {
+        assert!(
+            queue.join(format!("cancelled/{id}.json")).is_file(),
+            "{id} lost its only copy to a failed restore write"
+        );
+    }
+    assert!(journal.is_file(), "a failed restore removed the journal");
+    assert!(custody.is_file(), "a failed restore removed the custody");
+
+    fs::set_permissions(queue.join("inbox"), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!journal.exists() && !custody.exists());
+}
+
+#[test]
+fn a_brief_id_taken_during_the_recycle_is_never_adopted() {
+    // The early check can't close this window, because the brief
+    // only queues after the exit and the recycle: somebody else's
+    // prompt lands under the journal's brief id while wrkslots
+    // recycles the slot, with an ordinary arrival beside it. A
+    // caller's id and a derived one get the same answer, the
+    // arrivals stay standing because the brief is judged first, and
+    // the journal remains for a rerun.
+    for message_id in [Some("brief-1".to_owned()), None] {
+        let fixture = finished_muse("mu-worker");
+        let (script, _log) = slotted_wrkslots(&fixture, "brief-arrival");
+        slot_the_lane(&fixture);
+        fixture
+            .manager()
+            .queue_identified("mu-worker", "also fix old-1", None, None, Some("old-1"))
+            .unwrap();
+        dead_lane(&fixture);
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        let mut options = slotted_replace_options();
+        options.pending = ReplacePending::Cancel;
+        options.message_id = message_id;
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script);
+        let error = manager
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"));
+        let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        let id = doc["replace"]["message_id"].as_str().unwrap().to_owned();
+        assert!(error.contains(&id), "{error}");
+        assert!(error.contains("different prompt"), "{error}");
+        assert!(error.contains("won't adopt it"), "{error}");
+        assert_eq!(doc["phase"], "exited", "{doc}");
+        let pending: Vec<String> = fixture
+            .manager()
+            .pending_prompts("mu-worker")
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(pending.contains(&id), "{pending:?}");
+        assert!(pending.contains(&"arrival-2".to_owned()), "{pending:?}");
+        assert!(
+            !typed(&fixture)
+                .iter()
+                .any(|text| text.contains("## Your task")),
+            "the brief queued somewhere anyway"
+        );
+        assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+    }
+}
+
+#[test]
+fn a_tombstone_for_the_brief_during_the_wait_refuses_before_the_exit() {
+    // A tombstone doesn't disturb the idle proof, so only judging
+    // the brief id at every poll catches it while custody can still
+    // give the queue back. Left to the queue, the next drain would
+    // set the brief aside in silence.
+    let fixture = finished_muse("mu-worker");
+    let (script, _log) = slotted_wrkslots(&fixture, "happy");
+    slot_the_lane(&fixture);
+    queue_old_prompts(&fixture, "mu-worker", true);
+    let before = queue_tree(&fixture, "mu-worker");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    let mut options = slotted_replace_options();
+    options.when_idle = true;
+    options.pending = ReplacePending::Cancel;
+    options.message_id = Some("brief-1".to_owned());
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The planned journal proves every check that can move
+            // is behind us; the lane stays working until the
+            // tombstone stands, so no final proof can beat it.
+            while !journal.is_file() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fixture
+                .manager()
+                .cancel_message("mu-worker", "brief-1", "not wanted")
+                .unwrap();
+            *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+        });
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script);
+        manager.replace("mu-worker", &options)
+    });
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("tombstone"), "{error}");
+    assert!(error.contains("brief-1"), "{error}");
+    let mut after = queue_tree(&fixture, "mu-worker");
+    assert!(after.remove(Path::new("cancel/brief-1.json")).is_some());
+    assert_eq!(after, before, "the refusal kept its cancellations");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "the session exited past a tombstoned brief"
+    );
+}
+
+#[test]
+fn a_tombstone_for_the_brief_during_the_recycle_files_it_owed() {
+    // No poll or commit point can close this window, because a
+    // cancel takes no lock the exit holds and the recycle runs
+    // after it. Refusing in the hold that queues the brief kept
+    // this run's own `exited` journal, but it left the operator
+    // no verb: every rerun met the same lone tombstone, and
+    // inspection had no filing to close. The journal's prompt
+    // therefore files as the cancelled brief that tombstone
+    // names, the arrival beside it still joins custody, and the
+    // tail names the brief owed until somebody inspects the pane.
+    let fixture = finished_muse("mu-worker");
+    let (script, _log) = slotted_wrkslots(&fixture, "brief-tombstone");
+    slot_the_lane(&fixture);
+    fixture
+        .manager()
+        .queue_identified("mu-worker", "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let mut options = slotted_replace_options();
+    options.pending = ReplacePending::Cancel;
+    options.message_id = Some("brief-1".to_owned());
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let result = manager.replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(result["replace"]["brief_delivered"], false, "{result}");
+    let notes = result["notes"].to_string();
+    assert!(notes.contains("brief-1"), "{result}");
+    assert!(notes.contains("still owed"), "{result}");
+    assert!(notes.contains("set aside untyped (not wanted)"), "{result}");
+    assert!(notes.contains("--brief-inspected"), "{result}");
+    assert_eq!(
+        result["replace"]["arrivals_cancelled"],
+        json!(["arrival-2"]),
+        "{result}"
+    );
+    let new = fixture.manager().load("mu-parser").unwrap();
+    assert_ne!(new.token, token);
+    assert!(
+        !fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"))
+            .exists(),
+        "the predecessor's journal still answers for the live lane"
+    );
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", new.token));
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "handoff", "{doc}");
+    assert!(
+        doc["replace"]["brief_owed"].to_string().contains("brief-1"),
+        "the journal didn't record the brief it owes: {doc}"
+    );
+    let queue = fixture.manager().queue("mu-parser").unwrap();
+    let brief = agent::read_private_json(&queue.join("cancelled/brief-1.json")).unwrap();
+    assert_eq!(brief["id"], "brief-1", "{brief}");
+    assert_eq!(brief["cancel_reason"], "cancelled", "{brief}");
+    assert_eq!(brief["cancel_detail"], "not wanted", "{brief}");
+    assert_eq!(
+        brief["delivery_order"],
+        json!({"kind": "barrier", "sequence": 0}),
+        "{brief}"
+    );
+    assert!(
+        brief["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("## Your task")),
+        "the filing isn't the journal's brief whole: {brief}"
+    );
+    assert!(
+        !queue.join("cancel/brief-1.json").exists(),
+        "the spent tombstone crossed beside its filing"
+    );
+    assert!(
+        !queue.join("inbox/brief-1.json").exists(),
+        "the brief stays queued under its tombstone"
+    );
+    assert!(queue.join("cancelled/arrival-2.json").is_file());
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("## Your task")),
+        "the cancelled brief typed anyway"
+    );
+
+    // An uninspected rerun keeps the journal, and the inspected
+    // rerun the note names closes it without queueing the task.
+    let result = manager.replace("mu-worker", &options).unwrap();
+    assert!(
+        result["notes"].to_string().contains("still owed"),
+        "{result}"
+    );
+    assert!(journal.is_file());
+    options.brief_inspected = true;
+    let result = manager.replace("mu-worker", &options).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists(), "the inspected rerun left its journal");
+    assert!(queue.join("cancelled/brief-1.json").is_file());
+    assert!(!queue.join("inbox/brief-1.json").exists());
+}
+
+#[test]
+fn a_committed_rerun_files_a_lone_tombstone_and_keeps_a_settled_brief() {
+    // The committed shapes a rerun can actually stand in. An
+    // `exited` journal keeps standing and an `exiting` one is
+    // already past its commit point, while a `planned` rewrite
+    // can still carry the custody an earlier commit took over,
+    // so none of them has a restore to refuse through. A lone
+    // tombstone files the journal's prompt as its cancelled
+    // brief in each shape, and a brief an `exiting` rerun finds
+    // cancelled or failed keeps that phase, exactly as an
+    // `exited` one already did. The plan promises each rerun,
+    // and inspection is the verb that closes every one.
+    for (shape, phase, settle) in [
+        ("exited-tombstone", "exited", "cancel"),
+        ("exiting-tombstone", "exiting", "cancel"),
+        ("planned-committed-tombstone", "planned", "cancel"),
+        ("exiting-cancelled", "exiting", "cancelled"),
+        ("exiting-failed", "exiting", "failed"),
+    ] {
+        let fixture = finished_muse("mu-worker");
+        let record = fixture.manager().load("mu-worker").unwrap();
+        let brief = composed_brief("mu-worker", "New work");
+        let journal = standing_replace_journal(
+            &fixture,
+            &record,
+            phase,
+            "11111111-1111-4111-8111-111111111111",
+            &brief,
+            "New work",
+            "brief-1",
+        );
+        if shape == "planned-committed-tombstone" {
+            let mut doc = agent::read_private_json(&journal).unwrap();
+            doc["replace"]["custody_committed"] = json!("0123456789abcdef0123456789abcdef");
+            agent::atomic_json(&journal, &doc).unwrap();
+        }
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        if settle == "cancel" {
+            queue_item(
+                &queue,
+                "cancel",
+                "brief-1",
+                json!({"id": "brief-1", "reason": "not wanted", "cancelled_at": 1760000000.0}),
+            );
+        } else {
+            queue_item(
+                &queue,
+                settle,
+                "brief-1",
+                json!({"id": "brief-1", "text": brief, "queued_at": 1.0,
+                       "delivery_error": "the paste may have been submitted",
+                       "cancel_reason": "cancelled", "cancel_detail": "set aside by hand"}),
+            );
+        }
+        let mut options = replace_options("New work");
+        options.message_id = Some("brief-1".to_owned());
+        let plan = fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{shape}: the plan refused its own rerun: {error}"));
+        assert_eq!(plan["rerun"], "interrupted", "{shape}: {plan}");
+
+        let result = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{shape}: {error}"));
+        let notes = result["notes"].to_string();
+        assert!(notes.contains("still owed"), "{shape}: {result}");
+        assert!(notes.contains("--brief-inspected"), "{shape}: {result}");
+        assert_eq!(
+            result["replace"]["brief_delivered"], false,
+            "{shape}: {result}"
+        );
+        let filed = if settle == "cancel" {
+            "cancelled"
+        } else {
+            settle
+        };
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        assert!(
+            queue.join(format!("{filed}/brief-1.json")).is_file(),
+            "{shape}: the brief doesn't stand {filed}: {:?}",
+            queue_ids(&queue)
+        );
+        assert!(
+            !queue.join("inbox/brief-1.json").exists()
+                && !queue.join("cancel/brief-1.json").exists(),
+            "{shape}: a pending copy or spent tombstone stands beside the filing"
+        );
+        if settle == "cancel" {
+            let document = agent::read_private_json(&queue.join("cancelled/brief-1.json")).unwrap();
+            assert_eq!(
+                document["cancel_detail"], "not wanted",
+                "{shape}: {document}"
+            );
+            assert!(
+                document["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("## Your task")),
+                "{shape}: the filing isn't the journal's brief whole: {document}"
+            );
+        }
+        if settle == "failed" {
+            let document = agent::read_private_json(&queue.join("failed/brief-1.json")).unwrap();
+            assert_eq!(
+                document["delivery_order"],
+                json!({"kind": "barrier", "sequence": 0}),
+                "{shape}: a failed brief has to keep holding the queue"
+            );
+        }
+        let new = fixture.manager().load("mu-worker").unwrap();
+        assert_ne!(new.token, record.token, "{shape}");
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{}.json", new.token));
+        assert!(journal.is_file(), "{shape}: the journal doesn't stand");
+
+        options.brief_inspected = true;
+        let result = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{shape}: the inspected rerun: {error}"));
+        assert_eq!(result["notes"], json!([]), "{shape}: {result}");
+        assert!(
+            !journal.exists(),
+            "{shape}: the inspected rerun left its journal"
+        );
+        assert!(
+            queue.join(format!("{filed}/brief-1.json")).is_file(),
+            "{shape}: inspection moved the filing it closed over"
+        );
+    }
+}
+
+#[test]
+fn a_paused_marker_or_handoff_rerun_files_the_brief_its_tombstone_names() {
+    // The two places ensuring the brief couldn't see the whole
+    // picture. A marker rerun's inspected judge leaves a lone
+    // tombstone in the archive, where the finish queues the brief
+    // into the new queue; a handoff rerun meets the tombstone in
+    // the live queue itself. A paused lane never drains, so
+    // leaving either copy pending under its tombstone would keep
+    // the journal owed for work no drain may type and inspection
+    // couldn't close.
+    for shape in ["marker", "handoff"] {
+        let fixture = finished_muse("mu-worker");
+        dead_lane(&fixture);
+        let mut options = replace_options("Fix the parser");
+        options.message_id = Some("brief-1".to_owned());
+        if shape == "marker" {
+            super::super::revive::kill_once("fresh-marker-saved");
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fixture.manager().replace("mu-worker", &options)
+            }));
+            assert!(crashed.is_err(), "{shape}: the kill didn't land");
+        } else {
+            let result = fixture.manager().replace("mu-worker", &options).unwrap();
+            assert!(
+                result["notes"].to_string().contains("brief-1"),
+                "{shape}: {result}"
+            );
+        }
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        let standing = if shape == "marker" { "inbox" } else { "failed" };
+        assert!(
+            queue.join(format!("{standing}/brief-1.json")).is_file(),
+            "{shape}: the brief doesn't stand {standing}: {:?}",
+            queue_ids(&queue)
+        );
+        // The brief leaves, an ordinary cancel of the freed id
+        // leaves its tombstone alone, and the lane stands paused
+        // by the rerun. A fresh replace refuses a paused lane, so
+        // the pause goes on the record the journal pins, as one
+        // landing during the operation would leave it.
+        fs::remove_file(queue.join(format!("{standing}/brief-1.json"))).unwrap();
+        let mut record = fixture.manager().load("mu-worker").unwrap();
+        record.paused = true;
+        fixture.manager().save_as_owner(&record).unwrap();
+        fixture
+            .manager()
+            .cancel_message("mu-worker", "brief-1", "not wanted")
+            .unwrap();
+        assert!(queue.join("cancel/brief-1.json").is_file(), "{shape}");
+
+        if shape == "handoff" {
+            let result = fixture.manager().replace("mu-worker", &options).unwrap();
+            assert!(
+                result["notes"]
+                    .to_string()
+                    .contains("set aside untyped (not wanted)"),
+                "{shape}: {result}"
+            );
+        }
+        options.brief_inspected = true;
+        let result = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{shape}: the inspected rerun: {error}"));
+        assert_eq!(result["notes"], json!([]), "{shape}: {result}");
+        assert_eq!(
+            result["replace"]["brief_delivered"], false,
+            "{shape}: {result}"
+        );
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        let document = agent::read_private_json(&queue.join("cancelled/brief-1.json"))
+            .unwrap_or_else(|error| panic!("{shape}: no cancelled filing: {error}"));
+        assert_eq!(
+            document["cancel_detail"], "not wanted",
+            "{shape}: {document}"
+        );
+        assert!(
+            !queue.join("inbox/brief-1.json").exists()
+                && !queue.join("cancel/brief-1.json").exists(),
+            "{shape}: a pending copy or spent tombstone stands beside the filing"
+        );
+        assert_eq!(
+            fs::read_dir(fixture.root.join("registry/.restarts"))
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0,
+            "{shape}: the inspected rerun left its journal"
+        );
+        assert!(
+            fixture.manager().load("mu-worker").unwrap().paused,
+            "{shape}: the rerun resumed the lane"
+        );
+    }
+}
+
+#[test]
+fn a_plan_refuses_a_planned_rerun_whose_brief_was_tombstoned() {
+    // The dry plan meets the real run's pre-marker judge on an
+    // interrupted route without the marker, so it can't promise a
+    // rerun the entry judge refuses over a lone tombstone.
+    let fixture = finished_muse("mu-worker");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let brief = composed_brief("mu-worker", "New work");
+    standing_replace_journal(
+        &fixture,
+        &record,
+        "planned",
+        "11111111-1111-4111-8111-111111111111",
+        &brief,
+        "New work",
+        "brief-1",
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    queue_item(
+        &queue,
+        "cancel",
+        "brief-1",
+        json!({"id": "brief-1", "reason": "not wanted", "cancelled_at": 1760000000.0}),
+    );
+    let mut options = replace_options("New work");
+    options.message_id = Some("brief-1".to_owned());
+    let error = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("tombstone"), "{error}");
+    assert!(error.contains("brief-1"), "{error}");
+    assert!(
+        error.contains("different --message-id"),
+        "the refusal names no route out: {error}"
+    );
+}
+
+#[test]
+fn queue_first_holds_an_id_to_the_prompt_it_was_asked_to_queue() {
+    // A rerun's own pending brief is the one shape `queue_first`
+    // answers cleanly. Every other shape an id can stand in refuses
+    // by name, and the arrivals beside it stay, because the brief
+    // is judged before anything is cancelled.
+    let fixture = finished_muse("mu-worker");
+    let manager = fixture.manager();
+    let queue = manager.queue("mu-worker").unwrap();
+    assert!(manager
+        .queue_first("mu-worker", "the brief", "brief-1")
+        .unwrap()
+        .is_empty());
+    manager
+        .queue_identified("mu-worker", "an arrival", None, None, Some("arrival-1"))
+        .unwrap();
+    assert_eq!(
+        manager
+            .queue_first("mu-worker", "the brief", "brief-1")
+            .unwrap(),
+        ["arrival-1"],
+        "a rerun's own brief didn't answer cleanly"
+    );
+
+    manager
+        .queue_identified(
+            "mu-worker",
+            "somebody elses prompt",
+            None,
+            None,
+            Some("foreign-1"),
+        )
+        .unwrap();
+    manager
+        .queue_identified(
+            "mu-worker",
+            "another arrival",
+            None,
+            None,
+            Some("arrival-2"),
+        )
+        .unwrap();
+    let error = manager
+        .queue_first("mu-worker", "the brief", "foreign-1")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("different prompt"), "{error}");
+    assert!(
+        queue.join("inbox/arrival-2.json").is_file(),
+        "an arrival was cancelled past the refusal"
+    );
+
+    manager
+        .cancel_message("mu-worker", "tomb-1", "not wanted")
+        .unwrap();
+    let error = manager
+        .queue_first("mu-worker", "the brief", "tomb-1")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("tombstone"), "{error}");
+
+    manager
+        .queue_identified(
+            "mu-worker",
+            "somebody elses prompt",
+            None,
+            None,
+            Some("done-1"),
+        )
+        .unwrap();
+    fs::rename(
+        queue.join("inbox/done-1.json"),
+        queue.join("processed/done-1.json"),
+    )
+    .unwrap();
+    let error = manager
+        .queue_first("mu-worker", "the brief", "done-1")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already delivered"), "{error}");
+
+    assert!(manager
+        .queue_first("mu-worker", "the brief", "brief-1")
+        .is_ok());
+    manager
+        .cancel_message("mu-worker", "brief-1", "not wanted")
+        .unwrap();
+    let error = manager
+        .queue_first("mu-worker", "the brief", "brief-1")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("set aside untyped"), "{error}");
+}
+
+#[test]
 fn a_replace_journal_write_never_becomes_a_stub() {
     let fixture = Fixture::new();
     let path = fixture.root.join("journal.json");
@@ -4488,6 +5662,13630 @@ fn a_replace_journal_write_never_becomes_a_stub() {
     assert_eq!(doc["replace"]["arrivals_cancelled"][0], "arrival-1");
 }
 
+/// A lane holding replace queue custody no journal claims: the old
+/// task's prompts stand cancelled under custody keyed to the token,
+/// and no journal names the brief, the policy or anything else about
+/// the operation that took them. Current production journals
+/// the initial phase before the first cancellation, so the fixture kills a
+/// real replace at the cancellations and then removes exactly that
+/// initial journal. What remains is the state an older build's crash
+/// (or a journal lost beside its custody) still leaves, and the one
+/// `settle_orphan_custody` explicitly defends; the tests below judge
+/// that on-disk state, not a claim about how this build reached it.
+fn orphaned_custody(dead: bool) -> (Fixture, String, PathBuf, PathBuf, QueueTree) {
+    orphaned_custody_for(dead, None)
+}
+
+/// [`orphaned_custody`] under a generation the test names, for the
+/// masking tests: a minted token is 32 hex, which shape masking
+/// would hide anyway, so only an unshaped one proves the wrap site
+/// knew the path.
+fn orphaned_custody_for(
+    dead: bool,
+    token: Option<&str>,
+) -> (Fixture, String, PathBuf, PathBuf, QueueTree) {
+    let fixture = finished_muse("mu-worker");
+    if let Some(token) = token {
+        retoken_lane(&fixture, "mu-worker", token);
+    }
+    queue_old_prompts(&fixture, "mu-worker", true);
+    if dead {
+        dead_lane(&fixture);
+    }
+    let before = queue_tree(&fixture, "mu-worker");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let mut options = replace_options("New work");
+    options.pending = ReplacePending::Cancel;
+    super::super::revive::kill_once("replace-initial-cancelled");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    let planned: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(planned["phase"], "planned", "{planned}");
+    fs::remove_file(&journal).unwrap();
+    assert!(custody.is_file(), "the cancellations left no custody");
+    assert!(fixture
+        .manager()
+        .pending_prompts("mu-worker")
+        .unwrap()
+        .is_empty());
+    (fixture, token, journal, custody, before)
+}
+
+#[test]
+fn an_orphan_set_faces_the_fresh_replaces_own_policy() {
+    // Custody without a journal identifies no operation, so the
+    // next replace can't adopt it. Adopting it was the bug: the
+    // waiting queue stood empty because the first run had cancelled
+    // it, so a replace under the default refuse policy, or
+    // `--finish-pending-first`, passed its policy check and kept
+    // cancellations it never consented to. The set goes back first
+    // now, and each policy then answers for the prompts it can see.
+    for (policy, named) in [
+        (ReplacePending::Refuse, "--cancel-pending"),
+        (ReplacePending::FinishFirst, "can't drain"),
+    ] {
+        let (fixture, token, journal, custody, before) = orphaned_custody(true);
+        let mut options = replace_options("Other work entirely");
+        options.pending = policy;
+        let error = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(named), "{policy:?}: {error}");
+        assert_eq!(
+            queue_tree(&fixture, "mu-worker"),
+            before,
+            "{policy:?}: the orphan set didn't go back whole"
+        );
+        assert!(!journal.exists() && !custody.exists(), "{policy:?}");
+        assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+        assert_eq!(
+            fixture
+                .manager()
+                .pending_prompts("mu-worker")
+                .unwrap()
+                .len(),
+            4,
+            "{policy:?}"
+        );
+    }
+}
+
+#[test]
+fn a_harness_switch_settles_an_orphan_set_before_it_starts() {
+    // The worse half of the same hole. A switch takes no custody of
+    // its own and the custody subdirectory is invisible to the
+    // journal scanners, so it used to exit, revive and mint a new
+    // token while other senders' prompts stood cancelled under a
+    // file keyed to the old one, where nothing would look again. The
+    // prompts go back before the switch judges anything now, which
+    // its own idle-and-empty-queue proof is what shows here.
+    let (fixture, token, journal, custody, before) = orphaned_custody(false);
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("prompt(s) queued"), "{error}");
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!journal.exists() && !custody.exists());
+    let record = fixture.manager().load("mu-worker").unwrap();
+    assert_eq!(record.token, token, "the switch minted a token anyway");
+    assert_eq!(record.harness, "muse");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "the session exited past the restored queue"
+    );
+}
+
+#[test]
+fn a_plain_restart_and_a_bare_revive_refuse_standing_custody() {
+    // The paths the switch fix didn't reach. A plain restart and a
+    // bare revive asked only whether a switch journal stood, and
+    // custody lives where that scanner never looks, so a replace
+    // killed before journalling itself left exactly the lane each
+    // one accepts: its queue looks empty, and a dead harness needs
+    // no restart at all. Either one minted a token while other
+    // senders' prompts stood cancelled under the old one. Both
+    // refuse the custody file itself now, changing nothing, and the
+    // replace they name settles the set under its own policy.
+    let (fixture, token, journal, custody, before) = orphaned_custody(true);
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("replace queue custody standing"),
+        "{plan}"
+    );
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("replace queue custody standing"), "{error}");
+    assert!(
+        error.contains("rerun a replace or harness switch"),
+        "{error}"
+    );
+    assert!(error.contains("instead of a bare revive"), "{error}");
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+    assert!(!journal.exists(), "a refused revive left a restart journal");
+    assert!(
+        !revive_journal.exists(),
+        "a refused revive journalled itself"
+    );
+    assert!(custody.is_file(), "a refused revive took the custody out");
+    assert!(fixture
+        .manager()
+        .pending_prompts("mu-worker")
+        .unwrap()
+        .is_empty());
+
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("old-1"), "{error}");
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!journal.exists() && !custody.exists());
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    let (fixture, token, journal, custody, before) = orphaned_custody(false);
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("replace queue custody standing"), "{error}");
+    assert!(error.contains("instead of a plain restart"), "{error}");
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+    assert!(!journal.exists(), "a refused restart journalled itself");
+    assert!(
+        !revive_journal.exists(),
+        "a refused restart left a revive journal"
+    );
+    assert!(custody.is_file(), "a refused restart took the custody out");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "the session exited past standing custody"
+    );
+
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("old-1"), "{error}");
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!journal.exists() && !custody.exists());
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+}
+
+/// An ordinary `exited` restart journal at this generation's own
+/// path, in the shape a restart that exited its harness leaves.
+fn ordinary_exited_journal(fixture: &Fixture, journal: &Path, token: &str) {
+    let record = fixture.manager().read_record("mu-worker").unwrap();
+    agent::create_private_directory(
+        journal.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
+    agent::atomic_json(
+        journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "old_token": token, "phase": "exited",
+            "session": record.effective_native_session().map(|n| n.value)
+                .or_else(|| record.session_value.clone()),
+            "discarded_queued_input": [], "stopped_background_items": [],
+        }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn custody_beside_a_restart_or_revive_journal_settles_first_and_then_finishes() {
+    // Settle-first is the remedy, and it has to finish (#3437 loser
+    // retirement). Older custody whose journal went missing can
+    // stand beside a journal an older build wrote, and the fences
+    // alone deadlocked that lane: the restart refused the custody,
+    // the revive refused the journal, and the replace every refusal
+    // named refused both, with the prompts cancelled for ever. The
+    // replace now judges the exact allowance, puts the prompts
+    // back, and refuses naming the one route that finishes the
+    // lane. Each leg runs that route, since a refusal naming a
+    // rerun nobody tried is how the deadlock passed in the first
+    // place.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    settle_by_later_decision(&queue, "old-1");
+    ordinary_exited_journal(&fixture, &journal, &token);
+    let standing = fs::read(&journal).unwrap();
+    let restart = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        restart.contains("replace queue custody standing"),
+        "{restart}"
+    );
+    let revive = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(revive.contains("interrupted restart"), "{revive}");
+    assert!(custody.is_file(), "a bare refusal settled the custody");
+
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("this run put the cancelled prompts back")
+            && error.contains("run `agentctl restart mu-worker` now")
+            && error.contains("except old-1"),
+        "{error}"
+    );
+    assert!(!custody.exists(), "the settle kept the custody: {error}");
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        standing,
+        "the settle rewrote the journal it doesn't own"
+    );
+    assert!(
+        queue.join("inbox/old-2.json").is_file(),
+        "the prompts didn't go back"
+    );
+    assert!(
+        queue.join("cancelled/old-1.json").is_file(),
+        "the later decision was overruled"
+    );
+    let carry = unrestored_carry(&fixture, &token);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+
+    // The named route, finishing the lane rather than refusing it
+    // again: the restored prompts replay, the one a later decision
+    // settled stays named, and no custody or carry is left behind.
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(
+        result["replayed_prompts"].to_string().contains("old-2"),
+        "{result}"
+    );
+    assert!(
+        !journal.exists() && !custody.exists() && !carry.exists(),
+        "{result}"
+    );
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+
+    // The pending half, built by a real revive: the custody goes
+    // aside while the revive archives the old generation and dies,
+    // then stands beside the pending journal, which is where an
+    // upgrade finds it.
+    let pending_lane = |ordinary: bool| {
+        let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+        settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+        let aside = fixture.root.join("custody-aside.json");
+        fs::rename(&custody, &aside).unwrap();
+        super::super::revive::fail_once("archived");
+        assert!(fixture
+            .manager()
+            .revive("mu-worker", false, None, TIMEOUT)
+            .is_err());
+        fs::rename(&aside, &custody).unwrap();
+        if ordinary {
+            // The record is archived by now, so the journal is
+            // planted from the token alone, as an older restart
+            // would have left it before its revive archived the lane.
+            agent::atomic_json(
+                &journal,
+                &json!({
+                    "schema": "agentctl-restart/v1", "name": "mu-worker",
+                    "old_token": token, "phase": "exited", "session": "thread",
+                    "discarded_queued_input": [], "stopped_background_items": [],
+                }),
+            )
+            .unwrap();
+        }
+        let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+        (fixture, token, journal, custody, revive_journal)
+    };
+    let (fixture, token, journal, custody, revive_journal) = pending_lane(false);
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"));
+    assert!(!fixture.root.join("registry/agents/mu-worker").exists());
+    let standing = fs::read(&revive_journal).unwrap();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("replace queue custody standing"),
+        "{plan}"
+    );
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("replace queue custody standing"), "{error}");
+
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("back in the queue that generation occupies")
+            && error.contains("run `agentctl revive mu-worker` now")
+            && error.contains("except old-1"),
+        "{error}"
+    );
+    assert!(!custody.exists(), "the settle kept the custody: {error}");
+    assert_eq!(fs::read(&revive_journal).unwrap(), standing);
+    assert!(
+        archive.join("queue/inbox/old-2.json").is_file(),
+        "the prompts didn't go back into the archived queue"
+    );
+    assert!(archive.join("queue/cancelled/old-1.json").is_file());
+    assert!(!journal.exists(), "the settle left a restart journal");
+    let carry = unrestored_carry(&fixture, &token);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(
+        result["queued_carried"].to_string().contains("old-2"),
+        "{result}"
+    );
+    assert!(
+        !revive_journal.exists() && !custody.exists() && !carry.exists(),
+        "{result}"
+    );
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+
+    // Both journals at once, which is the restart that left a
+    // revive pending. The restart resumes its own journal and the
+    // revive inside it, so that's the route the refusal has to
+    // name, and it has to work.
+    let (fixture, token, journal, custody, revive_journal) = pending_lane(true);
+    let (restart_bytes, revive_bytes) = (
+        fs::read(&journal).unwrap(),
+        fs::read(&revive_journal).unwrap(),
+    );
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("run `agentctl restart mu-worker` now") && error.contains("except old-1"),
+        "{error}"
+    );
+    assert!(!custody.exists(), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), restart_bytes);
+    assert_eq!(fs::read(&revive_journal).unwrap(), revive_bytes);
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_or_else(|error| panic!("the named restart didn't finish both journals: {error}"));
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(
+        result.to_string().contains("old-2"),
+        "the restored prompts didn't cross: {result}"
+    );
+    assert!(
+        !journal.exists()
+            && !revive_journal.exists()
+            && !custody.exists()
+            && !unrestored_carry(&fixture, &token).exists(),
+        "{result}"
+    );
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+
+    // The allowance is exact, though. A rename journal or a second
+    // switch reserving the lane keeps the custody exactly where it
+    // stands, since restoring a queue underneath an operation this
+    // run never judged is what the fence exists to refuse.
+    for shape in ["rename", "second-journal"] {
+        let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+        ordinary_exited_journal(&fixture, &journal, &token);
+        if shape == "rename" {
+            let record = fixture.manager().read_record("mu-worker").unwrap();
+            let directory = fixture.root.join("registry/.renames");
+            agent::create_private_directory(&directory, "test renames", false, false).unwrap();
+            agent::atomic_json(
+                &directory.join(format!("{token}.json")),
+                &json!({
+                    "schema": "agentctl-rename/v1", "token": token,
+                    "old": "mu-worker", "new": "mu-parser", "adapter": "herdr-pane",
+                    "pane_id": record.pane_id, "tab_id": record.tab_id,
+                    "terminal_id": record.terminal_id, "workspace_id": record.workspace_id,
+                    "journal_id": "0123456789abcdef0123456789abcdef", "started_at": 1.0,
+                }),
+            )
+            .unwrap();
+        } else {
+            // No lineage names it, so it isn't a loser the entry may
+            // retire on the way past either.
+            let second = fixture
+                .root
+                .join("registry/.restarts/stale-generation.json");
+            same_harness_switch_journal(&fixture, &second, &["stale-1"]);
+            clear_switch_marker(&fixture, "mu-worker");
+        }
+        let custody_bytes = fs::read(&custody).unwrap();
+        let journal_bytes = fs::read(&journal).unwrap();
+        let error = fixture
+            .manager()
+            .replace("mu-worker", &replace_options("Other work entirely"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !error.contains("put the cancelled prompts back"),
+            "{shape}: the settle ran beside a journal it doesn't own: {error}"
+        );
+        assert_eq!(
+            fs::read(&custody).unwrap(),
+            custody_bytes,
+            "{shape}: {error}"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), journal_bytes, "{shape}");
+        let queue = fixture.root.join("registry/agents/mu-worker/queue");
+        assert!(
+            queue.join("cancelled/old-1.json").is_file()
+                && !queue.join("inbox/old-2.json").exists(),
+            "{shape}: a refused settle moved prompts"
+        );
+        assert!(retired_files(&fixture).is_empty(), "{shape}");
+    }
+}
+
+/// Settle one cancelled prompt by a later decision instead: the
+/// document custody left in `cancelled/` now carries another
+/// sender's cancel under its own reason, so a restore may neither
+/// resurrect the prompt nor overrule the decision.
+fn settle_by_later_decision(queue: &Path, id: &str) {
+    let path = queue.join(format!("cancelled/{id}.json"));
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        doc["cancel_detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("custody")),
+        "the prompt didn't stand under custody's own cancel: {doc}"
+    );
+    doc["cancel_reason"] = json!("cancelled");
+    doc["cancel_detail"] = json!("the sender changed their mind");
+    agent::atomic_json(&path, &doc).unwrap();
+}
+
+/// Where a settle records what it couldn't put back while a restart
+/// or a pending revive still has to finish.
+fn unrestored_carry(fixture: &Fixture, token: &str) -> PathBuf {
+    fixture.root.join(format!(
+        "registry/.restarts/custody/{token}.unrestored.json"
+    ))
+}
+
+/// The generation `name` answers to now holds no carry (#3437
+/// review). Checking the old token's path proves nothing about
+/// consumption, since the finish deletes that copy itself when it
+/// moves the set, so every finished operation has to be asked about
+/// the published token or deleting its consumption call stays green.
+fn published_carry_gone(fixture: &Fixture, name: &str, result: &Value) -> String {
+    let published = fixture.manager().load(name).unwrap();
+    assert!(
+        !unrestored_carry(fixture, &published.token).exists(),
+        "the finished operation left the carry it named under the published token: {result}"
+    );
+    published.token
+}
+
+#[test]
+fn finishing_a_restart_names_the_custody_a_later_decision_settled() {
+    // The carry settles before the restart journals itself here;
+    // the test above covers custody that only settles beside the
+    // standing journal. What
+    // still matters is the finish. The restart journal learned
+    // nothing about old-1, so only the carry can keep the restart
+    // that finishes it from reporting a clean queue.
+    let (fixture, token, journal, custody, carry) = settled_without_a_journal();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(!custody.exists());
+    assert!(queue.join("inbox/old-2.json").is_file());
+    assert!(
+        queue.join("cancelled/old-1.json").is_file(),
+        "the later decision was overruled"
+    );
+    let record = fixture.manager().load("mu-worker").unwrap();
+    agent::atomic_json(
+        &journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "old_token": token, "phase": "exited",
+            "session": record.effective_native_session().map(|n| n.value)
+                .or_else(|| record.session_value.clone()),
+            "discarded_queued_input": [], "stopped_background_items": [],
+        }),
+    )
+    .unwrap();
+
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    let warnings = result["warnings"].to_string();
+    assert!(warnings.contains("except old-1"), "{result}");
+    assert!(
+        warnings.contains("a later decision had set aside"),
+        "{result}"
+    );
+    assert!(
+        result["replayed_prompts"].to_string().contains("old-2"),
+        "{result}"
+    );
+    assert!(
+        !result["replayed_prompts"].to_string().contains("old-1"),
+        "the settled prompt replayed: {result}"
+    );
+    assert!(
+        result["queued_archived"]
+            .to_string()
+            .contains("the sender changed their mind"),
+        "{result}"
+    );
+    let settled: Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .manager()
+                .queue("mu-worker")
+                .unwrap()
+                .join("cancelled/old-1.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settled["cancel_detail"], "the sender changed their mind");
+    assert!(!journal.exists(), "the finished restart left its journal");
+    assert!(!carry.exists(), "the finished restart left the carry");
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+}
+
+#[test]
+fn finishing_a_pending_revive_names_the_custody_a_later_decision_settled() {
+    // The same shape one step later: the set settles first, then a
+    // real revive archives the old generation and dies beside the
+    // carry. The finish has to name that carry rather than report
+    // a clean queue, whichever order produced it.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"));
+    assert!(!fixture.root.join("registry/agents/mu-worker").exists());
+    assert!(
+        archive.join("queue/inbox/old-2.json").is_file(),
+        "the rest didn't travel into the archived queue"
+    );
+    assert!(
+        archive.join("queue/cancelled/old-1.json").is_file(),
+        "the later decision was overruled"
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(&carry).unwrap()).unwrap();
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1"]), "{doc}");
+    assert_eq!(doc["agent"], "mu-worker", "{doc}");
+    assert_eq!(doc["token"], json!(token), "{doc}");
+
+    // A plan finishes nothing, so it consumes nothing either, but it
+    // does read the carry: the set it would finish is named here
+    // rather than only in the real run.
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_ne!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert!(
+        plan["warnings"].to_string().contains("except old-1"),
+        "{plan}"
+    );
+    assert!(carry.is_file() && revive_journal.is_file(), "{plan}");
+
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    let warnings = result["warnings"].to_string();
+    assert!(warnings.contains("except old-1"), "{result}");
+    assert!(
+        warnings.contains("a later decision had set aside"),
+        "{result}"
+    );
+    assert!(
+        result["queued_carried"].to_string().contains("old-2"),
+        "{result}"
+    );
+    assert!(
+        !result["queued_carried"].to_string().contains("old-1"),
+        "the settled prompt carried as pending: {result}"
+    );
+    assert!(
+        result["queued_archived"]
+            .to_string()
+            .contains("the sender changed their mind"),
+        "{result}"
+    );
+    let settled: Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .manager()
+                .queue("mu-worker")
+                .unwrap()
+                .join("cancelled/old-1.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settled["cancel_detail"], "the sender changed their mind");
+    assert!(!revive_journal.exists(), "the revive left its journal");
+    assert!(!carry.exists(), "the finished revive left the carry");
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+}
+
+/// Orphan custody with no journal beside it, settled by a replace
+/// that then refused on the restored queue: `old-1` stands under a
+/// later decision, the custody is gone, and the carry is what holds
+/// the set.
+fn settled_without_a_journal() -> (Fixture, String, PathBuf, PathBuf, PathBuf) {
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    settle_by_later_decision(&queue, "old-1");
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(!journal.exists() && !custody.exists(), "{error}");
+    let carry = unrestored_carry(&fixture, &token);
+    let doc: Value = serde_json::from_slice(&fs::read(&carry).unwrap()).unwrap();
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1"]), "{doc}");
+    assert_eq!(doc["agent"], "mu-worker", "{doc}");
+    assert_eq!(doc["token"], json!(token), "{doc}");
+    (fixture, token, journal, custody, carry)
+}
+
+/// A carry standing beside a real pending journal, for the tests
+/// that only need that shape: the set settled before the revive
+/// started, then the revive archived the old generation and died,
+/// with `old-1` under a later decision in its queue.
+fn settled_pending_revive() -> (Fixture, String, PathBuf, PathBuf) {
+    // Settle first, then let a real revive die archived beside the
+    // carry. Custody beside a pending journal has its own remedy
+    // test; the carry beside a real pending journal is what every
+    // caller below judges.
+    let (fixture, token, journal, _custody, carry) = settled_without_a_journal();
+    super::super::revive::fail_once("archived");
+    assert!(fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .is_err());
+    assert!(!journal.exists());
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    assert!(revive_journal.is_file() && carry.is_file());
+    (fixture, token, revive_journal, carry)
+}
+#[test]
+fn a_settle_with_no_journal_beside_it_holds_its_set_in_the_carry() {
+    // The plainest shape, and the one that got no carry: custody with
+    // nothing beside it settled into a local variable, so the first
+    // durable record was the `planned` journal after the target
+    // build, the launch plan and the pending policy. A kill in that
+    // window finds at most the new operation's own custody on a
+    // rerun, and a clean refusal removes the uncommitted journal, so
+    // either way the refusal sentence was the whole record.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    settle_by_later_decision(&queue, "old-1");
+    let mut options = replace_options("Other work entirely");
+    options.pending = ReplacePending::Cancel;
+    // Killed after this run cancelled what the settle put back. Its
+    // planned journal stands — the claim writes it before the locks
+    // drop — but the carry, not that journal, is what holds old-1.
+    super::super::revive::kill_once("replace-initial-cancelled");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    let planned: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(planned["phase"], "planned", "{planned}");
+    assert!(
+        custody.is_file(),
+        "the new operation left no custody of its own"
+    );
+    let own = fs::read_to_string(&custody).unwrap();
+    assert!(own.contains("old-2"), "{own}");
+    assert!(
+        !own.contains("old-1"),
+        "the new custody claimed a prompt it never cancelled: {own}"
+    );
+    let carry = unrestored_carry(&fixture, &token);
+    let doc: Value = serde_json::from_slice(&fs::read(&carry).unwrap()).unwrap();
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1"]), "{doc}");
+
+    // The rerun settles its predecessor's custody, and the replace
+    // that goes through names the prompt neither run could put back,
+    // once, then takes the carry with it.
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    let warnings = result["warnings"].to_string();
+    assert_eq!(
+        warnings.matches("except old-1").count(),
+        1,
+        "one run named the set twice: {result}"
+    );
+    assert!(!carry.exists() && !custody.exists(), "{result}");
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+
+    // The clean half: the slot preflight refuses a dirty tree after
+    // the planned journal stands, and the refusal removes that
+    // journal with the custody. The carry is what's left, and the
+    // replace that succeeds once the tree is clean names the set.
+    let fixture = finished_muse("mu-worker");
+    let (script, _log) = slotted_wrkslots(&fixture, "dirty");
+    slot_the_lane(&fixture);
+    queue_old_prompts(&fixture, "mu-worker", true);
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let mut options = slotted_replace_options();
+    options.pending = ReplacePending::Cancel;
+    super::super::revive::kill_once("replace-initial-cancelled");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script.clone());
+        manager.replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    assert!(journal.is_file() && custody.is_file());
+    settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(
+        !journal.exists() && !custody.exists(),
+        "the clean refusal kept a file: {error}"
+    );
+    let carry = unrestored_carry(&fixture, &token);
+    let doc: Value = serde_json::from_slice(&fs::read(&carry).unwrap()).unwrap();
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1"]), "{doc}");
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    let (script, _log) = slotted_wrkslots(&fixture, "happy");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let result = manager.replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(
+        result["warnings"].to_string().contains("except old-1"),
+        "{result}"
+    );
+    assert!(!carry.exists(), "{result}");
+    // The slotted options rename the lane, so the published record
+    // answers to its new name and `mu-worker` is gone on purpose.
+    assert_ne!(published_carry_gone(&fixture, "mu-parser", &result), token);
+
+    // And a bare revive finishes the same shape without any replace
+    // at all, which is why the carry is keyed to the generation
+    // rather than to an operation.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(
+        result["warnings"].to_string().contains("except old-1"),
+        "{result}"
+    );
+    assert!(
+        result["queued_archived"]
+            .to_string()
+            .contains("the sender changed their mind"),
+        "the later decision was overruled: {result}"
+    );
+    assert!(!carry.exists(), "{result}");
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+}
+
+#[test]
+fn abandoning_a_candidate_still_names_the_custody_it_couldnt_put_back() {
+    // The reason the carry lives outside the revive journal. This
+    // revive died at `launching`, before its candidate recorded a
+    // pane, so finishing it abandons that attempt whole — journal
+    // included — and launches again under a fresh one. A set recorded
+    // in either journal would have gone with the first or never been
+    // written into the second.
+    // The set settles first, so the carry stands beside the real
+    // journal this abandonment judges.
+    let (fixture, token, journal, custody, carry) = settled_without_a_journal();
+    super::super::revive::fail_once("launching");
+    assert!(fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .is_err());
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    let staged: Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .root
+                .join(format!("registry/.revives/{token}/new/agent.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let abandoned_token = staged["token"].as_str().unwrap().to_owned();
+    assert_eq!(staged["pane_id"], Value::Null, "{staged}");
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(!custody.exists() && !journal.exists());
+    assert!(queue.join("inbox/old-2.json").is_file());
+    assert!(revive_journal.is_file() && carry.is_file());
+
+    // The plan says the candidate goes and names the set the relaunch
+    // has to answer for, without abandoning anything itself.
+    let plan = fixture
+        .manager()
+        .revive_with("mu-worker", true, None, TIMEOUT, true)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("candidate is abandoned"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert!(revive_journal.is_file() && carry.is_file(), "{plan}");
+
+    let result = fixture
+        .manager()
+        .revive_with("mu-worker", false, None, TIMEOUT, true)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert!(
+        result["abandoned_candidate"]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("recorded no pane"),
+        "{result}"
+    );
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(
+        result["warnings"].to_string().contains("except old-1"),
+        "{result}"
+    );
+    assert!(
+        result["queued_carried"].to_string().contains("old-2"),
+        "{result}"
+    );
+    assert!(
+        !result["queued_carried"].to_string().contains("old-1"),
+        "the settled prompt carried as pending: {result}"
+    );
+    assert!(
+        result["queued_archived"]
+            .to_string()
+            .contains("the sender changed their mind"),
+        "the later decision was overruled: {result}"
+    );
+    let kept: Vec<PathBuf> = fs::read_dir(fixture.root.join("registry/.revives/.abandoned"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].join("journal.json").is_file(), "{kept:?}");
+    assert!(!revive_journal.exists() && !carry.exists(), "{result}");
+    let new = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(new.token, token);
+    assert_ne!(
+        new.token, abandoned_token,
+        "the abandoned candidate was published after all"
+    );
+    assert_eq!(
+        published_carry_gone(&fixture, "mu-worker", &result),
+        new.token
+    );
+}
+
+#[test]
+fn a_damaged_carry_blocks_the_plan_instead_of_only_the_real_revive() {
+    // A plan never read the carry, so a damaged one planned as a
+    // clean revive and only refused in `finish_revive` — past the
+    // launch, and past the point where restore and `revive --all`
+    // had decided this lane was theirs to start. Every plan shape
+    // reads it now, and the real revive judges it before it launches
+    // or abandons anything.
+    let damage = |carry: &Path| fs::write(carry, "{ not json\n").unwrap();
+
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert!(
+        plan["warnings"].to_string().contains("except old-1"),
+        "{plan}"
+    );
+    assert!(carry.is_file(), "the plan consumed the carry");
+    damage(&carry);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unrestored replace queue custody carry"),
+        "{plan}"
+    );
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unrestored replace queue custody carry"),
+        "{error}"
+    );
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+    assert!(
+        !fixture
+            .root
+            .join(format!("registry/.revives/{token}.json"))
+            .exists(),
+        "the real revive journalled a launch past a damaged carry"
+    );
+    assert!(carry.is_file(), "a damaged carry was taken out");
+
+    // Beside a pending journal the phase rides along, as it does for
+    // the custody fence, and nothing publishes.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    damage(&carry);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unrestored replace queue custody carry"),
+        "{plan}"
+    );
+    assert!(plan.get("transaction_phase").is_some(), "{plan}");
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unrestored replace queue custody carry"),
+        "{error}"
+    );
+    assert!(revive_journal.is_file() && carry.is_file());
+    assert!(
+        !fixture.root.join("registry/agents/mu-worker").exists(),
+        "a generation published past a damaged carry"
+    );
+    assert!(fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"))
+        .is_dir());
+
+    // An archived record's plan judges the carry where the record
+    // sits, on the same terms as the custody fence beside it.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"));
+    agent::create_private_directory(
+        archive.parent().unwrap(),
+        "test agent archive",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::rename(fixture.root.join("registry/agents/mu-worker"), &archive).unwrap();
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    damage(&carry);
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unrestored replace queue custody carry"),
+        "{plan}"
+    );
+    assert!(archive.is_dir(), "the plan renamed the archive back");
+    assert!(!fixture.root.join("registry/agents/mu-worker").exists());
+
+    // The skips still come first, because restore reads the alive
+    // row word for word as its resume proof: a lane nobody would
+    // revive isn't blocked on a carry either.
+    let (fixture, _token, _journal, _custody, carry) = settled_without_a_journal();
+    damage(&carry);
+    fixture.client.dead_panes.lock().unwrap().remove("owned");
+    fixture
+        .client
+        .custom_alive
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "skip", "{plan}");
+    assert_eq!(
+        plan["reason"], "recorded harness process is alive",
+        "{plan}"
+    );
+}
+
+#[test]
+fn an_error_after_the_revive_journal_goes_keeps_and_names_the_carry() {
+    // `finish_revive` discarded the carry before the reuse save and
+    // `status_record`, so an error in either left a published
+    // generation with neither journal nor carry and a set nobody had
+    // been told about. Keeping it under the old token wasn't enough
+    // either, because nothing builds a carry path from that token
+    // once the new generation stands. The checkpoint stands where
+    // those writes run, just after the journal's removal is synced.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    super::super::revive::fail_once("revive-journal-removed");
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("revive-journal-removed"), "{error}");
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(error.contains("a later decision had set aside"), "{error}");
+    assert!(!revive_journal.exists(), "the journal came back");
+    let published = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(published.token, token);
+    assert_eq!(published.lifecycle, "running");
+    assert!(!carry.exists(), "the carry stayed under the old token");
+    let moved = unrestored_carry(&fixture, &published.token);
+    let doc: Value = serde_json::from_slice(&fs::read(&moved).unwrap()).unwrap();
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1"]), "{doc}");
+    assert_eq!(doc["token"], json!(published.token), "{doc}");
+
+    // And the next operation finds it where the record points, which
+    // is the half a file under the old token couldn't offer.
+    dead_recorded_lane(&fixture, "mu-worker");
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert!(moved.is_file(), "the plan consumed the carry");
+}
+
+/// The carry a switch leaves when it settles orphan custody and
+/// then refuses the restored queue: no journal, a live lane, and a
+/// file recording the name it answered to then.
+fn lone_carry_live_lane() -> (Fixture, String, PathBuf) {
+    let (fixture, token, journal, custody, _before) = orphaned_custody(false);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    settle_by_later_decision(&queue, "old-1");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("prompt(s) queued"), "{error}");
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(!journal.exists() && !custody.exists(), "{error}");
+    let carry = unrestored_carry(&fixture, &token);
+    let doc: Value = serde_json::from_slice(&fs::read(&carry).unwrap()).unwrap();
+    assert_eq!(doc["agent"], "mu-worker", "{doc}");
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1"]), "{doc}");
+    (fixture, token, carry)
+}
+
+#[test]
+fn a_rename_doesnt_brick_a_lane_behind_a_lone_carry_or_standing_custody() {
+    // Rename refuses a pending revive and nothing else here, so
+    // reading the carry's recorded name as authoritative turned an
+    // ordinary rename into damage that blocked replace, restart,
+    // revive and the dry-run plan alike, behind a carry the operator
+    // never saw. The token identifies the generation in both files.
+    let (fixture, token, carry) = lone_carry_live_lane();
+    fixture.manager().rename("mu-worker", "mu-parser").unwrap();
+    assert_eq!(fixture.manager().load("mu-parser").unwrap().token, token);
+    // A replace reads the carry under the new name and refuses on
+    // the restored queue itself, naming what couldn't go back.
+    let error = fixture
+        .manager()
+        .replace("mu-parser", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("old-2"), "{error}");
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(!error.contains("can't be used"), "{error}");
+    // A restart gets past the carry to its own queue proof too, and
+    // its refusal names the set (#3437 review): a plain restart had
+    // no naming wrapper at all, so this ordinary queued refusal
+    // used to leave bare beside a standing carry.
+    let error = fixture
+        .manager()
+        .restart("mu-parser", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("prompt(s) queued"), "{error}");
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(!error.contains("can't be used"), "{error}");
+    assert!(carry.is_file(), "a refusal consumed the carry");
+
+    // Once the lane dies, the dry-run plan names the set and the
+    // restart that finishes it consumes exactly those prompts.
+    dead_recorded_lane(&fixture, "mu-parser");
+    let plan = fixture
+        .manager()
+        .revive("mu-parser", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert!(
+        !plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("can't be used"),
+        "{plan}"
+    );
+    let result = fixture
+        .manager()
+        .restart("mu-parser", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(!carry.exists(), "{result}");
+    let published = fixture.manager().load("mu-parser").unwrap();
+    assert_ne!(published.token, token);
+    assert!(
+        !unrestored_carry(&fixture, &published.token).exists(),
+        "the finished restart left the carry it named: {result}"
+    );
+
+    // A bare revive finishes the same shape without a restart
+    // journal beside it.
+    let (fixture, token, carry) = lone_carry_live_lane();
+    fixture.manager().rename("mu-worker", "mu-parser").unwrap();
+    dead_recorded_lane(&fixture, "mu-parser");
+    let result = fixture
+        .manager()
+        .revive("mu-parser", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(!carry.exists(), "{result}");
+    assert_ne!(published_carry_gone(&fixture, "mu-parser", &result), token);
+
+    // Standing custody had the same name check, although it
+    // predates the carry: the replace a renamed lane names settles
+    // the whole set instead of calling it damaged.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(false);
+    fixture.manager().rename("mu-worker", "mu-parser").unwrap();
+    assert_eq!(fixture.manager().load("mu-parser").unwrap().token, token);
+    let error = fixture
+        .manager()
+        .replace("mu-parser", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("old-1"), "{error}");
+    assert!(!error.contains("can't be used"), "{error}");
+    assert!(!journal.exists() && !custody.exists(), "{error}");
+    assert_eq!(
+        fixture
+            .manager()
+            .pending_prompts("mu-parser")
+            .unwrap()
+            .len(),
+        4,
+        "the renamed lane's custody didn't go back whole"
+    );
+    assert!(fixture
+        .manager()
+        .queue("mu-parser")
+        .unwrap()
+        .join("inbox/old-1.json")
+        .is_file());
+}
+
+#[test]
+fn a_kill_in_the_revive_drain_leaves_the_carry_where_the_record_points() {
+    // `finish_revive` used to discard the carry as soon as its
+    // result named the set, and the wrapper then spent up to a
+    // minute carrying the archived queue and draining it. A kill
+    // anywhere in that window lost the report for every caller: the
+    // new generation stood published, no journal remained, and the
+    // result that named the prompts never reached anyone. The carry
+    // moves to the published token before the journal goes now, and
+    // only the operation whose result the caller gets consumes it.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    super::super::revive::kill_once("revive-before-queue-drain");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().revive("mu-worker", false, None, TIMEOUT)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    assert!(!revive_journal.exists(), "the journal came back");
+    let published = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(published.token, token);
+    assert_eq!(published.lifecycle, "running");
+    assert!(
+        fixture
+            .manager()
+            .pending_prompts("mu-worker")
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == "old-2"),
+        "the queue hadn't carried before the kill"
+    );
+    assert!(!carry.exists(), "the carry stayed under the old token");
+    let moved = unrestored_carry(&fixture, &published.token);
+    let doc: Value = serde_json::from_slice(&fs::read(&moved).unwrap()).unwrap();
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1"]), "{doc}");
+    assert_eq!(doc["token"], json!(published.token), "{doc}");
+
+    // Whoever judges the lane next names the set the killed run
+    // couldn't report.
+    dead_recorded_lane(&fixture, "mu-worker");
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert!(
+        plan["warnings"].to_string().contains("except old-1"),
+        "{plan}"
+    );
+    assert!(moved.is_file(), "the plan consumed the carry");
+}
+
+#[test]
+fn a_revive_all_error_row_keeps_the_plans_structured_custody() {
+    // The loop plans each lane first and that plan reads the carry,
+    // but an error row used to keep the prompts only in the prose
+    // reason, so a caller had to parse a sentence for ids the same
+    // loop had just held structured.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    super::super::revive::fail_once("revive-journal-removed");
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["blocked"], 1, "{report}");
+    assert_eq!(report["revived"], 0, "{report}");
+    let rows = report["agents"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{report}");
+    let row = &rows[0];
+    assert_eq!(row["name"], "mu-worker", "{row}");
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap()
+            .contains("revive-journal-removed"),
+        "{row}"
+    );
+    assert_eq!(row["orphan_custody_unrestored"], json!(["old-1"]), "{row}");
+    assert!(
+        row["warnings"].to_string().contains("except old-1"),
+        "{row}"
+    );
+    assert!(
+        row["warnings"]
+            .to_string()
+            .contains("a later decision had set aside"),
+        "{row}"
+    );
+    // The published generation still holds the carry for whoever
+    // judges it next, under its own token.
+    assert!(!revive_journal.exists() && !carry.exists(), "{report}");
+    let published = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(published.token, token);
+    assert!(unrestored_carry(&fixture, &published.token).is_file());
+}
+
+/// The new generation a standing revive journal names.
+pub(super) fn journal_new_token(journal: &Path) -> String {
+    let doc: Value = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
+    doc["new_token"].as_str().unwrap().to_owned()
+}
+
+/// A row of a batch report, by lane name.
+fn custody_row<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("no batch row for {name}: {report}"))
+}
+
+/// The warnings a row or plan document carries, or none.
+fn custody_warnings(row: &Value) -> Vec<String> {
+    row.get("warnings")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One damage warning stands in `row`, and it names `needle`: the
+/// exact sentence the reading couldn't use, not a bare claim that
+/// something was wrong.
+fn assert_custody_damage(row: &Value, needle: &str) {
+    let warnings = custody_warnings(row);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("may stand unnamed") && warning.contains(needle)),
+        "no damage warning naming {needle:?}: {row}"
+    );
+}
+
+/// A row's reason says its custody once, in the composed form its
+/// warnings do (#3437 review). Counting notes only in `warnings` is
+/// what let an error quote a subset and then the bigger union, so
+/// the reason gets counted too: one ids note naming `except`, and
+/// `damage` damage warnings.
+fn assert_custody_reason(row: &Value, except: &str, damage: usize) {
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert_eq!(
+        reason.matches("queue custody from an operation").count(),
+        usize::from(!except.is_empty()),
+        "the reason quoted more than the composed set: {row}"
+    );
+    if !except.is_empty() {
+        assert_eq!(reason.matches(except).count(), 1, "{row}");
+    }
+    assert_eq!(
+        reason.matches("may stand unnamed").count(),
+        damage,
+        "the reason duplicated or dropped its damage: {row}"
+    );
+    let warnings = custody_warnings(row);
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|warning| warning.contains("queue custody from an operation"))
+            .count(),
+        usize::from(!except.is_empty()),
+        "{row}"
+    );
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|warning| warning.contains("may stand unnamed"))
+            .count(),
+        damage,
+        "{row}"
+    );
+}
+
+/// Nothing in `row` warns about damage, which is what an absent copy
+/// and a sound reading both have to answer.
+fn assert_no_custody_damage(row: &Value) {
+    assert!(
+        custody_warnings(row)
+            .iter()
+            .all(|warning| !warning.contains("may stand unnamed")),
+        "a reading that used everything it reached still warned: {row}"
+    );
+}
+
+/// A stray entry in `.revives`, so the production journal list does
+/// the refusing itself rather than an injected failure standing in
+/// for it.
+fn stray_revive_journal(registry: &Path) {
+    let revives = registry.join(".revives");
+    agent::create_private_directory(&revives, "revive journal directory", false, false).unwrap();
+    fs::write(revives.join("stray"), "not a journal\n").unwrap();
+}
+
+/// Where replace queue custody stands for one generation. The fence
+/// only inspects the path, so a test that needs the refusal can
+/// stand a file there without settling a real set first.
+fn standing_custody_path(fixture: &Fixture, token: &str) -> PathBuf {
+    fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"))
+}
+
+/// The prompts a carry file holds now.
+fn custody_carry_ids(carry: &Path) -> Value {
+    let doc: Value = serde_json::from_slice(&fs::read(carry).unwrap()).unwrap();
+    doc["orphan_custody_unrestored"].clone()
+}
+
+/// One more agent the reboot killed, under its own name. The restore
+/// tests hold the same helper; a sibling module can't reach it.
+fn dead_custody_lane(fixture: &Fixture, name: &str) -> AgentRecord {
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            name,
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                resume: Some(format!("{name}-conversation")),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let record = fixture.manager().load(name).unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(record.pane_id.clone().unwrap());
+    fixture.client.started.store(false, Ordering::Relaxed);
+    record
+}
+
+/// Put `name` under `lead` by the creation edge production writes
+/// when the lead's harness starts it. An assigned edge alone
+/// creates no authority in the role-effective tree, so a team
+/// restart reading one finds no descendants at all; the ancestry
+/// edge in both fields is exactly the proof it does count.
+fn manage_custody_lane(fixture: &Fixture, lead: &AgentRecord, name: &str) {
+    let registry = fixture.root.join("registry");
+    let path = registry.join(format!("agents/{name}/agent.json"));
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let edge = json!({
+        "agent": lead.name,
+        "registry": fs::canonicalize(&registry).unwrap().display().to_string(),
+        "token": lead.token, "proof": "harness-ancestry",
+    });
+    doc["created_by"] = edge.clone();
+    doc["managed_by"] = edge;
+    doc.as_object_mut().unwrap().remove("unowned");
+    agent::atomic_json(&path, &doc).unwrap();
+}
+
+/// A valid headless record for `name`, generated by the production
+/// start in a scratch registry and re-pointed at this lane's token
+/// and working directory. Hand-writing the wrapper fields would drift
+/// the first time the spec changes; this way only the identity moves.
+pub(super) fn headless_record_document(name: &str, token: &str, cwd: &Path) -> Value {
+    let scratch = Fixture::new();
+    scratch
+        .manager()
+        .start_headless(
+            name,
+            cwd,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                record_edges: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let mut doc: Value = serde_json::from_slice(
+        &fs::read(
+            scratch
+                .root
+                .join(format!("registry/agents/{name}/agent.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    doc["token"] = json!(token);
+    // The scratch registry's profile search isn't this lane's.
+    doc.as_object_mut().unwrap().remove("configuration_root");
+    doc
+}
+
+/// A slotless headless lane whose wrapper never started.
+fn dead_headless_custody_lane(fixture: &Fixture, name: &str) {
+    fixture
+        .manager()
+        .start_headless(
+            name,
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                record_edges: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+}
+
+/// The wrapper launch the headless revive tests pretend: a wrapper
+/// that spawned pid 222 and pinned it, as the spawn hook would.
+pub(super) fn custody_spawned_wrapper() -> super::headless::FakeWrapperLaunch {
+    super::headless::FakeWrapperLaunch {
+        status: json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 222,
+                       "running_turn": null}),
+        harness_identity: Some(CustomProcessIdentity {
+            version: 1,
+            boot_id: "22222222-3333-4444-5555-666666666666".to_owned(),
+            pid: 222,
+            starttime_ticks: 232,
+            executable_device: 5,
+            executable_inode: 6,
+        }),
+        ..super::headless::FakeWrapperLaunch::default()
+    }
+}
+
+#[test]
+fn every_judgement_of_a_pending_journal_reads_both_carry_copies() {
+    // `finish_revive` merged both copies, but the plan and the early
+    // judgement read only the old token (#3437 review). A damaged new
+    // copy therefore planned as a clean revive, and a journal left
+    // with only that copy after a power loss planned an empty set for
+    // a driver to save.
+    let damage = |carry: &Path| fs::write(carry, "{ not json\n").unwrap();
+
+    // Only the new copy left, which the finish of a killed attempt
+    // wrote before the journal could go.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    let new_token = journal_new_token(&revive_journal);
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "mu-worker", &new_token, &["old-1"]);
+    fs::remove_file(&carry).unwrap();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_ne!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert_eq!(
+        fixture
+            .manager()
+            .planned_recorded_only_unrestored("mu-worker", TIMEOUT),
+        PlannedOrphanCustody {
+            unrestored: vec!["old-1".to_owned()],
+            damage: Vec::new(),
+            blocked: false,
+            retired: Vec::new(),
+        },
+        "the driver's saved set came out empty"
+    );
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert_eq!(
+        published_carry_gone(&fixture, "mu-worker", &result),
+        new_token
+    );
+    assert_ne!(new_token, token);
+
+    // Both copies, holding different prompts, in the order they were
+    // recorded: the old copy first, in the plan and the result alike.
+    let (fixture, _token, revive_journal, _carry) = settled_pending_revive();
+    let new_token = journal_new_token(&revive_journal);
+    super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &new_token,
+        &["old-9"],
+    );
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "{plan}"
+    );
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "{result}"
+    );
+    assert_eq!(
+        published_carry_gone(&fixture, "mu-worker", &result),
+        new_token
+    );
+
+    // A damaged new copy blocks the plan, keeping the sound copy's
+    // prompts, and the real revive publishes nothing past it.
+    let (fixture, token, revive_journal, _carry) = settled_pending_revive();
+    let new_token = journal_new_token(&revive_journal);
+    let new_carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &new_token,
+        &["old-9"],
+    );
+    damage(&new_carry);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(plan.get("transaction_phase").is_some(), "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unrestored replace queue custody carry"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "the blocked plan dropped the copy that read cleanly: {plan}"
+    );
+    let planned = fixture
+        .manager()
+        .planned_recorded_only_unrestored("mu-worker", TIMEOUT);
+    assert_eq!(planned.unrestored, ["old-1"]);
+    assert!(planned.blocked, "{planned:?}");
+    assert_eq!(planned.damage.len(), 1, "{planned:?}");
+    assert!(
+        planned.damage[0].contains("it isn't JSON"),
+        "the driver saved a set with nothing saying it was a half: {planned:?}"
+    );
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unrestored replace queue custody carry"),
+        "{error}"
+    );
+    assert!(revive_journal.is_file() && new_carry.is_file());
+    assert!(
+        !fixture.root.join("registry/agents/mu-worker").exists(),
+        "a generation published past a damaged new copy"
+    );
+    assert!(fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"))
+        .is_dir());
+
+    // The verdicts beside the ids: a live lane's skip isn't a
+    // block, and a plan that can't be judged at all is one.
+    let (fixture, _token, _carry) = lone_carry_live_lane();
+    assert_eq!(
+        fixture
+            .manager()
+            .planned_recorded_only_unrestored("mu-worker", TIMEOUT),
+        PlannedOrphanCustody::default(),
+        "a skip blocked, or named a set nobody would finish"
+    );
+    assert_eq!(
+        fixture
+            .manager()
+            .planned_recorded_only_unrestored("mu-missing", TIMEOUT),
+        PlannedOrphanCustody {
+            unrestored: Vec::new(),
+            damage: Vec::new(),
+            blocked: true,
+            retired: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn a_damaged_new_copy_refuses_before_a_candidate_is_abandoned() {
+    // The early judgement on its own (#3437 review). A damaged copy
+    // beside a ready journal can't show it, since the finish reads
+    // the carry before it publishes too; an abandonable candidate
+    // can, because only the early reading stands between the damage
+    // and throwing the journal and candidate away. Without both
+    // tokens there, this revive succeeds.
+    let (fixture, token, journal, custody, _carry) = settled_without_a_journal();
+    super::super::revive::fail_once("launching");
+    assert!(fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .is_err());
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    let candidate = fixture
+        .root
+        .join(format!("registry/.revives/{token}/new/agent.json"));
+    let candidate_token = journal_new_token(&revive_journal);
+    assert!(!custody.exists() && !journal.exists());
+    let new_carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &candidate_token,
+        &["old-9"],
+    );
+    fs::write(&new_carry, "{ not json\n").unwrap();
+
+    let error = fixture
+        .manager()
+        .revive_with("mu-worker", false, None, TIMEOUT, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unrestored replace queue custody carry"),
+        "{error}"
+    );
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(revive_journal.is_file(), "the journal was thrown away");
+    assert!(candidate.is_file(), "the staged candidate went with it");
+    assert!(
+        !fixture.root.join("registry/.revives/.abandoned").exists(),
+        "the candidate was abandoned past a damaged copy"
+    );
+    // Not `load`, which refuses the pending journal itself.
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+}
+
+#[test]
+fn a_revive_all_error_row_names_a_prompt_settled_after_its_plan() {
+    // The row used to take the plan's set alone (#3437 review), so a
+    // settle between the plan and the revive's locks appeared only
+    // in the reason sentence, if it appeared at all. The checkpoint
+    // writes under locks a real settle couldn't hold; it's placing
+    // the file where a settle in that window would have left it,
+    // with no timing for the test to depend on.
+    let (fixture, token, _journal, _custody, _carry) = settled_without_a_journal();
+    let registry = fixture.root.join("registry");
+    let settled_token = token.clone();
+    super::super::revive::act_once("operation-created", move || {
+        super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-9"]);
+    });
+    super::super::revive::fail_once("revive-journal-removed");
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["blocked"], 1, "{report}");
+    let rows = report["agents"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{report}");
+    let row = &rows[0];
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "{row}"
+    );
+    assert!(
+        row["warnings"].to_string().contains("except old-1, old-9"),
+        "{row}"
+    );
+    // An error consumes nothing, so the published generation keeps
+    // the whole set for whoever judges it next.
+    let published = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(published.token, token);
+    let doc: Value =
+        serde_json::from_slice(&fs::read(unrestored_carry(&fixture, &published.token)).unwrap())
+            .unwrap();
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1", "old-9"]));
+}
+
+#[test]
+fn a_revive_all_row_for_a_replaced_lane_names_no_planned_custody() {
+    // The other half of the test above (#3437 review): the loop
+    // unioned the plan's set with the captured one, so a lane
+    // replaced between the plan and the locked check got the old
+    // generation's prompts beside its replacement, after the
+    // mismatch had cleared the cell on purpose. The checkpoint
+    // replaces the record where a racing caller would have, after
+    // the plan and the best-effort fill and before the locks.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    let replaced = token.clone();
+    super::super::revive::act_once("revive-before-locks", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "replacement-generation")).unwrap();
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["blocked"], 1, "{report}");
+    assert_eq!(report["revived"], 0, "{report}");
+    let rows = report["agents"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{report}");
+    let row = &rows[0];
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("agent was replaced before revive"),
+        "{row}"
+    );
+    assert!(
+        row.get("orphan_custody_unrestored").is_none(),
+        "the old generation's prompts rode beside its replacement: {row}"
+    );
+    assert!(
+        !row.to_string().contains("old-1"),
+        "the refusal quoted another generation: {row}"
+    );
+    assert!(carry.is_file(), "a mismatch consumed the carry");
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        "replacement-generation"
+    );
+}
+
+#[test]
+fn a_revive_all_row_keeps_its_plan_when_the_revive_never_judged_the_lane() {
+    // The loop replaced the planned set with the real revive's
+    // whatever that revive had done (#3437 review), on the claim
+    // that its early validation couldn't fail on arguments the plan
+    // just accepted. The pure checks can't, but the journal list
+    // reads the disk and the first capture comes after it, so a
+    // stray entry in `.revives` refused with an empty cell and the
+    // blocked row lost ids the same loop held a moment earlier.
+    // The checkpoint sits before that window on purpose: a failure
+    // arranged at `revive-before-locks` would already find the cell
+    // filled and would pass without the fix. The action leaves a
+    // real stray file, so `journals()` does the refusing itself.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let revives = fixture.root.join("registry/.revives");
+    super::super::revive::act_once("revive-before-first-capture", move || {
+        agent::create_private_directory(&revives, "revive journal directory", false, false)
+            .unwrap();
+        fs::write(revives.join("stray"), "not a journal\n").unwrap();
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["blocked"], 1, "{report}");
+    assert_eq!(report["revived"], 0, "{report}");
+    let rows = report["agents"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{report}");
+    let row = &rows[0];
+    assert_eq!(row["action"], "blocked", "{row}");
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("unexpected entry in revive journal directory"),
+        "{row}"
+    );
+    assert_eq!(row["orphan_custody_unrestored"], json!(["old-1"]), "{row}");
+    assert!(
+        row["warnings"].to_string().contains("except old-1"),
+        "{row}"
+    );
+    // The sentence too, since the revive had nothing of its own to
+    // name there and a reader shouldn't need the structured field
+    // to learn what stands.
+    assert!(reason.contains("except old-1"), "{row}");
+    assert!(carry.is_file(), "an unjudged revive consumed the carry");
+    // Not `load`, which refuses the stray itself.
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+}
+
+#[test]
+fn an_error_before_the_queue_drain_names_the_set_it_couldnt_report() {
+    // The only error left in the mode wrapper after a successful
+    // revive. Production's checkpoint never fails, but the hook
+    // should still be honest: the result that named the prompts
+    // reaches nobody, so the sentence carries them and the carry
+    // stands under the published token.
+    let (fixture, token, _journal, _carry) = settled_pending_revive();
+    super::super::revive::fail_once("revive-before-queue-drain");
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("revive-before-queue-drain"), "{error}");
+    assert!(error.contains("except old-1"), "{error}");
+    assert_eq!(error.matches("except old-1").count(), 1, "{error}");
+    let published = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(published.token, token);
+    assert!(unrestored_carry(&fixture, &published.token).is_file());
+}
+
+#[test]
+fn a_restart_failure_after_the_relaunch_names_a_post_entry_prompt() {
+    // The wrapper alone wouldn't be enough (#3437 review): the merge
+    // of what the revive found used to run beside the report, after
+    // the bare load, so a failure there quoted the entry set even
+    // once the restart had a wrapper. The action places `old-9`
+    // where a settle between the entry reading and the revive's
+    // locks would have left it.
+    let (fixture, token, _journal, _custody, _carry) = settled_without_a_journal();
+    let registry = fixture.root.join("registry");
+    let settled_token = token.clone();
+    super::super::revive::act_once("ready", move || {
+        super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-9"]);
+    });
+    super::super::revive::fail_once("restart-before-load");
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("restart-before-load"), "{error}");
+    assert!(error.contains("except old-1, old-9"), "{error}");
+    let published = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(published.token, token);
+    let doc: Value =
+        serde_json::from_slice(&fs::read(unrestored_carry(&fixture, &published.token)).unwrap())
+            .unwrap();
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1", "old-9"]));
+}
+
+#[test]
+fn a_replace_failure_after_the_revive_names_a_post_entry_prompt() {
+    // A settle during the exit or the launch stands in the revive's
+    // result and not in this run's entry set, and everything between
+    // the revive and the old late merge — the journal read-back here —
+    // quoted entry alone (#3437 review). One action records the
+    // prompt and takes the switch journal out, since the revive runs
+    // through its own journal and never consults that one. The
+    // attempt proof meets the missing journal before the handoff
+    // copy does now, and it mustn't call that a replacement: the
+    // generation the revive published still stands, so clearing
+    // the cell the way a winner earns would throw `old-9` away with
+    // the sentence that's supposed to name it.
+    let (fixture, token, journal, _custody, _carry) = settled_without_a_journal();
+    let registry = fixture.root.join("registry");
+    let settled_token = token.clone();
+    super::super::revive::act_once("fresh-before-revive", move || {
+        super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-9"]);
+        fs::remove_file(&journal).unwrap();
+    });
+    let mut options = replace_options("Other work entirely");
+    options.pending = ReplacePending::Cancel;
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("operation journal could not be read back")
+            && !error.contains("agent was replaced"),
+        "{error}"
+    );
+    assert!(error.contains("except old-1, old-9"), "{error}");
+    let published = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(published.token, token);
+    assert!(unrestored_carry(&fixture, &published.token).is_file());
+}
+
+#[test]
+fn a_restart_that_loses_the_race_names_no_entry_custody() {
+    // The revive cleared its cell on the token mismatch, and the
+    // restart then merged that empty outcome into the set it had
+    // judged at entry, which changes nothing (#3437 review). A
+    // restart holds no name lock across the exit and the relaunch,
+    // so a winner publishing a new generation in that window got
+    // the loser's prompts named beside it, in this error and in a
+    // team-restart row alike. The checkpoint replaces the record
+    // where that winner would have, after the best-effort fill and
+    // before the locks; the setup is the post-entry test's, which
+    // already proves this lane reaches the revive.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    let replaced = token.clone();
+    super::super::revive::act_once("revive-before-locks", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "replacement-generation")).unwrap();
+    });
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("exited its harness but could not relaunch it"),
+        "{error}"
+    );
+    assert!(
+        error.contains("agent was replaced before revive"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("old-1"),
+        "the restart quoted the generation that lost: {error}"
+    );
+    // Nothing was consumed or deleted either: the carry still stands
+    // under the old token for whoever judges that generation next.
+    let doc: Value = serde_json::from_slice(&fs::read(&carry).unwrap()).unwrap();
+    assert_eq!(doc["orphan_custody_unrestored"], json!(["old-1"]), "{doc}");
+    assert_eq!(doc["token"], json!(token), "{doc}");
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        "replacement-generation"
+    );
+}
+
+#[test]
+fn consumption_leaves_a_busy_lanes_carry_standing() {
+    // The comment promised a lock that wouldn't come left the carry
+    // standing, while the code waited as long as the holder took
+    // (#3437 review). Holding the lock on this thread shows it with
+    // no timing at all, because the ranked acquisition has no
+    // already-held shortcut, and consuming a subset afterwards pins
+    // the remainder no test covered.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let manager = fixture.manager();
+    let record = manager.load("worker").unwrap();
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "worker",
+        &record.token,
+        &["old-1", "old-2"],
+    );
+    let reported = [ReportedOrphanCustody {
+        name: "worker".to_owned(),
+        token: record.token.clone(),
+        unrestored: vec!["old-1".to_owned()],
+    }];
+    let holder = manager.lock("worker").expect("first lock is free");
+    manager.consume_orphan_custody_reports(&reported);
+    let doc: Value = serde_json::from_slice(&fs::read(&carry).unwrap()).unwrap();
+    assert_eq!(
+        doc["orphan_custody_unrestored"],
+        json!(["old-1", "old-2"]),
+        "a busy lane lost part of its carry"
+    );
+    drop(holder);
+    manager.consume_orphan_custody_reports(&reported);
+    let doc: Value = serde_json::from_slice(&fs::read(&carry).unwrap()).unwrap();
+    assert_eq!(
+        doc["orphan_custody_unrestored"],
+        json!(["old-2"]),
+        "exactly the named prompt should go, and the rest stay"
+    );
+}
+
+#[test]
+fn an_archived_revive_consumes_the_carry_it_named() {
+    // Its own consumption site, asked about the published token like
+    // every other one.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"));
+    agent::create_private_directory(
+        archive.parent().unwrap(),
+        "test agent archive",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::rename(fixture.root.join("registry/agents/mu-worker"), &archive).unwrap();
+    let result = fixture
+        .manager()
+        .revive_archived("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(!carry.exists(), "{result}");
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+}
+
+#[test]
+fn a_deferred_recorded_only_revive_leaves_its_carry_for_the_caller() {
+    // The driver's contract (#3437 review): the revive hands back
+    // what its result named and consumes nothing, so the caller can
+    // save its outcome first. The plain wrapper is the caller when
+    // nobody else is.
+    let (fixture, token, _journal, _custody, _carry) = settled_without_a_journal();
+    let outcome = fixture
+        .manager()
+        .revive_recorded_only_deferring_custody("mu-worker", TIMEOUT);
+    let result = outcome.result.unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(outcome.unrestored, vec!["old-1".to_owned()]);
+    let reported = outcome.reported.expect("a consumable set");
+    assert_eq!(reported.name, "mu-worker");
+    assert_eq!(reported.unrestored, vec!["old-1".to_owned()]);
+    let published = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(published.token, token);
+    assert_eq!(reported.token, published.token);
+    assert!(
+        unrestored_carry(&fixture, &published.token).is_file(),
+        "the deferred revive consumed its own carry"
+    );
+    fixture
+        .manager()
+        .consume_orphan_custody_reports(&[reported]);
+    assert_eq!(
+        published_carry_gone(&fixture, "mu-worker", &result),
+        published.token
+    );
+
+    let (fixture, token, _journal, _custody, _carry) = settled_without_a_journal();
+    let result = fixture
+        .manager()
+        .revive_recorded_only("mu-worker", TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+}
+
+#[test]
+fn a_plain_restarts_custody_fence_names_the_carry_beside_it() {
+    // Standing custody beside a carry is exactly what the fence
+    // refuses, and a bare revive already named the set there while
+    // a plain restart failed with a bare sentence (#3437 review):
+    // its cell filled only after the journal list, the stopped
+    // artifact, the load and the fence itself.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(false);
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &token,
+        &["old-9"],
+    );
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("replace queue custody standing"), "{error}");
+    assert!(error.contains("instead of a plain restart"), "{error}");
+    assert!(
+        error.contains("except old-9"),
+        "the fence didn't name the carry beside it: {error}"
+    );
+    assert_eq!(error.matches("except old-9").count(), 1, "{error}");
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+    assert!(!journal.exists(), "a refused restart journalled itself");
+    assert!(custody.is_file() && carry.is_file());
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "the session exited past standing custody"
+    );
+}
+
+#[test]
+fn a_damaged_copy_still_names_the_sound_half_to_a_restart_and_a_replace() {
+    // Both operations assigned their cell only after the strict
+    // reading succeeded (#3437 review), so a sound copy beside a
+    // damaged one produced a bare error where the revive plan keeps
+    // the sound half. The strict reading still refuses the damage
+    // by name; the cell just isn't empty when it does.
+    let damage_new_copy = |fixture: &Fixture, revive_journal: &Path| {
+        let new_token = journal_new_token(revive_journal);
+        let new_carry = super::unrestored_carry(
+            &fixture.root.join("registry"),
+            "mu-worker",
+            &new_token,
+            &["old-9"],
+        );
+        fs::write(&new_carry, "{ not json\n").unwrap();
+        new_carry
+    };
+
+    // A restart resuming its own revive journal reaches the strict
+    // reading with the old record in hand.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    let new_carry = damage_new_copy(&fixture, &revive_journal);
+    agent::atomic_json(
+        &fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json")),
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "old_token": token, "phase": "exited",
+            "session": "mu-worker-conversation",
+            "discarded_queued_input": [], "stopped_background_items": [],
+        }),
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unrestored replace queue custody carry"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1"),
+        "the restart dropped the copy that read cleanly: {error}"
+    );
+    assert!(revive_journal.is_file() && carry.is_file() && new_carry.is_file());
+
+    // A replace judging the same pending journal, through the
+    // switch and replace entry the two share.
+    let (fixture, _token, revive_journal, carry) = settled_pending_revive();
+    let new_carry = damage_new_copy(&fixture, &revive_journal);
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unrestored replace queue custody carry"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1"),
+        "the replace dropped the copy that read cleanly: {error}"
+    );
+    assert!(revive_journal.is_file() && carry.is_file() && new_carry.is_file());
+}
+
+#[test]
+fn a_replaced_generation_lends_its_prompts_to_no_refusal() {
+    // The best-effort fill rode into every expected-token mismatch
+    // (#3437 review), so a `revive --all` row for a lane replaced
+    // after the snapshot quoted the old token beside the
+    // replacement's prompt ids. Dry and locked, with a journal and
+    // without one, the refusal now names no generation's set.
+    let check = |fixture: &Fixture| {
+        for dry_run in [true, false] {
+            let outcome = fixture.manager().revive_deferring_custody(
+                "mu-worker",
+                dry_run,
+                Some("some-other-generation"),
+                TIMEOUT,
+            );
+            let error = outcome.result.unwrap_err().to_string();
+            assert!(
+                error.contains("agent was replaced before revive"),
+                "dry_run={dry_run}: {error}"
+            );
+            assert!(
+                !error.contains("old-1"),
+                "dry_run={dry_run}: the refusal quoted another generation: {error}"
+            );
+            assert!(
+                outcome.unrestored.is_empty(),
+                "dry_run={dry_run}: {:?}",
+                outcome.unrestored
+            );
+            // Empty on purpose, which is the part the callers holding
+            // an entry or planned set need (#3437 review): a clean
+            // queue and a failure before the first capture answer
+            // empty too, and only this one takes their set away.
+            assert_eq!(
+                outcome.judgement,
+                CustodyJudgement::Replaced,
+                "dry_run={dry_run}: {error}"
+            );
+            assert!(outcome.reported.is_none());
+        }
+    };
+    let (fixture, _token, _journal, _custody, carry) = settled_without_a_journal();
+    check(&fixture);
+    assert!(carry.is_file(), "a mismatch consumed the carry");
+
+    let (fixture, _token, revive_journal, carry) = settled_pending_revive();
+    check(&fixture);
+    assert!(carry.is_file() && revive_journal.is_file());
+}
+
+#[test]
+fn abandoning_a_candidate_that_isnt_there_still_names_the_carry() {
+    // Under the locks the revive threw the pre-lock reading away and
+    // refilled the cell only when a journal stood (#3437 review), so
+    // `--abandon-candidate` beside a carry and no journal returned
+    // bare in a real run: that refusal comes before the record's own
+    // refill, although the record and its carry were both right
+    // there. The dry run never had the bug, since its identical
+    // refusal follows the capture, and asking both here is what
+    // keeps them saying the same thing. The older no-candidate test
+    // checks the sentence alone, with no carry in sight.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    for dry_run in [true, false] {
+        let error = fixture
+            .manager()
+            .revive_with("mu-worker", dry_run, None, TIMEOUT, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no interrupted revive candidate to abandon"),
+            "dry_run={dry_run}: {error}"
+        );
+        assert!(
+            error.contains("except old-1"),
+            "dry_run={dry_run}: the refusal named nothing: {error}"
+        );
+        assert!(carry.is_file(), "dry_run={dry_run}: the carry went");
+    }
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    // The refill is best-effort for the expected generation only. A
+    // token the caller didn't expect contributes nothing in either
+    // mode, so the refusal can't quote one generation beside
+    // another, and the error itself doesn't change: the abandon
+    // refusal still comes before the token check.
+    for dry_run in [true, false] {
+        let error = fixture
+            .manager()
+            .revive_with(
+                "mu-worker",
+                dry_run,
+                Some("some-other-generation"),
+                TIMEOUT,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        // A real run's transaction meets the token check first now.
+        assert!(
+            error.contains(if dry_run {
+                "no interrupted revive candidate to abandon"
+            } else {
+                "agent was replaced before revive"
+            }),
+            "dry_run={dry_run}: {error}"
+        );
+        assert!(
+            !error.contains("old-1"),
+            "dry_run={dry_run}: the refusal quoted another generation: {error}"
+        );
+        assert!(carry.is_file(), "dry_run={dry_run}: a mismatch consumed it");
+    }
+}
+
+#[test]
+fn abandoning_a_headless_candidate_that_isnt_there_still_names_the_set() {
+    // The headless half of the test above (#3437 review). The
+    // wrapper branch judged its journal, returned on a replacement
+    // or a block, and then refused the abandonment ten lines before
+    // the record's own capture, so a carry and a same-harness switch
+    // journal standing for the token went unnamed in a dry run as
+    // much as a real one — that refusal precedes the dry-run branch
+    // too. Moving the capture above it keeps both modes saying the
+    // same thing, and nothing the refusal names is spent.
+    let fixture = Fixture::new();
+    // The switch helper reads and names `mu-worker`, so the lane
+    // carries that name too.
+    dead_headless_custody_lane(&fixture, "mu-worker");
+    let registry = fixture.root.join("registry");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let carry = super::unrestored_carry(&registry, "mu-worker", &token, &["old-1"]);
+    let switch = registry.join(format!(".restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    for dry_run in [true, false] {
+        let error = fixture
+            .manager()
+            .revive_with("mu-worker", dry_run, None, TIMEOUT, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no interrupted revive candidate to abandon"),
+            "dry_run={dry_run}: {error}"
+        );
+        assert!(
+            error.contains("except old-1, journal-1"),
+            "dry_run={dry_run}: the refusal dropped the carry or the switch set: {error}"
+        );
+        assert!(
+            carry.is_file() && switch.is_file(),
+            "dry_run={dry_run}: the refusal spent what it named"
+        );
+    }
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    // The capture stays behind the journal judgement. An expectation
+    // naming a stranger answers replaced before anything is read,
+    // so it can't quote this generation's prompts beside it.
+    for dry_run in [true, false] {
+        let error = fixture
+            .manager()
+            .revive_with(
+                "mu-worker",
+                dry_run,
+                Some("some-other-generation"),
+                TIMEOUT,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("agent was replaced before revive"),
+            "dry_run={dry_run}: {error}"
+        );
+        assert!(
+            !error.contains("old-1") && !error.contains("journal-1"),
+            "dry_run={dry_run}: the refusal quoted another generation: {error}"
+        );
+        assert!(carry.is_file() && switch.is_file(), "dry_run={dry_run}");
+    }
+}
+
+#[test]
+fn a_journal_that_wont_unlink_names_the_set_and_keeps_both_records() {
+    // The one error between the carry's move to the new generation
+    // and the sync below it, which no test reached (#3437 review).
+    // Making the journal directory read-only at the checkpoint is
+    // the genuine failure: the unlink really fails, the journal
+    // stands for a rerun, and the carry under the new token is the
+    // record the error has to name.
+    let (fixture, token, revive_journal, _carry) = settled_pending_revive();
+    let new_token = journal_new_token(&revive_journal);
+    let journals = fixture.root.join("registry/.revives");
+    let read_only = journals.clone();
+    super::super::revive::act_once("revive-before-journal-unlink", move || {
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+    });
+    let outcome = fixture
+        .manager()
+        .revive_deferring_custody("mu-worker", false, None, TIMEOUT);
+    fs::set_permissions(&journals, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = outcome.result.unwrap_err().to_string();
+    assert!(
+        error.contains("cannot remove completed revive journal"),
+        "{error}"
+    );
+    assert!(error.contains("except old-1"), "{error}");
+    assert_eq!(outcome.unrestored, vec!["old-1".to_owned()]);
+    assert!(outcome.reported.is_none());
+    assert!(revive_journal.is_file(), "the journal went anyway");
+    assert!(
+        unrestored_carry(&fixture, &new_token).is_file(),
+        "the new generation's carry didn't stand"
+    );
+    assert_ne!(new_token, token);
+}
+
+#[test]
+fn a_reported_custody_set_never_prints_its_token() {
+    // Outcomes get formatted with `{outcome:?}` in assertions, so a
+    // derived Debug made the never-printed promise a convention
+    // (#3437 review). The manual impl keeps the name and the ids,
+    // which are what a reader of the diagnostic needs.
+    let reported = ReportedOrphanCustody {
+        name: "mu-worker".to_owned(),
+        token: "0123456789abcdef0123456789abcdef".to_owned(),
+        unrestored: vec!["old-1".to_owned()],
+    };
+    let shown = format!("{reported:?}");
+    assert!(!shown.contains("0123456789abcdef"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
+    assert!(
+        shown.contains("mu-worker") && shown.contains("old-1"),
+        "{shown}"
+    );
+}
+
+/// A switch journal standing at `phase` for `mu-worker`, with
+/// `replace` as its replace record (`null` for a plain switch).
+fn standing_switch_journal(fixture: &Fixture, journal: &Path, phase: &str, replace: Value) {
+    // Not `load`: several callers plant this beside a pending revive
+    // journal, whose refusal is the very thing they're testing a
+    // way around (#3437 review).
+    let record = fixture.manager().read_record("mu-worker").unwrap();
+    let fresh = "11111111-1111-4111-8111-111111111111";
+    // Production creates `.restarts` at its first journal write, and
+    // `atomic_json` doesn't make parents. A fixture that plants the
+    // first journal a lane ever had therefore has to make the
+    // directory the way that write would have.
+    agent::create_private_directory(
+        journal.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
+    agent::atomic_json(
+        journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "token": record.token, "session": fresh, "phase": phase,
+            "discarded_queued_input": [], "stopped_background_items": [],
+            "harness_switch": {"from": "muse",
+                "from_session": record.effective_native_session().map(|n| n.value)
+                    .or_else(|| record.session_value.clone()),
+                "harness": "codex", "profile": "codex-fast", "session": fresh},
+            "replace": replace,
+            "old_record": serde_json::to_value(&record).unwrap(),
+        }),
+    )
+    .unwrap();
+}
+
+/// Name `former` in `name`'s lineage (#3437 review). A switch
+/// journal under an older generation's token only belongs to the
+/// lane when the record proves it — a former token, `revived_from`,
+/// or the standing marker's session — so a fixture planting one
+/// under `older-generation.json` has to say which proof it means
+/// rather than leaning on the marker the switch planter happens to
+/// stamp. Read through `read_record`, since some callers plant this
+/// beside a pending revive; a lane whose stopped artifact has to
+/// carry the lineage instead names it before that revive exists,
+/// because the artifact is digest-checked.
+pub(super) fn add_former_token(fixture: &Fixture, name: &str, former: &str) {
+    let manager = fixture.manager();
+    let mut record = manager.read_record(name).unwrap();
+    let mut tokens = record.former_tokens();
+    if !tokens.iter().any(|held| held == former) {
+        tokens.push(former.to_owned());
+    }
+    record
+        .extra
+        .insert("former_tokens".to_owned(), json!(tokens));
+    rewrite_record_raw(fixture, &record);
+    assert!(
+        manager
+            .read_record(name)
+            .unwrap()
+            .former_tokens()
+            .iter()
+            .any(|held| held == former),
+        "the lineage didn't stand"
+    );
+}
+
+/// Drop the harness-switch marker, so lineage is the only proof a
+/// journal under an older token has (#3437 review). The switch
+/// planter stamps a marker whose session matches its journal, which
+/// would discover that journal on its own and leave a lineage leg
+/// proving nothing.
+fn clear_switch_marker(fixture: &Fixture, name: &str) {
+    let manager = fixture.manager();
+    let mut record = manager.read_record(name).unwrap();
+    record.extra.remove("harness_switch");
+    rewrite_record_raw(fixture, &record);
+    assert!(
+        !manager
+            .read_record(name)
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "the marker still stands"
+    );
+}
+
+/// A dead `mu-worker` holding `old-1` in a lone carry, for the
+/// scope tests that don't need a real settle behind them.
+fn dead_carry_lane() -> (Fixture, String, PathBuf) {
+    let fixture = finished_muse("mu-worker");
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &token,
+        &["old-1"],
+    );
+    (fixture, token, carry)
+}
+
+/// A switch journal whose target record already stands (#3437
+/// review): the record carries the switch marker and runs the
+/// journal's harness, while `ids` stand in the journal and nowhere
+/// else. The journal goes wherever the caller says, since the
+/// record token's own path and an older generation's are different
+/// hazards, and its document starts from the generation naming
+/// that file. Production writes the original under its starting
+/// token and keeps that token in the document, so stamping the
+/// record's current token into a former-token copy made a shape no
+/// switch leaves behind, with the current-token and marker
+/// disqualifiers stacked on top of whatever a test meant to
+/// isolate. A caller planting it under an older token names that
+/// token in the lineage with [`add_former_token`] as well, since
+/// the marker this stamps would otherwise be the only thing
+/// binding it.
+pub(super) fn same_harness_switch_journal(fixture: &Fixture, journal: &Path, ids: &[&str]) {
+    let manager = fixture.manager();
+    let mut record = manager.read_record("mu-worker").unwrap();
+    let starting = journal
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("a switch journal stands under a token")
+        .to_owned();
+    let session = record
+        .effective_native_session()
+        .map(|native| native.value)
+        .or_else(|| record.session_value.clone());
+    let switch = json!({"from": "codex", "from_session": "codex-session",
+        "harness": record.harness, "profile": "muse-worker", "session": session});
+    // The starting record, not the target that replaced it: the
+    // target save is what stamps the marker, and it happens after
+    // this journal's own writes.
+    let mut old_record = record.clone();
+    old_record.token = starting.clone();
+    old_record.extra.remove("harness_switch");
+    record
+        .extra
+        .insert("harness_switch".to_owned(), switch.clone());
+    rewrite_record_raw(fixture, &record);
+    agent::create_private_directory(
+        journal.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
+    agent::atomic_json(
+        journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "token": starting, "session": session, "phase": "exited",
+            "discarded_queued_input": [], "stopped_background_items": [],
+            "harness_switch": switch, "replace": Value::Null,
+            "old_record": serde_json::to_value(&old_record).unwrap(),
+            "orphan_custody_unrestored": ids,
+        }),
+    )
+    .unwrap();
+}
+
+/// The handoff copy production leaves beside `original`: the whole
+/// document with only its phase changed, plus the unrestored set a
+/// later settle or adoption may move file by file (#3437 loser
+/// retirement). A verbatim copy isn't that pair. Both files at one
+/// phase is a shape no handoff produces, and the whole-document
+/// proof rightly earns it no exemption.
+fn plant_handoff_copy(original: &Path, copy: &Path, ids: &[&str]) {
+    let mut doc: Value = serde_json::from_slice(&fs::read(original).unwrap()).unwrap();
+    assert!(
+        matches!(
+            doc["phase"].as_str(),
+            Some("planned" | "exiting" | "exited")
+        ),
+        "the original doesn't stand in a phase a handoff leaves behind: {doc}"
+    );
+    doc["phase"] = json!("handoff");
+    doc["orphan_custody_unrestored"] = json!(ids);
+    agent::atomic_json(copy, &doc).unwrap();
+}
+
+/// The original a standing handoff copy came from, on
+/// [`plant_handoff_copy`]'s terms in the other direction: this
+/// build copies the original whole, so the only field that may
+/// stand between the two documents here is the phase.
+fn plant_handoff_original(copy: &Path, original: &Path) {
+    let mut doc: Value = serde_json::from_slice(&fs::read(copy).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "handoff", "{doc}");
+    doc["phase"] = json!("exited");
+    agent::atomic_json(original, &doc).unwrap();
+}
+
+/// An `exited` original under its starting token beside its real
+/// handoff copy, with the marker standing on the record. The two
+/// sets differ only where a later write may move them.
+fn handoff_pair(
+    fixture: &Fixture,
+    original: &Path,
+    original_ids: &[&str],
+    copy: &Path,
+    copy_ids: &[&str],
+) {
+    same_harness_switch_journal(fixture, original, original_ids);
+    plant_handoff_copy(original, copy, copy_ids);
+}
+
+/// A strictly proved loser for `mu-worker` (#3437 loser
+/// retirement), in the shape production really leaves: the filename
+/// and the document's starting token are both the former generation
+/// the record's lineage names, no marker names the journal's
+/// session, and no queue custody stands beside it. The older
+/// planters above put the record's current token in the document,
+/// which is a copy no switch writes and the judgement rightly
+/// refuses to call superseded, so retirement tests plant this one
+/// instead of bending those.
+fn loser_journal(fixture: &Fixture, former: &str, ids: &[&str]) -> PathBuf {
+    loser_journal_for(fixture, "mu-worker", former, ids)
+}
+
+pub(super) fn loser_journal_for(
+    fixture: &Fixture,
+    name: &str,
+    former: &str,
+    ids: &[&str],
+) -> PathBuf {
+    add_former_token(fixture, name, former);
+    clear_switch_marker(fixture, name);
+    let record = fixture.manager().read_record(name).unwrap();
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{former}.json"));
+    agent::create_private_directory(
+        journal.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
+    agent::atomic_json(
+        &journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": name,
+            "token": former, "session": "superseded-session", "phase": "exited",
+            "discarded_queued_input": [], "stopped_background_items": [],
+            "harness_switch": {"from": "muse", "from_session": "old-session",
+                "harness": "codex", "profile": "codex-fast",
+                "session": "superseded-session"},
+            "replace": {"brief": "the superseded brief", "digest": "0".repeat(64)},
+            "old_record": serde_json::to_value(&record).unwrap(),
+            "orphan_custody_unrestored": ids,
+        }),
+    )
+    .unwrap();
+    journal
+}
+
+/// Rename a lane the way an older build's rename left it: the
+/// directory and the record's name move, and nothing rewrites
+/// `.restarts`. A current rename fences a standing journal, which
+/// the tests assert before they plant this.
+fn rename_lane_raw(fixture: &Fixture, from: &str, to: &str) {
+    fs::rename(
+        fixture.root.join(format!("registry/agents/{from}")),
+        fixture.root.join(format!("registry/agents/{to}")),
+    )
+    .unwrap();
+    edit_coordination_record(fixture, to, |d| d["name"] = json!(to));
+}
+
+/// An archived dry run beside a journal reserving the name: the
+/// unlocked stranger fence answers with an error, never a blocked
+/// row and never a revive the real run would rename back only to
+/// refuse (#3437 loser retirement). Custody alone and a copy that
+/// reserves nobody are the blocked rows, and their tests say so.
+fn archived_dry_fence(fixture: &Fixture, name: &str, needles: &[&str]) -> String {
+    let error = fixture
+        .manager()
+        .revive_archived(name, true, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("revive refused:"), "{error}");
+    for needle in needles {
+        assert!(error.contains(needle), "missing {needle:?}: {error}");
+    }
+    error
+}
+
+/// Every file under `.restarts/custody/retired/`, sorted.
+pub(super) fn retired_files(fixture: &Fixture) -> Vec<PathBuf> {
+    let directory = fixture.root.join("registry/.restarts/custody/retired");
+    let mut paths: Vec<PathBuf> = fs::read_dir(&directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn a_skip_plan_judges_no_custody_however_sound_the_carry_is() {
+    // Every success used to answer judged, because the wrapper read
+    // the judgement after joining the result's own ids into the cell
+    // and that join marks it judged whatever the document holds
+    // (#3437 review). A skip was the sharpest case: the skips come
+    // before the fence on purpose, so the plan names nothing even
+    // though its best-effort capture saw `old-1` plainly, and a
+    // caller holding an earlier set would have replaced it with a
+    // judged nothing. No caller needs the kinder reading, since
+    // `revive_all` never launches a skip, restore reads the carry
+    // for rows no revive reached, and the merges clear an entry set
+    // only on a replacement.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let outcome = fixture
+        .manager()
+        .revive_deferring_custody("mu-worker", true, None, TIMEOUT);
+    assert_eq!(outcome.result.as_ref().unwrap()["action"], "revive");
+    // A strict dry reading of every copy it names still judges,
+    // locks or no locks; only best-effort lost that claim.
+    assert_eq!(outcome.judgement, CustodyJudgement::Judged);
+    assert!(outcome.damage.is_empty(), "{:?}", outcome.damage);
+    assert_eq!(outcome.unrestored, ["old-1"]);
+
+    // Alive again, on the terms the damaged-carry skip above uses,
+    // and then stopped: both skips name nothing and judge nothing.
+    fixture.client.dead_panes.lock().unwrap().remove("owned");
+    fixture
+        .client
+        .custom_alive
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let outcome = fixture
+        .manager()
+        .revive_deferring_custody("mu-worker", true, None, TIMEOUT);
+    let plan = outcome.result.as_ref().unwrap();
+    assert_eq!(plan["action"], "skip", "{plan}");
+    assert_eq!(
+        plan["reason"], "recorded harness process is alive",
+        "{plan}"
+    );
+    assert!(plan.get("orphan_custody_unrestored").is_none(), "{plan}");
+    assert_eq!(outcome.judgement, CustodyJudgement::NotJudged, "{plan}");
+    assert!(outcome.unrestored.is_empty() && outcome.reported.is_none());
+
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let outcome = fixture
+        .manager()
+        .revive_deferring_custody("mu-worker", true, None, TIMEOUT);
+    let plan = outcome.result.as_ref().unwrap();
+    assert_eq!(plan["action"], "skip", "{plan}");
+    assert_eq!(plan["reason"], "record lifecycle is not running", "{plan}");
+    assert_eq!(outcome.judgement, CustodyJudgement::NotJudged, "{plan}");
+    assert!(carry.is_file(), "a plan consumed the carry");
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    // The cell decides the rest of a success, rather than the skip
+    // being a special case bolted onto a judged default: a plan
+    // blocked on a copy nobody could read captured nothing either.
+    let (fixture, _token, _journal, _custody, carry) = settled_without_a_journal();
+    fs::write(&carry, "{ not json\n").unwrap();
+    let outcome = fixture
+        .manager()
+        .revive_deferring_custody("mu-worker", true, None, TIMEOUT);
+    let plan = outcome.result.as_ref().unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unrestored replace queue custody carry"),
+        "{plan}"
+    );
+    assert_eq!(outcome.judgement, CustodyJudgement::NotJudged, "{plan}");
+    assert!(outcome.unrestored.is_empty());
+}
+
+#[test]
+fn the_checked_standing_reading_names_damage_beside_the_sound_half() {
+    // Restore's rows are the final report and it replays that
+    // report once complete, so a bare set discarded a damaged copy
+    // exactly as it discarded an absent one (#3437 review). The
+    // checked reader keeps every id the plain one found and answers
+    // with a warning only when a copy stands on disk and won't read.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let manager = fixture.manager();
+    assert_eq!(
+        manager.standing_unrestored_custody_checked("mu-worker"),
+        (vec!["old-1".to_owned()], Vec::new()),
+        "a sound copy warned about something"
+    );
+    fs::remove_file(&carry).unwrap();
+    assert_eq!(
+        manager.standing_unrestored_custody_checked("mu-worker"),
+        (Vec::new(), Vec::new()),
+        "absence read as damage"
+    );
+    fs::write(&carry, "{ not json\n").unwrap();
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("mu-worker");
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    let warning =
+        crate::subagents::custody_damage_warning(&damage).expect("a damaged copy landed silent");
+    assert!(warning.contains("may stand unnamed"), "{warning}");
+    // The copy by its marker, never its token: damage sentences
+    // land in driver state, receipts and restore reports now.
+    assert!(
+        warning.contains(&format!(
+            ".restarts/custody/{}.unrestored.json",
+            crate::subagents::token_marker(&token)
+        )),
+        "the warning didn't name the copy: {warning}"
+    );
+    assert!(
+        !warning.contains(&token),
+        "the warning printed a token: {warning}"
+    );
+    assert!(warning.contains("it isn't JSON"), "{warning}");
+    // The plain reader answers exactly as it did, since its callers
+    // still have a strict reading ahead of them.
+    assert!(manager.standing_unrestored_custody("mu-worker").is_empty());
+
+    // Both generations a pending journal names, each on its own: the
+    // sound half keeps its prompts, and damage to both names both.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    let new_token = journal_new_token(&revive_journal);
+    let new_carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &new_token,
+        &["old-9"],
+    );
+    let manager = fixture.manager();
+    assert_eq!(
+        manager.standing_unrestored_custody_checked("mu-worker"),
+        (vec!["old-1".to_owned(), "old-9".to_owned()], Vec::new())
+    );
+    fs::write(&new_carry, "{ not json\n").unwrap();
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(unrestored, ["old-1"], "damage hid the sound half");
+    let warning = crate::subagents::custody_damage_warning(&damage)
+        .expect("a damaged new copy landed silent");
+    assert!(
+        warning.contains(&crate::subagents::token_marker(&new_token)),
+        "{warning}"
+    );
+    assert!(
+        !warning.contains(&crate::subagents::token_marker(&token)),
+        "the sound copy got blamed too: {warning}"
+    );
+    assert!(
+        !warning.contains(&token) && !warning.contains(&new_token),
+        "the warning printed a token: {warning}"
+    );
+    fs::write(&carry, "{ not json\n").unwrap();
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("mu-worker");
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    let warning = crate::subagents::custody_damage_warning(&damage)
+        .expect("two damaged copies landed silent");
+    assert_eq!(damage.len(), 2, "{damage:?}");
+    assert!(
+        warning.contains(&crate::subagents::token_marker(&token)),
+        "{warning}"
+    );
+    assert!(
+        warning.contains(&crate::subagents::token_marker(&new_token)),
+        "{warning}"
+    );
+    assert!(
+        !warning.contains(&token) && !warning.contains(&new_token),
+        "the warning printed a token: {warning}"
+    );
+    assert!(carry.is_file() && new_carry.is_file(), "a reading consumed");
+}
+
+#[test]
+fn a_partial_carry_cant_judge_a_pending_journal() {
+    // One sound copy marked the whole cell judged, and an absent copy
+    // read as an empty success, so a pending journal whose plan held
+    // both prompts could answer with a judged half — or a judged
+    // nothing — and the batch dropped what its own plan had just held.
+    // A best-effort fill judges nothing now, whatever it found, and
+    // the damage it met rides beside the ids.
+    for shape in ["damaged", "only-new", "neither"] {
+        let (fixture, token, revive_journal, carry) = settled_pending_revive();
+        let new_token = journal_new_token(&revive_journal);
+        let new_carry = super::unrestored_carry(
+            &fixture.root.join("registry"),
+            "mu-worker",
+            &new_token,
+            &["old-9"],
+        );
+        let plan = fixture
+            .manager()
+            .revive("mu-worker", true, None, TIMEOUT)
+            .unwrap();
+        assert_eq!(
+            plan["orphan_custody_unrestored"],
+            json!(["old-1", "old-9"]),
+            "{shape}: {plan}"
+        );
+        // Everything changes after the batch's plan and before the real
+        // revive's first capture, and standing custody makes the fence
+        // refuse under the locks, before the strict reading could judge
+        // the lane or name the damage in its own sentence.
+        let fence = standing_custody_path(&fixture, &token);
+        super::super::revive::act_once("revive-before-first-capture", move || {
+            match shape {
+                "damaged" => fs::write(&new_carry, "{ not json\n").unwrap(),
+                "only-new" => fs::remove_file(&carry).unwrap(),
+                _ => {
+                    fs::remove_file(&carry).unwrap();
+                    fs::remove_file(&new_carry).unwrap();
+                }
+            }
+            fs::write(&fence, "standing custody\n").unwrap();
+        });
+        let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+        assert_eq!(report["blocked"], 1, "{report}");
+        let row = custody_row(&report, "mu-worker");
+        assert_eq!(row["action"], "blocked", "{row}");
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("replace queue custody standing"),
+            "{row}"
+        );
+        assert_eq!(
+            row["orphan_custody_unrestored"],
+            json!(["old-1", "old-9"]),
+            "a partial best-effort reading erased the plan: {row}"
+        );
+        assert!(
+            row["warnings"].to_string().contains("except old-1, old-9"),
+            "{row}"
+        );
+        // The revive's own error named only what it captured, and
+        // the batch composed the plan beside it: the reason has to
+        // carry the union alone, not the subset and then the union.
+        assert_custody_reason(row, "except old-1, old-9", usize::from(shape == "damaged"));
+        if shape == "damaged" {
+            assert_custody_damage(row, "it isn't JSON");
+            assert_eq!(
+                row["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .matches("it isn't JSON")
+                    .count(),
+                1,
+                "{row}"
+            );
+            assert_eq!(
+                row["orphan_custody_damage"].as_array().map(Vec::len),
+                Some(1)
+            );
+        } else {
+            // Absence isn't damage, however much of the set it took.
+            assert_no_custody_damage(row);
+        }
+        assert!(revive_journal.is_file(), "a refused revive journalled on");
+    }
+}
+
+#[test]
+fn a_settle_after_the_pre_lock_capture_survives_a_journal_list_failure() {
+    // The capture runs before the locks and the reset that would
+    // discard it only runs once the locked journal list has succeeded,
+    // so a settle in that window used to vanish behind a judgement the
+    // stale reading had already claimed. The cell stays unjudged, the
+    // row unions the standing reading, and the list's own damage says
+    // why that reading had to fall back to the record.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let registry = fixture.root.join("registry");
+    let settled_token = token.clone();
+    super::super::revive::act_once("revive-before-locks", move || {
+        super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-9"]);
+        stray_revive_journal(&registry);
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["blocked"], 1, "{report}");
+    let row = custody_row(&report, "mu-worker");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unexpected entry in revive journal directory"),
+        "{row}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "the settle after the pre-lock capture was lost: {row}"
+    );
+    assert_custody_damage(row, "unexpected entry in revive journal directory");
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1", "old-9"]));
+    // The stray entry still stands, so the ordinary load's journal
+    // list would refuse before it ever read the record.
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+
+    // The pending journal, where the archived record can't answer for
+    // either copy. Nothing can honestly recover the prompt settled in
+    // the window, so the row keeps what the plan and the capture held
+    // and warns that more may stand unnamed.
+    let (fixture, token, revive_journal, _carry) = settled_pending_revive();
+    let new_token = journal_new_token(&revive_journal);
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "mu-worker", &new_token, &["old-9"]);
+    let settled_token = token;
+    super::super::revive::act_once("revive-before-locks", move || {
+        super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-7"]);
+        stray_revive_journal(&registry);
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "the planned set went with the journal list: {row}"
+    );
+    assert_custody_damage(row, "unexpected entry in revive journal directory");
+    assert!(
+        revive_journal.is_file(),
+        "a refused revive took the journal"
+    );
+}
+
+#[test]
+fn the_standing_reading_names_the_journal_list_and_the_record_it_couldnt_use() {
+    // The checked reader turned a failed journal list into a quiet
+    // record fallback and dropped an unreadable record without a
+    // trace, so rows that rely on it alone — restore's excluded and
+    // undecidable lanes first of all — landed silent in a complete,
+    // replayed report. Every copy, list and record it couldn't use
+    // answers with its own sentence now, and only genuine absence
+    // stays quiet.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let registry = fixture.root.join("registry");
+    let record_path = registry.join("agents/mu-worker/agent.json");
+    let record_text = fs::read_to_string(&record_path).unwrap();
+    let manager = fixture.manager();
+
+    // A stray journal beside a sound carry: the record still answers
+    // for its copy, and the list's damage stands beside the ids.
+    stray_revive_journal(&registry);
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(unrestored, ["old-1"], "the list hid the record's copy");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(
+        damage[0].contains("unexpected entry in revive journal directory"),
+        "{damage:?}"
+    );
+    assert!(
+        crate::subagents::custody_damage_warning(&damage)
+            .is_some_and(|warning| warning.contains("may stand unnamed")),
+        "{damage:?}"
+    );
+
+    // The same stray beside a damaged carry names both, since neither
+    // failure explains the other away.
+    fs::write(&carry, "{ not json\n").unwrap();
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("mu-worker");
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    assert_eq!(damage.len(), 2, "{damage:?}");
+    assert!(
+        damage
+            .iter()
+            .any(|sentence| sentence.contains("unexpected entry")),
+        "{damage:?}"
+    );
+    assert!(
+        damage
+            .iter()
+            .any(|sentence| sentence.contains("it isn't JSON")),
+        "{damage:?}"
+    );
+
+    // Bound to another generation, the readable record lends
+    // neither its ids nor its carry's damage (#3437 review). The
+    // journal list's sentence stays, because that failure is
+    // registry-wide: the pending journal it may be hiding could
+    // be this lane's, whichever record answered afterwards.
+    let (unrestored, damage) =
+        manager.standing_unrestored_custody_bound("mu-worker", Some("another-generation"));
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("unexpected entry"), "{damage:?}");
+    assert_eq!(
+        manager.standing_unrestored_custody_bound("mu-worker", Some(&token)),
+        manager.standing_unrestored_custody_checked("mu-worker"),
+        "the expected generation read differently from the plain reader"
+    );
+
+    // A record that stands there and won't read is damage, however
+    // sound the carry under its token is: nothing can build that path
+    // without it. A record naming another lane arrives here too,
+    // because validation refuses it before the reader sees a name.
+    fs::remove_file(registry.join(".revives/stray")).unwrap();
+    fs::remove_file(&carry).unwrap();
+    super::unrestored_carry(&registry, "mu-worker", &token, &["old-1"]);
+    fs::write(&record_path, "{ not json\n").unwrap();
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("mu-worker");
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("cannot read JSON"), "{damage:?}");
+    // That sentence can't be bound either: an unreadable record
+    // names no token, so nobody can say which generation its
+    // damage belongs to, and dropping it would report a clean
+    // queue on a guess.
+    assert_eq!(
+        manager.standing_unrestored_custody_bound("mu-worker", Some("another-generation")),
+        (Vec::new(), damage),
+        "an unreadable record's damage was bound away"
+    );
+
+    let mismatched = record_text.replace("\"mu-worker\"", "\"other-lane\"");
+    assert_ne!(mismatched, record_text, "the record named no lane to move");
+    fs::write(&record_path, mismatched).unwrap();
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("mu-worker");
+    assert!(unrestored.is_empty(), "another lane's record answered");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("invalid agent record"), "{damage:?}");
+
+    // Absence alone stays silent: no generation exists to look under.
+    fs::remove_file(&record_path).unwrap();
+    assert_eq!(
+        manager.standing_unrestored_custody_checked("mu-worker"),
+        (Vec::new(), Vec::new()),
+        "a missing record read as damage"
+    );
+    assert_eq!(
+        manager.standing_unrestored_custody_checked("mu-missing"),
+        (Vec::new(), Vec::new())
+    );
+    assert!(crate::subagents::custody_damage_warning(&[]).is_none());
+
+    // A failed list keeps its damage even when a headless or cloud
+    // record holds no carry of its own, because the reader couldn't
+    // rule out a pane journal standing beside it.
+    let fixture = Fixture::new();
+    dead_headless_custody_lane(&fixture, "mu-headless");
+    let manager = fixture.manager();
+    assert_eq!(
+        manager.standing_unrestored_custody_checked("mu-headless"),
+        (Vec::new(), Vec::new()),
+        "a headless lane with a sound list warned"
+    );
+    stray_revive_journal(&fixture.root.join("registry"));
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("mu-headless");
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("unexpected entry"), "{damage:?}");
+
+    let fixture = Fixture::new();
+    fixture.start(None);
+    fixture.make_cloud();
+    let manager = fixture.manager();
+    assert_eq!(
+        manager.standing_unrestored_custody_checked("worker"),
+        (Vec::new(), Vec::new()),
+        "a cloud lane with a sound list warned"
+    );
+    stray_revive_journal(&fixture.root.join("registry"));
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("worker");
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("unexpected entry"), "{damage:?}");
+}
+
+#[test]
+fn an_absent_record_cant_prove_custody_stays_with_one_generation() {
+    // #3437 review. Restore reads the standing union and only then
+    // asks whether one token answers for it, so a record deleted
+    // between the two used to claim the display was bound and mint
+    // a marker for that token over ids a former journal had
+    // contributed. A later attempt meeting a winner then dropped
+    // the row whole. Only the record's lineage makes that journal
+    // this lane's, which is why the probe can't settle the question
+    // by reading `.restarts` without it.
+    let (fixture, token, _journal, _custody, _carry) = settled_without_a_journal();
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    let older = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    same_harness_switch_journal(&fixture, &older, &["journal-2"]);
+    let manager = fixture.manager();
+    let (standing, damage) = manager.standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(
+        standing,
+        ["old-1", "journal-2"],
+        "the union never took the former journal's ids"
+    );
+    assert!(damage.is_empty(), "{damage:?}");
+    assert!(manager.standing_custody_reaches_past("mu-worker", &token));
+    fs::remove_file(fixture.root.join("registry/agents/mu-worker/agent.json")).unwrap();
+    assert!(older.is_file(), "the former journal went with the record");
+    assert!(
+        manager.standing_custody_reaches_past("mu-worker", &token),
+        "an absent record bound a union a former journal contributed to"
+    );
+
+    // Without a former journal the same answer means unproven
+    // rather than found, and this leg is what keeps the two from
+    // being confused: the lane's own carry binds cleanly while its
+    // record stands, then stops being provable either way.
+    let (fixture, token, _journal, _custody, _carry) = settled_without_a_journal();
+    let manager = fixture.manager();
+    assert!(
+        !manager.standing_custody_reaches_past("mu-worker", &token),
+        "the lane's own carry unbound its row"
+    );
+    fs::remove_file(fixture.root.join("registry/agents/mu-worker/agent.json")).unwrap();
+    assert!(manager.standing_custody_reaches_past("mu-worker", &token));
+    assert!(
+        manager.standing_custody_reaches_past("../mu-worker", &token),
+        "a name that isn't a name answered bound"
+    );
+}
+
+/// Both halves of one lane's snapshot, as a caller that looked at
+/// the record and the journal together would hold them.
+fn standing_snapshot(
+    record: Option<&str>,
+    journal: Option<(&str, &str)>,
+) -> super::super::revive::StandingCustodySnapshot {
+    super::super::revive::StandingCustodySnapshot {
+        record: record.map(str::to_owned),
+        journal: journal.map(|(old, new)| (old.to_owned(), new.to_owned())),
+        operation: Default::default(),
+    }
+}
+
+#[test]
+fn the_standing_reader_names_a_lone_headless_or_cloud_carry() {
+    // #3437 review. Headless revive captures a lone carry before its
+    // skips, a cloud record takes the pane path in a revive, and a
+    // plain restart seeds its cloud branch from this very reading,
+    // yet the reader's no-journal branch still skipped the carry for
+    // both adapters. A damaged copy lost its damage sentence along
+    // with its ids, since one reading records the pair. Naming the
+    // set spends nothing: the reader judges no cell, so the carry
+    // stands whole for whoever finishes the lane.
+    let fixture = Fixture::new();
+    dead_headless_custody_lane(&fixture, "mu-headless");
+    let registry = fixture.root.join("registry");
+    let token = fixture.manager().load("mu-headless").unwrap().token;
+    let carry = super::unrestored_carry(&registry, "mu-headless", &token, &["old-1"]);
+    let manager = fixture.manager();
+    assert_eq!(
+        manager.standing_unrestored_custody_checked("mu-headless"),
+        (vec!["old-1".to_owned()], Vec::new()),
+        "a headless lane's lone carry went unnamed"
+    );
+    assert_eq!(
+        manager.standing_unrestored_custody_bound("mu-headless", Some(&token)),
+        manager.standing_unrestored_custody_checked("mu-headless"),
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    fs::write(&carry, "{ not json\n").unwrap();
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("mu-headless");
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("it isn't JSON"), "{damage:?}");
+
+    let fixture = Fixture::new();
+    fixture.start(None);
+    fixture.make_cloud();
+    let registry = fixture.root.join("registry");
+    let token = fixture.manager().load("worker").unwrap().token;
+    let carry = super::unrestored_carry(&registry, "worker", &token, &["old-1"]);
+    let manager = fixture.manager();
+    assert_eq!(
+        manager.standing_unrestored_custody_checked("worker"),
+        (vec!["old-1".to_owned()], Vec::new()),
+        "a cloud lane's lone carry went unnamed, so a restart seed read empty"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    fs::write(&carry, "{ not json\n").unwrap();
+    let (unrestored, damage) = manager.standing_unrestored_custody_checked("worker");
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("it isn't JSON"), "{damage:?}");
+}
+
+#[test]
+fn the_standing_snapshot_names_what_stood_there_and_no_winner() {
+    // #3437 review. The legacy gate is an either-match over one
+    // token, so a winner who replaced the record lent its carry
+    // whenever the journal didn't move, and a replaced journal lent
+    // its copies whenever the record didn't. The snapshot cases
+    // below vary what the caller saw against the same standing
+    // state, which is the movement itself: a token in the snapshot
+    // stood there, and a token outside it arrived later.
+    let (fixture, token, revive_journal, carry, candidate) = dead_candidate_custody();
+    let registry = fixture.root.join("registry");
+    let candidate_token = journal_new_token(&revive_journal);
+    fs::write(&candidate, "{ not json\n").unwrap();
+    let mut record = fixture.manager().read_record("mu-worker").unwrap();
+    record.token = "third-generation".to_owned();
+    rewrite_record_raw(&fixture, &record);
+    let third = super::unrestored_carry(&registry, "mu-worker", "third-generation", &["third-1"]);
+    let switch = registry.join(format!(".restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    let manager = fixture.manager();
+    let snapshot = standing_snapshot(Some("third-generation"), Some((&token, &candidate_token)));
+
+    // The third token stood at the snapshot, so the whole set names
+    // here exactly as the legacy reader names it, switch journal and
+    // the candidate copy's damage included.
+    let (unrestored, damage) = manager.standing_unrestored_custody_snapshot("mu-worker", &snapshot);
+    assert_eq!(
+        unrestored,
+        ["old-1", "third-1", "journal-1"],
+        "the snapshot lost a token that already stood there"
+    );
+    assert!(
+        damage
+            .iter()
+            .any(|sentence| sentence.contains("it isn't JSON")),
+        "{damage:?}"
+    );
+
+    // A candidate retried after the snapshot keeps the journal's old
+    // token, and a journal that appeared anchored to a stranger
+    // keeps nothing the snapshot saw. Neither lends a standing set,
+    // damage included, although the record didn't move.
+    for stale in [
+        standing_snapshot(
+            Some("third-generation"),
+            Some((&token, "earlier-candidate")),
+        ),
+        standing_snapshot(Some("third-generation"), None),
+    ] {
+        assert_eq!(
+            manager.standing_unrestored_custody_snapshot("mu-worker", &stale),
+            (Vec::new(), Vec::new()),
+            "a journal the snapshot never saw lent its copies: {stale:?}"
+        );
+    }
+
+    // Now the winner. Its carry is damaged and its switch journal
+    // sounds, while the journal and the third token's copy stand
+    // exactly as they did, so filtering one source at a time would
+    // still quote the winner's switch set by name. The whole union
+    // goes instead, and every copy stays on disk unread.
+    let mut record = fixture.manager().read_record("mu-worker").unwrap();
+    record.token = "replacement-generation".to_owned();
+    rewrite_record_raw(&fixture, &record);
+    let winner = super::unrestored_carry(
+        &registry,
+        "mu-worker",
+        "replacement-generation",
+        &["winner-1"],
+    );
+    fs::write(&winner, "{ not json\n").unwrap();
+    let winner_switch = registry.join(".restarts/replacement-generation.json");
+    same_harness_switch_journal(&fixture, &winner_switch, &["winner-switch"]);
+    assert_eq!(
+        manager.standing_unrestored_custody_snapshot("mu-worker", &snapshot),
+        (Vec::new(), Vec::new()),
+        "a winner beside an unmoved journal lent its set or its damage"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(custody_carry_ids(&third), json!(["third-1"]));
+    assert!(winner.is_file() && switch.is_file() && winner_switch.is_file());
+
+    // Unbound damage doesn't go with the refused union. The journal
+    // contradicts a snapshot taken before its retry, while a record
+    // that won't read names no token, so its sentence stands alone.
+    fs::write(registry.join("agents/mu-worker/agent.json"), "{ not json\n").unwrap();
+    let (unrestored, damage) = manager.standing_unrestored_custody_snapshot(
+        "mu-worker",
+        &standing_snapshot(
+            Some("third-generation"),
+            Some((&token, "earlier-candidate")),
+        ),
+    );
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("cannot read JSON"), "{damage:?}");
+
+    // A journal-only lane, the record it later gains, and the
+    // journal's finish. Nothing here has a switch journal, so each
+    // reading answers from the copies alone.
+    let (fixture, token, revive_journal, _carry, _candidate) = dead_candidate_custody();
+    let registry = fixture.root.join("registry");
+    let candidate_token = journal_new_token(&revive_journal);
+    let record_path = registry.join("agents/mu-worker/agent.json");
+    let record_text = fs::read_to_string(&record_path).unwrap();
+    let manager = fixture.manager();
+    let journal_only = standing_snapshot(None, Some((&token, &candidate_token)));
+    // The record appeared naming the journal's old token, then not
+    // at all, and a compatible journal answers either way.
+    for standing in ["appeared", "absent"] {
+        if standing == "absent" {
+            fs::remove_file(&record_path).unwrap();
+        }
+        assert_eq!(
+            manager.standing_unrestored_custody_snapshot("mu-worker", &journal_only),
+            (vec!["old-1".to_owned(), "old-9".to_owned()], Vec::new()),
+            "{standing}: a compatible journal didn't answer"
+        );
+    }
+    // A snapshot holding neither half vouches for nothing standing
+    // now, and the absent record adds no damage of its own.
+    assert_eq!(
+        manager.standing_unrestored_custody_snapshot("mu-worker", &standing_snapshot(None, None)),
+        (Vec::new(), Vec::new()),
+        "an empty snapshot lent a set it never saw"
+    );
+    // An unreadable record contradicts nothing, so the compatible
+    // journal still answers beside its unbound sentence. The loop
+    // above removed the record, so this write creates a new file
+    // under the umask rather than keeping the record's own mode,
+    // and the private reader would refuse it as unsafe before it
+    // ever parsed; restoring the mode once also covers the valid
+    // candidate record written into the same file below.
+    fs::write(&record_path, "{ not json\n").unwrap();
+    fs::set_permissions(&record_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (unrestored, damage) =
+        manager.standing_unrestored_custody_snapshot("mu-worker", &journal_only);
+    assert_eq!(unrestored, ["old-1", "old-9"]);
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("cannot read JSON"), "{damage:?}");
+    // The record appeared naming the candidate instead, which is
+    // trusted twice over: it's the snapshot journal's new token,
+    // and it's the new token of a journal that appeared anchored to
+    // a snapshot holding only the old record.
+    fs::write(&record_path, record_text.replace(&token, &candidate_token)).unwrap();
+    for snapshot in [journal_only.clone(), standing_snapshot(Some(&token), None)] {
+        assert_eq!(
+            manager.standing_unrestored_custody_snapshot("mu-worker", &snapshot),
+            (vec!["old-1".to_owned(), "old-9".to_owned()], Vec::new()),
+            "publication fell outside the snapshot: {snapshot:?}"
+        );
+    }
+    // The journal finished. The trusted record answers for its own
+    // copy alone, while a snapshot that only ever saw the old record
+    // can't vouch for the generation that replaced it.
+    fs::remove_file(&revive_journal).unwrap();
+    assert_eq!(
+        manager.standing_unrestored_custody_snapshot("mu-worker", &journal_only),
+        (vec!["old-9".to_owned()], Vec::new()),
+        "a finished journal's old copy read as standing"
+    );
+    assert_eq!(
+        manager.standing_unrestored_custody_snapshot(
+            "mu-worker",
+            &standing_snapshot(Some(&token), None),
+        ),
+        (Vec::new(), Vec::new()),
+    );
+
+    // A list that won't list leaves the journal unknown, not
+    // absent. The trusted record answers for its own copy, while the
+    // snapshot journal's candidate copy isn't read from its token
+    // path — the journal may have finished, and `old-9` here is
+    // exactly the stale copy that would be quoted as standing. An
+    // untrusted record answers for nothing, and the list's sentence
+    // stays either way.
+    let (fixture, token, _journal, _custody, _carry) = settled_without_a_journal();
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "mu-worker", "candidate-generation", &["old-9"]);
+    stray_revive_journal(&registry);
+    let manager = fixture.manager();
+    let (unrestored, damage) = manager.standing_unrestored_custody_snapshot(
+        "mu-worker",
+        &standing_snapshot(Some(&token), Some((&token, "candidate-generation"))),
+    );
+    assert_eq!(
+        unrestored,
+        ["old-1"],
+        "an unlistable list let the snapshot journal's copies answer directly"
+    );
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("unexpected entry"), "{damage:?}");
+    let (unrestored, damage) = manager.standing_unrestored_custody_snapshot(
+        "mu-worker",
+        &standing_snapshot(Some("other-generation"), None),
+    );
+    assert!(unrestored.is_empty(), "{unrestored:?}");
+    assert_eq!(damage.len(), 1, "{damage:?}");
+    assert!(damage[0].contains("unexpected entry"), "{damage:?}");
+}
+
+/// A dead candidate the batch abandons without being asked, with
+/// `old-1` in the old generation's carry and `old-9` in a copy only
+/// the candidate could have left. The crash model shouldn't produce
+/// that second copy, since only a finish writes one, but the code
+/// deliberately drops it on success and a failure shouldn't resurrect
+/// it.
+pub(super) fn dead_candidate_custody() -> (Fixture, String, PathBuf, PathBuf, PathBuf) {
+    dead_candidate_custody_with_former(None)
+}
+
+/// [`dead_candidate_custody`] whose stopped record names `former`
+/// in its lineage (#3437 review). The lineage goes in before the
+/// pending revive exists, because the stopped artifact is
+/// digest-checked and there's no honest way to edit it afterwards;
+/// a switch journal under that token then belongs to the pending
+/// journal's own generations, whatever record stands live beside it.
+fn dead_candidate_custody_with_former(
+    former: Option<&str>,
+) -> (Fixture, String, PathBuf, PathBuf, PathBuf) {
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    if let Some(former) = former {
+        add_former_token(&fixture, "mu-worker", former);
+    }
+    // Settle before the revive exists, on settled_pending_revive's
+    // terms, so the carry is what the pending journal stands beside.
+    settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(!custody.exists() && !journal.exists(), "{error}");
+    // `launched`, not `launching`: the candidate has to have recorded
+    // a pane before its absence can prove anything dead.
+    super::super::revive::fail_once("launched");
+    assert!(fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .is_err());
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    let staged: Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .root
+                .join(format!("registry/.revives/{token}/new/agent.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let pane = staged["pane_id"].as_str().unwrap().to_owned();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(pane.clone());
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|row| row.pane_id != pane);
+    let carry = unrestored_carry(&fixture, &token);
+    let candidate_token = journal_new_token(&revive_journal);
+    let candidate_carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &candidate_token,
+        &["old-9"],
+    );
+    assert!(revive_journal.is_file() && carry.is_file());
+    (fixture, token, revive_journal, carry, candidate_carry)
+}
+
+#[test]
+fn an_abandoned_candidate_doesnt_come_back_through_the_plan() {
+    // The plan unions both copies, the real revive judges them under
+    // the locks and abandons the candidate, and the recursive fresh run
+    // then fails before its own first capture. An unjudged cell told
+    // the batch to keep a plan still naming the dead candidate's copy,
+    // and no caller could tell that apart from a revive that never got
+    // anywhere. The abandonment answers for the old set instead,
+    // re-read so a settle after it lands too, and retracts the rest.
+    let (fixture, token, revive_journal, carry, _candidate) = dead_candidate_custody();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "{plan}"
+    );
+    // The outer action installs the inner one, which is what makes only
+    // the recursive revive meet them: one action point stands at a
+    // time, and the checkpoint runs an action before it raises a
+    // failure at the same point.
+    let registry = fixture.root.join("registry");
+    let settled_token = token.clone();
+    super::super::revive::act_once("revive-before-locks", move || {
+        super::super::revive::act_once("revive-before-first-capture", move || {
+            super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-7"]);
+        });
+        super::super::revive::fail_once("revive-before-first-capture");
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["blocked"], 1, "{report}");
+    let row = custody_row(&report, "mu-worker");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("revive-before-first-capture"),
+        "{row}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-7"]),
+        "{row}"
+    );
+    assert_eq!(row["orphan_custody_retracted"], json!(["old-9"]), "{row}");
+    assert!(
+        !row["warnings"].to_string().contains("old-9")
+            && !row["reason"].to_string().contains("old-9"),
+        "the abandoned candidate's prompt rode beside the old lane: {row}"
+    );
+    assert_custody_reason(row, "except old-1, old-7", 0);
+    assert!(!revive_journal.exists(), "the journal wasn't abandoned");
+    assert!(fixture.root.join("registry/.revives/.abandoned").is_dir());
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1", "old-7"]));
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+}
+
+#[test]
+fn a_headless_relaunch_after_an_abandonment_names_the_old_set_without_spending_it() {
+    // The same abandonment, and the lane answers headless by the time
+    // the recursive revive reads it. That success has to name the old
+    // set in its document, since nothing else will, but a wrapper took
+    // no carry and finished no pane lane, so the set isn't consumable:
+    // building the sidecar from the document's ids would spend a carry
+    // standing under this very token.
+    let (fixture, token, _journal, carry, _candidate) = dead_candidate_custody();
+    let document = headless_record_document("mu-worker", &token, &fixture.root);
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    let registry = fixture.root.join("registry");
+    let settled_token = token.clone();
+    super::super::revive::act_once("revive-before-locks", move || {
+        super::super::revive::act_once("revive-before-first-capture", move || {
+            super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-7"]);
+            agent::atomic_json(&path, &document).unwrap();
+        });
+    });
+    let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["revived"], 1, "{report}");
+    assert_eq!(launches.calls(), ["mu-worker"]);
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["revived"], true, "{row}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-7"]),
+        "{row}"
+    );
+    assert_eq!(row["orphan_custody_retracted"], json!(["old-9"]), "{row}");
+    assert!(
+        !row["warnings"].to_string().contains("old-9"),
+        "the abandoned candidate's prompt reached the document: {row}"
+    );
+    // The carry standing whole is the sidecar's absence, proved where
+    // it matters: the batch consumes what it collected at the end, and
+    // a sidecar would have taken exactly these prompts out.
+    assert_eq!(
+        custody_carry_ids(&carry),
+        json!(["old-1", "old-7"]),
+        "a headless success spent the carry it only named"
+    );
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+}
+
+/// A winner publishing `replacement-generation` at `point`, with a
+/// carry of its own planted under that token. The checkpoint is what
+/// makes the race deterministic: the record changes between two
+/// judgements, with no timing for a test to depend on.
+fn winner_at(fixture: &Fixture, name: &str, point: &'static str, carry: &[&'static str]) {
+    let registry = fixture.root.join("registry");
+    let path = registry.join(format!("agents/{name}/agent.json"));
+    let name = name.to_owned();
+    let carry: Vec<&'static str> = carry.to_vec();
+    super::super::revive::act_once(point, move || {
+        let text = fs::read_to_string(&path).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let current = doc["token"].as_str().unwrap().to_owned();
+        fs::write(&path, text.replace(&current, "replacement-generation")).unwrap();
+        if !carry.is_empty() {
+            super::unrestored_carry(&registry, &name, "replacement-generation", &carry);
+        }
+    });
+}
+
+/// A lane an operator started under `name` at `point`, after
+/// stopping the generation this operation was acting on: a new
+/// token, no harness-switch marker, and a former token of its
+/// own, so a capture, a rename, a severing or a cleanup that lands
+/// on it shows in the record. The bytes it planted come back, so a
+/// test can hold the loser to leaving the lane exactly as it found
+/// it rather than to a field or two.
+fn started_winner_at(
+    fixture: &Fixture,
+    name: &str,
+    point: &'static str,
+) -> Arc<std::sync::Mutex<Vec<u8>>> {
+    let path = fixture
+        .root
+        .join(format!("registry/agents/{name}/agent.json"));
+    let planted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = Arc::clone(&planted);
+    super::super::revive::act_once(point, move || {
+        let text = fs::read_to_string(&path).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let current = doc["token"].as_str().unwrap().to_owned();
+        let mut doc: Value =
+            serde_json::from_str(&text.replace(&current, "replacement-generation")).unwrap();
+        let object = doc.as_object_mut().unwrap();
+        object.remove("harness_switch");
+        object.insert("former_tokens".to_owned(), json!(["winner-earlier"]));
+        agent::atomic_json(&path, &doc).unwrap();
+        *probe.lock().unwrap() = fs::read(&path).unwrap();
+    });
+    planted
+}
+
+#[test]
+fn a_reused_candidate_id_is_neither_named_nor_spent() {
+    // #3437 review. Ids aren't generation-unique — a caller can
+    // queue a withdrawn id again — so a candidate-only prompt can
+    // be settled legitimately into the old copy after the
+    // abandonment drops its locks, and the judged recursion then
+    // reads it in its strict reading. Composition filtered it out
+    // of the row, but the sidecar was minted from the unfiltered
+    // document, so the batch spent an id its own report refused to
+    // name. The id alone can't tell the reuse from the dead
+    // candidate's prompt, so this operation does neither and the
+    // carry on disk keeps the prompt for whoever judges the lane
+    // next.
+    for batch in [true, false] {
+        let (fixture, token, _journal, _carry, _candidate) = dead_candidate_custody();
+        // The candidate relaunched in the old pane, so taking it out
+        // of the census took the old record's pane with it. Census
+        // absence alone doesn't prove a pane missing — production
+        // wants Herdr's own `pane_not_found`, and rightly, since a
+        // generic unavailable error from a dead server shouldn't
+        // authorize a relaunch — so without this the recursion that
+        // relaunches the lane blocks on a missing pane nobody proved.
+        let pane = fixture
+            .manager()
+            .read_record("mu-worker")
+            .unwrap()
+            .pane_id
+            .unwrap();
+        fixture.client.herdr_closed.lock().unwrap().insert(pane);
+        let registry = fixture.root.join("registry");
+        let settled_token = token.clone();
+        super::super::revive::act_once("revive-before-locks", move || {
+            super::super::revive::act_once("revive-before-first-capture", move || {
+                super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-9"]);
+            });
+        });
+        let row = if batch {
+            let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+            assert_eq!(report["revived"], 1, "{report}");
+            custody_row(&report, "mu-worker").clone()
+        } else {
+            fixture
+                .manager()
+                .revive("mu-worker", false, None, TIMEOUT)
+                .unwrap()
+        };
+        assert_eq!(row["revived"], true, "{row}");
+        assert_eq!(
+            row["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "the reused candidate id was named: {row}"
+        );
+        assert_eq!(row["orphan_custody_retracted"], json!(["old-9"]), "{row}");
+        assert!(
+            !row["warnings"].to_string().contains("old-9"),
+            "the warning quoted the retracted id: {row}"
+        );
+        // Consumption ran at the end of either caller, so the carry
+        // is the invariant proved where it matters: the named
+        // prompt went, and the unnamed one is still there.
+        let published = fixture.manager().load("mu-worker").unwrap();
+        assert_ne!(published.token, token);
+        assert_eq!(
+            custody_carry_ids(&unrestored_carry(&fixture, &published.token)),
+            json!(["old-9"]),
+            "consumption spent an id the row refused to name: {row}"
+        );
+    }
+}
+
+#[test]
+fn a_kept_plan_reads_only_the_generation_the_batch_snapshotted() {
+    // #3437 review. The standing reader answered by name alone,
+    // although the batch held the expected token for the whole loop,
+    // so a replacement landing after the last token check put the
+    // winner's prompts in a row that still carried the expected
+    // token. The checkpoint sits where that winner would land,
+    // after the plan and before the standing reading.
+    let (fixture, token, carry) = lone_carry_live_lane();
+    winner_at(&fixture, "mu-worker", "revive-all-plan-kept", &["old-9"]);
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["action"], "skip", "{row}");
+    assert_eq!(row["token"], json!(token), "{row}");
+    assert!(
+        row.get("orphan_custody_unrestored").is_none(),
+        "the winner lent its carry to the loser's row: {row}"
+    );
+    assert!(!row.to_string().contains("old-9"), "{row}");
+    assert_no_custody_damage(row);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+        json!(["old-9"]),
+        "the batch spent the winner's carry"
+    );
+}
+
+#[test]
+fn a_kept_plan_beside_a_journal_lends_nothing_to_a_winner() {
+    // #3437 review, the movement the static third-token tests
+    // couldn't show. The batch snapshotted one token per lane — the
+    // journal's old one, overwriting the record's — so the standing
+    // union's either-match gate passed on the unmoved journal and
+    // then read whatever record answered by name. A winner landing
+    // at the kept-plan checkpoint therefore put its carry, and the
+    // damage of a journal standing under its token, in a row that
+    // still quoted the headless generation the plan judged. The
+    // row keeps the plan's set now, while the mirror case shows the
+    // union still works: a settle under the third token that stood
+    // at the snapshot lands in the same window and is named.
+    fn third_token_batch_lane() -> (Fixture, PathBuf, PathBuf) {
+        let (fixture, token, _revive_journal, carry, candidate) = dead_candidate_custody();
+        fs::write(&candidate, "{ not json\n").unwrap();
+        let document = headless_record_document("mu-worker", "headless-generation", &fixture.root);
+        agent::atomic_json(
+            &fixture.root.join("registry/agents/mu-worker/agent.json"),
+            &document,
+        )
+        .unwrap();
+        let third = super::unrestored_carry(
+            &fixture.root.join("registry"),
+            "mu-worker",
+            "headless-generation",
+            &["third-1"],
+        );
+        let switch = fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"));
+        same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+        (fixture, carry, third)
+    }
+
+    let (fixture, carry, third) = third_token_batch_lane();
+    let registry = fixture.root.join("registry");
+    let path = registry.join("agents/mu-worker/agent.json");
+    super::super::revive::act_once("revive-all-plan-kept", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            text.replace("headless-generation", "replacement-generation"),
+        )
+        .unwrap();
+        super::unrestored_carry(
+            &registry,
+            "mu-worker",
+            "replacement-generation",
+            &["winner-1"],
+        );
+        // A journal standing under the winner's token that won't
+        // read, so its damage would ride in beside its carry if the
+        // union read either.
+        fs::write(
+            registry.join(".restarts/replacement-generation.json"),
+            "{ not json\n",
+        )
+        .unwrap();
+    });
+    let report = fixture.manager().revive_all(true, TIMEOUT).unwrap();
+    assert_eq!(report["blocked"], 1, "{report}");
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "third-1", "journal-1"]),
+        "the row didn't keep exactly the plan's set: {row}"
+    );
+    assert_custody_damage(row, "it isn't JSON");
+    assert!(
+        !row.to_string().contains("winner-1")
+            && !row
+                .to_string()
+                .contains("only it holds couldn't be checked"),
+        "the winner lent its carry or its damage beside an unmoved journal: {row}"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(custody_carry_ids(&third), json!(["third-1"]));
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+        json!(["winner-1"]),
+        "the batch spent the carry it refused to name"
+    );
+
+    // The same window, with the third token still standing: a
+    // prompt settled under it after the plan is the standing
+    // union's to name, and refusing the winner mustn't refuse this.
+    let (fixture, _carry, third) = third_token_batch_lane();
+    let registry = fixture.root.join("registry");
+    super::super::revive::act_once("revive-all-plan-kept", move || {
+        super::unrestored_carry(&registry, "mu-worker", "headless-generation", &["old-7"]);
+    });
+    let report = fixture.manager().revive_all(true, TIMEOUT).unwrap();
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "third-1", "journal-1", "old-7"]),
+        "a settle under the snapshotted third token went unnamed: {row}"
+    );
+    assert_custody_damage(row, "it isn't JSON");
+    assert_eq!(custody_carry_ids(&third), json!(["third-1", "old-7"]));
+}
+
+#[test]
+fn a_judged_plan_error_unions_what_stands_like_the_other_rows() {
+    // #3437 review. A judged blocked plan unioned the standing
+    // reading, while a judged plan error stood exact, although no
+    // real revive reached either row. Here the strict reading passes
+    // and the candidate check then refuses, with a settle between
+    // the two standing in the carry alone.
+    let (fixture, token, revive_journal, carry, _candidate) = dead_candidate_custody();
+    let registry = fixture.root.join("registry");
+    let settled_token = token.clone();
+    let candidate_token = journal_new_token(&revive_journal);
+    let staged = registry.join(format!(".revives/{token}/new/agent.json"));
+    super::super::revive::act_once("revive-plan-judged", move || {
+        super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-7"]);
+        let text = fs::read_to_string(&staged).unwrap();
+        fs::write(&staged, text.replace(&candidate_token, "staged-elsewhere")).unwrap();
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["blocked"], 1, "{report}");
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("staged revive generation changed"),
+        "{row}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9", "old-7"]),
+        "the judged plan error froze the set: {row}"
+    );
+    assert_custody_reason(row, "except old-1, old-9, old-7", 0);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1", "old-7"]));
+    assert!(revive_journal.is_file(), "a refused plan journalled on");
+}
+
+#[test]
+fn a_winner_after_the_relaunch_gets_no_sidecar_from_a_restart_or_a_replace() {
+    // #3437 review. Both operations loaded whatever record answered
+    // at the end and spent the merged set under its token, which
+    // defeated consumption's own token check: a restart holds no
+    // name lock across an exit and a drain, and a replace runs its
+    // handoff and capture after the revive, so a winner fits in
+    // either window and got this run's prompts taken out of a carry
+    // nobody here judged. Both tails prove the published generation
+    // in the hold that reads the record the result would describe
+    // now, the replace's final load included, so either winner
+    // meets a refusal rather than a report that names this run's
+    // set beside it. No sidecar is minted for a refusal, and both
+    // carries stand whole either way.
+    let (fixture, token, _journal, _custody, _carry) = settled_without_a_journal();
+    let published = Arc::new(std::sync::Mutex::new(String::new()));
+    let probe = Arc::clone(&published);
+    let registry = fixture.root.join("registry");
+    let path = registry.join("agents/mu-worker/agent.json");
+    super::super::revive::act_once("restart-before-load", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let current = doc["token"].as_str().unwrap().to_owned();
+        *probe.lock().unwrap() = current.clone();
+        fs::write(&path, text.replace(&current, "replacement-generation")).unwrap();
+        super::unrestored_carry(
+            &registry,
+            "mu-worker",
+            "replacement-generation",
+            &["old-1", "old-9"],
+        );
+    });
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since its revive published a generation"),
+        "{error}"
+    );
+    let published = published.lock().unwrap().clone();
+    assert_ne!(published, token);
+    assert_ne!(published, "replacement-generation");
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, &published)),
+        json!(["old-1"]),
+        "the restart spent a set beside a winner: {error}"
+    );
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+        json!(["old-1", "old-9"]),
+        "the restart took its prompts out of the winner's carry"
+    );
+
+    let (fixture, token, _journal, _custody, _carry) = settled_without_a_journal();
+    let published = Arc::new(std::sync::Mutex::new(String::new()));
+    let probe = Arc::clone(&published);
+    let registry = fixture.root.join("registry");
+    let path = registry.join("agents/mu-worker/agent.json");
+    super::super::revive::act_once("fresh-before-final-load", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let current = doc["token"].as_str().unwrap().to_owned();
+        *probe.lock().unwrap() = current.clone();
+        fs::write(&path, text.replace(&current, "replacement-generation")).unwrap();
+        super::unrestored_carry(
+            &registry,
+            "mu-worker",
+            "replacement-generation",
+            &["old-1", "old-9"],
+        );
+    });
+    let mut options = replace_options("Other work entirely");
+    options.pending = ReplacePending::Cancel;
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since it was read"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("old-1"),
+        "the refusal quoted this run's set beside the winner: {error}"
+    );
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        "replacement-generation"
+    );
+    let published = published.lock().unwrap().clone();
+    assert_ne!(published, token);
+    assert_ne!(published, "replacement-generation");
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, &published)),
+        json!(["old-1"]),
+        "the replace spent a set beside a winner: {error}"
+    );
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+        json!(["old-1", "old-9"]),
+        "the replace took its prompts out of the winner's carry"
+    );
+}
+
+#[test]
+fn a_team_restart_names_damage_beside_the_sound_half_and_alone() {
+    // The rows no restart reached never asked a checked reader at
+    // all, so a lane the load refused and a finished lane alike
+    // answered bare. A team row is the only report its caller gets,
+    // so a damaged copy has to reach it whether or not any ids
+    // survived beside it.
+    let fixture = Fixture::new();
+    let lead = dead_custody_lane(&fixture, "lead");
+    let alpha = dead_custody_lane(&fixture, "alpha");
+    let delta = dead_custody_lane(&fixture, "delta");
+    let epsilon = dead_custody_lane(&fixture, "epsilon");
+    let registry = fixture.root.join("registry");
+    for name in ["alpha", "delta", "epsilon"] {
+        manage_custody_lane(&fixture, &lead, name);
+    }
+    // Alpha's own revive journal, so two copies stand: the old one
+    // reads and the candidate's doesn't. The team loop hands a
+    // pending journal to the restart, and this restart doesn't own
+    // it — no `exited` restart journal stands — so the restart
+    // refuses the load itself. Its row is exactly the one that has
+    // to name the sound half beside the candidate's damage.
+    super::super::revive::fail_once("launching");
+    assert!(fixture
+        .manager()
+        .revive("alpha", false, None, TIMEOUT)
+        .is_err());
+    let revive_journal = registry.join(format!(".revives/{}.json", alpha.token));
+    let candidate_token = journal_new_token(&revive_journal);
+    let alpha_carry = super::unrestored_carry(&registry, "alpha", &alpha.token, &["old-1"]);
+    let candidate_carry = super::unrestored_carry(&registry, "alpha", &candidate_token, &["old-9"]);
+    fs::write(&candidate_carry, "{ not json\n").unwrap();
+    // Delta is finished and epsilon won't load through this backend,
+    // so no restart runs for either and damage is all their rows hold.
+    let delta_carry = super::unrestored_carry(&registry, "delta", &delta.token, &["old-8"]);
+    fs::write(&delta_carry, "{ not json\n").unwrap();
+    let mut record = fixture.manager().load("delta").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let epsilon_carry = super::unrestored_carry(&registry, "epsilon", &epsilon.token, &["old-7"]);
+    fs::write(&epsilon_carry, "{ not json\n").unwrap();
+    let path = registry.join("agents/epsilon/agent.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["backend"] = json!("tmux");
+    agent::atomic_json(&path, &doc).unwrap();
+
+    let report = fixture
+        .manager()
+        .restart_team("lead", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    let row = custody_row(&report, "alpha");
+    assert_eq!(row["action"], "failed", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("revive of 'alpha' is incomplete"),
+        "{row}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "damage hid the sound half: {row}"
+    );
+    assert_custody_damage(row, "it isn't JSON");
+    assert!(
+        !row.to_string().contains(&alpha.token) && !row.to_string().contains(&candidate_token),
+        "the refusal or the damage printed a token: {row}"
+    );
+    for (name, action) in [("delta", "skipped"), ("epsilon", "failed")] {
+        let row = custody_row(&report, name);
+        assert_eq!(row["action"], action, "{report}");
+        assert!(
+            row.get("orphan_custody_unrestored").is_none(),
+            "{name} named prompts nobody could read: {row}"
+        );
+        assert_custody_damage(row, "it isn't JSON");
+    }
+    assert!(alpha_carry.is_file() && delta_carry.is_file() && epsilon_carry.is_file());
+    assert!(revive_journal.is_file(), "the failed row took the journal");
+}
+
+#[test]
+fn a_headless_success_keeps_the_pane_plans_set_without_a_sidecar() {
+    // The loop only rewrote the error half of an unjudged outcome, so a
+    // document went into the report exactly as the revive built it. A
+    // lane whose plan was a pane revive and whose record answers
+    // headless under the same token by the time the real run reads it
+    // relaunches its wrapper without judging anything, which lost
+    // the plan's set outright when the row didn't compose it. The
+    // standing reading names the same lone carry now, and a journal
+    // beside a headless lane still refuses the revive; either way
+    // nothing is spent, and the carry stays for whoever actually
+    // finishes the lane.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    let document = headless_record_document("mu-worker", &token, &fixture.root);
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    super::super::revive::act_once("revive-before-first-capture", move || {
+        agent::atomic_json(&path, &document).unwrap();
+    });
+    let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["revived"], 1, "{report}");
+    assert_eq!(launches.calls(), ["mu-worker"]);
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["revived"], true, "{row}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "the wrapper's empty document replaced the plan: {row}"
+    );
+    assert!(
+        row["warnings"].to_string().contains("except old-1"),
+        "{row}"
+    );
+    assert_no_custody_damage(row);
+    assert_eq!(
+        custody_carry_ids(&carry),
+        json!(["old-1"]),
+        "an unjudged success minted a consumable sidecar"
+    );
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+}
+
+#[test]
+fn a_plan_that_failed_before_its_capture_reads_the_standing_carry() {
+    // A plan error before the first capture left through the loop's
+    // `?` with an empty cell, although the unjudged contract says a
+    // caller with no earlier reading has to read the carry itself. Two
+    // lanes are what makes it reachable: the batch snapshots the
+    // journal list before the loop, so a single stray entry would fail
+    // the whole run instead of one lane's plan.
+    let fixture = Fixture::new();
+    let _alpha = dead_custody_lane(&fixture, "alpha");
+    let beta = dead_custody_lane(&fixture, "beta");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "beta", &beta.token, &["old-1"]);
+    // Armed from inside alpha's finish and planted at beta's first
+    // capture: alpha's carry proves its published generation
+    // against the strict journal list now, so a stray standing
+    // during alpha would block alpha and never reach beta's plan.
+    super::super::revive::act_once("revive-journal-removed", move || {
+        super::super::revive::act_once("revive-before-first-capture", move || {
+            stray_revive_journal(&registry);
+        });
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["revived"], 1, "{report}");
+    assert_eq!(report["blocked"], 1, "{report}");
+    let row = custody_row(&report, "beta");
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unexpected entry in revive journal directory"),
+        "{row}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "a plan that never captured anything answered with a clean queue: {row}"
+    );
+    assert_custody_damage(row, "unexpected entry in revive journal directory");
+    assert!(carry.is_file(), "a failed plan consumed the carry");
+    // Not `load`, which refuses the stray itself.
+    assert_eq!(
+        fixture.manager().read_record("beta").unwrap().token,
+        beta.token
+    );
+}
+
+#[test]
+fn a_replaced_plan_reads_no_standing_carry_at_all() {
+    // The other direction, and the one a blanket standing union gets
+    // wrong: a lane replaced between the snapshot and its plan has to
+    // name neither the generation that left nor the one that arrived.
+    // The replacement's own carry is what proves the reader never ran.
+    let fixture = Fixture::new();
+    let _alpha = dead_custody_lane(&fixture, "alpha");
+    let beta = dead_custody_lane(&fixture, "beta");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "beta", &beta.token, &["old-1"]);
+    let path = registry.join("agents/beta/agent.json");
+    let replaced = beta.token.clone();
+    super::super::revive::act_once("revive-journal-removed", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "replacement-generation")).unwrap();
+        super::unrestored_carry(&registry, "beta", "replacement-generation", &["old-9"]);
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    assert_eq!(report["revived"], 1, "{report}");
+    let row = custody_row(&report, "beta");
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("agent was replaced before revive"),
+        "{row}"
+    );
+    assert!(
+        row.get("orphan_custody_unrestored").is_none(),
+        "a replaced lane named a generation's set: {row}"
+    );
+    assert!(
+        !row.to_string().contains("old-1") && !row.to_string().contains("old-9"),
+        "the refusal quoted a generation: {row}"
+    );
+    assert_no_custody_damage(row);
+    assert!(carry.is_file(), "a mismatch consumed the carry");
+}
+
+#[test]
+fn a_kept_plan_honours_its_judgement_and_catches_a_later_settle() {
+    // An `Ok` plan the loop didn't launch went into the report as it
+    // stood, so a skip named nothing however much stood in the carry
+    // and a judged blocked plan couldn't see a settle that landed
+    // after it. Both rows read the standing set now, without the
+    // judgement going anywhere: only a replacement stops that read.
+    let (fixture, token, carry) = lone_carry_live_lane();
+    let registry = fixture.root.join("registry");
+    let settled_token = token;
+    super::super::revive::act_once("revive-all-plan-kept", move || {
+        super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-9"]);
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["action"], "skip", "{row}");
+    // The reason stays word for word, since restore reads it as a proof.
+    assert_eq!(row["reason"], "recorded harness process is alive", "{row}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "a kept skip named nothing: {row}"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1", "old-9"]));
+
+    // A blocked plan the strict reading judged, which is the half a
+    // judged set standing alone would have frozen.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record.cwd = fixture.root.join("gone").display().to_string();
+    fixture.manager().save(&record).unwrap();
+    let plan = fixture
+        .manager()
+        .revive_deferring_custody("mu-worker", true, None, TIMEOUT);
+    assert_eq!(plan.result.as_ref().unwrap()["action"], "blocked");
+    assert_eq!(plan.judgement, CustodyJudgement::Judged);
+    let registry = fixture.root.join("registry");
+    let settled_token = token.clone();
+    super::super::revive::act_once("revive-all-plan-kept", move || {
+        super::unrestored_carry(&registry, "mu-worker", &settled_token, &["old-9"]);
+    });
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "a judged blocked plan froze the set: {row}"
+    );
+    assert_no_custody_damage(row);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1", "old-9"]));
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+}
+
+#[test]
+fn a_blocked_plan_warns_about_damage_and_a_skip_stays_silent() {
+    // A blocked plan kept the sound copy's prompts and said nothing
+    // about the one it couldn't use, so a caller couldn't tell a whole
+    // set from a half. The skip is the deliberate exception: restore
+    // reads the alive row as its resume proof and re-reads the carry
+    // itself, so nothing lands in that document.
+    let (fixture, _token, revive_journal, _carry) = settled_pending_revive();
+    let new_token = journal_new_token(&revive_journal);
+    let new_carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &new_token,
+        &["old-9"],
+    );
+    fs::write(&new_carry, "{ not json\n").unwrap();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert_custody_damage(&plan, "it isn't JSON");
+
+    // Damage alone, with no ids to stand beside, and then the same lane
+    // alive.
+    let (fixture, _token, _journal, _custody, carry) = settled_without_a_journal();
+    fs::write(&carry, "{ not json\n").unwrap();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(plan.get("orphan_custody_unrestored").is_none(), "{plan}");
+    assert_custody_damage(&plan, "it isn't JSON");
+
+    fixture.client.dead_panes.lock().unwrap().remove("owned");
+    fixture
+        .client
+        .custom_alive
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "skip", "{plan}");
+    assert_eq!(
+        plan["reason"], "recorded harness process is alive",
+        "{plan}"
+    );
+    assert!(plan.get("orphan_custody_unrestored").is_none(), "{plan}");
+    assert!(
+        plan.get("warnings").is_none(),
+        "damage reached the document restore reads as a proof: {plan}"
+    );
+}
+
+#[test]
+fn an_archived_dry_fence_names_the_carry_it_couldnt_use() {
+    // The archived plan read the carry best-effort before the same fence
+    // the live plan meets, and an `if let Ok` dropped a damaged copy
+    // outright. That's the one plan nobody re-reads afterwards.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &token,
+        &["old-9"],
+    );
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"));
+    agent::create_private_directory(
+        archive.parent().unwrap(),
+        "test agent archive",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::rename(fixture.root.join("registry/agents/mu-worker"), &archive).unwrap();
+
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("replace queue custody standing"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-9"]),
+        "{plan}"
+    );
+    assert_no_custody_damage(&plan);
+
+    fs::write(&carry, "{ not json\n").unwrap();
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan.get("orphan_custody_unrestored").is_none(),
+        "the plan named prompts nobody could read: {plan}"
+    );
+    assert_custody_damage(&plan, "it isn't JSON");
+    assert!(archive.is_dir(), "the plan renamed the archive back");
+    assert!(custody.is_file() && carry.is_file() && !journal.exists());
+}
+
+#[test]
+fn a_pane_journal_beside_a_headless_record_names_its_custody() {
+    // Headless dispatch happens before any journal list or capture
+    // the pane path runs (#3437 review), and the block that found the
+    // journal threw it away, so a bare revive reported its carries
+    // and their damage as a clean queue. The carry survived on disk,
+    // which made it a silent report rather than lost data, and no
+    // caller downstream could tell the difference.
+    for damaged in [false, true] {
+        let (fixture, token, revive_journal, carry, candidate) = dead_candidate_custody();
+        if damaged {
+            fs::write(&candidate, "{ not json\n").unwrap();
+        }
+        let document = headless_record_document("mu-worker", &token, &fixture.root);
+        agent::atomic_json(
+            &fixture.root.join("registry/agents/mu-worker/agent.json"),
+            &document,
+        )
+        .unwrap();
+        let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+        let ids = if damaged {
+            json!(["old-1"])
+        } else {
+            json!(["old-1", "old-9"])
+        };
+
+        let plan = fixture
+            .manager()
+            .revive("mu-worker", true, None, TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "blocked", "{plan}");
+        assert!(
+            plan["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("interrupted pane revive"),
+            "{plan}"
+        );
+        assert_eq!(
+            plan["orphan_custody_unrestored"], ids,
+            "the blocked plan dropped a copy the journal names: {plan}"
+        );
+        if damaged {
+            assert_custody_damage(&plan, "it isn't JSON");
+        } else {
+            assert_no_custody_damage(&plan);
+        }
+
+        let error = fixture
+            .manager()
+            .revive("mu-worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("interrupted pane revive"), "{error}");
+        assert!(error.contains("except old-1"), "{error}");
+        assert_eq!(
+            error.contains("old-9"),
+            !damaged,
+            "the candidate copy answered wrongly: {error}"
+        );
+        assert_eq!(
+            error.contains("may stand unnamed"),
+            damaged,
+            "damage reached the error wrongly: {error}"
+        );
+        assert!(launches.calls().is_empty(), "a blocked lane launched");
+        assert!(revive_journal.is_file() && carry.is_file() && candidate.is_file());
+    }
+
+    // A caller expecting another generation meets the token check
+    // first, so the block names nothing beside its replacement.
+    let (fixture, token, _journal, _carry, _candidate) = dead_candidate_custody();
+    let document = headless_record_document("mu-worker", &token, &fixture.root);
+    agent::atomic_json(
+        &fixture.root.join("registry/agents/mu-worker/agent.json"),
+        &document,
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, Some("replacement-generation"), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced before revive"),
+        "{error}"
+    );
+    assert!(!error.contains("old-"), "a replacement was quoted: {error}");
+
+    // A journal list that won't list keeps its damage in the answer,
+    // in a dry run as much as a real one, and names what the record's
+    // token still reaches (#3437 review): the damage says a journal
+    // may stand unnamed, which doesn't excuse dropping `old-1`. The
+    // candidate's copy stays hidden with the journal.
+    stray_revive_journal(&fixture.root.join("registry"));
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert_custody_damage(&plan, "unexpected entry");
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unexpected entry in revive journal directory"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1") && !error.contains("old-9"),
+        "{error}"
+    );
+    assert!(error.contains("may stand unnamed"), "{error}");
+
+    // The archived judgement asks the same block with no wrapper
+    // above it, so its own cell has to name the plan and the error.
+    let (fixture, token, revive_journal, carry, candidate) = dead_candidate_custody();
+    fs::write(&candidate, "{ not json\n").unwrap();
+    let document = headless_record_document("mu-worker", &token, &fixture.root);
+    agent::atomic_json(
+        &fixture.root.join("registry/agents/mu-worker/agent.json"),
+        &document,
+    )
+    .unwrap();
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"));
+    agent::create_private_directory(
+        archive.parent().unwrap(),
+        "test agent archive",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::rename(fixture.root.join("registry/agents/mu-worker"), &archive).unwrap();
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert_custody_damage(&plan, "it isn't JSON");
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(error.contains("may stand unnamed"), "{error}");
+    assert!(archive.is_dir(), "a blocked lane was renamed back");
+    assert!(revive_journal.is_file() && carry.is_file() && candidate.is_file());
+}
+
+#[test]
+fn revive_all_names_a_journal_whose_tokens_the_record_names_neither() {
+    // The ordinary case round 1 missed (#3437 review). The batch
+    // snapshots the record token and overwrites it with the journal's
+    // old token, so checking that expectation against the headless
+    // record alone answered replaced, and a replacement row skips the
+    // standing reading on purpose. Every earlier test built the
+    // record from the journal's own token, which is why none of them
+    // could see it.
+    let (fixture, token, revive_journal, carry, candidate) = dead_candidate_custody();
+    fs::write(&candidate, "{ not json\n").unwrap();
+    let document = headless_record_document("mu-worker", "headless-generation", &fixture.root);
+    agent::atomic_json(
+        &fixture.root.join("registry/agents/mu-worker/agent.json"),
+        &document,
+    )
+    .unwrap();
+    // Not `load`: the ordinary load refuses the standing journal this
+    // test exists for, so unwrapping it panicked before the batch ran
+    // (#3437 review). A lone carry under the third token and a prompt
+    // only a switch journal holds complete the set the rows have to
+    // name, since the standing reader used to skip both beside a
+    // journal.
+    assert_ne!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token,
+        "the record still names the journal's generation"
+    );
+    let third = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        "headless-generation",
+        &["third-1"],
+    );
+    let switch = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+    for dry_run in [true, false] {
+        let report = fixture.manager().revive_all(dry_run, TIMEOUT).unwrap();
+        assert_eq!(report["blocked"], 1, "{report}");
+        let row = custody_row(&report, "mu-worker");
+        assert_eq!(row["action"], "blocked", "{row}");
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("interrupted pane revive"),
+            "{row}"
+        );
+        assert_eq!(
+            row["orphan_custody_unrestored"],
+            json!(["old-1", "third-1", "journal-1"]),
+            "dry_run={dry_run}: the batch lost the journal's set: {row}"
+        );
+        assert_custody_damage(row, "it isn't JSON");
+    }
+    // A caller expecting the journal's generation meets the same
+    // block, while one expecting a stranger still names nothing.
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, Some(&token), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("except old-1, third-1, journal-1"),
+        "{error}"
+    );
+    assert!(error.contains("may stand unnamed"), "{error}");
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, Some("other-generation"), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced before revive"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("old-")
+            && !error.contains("third-")
+            && !error.contains("journal-")
+            && !error.contains("may stand unnamed"),
+        "an expectation matching neither generation was quoted: {error}"
+    );
+    assert!(launches.calls().is_empty(), "a blocked lane launched");
+    assert!(
+        revive_journal.is_file()
+            && carry.is_file()
+            && candidate.is_file()
+            && third.is_file()
+            && switch.is_file(),
+        "a blocked row spent a copy"
+    );
+}
+
+#[test]
+fn a_journal_left_while_a_headless_revive_waited_still_blocks_it() {
+    // The live revive ran the journal block before taking the
+    // lifecycle lock and re-read only the record afterwards (#3437
+    // review), so an operation that held the name lock while this
+    // revive waited could leave a journal standing beside a wrapper
+    // launched in silence. The checkpoint sits where that wait ends,
+    // which is the nearest deterministic point: the first block has
+    // already answered nothing, and the lock hasn't been taken yet.
+    let (fixture, token, revive_journal, carry, candidate) = dead_candidate_custody();
+    let document = headless_record_document("mu-worker", &token, &fixture.root);
+    agent::atomic_json(
+        &fixture.root.join("registry/agents/mu-worker/agent.json"),
+        &document,
+    )
+    .unwrap();
+    let aside = fixture.root.join("revive-journal-aside.json");
+    fs::rename(&revive_journal, &aside).unwrap();
+    let restored = revive_journal.clone();
+    super::super::revive::act_once("headless-revive-before-lock", move || {
+        fs::rename(&aside, &restored).unwrap();
+    });
+    let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted pane revive"), "{error}");
+    assert!(error.contains("except old-1, old-9"), "{error}");
+    assert!(
+        launches.calls().is_empty(),
+        "a wrapper launched beside the journal"
+    );
+    assert!(revive_journal.is_file() && carry.is_file() && candidate.is_file());
+}
+
+#[test]
+fn fresh_refresh_and_launch_args_name_the_journal_they_found() {
+    // All three operations find the pending journal under their own lock
+    // and used to discard it (#3437 review), so errors on the CLI
+    // surface named no set at all. Each copy answers on its own, and
+    // a damaged one warns beside the sound half.
+    let (fixture, _token, revive_journal, carry, candidate) = dead_candidate_custody();
+    fs::write(&candidate, "{ not json\n").unwrap();
+    let fresh = fixture
+        .manager()
+        .mark_fresh_revive("mu-worker", "the operator asked")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        fresh.contains("an interrupted revive of mu-worker"),
+        "{fresh}"
+    );
+    assert!(
+        fresh.contains("except old-1")
+            && fresh.contains("may stand unnamed")
+            && fresh.contains("it isn't JSON"),
+        "the fresh refusal dropped the journal's custody: {fresh}"
+    );
+    let refresh = fixture
+        .manager()
+        .refresh_profile("mu-worker")
+        .unwrap_err()
+        .to_string();
+    assert!(refresh.contains("has an interrupted revive"), "{refresh}");
+    assert!(
+        refresh.contains("except old-1")
+            && refresh.contains("may stand unnamed")
+            && refresh.contains("it isn't JSON"),
+        "the refresh refusal dropped the journal's custody: {refresh}"
+    );
+    let launch_args = fixture
+        .manager()
+        .set_launch_args("mu-worker", &LaunchArgsChange::Add("--verbose".to_owned()))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        launch_args.contains("before changing its launch arguments"),
+        "{launch_args}"
+    );
+    assert!(
+        launch_args.contains("except old-1")
+            && launch_args.contains("may stand unnamed")
+            && launch_args.contains("it isn't JSON"),
+        "the launch-arguments refusal dropped the journal's custody: {launch_args}"
+    );
+    assert!(revive_journal.is_file() && carry.is_file() && candidate.is_file());
+
+    // A journal list that won't list names its damage the same way,
+    // since the journal it may be hiding could be this lane's, and
+    // the record's carry answers beside it (#3437 review).
+    stray_revive_journal(&fixture.root.join("registry"));
+    for error in [
+        fixture
+            .manager()
+            .mark_fresh_revive("mu-worker", "the operator asked")
+            .unwrap_err()
+            .to_string(),
+        fixture
+            .manager()
+            .refresh_profile("mu-worker")
+            .unwrap_err()
+            .to_string(),
+        fixture
+            .manager()
+            .set_launch_args("mu-worker", &LaunchArgsChange::Add("--verbose".to_owned()))
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(
+            error.contains("unexpected entry in revive journal directory"),
+            "{error}"
+        );
+        assert!(error.contains("except old-1"), "{error}");
+        assert!(error.contains("may stand unnamed"), "{error}");
+    }
+}
+
+#[test]
+fn journal_naming_holds_the_whole_standing_set() {
+    // A revive journal's two carries aren't the whole set (#3437
+    // review): an interrupted switch can hold prompts only in its
+    // `.restarts` journal, since a settle beside a standing journal
+    // records them nowhere else, and a record naming a third token
+    // can hold a lone carry beside both. Neither shape existed in a
+    // test, which is why the refusals and the headless block could
+    // each name a partial set.
+    let switch_only = |fixture: &Fixture, token: &str| {
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"));
+        standing_switch_journal(fixture, &journal, "planned", Value::Null);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        doc["orphan_custody_unrestored"] = json!(["journal-1"]);
+        agent::atomic_json(&journal, &doc).unwrap();
+        journal
+    };
+
+    // Switch-journal-only beside the revive journal, with the
+    // candidate copy damaged so the damage has to ride along too.
+    let (fixture, token, revive_journal, carry, candidate) = dead_candidate_custody();
+    fs::write(&candidate, "{ not json\n").unwrap();
+    let switch = switch_only(&fixture, &token);
+    for error in [
+        fixture
+            .manager()
+            .mark_fresh_revive("mu-worker", "the operator asked")
+            .unwrap_err()
+            .to_string(),
+        fixture
+            .manager()
+            .set_launch_args("mu-worker", &LaunchArgsChange::Add("--verbose".to_owned()))
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(
+            error.contains("except old-1, journal-1")
+                && error.contains("may stand unnamed")
+                && error.contains("it isn't JSON"),
+            "a refusal named a partial set: {error}"
+        );
+    }
+    assert!(switch.is_file() && revive_journal.is_file() && carry.is_file());
+
+    // A damaged switch journal under a token this lane names warns
+    // instead of reading as no journal, although the scanner itself
+    // stays tolerant.
+    fs::write(&switch, "{ not json\n").unwrap();
+    let error = fixture
+        .manager()
+        .refresh_profile("mu-worker")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(
+        error.contains("only it holds couldn't be checked"),
+        "switch damage went unnamed: {error}"
+    );
+
+    // Third token: the headless record names neither journal
+    // generation and holds a lone carry of its own, with the switch
+    // journal standing beside all three.
+    let (fixture, token, revive_journal, carry, candidate) = dead_candidate_custody();
+    fs::write(&candidate, "{ not json\n").unwrap();
+    let switch = switch_only(&fixture, &token);
+    let document = headless_record_document("mu-worker", "headless-generation", &fixture.root);
+    agent::atomic_json(
+        &fixture.root.join("registry/agents/mu-worker/agent.json"),
+        &document,
+    )
+    .unwrap();
+    let lone = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        "headless-generation",
+        &["old-7"],
+    );
+    let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+    let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+    let row = custody_row(&report, "mu-worker");
+    assert_eq!(row["action"], "blocked", "{row}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-7", "journal-1"]),
+        "the batch named a partial set: {row}"
+    );
+    assert_custody_damage(row, "it isn't JSON");
+    for error in [
+        fixture
+            .manager()
+            .revive("mu-worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string(),
+        fixture
+            .manager()
+            .refresh_profile("mu-worker")
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(
+            error.contains("except old-1, old-7, journal-1") && error.contains("may stand unnamed"),
+            "a third-token lane named a partial set: {error}"
+        );
+    }
+    // Display only, every shape: nothing launched, nothing was spent.
+    assert!(launches.calls().is_empty());
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(custody_carry_ids(&lone), json!(["old-7"]));
+    assert!(switch.is_file() && revive_journal.is_file() && candidate.is_file());
+}
+
+#[test]
+fn an_archived_pane_dry_run_honours_the_expected_token() {
+    // This plan ignored the expectation altogether (#3437 review), so
+    // a stranger got custody named although every other path answers
+    // replaced. The live plan's rule decides which generation the
+    // expectation has to fit: a pending journal is authoritative,
+    // and the stored record answers only when none stands. A pending
+    // journal also keeps main's direct-to-revive path (#3437 loser
+    // retirement), since its stopped archive is digest-pinned, so the
+    // matching plan is that journal's own `recover` — rerun the same
+    // command without another launch — rather than an archived
+    // restore this route no longer promises past it.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", true, Some("other-generation"), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced before revive"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("old-") && !error.contains("may stand unnamed"),
+        "a stranger was quoted the journal's set: {error}"
+    );
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, Some(&token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "recover", "{plan}");
+    assert_eq!(plan["transaction_phase"], "ready", "{plan}");
+    assert!(
+        plan.get("archived").is_none(),
+        "a pending journal planned as an archived restore: {plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+
+    // No journal standing, the stored record carries the same check.
+    fs::remove_file(&revive_journal).unwrap();
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", true, Some("other-generation"), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced before revive"),
+        "{error}"
+    );
+    assert!(!error.contains("old-"), "{error}");
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, Some(&token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    assert!(
+        fixture
+            .root
+            .join(format!("registry/archive/mu-worker-{token}"))
+            .is_dir()
+            && carry.is_file(),
+        "a dry run moved or spent something"
+    );
+}
+
+#[test]
+fn an_archived_dry_run_judges_the_pending_journal_too() {
+    // The archived plan read only the stored record's carry (#3437
+    // review), so a journal standing with only its new copy left
+    // planned clean and a damaged new copy didn't even warn. This is
+    // the one plan nobody re-reads afterwards. The lane isn't an
+    // archived restore while that journal stands, though: a pending
+    // revive keeps main's direct-to-revive path (#3437 loser
+    // retirement), because its stopped archive is digest-pinned, so
+    // a sound candidate answers with the journal's own `recover` and
+    // the custody judgements below are that plan's.
+    let archive_of = |fixture: &Fixture, token: &str| {
+        fixture
+            .root
+            .join(format!("registry/archive/mu-worker-{token}"))
+    };
+
+    // Journal-only: the old copy is gone and the new one alone
+    // answers, named without being consumed.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    let new_token = journal_new_token(&revive_journal);
+    let new_carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &new_token,
+        &["old-9"],
+    );
+    fs::remove_file(&carry).unwrap();
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "recover", "{plan}");
+    assert_eq!(plan["transaction_phase"], "ready", "{plan}");
+    assert!(
+        plan.get("archived").is_none(),
+        "a pending journal planned as an archived restore: {plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-9"]),
+        "a journal-only set planned clean: {plan}"
+    );
+    assert_no_custody_damage(&plan);
+    assert!(archive_of(&fixture, &token).is_dir() && new_carry.is_file());
+
+    // A damaged new copy blocks the strict plan, keeping the sound
+    // stored half beside the damage. Standing custody blocks it at
+    // the fence instead, and the same halves still answer.
+    for fenced in [false, true] {
+        let (fixture, token, revive_journal, carry) = settled_pending_revive();
+        let new_token = journal_new_token(&revive_journal);
+        let new_carry = super::unrestored_carry(
+            &fixture.root.join("registry"),
+            "mu-worker",
+            &new_token,
+            &["old-9"],
+        );
+        fs::write(&new_carry, "{ not json\n").unwrap();
+        if fenced {
+            fs::write(standing_custody_path(&fixture, &token), "{}\n").unwrap();
+        }
+        let plan = fixture
+            .manager()
+            .revive_archived("mu-worker", true, None, TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "blocked", "{plan}");
+        assert!(
+            plan["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(if fenced {
+                    "replace queue custody standing"
+                } else {
+                    "unrestored replace queue custody carry"
+                }),
+            "{plan}"
+        );
+        assert_eq!(
+            plan["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "damage hid the sound half: {plan}"
+        );
+        assert_custody_damage(&plan, "it isn't JSON");
+        assert!(archive_of(&fixture, &token).is_dir());
+        assert!(revive_journal.is_file() && carry.is_file() && new_carry.is_file());
+    }
+
+    // A damaged stored copy beside a sound new one answers on the
+    // same terms, whichever copy the strict reading meets first.
+    let (fixture, token, revive_journal, carry) = settled_pending_revive();
+    let new_token = journal_new_token(&revive_journal);
+    super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &new_token,
+        &["old-9"],
+    );
+    fs::write(&carry, "{ not json\n").unwrap();
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-9"]),
+        "{plan}"
+    );
+    assert_custody_damage(&plan, "it isn't JSON");
+    assert!(archive_of(&fixture, &token).is_dir());
+
+    // A journal list that won't list refuses with the stored half
+    // named, rather than planning past a journal nobody ruled out.
+    // It's an error here and not a blocked row, which is the archived
+    // route's deliberate difference: a malformed journal or departure
+    // marker errors on this route, dry run included, while a plain
+    // revive's dry plan can answer `blocked` for the record it holds.
+    // Nothing here holds a record the route could plan around, since
+    // the list is what says whether the archive is a pending
+    // journal's at all.
+    let (fixture, token, _journal, carry) = settled_pending_revive();
+    stray_revive_journal(&fixture.root.join("registry"));
+    let before = registry_files(&fixture);
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unexpected entry in revive journal directory"),
+        "{error}"
+    );
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(
+        error.contains("journal list couldn't be read") && error.contains("may stand unnamed"),
+        "{error}"
+    );
+    assert!(archive_of(&fixture, &token).is_dir() && carry.is_file());
+    assert_eq!(registry_files(&fixture), before, "a dry run moved a file");
+}
+
+#[test]
+fn a_replacement_during_an_abandonment_names_nothing() {
+    // Abandoning a candidate drops every lock (#3437 review), and the
+    // recursion used to carry the caller's token, usually none. A
+    // replacement landing in that window then met no generation
+    // check, and an unjudged recursion merged the dead operation's
+    // set into its answer as judged. The recursion binds to the
+    // journal's old token now, and a journal list failure — the one
+    // window before any token check — still can't lend the set.
+    for shape in ["headless", "pane", "stray"] {
+        let (fixture, token, revive_journal, carry, candidate) = dead_candidate_custody();
+        let registry = fixture.root.join("registry");
+        let path = registry.join("agents/mu-worker/agent.json");
+        let document = (shape == "headless").then(|| {
+            headless_record_document("mu-worker", "replacement-generation", &fixture.root)
+        });
+        let replaced = token.clone();
+        super::super::revive::act_once("revive-before-locks", move || {
+            super::super::revive::act_once("revive-before-first-capture", move || {
+                match &document {
+                    Some(document) => agent::atomic_json(&path, document).unwrap(),
+                    None => {
+                        let text = fs::read_to_string(&path).unwrap();
+                        fs::write(&path, text.replace(&replaced, "replacement-generation"))
+                            .unwrap();
+                    }
+                }
+                super::unrestored_carry(
+                    &registry,
+                    "mu-worker",
+                    "replacement-generation",
+                    &["old-7"],
+                );
+                if shape == "stray" {
+                    stray_revive_journal(&registry);
+                }
+            });
+        });
+        let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+        let error = fixture
+            .manager()
+            .revive("mu-worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(if shape == "stray" {
+                "unexpected entry in revive journal directory"
+            } else {
+                "agent was replaced before revive"
+            }),
+            "{shape}: {error}"
+        );
+        assert!(
+            !error.contains("old-1") && !error.contains("old-9") && !error.contains("old-7"),
+            "{shape}: a replacement inherited the dead operation's set: {error}"
+        );
+        assert!(!error.contains("may stand unnamed"), "{shape}: {error}");
+        assert!(launches.calls().is_empty(), "{shape}: the winner launched");
+        assert!(
+            !revive_journal.exists(),
+            "{shape}: the journal wasn't abandoned"
+        );
+        assert_eq!(custody_carry_ids(&carry), json!(["old-1"]), "{shape}");
+        assert_eq!(custody_carry_ids(&candidate), json!(["old-9"]), "{shape}");
+        assert_eq!(
+            custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+            json!(["old-7"]),
+            "{shape}: the winner's carry was spent"
+        );
+        if shape == "stray" {
+            // The stray entry still stands, so the ordinary load's
+            // journal list refuses before it ever reads the record.
+            // That strictness is what this shape pins, so the test
+            // asserts the refusal instead of asking the load for a
+            // token it shouldn't give.
+            let error = fixture.manager().load("mu-worker").unwrap_err().to_string();
+            assert!(
+                error.contains("unexpected entry in revive journal directory"),
+                "{shape}: {error}"
+            );
+            assert_eq!(
+                fixture.manager().read_record("mu-worker").unwrap().token,
+                "replacement-generation"
+            );
+        } else {
+            assert_eq!(
+                fixture.manager().load("mu-worker").unwrap().token,
+                "replacement-generation"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_carry_consumed_during_the_exit_isnt_named_or_spent() {
+    // Neither a restart nor a switch holds a lock across its exit
+    // (#3437 review), so a batch that revived the lane earlier can
+    // consume its deferred sidecar in that window. Unioning the
+    // entry reading with the judged outcome put the consumed prompt
+    // back beside a revive that strictly read an empty carry, and
+    // the restart minted a sidecar for it. Each half plants a fresh
+    // carry under the published token after the revive, so a stale
+    // sidecar would visibly eat part of it.
+    let plant_published = |registry: PathBuf, path: PathBuf, ids: &'static [&'static str]| {
+        move || {
+            let doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let published = doc["token"].as_str().unwrap().to_owned();
+            super::unrestored_carry(&registry, "mu-worker", &published, ids);
+        }
+    };
+
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let registry = fixture.root.join("registry");
+    let path = registry.join("agents/mu-worker/agent.json");
+    let consumed = carry.clone();
+    let plant = plant_published(registry, path, &["old-1", "old-7"]);
+    super::super::revive::act_once("revive-before-first-capture", move || {
+        fs::remove_file(&consumed).unwrap();
+        super::super::revive::act_once("restart-before-load", plant);
+    });
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert!(
+        result.get("orphan_custody_unrestored").is_none()
+            && !result["warnings"].to_string().contains("except old-1"),
+        "the restart named a consumed carry: {result}"
+    );
+    let published = fixture.manager().load("mu-worker").unwrap().token;
+    assert_ne!(published, token);
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, &published)),
+        json!(["old-1", "old-7"]),
+        "a stale sidecar spent a carry planted after the revive"
+    );
+
+    // The switch half keeps what only its journal holds. A drain
+    // typed every held prompt, so the settle records old-1..old-4 in
+    // the standing journal alone, while old-9 stands in the carry a
+    // batch then consumes during the exit.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(false);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::create_dir_all(queue.join("processed")).unwrap();
+    for id in ["old-1", "old-2", "old-3", "old-4"] {
+        fs::rename(
+            queue.join(format!("cancelled/{id}.json")),
+            queue.join(format!("processed/{id}.json")),
+        )
+        .unwrap();
+    }
+    standing_switch_journal(&fixture, &journal, "planned", Value::Null);
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &token,
+        &["old-9"],
+    );
+    let registry = fixture.root.join("registry");
+    let path = registry.join("agents/mu-worker/agent.json");
+    let plant = plant_published(registry, path, &["old-9", "old-7"]);
+    super::super::revive::act_once("fresh-before-revive", move || {
+        fs::remove_file(&carry).unwrap();
+        super::super::revive::act_once("fresh-before-final-load", plant);
+    });
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["harness_switch"]["harness"], "codex", "{result}");
+    let named = result["orphan_custody_unrestored"].as_array().unwrap();
+    assert_eq!(named.len(), 4, "{result}");
+    for id in ["old-1", "old-2", "old-3", "old-4"] {
+        assert!(named.iter().any(|row| row.as_str() == Some(id)), "{result}");
+    }
+    assert!(
+        !result["warnings"].to_string().contains("old-9"),
+        "the switch named a consumed carry: {result}"
+    );
+    let published = fixture.manager().load("mu-worker").unwrap().token;
+    assert_ne!(published, token);
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, &published)),
+        json!(["old-9", "old-7"]),
+        "the switch spent a carry planted after the revive"
+    );
+    assert!(!custody.exists(), "{result}");
+
+    // The journal a killed run leaves holds only its own half, so a
+    // carry consumed before the rerun can't come back classified as
+    // journal ids.
+    let (fixture, token, journal, _custody, carry) = settled_without_a_journal();
+    super::super::revive::fail_once("fresh-before-revive");
+    let mut options = replace_options("Other work entirely");
+    options.pending = ReplacePending::Cancel;
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("fresh-before-revive"), "{error}");
+    assert!(error.contains("except old-1"), "{error}");
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(
+        doc["orphan_custody_unrestored"],
+        json!([]),
+        "the journal copied the carry half in: {doc}"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+}
+
+#[test]
+fn a_live_lane_skips_past_custody_or_a_loser_but_not_a_planned_replace() {
+    // Restore reads the alive plan row word for word as its resume
+    // proof and its missing-agent check, so custody alone mustn't
+    // turn a lane that was plainly running into a blocked row, and
+    // neither may a proved loser no rerun could finish. Main's
+    // journal fence is the other half, though, and the two don't
+    // reconcile by putting skips first: a switch or replace pins
+    // in every phase, `planned` included, because its target was
+    // already built from this record. This test used to expect a
+    // skip beside a current-token planned replace, which is
+    // exactly the row that let a restore walk past work the lane
+    // still owed.
+    let (fixture, _token, journal, custody, _before) = orphaned_custody(false);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "skip", "{plan}");
+    assert_eq!(
+        plan["reason"], "recorded harness process is alive",
+        "{plan}"
+    );
+
+    // The loser skips without a retirement row: no fence was going
+    // to run for this lane, so the plan promises no mutation.
+    let loser = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "skip", "{plan}");
+    assert_eq!(
+        plan["reason"], "recorded harness process is alive",
+        "{plan}"
+    );
+    assert!(
+        plan.get("retired_switch_journals").is_none(),
+        "a skip promised a retirement: {plan}"
+    );
+
+    // The planned replace blocks in both livenesses, with the
+    // rerun that finishes it, the loser's custody and its planned
+    // retirement all named rather than the loser reading as a
+    // second owed handoff.
+    standing_switch_journal(
+        &fixture,
+        &journal,
+        "planned",
+        json!({"brief": "the brief", "digest": "0".repeat(64)}),
+    );
+    for lifecycle in [None, Some("stopped")] {
+        if let Some(lifecycle) = lifecycle {
+            let mut record = fixture.manager().read_record("mu-worker").unwrap();
+            record.lifecycle = lifecycle.to_owned();
+            rewrite_record_raw(&fixture, &record);
+        }
+        let plan = fixture
+            .manager()
+            .revive("mu-worker", true, None, TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "blocked", "{lifecycle:?}: {plan}");
+        let reason = plan["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("interrupted replace in its planned phase")
+                && reason.contains("agentctl replace mu-worker")
+                && reason.contains("--brief-inspected")
+                && reason.contains("nothing was changed"),
+            "{lifecycle:?}: {plan}"
+        );
+        assert_eq!(
+            plan["orphan_custody_unrestored"],
+            json!(["journal-1"]),
+            "{lifecycle:?}: {plan}"
+        );
+        assert!(
+            plan["retired_switch_journals"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1 && rows[0]["dry_run"] == true),
+            "{lifecycle:?}: {plan}"
+        );
+    }
+    assert!(
+        journal.is_file() && loser.is_file() && custody.is_file(),
+        "a plan settled something"
+    );
+}
+
+#[test]
+fn an_archived_revive_names_the_record_it_restored_for_the_settle() {
+    // The plan judges the record where it sits and changes nothing,
+    // but a real archived revive deliberately renames it back and
+    // marks it running before the live revive refuses the custody:
+    // the replace or switch that settles the set can only load a
+    // lane answering to its name. That refusal still ended with
+    // "Nothing changed.", which was the one thing it wasn't.
+    let (fixture, token, journal, custody, before) = orphaned_custody(true);
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"));
+    agent::create_private_directory(
+        archive.parent().unwrap(),
+        "test agent archive",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::rename(fixture.root.join("registry/agents/mu-worker"), &archive).unwrap();
+
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap()
+            .contains("replace queue custody standing"),
+        "{plan}"
+    );
+    assert!(archive.is_dir(), "the plan renamed the archive back");
+    assert!(!fixture.root.join("registry/agents/mu-worker").exists());
+    assert!(custody.is_file() && !journal.exists());
+
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("replace queue custody standing"), "{error}");
+    assert!(
+        error.contains("rerun a replace or harness switch"),
+        "{error}"
+    );
+    assert!(
+        error.contains(
+            "The archived record was restored first and marked running, so that \
+             replace or switch can load the lane and settle the set"
+        ),
+        "{error}"
+    );
+    assert!(!error.contains("Nothing changed"), "{error}");
+    assert!(!archive.exists(), "the archive still stands archived");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    assert_eq!(record.token, token);
+    assert_eq!(record.lifecycle, "running");
+    assert!(custody.is_file() && !journal.exists());
+
+    // And the remedy the refusal names can actually run now,
+    // because the lane answers to its name again.
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("old-1"), "{error}");
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!journal.exists() && !custody.exists());
+}
+
+#[test]
+fn a_switch_journal_beside_custody_settles_it_before_the_exit() {
+    // A switch takes no custody of its own, so custody standing
+    // beside its journal isn't claimed by that journal either: a
+    // switch that journalled itself before this fence existed would
+    // otherwise revive past the set on its rerun and mint the token
+    // nothing looks under again.
+    let (fixture, token, journal, custody, before) = orphaned_custody(false);
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    standing_switch_journal(&fixture, &journal, "planned", Value::Null);
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("prompt(s) queued"), "{error}");
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!custody.exists(), "the switch kept the custody");
+    assert!(
+        journal.is_file(),
+        "the switch lost the journal a rerun finishes"
+    );
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+}
+
+#[test]
+fn a_failed_orphan_restore_blocks_the_fresh_operation_by_name() {
+    let (fixture, token, journal, custody, before) = orphaned_custody(true);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::set_permissions(queue.join("inbox"), fs::Permissions::from_mode(0o500)).unwrap();
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stands without a journal"), "{error}");
+    assert!(error.contains("no fresh operation started"), "{error}");
+    assert!(custody.is_file(), "a failed restore cleaned the custody up");
+    assert!(!journal.exists(), "a blocked operation journalled itself");
+    assert!(queue.join("cancelled/old-1.json").is_file());
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    // Once the lane takes writes again, the same call settles the
+    // set and then refuses on its own policy, as it should have.
+    fs::set_permissions(queue.join("inbox"), fs::Permissions::from_mode(0o700)).unwrap();
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("old-1"), "{error}");
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!journal.exists() && !custody.exists());
+}
+
+#[test]
+fn a_withdrawn_prompt_with_no_outcome_stays_withdrawn() {
+    // Durability widened this window from milliseconds to however
+    // long the process stayed dead: the kill lands between the
+    // custody write and the cancellation, the sender withdraws the
+    // still-pending prompt, and the next operation's restore used
+    // to put it back, because the guard only skipped a prompt
+    // standing nowhere when an outcome stood beside it.
+    let fixture = finished_muse("mu-worker");
+    for id in ["old-1", "old-2"] {
+        fixture
+            .manager()
+            .queue_identified("mu-worker", &format!("also fix {id}"), None, None, Some(id))
+            .unwrap();
+    }
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let mut options = replace_options("New work");
+    options.pending = ReplacePending::Cancel;
+    super::super::revive::kill_once("replace-custody-preserved");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    let held = fs::read_to_string(&custody).unwrap();
+    assert!(
+        held.contains("old-1") && !held.contains("old-2"),
+        "custody held more than the first prompt: {held}"
+    );
+    // The claim journals `planned` before it cancels now, and a
+    // rerun under a different policy rightly refuses sameness.
+    // Removing exactly that journal leaves the custody-alone state
+    // an older build's crash left, which the restore still defends.
+    fs::remove_file(&journal).unwrap();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(agent::withdraw(&queue, "old-1", &agent::SystemRuntime::default()).unwrap());
+
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("old-2"), "{error}");
+    assert!(
+        !error.contains("old-1 (queued"),
+        "the withdrawn prompt came back as pending: {error}"
+    );
+    // The refusal names what the settle couldn't put back, which a
+    // successful result's warnings used to be the only place to
+    // learn. Refusing on the restored queue is the common case, so
+    // that was exactly where the prompts went missing.
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(error.contains("a sender had withdrawn"), "{error}");
+    assert!(!queue.join("inbox/old-1.json").exists());
+    assert!(queue.join("inbox/old-2.json").is_file());
+    assert!(!journal.exists() && !custody.exists());
+}
+
+#[test]
+fn a_successful_replace_names_the_custody_it_couldnt_put_back() {
+    // The other half of the same sentence: a drain typed one prompt
+    // while the custody stood, so the settle leaves it where the
+    // drain put it, and the replace that goes through says so in
+    // its warnings rather than reporting a clean queue.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::create_dir_all(queue.join("processed")).unwrap();
+    fs::rename(
+        queue.join("cancelled/old-1.json"),
+        queue.join("processed/old-1.json"),
+    )
+    .unwrap();
+    let mut options = replace_options("Other work entirely");
+    options.pending = ReplacePending::Cancel;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert!(
+        result["warnings"].to_string().contains("except old-1"),
+        "{result}"
+    );
+    assert!(!journal.exists() && !custody.exists(), "{result}");
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+}
+
+#[test]
+fn a_switch_rerun_names_the_custody_its_refused_run_couldnt_put_back() {
+    // The journal carry, which a refusal and a success warning
+    // don't pin between them. A drain typed every held prompt while
+    // the custody stood, and the switch that settles the set then
+    // refuses while it's still preparing its target, since the
+    // profile its journal names isn't defined yet. That refusal used
+    // to be the only place the prompts were named: the custody was
+    // gone, the next journal write never ran, and a marker or
+    // handoff rerun has no such write at all, so the rerun that
+    // succeeded reported a clean queue. The settle records the set
+    // into the standing journal itself now, before the custody goes.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(false);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::create_dir_all(queue.join("processed")).unwrap();
+    for id in ["old-1", "old-2", "old-3", "old-4"] {
+        fs::rename(
+            queue.join(format!("cancelled/{id}.json")),
+            queue.join(format!("processed/{id}.json")),
+        )
+        .unwrap();
+    }
+    standing_switch_journal(&fixture, &journal, "planned", Value::Null);
+    let switch = |fixture: &Fixture| {
+        fixture.manager().harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+    };
+    let error = switch(&fixture).unwrap_err().to_string();
+    assert!(error.contains("profile"), "{error}");
+    assert!(error.contains("except old-1"), "{error}");
+    assert!(!custody.exists(), "the settle kept the custody");
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "planned", "{doc}");
+    let unrestored = doc["orphan_custody_unrestored"].as_array().unwrap();
+    assert_eq!(unrestored.len(), 4, "{doc}");
+    for id in ["old-1", "old-2", "old-3", "old-4"] {
+        assert!(
+            unrestored.iter().any(|row| row.as_str() == Some(id)),
+            "{doc}"
+        );
+    }
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    // The target proves now, and the rerun that goes through says
+    // what its refused run couldn't put back.
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let result = switch(&fixture).unwrap();
+    assert_eq!(result["harness_switch"]["harness"], "codex", "{result}");
+    let warnings = result["warnings"].to_string();
+    assert!(warnings.contains("except old-1"), "{result}");
+    assert!(warnings.contains("old-4"), "{result}");
+    assert!(
+        warnings.contains("a drain had already taken or typed"),
+        "{result}"
+    );
+    assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+    assert!(!custody.exists(), "{result}");
+}
+
+#[test]
+fn a_switch_that_loses_the_race_names_no_journal_custody() {
+    // The shared merge's other caller (#3437 review), and a true
+    // switch rather than a replace because only this one shows that
+    // the journal's own set goes too. `refuse_switch_journal` fences
+    // everything except a concurrent rerun of the same operation, but
+    // that rerun fits in the window between the exit and the
+    // revive's locks just as a restart's winner does. The setup is
+    // the rerun test's above with the profile written up front, so
+    // this run settles every held prompt into its journal and then
+    // goes all the way to the revive, where the checkpoint puts the
+    // winner's record in place.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(false);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::create_dir_all(queue.join("processed")).unwrap();
+    for id in ["old-1", "old-2", "old-3", "old-4"] {
+        fs::rename(
+            queue.join(format!("cancelled/{id}.json")),
+            queue.join(format!("processed/{id}.json")),
+        )
+        .unwrap();
+    }
+    standing_switch_journal(&fixture, &journal, "planned", Value::Null);
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    let replaced = token.clone();
+    super::super::revive::act_once("revive-before-locks", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "replacement-generation")).unwrap();
+    });
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced before revive"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("old-"),
+        "the switch quoted the generation that lost: {error}"
+    );
+    // Clearing this run's memory isn't data loss: the journal stays
+    // on disk with its whole set, so a legitimate rerun reads it
+    // again at entry.
+    assert!(!custody.exists(), "the settle kept the custody");
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    let unrestored = doc["orphan_custody_unrestored"].as_array().unwrap();
+    assert_eq!(unrestored.len(), 4, "{doc}");
+    for id in ["old-1", "old-2", "old-3", "old-4"] {
+        assert!(
+            unrestored.iter().any(|row| row.as_str() == Some(id)),
+            "{doc}"
+        );
+    }
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        "replacement-generation"
+    );
+}
+
+/// A replace killed just after it saved the harness-switch marker:
+/// the journal stands at `exited`, the brief queued once under
+/// `brief-1`, and the record carries the marker a rerun reads.
+fn marker_rerun() -> (Fixture, String, PathBuf, ReplaceOptions) {
+    let fixture = finished_muse("mu-worker");
+    fixture
+        .manager()
+        .queue_identified("mu-worker", "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let mut options = replace_options("Fix the parser");
+    options.pending = ReplacePending::Cancel;
+    options.message_id = Some("brief-1".to_owned());
+    super::super::revive::kill_once("fresh-marker-saved");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "exited", "{doc}");
+    assert_eq!(doc["replace"]["message_id"], "brief-1", "{doc}");
+    assert!(
+        fixture
+            .manager()
+            .load("mu-worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "the marker didn't stand"
+    );
+    assert!(fixture
+        .manager()
+        .queue("mu-worker")
+        .unwrap()
+        .join("inbox/brief-1.json")
+        .is_file());
+    (fixture, token, journal, options)
+}
+
+#[test]
+fn a_marker_rerun_never_adopts_a_foreign_brief_or_loses_a_cancelled_one() {
+    // The marker is saved only after the brief queues, so what
+    // happens between that save and a rerun is the whole question.
+    // A same-id resend answered every shape here wrongly and the
+    // caller threw the answer away: a cancelled brief vanished
+    // without a note, a foreign prompt typed as the new task's
+    // first prompt, and a foreign failed filing that rechecked as
+    // proven-not requeued under the brief's id. The document judge
+    // answers now, and each refusal leaves the journal standing.
+    for (shape, named) in [
+        ("cancelled", "set aside untyped"),
+        ("foreign", "different prompt"),
+        ("foreign-failed", "different prompt"),
+        ("failed", "filed failed"),
+        ("inflight", "in flight"),
+        ("tombstoned", "tombstone"),
+    ] {
+        let (fixture, token, journal, options) = marker_rerun();
+        let manager = fixture.manager();
+        let queue = manager.queue("mu-worker").unwrap();
+        match shape {
+            "cancelled" => {
+                manager
+                    .cancel_message("mu-worker", "brief-1", "not wanted after all")
+                    .unwrap();
+            }
+            "foreign" | "foreign-failed" => {
+                // The brief is withdrawn and somebody else's prompt
+                // takes the id, which a withdrawal frees on purpose.
+                // Written as a queue document, as the `brief-arrival`
+                // fake writes one: an ordinary send should keep
+                // refusing a queue still bound to the old session,
+                // while a pane-bound lane accepts that arrival and a
+                // direct queue writer can land one anywhere.
+                fs::remove_file(queue.join("inbox/brief-1.json")).unwrap();
+                fs::write(
+                    queue.join("inbox/brief-1.json"),
+                    json!({"id": "brief-1", "text": "somebody elses prompt",
+                           "queued_at": 1760000000.0, "delivery_attempts": 0})
+                    .to_string()
+                        + "\n",
+                )
+                .unwrap();
+                if shape == "foreign-failed" {
+                    fs::rename(
+                        queue.join("inbox/brief-1.json"),
+                        queue.join("failed/brief-1.json"),
+                    )
+                    .unwrap();
+                }
+            }
+            "tombstoned" => {
+                fs::write(
+                    queue.join("cancel/brief-1.json"),
+                    json!({"id": "brief-1", "reason": "not wanted after all"}).to_string(),
+                )
+                .unwrap();
+            }
+            lane => {
+                fs::rename(
+                    queue.join("inbox/brief-1.json"),
+                    queue.join(format!("{lane}/brief-1.json")),
+                )
+                .unwrap();
+            }
+        }
+        let error = manager
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("brief-1"), "{shape}: {error}");
+        assert!(error.contains(named), "{shape}: {error}");
+        assert!(
+            journal.is_file(),
+            "{shape}: the refusal cleaned the journal up"
+        );
+        assert_eq!(
+            fixture.manager().load("mu-worker").unwrap().token,
+            token,
+            "{shape}: the lane revived past the refusal"
+        );
+        if shape == "cancelled" {
+            assert!(
+                queue.join("cancelled/brief-1.json").is_file(),
+                "the cancelled brief didn't stay where its sender left it"
+            );
+        }
+        if shape == "foreign" {
+            let standing = fs::read_to_string(queue.join("inbox/brief-1.json")).unwrap();
+            assert!(
+                standing.contains("somebody elses prompt"),
+                "the foreign prompt was clobbered: {standing}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_marker_rerun_finishes_a_delivered_or_absent_brief() {
+    // The honest difference from the exit's polls: a brief a drain
+    // already typed is success here, and an id the queue doesn't
+    // know at all, tombstone included, queues again.
+    let (fixture, token, journal, options) = marker_rerun();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::rename(
+        queue.join("inbox/brief-1.json"),
+        queue.join("processed/brief-1.json"),
+    )
+    .unwrap();
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(
+        result["replace"]["brief_delivered"], true,
+        "a brief already processed wasn't reported delivered: {result}"
+    );
+    assert!(!journal.exists(), "a finished replace left its journal");
+    assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    let (fixture, _, journal, options) = marker_rerun();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::remove_file(queue.join("inbox/brief-1.json")).unwrap();
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(result["replace"]["brief_message_id"], "brief-1", "{result}");
+    assert!(
+        typed(&fixture)
+            .iter()
+            .any(|text| text.contains("## Your task") && text.contains("Fix the parser")),
+        "the absent brief never queued again: {result}"
+    );
+    assert!(!journal.exists(), "a finished replace left its journal");
+}
+
+#[test]
+fn a_replace_interrupted_in_its_own_revive_finishes_on_a_rerun() {
+    // #3437 review. The marker was already saved, so the rerun
+    // reached the brief helper first, and that helper opened the
+    // lane through the ordinary load, which refuses every pending
+    // revive. A bare revive stayed fenced by the standing replace
+    // journal, so the one rerun the journal exists for couldn't
+    // finish it. The brief also moves with the generation: it sits
+    // in the active queue until the revive retires the old lane,
+    // and in the archive's queue afterwards, published candidate
+    // included, so an absent brief has to queue again wherever the
+    // revive's carry will read.
+    for (point, absent) in [
+        ("ready", false),
+        ("ready", true),
+        ("archived", true),
+        ("published", true),
+    ] {
+        let (fixture, token, journal, mut options) = marker_rerun();
+        super::super::revive::kill_once(point);
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.manager().replace("mu-worker", &options)
+        }));
+        assert!(crashed.is_err(), "{point}: the kill didn't land");
+        assert!(
+            fixture
+                .root
+                .join(format!("registry/.revives/{token}.json"))
+                .is_file(),
+            "{point}: no revive journal stood"
+        );
+        let archive_queue = fixture
+            .root
+            .join(format!("registry/archive/mu-worker-{token}/queue"));
+        let active_queue = fixture.root.join("registry/agents/mu-worker/queue");
+        let holding = if point == "ready" {
+            &active_queue
+        } else {
+            &archive_queue
+        };
+        assert!(
+            holding.join("inbox/brief-1.json").is_file(),
+            "{point}: the brief wasn't in the queue the old generation occupies"
+        );
+        if absent {
+            // Withdrawn while the revive stood pending, which is
+            // the way an id goes away on purpose.
+            fs::remove_file(holding.join("inbox/brief-1.json")).unwrap();
+        }
+        // Once the live record names the candidate, the candidate's
+        // token binds the rerun as well as the original command's.
+        options.expected_token = Some(if point == "published" {
+            fixture.manager().read_record("mu-worker").unwrap().token
+        } else {
+            token.clone()
+        });
+        let result = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{point} absent={absent}: {error}"));
+        assert_eq!(result["action"], "replaced", "{point}: {result}");
+        assert!(
+            typed(&fixture)
+                .iter()
+                .any(|text| text.contains("## Your task") && text.contains("Fix the parser")),
+            "{point}: the brief never reached the new session: {result}"
+        );
+        assert!(
+            !journal.exists(),
+            "{point}: a finished replace left its journal"
+        );
+        assert!(
+            !fixture
+                .root
+                .join(format!("registry/.revives/{token}.json"))
+                .exists(),
+            "{point}: the revive journal stood after the finish"
+        );
+        assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+    }
+}
+
+#[test]
+fn a_replace_stopped_at_launching_has_its_own_abandon_route() {
+    // #3437 review. A candidate stopped at launching has no pane,
+    // terminal or process identity, so it can't be proved either
+    // way, and the error used to advise a bare revive with
+    // --abandon-candidate that the standing replace journal fences
+    // before candidate handling runs. The replace carries its own
+    // flag now, threaded into the revive it already makes, and the
+    // refusal names that rerun instead.
+    let (fixture, token, journal, mut options) = marker_rerun();
+    super::super::revive::kill_once("launching");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the launching stop didn't land");
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    let doc: Value = serde_json::from_slice(&fs::read(&revive_journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "launching", "{doc}");
+    // A plain rerun refuses, and its advice is a route that works.
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agentctl replace mu-worker") && error.contains("--abandon-candidate"),
+        "{error}"
+    );
+    assert!(revive_journal.exists(), "the refusal moved the journal");
+    assert!(journal.exists(), "the refusal moved the replace journal");
+    // A bare revive really is fenced, which is why the flag lives here.
+    let bare = fixture
+        .manager()
+        .revive("mu-worker", false, None, Duration::from_secs(30))
+        .unwrap_err()
+        .to_string();
+    assert!(!bare.is_empty());
+    // The flagged rerun marks the candidate failed and finishes.
+    options.abandon_candidate = true;
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_or_else(|error| panic!("the abandon rerun didn't finish: {error}"));
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert!(!revive_journal.exists(), "the revive journal stood");
+    assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+    // The flag beside no candidate refuses by name rather than
+    // quietly doing an ordinary replace.
+    let (fixture, _token, _journal, mut options) = marker_rerun();
+    options.abandon_candidate = true;
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("abandon"), "{error}");
+}
+
+#[test]
+fn a_replace_whose_ready_candidate_dies_finishes_without_circular_advice() {
+    // #3437 review, the shape the fence made worst: the revive's
+    // verification error offered a bare `--abandon-candidate`, the
+    // replace rewrote that into its own flag, and its entry judge
+    // refused that exact command because the journal was past
+    // launching. A dead ready candidate abandons in the replace
+    // itself now, with the old generation still standing and with
+    // only its archive left alike.
+    for point in ["ready", "archived"] {
+        let (fixture, token, _journal, options) = marker_rerun();
+        super::super::revive::kill_once(match point {
+            "ready" => "ready",
+            _ => "archived",
+        });
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.manager().replace("mu-worker", &options)
+        }));
+        assert!(crashed.is_err(), "{point}: the kill didn't land");
+        let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+        let doc: Value = serde_json::from_slice(&fs::read(&revive_journal).unwrap()).unwrap();
+        assert_eq!(doc["phase"], "ready", "{point}: {doc}");
+        let candidate = agent::read_private_json(
+            &fixture
+                .root
+                .join(format!("registry/.revives/{token}/new/agent.json")),
+        )
+        .unwrap();
+        let pane = candidate["pane_id"].as_str().unwrap().to_owned();
+        // Dead, not gone: a muse candidate relaunches in the old
+        // pane, so removing it would take the old generation's
+        // presentation with it.
+        fixture.client.dead_panes.lock().unwrap().insert(pane);
+        fixture
+            .client
+            .custom_alive
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        fixture
+            .client
+            .started
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let plan = fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{point}: the plan refused: {error}"));
+        assert_eq!(plan["candidate"]["state"], "dead", "{point}: {plan}");
+        assert_eq!(plan["candidate"]["abandon"], true, "{point}: {plan}");
+        let result = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{point}: {error}"));
+        assert_eq!(result["action"], "replaced", "{point}: {result}");
+        assert!(
+            !revive_journal.exists(),
+            "{point}: the revive journal stood"
+        );
+        assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+        assert!(
+            typed(&fixture)
+                .iter()
+                .any(|text| text.contains("Fix the parser")),
+            "{point}: the brief never reached the new session"
+        );
+    }
+}
+
+/// A dead replace with `arrival` landing after its exit committed,
+/// exactly where `queue_first` meets it.
+fn replace_with_arrival(arrival: &[u8]) -> (Fixture, String, ReplaceOptions) {
+    let fixture = finished_muse("mu-worker");
+    fixture
+        .manager()
+        .queue_identified("mu-worker", "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let mut options = replace_options("Fix the parser");
+    options.pending = ReplacePending::Cancel;
+    options.message_id = Some("brief-1".to_owned());
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    let arrival = arrival.to_vec();
+    super::super::revive::act_once("fresh-before-marker", move || {
+        fs::write(queue.join("inbox/arrival-1.json"), &arrival).unwrap();
+    });
+    (fixture, token, options)
+}
+
+fn arrival_bytes(fixture: &Fixture) -> Vec<u8> {
+    let mut doc = agent::read_private_json(
+        &fixture
+            .manager()
+            .queue("mu-worker")
+            .unwrap()
+            .join("inbox/old-1.json"),
+    )
+    .unwrap();
+    doc["id"] = json!("arrival-1");
+    doc["text"] = json!("also fix the arrival");
+    (serde_json::to_string_pretty(&doc).unwrap() + "\n").into_bytes()
+}
+
+#[test]
+fn arrivals_after_the_exit_stand_in_custody_until_the_marker_commits_them() {
+    // #3437 review. Custody was discarded at the exiting commit,
+    // so the arrivals `queue_first` cancelled had no custody at
+    // all, and the caller recorded ids in the journal without
+    // preserving a file. They join a set of their own now: a kill
+    // leaves that set standing, a rerun that refuses gives the
+    // arrival back byte for byte, and one that finishes commits
+    // the set in the journal before the marker save.
+    // A refusing rerun gives it back.
+    let fixture = finished_muse("mu-worker");
+    fixture
+        .manager()
+        .queue_identified("mu-worker", "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    let arrival = arrival_bytes(&fixture);
+    drop(fixture);
+    let (fixture, token, options) = replace_with_arrival(&arrival);
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    super::super::revive::kill_once("replace-arrival-cancelled");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "exited", "{doc}");
+    let held: Value = serde_json::from_slice(&fs::read(&custody).unwrap()).unwrap();
+    assert_eq!(held["prompts"][0]["id"], "arrival-1", "{held}");
+    assert_eq!(held["prompts"][0]["outcome"], "set_aside", "{held}");
+    assert_ne!(
+        held["id"], doc["replace"]["custody_committed"],
+        "the arrival joined a set the journal had already committed"
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(queue.join("cancelled/arrival-1.json").is_file());
+    assert!(
+        !queue.join("inbox/brief-1.json").exists(),
+        "the brief queued"
+    );
+    // Somebody else's prompt takes the brief's id, so the rerun
+    // refuses before its own commit points.
+    fs::write(
+        queue.join("inbox/brief-1.json"),
+        json!({"id": "brief-1", "text": "somebody elses prompt",
+               "queued_at": 1760000000.0, "delivery_attempts": 0})
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("brief-1"), "{error}");
+    assert_eq!(
+        fs::read(queue.join("inbox/arrival-1.json")).unwrap(),
+        arrival,
+        "the refusal didn't give the arrival back exactly"
+    );
+    assert!(!queue.join("cancelled/arrival-1.json").exists());
+    assert!(!custody.exists(), "a clean restore left the custody");
+    assert!(journal.is_file(), "a committed replace lost its journal");
+
+    // A finishing rerun commits the set instead, and the arrival
+    // stays cancelled and untyped.
+    let (fixture, token, options) = replace_with_arrival(&arrival);
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    super::super::revive::kill_once("replace-arrival-cancelled");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    assert!(custody.is_file());
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_or_else(|error| panic!("the rerun didn't finish: {error}"));
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert!(
+        result["replace"]["pending_cancelled"]
+            .to_string()
+            .contains("arrival-1"),
+        "the committed set never named the arrival: {result}"
+    );
+    assert!(
+        !custody.exists(),
+        "the finished replace left custody standing"
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(queue.join("cancelled/arrival-1.json").is_file(), "{result}");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("also fix the arrival")),
+        "the arrival typed into the new session"
+    );
+
+    // And a run that reaches the marker itself names the arrival
+    // there, with no custody left for the cleanup to refuse.
+    let (fixture, token, options) = replace_with_arrival(&arrival);
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(
+        result["replace"]["arrivals_cancelled"],
+        json!(["arrival-1"]),
+        "{result}"
+    );
+    assert!(!custody.exists());
+}
+
+#[test]
+fn an_arrival_that_cant_cancel_refuses_by_name_instead_of_reading_cancelled() {
+    // #3437 review. `queue_first` threw the cancellation's answer
+    // away and pushed the id either way, so an arrival that didn't
+    // cancel read as cancelled in the journal while it still
+    // waited in the queue.
+    let (fixture, token, options) = replace_with_arrival(b"{ torn\n");
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("arrival-1") && error.contains("couldn't be cancelled"),
+        "{error}"
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(
+        queue.join("inbox/arrival-1.json").is_file(),
+        "the arrival went"
+    );
+    assert!(
+        !queue.join("inbox/brief-1.json").exists(),
+        "the brief queued anyway"
+    );
+    assert!(custody.is_file(), "the preserved arrival left no custody");
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert!(
+        !doc["replace"]["arrivals_cancelled"]
+            .to_string()
+            .contains("arrival-1"),
+        "the journal claimed a cancellation that never happened: {doc}"
+    );
+}
+
+#[test]
+fn a_torn_pending_copy_of_a_processed_id_fails_the_carry() {
+    // #3437 review. The carry's do-not-replay branch repaired a
+    // torn live copy whole in its own phase, so a torn pending
+    // copy of an id the debt records as processed became typeable
+    // and the drain behind the carry could type it again. A
+    // terminal copy still goes back whole; damage in a pending or
+    // in-flight lane fails the carry and keeps the debt standing.
+    // A debt whose archive isn't the one its name and identity
+    // name refuses too, `..` included.
+    let fixture = finished_muse("mu-worker");
+    queue_processed_and_pending(&fixture, "mu-worker");
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    super::super::revive::kill_once("revive-journal-removed");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().revive("mu-worker", false, None, TIMEOUT)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    let published = fixture.manager().load("mu-worker").unwrap();
+    let debt_path = fixture
+        .root
+        .join(format!("registry/.revive-debts/{}.json", published.token));
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}/queue"));
+    fs::create_dir_all(queue.join("inbox")).unwrap();
+    let bytes = fs::read(archive.join("inbox/done-1.json")).unwrap();
+    fs::write(queue.join("inbox/done-1.json"), &bytes[..bytes.len() / 2]).unwrap();
+    let blocked = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(blocked["revive_debt_standing"], true, "{blocked}");
+    assert!(blocked.to_string().contains("done-1"), "{blocked}");
+    assert!(
+        debt_path.is_file(),
+        "the failed carry spent the debt: {blocked}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("already typed")),
+        "the drain typed a processed prompt again"
+    );
+    // Clearing the damage by hand is what the debt was kept for,
+    // but a hand-damaged archive name still refuses.
+    fs::remove_file(queue.join("inbox/done-1.json")).unwrap();
+    let mut debt = agent::read_private_json(&debt_path).unwrap();
+    let sound = debt.clone();
+    debt["queue"]["archive"] = json!("..");
+    agent::atomic_json(&debt_path, &debt).unwrap();
+    let damaged = fixture.manager().revive("mu-worker", false, None, TIMEOUT);
+    assert!(
+        damaged.as_ref().is_err() || damaged.as_ref().unwrap()["revive_debt_standing"] == true,
+        "{damaged:?}"
+    );
+    assert!(debt_path.is_file());
+    agent::atomic_json(&debt_path, &sound).unwrap();
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "revive-debt", "{result}");
+    assert!(!queue.join("inbox/done-1.json").exists());
+}
+
+#[test]
+fn a_dead_switch_journals_exited_and_a_restart_keeps_a_journal_it_cant_remove() {
+    // #3437 review, the cheap mediums. Phase didn't say how far a
+    // dead switch got, since only the live and dead-replace
+    // branches wrote `exited`; and a plain restart ignored the
+    // result of removing its own journal, then marked that journal
+    // removed for its tail proofs and sent the re-arm notice over it.
+    let fixture = finished_muse("worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    dead_lane(&fixture);
+    *fixture.client.screen_after_run.lock().unwrap() = Some(
+        "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+    );
+    let token = fixture.manager().load("worker").unwrap().token;
+    super::super::revive::kill_once("fresh-before-marker");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_codex_switch(&fixture, &token)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "exited", "{doc}");
+    let result = run_codex_switch(&fixture, &token).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists());
+
+    let fixture = finished_muse("mu-worker");
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let restarts = fixture.root.join("registry/.restarts");
+    let held = restarts.clone();
+    super::super::revive::act_once("revive-journal-removed", move || {
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o500)).unwrap();
+    });
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    fs::set_permissions(&restarts, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(error.contains("couldn't be removed"), "{error}");
+    assert!(error.contains("no re-arm notice"), "{error}");
+    assert!(journal.is_file(), "the journal went after all: {error}");
+}
+
+#[test]
+fn a_replace_killed_after_the_revive_journal_goes_finishes_without_reviving_again() {
+    // #3437 review. The handoff copy doesn't land until the
+    // wrapper's drain returns, so a kill between the revive
+    // journal's unlink and that copy used to leave the live
+    // candidate, the standing marker and the predecessor's `exited`
+    // journal with no finishing rerun at all: `handoff_pending`
+    // meant only phase `handoff`, so every rerun revived the lane
+    // again in its head and met the alive refusal while the desired
+    // session ran. The rerun proves the published candidate from
+    // the marker session and its lineage now, carries the archive
+    // again without replaying what already crossed, drains what
+    // still waits, and only then does the handoff work. The carry
+    // itself runs inside the journal, so the mid-carry leg lands on
+    // the other side of the unlink: it's kept here because it's the
+    // only crash inside a carry, and its rerun has to resume the
+    // journal and finish the carry rather than repeat it whole.
+    for point in [
+        "revive-journal-removed",
+        "revive-queue-carried-item",
+        "revive-before-queue-drain",
+        "revive-queue-drained",
+    ] {
+        let (fixture, token, journal, mut options) = marker_rerun();
+        super::super::revive::kill_once(point);
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.manager().replace("mu-worker", &options)
+        }));
+        assert!(crashed.is_err(), "{point}: the kill didn't land");
+        let inside = point == "revive-queue-carried-item";
+        assert_eq!(
+            fixture
+                .root
+                .join(format!("registry/.revives/{token}.json"))
+                .exists(),
+            inside,
+            "{point}: the revive journal stands on the wrong side of the unlink"
+        );
+        let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(doc["phase"], "exited", "{point}: {doc}");
+        // A standing journal still pins the name, so that leg reads
+        // the published candidate raw.
+        let published = if inside {
+            fixture.manager().read_record("mu-worker").unwrap()
+        } else {
+            fixture.manager().load("mu-worker").unwrap()
+        };
+        assert_ne!(published.token, token, "{point}");
+        assert_eq!(published.lifecycle, "running", "{point}");
+        assert_eq!(
+            published.extra["harness_switch"]["session"], doc["harness_switch"]["session"],
+            "{point}: the marker doesn't name the journal's session"
+        );
+        assert_eq!(
+            published.extra["revived_from"],
+            json!(token),
+            "{point}: the candidate didn't revive from the journal's generation"
+        );
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        if point == "revive-journal-removed" {
+            // The carry crossed inside the journal and nothing
+            // drained yet, so the published rerun owes the drain and
+            // the handoff, and its own carry must copy nothing twice.
+            assert!(
+                queue.join("inbox/brief-1.json").is_file()
+                    && queue.join("cancelled/old-1.json").is_file(),
+                "{point}: the carry hadn't crossed before the unlink"
+            );
+            assert!(
+                !queue.join("failed/brief-1.json").exists(),
+                "{point}: something drained before the kill"
+            );
+        } else if inside {
+            // Mid-carry, exactly: the brief crossed and the
+            // cancelled prompt behind it hadn't yet, so the rerun
+            // has to finish the carry rather than repeat it whole.
+            assert!(
+                queue.join("inbox/brief-1.json").is_file(),
+                "{point}: the brief hadn't carried before the kill"
+            );
+            assert!(
+                !queue.join("cancelled/old-1.json").exists(),
+                "{point}: the carry had already finished before the kill"
+            );
+        } else {
+            assert!(
+                queue.join("cancelled/old-1.json").is_file(),
+                "{point}: the queue hadn't carried before the kill"
+            );
+        }
+
+        // The plan promises the rerun the real command takes, on
+        // the original command's token as well as the published one.
+        options.expected_token = Some(token.clone());
+        let plan = fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{point}: the plan refused its own rerun: {error}"));
+        assert_eq!(
+            plan["rerun"],
+            if inside {
+                "pending-revive"
+            } else {
+                "published"
+            },
+            "{point}: {plan}"
+        );
+
+        let result = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{point}: {error}"));
+        assert_eq!(result["action"], "replaced", "{point}: {result}");
+        // The fake can't prove Muse read-back, so the brief the
+        // drain typed lands quarantined as possibly submitted,
+        // exactly as it does on the ordinary marker rerun. What
+        // matters here is where that outcome files itself: the
+        // handoff copy under the published token, with the brief
+        // recorded owed, rather than an alive refusal that left
+        // the predecessor's journal answering for a live lane.
+        assert!(
+            result["notes"].to_string().contains("brief-1"),
+            "{point}: the quarantined brief wasn't named owed: {result}"
+        );
+        assert!(
+            typed(&fixture)
+                .iter()
+                .any(|text| text.contains("## Your task") && text.contains("Fix the parser")),
+            "{point}: the brief never reached the new session: {result}"
+        );
+        // The fake has no literal Muse pane input, so its runs
+        // can't count typings here. The queue can: a rerun that
+        // queued the brief again would leave a second phase beside
+        // the quarantined one, or an inbox copy a later drain types.
+        let brief_phases: Vec<&str> = [
+            "inbox",
+            "inbox.v2",
+            "inflight",
+            "processed",
+            "failed",
+            "cancelled",
+        ]
+        .into_iter()
+        .filter(|lane| queue.join(format!("{lane}/brief-1.json")).exists())
+        .collect();
+        assert_eq!(
+            brief_phases,
+            ["failed"],
+            "{point}: the brief doesn't stand in exactly one phase: {result}"
+        );
+        assert!(
+            queue.join("cancelled/old-1.json").is_file(),
+            "{point}: the rerun didn't finish the archived carry"
+        );
+        assert!(
+            !journal.exists(),
+            "{point}: the predecessor's journal still answers for the live lane"
+        );
+        let handoff = fixture
+            .root
+            .join(format!("registry/.restarts/{}.json", published.token));
+        let doc: Value = serde_json::from_slice(&fs::read(&handoff).unwrap()).unwrap();
+        assert_eq!(doc["phase"], "handoff", "{point}: {doc}");
+        assert!(
+            doc["replace"]["brief_owed"].to_string().contains("brief-1"),
+            "{point}: the handoff didn't record the brief it owes: {doc}"
+        );
+        // The inspected rerun the note names finishes the cleanup,
+        // still on the original command's token.
+        options.brief_inspected = true;
+        let result = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{point}: the inspected rerun didn't finish: {error}"));
+        assert_eq!(result["notes"], json!([]), "{point}: {result}");
+        assert!(
+            !handoff.exists(),
+            "{point}: a finished replace left its journal"
+        );
+        let done = fixture.manager().load("mu-worker").unwrap();
+        assert_eq!(
+            done.token, published.token,
+            "{point}: the rerun revived the live candidate again"
+        );
+        assert!(
+            !done.extra.contains_key("harness_switch"),
+            "{point}: the finished replace kept the marker"
+        );
+        assert!(
+            queue.join("failed/brief-1.json").is_file()
+                && !queue.join("inbox/brief-1.json").exists(),
+            "{point}: the inspected rerun queued the brief again: {result}"
+        );
+    }
+}
+
+#[test]
+fn a_restart_that_journalled_first_strands_no_switch() {
+    // #3437 review, the restart-first shape of the same window. A
+    // switch publishes B, a plain restart journals `planned` under
+    // B before the handoff copy, and the copy rightly refuses to
+    // file itself over that journal, which leaves the original at A
+    // and still at `exited`. Adoption doesn't make an `exited` switch
+    // safe, so that restart may not finish past it any more: the
+    // marker proves the journal owed, and the switch still owes its
+    // launch terms, notice, session capture and cleanup. The fence
+    // has to name the standing prompts, and the switch rerun it
+    // points at has to be one that finishes, planned journal and
+    // all, or the pair bricks the lane between them.
+    // A Codex target, because the fake can prove that pane's
+    // delivery and can't prove Muse read-back: a notice judged
+    // ambiguous would owe work of its own and hide whether this
+    // rerun finished the switch.
+    let fixture = finished_muse("worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    fixture
+        .manager()
+        .queue_identified("worker", "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    fixture
+        .manager()
+        .cancel_message("worker", "old-1", "not wanted after all")
+        .unwrap();
+    *fixture.client.screen_after_run.lock().unwrap() = Some(
+        "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+    );
+    let before = fixture.manager().load("worker").unwrap();
+    let restarts = fixture.root.join("registry/.restarts");
+    let journal = restarts.join(format!("{}.json", before.token));
+    // The restart journals itself under the published generation in
+    // the window after the revive journal goes and before the
+    // handoff copy, in the exact shape its own write produces.
+    let record_path = fixture.root.join("registry/agents/worker/agent.json");
+    let planned = restarts.clone();
+    super::super::revive::act_once("revive-journal-removed", move || {
+        let record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        let published = record["token"].as_str().unwrap().to_owned();
+        agent::atomic_json(
+            &planned.join(format!("{published}.json")),
+            &json!({
+                "schema": "agentctl-restart/v1", "name": "worker",
+                "old_token": published, "session": record["native_session"]["value"],
+                "phase": "planned", "discarded_queued_input": [],
+                "stopped_background_items": [], "started_at": 1760000000.0,
+            }),
+        )
+        .unwrap();
+    });
+    let switch = |fixture: &Fixture, expected: &str| {
+        fixture.manager().harness_switch(
+            "worker",
+            "codex-fast",
+            expected,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+    };
+    let error = switch(&fixture, &before.token).unwrap_err().to_string();
+    assert!(error.contains("wasn't copied over it"), "{error}");
+    let published = fixture.manager().load("worker").unwrap();
+    assert_ne!(published.token, before.token);
+    assert_eq!(published.harness, "codex");
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "exited", "{doc}");
+    let restart_journal = restarts.join(format!("{}.json", published.token));
+    let planned: Value = serde_json::from_slice(&fs::read(&restart_journal).unwrap()).unwrap();
+    assert_eq!(planned["phase"], "planned", "{planned}");
+    let session = published.extra["harness_switch"]["session"].clone();
+    let debt = fixture
+        .root
+        .join(format!("registry/.revive-debts/{}.json", published.token));
+    assert!(debt.is_file(), "the switch left no queue debt");
+    // A prompt the published generation still holds, so the fence
+    // has a set to name and the rerun has one to spend once.
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "worker",
+        &published.token,
+        &["carry-1"],
+    );
+    let standing = fs::read(&journal).unwrap();
+    let planned_bytes = fs::read(&restart_journal).unwrap();
+    let runs = fixture.client.runs.lock().unwrap().len();
+
+    // The restart that journalled first fences behind the owed
+    // switch instead of publishing C past it. Nothing it judged
+    // moves, the planned journal included, since a planned journal
+    // typed nothing and pins nobody.
+    let error = fixture
+        .manager()
+        .restart("worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent 'worker' has an interrupted harness switch in its exited phase"),
+        "{error}"
+    );
+    assert!(error.contains("except carry-1"), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+    assert_eq!(fs::read(&restart_journal).unwrap(), planned_bytes);
+    assert!(carry.is_file() && debt.is_file(), "{error}");
+    let after = fixture.manager().load("worker").unwrap();
+    assert_eq!(after.token, published.token);
+    assert_eq!(after.extra["harness_switch"]["session"], session);
+    assert!(
+        !fixture.client.runs.lock().unwrap()[runs..]
+            .iter()
+            .any(|run| run == "/exit"),
+        "the restart exited the harness past the owed switch"
+    );
+
+    // Rerunning the switch finishes the owed work for the generation
+    // that stands now, instead of reviving a live lane again.
+    let plan = fixture
+        .manager()
+        .harness_switch_plan("worker", "codex-fast", &before.token)
+        .unwrap_or_else(|error| panic!("the plan refused its own rerun: {error}"));
+    assert_eq!(plan["rerun"], "published", "{plan}");
+    let result = switch(&fixture, &before.token)
+        .unwrap_or_else(|error| panic!("the switch rerun didn't finish: {error}"));
+    assert_eq!(
+        result["action"], "harness-switch-handoff-retried",
+        "{result}"
+    );
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("[agentctl harness switch]")),
+        "the handoff notice never went out: {result}"
+    );
+    assert!(
+        fixture
+            .manager()
+            .queue("worker")
+            .unwrap()
+            .join("cancelled/old-1.json")
+            .is_file(),
+        "the archived queue didn't survive the switch and its rerun"
+    );
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["carry-1"]),
+        "{result}"
+    );
+    assert!(!carry.exists() && !debt.exists(), "{result}");
+    assert!(!journal.exists(), "a finished switch left its journal");
+    assert!(
+        !restarts.join(format!("{}.json", after.token)).exists(),
+        "a finished switch left the handoff copy"
+    );
+    let done = fixture.manager().load("worker").unwrap();
+    assert_eq!(
+        done.token, after.token,
+        "the rerun revived the live candidate again"
+    );
+    assert!(!done.extra.contains_key("harness_switch"));
+}
+
+#[test]
+fn a_renamed_marker_with_an_absent_brief_queues_by_its_token() {
+    // #3437 review. The journal's old record only counted when its
+    // name, token, pane and cwd all still matched, although the
+    // token alone identifies the generation. A rename can complete
+    // once the harness has exited and nothing rewrites `.restarts`,
+    // so a renamed lane whose brief was withdrawn lost both old
+    // candidates and met the queue-binding refusal on every rerun,
+    // with no other operation able to move it.
+    let (fixture, token, journal, options) = marker_rerun();
+    // The pane answers again for the rename's own proof, as a native
+    // lane's does once the marker has cleared the session that proof
+    // looked for; then the harness is gone again for the rerun.
+    fixture.client.dead_panes.lock().unwrap().clear();
+    fixture
+        .client
+        .custom_alive
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let error = fixture
+        .manager()
+        .rename("mu-worker", "mu-parser")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted replace"), "{error}");
+    rename_lane_raw(&fixture, "mu-worker", "mu-parser");
+    dead_recorded_lane(&fixture, "mu-parser");
+    assert_eq!(fixture.manager().load("mu-parser").unwrap().token, token);
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(
+        doc["old_record"]["name"], "mu-worker",
+        "the rename rewrote the journal after all: {doc}"
+    );
+    let queue = fixture.manager().queue("mu-parser").unwrap();
+    fs::remove_file(queue.join("inbox/brief-1.json")).unwrap();
+    let result = fixture.manager().replace("mu-parser", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert!(
+        typed(&fixture)
+            .iter()
+            .any(|text| text.contains("## Your task") && text.contains("Fix the parser")),
+        "the absent brief never queued again: {result}"
+    );
+    assert!(!journal.exists(), "a finished replace left its journal");
+
+    // A pane re-pin and a cwd change bricked it the same way. Those
+    // two can't ride a whole replace here, since the revive would
+    // then be proving a pane and a directory this fixture never
+    // made, so the helper itself answers for the candidates.
+    for moved in ["pane", "cwd"] {
+        let (fixture, _token, journal, _options) = marker_rerun();
+        let manager = fixture.manager();
+        let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        let previous: AgentRecord = serde_json::from_value(doc["old_record"].clone()).unwrap();
+        let brief = doc["replace"]["brief"].as_str().unwrap().to_owned();
+        let mut record = manager.load("mu-worker").unwrap();
+        if moved == "pane" {
+            record.pane_id = Some("pane-elsewhere".to_owned());
+        } else {
+            record.cwd = fixture
+                .root
+                .join("elsewhere")
+                .to_string_lossy()
+                .into_owned();
+        }
+        rewrite_record_raw(&fixture, &record);
+        let queue = manager.queue("mu-worker").unwrap();
+        fs::remove_file(queue.join("inbox/brief-1.json")).unwrap();
+        let standing = manager.custody_snapshot("mu-worker").unwrap();
+        let captured = std::cell::RefCell::new(super::super::revive::CapturedCustody::default());
+        let delivered = manager
+            .ensure_brief_queued(
+                "mu-worker",
+                &brief,
+                "brief-1",
+                Some(&previous),
+                (&standing, &captured),
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{moved}: {error}"));
+        assert!(!delivered, "{moved}");
+        assert!(
+            queue.join("inbox/brief-1.json").is_file(),
+            "{moved}: the brief didn't queue against the old binding"
+        );
+        // A record naming another generation still lends nothing.
+        let mut stranger = previous.clone();
+        stranger.token = "other-generation".to_owned();
+        fs::remove_file(queue.join("inbox/brief-1.json")).unwrap();
+        assert!(
+            manager
+                .ensure_brief_queued(
+                    "mu-worker",
+                    &brief,
+                    "brief-1",
+                    Some(&stranger),
+                    (&standing, &captured),
+                    false,
+                )
+                .is_err(),
+            "{moved}: another generation's record proved the binding"
+        );
+    }
+}
+
+#[test]
+fn a_handoff_dry_run_accepts_the_original_command() {
+    // #3437 review. A real handoff rerun accepts the token the
+    // operation started from, while the dry runs asked only for the
+    // published record's and then judged the lane as a fresh
+    // operation besides.
+    let (fixture, token, _journal, mut options) = marker_rerun();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    super::super::revive::act_once("fresh-before-revive", move || {
+        agent::cancel(&queue, "brief-1", "not wanted after all").unwrap();
+    });
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+    options.expected_token = Some(token);
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["action"], "replace-plan", "{plan}");
+    assert_eq!(plan["rerun"], "handoff", "{plan}");
+    assert!(
+        plan["brief_owed"].to_string().contains("brief-1"),
+        "the plan didn't name the owed brief: {plan}"
+    );
+    // A stranger still gets nothing, and a changed brief refuses on
+    // the real run's terms.
+    options.expected_token = Some("other-generation".to_owned());
+    assert!(fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .is_err());
+    options.expected_token = None;
+    options.brief = "A different task".to_owned();
+    let error = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("different brief"), "{error}");
+
+    let (fixture, before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    assert_ne!(before.token, after.token);
+    let plan = fixture
+        .manager()
+        .harness_switch_plan("worker", "codex-fast", &before.token)
+        .unwrap();
+    assert_eq!(plan["action"], "harness-switch-plan", "{plan}");
+    assert_eq!(plan["rerun"], "handoff", "{plan}");
+    assert_eq!(plan["to"]["harness"], "codex", "{plan}");
+    // The published token plans it too, and a hand-edited journal
+    // field vouches for nobody: the recorded starting token counts
+    // only where the lineage or the filename proves it.
+    assert!(fixture
+        .manager()
+        .harness_switch_plan("worker", "codex-fast", &after.token)
+        .is_ok());
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", after.token));
+    let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    doc["token"] = json!("hand-written-generation");
+    agent::atomic_json(&journal, &doc).unwrap();
+    assert!(
+        fixture
+            .manager()
+            .harness_switch_plan("worker", "codex-fast", "hand-written-generation")
+            .is_err(),
+        "a free-form journal field bound the plan"
+    );
+    assert!(
+        fixture
+            .manager()
+            .harness_switch(
+                "worker",
+                "codex-fast",
+                "hand-written-generation",
+                false,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                true,
+                false,
+            )
+            .is_err(),
+        "a free-form journal field bound the real rerun"
+    );
+    assert!(journal.is_file(), "the refusal took the handoff out");
+}
+
+#[test]
+fn a_brief_cancelled_before_the_carry_is_named_owed() {
+    // The window the marker judge can't close: it finds the brief
+    // pending, another caller cancels it before the revive, and the
+    // carry inside the revive journal copies the set-aside document
+    // into the new queue's cancelled lane, archived row and all.
+    // Neither fact makes the task delivered. The tail judges the
+    // brief from the live queue, names it still owed, and records
+    // that note in the journal a rerun finishes from.
+    let (fixture, token, _journal, mut options) = marker_rerun();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    super::super::revive::act_once("fresh-before-revive", move || {
+        agent::cancel(&queue, "brief-1", "not wanted after all").unwrap();
+    });
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(result["replace"]["brief_delivered"], false, "{result}");
+    let notes = result["notes"].to_string();
+    assert!(notes.contains("brief-1"), "{result}");
+    assert!(notes.contains("still owed"), "{result}");
+    assert!(notes.contains("set aside untyped"), "{result}");
+    assert!(notes.contains("--brief-inspected"), "{result}");
+    let new = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(new.token, token);
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", new.token));
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "handoff", "{doc}");
+    assert!(
+        doc["replace"]["brief_owed"].to_string().contains("brief-1"),
+        "the journal didn't record the brief it owes: {doc}"
+    );
+    assert!(
+        fixture
+            .manager()
+            .queue("mu-worker")
+            .unwrap()
+            .join("cancelled/brief-1.json")
+            .is_file(),
+        "the cancelled brief didn't stay where its sender left it"
+    );
+
+    // A rerun doesn't clean up over a brief nobody typed, and the
+    // inspected rerun the note names is what finishes it.
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert!(
+        result["notes"].to_string().contains("still owed"),
+        "{result}"
+    );
+    assert!(
+        journal.is_file(),
+        "an uninspected rerun took the journal out"
+    );
+    options.brief_inspected = true;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists(), "the inspected rerun left its journal");
+}
+
+#[test]
+fn a_clean_restore_takes_the_custody_out_before_the_journal() {
+    // The order a kill between the two writes leaves behind. Custody
+    // first leaves a planned journal a rerun handles well; the other
+    // order left an orphan set for prompts that were already back.
+    // An unwritable journal directory shows it without timing: the
+    // custody sits in its own writable subdirectory, so only the
+    // journal's removal can fail.
+    let fixture = finished_muse("mu-worker");
+    let (script, _log) = slotted_wrkslots(&fixture, "dirty-journal-stuck");
+    slot_the_lane(&fixture);
+    queue_old_prompts(&fixture, "mu-worker", true);
+    dead_lane(&fixture);
+    let before = queue_tree(&fixture, "mu-worker");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let mut options = slotted_replace_options();
+    options.pending = ReplacePending::Cancel;
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script.clone());
+    let error = manager
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert!(
+        error.contains("no custody stands, but the journal"),
+        "{error}"
+    );
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!custody.exists(), "the custody outlived the restore");
+    assert!(journal.is_file(), "the stuck journal didn't stand");
+
+    fs::set_permissions(
+        fixture.root.join("registry/.restarts"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    // The rerun dies between preserving the first restored prompt
+    // and cancelling it, which leaves custody holding a prompt with
+    // no outcome beside rows for all four. A skip that only asked
+    // whether custody held it would wave that prompt through on
+    // every poll and refuse the dead lane's queue all over again.
+    super::super::revive::kill_once("replace-custody-preserved");
+    let killed_script = script.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(killed_script);
+        manager.replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    assert!(journal.is_file() && custody.is_file());
+
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert_eq!(queue_tree(&fixture, "mu-worker"), before);
+    assert!(!journal.exists() && !custody.exists());
+}
+
+#[test]
+fn a_re_cancelled_id_restores_the_requeued_prompt_not_the_withdrawn_one() {
+    // #3437 review, the claimed shape: a planned journal stands, a
+    // kill lands between preserving a prompt and cancelling it, its
+    // sender withdraws it, and somebody queues a different prompt
+    // under the freed id. Custody used to keep the withdrawn bytes,
+    // so the rerun cancelled the new prompt under its own reason and
+    // the dirty-slot refusal then restored the withdrawn prompt over
+    // it, since a document carrying this set's cancellation doesn't
+    // count as somebody else's decision.
+    let fixture = finished_muse("mu-worker");
+    let (script, _log) = slotted_wrkslots(&fixture, "dirty-journal-stuck");
+    slot_the_lane(&fixture);
+    queue_old_prompts(&fixture, "mu-worker", true);
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let mut options = slotted_replace_options();
+    options.pending = ReplacePending::Cancel;
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script.clone());
+    let error = manager
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert!(journal.is_file() && !custody.exists(), "{error}");
+    fs::set_permissions(
+        fixture.root.join("registry/.restarts"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    super::super::revive::kill_once("replace-custody-preserved");
+    let killed_script = script.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(killed_script);
+        manager.replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    assert!(journal.is_file() && custody.is_file());
+    let held: Value = serde_json::from_slice(&fs::read(&custody).unwrap()).unwrap();
+    assert!(held["prompts"][0]["outcome"].is_null(), "{held}");
+    let id = held["prompts"][0]["id"].as_str().unwrap().to_owned();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(agent::withdraw(&queue, &id, &agent::SystemRuntime::default()).unwrap());
+    fixture
+        .manager()
+        .queue_identified(
+            "mu-worker",
+            "a completely different prompt that took the freed id",
+            None,
+            None,
+            Some(&id),
+        )
+        .unwrap();
+    let expected = queue_tree(&fixture, "mu-worker");
+
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert_eq!(
+        queue_tree(&fixture, "mu-worker"),
+        expected,
+        "the refusal didn't give the requeued prompt back exactly"
+    );
+    assert!(!journal.exists() && !custody.exists());
+}
+
+#[test]
+fn a_pending_cancellations_tombstone_doesnt_destroy_a_requeued_prompt() {
+    // #3437 review, the pending-cancellation shape the test above
+    // can't reach: a claimed replace still has a dirty slot ahead of
+    // it, a drain holds the delivery lock while it cancels a prompt,
+    // so the queue leaves that prompt pending under this set's own
+    // tombstone, and the process dies before the outcome reaches
+    // custody. Its sender then withdraws it — withdrawal removes
+    // only the inbox file — and somebody queues different bytes
+    // under the freed id beside the lone tombstone, which neither
+    // the managed enqueue nor the queue library counts as an
+    // existing id. Custody used to read the tombstone alone as its
+    // cancellation still standing, so it kept the withdrawn bytes,
+    // the rerun set the new prompt aside under this set's exact
+    // detail, and the dirty-slot refusal restored the withdrawn
+    // prompt over it and removed the new prompt's cancelled copy.
+    // Reading the tombstone itself into the refreshed preservation
+    // was the same loss one step later: custody holds a tombstone
+    // beside a prompt it never cancelled under that tombstone, the
+    // refusal writes both back, and the next drain files the new
+    // prompt under the withdrawn prompt's cancellation. A
+    // tombstone carrying this set's own detail is this operation's
+    // work to take back, so it isn't preserved at all.
+    for drain_first in [false, true] {
+        let fixture = finished_muse("mu-worker");
+        let (script, _log) = slotted_wrkslots(&fixture, "dirty-journal-stuck");
+        slot_the_lane(&fixture);
+        queue_old_prompts(&fixture, "mu-worker", true);
+        dead_lane(&fixture);
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"));
+        let custody = fixture
+            .root
+            .join(format!("registry/.restarts/custody/{token}.json"));
+        let mut options = slotted_replace_options();
+        options.pending = ReplacePending::Cancel;
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script.clone());
+        let error = manager
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("uncommitted"), "{error}");
+        assert!(journal.is_file() && !custody.exists(), "{error}");
+        fs::set_permissions(
+            fixture.root.join("registry/.restarts"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        // The drain takes the delivery lock between this prompt's
+        // preservation and its cancellation, exactly as a priority
+        // drain holding the queue would, and the kill lands after the
+        // cancellation and before custody learns what it reported.
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        let delivery = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let held_delivery = delivery.clone();
+        let drained_queue = queue.clone();
+        super::super::revive::act_once("replace-custody-preserved", move || {
+            *held_delivery.borrow_mut() = Some(
+                agent_queue::queue::lock_delivery(
+                    &drained_queue,
+                    agent_queue::queue::directory_identity(&drained_queue).unwrap(),
+                    &agent_queue::fsio::Blocking,
+                )
+                .unwrap(),
+            );
+        });
+        super::super::revive::kill_once("replace-prompt-cancelled");
+        let killed_script = script.clone();
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut manager = fixture.manager();
+            manager.revive_wrkslots_executable = Some(killed_script);
+            manager.replace("mu-worker", &options)
+        }));
+        assert!(crashed.is_err(), "the kill didn't land");
+        assert!(journal.is_file() && custody.is_file());
+        let held: Value = serde_json::from_slice(&fs::read(&custody).unwrap()).unwrap();
+        assert!(held["prompts"][0]["outcome"].is_null(), "{held}");
+        let id = held["prompts"][0]["id"].as_str().unwrap().to_owned();
+        // Pending, not set aside: the prompt still waits in a pending
+        // lane, nothing stands in `cancelled/` for it, and the tombstone
+        // carries this custody set's own detail.
+        assert!(
+            agent::queued_prompts(&queue).unwrap().contains(&id),
+            "{id} didn't stay pending under the delivery lock"
+        );
+        assert!(!queue.join(format!("cancelled/{id}.json")).exists());
+        let tombstone: Value =
+            serde_json::from_slice(&fs::read(queue.join(format!("cancel/{id}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(
+            tombstone["reason"],
+            format!(
+                "queued for the task this replace ended (custody {})",
+                held["id"].as_str().unwrap()
+            ),
+            "{tombstone}"
+        );
+        drop(delivery.borrow_mut().take());
+
+        assert!(agent::withdraw(&queue, &id, &agent::SystemRuntime::default()).unwrap());
+        assert!(
+            queue.join(format!("cancel/{id}.json")).is_file(),
+            "withdrawal took the tombstone out with the inbox file"
+        );
+        fixture
+            .manager()
+            .queue_identified(
+                "mu-worker",
+                "a completely different prompt that took the freed id",
+                None,
+                None,
+                Some(&id),
+            )
+            .unwrap();
+        let mut expected = queue_tree(&fixture, "mu-worker");
+        assert!(
+            expected
+                .remove(&PathBuf::from(format!("cancel/{id}.json")))
+                .is_some(),
+            "the requeued prompt didn't stand beside this set's tombstone"
+        );
+
+        if drain_first {
+            // The drain gets there before any rerun poll sees the new
+            // prompt pending (#3437 review), so it sets that prompt
+            // aside under this set's exact detail and custody never
+            // holds its bytes. That isn't a later decision: this set's
+            // tombstone is the only reason the prompt isn't pending.
+            let drained = fixture
+                .manager()
+                .drain_one(
+                    "mu-worker",
+                    &id,
+                    agent::DrainOptions {
+                        ready_timeout: Duration::ZERO,
+                        ..agent::DrainOptions::default()
+                    },
+                )
+                .unwrap();
+            assert!(drained.cancelled.contains(&id), "{drained:?}");
+            assert!(queue.join(format!("cancelled/{id}.json")).is_file());
+        }
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script);
+        let error = manager
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("uncommitted"), "{error}");
+        if drain_first {
+            // Back pending, without the tombstone or the cancelled
+            // copy. Custody can't claim the original bytes here,
+            // because `set_aside` reserialized the document and the
+            // cancelled copy doesn't record its lane, so the prompt
+            // returns in `inbox.v2/` with its text and id whole.
+            let back = agent::read_private_json(&queue.join(format!("inbox.v2/{id}.json")))
+                .unwrap_or_else(|error| panic!("the drain-first prompt didn't go back: {error}"));
+            assert_eq!(back["id"], json!(id), "{back}");
+            assert!(
+                back["text"]
+                    .to_string()
+                    .contains("a completely different prompt"),
+                "{back}"
+            );
+            assert!(back.get("cancel_detail").is_none(), "{back}");
+            assert!(!queue.join(format!("cancel/{id}.json")).exists());
+            assert!(!queue.join(format!("cancelled/{id}.json")).exists());
+            assert!(
+                !error.contains(&id) || !error.contains("except"),
+                "the refusal credited a later decision that never happened: {error}"
+            );
+        } else {
+            assert_eq!(
+                queue_tree(&fixture, "mu-worker"),
+                expected,
+                "the refusal didn't give the requeued prompt back exactly, \
+                 without this set's own tombstone"
+            );
+        }
+        assert!(!journal.exists() && !custody.exists());
+
+        // The drain is what makes a restored tombstone a loss rather
+        // than a stray file, since a drain sets a tombstoned prompt
+        // aside before any readiness wait. Drain this prompt on its
+        // own, because the older prompts ahead of it would stop an
+        // ordinary drain on the dead pane before it ever judged this
+        // one; the dead pane can only leave it pending, never cancel
+        // it.
+        let drained = fixture
+            .manager()
+            .drain_one(
+                "mu-worker",
+                &id,
+                agent::DrainOptions {
+                    ready_timeout: Duration::ZERO,
+                    ..agent::DrainOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            !drained.cancelled.contains(&id) && drained.pending.contains(&id),
+            "the drain after the refusal cancelled the requeued prompt: {drained:?}"
+        );
+        assert!(
+            !queue.join(format!("cancelled/{id}.json")).exists(),
+            "the drain filed the requeued prompt in cancelled/"
+        );
+    }
+}
+
+/// A lane with `old-1` queued and a replace that cancels it, dead
+/// when the caller says so.
+fn cancel_pending_lane(dead: bool) -> (Fixture, ReplaceOptions) {
+    let fixture = finished_muse("mu-worker");
+    fixture
+        .manager()
+        .queue_identified(
+            "mu-worker",
+            "also fix the old thing",
+            None,
+            None,
+            Some("old-1"),
+        )
+        .unwrap();
+    if dead {
+        dead_lane(&fixture);
+    }
+    let mut options = replace_options("New work");
+    options.pending = ReplacePending::Cancel;
+    (fixture, options)
+}
+
+/// Hold the queue's delivery lock from the preservation of `old-1`
+/// to `release`, as a drain holding the queue would. The release
+/// proves the prompt really stayed pending under its tombstone, so
+/// a leg can't pass by cancelling cleanly in the first place.
+/// Dropping the lock there also matters on the refusal legs, since
+/// putting the queue back takes that lock and would otherwise wait
+/// for a drain this test never lets go.
+fn hold_delivery_until(fixture: &Fixture, release: &'static str) {
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    super::super::revive::act_once("replace-custody-preserved", move || {
+        let delivery = std::rc::Rc::new(std::cell::RefCell::new(Some(
+            agent_queue::queue::lock_delivery(
+                &queue,
+                agent_queue::queue::directory_identity(&queue).unwrap(),
+                &agent_queue::fsio::Blocking,
+            )
+            .unwrap(),
+        )));
+        super::super::revive::act_once(release, move || {
+            assert!(
+                agent::queued_prompts(&queue)
+                    .unwrap()
+                    .contains(&"old-1".to_owned()),
+                "old-1 didn't stay pending under the delivery lock"
+            );
+            assert!(
+                queue.join("cancel/old-1.json").is_file(),
+                "the pending cancellation left no tombstone"
+            );
+            drop(delivery.borrow_mut().take());
+        });
+    });
+}
+
+#[test]
+fn a_pending_cancellation_is_retried_and_then_named() {
+    // #3437 review. A drain holding the delivery lock for a moment
+    // left a prompt pending under the replace's tombstone, and
+    // every poll after it skipped that prompt because its reported
+    // cancellation still stood. The exit then counted it, advised
+    // --when-idle, or waited out the deadline over a bare count,
+    // while a dead lane advised the --cancel-pending the caller had
+    // already passed. Each poll cancels again now, and only a
+    // prompt that still won't move gets named.
+    let (fixture, options) = cancel_pending_lane(false);
+    hold_delivery_until(&fixture, "replace-initial-cancelled");
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(
+        result["replace"]["pending_cancelled"][0]["message_id"], "old-1",
+        "{result}"
+    );
+    assert_eq!(
+        result["replace"]["pending_cancelled"][0]["outcome"], "set_aside",
+        "the exit's poll never retried the cancellation: {result}"
+    );
+    assert!(
+        !result["queued_carried"].to_string().contains("old-1"),
+        "a prompt for the old task was carried to the new context: {result}"
+    );
+
+    // A caller that asked to wait isn't refused at the first blocked
+    // poll, which is the tempting wrong version of this fix: a drain
+    // files a tombstoned prompt before any readiness wait, so a
+    // watched lane clears inside the wait. Here the lock lets go
+    // only after the first retry has already failed, and the next
+    // poll finishes the job.
+    let (fixture, mut options) = cancel_pending_lane(false);
+    options.when_idle = true;
+    hold_delivery_until(&fixture, "replace-pending-retried");
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(
+        result["replace"]["pending_cancelled"][0]["outcome"], "set_aside",
+        "{result}"
+    );
+
+    // Held through the retry, with no wait asked for. The error
+    // names the prompt, its tombstone and the drain that can file
+    // it, rather than counting it or sending the caller off to
+    // wait for a queue waiting alone won't empty.
+    let (fixture, options) = cancel_pending_lane(false);
+    hold_delivery_until(&fixture, "replace-pending-retried");
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("old-1")
+            && error.contains("cancellation tombstone")
+            && error.contains("only a drain can file them")
+            && error.contains("nothing was exited"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("--when-idle")
+            && !error.contains("--cancel-pending")
+            && !error.contains("1 prompt(s) queued"),
+        "{error}"
+    );
+    // Past tense in that detail, because the refusal has already
+    // given the queue back by the time anyone reads it.
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert_eq!(agent::queued_prompts(&queue).unwrap(), ["old-1"]);
+    assert!(!queue.join("cancel/old-1.json").exists(), "{error}");
+
+    // The dead lane, held through the retry the same way. This is
+    // the error that told the caller to pass the flag they'd already
+    // passed, which was also the reason the tombstone stood.
+    let (fixture, options) = cancel_pending_lane(true);
+    hold_delivery_until(&fixture, "replace-pending-retried");
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("harness is dead")
+            && error.contains("old-1")
+            && error.contains("cancellation tombstone")
+            && error.contains("only a drain can file them"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("--cancel-pending") && !error.contains("1 prompt(s)"),
+        "{error}"
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert_eq!(agent::queued_prompts(&queue).unwrap(), ["old-1"]);
+    assert!(!queue.join("cancel/old-1.json").exists(), "{error}");
+}
+
+#[test]
+fn the_committing_journal_names_a_prompt_killed_just_after_set_aside() {
+    // No prompt waits at the first check, so the arrival during the
+    // wait is the first cancellation, and the kill lands after
+    // `set_aside` and before the outcome reaches custody. No later
+    // poll sees it pending, so the committing journal used to name
+    // a smaller set than the operation took.
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "happy");
+    slot_the_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    let mut options = slotted_replace_options();
+    options.when_idle = true;
+    options.pending = ReplacePending::Cancel;
+    super::super::revive::kill_once("replace-prompt-cancelled");
+    let crashed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("shell-command")
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fixture
+                .manager()
+                .queue_identified(
+                    "mu-worker",
+                    "also fix the old thing",
+                    None,
+                    None,
+                    Some("arrival-1"),
+                )
+                .unwrap();
+            *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+        });
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut manager = fixture.manager();
+            manager.revive_wrkslots_executable = Some(script.clone());
+            manager.replace("mu-worker", &options)
+        }))
+    });
+    assert!(crashed.is_err(), "the kill didn't land");
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "planned", "{doc}");
+    assert!(
+        !doc["replace"]["pending_cancelled"]
+            .to_string()
+            .contains("arrival-1"),
+        "the planned journal learned about the arrival: {doc}"
+    );
+
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let result = manager.replace("mu-worker", &options).unwrap();
+    assert_eq!(
+        result["replace"]["pending_cancelled"][0]["message_id"], "arrival-1",
+        "the committing journal named a smaller set: {result}"
+    );
+    assert_eq!(
+        result["replace"]["pending_cancelled"][0]["outcome"], "set_aside",
+        "{result}"
+    );
+    assert!(
+        !result["queued_carried"].to_string().contains("arrival-1"),
+        "{result}"
+    );
+}
+
+/// Give a finished lane a generation somebody wrote by hand. The
+/// loaders accept any `[a-z0-9-]{1,80}`, so `abc-def` is a real
+/// token that no shape scan can recognize (#3437 review).
+fn retoken_lane(fixture: &Fixture, name: &str, token: &str) {
+    let mut record = fixture.manager().read_record(name).unwrap();
+    record.token = token.to_owned();
+    rewrite_record_raw(fixture, &record);
+    assert_eq!(fixture.manager().read_record(name).unwrap().token, token);
+}
+
+/// Clears the directory-sync hook however a test leaves, panics
+/// included, so no later test on this thread inherits the failure.
+struct ClearDirectorySyncHook;
+
+impl Drop for ClearDirectorySyncHook {
+    fn drop(&mut self) {
+        agent::DIRECTORY_SYNC_HOOK.with(|hook| *hook.borrow_mut() = None);
+    }
+}
+
+/// Fail one sync of `directory`, the first one `ready` accepts.
+///
+/// This is the injection point the masking tests need. The queue
+/// library syncs the directory after its rename lands, and that
+/// failure is its own destination-naming error, exactly as a full
+/// disk or a lost mount would produce. A read-only directory
+/// wouldn't do: creating the temporary fails first, and that
+/// error names only the parent. Firing once matters too, since
+/// the refusal that follows syncs `.restarts` again when it
+/// removes the journal.
+fn fail_directory_sync_once(
+    directory: PathBuf,
+    ready: impl Fn(&Path) -> bool + 'static,
+) -> ClearDirectorySyncHook {
+    let mut fired = false;
+    agent::DIRECTORY_SYNC_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |path| {
+            if !fired && path == directory && ready(path) {
+                fired = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected journal sync failure",
+                ));
+            }
+            Ok(())
+        }));
+    });
+    ClearDirectorySyncHook
+}
+
+/// The error names `token`'s marker and never the token itself.
+fn assert_masked_token(error: &str, token: &str, label: &str) {
+    assert!(
+        error.contains(&crate::subagents::token_marker(token)),
+        "{label}: the error didn't name the file by its marker: {error}"
+    );
+    assert!(
+        !error.contains(token),
+        "{label}: the error printed a raw token: {error}"
+    );
+}
+
+#[test]
+fn a_journal_record_write_names_an_unshaped_token_by_its_marker() {
+    // record_in_replace_journal returned the queue library's error
+    // bare (#3437 review), and that library doesn't know
+    // `.restarts` is token-bearing.
+    let fixture = Fixture::new();
+    let path = fixture.root.join("registry/.restarts/abc-def.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    agent::atomic_json(
+        &path,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "replace": {"brief": "the brief"},
+        }),
+    )
+    .unwrap();
+    let _hook = fail_directory_sync_once(path.parent().unwrap().to_path_buf(), |_| true);
+    let error = ManagedAgents::<Fake>::record_in_replace_journal(&path, "the arrivals", |doc| {
+        doc["replace"]["arrivals_cancelled"] = json!(["arrival-1"])
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("cannot write durable JSON")
+            && error.contains("injected journal sync failure"),
+        "the library's own error didn't survive: {error}"
+    );
+    assert_masked_token(&error, "abc-def", "journal record write");
+}
+
+#[test]
+fn a_planned_journal_write_names_an_unshaped_token_by_its_marker() {
+    // The phase writer behind replace and harness switch, reached
+    // for real: a dead lane, no queued prompts, and a planned
+    // journal whose sync won't land. The refusal restore wraps
+    // the error on its way out, so this also proves the wrapper
+    // doesn't quote the journal whole again.
+    let fixture = finished_muse("mu-worker");
+    retoken_lane(&fixture, "mu-worker", "abc-def");
+    dead_lane(&fixture);
+    let journal = fixture.root.join("registry/.restarts/abc-def.json");
+    let _hook = fail_directory_sync_once(fixture.root.join("registry/.restarts"), |_| true);
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("cannot write durable JSON")
+            && error.contains("injected journal sync failure"),
+        "the planned write wasn't the failure: {error}"
+    );
+    assert_masked_token(&error, "abc-def", "planned journal write");
+    assert!(
+        !journal.exists(),
+        "the refusal left the uncommitted journal standing"
+    );
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        "abc-def"
+    );
+}
+
+#[test]
+fn a_switch_settle_journal_write_names_an_unshaped_token_by_its_marker() {
+    // The standing switch journal takes what the settle couldn't
+    // put back, and its write failure rides inside a sentence
+    // whose own paths were already masked. The quoted library
+    // error was the half that leaked.
+    let (fixture, token, journal, custody, _before) = orphaned_custody_for(false, Some("abc-def"));
+    assert_eq!(token, "abc-def");
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    settle_by_later_decision(&queue, "old-1");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    standing_switch_journal(&fixture, &journal, "planned", Value::Null);
+    let _hook = fail_directory_sync_once(fixture.root.join("registry/.restarts"), |_| true);
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("couldn't record the ones that couldn't (old-1)"),
+        "the settle journal wasn't the failure: {error}"
+    );
+    assert!(
+        error.contains("cannot write durable JSON")
+            && error.contains("injected journal sync failure"),
+        "the library's own error didn't survive: {error}"
+    );
+    assert_masked_token(&error, "abc-def", "switch settle journal write");
+    assert!(
+        custody.is_file() && journal.is_file(),
+        "a journal that wouldn't take the set cleaned something up"
+    );
+}
+
+#[test]
+fn a_handoff_journal_write_names_the_new_token_by_its_marker() {
+    // The journal moves under the published token before any owed
+    // work starts, and that write also returned the library's
+    // error bare. The new token is minted here, so the test reads
+    // it back off the record; the unshaped old generation has to
+    // stay out of the error as well. The hook tells this write
+    // from the earlier ones by the phase the rename just landed,
+    // rather than by counting syncs.
+    let fixture = finished_muse("mu-worker");
+    retoken_lane(&fixture, "mu-worker", "abc-def");
+    let _hook = fail_directory_sync_once(fixture.root.join("registry/.restarts"), |directory| {
+        fs::read_dir(directory).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.path().is_file()
+                    && fs::read_to_string(entry.path())
+                        .is_ok_and(|text| text.contains("\"phase\": \"handoff\""))
+            })
+        })
+    });
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    let published = fixture.manager().load("mu-worker").unwrap().token;
+    assert_ne!(published, "abc-def", "the revive didn't publish: {error}");
+    assert!(
+        error.contains("cannot write durable JSON")
+            && error.contains("injected journal sync failure"),
+        "the handoff write wasn't the failure: {error}"
+    );
+    assert_masked_token(&error, &published, "handoff journal write");
+    assert!(
+        !error.contains("abc-def"),
+        "the handoff error printed the old generation: {error}"
+    );
+    assert!(
+        fixture
+            .root
+            .join(format!("registry/.restarts/{published}.json"))
+            .is_file(),
+        "the handoff journal didn't land before its sync failed"
+    );
+}
+
+#[test]
+fn a_plain_restart_fences_a_saved_switch_and_retires_its_loser() {
+    // A switch whose target record already stands is owed twice
+    // over — current filename and marker session — so a plain
+    // restart fences it instead of rewriting that very journal at
+    // every phase and removing it on success (#3437 loser
+    // retirement). Adoption wouldn't have made it safe either: the
+    // launch, slot rebind, notice and cleanup would all have gone
+    // with the file. The refusal still names the whole set.
+    let (fixture, token, journal, _custody, carry) = settled_without_a_journal();
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    let standing = fs::read(&journal).unwrap();
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert!(error.contains("except old-1, journal-1"), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+
+    // The same set under an older generation's token, with no marker
+    // naming its session, is the one exception: lineage proves the
+    // copy superseded, so the restart moves its prompts into the
+    // carry, quarantines the journal, and spends the union once.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let switch = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{result}"
+    );
+    assert!(!switch.exists() && retired_files(&fixture).len() == 1);
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert!(
+        standing.is_empty() && damage.is_empty(),
+        "consumption didn't stick: {standing:?} {damage:?}"
+    );
+    assert!(!carry.exists());
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+
+    // Both at once: the restart retires the loser and sweeps stale
+    // ordinary journals before the fence meets the owed switch, so
+    // that refusal can't also say nothing was changed. A dry plan
+    // moves nothing, and its blocked row keeps the fence's words.
+    let (fixture, token, journal, _custody, carry) = settled_without_a_journal();
+    let loser = loser_journal(&fixture, "older-generation", &["loser-1"]);
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    let standing = fs::read(&journal).unwrap();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nothing was changed"),
+        "a dry plan changed nothing, so the fence keeps its words: {plan}"
+    );
+    assert!(loser.is_file() && retired_files(&fixture).is_empty());
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert!(error.contains("superseded journal retirement"), "{error}");
+    assert!(
+        !error.contains("nothing was changed") && !error.contains("Nothing changed"),
+        "the fence denied a retirement its own segment names: {error}"
+    );
+    assert!(error.contains("the route went no further"), "{error}");
+    assert!(!loser.exists() && retired_files(&fixture).len() == 1);
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1", "loser-1"]));
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+}
+
+#[test]
+fn a_bare_revive_and_an_archived_plan_name_a_saved_switchs_set() {
+    // Naming the set doesn't require launching past it (#3437 loser
+    // retirement). The bare plan, the real bare revive and the
+    // archived plan all fence the owed switch, and each one carries
+    // the journal's prompts beside the carry's rather than judging
+    // the carry alone.
+    let (fixture, token, journal, _custody, carry) = settled_without_a_journal();
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    let standing = fs::read(&journal).unwrap();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "the plan judged the carry alone: {plan}"
+    );
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("except old-1, journal-1"), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+
+    let (fixture, token, journal, _custody, carry) = settled_without_a_journal();
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    let archive = archive_lane_raw(&fixture, &token);
+    let before = registry_files(&fixture);
+    archived_dry_fence(
+        &fixture,
+        "mu-worker",
+        &[
+            "has an interrupted harness switch in its exited phase",
+            "except old-1, journal-1",
+            "nothing was changed",
+        ],
+    );
+    assert_eq!(registry_files(&fixture), before);
+    assert!(archive.is_dir() && journal.is_file() && carry.is_file());
+}
+
+#[test]
+fn the_standing_reader_holds_the_whole_set_and_binds_it() {
+    // Rows nobody judges again read through here (#3437 review), and
+    // beside a revive journal this reader stopped at that journal's
+    // two carries: a third-token carry, a switch journal's prompts
+    // and its damage all went unnamed, while with no journal it
+    // missed the switch set just as quietly. Either generation the
+    // lane names proves it for the whole set, and an expectation
+    // matching neither still lends nothing.
+    let (fixture, token, _revive_journal, _carry, candidate) = dead_candidate_custody();
+    fs::write(&candidate, "{ not json\n").unwrap();
+    let mut record = fixture.manager().read_record("mu-worker").unwrap();
+    record.token = "third-generation".to_owned();
+    rewrite_record_raw(&fixture, &record);
+    super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        "third-generation",
+        &["third-1"],
+    );
+    let switch = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    let manager = fixture.manager();
+    for expected in [Some(token.as_str()), Some("third-generation"), None] {
+        let (standing, damage) = manager.standing_unrestored_custody_bound("mu-worker", expected);
+        assert_eq!(
+            standing,
+            ["old-1", "third-1", "journal-1"],
+            "expected={expected:?}"
+        );
+        assert!(
+            damage
+                .iter()
+                .any(|sentence| sentence.contains("it isn't JSON")),
+            "expected={expected:?}: {damage:?}"
+        );
+    }
+    assert_eq!(
+        manager.standing_unrestored_custody_bound("mu-worker", Some("other-generation")),
+        (Vec::new(), Vec::new()),
+        "a stranger was lent the lane's set"
+    );
+
+    // No revive journal, and a switch set that isn't a list of ids:
+    // the carry answers and the journal warns beside it.
+    let (fixture, _token, journal, _custody, _carry) = settled_without_a_journal();
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(standing, ["old-1", "journal-1"]);
+    assert!(damage.is_empty(), "{damage:?}");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    doc["orphan_custody_unrestored"] = json!("journal-1");
+    agent::atomic_json(&journal, &doc).unwrap();
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(standing, ["old-1"]);
+    assert!(
+        damage
+            .iter()
+            .any(|sentence| sentence.contains("doesn't name its unrestored prompts")),
+        "a damaged switch set read as an empty one: {damage:?}"
+    );
+
+    // A journal list that won't list still names what the record's
+    // token reaches, switch journal included.
+    let (fixture, _token, journal, _custody, _carry) = settled_without_a_journal();
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    stray_revive_journal(&fixture.root.join("registry"));
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(standing, ["old-1", "journal-1"]);
+    assert!(
+        damage
+            .iter()
+            .any(|sentence| sentence.contains("unexpected entry")),
+        "{damage:?}"
+    );
+    // The pane revive's own list failure answers the same way: a
+    // blocked row in a plan, an error in a real run.
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{plan}"
+    );
+    assert_custody_damage(&plan, "unexpected entry");
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unexpected entry")
+            && error.contains("except old-1, journal-1")
+            && error.contains("may stand unnamed"),
+        "{error}"
+    );
+}
+
+/// A dead profile lane a restart can refresh and relaunch, with
+/// the record it started from.
+fn dead_profile_restart_fixture() -> (Fixture, AgentRecord) {
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    let output = std::process::Command::new("/usr/bin/git")
+        .args(["init", "--quiet"])
+        .current_dir(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    fs::write(fixture.root.join(".gitignore"), ".agentctl/\n").unwrap();
+    let directory = fixture.root.join(".agentctl");
+    agent::create_private_directory(&directory, "test profile config", false, false).unwrap();
+    let argv = strings(&["--allowedTools", "Read", "--dangerously-skip-permissions"]);
+    agent::atomic_json(
+        &directory.join("profiles.json"),
+        &json!({"schema":"agentctl-profiles/v1","profiles":{
+            "claude-recovery": {"harness":"claude","mode":"interactive","model":"opus",
+                "reasoning_effort":"high","argv": argv.clone(),
+                "env":{"RECOVERY_MODE":"profile-private-value"}}
+        }}),
+    )
+    .unwrap();
+    fixture
+        .manager()
+        .start_with_reasoning_effort(
+            "worker",
+            &fixture.root,
+            "high",
+            StartOptions {
+                harness: "claude".to_owned(),
+                profile: Some("claude-recovery".to_owned()),
+                model: Some("opus".to_owned()),
+                harness_args: argv,
+                environment: vec!["RECOVERY_MODE=profile-private-value".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(record.pane_id.clone().unwrap());
+    fixture.client.started.store(false, Ordering::Relaxed);
+    fixture.client.custom_alive.store(false, Ordering::Relaxed);
+    (fixture, record)
+}
+
+#[test]
+fn a_restart_keeps_the_refresh_refusals_journal_set() {
+    // The refresh refusal travelled as a sentence inside an empty
+    // unjudged outcome (#3437 review), so the restart's merge rewrote
+    // the error's custody segments from its entry reading alone and
+    // stripped out everything found during the exit. The checkpoint
+    // plants exactly that window: a switch set settled meanwhile and
+    // a journal list that stopped listing.
+    let (fixture, record) = dead_profile_restart_fixture();
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "worker", &record.token, &["old-1"]);
+    // The journal the checkpoint plants stands under an older
+    // generation with no marker anywhere (#3437 review), so the
+    // record has to name that generation first or nothing binds it
+    // to this lane.
+    add_former_token(&fixture, "worker", "older-generation");
+    let switch = registry.join(".restarts/older-generation.json");
+    let window_registry = registry;
+    let window_switch = switch.clone();
+    let window_token = record.token.clone();
+    super::super::revive::act_once("restart-before-relaunch", move || {
+        agent::atomic_json(
+            &window_switch,
+            &json!({
+                "schema": "agentctl-restart/v1", "name": "worker",
+                "token": window_token, "phase": "exited",
+                "harness_switch": {"from": "muse", "harness": "claude",
+                    "profile": "claude-recovery"},
+                "orphan_custody_unrestored": ["journal-1"],
+            }),
+        )
+        .unwrap();
+        stray_revive_journal(&window_registry);
+    });
+    let error = fixture
+        .manager()
+        .restart_stopping("worker", false, TIMEOUT, TIMEOUT, false, true, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unexpected entry in revive journal directory"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1, journal-1") && error.contains("may stand unnamed"),
+        "the merge stripped the refresh refusal's set: {error}"
+    );
+    assert!(
+        !error.contains(&record.token),
+        "the error printed a token: {error}"
+    );
+    assert!(
+        carry.is_file() && switch.is_file(),
+        "a refusal spent a copy"
+    );
+}
+
+#[test]
+fn a_restarts_refresh_retires_a_loser_beside_its_own_journal() {
+    // The refresh inside a restart's relaunch, which no entry
+    // retirement can cover: the loser lands at the checkpoint,
+    // after the restart journalled `exited` and after its last
+    // fence, so only the refresh's own retirement beside exactly
+    // that journal keeps the stranger fence from refusing the
+    // relaunch. Dropping the retirement from the refresh — the
+    // replay shape this pins — turns this success into that fence's
+    // refusal, while a fence that merely exempted the copy would
+    // leave it standing and unreported.
+    let (fixture, record) = dead_profile_restart_fixture();
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "worker", &record.token, &["old-1"]);
+    // Judged and written before the run so the document is exactly
+    // the proved shape, then removed: the checkpoint plants the
+    // bytes alone in the window the test is about.
+    let loser = loser_journal_for(&fixture, "worker", "older-generation", &["journal-1"]);
+    let loser_bytes = fs::read(&loser).unwrap();
+    fs::remove_file(&loser).unwrap();
+    let own_journal = registry.join(format!(".restarts/{}.json", record.token));
+    let window_loser = loser.clone();
+    let window_bytes = loser_bytes.clone();
+    let window_own = own_journal.clone();
+    super::super::revive::act_once("restart-before-relaunch", move || {
+        // The restart's own journal really stands here, at
+        // `exited`; without it this would prove the standalone
+        // refresh the CLI fold test already covers.
+        assert_eq!(
+            agent::read_private_json(&window_own).unwrap()["phase"],
+            "exited"
+        );
+        fs::write(&window_loser, &window_bytes).unwrap();
+    });
+    let result = fixture
+        .manager()
+        .restart_stopping("worker", false, TIMEOUT, TIMEOUT, false, true, false)
+        .unwrap();
+    assert!(
+        !loser.exists(),
+        "the refresh left the loser standing: {result}"
+    );
+    let retired = retired_files(&fixture);
+    assert_eq!(retired.len(), 1, "{retired:?}");
+    assert_eq!(fs::read(&retired[0]).unwrap(), loser_bytes);
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{result}"
+    );
+    let rows = result["retired_switch_journals"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{result}");
+    assert_eq!(rows[0]["unrestored"], json!(["journal-1"]), "{result}");
+    assert_eq!(rows[0]["dry_run"], false, "{result}");
+    assert!(
+        result["profile_refresh"].is_object() || result["profile_refresh"].is_array(),
+        "the refresh didn't run: {result}"
+    );
+    assert!(!carry.exists(), "consumption didn't stick");
+    assert_ne!(
+        fixture.manager().read_record("worker").unwrap().token,
+        record.token,
+        "nothing relaunched: {result}"
+    );
+}
+
+#[test]
+fn non_owner_fences_name_the_retirement_remedy_not_the_loser() {
+    // Main's exact reruns arrived without the loser judgement, so
+    // the recovery ladder and the gentle shutdown told the operator
+    // to rerun a replace no rerun could finish, and the shutdown
+    // row called the same copy owed work in its notes. Neither route
+    // may retire the copy; both judge it read-only so the pin's
+    // remedy answers instead, while an owed journal beside it would
+    // still keep its profile, token and inspected escape.
+    let (fixture, _token, _journal, _custody, _carry) = settled_without_a_journal();
+    let loser = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let error = fixture
+        .manager()
+        .restart_with_resume("mu-worker")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("superseded switch or replace copy")
+            && error.contains(".restarts/custody/retired/"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("handoff is still owed") && !error.contains("--brief-inspected"),
+        "the ladder named the loser as owed work: {error}"
+    );
+    fs::write(
+        fixture.root.join("registry/restore.json"),
+        r#"{"agents": ["mu-worker"]}"#,
+    )
+    .unwrap();
+    let report = fixture.manager().shutdown_team("nobody", TIMEOUT).unwrap();
+    let row = report["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "mu-worker")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(row["action"], "failed", "{row}");
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("superseded switch or replace copy"),
+        "{row}"
+    );
+    assert!(
+        !row.to_string().contains("handoff is still owed"),
+        "the shutdown called the loser owed work: {row}"
+    );
+    assert!(loser.is_file(), "a non-owner route moved the copy");
+}
+
+#[test]
+fn judgement_damage_earns_no_owed_note_and_keeps_its_words() {
+    // #3437 loser retirement, cold delta. A failed judgement left
+    // the exemption list empty, and the notes read empty as
+    // "judged, nothing exempt": the dry pending row and the
+    // abandoning mint both carried the damage in the reason beside
+    // an exact switch rerun in the notes, while the loser-aware
+    // naming helper dropped the damage whole and answered a
+    // malformed custody set with the generic conditional rerun.
+    let (fixture, _token, revive_journal, _carry, _candidate) =
+        dead_candidate_custody_with_former(Some("older-generation"));
+    let loser = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&loser).unwrap()).unwrap();
+    doc["orphan_custody_unrestored"] = json!("journal-1");
+    agent::atomic_json(&loser, &doc).unwrap();
+    for (label, plan) in [
+        (
+            "pending",
+            fixture
+                .manager()
+                .revive("mu-worker", true, None, TIMEOUT)
+                .unwrap(),
+        ),
+        (
+            "mint",
+            fixture
+                .manager()
+                .revive_with("mu-worker", true, None, TIMEOUT, true)
+                .unwrap(),
+        ),
+    ] {
+        assert_eq!(plan["action"], "blocked", "{label}: {plan}");
+        assert!(
+            plan["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("doesn't name its unrestored prompts"),
+            "{label}: the reason lost the damage: {plan}"
+        );
+        assert!(
+            plan.get("notes").is_none(),
+            "{label}: the notes named the damaged journal as owed work: {plan}"
+        );
+        assert!(
+            !plan.to_string().contains("--brief-inspected"),
+            "{label}: an exact rerun rode beside the damage: {plan}"
+        );
+    }
+    assert!(loser.is_file() && revive_journal.is_file());
+
+    // The gentle shutdown asks the loser-aware helper, which keeps
+    // the damage beside the fence instead of discarding it.
+    let (fixture, _token, _journal, _custody, _carry) = settled_without_a_journal();
+    let loser = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&loser).unwrap()).unwrap();
+    doc["orphan_custody_unrestored"] = json!("journal-1");
+    agent::atomic_json(&loser, &doc).unwrap();
+    fs::write(
+        fixture.root.join("registry/restore.json"),
+        r#"{"agents": ["mu-worker"]}"#,
+    )
+    .unwrap();
+    let report = fixture.manager().shutdown_team("nobody", TIMEOUT).unwrap();
+    let row = report["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "mu-worker")
+        .unwrap_or_else(|| panic!("{report}"));
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("the loser judgement couldn't judge")
+            && reason.contains("doesn't name its unrestored prompts")
+            && reason.contains("fix that damage first"),
+        "{row}"
+    );
+    assert!(
+        !row.to_string().contains("--brief-inspected")
+            && !row.to_string().contains("handoff is still owed"),
+        "the shutdown named a rerun past the damage: {row}"
+    );
+    assert!(loser.is_file(), "a non-owner route moved the copy");
+}
+
+#[test]
+fn a_dry_pending_fence_isnt_masked_by_a_candidate_that_wont_judge() {
+    // #3437 loser retirement, cold delta. The dry route held the
+    // fence error across the candidate judgement, so a staged
+    // generation nobody could prove turned the blocked row into a
+    // propagated error and the stranger went unnamed. The real
+    // route fences first and reads the check best-effort for
+    // wording, and the plan does the same now. The judgement
+    // itself answered here, so the owed handoff still rides the
+    // notes restore reads.
+    let (fixture, token, revive_journal, _carry, _candidate) = dead_candidate_custody();
+    let switch = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    let staged = fixture
+        .root
+        .join(format!("registry/.revives/{token}/new/agent.json"));
+    let mut candidate = agent::read_private_json(&staged).unwrap();
+    candidate["token"] = json!("somebody-elses-generation");
+    agent::atomic_json(&staged, &candidate).unwrap();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap_or_else(|error| panic!("the candidate error masked the fence: {error}"));
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    let reason = plan["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("interrupted harness switch"), "{plan}");
+    assert!(
+        !reason.contains("staged revive generation changed"),
+        "the candidate damage replaced the fence: {plan}"
+    );
+    assert!(
+        plan["notes"].to_string().contains("still owed"),
+        "a judged row lost its owed note: {plan}"
+    );
+    assert!(switch.is_file() && revive_journal.is_file());
+    // The control: with no fence standing, that same candidate
+    // keeps its own error, so the row above really is the fence
+    // deciding first rather than a check that answered nothing.
+    fs::remove_file(&switch).unwrap();
+    let error = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("staged revive generation changed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_loser_between_the_pending_fences_earns_no_exact_rerun() {
+    // #3437 loser retirement, cold delta. The second pending fence
+    // named its refusal through the unexempted wrapper, so a loser
+    // an older build lands between the two fences got the exact
+    // replace rerun no operation could finish. It still refuses
+    // whole under the locks; only the wording judges losers, in
+    // the pending scope this revive already proved.
+    let (fixture, _token, revive_journal, _carry, _candidate) =
+        dead_candidate_custody_with_former(Some("older-generation"));
+    let loser = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let bytes = fs::read(&loser).unwrap();
+    fs::remove_file(&loser).unwrap();
+    let planted = loser.clone();
+    super::super::revive::act_once("revive-before-second-pending-fence", move || {
+        fs::write(&planted, &bytes).unwrap();
+    });
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("interrupted replace")
+            && error.contains("superseded switch or replace copy")
+            && error.contains("a Rust revive, restart, or switch rerun of its own lane"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("handoff is still owed") && !error.contains("--brief-inspected"),
+        "the second fence named the loser as owed work: {error}"
+    );
+    assert!(
+        loser.is_file() && revive_journal.is_file(),
+        "the fence moved a journal or abandoned the candidate"
+    );
+}
+
+#[test]
+fn a_pipe_at_the_lanes_own_journal_refuses_by_name() {
+    // Exact-name journals still went through the tolerant reader
+    // (#3437 review), so a pipe at the lane's own journal read as no
+    // journal and a plain restart proceeded to replace the very file
+    // it couldn't judge. The lane's own tokens read strictly now,
+    // while a scan keeps skipping damage it can't attribute.
+    let (fixture, token, journal, _custody, carry) = settled_without_a_journal();
+    let unrelated = fixture.root.join("registry/.restarts/unrelated.json");
+    crate::restore::pipe_at(&unrelated);
+    let (fixture, standing, damage) = crate::restore::without_hanging(
+        "standing reading past an unrelated pipe",
+        std::slice::from_ref(&unrelated),
+        move || {
+            let (standing, damage) = fixture
+                .manager()
+                .standing_unrestored_custody_checked("mu-worker");
+            (fixture, standing, damage)
+        },
+    );
+    assert_eq!(standing, ["old-1"]);
+    assert!(
+        damage.is_empty(),
+        "unrelated damage blocked this lane: {damage:?}"
+    );
+    crate::restore::pipe_at(&journal);
+    let pipes = vec![journal.clone(), unrelated.clone()];
+    let (fixture, error) =
+        crate::restore::without_hanging("restart past a pipe journal", &pipes, move || {
+            let error = fixture
+                .manager()
+                .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+                .unwrap_err()
+                .to_string();
+            (fixture, error)
+        });
+    assert!(
+        error.contains("stands there and couldn't be read"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1") && error.contains("may stand unnamed"),
+        "{error}"
+    );
+    assert!(
+        !error.contains(&token),
+        "the error printed a token: {error}"
+    );
+    assert!(
+        journal.exists() && carry.is_file(),
+        "the restart replaced or spent what it couldn't judge"
+    );
+    let (fixture, error) =
+        crate::restore::without_hanging("revive past a pipe journal", &pipes, move || {
+            let error = fixture
+                .manager()
+                .revive("mu-worker", false, None, TIMEOUT)
+                .unwrap_err()
+                .to_string();
+            (fixture, error)
+        });
+    assert!(error.contains("couldn't be read"), "{error}");
+    assert!(journal.exists() && carry.is_file());
+    drop(fixture);
+
+    // A switch meets the same pipe at its own journal, even though
+    // its scanner found nothing standing there.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    crate::restore::pipe_at(&journal);
+    let pipes = vec![journal.clone()];
+    let (fixture, error) =
+        crate::restore::without_hanging("switch past a pipe journal", &pipes, move || {
+            let error = fixture
+                .manager()
+                .harness_switch(
+                    "mu-worker",
+                    "codex-fast",
+                    &token,
+                    false,
+                    TIMEOUT,
+                    TIMEOUT,
+                    true,
+                    false,
+                )
+                .unwrap_err()
+                .to_string();
+            (fixture, error)
+        });
+    assert!(
+        error.contains("stands there and couldn't be read"),
+        "{error}"
+    );
+    assert!(journal.exists(), "the switch replaced the pipe");
+    drop(fixture);
+
+    // A dangling link answers the same way, rather than as absence.
+    let (fixture, _token, journal, _custody, carry) = settled_without_a_journal();
+    std::os::unix::fs::symlink(fixture.root.join("gone.json"), &journal).unwrap();
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("stands there and couldn't be read") && error.contains("except old-1"),
+        "{error}"
+    );
+    assert!(journal.symlink_metadata().is_ok() && carry.is_file());
+}
+
+/// [`dead_candidate_custody`] with the active record retokened to a
+/// generation the journal names neither of, holding `third-1` in a
+/// carry of its own. Retokening goes through `read_record` and
+/// `save`, since the pending journal refuses the ordinary load.
+fn third_token_candidate() -> (Fixture, String, PathBuf, PathBuf, PathBuf, PathBuf) {
+    third_token_candidate_with_former(None)
+}
+
+/// [`third_token_candidate`] whose stopped record names `former`
+/// before the pending revive exists (#3437 review), which is what
+/// makes a switch journal under that token the pending journal's
+/// to adopt rather than the live third record's to keep.
+fn third_token_candidate_with_former(
+    former: Option<&str>,
+) -> (Fixture, String, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let (fixture, token, revive_journal, carry, candidate) =
+        dead_candidate_custody_with_former(former);
+    let mut record = fixture.manager().read_record("mu-worker").unwrap();
+    record.token = "third-generation".to_owned();
+    rewrite_record_raw(&fixture, &record);
+    let third = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        "third-generation",
+        &["third-1"],
+    );
+    (fixture, token, revive_journal, carry, candidate, third)
+}
+
+#[test]
+fn a_third_token_carry_answers_in_every_pane_judgement() {
+    // The standing reader named a third token's copy, but every
+    // judged path stopped at the journal's two and then replaced
+    // the best-effort cell with that smaller set (#3437 review): the
+    // pending plan, the locked early judgement, a resumed restart
+    // whose `record` is the stopped artifact, and the switch or
+    // replace entry, which never saw the token at all. The finish
+    // has its own test below, since a checkpoint is what isolates it.
+    let (fixture, token, revive_journal, carry, candidate, third) = third_token_candidate();
+    let switch = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+
+    // The plan, which can publish nothing beside a third token, so
+    // the blocked row is the whole report a driver saves.
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted harness switch"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "old-9", "third-1", "journal-1"]),
+        "the judged plan dropped the third copy: {plan}"
+    );
+    assert_no_custody_damage(&plan);
+
+    // Through the caller's own journal the switch set stays out,
+    // since that caller holds it, but the carries still answer
+    // whole: re-judging the copies is what it expects the revive to
+    // do, and the merge would otherwise lose `third-1` there.
+    let outcome = fixture.manager().revive_with_mode(
+        "mu-worker",
+        true,
+        None,
+        TIMEOUT,
+        false,
+        false,
+        None,
+        true,
+        false,
+        Some(&switch),
+    );
+    let plan = outcome.result.unwrap();
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "old-9", "third-1"]),
+        "the own-journal plan judged a smaller set: {plan}"
+    );
+    assert_eq!(outcome.judgement, CustodyJudgement::Judged);
+
+    // The locked early judgement on its own, in both modes. An
+    // abandonment can't run beside a third token, because the check
+    // requires the active record to name the old one, so the
+    // no-candidate arm errors with exactly that judgement in the
+    // cell and the finish never covers for it.
+    let outcome = fixture.manager().revive_with_mode(
+        "mu-worker",
+        false,
+        None,
+        TIMEOUT,
+        true,
+        false,
+        None,
+        true,
+        false,
+        Some(&switch),
+    );
+    let error = outcome.result.unwrap_err().to_string();
+    assert!(error.contains("names neither of"), "{error}");
+    assert!(
+        error.contains("except old-1, old-9, third-1"),
+        "the locked own-journal judgement dropped the third copy: {error}"
+    );
+    assert!(!error.contains("journal-1"), "{error}");
+    assert_eq!(outcome.judgement, CustodyJudgement::Judged);
+    let error = fixture
+        .manager()
+        .revive_with("mu-worker", false, None, TIMEOUT, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("names neither of"), "{error}");
+    assert!(
+        error.contains("except old-1, old-9, third-1, journal-1"),
+        "the locked judgement dropped the third copy: {error}"
+    );
+    // An abandonment adopts nothing, since no fence has passed.
+    // Nothing took the third copy either, which a journal that
+    // can't finish has no business deleting from a live lane.
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(custody_carry_ids(&third), json!(["third-1"]));
+    assert!(revive_journal.is_file() && candidate.is_file() && switch.is_file());
+
+    // A damaged third copy blocks the plan and refuses the real run,
+    // with every sound half still named. Reading the journal's two
+    // alone planned this lane clean apart from the changed record,
+    // and its damage went with the cell the judgement replaced.
+    let (fixture, token, revive_journal, carry, candidate, third) = third_token_candidate();
+    let switch = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    fs::write(&third, "{ not json\n").unwrap();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted harness switch"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "old-9", "journal-1"]),
+        "the damaged third copy hid a sound half: {plan}"
+    );
+    assert_custody_damage(&plan, "it isn't JSON");
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted"), "{error}");
+    assert!(
+        error.contains("except old-1, old-9, journal-1"),
+        "the refusal dropped a sound half: {error}"
+    );
+    assert!(revive_journal.is_file() && carry.is_file() && candidate.is_file() && third.is_file());
+
+    // The switch and replace entry, which never saw the token in any
+    // reading. A plain replace beside the pending journal errors
+    // with its judged entry set, so nothing later covers for it.
+    let (fixture, _token, revive_journal, carry, _candidate, third) = third_token_candidate();
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("pending revive journal"), "{error}");
+    assert!(
+        error.contains("except old-1, old-9, third-1"),
+        "the fresh entry judged the stopped artifact twice: {error}"
+    );
+    assert!(revive_journal.is_file() && carry.is_file());
+    assert_eq!(custody_carry_ids(&third), json!(["third-1"]));
+
+    // A resumed restart, whose `record` is the stopped artifact too.
+    // The switch journal stands under an older generation, since the
+    // restart's own journal takes the old token's path, and the
+    // checkpoint stops the run before the revive could cover for the
+    // entry judgement. That generation goes into the record before
+    // the pending revive exists (#3437 review): the stopped artifact
+    // is digest-checked, so its lineage can't be edited in later,
+    // and without it the marker the planter stamps on the third
+    // record would make this journal the live lane's, named only
+    // and never adopted.
+    let (fixture, token, revive_journal, carry, _candidate, third) =
+        third_token_candidate_with_former(Some("older-generation"));
+    agent::atomic_json(
+        &fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json")),
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "old_token": token, "phase": "exited",
+            "session": "mu-worker-conversation",
+            "discarded_queued_input": [], "stopped_background_items": [],
+        }),
+    )
+    .unwrap();
+    let switch = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    // The fence reads names, and a third record beside the pending
+    // journal earns no retirement, so the resumed restart refuses
+    // with the whole set named and nothing adopted.
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert!(
+        error.contains("except old-1, old-9, third-1, journal-1"),
+        "the resumed restart judged the old copy twice: {error}"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(custody_carry_ids(&third), json!(["third-1"]));
+    assert!(revive_journal.is_file() && switch.is_file());
+}
+
+#[test]
+fn the_finish_names_a_third_token_carry_without_spending_it() {
+    // The finish on its own (#3437 review). It holds no record to
+    // ask, so it read the journal's two copies and judged over
+    // whatever the locked reading had held; the checkpoint retokens
+    // the active record and plants its carry after that reading and
+    // the launch, which leaves the finish as the only judgement
+    // that can see `third-1`. The checks after it refuse an active
+    // token naming neither generation, so the set is named in an
+    // error and nothing adopts, deletes or spends the live copy.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let registry = fixture.root.join("registry");
+    let path = registry.join("agents/mu-worker/agent.json");
+    let replaced = token.clone();
+    let window_registry = registry;
+    super::super::revive::act_once("ready", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "third-generation")).unwrap();
+        super::unrestored_carry(
+            &window_registry,
+            "mu-worker",
+            "third-generation",
+            &["third-1"],
+        );
+    });
+    let outcome = fixture
+        .manager()
+        .revive_deferring_custody("mu-worker", false, None, TIMEOUT);
+    let error = outcome.result.unwrap_err().to_string();
+    assert!(
+        error.contains("names neither of") && error.contains("by hand"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1, third-1"),
+        "the finish judged the journal's two alone: {error}"
+    );
+    assert_eq!(outcome.unrestored, ["old-1", "third-1"]);
+    assert_eq!(outcome.judgement, CustodyJudgement::Judged);
+    assert!(
+        outcome.reported.is_none(),
+        "an error minted a consumable set"
+    );
+    let third = unrestored_carry(&fixture, "third-generation");
+    assert_eq!(custody_carry_ids(&third), json!(["third-1"]));
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert!(
+        fixture
+            .root
+            .join(format!("registry/.revives/{token}.json"))
+            .is_file(),
+        "the journal went past a generation it couldn't publish"
+    );
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        "third-generation"
+    );
+}
+
+#[test]
+fn a_restart_calls_a_deleted_or_unreadable_record_no_replacement() {
+    // Inside the lifecycle lock one boolean answered for the record
+    // read (#3437 review), so any error cleared the cell as a
+    // replacement and a torn record erased prompts nobody replaced,
+    // in a team row as much as here. Only a readable record naming
+    // another generation is a replacement. The checkpoint changes
+    // the record where a caller racing the lock wait would have.
+    let (fixture, _token, _journal, _custody, carry) = settled_without_a_journal();
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    super::super::revive::act_once("restart-inside-lock", move || {
+        fs::remove_file(&path).unwrap();
+    });
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent record was deleted before restart"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1"),
+        "a deletion cleared the set: {error}"
+    );
+    assert!(!error.contains("may stand unnamed"), "{error}");
+    assert!(carry.is_file(), "a deletion spent the carry");
+
+    let (fixture, _token, _journal, _custody, carry) = settled_without_a_journal();
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    super::super::revive::act_once("restart-inside-lock", move || {
+        fs::write(&path, "{ not json\n").unwrap();
+    });
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent record couldn't be read before restart"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1")
+            && error.contains("may stand unnamed")
+            && error.contains("stands there and couldn't be read"),
+        "an unreadable record cleared the set or its damage: {error}"
+    );
+    assert!(carry.is_file(), "damage spent the carry");
+
+    // The replacement itself still names nothing, which is the part
+    // a caller's earlier reading depends on.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    super::super::revive::act_once("restart-inside-lock", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&token, "replacement-generation")).unwrap();
+    });
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced before restart"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("old-1"),
+        "the restart quoted the generation that lost: {error}"
+    );
+    assert!(carry.is_file(), "a replacement consumed the carry");
+}
+
+#[test]
+fn two_switch_journals_answer_for_their_sets_together() {
+    // A switch writes its journal under the new token before
+    // removing the old one, so a kill in that window leaves two
+    // copies and the stale sweep never takes either (#3437 review).
+    // The scanner took the first match, which meant a journal under
+    // the record's token hid the other's prompts in the standing
+    // reader, in every judged plan, and at the fence itself. Every
+    // leg names the older generation in the record's lineage, since
+    // that's what makes the second copy this lane's at all.
+    let (fixture, token, journal, _custody, carry) = settled_without_a_journal();
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    let older = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    handoff_pair(&fixture, &older, &["journal-2"], &journal, &["journal-1"]);
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(
+        standing,
+        ["old-1", "journal-1", "journal-2"],
+        "the winner hid the other journal"
+    );
+    assert!(damage.is_empty(), "{damage:?}");
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1", "journal-2"]),
+        "the judged plan named the winner alone: {plan}"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+
+    // Both copies carry the marker's session, so both are owed and
+    // nothing retires: a marker-matched copy is never a loser. The
+    // restart fences with the whole set named and every file where
+    // it stood.
+    let (journal_bytes, older_bytes) = (fs::read(&journal).unwrap(), fs::read(&older).unwrap());
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("except old-1, journal-1, journal-2"),
+        "the fence named a partial set: {error}"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert_eq!(fs::read(&older).unwrap(), older_bytes);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert!(retired_files(&fixture).is_empty());
+    let _ = token;
+
+    // A malformed winner beside a sound loser. The sound ids are in
+    // the cell before the first set error leaves, so the blocked
+    // plan names them beside the damage rather than reading clean.
+    let (fixture, _token, journal, _custody, carry) = settled_without_a_journal();
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    let older = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    handoff_pair(&fixture, &older, &["journal-2"], &journal, &["journal-1"]);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    doc["orphan_custody_unrestored"] = json!("journal-1");
+    agent::atomic_json(&journal, &doc).unwrap();
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(standing, ["old-1", "journal-2"]);
+    assert!(
+        damage
+            .iter()
+            .any(|sentence| sentence.contains("doesn't name its unrestored prompts")),
+        "a malformed set read as an empty one: {damage:?}"
+    );
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("switch journal"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "journal-2"]),
+        "the malformed winner hid the sound loser: {plan}"
+    );
+    assert_custody_damage(&plan, "doesn't name its unrestored prompts");
+    assert!(journal.is_file() && older.is_file() && carry.is_file());
+
+    // The archived plan judges both where the record sits, on the
+    // same terms as the live one. No marker stands on the archived
+    // record (#3437 review), so its lineage is the only thing
+    // reaching the older journal from the archive.
+    let (fixture, token, journal, _custody, carry) = settled_without_a_journal();
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    let older = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    handoff_pair(&fixture, &older, &["journal-2"], &journal, &["journal-1"]);
+    clear_switch_marker(&fixture, "mu-worker");
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    rewrite_record_raw(&fixture, &record);
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/mu-worker-{token}"));
+    agent::create_private_directory(
+        archive.parent().unwrap(),
+        "test agent archive",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::rename(fixture.root.join("registry/agents/mu-worker"), &archive).unwrap();
+    // The handoff reserves the name, so the fence errors rather
+    // than blocking a row, and its sentence still answers for both
+    // journals and the carry.
+    archived_dry_fence(
+        &fixture,
+        "mu-worker",
+        &[
+            "has an interrupted harness switch in its handoff phase",
+            "except old-1, journal-1, journal-2",
+        ],
+    );
+    assert!(archive.is_dir() && journal.is_file() && older.is_file() && carry.is_file());
+
+    // The fence asks every journal too. A same-harness winner used
+    // to let a plain restart past an interrupted replace standing
+    // beside it, and custody beside that loser went uninspected.
+    let (fixture, _token, journal, _custody, carry) = settled_without_a_journal();
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    let older = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    handoff_pair(&fixture, &older, &["journal-2"], &journal, &["journal-1"]);
+    // The pair's own replace terms, on both documents: changing
+    // only the original would make it a different operation rather
+    // than the interrupted replace this fence has to ask about.
+    for path in [&journal, &older] {
+        let mut doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        doc["replace"] = json!({"digest": "0".repeat(64)});
+        agent::atomic_json(path, &doc).unwrap();
+    }
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted"), "{error}");
+    assert!(
+        error.contains("except old-1, journal-1, journal-2"),
+        "the fence named a partial set: {error}"
+    );
+    assert!(journal.is_file() && older.is_file() && carry.is_file());
+
+    // The claim test (#3437 loser retirement): a planned own
+    // journal beside an other-session former copy. The copy used to
+    // stand and re-report forever, since success removed only this
+    // operation's own session; the claim retires the proven loser
+    // before its fence now, so the switch doesn't fence itself and
+    // the set spends exactly once.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(false);
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::create_dir_all(queue.join("processed")).unwrap();
+    for id in ["old-1", "old-2", "old-3", "old-4"] {
+        fs::rename(
+            queue.join(format!("cancelled/{id}.json")),
+            queue.join(format!("processed/{id}.json")),
+        )
+        .unwrap();
+    }
+    // A planned journal carries no marker on the record at all
+    // (#3437 review), so lineage is the only proof the older copy
+    // ever had here.
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    standing_switch_journal(&fixture, &journal, "planned", Value::Null);
+    let older = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    standing_switch_journal(&fixture, &older, "planned", Value::Null);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&older).unwrap()).unwrap();
+    // Another session, because the session is what makes this a
+    // loser rather than a copy of the switch below. The planter
+    // stamps one fresh session into every journal it writes, so
+    // leaving it there made the older file this operation's own
+    // copy, which success rightly removes along with the journal
+    // it finished; the leg after this one pins that half.
+    let loser = "22222222-2222-4222-8222-222222222222";
+    doc["token"] = json!("older-generation");
+    doc["session"] = json!(loser);
+    doc["harness_switch"]["session"] = json!(loser);
+    doc["orphan_custody_unrestored"] = json!(["journal-2"]);
+    agent::atomic_json(&older, &doc).unwrap();
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &token,
+        &["old-9"],
+    );
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["harness_switch"]["harness"], "codex", "{result}");
+    let named = result["orphan_custody_unrestored"].as_array().unwrap();
+    for id in ["journal-2", "old-1", "old-2", "old-3", "old-4", "old-9"] {
+        assert!(
+            named.iter().any(|row| row.as_str() == Some(id)),
+            "the switch result dropped {id}: {result}"
+        );
+    }
+    assert_eq!(named.len(), 6, "{result}");
+    assert!(!custody.exists(), "{result}");
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+    assert!(
+        result["retired_switch_journals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1),
+        "the claim didn't report the retirement: {result}"
+    );
+    assert!(!older.exists() && retired_files(&fixture).len() == 1);
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert!(
+        standing.is_empty() && damage.is_empty(),
+        "the loser's set re-reported after its spend: {standing:?} {damage:?}"
+    );
+
+    // The other half, in the shape production really leaves it. A
+    // kill between the handoff copy under the published token and
+    // the original's removal leaves both files naming one session,
+    // and finishing the handoff removes both, since an original
+    // left behind would keep fencing through the lineage.
+    let (fixture, before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    let restarts = fixture.root.join("registry/.restarts");
+    let journal = restarts.join(format!("{}.json", after.token));
+    let original = restarts.join(format!("{}.json", before.token));
+    assert!(journal.is_file() && !original.exists());
+    plant_handoff_original(&journal, &original);
+    // The operator's resume has to work beside the pair the kill
+    // left, or a paused lane can never queue the notice the
+    // handoff owes and nobody can unpause it either.
+    fixture.manager().pause("worker", false).unwrap();
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &after.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        result["action"], "harness-switch-handoff-retried",
+        "{result}"
+    );
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        !journal.exists() && !original.exists(),
+        "a copy of the finished session stood: {result}"
+    );
+}
+
+#[test]
+fn fresh_and_refresh_bind_their_refusal_to_the_expected_token() {
+    // `--fresh` and `--refresh-profile` ignored `--expected-token`
+    // in the refusal (#3437 review), so a caller expecting a stranger
+    // read the standing lane's prompts out of it, and with no journal
+    // the mark or the refresh landed on the winner before the revive
+    // ever compared the token. The binding is the revive's own: a
+    // pending pane journal is authoritative, and a list that won't
+    // list can't prove a replacement.
+    let (fixture, token, revive_journal, carry, candidate) = dead_candidate_custody();
+    fs::write(&candidate, "{ not json\n").unwrap();
+    let mut record = fixture.manager().read_record("mu-worker").unwrap();
+    record.token = "third-generation".to_owned();
+    rewrite_record_raw(&fixture, &record);
+    super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        "third-generation",
+        &["third-1"],
+    );
+    let manager = fixture.manager();
+    for expected in ["other-generation", "third-generation"] {
+        for error in [
+            manager
+                .mark_fresh_revive_expected("mu-worker", "asked", Some(expected))
+                .unwrap_err()
+                .to_string(),
+            manager
+                .refresh_profile_expected("mu-worker", Some(expected))
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(
+                error.contains("agent was replaced before revive"),
+                "expected={expected}: {error}"
+            );
+            assert!(
+                !error.contains("old-")
+                    && !error.contains("third-1")
+                    && !error.contains("may stand unnamed"),
+                "expected={expected}: a replacement was quoted: {error}"
+            );
+        }
+    }
+    for error in [
+        manager
+            .mark_fresh_revive_expected("mu-worker", "asked", Some(&token))
+            .unwrap_err()
+            .to_string(),
+        manager
+            .refresh_profile_expected("mu-worker", Some(&token))
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(
+            error.contains("except old-1, third-1") && error.contains("it isn't JSON"),
+            "the journal's own generation lost its set: {error}"
+        );
+    }
+    assert!(revive_journal.is_file() && carry.is_file() && candidate.is_file());
+
+    // A headless record meets its block on either generation, as its
+    // revive does, so the third token names the set there.
+    let document = headless_record_document("mu-worker", "third-generation", &fixture.root);
+    agent::atomic_json(
+        &fixture.root.join("registry/agents/mu-worker/agent.json"),
+        &document,
+    )
+    .unwrap();
+    let error = manager
+        .refresh_profile_expected("mu-worker", Some("third-generation"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("except old-1, third-1") && error.contains("it isn't JSON"),
+        "{error}"
+    );
+
+    // No journal: a mismatch changes nothing at all.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    let manager = fixture.manager();
+    for error in [
+        manager
+            .mark_fresh_revive_expected("mu-worker", "asked", Some("other-generation"))
+            .unwrap_err()
+            .to_string(),
+        manager
+            .refresh_profile_expected("mu-worker", Some("other-generation"))
+            .unwrap_err()
+            .to_string(),
+        manager
+            .mark_fresh_revive_expected("mu-worker", "asked", Some("not a token!"))
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(
+            !error.contains("old-1"),
+            "a replacement was quoted: {error}"
+        );
+    }
+    assert!(
+        manager
+            .load("mu-worker")
+            .unwrap()
+            .extra
+            .keys()
+            .all(|key| !key.contains("fresh")),
+        "a fresh mark landed on the winner"
+    );
+
+    // A list that won't list: the record's set answers only when the
+    // record fits the expectation, and the damage stands either way.
+    stray_revive_journal(&fixture.root.join("registry"));
+    let error = manager
+        .mark_fresh_revive_expected("mu-worker", "asked", Some(&token))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("except old-1") && error.contains("may stand unnamed"),
+        "{error}"
+    );
+    let error = manager
+        .refresh_profile_expected("mu-worker", Some("other-generation"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unexpected entry")
+            && error.contains("may stand unnamed")
+            && !error.contains("old-1"),
+        "{error}"
+    );
+    assert!(carry.is_file());
+}
+
+#[test]
+fn a_renamed_lanes_switch_journal_answers_by_its_token() {
+    // A current rename fences a standing journal, and an older
+    // build's rename never rewrote `.restarts`, so a switch journal
+    // can still name the old lane in its document (#3437 review).
+    // Matching that name hid the journal from the restart, which
+    // journalled over the very file. The token that names the file
+    // answers instead, and the owed switch fences by it.
+    let (fixture, token, carry) = lone_carry_live_lane();
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    let error = fixture
+        .manager()
+        .rename("mu-worker", "mu-parser")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    rename_lane_raw(&fixture, "mu-worker", "mu-parser");
+    assert_eq!(fixture.manager().load("mu-parser").unwrap().token, token);
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(
+        doc["name"], "mu-worker",
+        "the rename rewrote the journal after all: {doc}"
+    );
+    dead_recorded_lane(&fixture, "mu-parser");
+    let standing = fs::read(&journal).unwrap();
+    let error = fixture
+        .manager()
+        .restart("mu-parser", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("except old-1, journal-1"),
+        "the renamed journal answered for nobody: {error}"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+
+    // The restart's own journal resumes the same way. An `exiting`
+    // journal the rename left naming the old lane still holds what
+    // the interrupted exit captured, and dropping it for its name
+    // would journal over those notes and report a clean exit.
+    let fixture = finished_muse("mu-worker");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", record.token));
+    agent::create_private_directory(
+        journal.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
+    agent::atomic_json(
+        &journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "old_token": record.token, "phase": "exiting",
+            "session": record.effective_native_session().map(|n| n.value)
+                .or_else(|| record.session_value.clone()),
+            "discarded_queued_input": ["draft-1"],
+            "stopped_background_items": ["monitor-1"],
+        }),
+    )
+    .unwrap();
+    assert!(fixture.manager().rename("mu-worker", "mu-parser").is_err());
+    rename_lane_raw(&fixture, "mu-worker", "mu-parser");
+    dead_recorded_lane(&fixture, "mu-parser");
+    let result = fixture
+        .manager()
+        .restart("mu-parser", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["restart_journal"], "resumed-exiting",
+        "the renamed exiting journal didn't resume: {result}"
+    );
+    assert_eq!(
+        result["discarded_queued_input"],
+        json!(["draft-1"]),
+        "{result}"
+    );
+    assert_eq!(
+        result["stopped_background_items"],
+        json!(["monitor-1"]),
+        "{result}"
+    );
+    assert!(!journal.exists(), "{result}");
+}
+
+#[test]
+fn a_stale_same_name_switch_journal_belongs_to_no_live_lane() {
+    // The other direction of binding by token (#3437 review). A
+    // switch journal an earlier lane of this name left behind names
+    // a token this record's lineage doesn't and a session its marker
+    // doesn't, so it stays unattributed: the name scan adopted it
+    // outright and its prompts became spendable by a lane they'd
+    // never belonged to.
+    let (fixture, token, carry) = dead_carry_lane();
+    let own = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    // A marker stands, so discovery really does list the directory;
+    // without one the stale journal would go unseen for the cheaper
+    // reason that nobody looked. The lane's own journal doesn't
+    // stand beside it, though, since that journal fences by itself
+    // and the test would pass with the stale copy deleted.
+    same_harness_switch_journal(&fixture, &own, &[]);
+    fs::remove_file(&own).unwrap();
+    let stale = fixture
+        .root
+        .join("registry/.restarts/stale-generation.json");
+    same_harness_switch_journal(&fixture, &stale, &["stale-1"]);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&stale).unwrap()).unwrap();
+    doc["token"] = json!("stale-generation");
+    doc["session"] = json!("earlier-lane-session");
+    doc["harness_switch"]["session"] = json!("earlier-lane-session");
+    agent::atomic_json(&stale, &doc).unwrap();
+    let standing_bytes = fs::read(&stale).unwrap();
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(standing, ["old-1"], "the stale set was lent to this lane");
+    assert!(damage.is_empty(), "{damage:?}");
+    // The name is what the fence reads, though, so the plan and the
+    // restart both fence — without lending the stale set to this
+    // lane or moving a byte of it (#3437 loser retirement).
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "the stale set was lent to this lane: {plan}"
+    );
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted"), "{error}");
+    assert!(
+        !error.contains("stale-1"),
+        "the fence spent an earlier lane's prompts: {error}"
+    );
+    assert_eq!(
+        fs::read(&stale).unwrap(),
+        standing_bytes,
+        "a refusal cleared a journal this lane never owned"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert!(retired_files(&fixture).is_empty());
+    assert!(!own.exists(), "a refusal journalled the lane's own path");
+}
+
+#[test]
+fn a_revived_from_predecessor_answers_without_former_tokens() {
+    // A severed replace clears the former tokens while its journal
+    // may still stand under the predecessor (#3437 review), so
+    // `revived_from` belongs in the lineage beside them. Nothing
+    // else proves this journal: no former tokens, and no marker for
+    // discovery to find it by.
+    let (fixture, _token, carry) = dead_carry_lane();
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record
+        .extra
+        .insert("revived_from".to_owned(), json!("predecessor-generation"));
+    fixture.manager().save(&record).unwrap();
+    assert!(
+        fixture
+            .manager()
+            .load("mu-worker")
+            .unwrap()
+            .former_tokens()
+            .is_empty(),
+        "former tokens proved it after all"
+    );
+    let switch = fixture
+        .root
+        .join("registry/.restarts/predecessor-generation.json");
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    clear_switch_marker(&fixture, "mu-worker");
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(standing, ["old-1", "journal-1"]);
+    assert!(damage.is_empty(), "{damage:?}");
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{result}"
+    );
+    assert!(
+        !switch.exists() && retired_files(&fixture).len() == 1,
+        "revived_from didn't prove the loser: {result}"
+    );
+    assert!(!carry.exists(), "{result}");
+}
+
+#[test]
+fn a_former_token_replace_copy_retires_to_custody_and_ordinary_work_resumes() {
+    // The fence call's one exception (#3437 loser retirement). Main's
+    // name-based fence would pin this lane forever behind a copy no
+    // scope-based discovery can finish, and adoption alone wouldn't
+    // help, since it leaves the file standing. An owner route
+    // therefore moves the prompts into the carry and files the
+    // journal under custody/retired/, saying what it retired; a dry
+    // run plans exactly that and moves nothing.
+    let (fixture, token, carry) = dead_carry_lane();
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let journal_bytes = fs::read(&journal).unwrap();
+    let journal_sha256 = {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(&journal_bytes))
+    };
+    // Ordinary writes don't retire anything: the guarded save still
+    // refuses beside the standing copy.
+    let record = fixture.manager().read_record("mu-worker").unwrap();
+    assert!(
+        fixture.manager().save(&record).is_err(),
+        "an ordinary save walked past a standing journal"
+    );
+    assert!(journal.is_file() && retired_files(&fixture).is_empty());
+
+    let registry = fixture.root.join("registry");
+    let before = super::revive::files(&registry);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "the plan dropped the loser's custody: {plan}"
+    );
+    let retired = plan["retired_switch_journals"].as_array().unwrap();
+    assert_eq!(retired.len(), 1, "{plan}");
+    assert_eq!(retired[0]["dry_run"], true, "{plan}");
+    assert_eq!(retired[0]["phase"], "exited", "{plan}");
+    assert_eq!(retired[0]["unrestored"], json!(["journal-1"]), "{plan}");
+    // Journal plus judged bytes is the row's identity, so the plan
+    // and the real run have to name the same digest for the same
+    // file, however their quarantine names come out.
+    assert_eq!(retired[0]["journal_sha256"], journal_sha256, "{plan}");
+    assert!(
+        !retired[0].to_string().contains("older-generation"),
+        "the planned retirement quoted the raw token: {plan}"
+    );
+    assert!(
+        plan["warnings"]
+            .to_string()
+            .contains("a real run would retire"),
+        "{plan}"
+    );
+    assert_eq!(
+        super::revive::files(&registry),
+        before,
+        "a dry run moved a file"
+    );
+
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "the restart lost the loser's custody: {result}"
+    );
+    let retired = result["retired_switch_journals"].as_array().unwrap();
+    assert_eq!(retired.len(), 1, "{result}");
+    assert_eq!(retired[0]["dry_run"], false, "{result}");
+    assert_eq!(retired[0]["journal_sha256"], journal_sha256, "{result}");
+    assert!(
+        !retired[0].to_string().contains("older-generation")
+            && !result["warnings"].to_string().contains("older-generation"),
+        "the retirement report quoted the raw token: {result}"
+    );
+    assert!(!journal.exists(), "the loser still pins the lane");
+    let quarantined = retired_files(&fixture);
+    assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+    assert_eq!(fs::read(&quarantined[0]).unwrap(), journal_bytes);
+    assert!(
+        quarantined[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(&format!(".{journal_sha256}.json")),
+        "{quarantined:?}"
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(&quarantined[0]).unwrap()).unwrap();
+    assert_eq!(
+        doc["replace"]["brief"], "the superseded brief",
+        "the quarantined brief vanished: {doc}"
+    );
+    // The whole point: ordinary work resumes. A guarded save that
+    // refused before the retirement succeeds after it.
+    let record = fixture.manager().load("mu-worker").unwrap();
+    fixture.manager().save(&record).unwrap();
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert!(
+        standing.is_empty() && damage.is_empty(),
+        "consumption didn't stick: {standing:?} {damage:?}"
+    );
+    assert!(!carry.exists(), "{result}");
+    assert_ne!(published_carry_gone(&fixture, "mu-worker", &result), token);
+
+    // The empty set retires too. Adoption returns early there, which
+    // is exactly why the retirement can't ride on it: a copy holding
+    // no prompts pins the name just as hard.
+    let fixture = finished_muse("mu-worker");
+    dead_lane(&fixture);
+    let journal = loser_journal(&fixture, "older-generation", &[]);
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    let retired = result["retired_switch_journals"].as_array().unwrap();
+    assert_eq!(retired.len(), 1, "{result}");
+    assert_eq!(retired[0]["unrestored"], json!([]), "{result}");
+    assert!(!journal.exists());
+    assert_eq!(retired_files(&fixture).len(), 1);
+    let record = fixture.manager().load("mu-worker").unwrap();
+    fixture.manager().save(&record).unwrap();
+}
+
+#[test]
+fn loser_retirement_writes_the_carry_before_it_moves_the_journal() {
+    // Ordering is the safety argument (#3437 loser retirement): the
+    // carry lands and syncs first, the journal rechecks byte for
+    // byte, and only then does the file move. The two checkpoints
+    // make each half literal rather than a comment.
+    //
+    // Bytes that change after judgement adopt nothing and quarantine
+    // nothing, because every recheck runs before the carry.
+    let (fixture, _token, carry) = dead_carry_lane();
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let mutated = journal.clone();
+    super::super::revive::act_once("loser-judged", move || {
+        let mut doc: Value = serde_json::from_slice(&fs::read(&mutated).unwrap()).unwrap();
+        doc["orphan_custody_unrestored"] = json!(["journal-1", "late-1"]);
+        agent::atomic_json(&mutated, &doc).unwrap();
+    });
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("changed after it was judged"), "{error}");
+    assert_eq!(
+        custody_carry_ids(&carry),
+        json!(["old-1"]),
+        "a stale judgement adopted prompts"
+    );
+    assert!(journal.is_file() && retired_files(&fixture).is_empty());
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(
+        doc["orphan_custody_unrestored"],
+        json!(["journal-1", "late-1"]),
+        "the refusal rewrote the journal it couldn't judge"
+    );
+
+    // At the sync point the carry holds the union while the journal
+    // still stands where it was, byte for byte.
+    let (fixture, _token, carry) = dead_carry_lane();
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let standing = fs::read(&journal).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let probe = seen.clone();
+    let (carry_probe, journal_probe) = (carry.clone(), journal.clone());
+    let retired_probe = fixture.root.join("registry/.restarts/custody/retired");
+    super::super::revive::act_once("loser-carry-synced", move || {
+        *probe.lock().unwrap() = Some((
+            custody_carry_ids(&carry_probe),
+            fs::read(&journal_probe).unwrap(),
+            fs::read_dir(&retired_probe)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+        ));
+    });
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    let (carried, bytes, quarantined) = seen.lock().unwrap().take().unwrap();
+    assert_eq!(carried, json!(["old-1", "journal-1"]));
+    assert_eq!(bytes, standing, "the journal moved before the carry synced");
+    assert_eq!(quarantined, 0, "a file quarantined before the carry synced");
+    assert!(!journal.exists() && retired_files(&fixture).len() == 1);
+
+    // A kill at that same point converges on the rerun: the carry
+    // already holds the union, the journal still stands, and the
+    // second run retires it while naming each prompt once.
+    let (fixture, _token, carry) = dead_carry_lane();
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    super::super::revive::kill_once("loser-carry-synced");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture
+            .manager()
+            .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1", "journal-1"]));
+    assert!(journal.is_file() && retired_files(&fixture).is_empty());
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "the rerun double-reported the union: {result}"
+    );
+    assert_eq!(
+        result["warnings"]
+            .to_string()
+            .matches("except old-1, journal-1")
+            .count(),
+        1,
+        "{result}"
+    );
+    assert!(!journal.exists() && retired_files(&fixture).len() == 1);
+    let record = fixture.manager().load("mu-worker").unwrap();
+    fixture.manager().save(&record).unwrap();
+}
+
+#[test]
+fn the_debt_shortcut_doesnt_return_past_a_loser() {
+    // A standing revive debt used to answer a revive by itself, with
+    // `journal-standing` keeping it in place forever behind a loser
+    // nobody retired (#3437 loser retirement). One revive retires
+    // the copy first, so the debt can actually settle.
+    let fixture = finished_muse("mu-worker");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    owe_revive_debt(&fixture, "mu-worker", &token);
+    let debt = fixture
+        .root
+        .join(format!("registry/.revive-debts/{token}.json"));
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert!(
+        !journal.exists(),
+        "the debt shortcut left the loser: {result}"
+    );
+    assert_eq!(retired_files(&fixture).len(), 1, "{result}");
+    assert!(
+        result["retired_switch_journals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1),
+        "the result didn't name the retirement: {result}"
+    );
+    assert!(!debt.exists(), "the debt still stands: {result}");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    fixture.manager().save(&record).unwrap();
+}
+
+#[test]
+fn a_repointed_alias_doesnt_carry_the_preludes_retirement_to_its_new_target() {
+    // #3437 loser retirement, cold delta. Resolution already
+    // refuses a kept old name whose record moved to another
+    // generation, but the prelude canonicalised to a bare name and
+    // threw the alias token away. Repoint the alias while the
+    // prelude holds its locks and the later preludes retired the
+    // new target's loser too, with both retirements folded into a
+    // revive of a lane the caller never reached for. The token the
+    // alias named is the expectation now, so the round refuses the
+    // new target by generation and the one retirement that really
+    // happened stays named in its error.
+    let fixture = finished_muse("mu-worker");
+    fixture
+        .manager()
+        .rename_keep_alias("mu-worker", "mu-parser", Some("14d"))
+        .unwrap();
+    dead_recorded_lane(&fixture, "mu-parser");
+    let token = fixture.manager().read_record("mu-parser").unwrap().token;
+    let template = coordination_record(&fixture, "mu-parser");
+    let other_token = put_coordination_record(&fixture, &template, "mu-other");
+    let journal = loser_journal_for(&fixture, "mu-parser", "older-generation", &["journal-1"]);
+    let other = loser_journal_for(&fixture, "mu-other", "other-older", &["other-1"]);
+    let other_bytes = fs::read(&other).unwrap();
+
+    // An ordinary kept old name still plans its own lane: the
+    // binding is the generation the alias names, not a refusal
+    // for using one. A debt is what lets a dry prelude judge at
+    // all, and it goes away again before the real run below.
+    owe_revive_debt(&fixture, "mu-parser", &token);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["name"], "mu-parser", "{plan}");
+    assert!(
+        plan["retired_switch_journals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0]["dry_run"] == true),
+        "the alias plan didn't plan its own retirement: {plan}"
+    );
+    assert!(
+        journal.is_file() && other.is_file(),
+        "a plan moved a journal"
+    );
+    fs::remove_file(
+        fixture
+            .root
+            .join(format!("registry/.revive-debts/{token}.json")),
+    )
+    .unwrap();
+
+    // A plain file write, never a manager call: the prelude holds
+    // the lane's lifecycle and identity locks at this checkpoint,
+    // and the alias record is exactly what a concurrent rename
+    // would rewrite.
+    let alias = fixture.root.join("registry/aliases/mu-worker.json");
+    super::super::revive::act_once("loser-carry-synced", move || {
+        let mut doc = agent::read_private_json(&alias).unwrap();
+        doc["new"] = json!("mu-other");
+        doc["token"] = json!(other_token);
+        agent::atomic_json(&alias, &doc).unwrap();
+    });
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("replaced before revive"),
+        "the new target wasn't refused by generation: {error}"
+    );
+    assert!(
+        error.contains("journal-1") && !error.contains("other-1"),
+        "the error misnames what retired: {error}"
+    );
+    assert!(
+        !journal.exists() && retired_files(&fixture).len() == 1,
+        "the prelude's own retirement didn't land exactly once"
+    );
+    assert_eq!(
+        fs::read(&other).unwrap(),
+        other_bytes,
+        "a later prelude retired the new target's loser"
+    );
+    assert_eq!(
+        fixture.manager().read_record("mu-other").unwrap().token,
+        "mu-other-generation",
+        "the new target was launched for the old one's caller"
+    );
+    assert_eq!(
+        fixture.manager().read_record("mu-parser").unwrap().token,
+        token
+    );
+}
+
+#[test]
+fn a_headless_revive_retires_a_loser_before_it_launches() {
+    // Retirement reaches the headless preflight too (#3437 loser
+    // retirement): a wrapper publishes no generation, so nothing it
+    // names is spent, but the superseded copy still can't pin the
+    // lane behind a launch that would otherwise refuse.
+    let fixture = Fixture::new();
+    dead_headless_custody_lane(&fixture, "mu-worker");
+    let registry = fixture.root.join("registry");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let carry = super::unrestored_carry(&registry, "mu-worker", &token, &["old-1"]);
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_ne!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["retired_switch_journals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0]["dry_run"] == true),
+        "the headless plan didn't plan the retirement: {plan}"
+    );
+    assert!(journal.is_file() && launches.calls().is_empty());
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert!(
+        !journal.exists() && retired_files(&fixture).len() == 1,
+        "{result}"
+    );
+    assert!(
+        result["retired_switch_journals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0]["dry_run"] == false),
+        "{result}"
+    );
+    assert_eq!(
+        custody_carry_ids(&carry),
+        json!(["old-1", "journal-1"]),
+        "a wrapper spent a set it published no generation for"
+    );
+    assert!(!launches.calls().is_empty(), "the wrapper never launched");
+}
+
+/// The registry byte for byte, lock files aside: a real refusal
+/// legitimately creates the locks it took, and nothing else may move.
+fn registry_files(fixture: &Fixture) -> super::revive::FileSnapshot {
+    super::revive::files(&fixture.root.join("registry"))
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with("locks"))
+        .collect()
+}
+
+/// A real replace killed at `fresh-marker-saved`, with a settle's
+/// unrestored prompt recorded in its `exited` journal the way
+/// `settle_orphan_custody` records one — nowhere else.
+fn owed_exited_replace() -> (Fixture, String, PathBuf, ReplaceOptions) {
+    let (fixture, token, journal, options) = marker_rerun();
+    let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "exited", "{doc}");
+    doc["orphan_custody_unrestored"] = json!(["journal-1"]);
+    agent::atomic_json(&journal, &doc).unwrap();
+    (fixture, token, journal, options)
+}
+
+/// Move `mu-worker` into the archive as a stop that couldn't see its
+/// journal would have: stopped, whole directory renamed.
+fn archive_lane_raw(fixture: &Fixture, token: &str) -> PathBuf {
+    archive_named_lane_raw(fixture, "mu-worker", token)
+}
+
+fn archive_named_lane_raw(fixture: &Fixture, name: &str, token: &str) -> PathBuf {
+    let mut record = fixture.manager().read_record(name).unwrap();
+    record.lifecycle = "stopped".to_owned();
+    rewrite_record_raw(fixture, &record);
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/{name}-{token}"));
+    agent::create_private_directory(
+        archive.parent().unwrap(),
+        "test agent archive",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::rename(
+        fixture.root.join(format!("registry/agents/{name}")),
+        &archive,
+    )
+    .unwrap();
+    archive
+}
+
+#[test]
+fn an_owed_exited_switch_fences_every_bare_route_until_its_rerun_finishes() {
+    // Adoption doesn't make an `exited` switch safe (#3437 loser
+    // retirement): the target save happens after `exited`, so the
+    // marker matches and the operation still owes its launch, brief,
+    // notice, session capture and cleanup. Every bare route fences
+    // it by name, dry runs included, and the archived lane comes
+    // back running so the one rerun that owns it can load it.
+    let (fixture, token, journal, mut options) = owed_exited_replace();
+    let standing = fs::read(&journal).unwrap();
+    let before = registry_files(&fixture);
+
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["journal-1"]),
+        "the dry plan didn't name the journal's set: {plan}"
+    );
+    assert_eq!(registry_files(&fixture), before, "a dry plan moved a file");
+
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("journal-1"), "{error}");
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("journal-1"), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+    assert_eq!(
+        registry_files(&fixture),
+        before,
+        "a bare refusal minted, cleared or retired something"
+    );
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+    assert!(retired_files(&fixture).is_empty());
+
+    // Archived, the dry answer still names the ids and changes
+    // nothing; the real one renames the record back as running and
+    // then refuses, rather than launching past the journal or
+    // leaving the lane where no rerun can load it.
+    let archive = archive_lane_raw(&fixture, &token);
+    let archived = registry_files(&fixture);
+    archived_dry_fence(
+        &fixture,
+        "mu-worker",
+        &[
+            "has an interrupted replace in its exited phase",
+            "except journal-1",
+            "nothing was changed",
+        ],
+    );
+    assert_eq!(
+        registry_files(&fixture),
+        archived,
+        "an archived dry run moved a file"
+    );
+
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("journal-1"), "{error}");
+    assert!(
+        error.contains("restored first and marked running"),
+        "{error}"
+    );
+    assert!(!archive.exists(), "the record stayed archived");
+    let record = fixture.manager().read_record("mu-worker").unwrap();
+    assert_eq!(record.lifecycle, "running");
+    assert_eq!(record.token, token);
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+
+    // The rerun is the remedy, in two runs that each have to answer
+    // for themselves. The uninspected one revives the lane and
+    // carries the brief, but the drain may have crossed the
+    // submission boundary, so it still owes that brief: the
+    // handoff journal stands under the published token and nothing
+    // the run named is spent yet. Checking only the second report
+    // would let a first run that closed the operation, or spent
+    // the set behind an owed brief, pass unnoticed.
+    let runs = fixture.client.runs.lock().unwrap().len();
+    let first = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(first["action"], "replaced", "{first}");
+    assert_eq!(first["rerun"], "interrupted", "{first}");
+    assert!(
+        first["notes"].to_string().contains("brief-1")
+            && first["notes"].to_string().contains("still owed"),
+        "the uninspected run closed an owed brief: {first}"
+    );
+    assert_eq!(first["replace"]["brief_delivered"], false, "{first}");
+    assert!(
+        first["queued_carried"].to_string().contains("brief-1")
+            && first["queued_drain"]["quarantined"]
+                .to_string()
+                .contains("brief-1"),
+        "the first run didn't carry the brief it owes: {first}"
+    );
+    assert_eq!(
+        first["orphan_custody_unrestored"],
+        json!(["journal-1"]),
+        "{first}"
+    );
+    let published = fixture.manager().read_record("mu-worker").unwrap().token;
+    assert_ne!(published, token, "{first}");
+    let handoff = fixture
+        .root
+        .join(format!("registry/.restarts/{published}.json"));
+    assert!(
+        handoff.is_file() && !journal.exists(),
+        "the first run didn't leave exactly its handoff copy: {first}"
+    );
+    assert_eq!(
+        fixture
+            .manager()
+            .standing_unrestored_custody_checked("mu-worker"),
+        (vec!["journal-1".to_owned()], Vec::new()),
+        "an unfinished run spent the set it named"
+    );
+    let first_runs = fixture.client.runs.lock().unwrap().len();
+    assert!(
+        fixture.client.runs.lock().unwrap()[runs..first_runs]
+            .iter()
+            .all(|text| !text.contains("Fix the parser")),
+        "the quarantined brief was typed after all: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+
+    // The inspected rerun does only the handoff work on the
+    // generation already published. It revives and renames nothing
+    // again, types no second copy of the brief, and this is the
+    // run that spends the set.
+    options.brief_inspected = true;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["rerun"], "handoff", "{result}");
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        result["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nothing was revived, exited or recycled again"),
+        "{result}"
+    );
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        published,
+        "the handoff rerun published another generation: {result}"
+    );
+    assert!(
+        fixture.client.runs.lock().unwrap()[first_runs..]
+            .iter()
+            .all(|text| !text.contains("Fix the parser")),
+        "the inspected rerun typed the brief again: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    assert!(!handoff.exists(), "the finished handoff kept its journal");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["journal-1"]),
+        "{result}"
+    );
+    assert_eq!(
+        result["warnings"]
+            .to_string()
+            .matches("except journal-1")
+            .count(),
+        1,
+        "{result}"
+    );
+    assert!(!journal.exists(), "a finished replace left its journal");
+    // The brief itself stands in the live queue where the first
+    // run's carry put it, under its own id.
+    assert!(
+        fixture
+            .manager()
+            .queue("mu-worker")
+            .unwrap()
+            .join("failed/brief-1.json")
+            .is_file(),
+        "the brief vanished between the two runs: {result}"
+    );
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert!(
+        standing.is_empty() && damage.is_empty(),
+        "the set outlived its spend: {standing:?} {damage:?} {result} {:?}",
+        registry_files(&fixture).keys().collect::<Vec<_>>()
+    );
+    assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+}
+
+#[test]
+fn an_archived_owed_switch_comes_back_running_without_rejudging_its_edge() {
+    // The rename back is deliberately narrow (#3437 loser
+    // retirement): only the lifecycle moves. A stale edge, a finished
+    // stamp and a departure marker all stand exactly as they were,
+    // because the switch or replace that owns the lane judges them
+    // on its own terms, and a departure this revive cleared would
+    // leave that claim nothing to refuse.
+    use crate::subagents::coordination::{read_departures, write_departure};
+    let (fixture, token, journal, _options) = owed_exited_replace();
+    let template = coordination_record(&fixture, "mu-worker");
+    put_coordination_record(&fixture, &template, "lead");
+    // Stale: the edge names a generation of lead that isn't live.
+    let stale = coordination_edge(&fixture, "lead", "lead-older-generation");
+    edit_coordination_record(&fixture, "mu-worker", |d| {
+        d["managed_by"] = stale;
+        d["finished"] = json!({
+            "schema": "agentctl-finished/v1", "kind": "done",
+            "since": 1.0, "verdict": "DONE: earlier work"});
+    });
+    write_departure(&fixture.root.join("registry"), "mu-worker", &token).unwrap();
+    let standing = fs::read(&journal).unwrap();
+    let archive = archive_lane_raw(&fixture, &token);
+    let stored: Value =
+        serde_json::from_slice(&fs::read(archive.join("agent.json")).unwrap()).unwrap();
+
+    let archived = registry_files(&fixture);
+    archived_dry_fence(
+        &fixture,
+        "mu-worker",
+        &[
+            "has an interrupted replace in its exited phase",
+            "except journal-1",
+            "nothing was changed",
+        ],
+    );
+    assert_eq!(
+        registry_files(&fixture),
+        archived,
+        "the dry run moved a file"
+    );
+
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("journal-1"), "{error}");
+    assert!(
+        error.contains("restored first and marked running"),
+        "{error}"
+    );
+    assert!(!archive.exists());
+    let mut expected = stored.clone();
+    expected["lifecycle"] = json!("running");
+    assert_eq!(
+        coordination_record(&fixture, "mu-worker"),
+        expected,
+        "more than the lifecycle moved"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+    assert_eq!(
+        read_departures(&fixture.root.join("registry"))
+            .markers
+            .len(),
+        1,
+        "the rename back cleared the departure"
+    );
+}
+
+/// A former-token switch document no marker names, for a test that
+/// needs the document itself: a checkpoint planting it while a
+/// route runs, say, when the record it came from isn't there to
+/// read. [`loser_journal`] plants the same shape from the lane.
+pub(super) fn former_switch_doc(name: &str, token: &str, ids: &[&str]) -> Value {
+    json!({
+        "schema": "agentctl-restart/v1", "name": name,
+        "token": token, "session": "superseded-session", "phase": "exited",
+        "discarded_queued_input": [], "stopped_background_items": [],
+        "harness_switch": {"from": "muse", "from_session": "old-session",
+            "harness": "codex", "profile": "codex-fast",
+            "session": "superseded-session"},
+        "replace": {"brief": "the superseded brief", "digest": "0".repeat(64)},
+        "old_record": {"name": name, "token": token},
+        "orphan_custody_unrestored": ids,
+    })
+}
+
+pub(super) fn plant_switch_doc(path: &Path, doc: &Value) {
+    agent::create_private_directory(
+        path.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
+    agent::atomic_json(path, doc).unwrap();
+}
+
+/// A fenced route moved nothing it was refusing past: the journal
+/// stands byte for byte, no quarantine exists, and every carry the
+/// lane names is exactly as it was, absent ones included. Naming a
+/// set in a refusal isn't adopting it (#3437 loser retirement).
+fn assert_fenced_without_adoption(
+    label: &str,
+    fixture: &Fixture,
+    journal: &Path,
+    journal_bytes: &[u8],
+    carries: &[(PathBuf, Option<Vec<u8>>)],
+) {
+    assert_eq!(
+        fs::read(journal).unwrap(),
+        journal_bytes,
+        "{label}: the fenced route rewrote the journal"
+    );
+    assert!(
+        retired_files(fixture).is_empty(),
+        "{label}: a journal that isn't a proved loser was quarantined"
+    );
+    for (carry, before) in carries {
+        assert_eq!(
+            fs::read(carry).ok(),
+            *before,
+            "{label}: the fenced route adopted prompts into {}",
+            carry.display()
+        );
+    }
+}
+
+fn carry_snapshot(paths: &[&Path]) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    paths
+        .iter()
+        .map(|path| (path.to_path_buf(), fs::read(path).ok()))
+        .collect()
+}
+
+#[test]
+fn each_loser_disqualifier_fences_a_real_route_without_adoption() {
+    // One disqualifier each, through a real route (#3437 loser
+    // retirement). The judgement table in revive.rs can only say a
+    // shape isn't a loser, and the old route copies stacked the
+    // current token on top of a matching marker, so removing the
+    // check a test named wouldn't have made it fail. Every row here
+    // starts from the copy `a_former_token_replace_copy_retires_to_
+    // custody_and_ordinary_work_resumes` already proves qualifies —
+    // a former filename and starting token, no marker, no custody,
+    // no live target — and changes exactly one thing, in a fresh
+    // fixture, before a real restart or revive meets it.
+    for shape in [
+        "current-filename",
+        "marker-matched",
+        "custody-beside",
+        "unbound-token",
+        "live-new-name",
+        "bytes-change",
+    ] {
+        let (fixture, token, carry) = dead_carry_lane();
+        if shape == "live-new-name" {
+            dead_custody_lane(&fixture, "mu-target");
+        }
+        let planted = loser_journal(&fixture, "older-generation", &["journal-1"]);
+        let journal = if shape == "current-filename" {
+            // The document still starts from the former generation,
+            // so the current filename is the only thing holding it.
+            let current = fixture
+                .root
+                .join(format!("registry/.restarts/{token}.json"));
+            fs::rename(&planted, &current).unwrap();
+            current
+        } else {
+            planted
+        };
+        let changed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        match shape {
+            "marker-matched" => {
+                let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+                let mut record = fixture.manager().read_record("mu-worker").unwrap();
+                record
+                    .extra
+                    .insert("harness_switch".to_owned(), doc["harness_switch"].clone());
+                rewrite_record_raw(&fixture, &record);
+            }
+            "custody-beside" => {
+                let custody = standing_custody_path(&fixture, "older-generation");
+                agent::create_private_directory(
+                    custody.parent().unwrap(),
+                    "test custody",
+                    false,
+                    false,
+                )
+                .unwrap();
+                agent::atomic_json(&custody, &json!({"prompts": []})).unwrap();
+            }
+            "unbound-token" | "live-new-name" => {
+                let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+                if shape == "unbound-token" {
+                    doc["token"] = json!("unbound-generation");
+                } else {
+                    doc["replace"]["new_name"] = json!("mu-target");
+                }
+                agent::atomic_json(&journal, &doc).unwrap();
+            }
+            "bytes-change" => {
+                // `loser-judged` runs after the judgement and before
+                // the carry, so a journal that changes there adopts
+                // nothing at all.
+                let mutated = journal.clone();
+                let seen = changed.clone();
+                super::super::revive::act_once("loser-judged", move || {
+                    let mut doc: Value =
+                        serde_json::from_slice(&fs::read(&mutated).unwrap()).unwrap();
+                    doc["orphan_custody_unrestored"] = json!(["journal-1", "late-1"]);
+                    agent::atomic_json(&mutated, &doc).unwrap();
+                    *seen.lock().unwrap() = Some(fs::read(&mutated).unwrap());
+                });
+            }
+            _ => {}
+        }
+        let standing = fs::read(&journal).unwrap();
+        let carries = carry_snapshot(&[&carry]);
+        let error = fixture
+            .manager()
+            .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        let needle = if shape == "bytes-change" {
+            "changed after it was judged"
+        } else {
+            "interrupted replace"
+        };
+        assert!(error.contains(needle), "{shape}: {error}");
+        assert!(
+            error.contains("journal-1"),
+            "{shape}: the fence didn't name the journal's set: {error}"
+        );
+        let expected = changed.lock().unwrap().take().unwrap_or(standing);
+        assert_fenced_without_adoption(shape, &fixture, &journal, &expected, &carries);
+        assert_eq!(
+            fixture.manager().read_record("mu-worker").unwrap().token,
+            token,
+            "{shape}: a fenced restart minted a generation"
+        );
+    }
+
+    // A pending revive owns two current generations. Each journal
+    // below starts from the former generation the stopped record
+    // names, so only its filename is current in it, and a real
+    // revive has to fence both without adopting either.
+    for generation in ["old", "new"] {
+        let (fixture, token, revive_journal, carry, candidate) =
+            dead_candidate_custody_with_former(Some("older-generation"));
+        let stem = if generation == "old" {
+            token.clone()
+        } else {
+            journal_new_token(&revive_journal)
+        };
+        let journal = fixture.root.join(format!("registry/.restarts/{stem}.json"));
+        plant_switch_doc(
+            &journal,
+            &former_switch_doc("mu-worker", "older-generation", &["journal-1"]),
+        );
+        let (standing, carries) = (
+            fs::read(&journal).unwrap(),
+            carry_snapshot(&[&carry, &candidate]),
+        );
+        let error = fixture
+            .manager()
+            .revive("mu-worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("interrupted replace"),
+            "{generation}: {error}"
+        );
+        assert_fenced_without_adoption(generation, &fixture, &journal, &standing, &carries);
+        assert!(
+            revive_journal.is_file(),
+            "{generation}: the fence took the pending journal"
+        );
+    }
+
+    // Named only: a live third record's own journal, which the
+    // pending scope names and may never adopt, since the finish
+    // refuses that generation on its own terms.
+    let (fixture, _token, revive_journal, carry, candidate, third) = third_token_candidate();
+    let journal = fixture
+        .root
+        .join("registry/.restarts/third-generation.json");
+    plant_switch_doc(
+        &journal,
+        &former_switch_doc("mu-worker", "third-generation", &["journal-1"]),
+    );
+    let (standing, carries) = (
+        fs::read(&journal).unwrap(),
+        carry_snapshot(&[&carry, &candidate, &third]),
+    );
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted replace"), "named-only: {error}");
+    assert_fenced_without_adoption("named-only", &fixture, &journal, &standing, &carries);
+    assert!(revive_journal.is_file());
+}
+
+#[test]
+fn a_third_record_inside_the_stopped_lineage_keeps_its_journal() {
+    // The third record the named halves can't see (#3437 loser
+    // retirement). A pending scope adopts the stopped artifact's
+    // whole lineage first, so a live record whose token is one of
+    // its former tokens adds nothing to either named half, and its
+    // own current-generation journal read as a loser: the route
+    // retired the live lane's journal ahead of the finish that
+    // should have refused the third generation. The live token
+    // reaches the proof explicitly now, and the journal stays
+    // where it is.
+    let (fixture, token, revive_journal, carry, candidate) =
+        dead_candidate_custody_with_former(Some("older-generation"));
+    let mut record = fixture.manager().read_record("mu-worker").unwrap();
+    record.token = "older-generation".to_owned();
+    record.extra.remove("harness_switch");
+    rewrite_record_raw(&fixture, &record);
+    let journal = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    plant_switch_doc(
+        &journal,
+        &former_switch_doc("mu-worker", "older-generation", &["journal-1"]),
+    );
+    let (standing, carries) = (
+        fs::read(&journal).unwrap(),
+        carry_snapshot(&[&carry, &candidate]),
+    );
+    let revive_bytes = fs::read(&revive_journal).unwrap();
+
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan.get("retired_switch_journals").is_none(),
+        "the plan retired the live lane's journal: {plan}"
+    );
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted replace"), "{error}");
+    assert!(error.contains("journal-1"), "{error}");
+    assert_fenced_without_adoption("third-in-lineage", &fixture, &journal, &standing, &carries);
+    assert_eq!(fs::read(&revive_journal).unwrap(), revive_bytes);
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        "older-generation"
+    );
+    let _ = token;
+}
+
+#[test]
+fn a_same_session_journal_with_different_terms_is_never_exempted_or_deleted() {
+    // A shared session string doesn't prove a handoff (#3437 loser
+    // retirement). The exemption and the cleanup both used to trust
+    // one, so a second same-name journal carrying this operation's
+    // session and different terms rode past every fence and then
+    // got unlinked, brief and all, with nothing reporting it. The
+    // proof asks for the document a handoff actually leaves now,
+    // and these two legs meet it where each half runs.
+    //
+    // At the claim: the handoff stands under the published token,
+    // and a journal under the starting token carries its session
+    // with another profile and another set of prompts. That's a
+    // second journal, so the rerun fences it whole.
+    let (fixture, before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    let restarts = fixture.root.join("registry/.restarts");
+    let journal = restarts.join(format!("{}.json", after.token));
+    let stranger = restarts.join(format!("{}.json", before.token));
+    fixture.manager().pause("worker", false).unwrap();
+    plant_handoff_original(&journal, &stranger);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&stranger).unwrap()).unwrap();
+    assert_eq!(doc["token"], before.token, "{doc}");
+    doc["harness_switch"]["profile"] = json!("another-profile");
+    doc["orphan_custody_unrestored"] = json!(["stranger-1"]);
+    agent::atomic_json(&stranger, &doc).unwrap();
+    let (standing, handoff_bytes) = (fs::read(&stranger).unwrap(), fs::read(&journal).unwrap());
+    let carry = unrestored_carry(&fixture, &after.token);
+    let carries = carry_snapshot(&[&carry]);
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &after.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert_fenced_without_adoption("claim", &fixture, &stranger, &standing, &carries);
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        handoff_bytes,
+        "the fence took the handoff it was protecting"
+    );
+    assert!(
+        fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "a refused rerun stripped the marker"
+    );
+
+    // During the tail: the same journal lands just before the
+    // cleanup, whose closing fence reads the whole directory under
+    // its lock with exactly the judged set exempted. Nothing goes
+    // and the marker stands, since removing the carried journal
+    // and stripping the marker would strand the stranger with no
+    // route naming it, and the note doesn't promise a rerun that
+    // circles.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let restarts = fixture.root.join("registry/.restarts");
+    let stranger = restarts.join(format!("{token}.json"));
+    let planted = restarts.clone();
+    let target = stranger.clone();
+    super::super::revive::act_once("fresh-before-cleanup", move || {
+        let standing: Vec<PathBuf> = fs::read_dir(&planted)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(standing.len(), 1, "{standing:?}");
+        plant_handoff_original(&standing[0], &target);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        doc["harness_switch"]["profile"] = json!("another-profile");
+        doc["orphan_custody_unrestored"] = json!(["stranger-1"]);
+        agent::atomic_json(&target, &doc).unwrap();
+    });
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap();
+    let notes = result["notes"].to_string();
+    assert!(
+        notes.contains("journal cleanup owed")
+            && notes.contains("won't finish the cleanup")
+            && notes.contains("an operator has to inspect it"),
+        "{result}"
+    );
+    let record = fixture.manager().load("mu-worker").unwrap();
+    assert!(record.extra.contains_key("harness_switch"), "{result}");
+    assert!(
+        restarts.join(format!("{}.json", record.token)).is_file(),
+        "the cleanup took the journal this run carried past the fence: {result}"
+    );
+    let doc: Value = serde_json::from_slice(
+        &fs::read(&stranger).expect("the cleanup deleted a journal that wasn't its own"),
+    )
+    .unwrap();
+    assert_eq!(doc["harness_switch"]["profile"], "another-profile", "{doc}");
+    assert_eq!(
+        doc["orphan_custody_unrestored"],
+        json!(["stranger-1"]),
+        "{doc}"
+    );
+    assert!(retired_files(&fixture).is_empty(), "{result}");
+}
+
+#[test]
+fn a_loser_the_claim_retires_is_named_at_the_top_level_and_spent() {
+    // The claim's own retirement (#3437 loser retirement). A loser
+    // landing between the entry cluster and the claim writes its
+    // prompts into the carry, and a handoff rerun runs no revive
+    // that would rediscover them, so the result missed those ids
+    // at the top level and consumption left them for whoever ran
+    // next to report all over again. `fresh-before-published-
+    // judgement` is the window itself: the entry has judged the
+    // lane, the claim hasn't taken its locks yet.
+    let (fixture, before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    let restarts = fixture.root.join("registry/.restarts");
+    let journal = restarts.join(format!("{}.json", after.token));
+    assert!(journal.is_file());
+    assert!(
+        after
+            .former_tokens()
+            .iter()
+            .any(|held| held == &before.token),
+        "the lineage doesn't name the starting generation: {after:?}"
+    );
+    fixture.manager().pause("worker", false).unwrap();
+    let loser = restarts.join(format!("{}.json", before.token));
+    let planted = loser.clone();
+    let starting = before.token.clone();
+    super::super::revive::act_once("fresh-before-published-judgement", move || {
+        plant_switch_doc(
+            &planted,
+            &former_switch_doc("worker", &starting, &["loser-1"]),
+        );
+    });
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &after.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        result["action"], "harness-switch-handoff-retried",
+        "{result}"
+    );
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["loser-1"]),
+        "the claim's loser never reached the top level: {result}"
+    );
+    assert_eq!(
+        result["warnings"]
+            .to_string()
+            .matches("except loser-1")
+            .count(),
+        1,
+        "{result}"
+    );
+    let retired = result["retired_switch_journals"].as_array().unwrap();
+    assert_eq!(retired.len(), 1, "{result}");
+    assert_eq!(retired[0]["unrestored"], json!(["loser-1"]), "{result}");
+    assert_eq!(
+        retired[0]["journal_sha256"].as_str().unwrap().len(),
+        64,
+        "{result}"
+    );
+    assert!(!loser.exists() && !journal.exists(), "{result}");
+    assert_eq!(retired_files(&fixture).len(), 1);
+    // Spent, not merely named: the carry is gone and the next
+    // reading of the lane has nothing left to report.
+    assert!(
+        !unrestored_carry(&fixture, &after.token).exists(),
+        "{result}"
+    );
+    assert_eq!(
+        fixture
+            .manager()
+            .standing_unrestored_custody_checked("worker"),
+        (Vec::new(), Vec::new()),
+        "the next operation would report the loser's set again"
+    );
+}
+
+#[test]
+fn a_slotted_handoff_rerun_transfers_the_slot_and_queues_its_notice() {
+    // The owed switch with a slot behind it (#3437 loser
+    // retirement). The replace the fences test uses has no slot, so
+    // it couldn't show the rebind or the notice the fence exists to
+    // protect; a paused slotted switch owes both, and the fake's
+    // call log is what proves the rerun ran the transfer rather
+    // than merely reporting no notes.
+    let (fixture, _before, result, after) = switch_to_capture_in("codex", "reported", true, true);
+    assert!(
+        result["notes"]
+            .to_string()
+            .contains("handoff notice not queued"),
+        "{result}"
+    );
+    assert_eq!(after.slot.as_deref(), Some("existing_slot"));
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", after.token));
+    assert!(journal.is_file(), "{result}");
+    let transfers = |fixture: &Fixture| {
+        fs::read_to_string(fixture.root.join("wrkslots-calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("transfer-owner"))
+            .count()
+    };
+    let before_transfers = transfers(&fixture);
+    let runs = fixture.client.runs.lock().unwrap().len();
+    // A bare route still fences the owed work whole.
+    let error = fixture
+        .manager()
+        .restart("worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("owed harness-switch handoff"), "{error}");
+    assert!(journal.is_file());
+    assert_eq!(
+        transfers(&fixture),
+        before_transfers,
+        "a fence rebound the slot"
+    );
+
+    fixture.manager().pause("worker", false).unwrap();
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(fixture.root.join("bin/wrkslots"));
+    let result = manager
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &after.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        result["action"], "harness-switch-handoff-retried",
+        "{result}"
+    );
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        transfers(&fixture) > before_transfers,
+        "the rerun never transferred the slot: {result} {}",
+        fs::read_to_string(fixture.root.join("wrkslots-calls")).unwrap_or_default()
+    );
+    assert!(
+        fixture.client.runs.lock().unwrap()[runs..]
+            .iter()
+            .any(|text| text.contains("[agentctl harness switch]")),
+        "the handoff notice never went out: {result} {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    assert!(!journal.exists(), "{result}");
+    let done = fixture.manager().load("worker").unwrap();
+    assert_eq!(done.token, after.token, "the rerun revived the lane again");
+    assert_eq!(done.slot.as_deref(), Some("existing_slot"));
+    assert!(!done.extra.contains_key("harness_switch"), "{result}");
+}
+
+/// A stale carried edge, a finished stamp and a departure marker
+/// for a former token: everything an ordinary archived revive
+/// rejudges or clears, so a rename back that touched any of it
+/// can't pass as narrow.
+fn stale_edge_and_departure(fixture: &Fixture, name: &str, former: &str) {
+    let template = coordination_record(fixture, name);
+    put_coordination_record(fixture, &template, "lead");
+    let stale = coordination_edge(fixture, "lead", "lead-older-generation");
+    edit_coordination_record(fixture, name, |d| {
+        d["managed_by"] = stale;
+        d["finished"] = json!({
+            "schema": "agentctl-finished/v1", "kind": "done",
+            "since": 1.0, "verdict": "DONE: earlier work"});
+    });
+    crate::subagents::coordination::write_departure(&fixture.root.join("registry"), name, former)
+        .unwrap();
+}
+
+#[test]
+fn archived_custody_alone_renames_back_without_rejudging_anything() {
+    // Custody alone never reaches the stranger fence, since that
+    // fence exempts the custody directory itself (#3437 loser
+    // retirement). The real archived branch therefore fell into the
+    // ordinary path, rejudged the carried edge and cleared the
+    // departure markers, and only then returned custody's refusal —
+    // the exact sequence the narrow rename back forbids, and the
+    // rerun lost the marker it would have judged. The dry run
+    // already blocked on custody's fence; both ask it now.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    stale_edge_and_departure(&fixture, "mu-worker", "older-generation");
+    let custody_bytes = fs::read(&custody).unwrap();
+    let archive = archive_lane_raw(&fixture, &token);
+    let stored: Value =
+        serde_json::from_slice(&fs::read(archive.join("agent.json")).unwrap()).unwrap();
+    let archived = registry_files(&fixture);
+
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("replace queue custody standing"),
+        "{plan}"
+    );
+    assert_eq!(
+        registry_files(&fixture),
+        archived,
+        "the dry run moved a file"
+    );
+
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("replace queue custody standing"), "{error}");
+    assert!(
+        error.contains("restored first and marked running"),
+        "{error}"
+    );
+    assert!(!archive.exists(), "{error}");
+    let mut expected = stored.clone();
+    expected["lifecycle"] = json!("running");
+    assert_eq!(
+        coordination_record(&fixture, "mu-worker"),
+        expected,
+        "more than the lifecycle moved, so the edge was rejudged after all"
+    );
+    assert_eq!(
+        crate::subagents::coordination::read_departures(&fixture.root.join("registry"))
+            .markers
+            .len(),
+        1,
+        "the rename back cleared the departure"
+    );
+    assert_eq!(fs::read(&custody).unwrap(), custody_bytes);
+    assert!(!journal.exists());
+
+    // And the remedy finishes from there, which is the whole point
+    // of renaming the lane back: the replace settles the set under
+    // its own policy and the inspected rerun closes the brief.
+    let mut options = replace_options("Other work entirely");
+    options.pending = ReplacePending::Cancel;
+    let first = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(first["action"], "replaced", "{first}");
+    assert_eq!(
+        first["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{first}"
+    );
+    assert!(!custody.exists(), "{first}");
+    options.brief_inspected = true;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    // The carry-only set was the first result's to name and spend,
+    // so the handoff rerun doesn't report it a second time.
+    assert!(
+        result.get("orphan_custody_unrestored").is_none(),
+        "{result}"
+    );
+    assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+    assert_eq!(
+        fixture
+            .manager()
+            .standing_unrestored_custody_checked("mu-worker"),
+        (Vec::new(), Vec::new())
+    );
+}
+
+#[test]
+fn an_archived_renamed_lane_whose_journal_reserves_nobody_comes_back_running() {
+    // The other shape custody's fence refuses without the stranger
+    // fence ever seeing it (#3437 loser retirement): an owed copy
+    // whose document names somebody else, which is what an older
+    // build's rename leaves behind. Its pin doesn't contain this
+    // name, so rename-back classification never ran and the
+    // ordinary path rejudged the edge and cleared the departures
+    // before refusing. The switch that owns the lane judges both.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    super::super::revive::kill_once("fresh-marker-saved");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+    }))
+    .is_err());
+    let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    // Phase says how far a dead switch got (#3437 review), as it
+    // does for a live one.
+    assert_eq!(doc["phase"], "exited", "{doc}");
+    doc["orphan_custody_unrestored"] = json!(["journal-1"]);
+    agent::atomic_json(&journal, &doc).unwrap();
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    stale_edge_and_departure(&fixture, "mu-worker", "older-generation");
+    rename_lane_raw(&fixture, "mu-worker", "mu-parser");
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(
+        doc["name"], "mu-worker",
+        "the journal reserves the new name after all"
+    );
+    let standing = fs::read(&journal).unwrap();
+    let archive = archive_named_lane_raw(&fixture, "mu-parser", &token);
+    let stored: Value =
+        serde_json::from_slice(&fs::read(archive.join("agent.json")).unwrap()).unwrap();
+    let archived = registry_files(&fixture);
+
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-parser", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted harness switch"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["journal-1"]),
+        "{plan}"
+    );
+    assert_eq!(
+        registry_files(&fixture),
+        archived,
+        "the dry run moved a file"
+    );
+
+    let error = fixture
+        .manager()
+        .revive_archived("mu-parser", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert!(
+        error.contains("restored first and marked running"),
+        "{error}"
+    );
+    assert!(error.contains("journal-1"), "{error}");
+    assert!(!archive.exists(), "{error}");
+    let mut expected = stored.clone();
+    expected["lifecycle"] = json!("running");
+    assert_eq!(
+        coordination_record(&fixture, "mu-parser"),
+        expected,
+        "more than the lifecycle moved, so the edge was rejudged after all"
+    );
+    assert_eq!(
+        crate::subagents::coordination::read_departures(&fixture.root.join("registry"))
+            .markers
+            .len(),
+        1,
+        "the rename back cleared the departure"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+
+    // The switch rerun is the remedy, and it finds its journal by
+    // the token naming the file rather than the name inside it.
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "mu-parser",
+            "codex-fast",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap_or_else(|error| panic!("the named switch rerun didn't finish: {error}"));
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["journal-1"]),
+        "{result}"
+    );
+    assert!(!journal.exists(), "{result}");
+    assert_ne!(fixture.manager().load("mu-parser").unwrap().token, token);
+    assert_eq!(
+        fixture
+            .manager()
+            .standing_unrestored_custody_checked("mu-parser"),
+        (Vec::new(), Vec::new())
+    );
+}
+
+#[test]
+fn an_archived_error_names_both_losers_when_a_second_lands_at_the_rename() {
+    // Two losers, one error (#3437 loser retirement). The fold used
+    // to hand the error only the earlier route's list, and naming a
+    // retirement replaces the whole segment, so a second loser
+    // landing between the archived rename and the revive took the
+    // first one's mutation out of the only report the operator
+    // gets. The rename checkpoint is that window exactly.
+    let (fixture, token, carry) = dead_carry_lane();
+    add_former_token(&fixture, "mu-worker", "second-generation");
+    let first = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let archive = archive_lane_raw(&fixture, &token);
+    let second = fixture
+        .root
+        .join("registry/.restarts/second-generation.json");
+    let planted = second.clone();
+    super::super::revive::act_once("archive-restored", move || {
+        plant_switch_doc(
+            &planted,
+            &former_switch_doc("mu-worker", "second-generation", &["journal-2"]),
+        );
+    });
+    // The revive behind the rename dies after it archives the old
+    // generation, which is an ordinary failure rather than damage
+    // either retirement should hide behind.
+    super::super::revive::fail_once("archived");
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("superseded switch journal retirement:"),
+        "{error}"
+    );
+    assert!(
+        error.contains("(journal-1)") && error.contains("(journal-2)"),
+        "the error named only one retirement: {error}"
+    );
+    assert!(
+        error.contains("except old-1, journal-1, journal-2"),
+        "{error}"
+    );
+    assert!(!first.exists() && !second.exists(), "{error}");
+    assert_eq!(retired_files(&fixture).len(), 2, "{error}");
+    assert_eq!(
+        custody_carry_ids(&carry),
+        json!(["old-1", "journal-1", "journal-2"]),
+        "the carry doesn't hold both losers' prompts"
+    );
+    let _ = archive;
+}
+
+#[test]
+fn revive_all_leaves_a_skipped_alive_lanes_loser_where_it_stood() {
+    // A batch retires losers only beside a standing debt (#3437
+    // loser retirement). It used to pre-retire every snapshotted
+    // lane without a journal, alive and non-running included, and
+    // discard the prelude's error besides, so a lane no fence was
+    // ever going to run for lost a file to a run that skipped it.
+    // Dry and real skips agree now.
+    let fixture = finished_muse("mu-worker");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let standing = fs::read(&journal).unwrap();
+    let carry = unrestored_carry(&fixture, &token);
+    let carries = carry_snapshot(&[&carry]);
+    for dry_run in [true, false] {
+        let report = fixture.manager().revive_all(dry_run, TIMEOUT).unwrap();
+        let row = custody_row(&report, "mu-worker");
+        assert_eq!(row["action"], "skip", "dry={dry_run}: {row}");
+        assert_eq!(
+            row["reason"], "recorded harness process is alive",
+            "dry={dry_run}: {row}"
+        );
+        assert!(
+            row.get("retired_switch_journals").is_none(),
+            "dry={dry_run}: a skip reported a retirement: {row}"
+        );
+        assert_fenced_without_adoption("revive-all-skip", &fixture, &journal, &standing, &carries);
+        assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+    }
+}
+
+#[test]
+fn a_third_tokens_switch_journal_is_named_but_never_adopted() {
+    // Adoption used to take every journal a name scan returned
+    // (#3437 review), and it ran before the finish refused an
+    // active record naming neither generation. A live third lane's
+    // switch journal therefore came away cleared, with its prompts
+    // filed under a dead generation's token where nothing would
+    // ask about them again. Its ids still answer in the plan and under the locks,
+    // since a blocked row is the whole report a driver saves; the
+    // file keeps them.
+    let (fixture, _token, revive_journal, carry, candidate, third) = third_token_candidate();
+    let switch = fixture
+        .root
+        .join("registry/.restarts/third-generation.json");
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    let standing_bytes = fs::read(&switch).unwrap();
+
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted harness switch"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "old-9", "third-1", "journal-1"]),
+        "the plan dropped the live lane's switch set: {plan}"
+    );
+    assert_no_custody_damage(&plan);
+
+    // The locked judgement, where adoption actually runs. An
+    // abandonment can't happen beside a third token, so this error
+    // carries exactly that judgement and the finish never covers
+    // for it.
+    let error = fixture
+        .manager()
+        .revive_with("mu-worker", false, None, TIMEOUT, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("names neither of"), "{error}");
+    assert!(
+        error.contains("except old-1, old-9, third-1, journal-1"),
+        "the locked judgement dropped the named set: {error}"
+    );
+    assert_eq!(
+        fs::read(&switch).unwrap(),
+        standing_bytes,
+        "adoption cleared the live lane's journal"
+    );
+    assert_eq!(
+        custody_carry_ids(&carry),
+        json!(["old-1"]),
+        "the live lane's prompts were filed under the dead generation"
+    );
+    assert_eq!(custody_carry_ids(&third), json!(["third-1"]));
+    assert!(revive_journal.is_file() && candidate.is_file());
+}
+
+#[test]
+fn damage_under_a_former_token_is_this_lanes_to_answer_for() {
+    // A tolerant scan skipped a torn or piped journal under a
+    // former token in silence (#3437 review), so "every standing
+    // switch journal" really meant every readable one under this
+    // name. Nobody can prove that file wasn't a switch, which makes
+    // it damage this lane owns: best-effort readings warn beside the
+    // sound half, and a judgement refuses it by name. Damage no
+    // lineage names stays unattributed, even when a marker makes
+    // discovery list the directory it stands in.
+    let (fixture, _token, carry) = dead_carry_lane();
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    let former = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    fs::write(&former, "{ not json\n").unwrap();
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(standing, ["old-1"]);
+    assert!(
+        damage
+            .iter()
+            .any(|sentence| sentence.contains("only it holds couldn't be checked")),
+        "a torn former journal read as no journal: {damage:?}"
+    );
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("can't be used (it isn't JSON"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("can't be used (it isn't JSON"), "{error}");
+    assert!(
+        error.contains("except old-1") && error.contains("may stand unnamed"),
+        "{error}"
+    );
+    // The refusal says how a person clears the file (#3437 review):
+    // the real directory and the hash rule that picks the masked
+    // filename out of it, with the token itself nowhere in it, since
+    // these sentences land in reports and receipts. The plan's
+    // reason and the best-effort damage carry the same remedy.
+    let directory = fixture.root.join("registry/.restarts");
+    for sentence in [
+        error.as_str(),
+        plan["reason"].as_str().unwrap_or_default(),
+        damage[0].as_str(),
+    ] {
+        assert!(
+            sentence.contains(&directory.display().to_string())
+                && sentence.contains(&crate::subagents::token_marker("older-generation"))
+                && sentence.contains("sha256sum")
+                && sentence.contains("move it aside")
+                && sentence.contains("rerun"),
+            "a torn journal refusal named no way through: {sentence}"
+        );
+        assert!(
+            !sentence.contains("older-generation"),
+            "the remedy quoted the raw token: {sentence}"
+        );
+    }
+    assert!(
+        former.is_file() && carry.is_file(),
+        "a refusal spent a copy"
+    );
+
+    // A pipe under the former token, with an unrelated one beside
+    // it. The marker stands first, so the silent reading below is
+    // discovery skipping a pipe it really listed.
+    let (fixture, token, carry) = dead_carry_lane();
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    let own = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &own, &["journal-1"]);
+    let unrelated = fixture.root.join("registry/.restarts/unrelated.json");
+    crate::restore::pipe_at(&unrelated);
+    let (fixture, standing, damage) = crate::restore::without_hanging(
+        "standing reading past an unrelated pipe",
+        std::slice::from_ref(&unrelated),
+        move || {
+            let (standing, damage) = fixture
+                .manager()
+                .standing_unrestored_custody_checked("mu-worker");
+            (fixture, standing, damage)
+        },
+    );
+    assert_eq!(standing, ["old-1", "journal-1"]);
+    assert!(
+        damage.is_empty(),
+        "unrelated damage blocked this lane: {damage:?}"
+    );
+    let former = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    crate::restore::pipe_at(&former);
+    let pipes = vec![former.clone(), unrelated.clone()];
+    let (fixture, standing, damage, error) =
+        crate::restore::without_hanging("former-token pipe", &pipes, move || {
+            let (standing, damage) = fixture
+                .manager()
+                .standing_unrestored_custody_checked("mu-worker");
+            let error = fixture
+                .manager()
+                .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+                .unwrap_err()
+                .to_string();
+            (fixture, standing, damage, error)
+        });
+    assert_eq!(standing, ["old-1", "journal-1"]);
+    assert!(
+        damage
+            .iter()
+            .any(|sentence| sentence.contains("only it holds couldn't be checked")),
+        "{damage:?}"
+    );
+    assert!(
+        error.contains("stands there and couldn't be read"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1, journal-1") && error.contains("may stand unnamed"),
+        "{error}"
+    );
+    assert!(
+        former.exists() && unrelated.exists() && carry.is_file(),
+        "the restart replaced or spent what it couldn't judge"
+    );
+    drop(fixture);
+}
+
+#[test]
+fn an_unlistable_restart_directory_refuses_only_beside_a_marker() {
+    // Discovery runs only when a standing marker makes it necessary
+    // (#3437 review), since a journal whose filename aged out of the
+    // capped former tokens still belongs to the operation whose
+    // marker the record carries. A directory that won't list was an
+    // empty answer, which reported a set nobody had checked. It
+    // refuses by name now, and a lane with no marker never lists the
+    // directory at all.
+    let (fixture, token, carry) = dead_carry_lane();
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    let restarts = fixture.root.join("registry/.restarts");
+    // Execute-only: known paths still read by name while the listing
+    // fails, so this tests the listing rather than a known journal
+    // nobody could reach.
+    fs::set_permissions(&restarts, fs::Permissions::from_mode(0o111)).unwrap();
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    fs::set_permissions(&restarts, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(standing, ["old-1", "journal-1"]);
+    assert!(
+        damage
+            .iter()
+            .any(|sentence| sentence.contains("restart journal directory")
+                && sentence.contains("couldn't be listed")),
+        "the listing failure read as an empty directory: {damage:?}"
+    );
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("couldn't be listed"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{plan}"
+    );
+    assert!(error.contains("couldn't be listed"), "{error}");
+    assert!(
+        error.contains("only the standing marker names couldn't be checked"),
+        "{error}"
+    );
+    assert!(error.contains("except old-1, journal-1"), "{error}");
+    assert!(
+        journal.is_file() && carry.is_file(),
+        "a refusal spent a copy"
+    );
+
+    // No marker, no listing: the known journals are the whole scope,
+    // so the same directory answers cleanly.
+    clear_switch_marker(&fixture, "mu-worker");
+    fs::set_permissions(&restarts, fs::Permissions::from_mode(0o111)).unwrap();
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    fs::set_permissions(&restarts, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(standing, ["old-1", "journal-1"]);
+    assert!(
+        damage.is_empty(),
+        "a listing nobody needed was refused anyway: {damage:?}"
+    );
+}
+
+#[test]
+fn a_standing_marker_finds_a_journal_whose_token_aged_out() {
+    // #3437 review: discovery had no positive test. The unlistable
+    // test stands a marker beside a known token, and the others
+    // prove discovery rejects another session and skips unrelated
+    // damage, so the half the identity claim rests on — a journal
+    // whose filename isn't in the lineage at all, found only
+    // because the record's marker names its session — rested on
+    // reading alone. Each leg proves the lineage really is empty
+    // first, or the journal would answer by token and prove nothing.
+    let aged_out = |fixture: &Fixture, ids: &[&str]| {
+        let journal = fixture
+            .root
+            .join("registry/.restarts/aged-out-generation.json");
+        same_harness_switch_journal(fixture, &journal, ids);
+        let record = fixture.manager().read_record("mu-worker").unwrap();
+        assert!(
+            record.former_tokens().is_empty()
+                && !record.extra.contains_key("revived_from")
+                && record.token != "aged-out-generation",
+            "the lineage proved the journal after all: {:?}",
+            record.extra
+        );
+        let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(
+            record.extra["harness_switch"]["session"], doc["harness_switch"]["session"],
+            "the marker didn't name the journal's session: {doc}"
+        );
+        journal
+    };
+
+    // Adoption: the standing reading and the plan name the
+    // discovered set, and a plain restart moves it into the carry
+    // and clears the journal's copy, on a former token's terms.
+    let (fixture, token, carry) = dead_carry_lane();
+    let journal = aged_out(&fixture, &["journal-1"]);
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(
+        standing,
+        ["old-1", "journal-1"],
+        "discovery didn't find the aged-out journal"
+    );
+    assert!(damage.is_empty(), "{damage:?}");
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{plan}"
+    );
+    // Marker-matched is owed, however old the filename is: the
+    // restart fences it by name and retires nothing.
+    let standing_bytes = fs::read(&journal).unwrap();
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("except old-1, journal-1"), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), standing_bytes);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+
+    // The fence: a discovered replace still owes its operation, so
+    // a bare revive blocks on it and a plain restart refuses it,
+    // rather than journaling over a lane only the marker could see.
+    let (fixture, _token, carry) = dead_carry_lane();
+    let journal = aged_out(&fixture, &["journal-1"]);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    doc["phase"] = json!("planned");
+    doc["replace"] = json!({"brief": "the brief", "digest": "0".repeat(64)});
+    agent::atomic_json(&journal, &doc).unwrap();
+    let standing_bytes = fs::read(&journal).unwrap();
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted replace"),
+        "the discovered replace fenced nothing: {plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{plan}"
+    );
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted replace"), "{error}");
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        standing_bytes,
+        "a refusal moved the discovered journal"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+
+    // The residual, pinned so the guide can't claim more: a torn
+    // aged-out journal is silently unattributed, because discovery
+    // needs a readable document to read the session out of. A pipe
+    // takes the same reader and answers the same way. Damage under
+    // a proved token refuses by name; this file's token is proved
+    // by nothing standing, and blocking every marked lane on any
+    // unreadable file in the directory is the trade the scope
+    // deliberately declined.
+    let (fixture, _token, _carry) = dead_carry_lane();
+    let journal = aged_out(&fixture, &["journal-1"]);
+    fs::write(&journal, "{ not json\n").unwrap();
+    let (standing, damage) = fixture
+        .manager()
+        .standing_unrestored_custody_checked("mu-worker");
+    assert_eq!(standing, ["old-1"]);
+    assert!(
+        damage.is_empty(),
+        "a torn aged-out journal was attributed after all: {damage:?}"
+    );
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    // The route still stops: main's strict directory reader needs
+    // no attribution to refuse a journal nobody can parse.
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid restart journal"),
+        "{plan}"
+    );
+    assert!(journal.is_file(), "the torn journal didn't stand as found");
+}
+
+#[test]
+fn a_standing_switch_or_replace_still_binds_the_expected_token() {
+    // A standing journal used to waive `--expected-token` entirely
+    // (#3437 review), and nothing downstream compared it again, so a
+    // stranger, a malformed token or another generation's marker
+    // finished somebody else's switch whenever the profile matched.
+    // The shape is judged before the disk and the expectation binds
+    // to the generations this operation names, which leaves both
+    // sides of the mint working for a legitimate rerun.
+    let wrong = |token: &str| {
+        [
+            (
+                "other-generation".to_owned(),
+                "agent was replaced since it was read; nothing changed",
+            ),
+            ("not a token!".to_owned(), "expected-token is invalid"),
+            (
+                crate::subagents::token_marker("other-generation"),
+                "agent was replaced since it was read; nothing changed",
+            ),
+        ]
+        .into_iter()
+        .inspect(|(expected, _)| assert_ne!(expected.as_str(), token))
+        .collect::<Vec<_>>()
+    };
+
+    // A planned switch, with a carry beside it that no refusal may
+    // quote.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    standing_switch_journal(&fixture, &journal, "planned", Value::Null);
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &token,
+        &["old-1"],
+    );
+    let record_path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    let before = (
+        fs::read(&journal).unwrap(),
+        fs::read(&record_path).unwrap(),
+        fs::read(&carry).unwrap(),
+        queue_tree(&fixture, "mu-worker"),
+    );
+    for (expected, named) in wrong(&token) {
+        let error = fixture
+            .manager()
+            .harness_switch(
+                "mu-worker",
+                "codex-fast",
+                &expected,
+                false,
+                TIMEOUT,
+                TIMEOUT,
+                true,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, named, "expected={expected}");
+        assert!(
+            !error.contains("old-1") && !error.contains("may stand unnamed"),
+            "expected={expected}: a stranger was quoted the set: {error}"
+        );
+        assert_eq!(
+            (
+                fs::read(&journal).unwrap(),
+                fs::read(&record_path).unwrap(),
+                fs::read(&carry).unwrap(),
+                queue_tree(&fixture, "mu-worker"),
+            ),
+            before,
+            "expected={expected}: the refusal changed something"
+        );
+    }
+    // The token the journal started from still finishes it, in the
+    // marker form a printed rerun carries.
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &crate::subagents::token_marker(&token),
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["harness_switch"]["harness"], "codex", "{result}");
+    assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    // The same for a replace killed just after its marker, where the
+    // brief and the choices matching used to be the whole proof.
+    let (fixture, token, journal, mut options) = marker_rerun();
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        &token,
+        &["old-9"],
+    );
+    let record_path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    let before = (
+        fs::read(&journal).unwrap(),
+        fs::read(&record_path).unwrap(),
+        fs::read(&carry).unwrap(),
+        queue_tree(&fixture, "mu-worker"),
+    );
+    for (expected, named) in wrong(&token) {
+        let mut options = options.clone();
+        options.expected_token = Some(expected.clone());
+        let error = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, named, "expected={expected}");
+        assert!(
+            !error.contains("old-9") && !error.contains("may stand unnamed"),
+            "expected={expected}: a stranger was quoted the set: {error}"
+        );
+        assert_eq!(
+            (
+                fs::read(&journal).unwrap(),
+                fs::read(&record_path).unwrap(),
+                fs::read(&carry).unwrap(),
+                queue_tree(&fixture, "mu-worker"),
+            ),
+            before,
+            "expected={expected}: the refusal changed something"
+        );
+    }
+    options.expected_token = Some(token.clone());
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_ne!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    // After the mint both sides pass. The record names the published
+    // generation while the handoff document still names the one that
+    // started the switch, so the printed rerun and the original
+    // command have to work alike; the published side is the handoff
+    // test above, and this is the original command.
+    let (fixture, before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", after.token));
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "handoff", "{doc}");
+    assert_eq!(
+        doc["token"],
+        json!(before.token),
+        "the handoff didn't keep the starting generation: {doc}"
+    );
+    fixture.manager().pause("worker", false).unwrap();
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &before.token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        result["action"], "harness-switch-handoff-retried",
+        "the original command couldn't finish its own handoff: {result}"
+    );
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists(), "{result}");
+    assert_eq!(fixture.manager().load("worker").unwrap().token, after.token);
+}
+
+#[test]
+fn a_team_restart_never_quotes_a_winner_that_landed_after_its_snapshot() {
+    // The snapshot was sound, but the restart seeded its cell from
+    // an unbound standing reading and took no expectation (#3437
+    // review), so a replacement landing between the team load and
+    // the restart contributed its ids to the failed row — and the
+    // restart itself was free to exit and relaunch that winner. The
+    // checkpoint sits exactly in that window, after the team looked
+    // and before the restart judges anything. A journal the snapshot
+    // can answer for still finishes, which the restore tests' team
+    // restart pins with alpha resuming its own revive journal.
+    let fixture = Fixture::new();
+    let lead = dead_custody_lane(&fixture, "lead");
+    let alpha = dead_custody_lane(&fixture, "alpha");
+    manage_custody_lane(&fixture, &lead, "alpha");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "alpha", &alpha.token, &["old-1"]);
+    let path = registry.join("agents/alpha/agent.json");
+    let window_registry = registry.clone();
+    let replaced = alpha.token.clone();
+    super::super::revive::act_once("restart-before-judgement", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "replacement-generation")).unwrap();
+        super::unrestored_carry(
+            &window_registry,
+            "alpha",
+            "replacement-generation",
+            &["winner-1"],
+        );
+    });
+    let report = fixture
+        .manager()
+        .restart_team("lead", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    let row = custody_row(&report, "alpha");
+    assert_eq!(row["action"], "failed", "{report}");
+    assert_eq!(
+        row["reason"], "agent was replaced before restart; nothing changed",
+        "{row}"
+    );
+    assert!(
+        row.get("orphan_custody_unrestored").is_none(),
+        "the row quoted a generation it never snapshotted: {row}"
+    );
+    assert_no_custody_damage(row);
+    assert!(
+        !row.to_string().contains("winner-1") && !row.to_string().contains("old-1"),
+        "{row}"
+    );
+    assert_eq!(report["restarted"], 0, "{report}");
+    // Wholesale, and both copies stand: refusing the winner isn't a
+    // licence to spend the loser's carry either.
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+        json!(["winner-1"])
+    );
+    assert_eq!(
+        fixture.manager().load("alpha").unwrap().token,
+        "replacement-generation",
+        "the restart relaunched the winner anyway"
+    );
+}
+
+#[test]
+fn a_restart_refuses_a_handoff_that_lands_after_its_adoption() {
+    // #3437 review. The owed-handoff check ran inside the adoption
+    // lock and nowhere else, so a restart that loaded a switch's
+    // published record before that switch copied its journal under
+    // the live token released the lock, ran its session checks and
+    // preflight unlocked, and journalled `planned` over the copy
+    // once it landed. Success then removed the journal, and the
+    // rerun the switch printed couldn't finish the owed work. The
+    // checkpoint stands exactly in that window, after the preflight
+    // and before the sweep; the journal write asks the exact path
+    // again under the lock the copy itself now takes.
+    let (fixture, _before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", after.token));
+    assert!(journal.is_file(), "the switch left no handoff journal");
+    let standing = fs::read(&journal).unwrap();
+    let aside = fixture.root.join("handoff-aside.json");
+    fs::rename(&journal, &aside).unwrap();
+    fixture.manager().pause("worker", false).unwrap();
+    // The journal isn't the only record of the owed handoff any
+    // more: the switch's queue debt names its cleanup and the rerun
+    // that finishes it, so the debt alone fences a plain restart
+    // even with no journal standing. That's the settlement doing its
+    // job rather than a debt nobody can close, since a bare caller
+    // may not strip a fresh operation's cleanup.
+    let debt = fixture
+        .root
+        .join(format!("registry/.revive-debts/{}.json", after.token));
+    assert!(debt.is_file(), "the switch left no queue debt");
+    let runs = fixture.client.runs.lock().unwrap().len();
+    let error = fixture
+        .manager()
+        .restart("worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("a revive debt for \"worker\" still stands")
+            && error.contains("rerun `agentctl restart worker --switch-profile codex-fast"),
+        "{error}"
+    );
+    assert!(!journal.exists() && debt.is_file(), "{error}");
+    assert!(
+        !fixture.client.runs.lock().unwrap()[runs..]
+            .iter()
+            .any(|run| run == "/exit"),
+        "the restart exited the harness past the debt"
+    );
+    // Both halves land together in the window, as production writes
+    // them: the debt stands before the revive journal goes and the
+    // handoff copy follows it, so a journal landing alone beside a
+    // debt that already fenced entry isn't a state any run reaches.
+    let debt_aside = fixture.root.join("handoff-debt-aside.json");
+    fs::rename(&debt, &debt_aside).unwrap();
+    let runs = fixture.client.runs.lock().unwrap().len();
+    let restored = journal.clone();
+    let restored_debt = debt.clone();
+    super::super::revive::act_once("restart-before-journal", move || {
+        fs::rename(&aside, &restored).unwrap();
+        fs::rename(&debt_aside, &restored_debt).unwrap();
+    });
+
+    let error = fixture
+        .manager()
+        .restart("worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "agent 'worker' has an owed harness-switch handoff; rerun `agentctl restart \
+             worker --switch-profile codex-fast --expected-token {}` to finish it instead \
+             of a plain restart, which would journal over it. Nothing changed",
+            crate::subagents::token_marker(&after.token)
+        )),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        standing,
+        "the restart journalled over the handoff that landed after its adoption"
+    );
+    assert_eq!(fixture.manager().load("worker").unwrap().token, after.token);
+    assert!(
+        !fixture.client.runs.lock().unwrap()[runs..]
+            .iter()
+            .any(|run| run == "/exit"),
+        "the restart exited the harness past the handoff"
+    );
+
+    // The owed work is still the switch rerun's to finish, which is
+    // the whole point of refusing rather than journalling over it.
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &after.token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        result["action"], "harness-switch-handoff-retried",
+        "{result}"
+    );
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists() && !debt.exists(), "{result}");
+    assert_eq!(fixture.manager().load("worker").unwrap().token, after.token);
+}
+
+#[test]
+fn a_team_restart_sweep_keeps_a_winners_restart_journal() {
+    // #3437 review. A team snapshot fenced the adoption and nothing
+    // after it: the restart dropped its lock, and its name-based
+    // stale sweep could then delete a winner's restart journal
+    // during the preflight window, long before the token-bound
+    // revive refused this run. It wouldn't relaunch or quote the
+    // winner, so the deletion was the whole harm and no row said so.
+    let fixture = Fixture::new();
+    let lead = dead_custody_lane(&fixture, "lead");
+    let alpha = dead_custody_lane(&fixture, "alpha");
+    manage_custody_lane(&fixture, &lead, "alpha");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "alpha", &alpha.token, &["old-1"]);
+    let path = registry.join("agents/alpha/agent.json");
+    let winner_journal = registry.join(".restarts/replacement-generation.json");
+    let window_registry = registry.clone();
+    let window_journal = winner_journal.clone();
+    let replaced = alpha.token.clone();
+    super::super::revive::act_once("restart-before-journal", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "replacement-generation")).unwrap();
+        super::unrestored_carry(
+            &window_registry,
+            "alpha",
+            "replacement-generation",
+            &["winner-1"],
+        );
+        agent::atomic_json(
+            &window_journal,
+            &json!({
+                "schema": "agentctl-restart/v1", "name": "alpha",
+                "old_token": "replacement-generation", "phase": "exited",
+                "session": "alpha-conversation",
+                "discarded_queued_input": [], "stopped_background_items": [],
+            }),
+        )
+        .unwrap();
+    });
+
+    let report = fixture
+        .manager()
+        .restart_team("lead", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    let row = custody_row(&report, "alpha");
+    assert_eq!(row["action"], "failed", "{report}");
+    assert_eq!(
+        row["reason"], "agent was replaced before restart; nothing changed",
+        "{row}"
+    );
+    assert!(
+        !row.to_string().contains("winner-1") && !row.to_string().contains("old-1"),
+        "the row quoted a generation it no longer stood for: {row}"
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(&winner_journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "exited", "{doc}");
+    assert_eq!(doc["old_token"], "replacement-generation", "{doc}");
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+        json!(["winner-1"])
+    );
+    assert_eq!(
+        fixture.manager().load("alpha").unwrap().token,
+        "replacement-generation"
+    );
+    assert!(
+        !registry
+            .join(format!(".restarts/{}.json", alpha.token))
+            .exists(),
+        "the swept run journalled itself anyway"
+    );
+}
+
+#[test]
+fn a_dead_switch_or_replace_never_saves_over_a_winner() {
+    // #3437 review. `--expected-token` bound a switch or replace at
+    // entry and then held no lifecycle lock across the target build,
+    // the pending policy, the journal writes, the brief queue or the
+    // marker save. A live exit re-proved its record under its lock,
+    // but the dead branch had no equivalent, so a slower dead rerun
+    // saved a target derived from the old generation by name after a
+    // competitor published the new one — the save has no generation
+    // check of its own, and the internal revive never got a chance
+    // to refuse. Each window below lands the winner at one exact
+    // checkpoint. The claim journals `planned` under its locks
+    // before anything cancels now, so `fresh-before-journal` no
+    // longer precedes the first journal: the loser claimed its own
+    // journal legitimately, and what the standing proof has to
+    // refuse is every write after the winner, that journal's own
+    // rewrite included. The winner therefore captures the journal
+    // standing when it lands, and the test holds those bytes exact
+    // beside the winner's record and queue. The second window is
+    // after the dead cluster committed but before the brief and
+    // the marker, on the same terms.
+    fn winner_over_journal(
+        fixture: &Fixture,
+        point: &'static str,
+        journal: &Path,
+    ) -> Arc<std::sync::Mutex<Vec<u8>>> {
+        let registry = fixture.root.join("registry");
+        let path = registry.join("agents/mu-worker/agent.json");
+        let journal = journal.to_owned();
+        let claimed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let probe = Arc::clone(&claimed);
+        super::super::revive::act_once(point, move || {
+            *probe.lock().unwrap() =
+                fs::read(&journal).expect("the claim hadn't journalled before the winner landed");
+            let text = fs::read_to_string(&path).unwrap();
+            let doc: Value = serde_json::from_str(&text).unwrap();
+            let current = doc["token"].as_str().unwrap().to_owned();
+            fs::write(&path, text.replace(&current, "replacement-generation")).unwrap();
+            super::unrestored_carry(
+                &registry,
+                "mu-worker",
+                "replacement-generation",
+                &["winner-1"],
+            );
+        });
+        claimed
+    }
+    for point in ["fresh-before-journal", "fresh-before-marker"] {
+        let fixture = finished_muse("mu-worker");
+        queue_old_prompts(&fixture, "mu-worker", true);
+        dead_lane(&fixture);
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"));
+        let custody = fixture
+            .root
+            .join(format!("registry/.restarts/custody/{token}.json"));
+        let mut options = replace_options("New work entirely");
+        options.pending = ReplacePending::Cancel;
+        options.expected_token = Some(token.clone());
+        let claimed = winner_over_journal(&fixture, point, &journal);
+
+        let error = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("agent was replaced since it was read"),
+            "{point}: {error}"
+        );
+        let record = fixture.manager().load("mu-worker").unwrap();
+        assert_eq!(record.token, "replacement-generation", "{point}");
+        assert!(
+            !record.extra.contains_key("harness_switch"),
+            "{point}: the dead replace saved its marker over the winner"
+        );
+        assert_eq!(
+            custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+            json!(["winner-1"]),
+            "{point}"
+        );
+        assert!(
+            !typed(&fixture)
+                .iter()
+                .any(|text| text.contains("## Your task")),
+            "{point}: the brief queued into the winner's queue"
+        );
+        assert_eq!(
+            fs::read(&journal).unwrap(),
+            *claimed.lock().unwrap(),
+            "{point}: the loser rewrote its journal beside the winner"
+        );
+        if point == "fresh-before-journal" {
+            let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+            assert_eq!(doc["phase"], "planned", "{point}: {doc}");
+            assert_eq!(doc["token"], json!(token), "{point}: {doc}");
+            // The refusal restored nothing either: putting the old
+            // task's prompts back by name would land them in the
+            // winner's queue, so the custody stands where it was.
+            assert!(custody.is_file(), "{point}: the refusal spent the custody");
+            let queue = fixture.manager().queue("mu-worker").unwrap();
+            assert!(
+                queue.join("cancelled/old-1.json").is_file(),
+                "{point}: the refusal restored an old prompt for the winner"
+            );
+        } else {
+            let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+            assert_eq!(doc["phase"], "exited", "{point}: {doc}");
+            assert_eq!(doc["token"], json!(token), "{point}: {doc}");
+        }
+
+        let fixture = finished_muse("mu-worker");
+        write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+        dead_lane(&fixture);
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"));
+        let claimed = winner_over_journal(&fixture, point, &journal);
+
+        let error = fixture
+            .manager()
+            .harness_switch(
+                "mu-worker",
+                "codex-fast",
+                &token,
+                false,
+                TIMEOUT,
+                TIMEOUT,
+                true,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("agent was replaced since it was read"),
+            "{point}: {error}"
+        );
+        let record = fixture.manager().load("mu-worker").unwrap();
+        assert_eq!(record.token, "replacement-generation", "{point}");
+        assert_eq!(
+            record.harness, "muse",
+            "{point}: the dead switch saved its target over the winner"
+        );
+        assert!(
+            !record.extra.contains_key("harness_switch"),
+            "{point}: the dead switch saved its marker over the winner"
+        );
+        assert_eq!(
+            custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+            json!(["winner-1"]),
+            "{point}"
+        );
+        assert_eq!(
+            fs::read(&journal).unwrap(),
+            *claimed.lock().unwrap(),
+            "{point}: the loser rewrote its journal beside the winner"
+        );
+        // The claim's journal stands in the first window, and the
+        // dead switch's own `exited` in the second (#3437 review);
+        // neither is a rewrite beside the winner.
+        let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(
+            doc["phase"],
+            if point == "fresh-before-journal" {
+                "planned"
+            } else {
+                "exited"
+            },
+            "{point}: {doc}"
+        );
+        assert_eq!(doc["token"], json!(token), "{point}: {doc}");
+    }
+}
+
+#[test]
+fn a_marker_rerun_never_requeues_its_brief_for_a_winner() {
+    // The same dead-lane family one phase later (#3437 review): the
+    // marker stands, the brief is absent, and a winner publishes
+    // between the entry binding and the brief queue. Requeueing by
+    // name would make the old task's brief the winner's next prompt
+    // before the token-bound revive could refuse this run, so the
+    // brief call proves the judged generation inside its own lock.
+    let (fixture, token, journal, mut options) = marker_rerun();
+    options.expected_token = Some(token.clone());
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::remove_file(queue.join("inbox/brief-1.json")).unwrap();
+    winner_at(&fixture, "mu-worker", "fresh-before-brief", &["winner-1"]);
+
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since it was read"),
+        "{error}"
+    );
+    assert!(
+        !queue.join("inbox/brief-1.json").exists(),
+        "the brief queued into the winner's queue"
+    );
+    assert!(journal.is_file(), "the refusal took the journal");
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        "replacement-generation"
+    );
+    assert_eq!(
+        custody_carry_ids(&unrestored_carry(&fixture, "replacement-generation")),
+        json!(["winner-1"])
+    );
+}
+
+#[test]
+fn a_winner_in_the_tail_is_not_captured_renamed_or_severed() {
+    // #3437 review. The handoff copy ran under the lifecycle lock
+    // with the published generation proved, and nothing after it
+    // checked that generation again: the tail rebound the slot,
+    // cleared the progress and the hold, sent a notice that can
+    // wait a minute for its pane, captured a session, renamed with
+    // no token assertion, severed the former tokens and cleaned
+    // the journal up, all by name. An operator who stopped the
+    // published lane and started a fresh one under the same name
+    // during that minute got the fresh lane acted on and success
+    // reported over it. Each cluster proves the published
+    // generation inside the lock that covers it now, so the loser
+    // refuses and its journal stands where it was.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    // The notice goes out first, as it should: the winner lands in
+    // the window its wait leaves, before the capture.
+    let planted = started_winner_at(&fixture, "mu-worker", "fresh-before-capture");
+
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since it was read"),
+        "{error}"
+    );
+    assert!(
+        typed(&fixture)
+            .iter()
+            .any(|text| text.contains("[agentctl harness switch]")),
+        "the notice never went out, so the winner didn't land in its window"
+    );
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        *planted.lock().unwrap(),
+        "the capture or the cleanup wrote the winner's record"
+    );
+    let journals: Vec<_> = fs::read_dir(fixture.root.join("registry/.restarts"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    assert_eq!(journals.len(), 1, "the cleanup took the journal");
+    let doc: Value = serde_json::from_slice(&fs::read(journals[0].path()).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "handoff", "{doc}");
+
+    // The rename's own locks carry the assertion, so a winner who
+    // lands after the capture isn't renamed for this operation's
+    // new task or severed from its own lineage either.
+    let fixture = finished_muse("mu-worker");
+    let mut options = replace_options("Fix the parser");
+    options.new_name = Some("mu-parser".to_owned());
+    let planted = started_winner_at(&fixture, "mu-worker", "fresh-before-rename");
+
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since it was read"),
+        "{error}"
+    );
+    assert!(
+        fixture.manager().load("mu-parser").is_err(),
+        "the loser renamed the winner"
+    );
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        *planted.lock().unwrap(),
+        "the severing or the cleanup wrote the winner's record"
+    );
+    let record = fixture.manager().load("mu-worker").unwrap();
+    assert_eq!(record.token, "replacement-generation");
+    assert_eq!(record.former_tokens(), ["winner-earlier"]);
+    assert!(
+        fs::read_dir(fixture.root.join("registry/.restarts"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json")),
+        "the cleanup took the journal"
+    );
+
+    // A handoff rerun skips the copy, so it used to reach the tail
+    // with no proof since entry at all. The owed cleanup below is
+    // what leaves one standing; the winner then lands before the
+    // rerun's first cluster.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let restarts = fixture.root.join("registry/.restarts");
+    let read_only = restarts.clone();
+    super::super::revive::act_once("fresh-before-cleanup", move || {
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+    });
+    let switch = |token: &str| {
+        fixture.manager().harness_switch(
+            "mu-worker",
+            "codex-fast",
+            token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+    };
+    let result = switch(&token).unwrap();
+    fs::set_permissions(&restarts, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        result["notes"].to_string().contains("journal cleanup owed"),
+        "{result}"
+    );
+    let published = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = restarts.join(format!("{published}.json"));
+    let planted = started_winner_at(&fixture, "mu-worker", "fresh-before-tail");
+
+    let error = switch(&published).unwrap_err().to_string();
+    assert!(
+        error.contains("agent was replaced since it was read"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("registry/agents/mu-worker/agent.json")).unwrap(),
+        *planted.lock().unwrap(),
+        "the handoff rerun wrote the winner's record"
+    );
+    assert!(journal.is_file(), "the handoff rerun took the journal");
+}
+
+#[test]
+fn a_winner_at_the_final_load_isnt_the_result() {
+    // #3437 review. Every write cluster in the tail proved the
+    // published generation, and the load the result described then
+    // took whoever answered to the name. The cleanup is what opens
+    // that window, since it removes the journal that pinned the
+    // name, so a lane stopped and started fresh there lent the
+    // winner's harness, session, pane and purpose to this
+    // operation's success.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let planted = started_winner_at(&fixture, "mu-worker", "fresh-before-final-load");
+
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since it was read"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("registry/agents/mu-worker/agent.json")).unwrap(),
+        *planted.lock().unwrap(),
+        "the final load or the result wrote the winner's record"
+    );
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        "replacement-generation"
+    );
+}
+
+#[test]
+fn a_landing_queue_nobody_can_read_is_owed_work() {
+    // #3437 review. The progress metric's clearing failure became
+    // a note and the landing hold's didn't: `unwrap_or(false)` read
+    // a corrupt queue as no hold standing, so the tail cleaned up
+    // as success over a hold it never cleared and the result
+    // mentioned neither.
+    let fixture = finished_muse("mu-worker");
+    let registry = fixture.root.join("registry");
+    crate::landing_queue::hold(
+        &crate::landing_queue::path(&registry),
+        "mu-worker",
+        "mu-other",
+        "gate green",
+        0.0,
+    )
+    .unwrap();
+    let queue = crate::landing_queue::path(&registry);
+    fs::write(&queue, b"{not json").unwrap();
+
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Fix the parser"))
+        .unwrap();
+    assert!(
+        result["notes"]
+            .to_string()
+            .contains("landing hold clearing owed"),
+        "{result}"
+    );
+    assert!(
+        !result["replace"]["cleared"]
+            .to_string()
+            .contains("landing hold"),
+        "the result claimed a hold it never cleared: {result}"
+    );
+    assert_eq!(
+        fs::read(&queue).unwrap(),
+        b"{not json",
+        "the clearing rewrote a queue it couldn't read"
+    );
+    // Owed work keeps the journal, so the rerun the note names has
+    // something to finish from once a person repairs the queue.
+    assert!(
+        fs::read_dir(registry.join(".restarts"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json")),
+        "the cleanup took the journal past owed work: {result}"
+    );
+}
+
+#[test]
+fn a_held_lifecycle_lock_counts_against_the_exit_wait() {
+    // #3437 review. The exit loop looked at its deadline only
+    // between polls, so a lane somebody else was holding could park
+    // a judged poll or the final proof well past the wait its
+    // caller asked for. The lock is held here from before the first
+    // poll, which is the recycle or long drain probe shape, and the
+    // restart has to answer inside its own wait rather than when
+    // the holder happens to let go.
+    let fixture = finished_muse("mu-worker");
+    let path = fixture.root.join("registry/locks/mu-worker.lock");
+    let held = Arc::new(Mutex::new(None::<fs::File>));
+    let holder = Arc::clone(&held);
+    super::super::revive::act_once("exit-before-poll", move || {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        *holder.lock().unwrap() = Some(file);
+    });
+
+    let began = std::time::Instant::now();
+    let error = fixture
+        .manager()
+        .restart("mu-worker", true, Duration::from_millis(200), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    let elapsed = began.elapsed();
+    drop(held.lock().unwrap().take());
+    assert!(
+        error.contains("lifecycle lock stayed held") && error.contains("nothing was exited"),
+        "{error}"
+    );
+    // The flap check still runs for a lane that became idle in
+    // time, so the bound isn't the wait alone; it just can't be
+    // the holder's span. A lock nobody releases answering at all
+    // is the assertion, and this only keeps a slow machine honest
+    // about the order of magnitude.
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "the exit waited on its holder for {elapsed:?}"
+    );
+    assert!(
+        fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|run| !run.contains("/exit")),
+        "the exit typed past a lock it never took"
+    );
+}
+
+#[test]
+fn a_journal_that_wont_go_keeps_the_marker_and_says_so() {
+    // #3437 review. The cleanup swept every copy of the operation
+    // with the removal errors thrown away, stripped the
+    // harness-switch marker and saved, so a journal that wouldn't
+    // go fenced ordinary work through the lineage in silence and
+    // no rerun could find the owed cleanup: the marker was what
+    // proved the copy belonged to this operation. The failure is
+    // an owed note now, the marker stands with the journal, and
+    // the rerun the note names finishes both. A switch carries
+    // this case because its tail is the clean one; a Muse
+    // replace's brief quarantines in the fake and its notes skip
+    // the cleanup altogether.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let restarts = fixture.root.join("registry/.restarts");
+    let read_only = restarts.clone();
+    super::super::revive::act_once("fresh-before-cleanup", move || {
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+    });
+    let switch = |token: &str| {
+        fixture.manager().harness_switch(
+            "mu-worker",
+            "codex-fast",
+            token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+    };
+
+    let result = switch(&token).unwrap();
+    fs::set_permissions(&restarts, fs::Permissions::from_mode(0o700)).unwrap();
+    let notes = result["notes"].to_string();
+    assert!(
+        notes.contains("journal cleanup owed") && notes.contains("couldn't be removed"),
+        "the removal failure went unreported: {result}"
+    );
+    let record = fixture.manager().load("mu-worker").unwrap();
+    assert!(
+        record.extra.contains_key("harness_switch"),
+        "the marker went past a journal that wouldn't: {result}"
+    );
+    let journal = restarts.join(format!("{}.json", record.token));
+    assert!(journal.is_file(), "the journal the note names isn't there");
+
+    let result = switch(&record.token).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists(), "the rerun left the journal: {result}");
+    assert!(
+        !fixture
+            .manager()
+            .load("mu-worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "the rerun left the marker: {result}"
+    );
+}
+
+#[test]
+fn a_forced_replace_never_interrupts_a_winners_turn() {
+    // #3437 review. A cancel policy's lifecycle lock dropped before
+    // the interrupt and the other policies never took one, so a
+    // forced replace paused in its target build pressed Escape on
+    // whatever turn answered to the name and only refused at its
+    // planned journal, with the turn already gone. This policy is
+    // the one that never locked at all. The interrupt proves the
+    // judged generation inside its own lock, before it reads a
+    // screen or presses a key. The claim has already journalled
+    // `planned` by then, legitimately and under its locks, so the
+    // honest state is that journal standing byte for byte beside a
+    // winner whose turn and record nobody touched.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "cx-worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: strings(&["--yolo"]),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    for flag in [&fixture.client.started, &fixture.client.exit_to_shell] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    *fixture.client.screen.lock().unwrap() =
+        Some("$ sleep 3600\nsome shell output\nesc to interrupt\n".to_owned());
+    *fixture.client.screen_after_escape.lock().unwrap() = Some(
+        "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+    );
+    let token = fixture.manager().load("cx-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    // `started_winner_at`'s lane, with the claimed journal captured
+    // in the same action that plants it.
+    let planted = Arc::new(std::sync::Mutex::new((Vec::new(), Vec::new())));
+    {
+        let probe = Arc::clone(&planted);
+        let path = fixture.root.join("registry/agents/cx-worker/agent.json");
+        let journal = journal.clone();
+        super::super::revive::act_once("fresh-before-interrupt", move || {
+            let claimed =
+                fs::read(&journal).expect("the claim hadn't journalled before the interrupt");
+            let text = fs::read_to_string(&path).unwrap();
+            let doc: Value = serde_json::from_str(&text).unwrap();
+            let current = doc["token"].as_str().unwrap().to_owned();
+            let mut doc: Value =
+                serde_json::from_str(&text.replace(&current, "replacement-generation")).unwrap();
+            let object = doc.as_object_mut().unwrap();
+            object.remove("harness_switch");
+            object.insert("former_tokens".to_owned(), json!(["winner-earlier"]));
+            agent::atomic_json(&path, &doc).unwrap();
+            *probe.lock().unwrap() = (fs::read(&path).unwrap(), claimed);
+        });
+    }
+    let mut options = replace_options("New work");
+    options.force = true;
+
+    let error = fixture
+        .manager()
+        .replace("cx-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since it was read"),
+        "{error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape landed on the winner's running turn"
+    );
+    let (record, claimed) = planted.lock().unwrap().clone();
+    assert_eq!(
+        fs::read(fixture.root.join("registry/agents/cx-worker/agent.json")).unwrap(),
+        record
+    );
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        claimed,
+        "the loser rewrote its journal beside the winner"
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "planned", "{doc}");
+    assert_eq!(doc["token"], json!(token), "{doc}");
+    assert!(
+        doc["replace"]["forced"].is_null(),
+        "the journal recorded an interrupt that never ran: {doc}"
+    );
+}
+
+#[test]
+fn an_exit_poll_cancels_an_arrival_under_the_lifecycle_lock() {
+    // #3437 review. The live exit's polls checked the bound record
+    // unlocked and then read the queue by name, so a stop and a
+    // fresh start between the two put the winner's prompt in this
+    // operation's custody, cancelled under its detail, before the
+    // final proof could refuse. Each judged poll takes the
+    // lifecycle lock for its queue cluster now and drops it with
+    // the cluster, which is what still lets a queued prompt drain
+    // while the wait runs. The arrival here lands after the first
+    // queue check, so the poll that cancels it is the unlocked
+    // wait's, not the final proof's.
+    let fixture = finished_muse("mu-worker");
+    let manager = fixture.manager();
+    for id in ["old-1", "arrival-1"] {
+        manager
+            .queue_identified("mu-worker", &format!("also fix {id}"), None, None, Some(id))
+            .unwrap();
+    }
+    let queue = manager.queue("mu-worker").unwrap();
+    let stashed = fixture.root.join("arrival-1.json");
+    fs::rename(queue.join("inbox/arrival-1.json"), &stashed).unwrap();
+    let locked = Arc::new(std::sync::Mutex::new(None));
+    let probe = Arc::clone(&locked);
+    let lock_path = fixture.root.join("registry/locks/mu-worker.lock");
+    let inbox = queue.join("inbox/arrival-1.json");
+    super::super::revive::act_once("fresh-before-journal", move || {
+        fs::rename(&stashed, &inbox).unwrap();
+        super::super::revive::act_once("replace-pending-cancelled", move || {
+            let file = agent::open_private_lock(&lock_path, "test lifecycle lock").unwrap();
+            *probe.lock().unwrap() = Some(FileExt::try_lock_exclusive(&file).is_err());
+        });
+    });
+    let mut options = replace_options("New work entirely");
+    options.pending = ReplacePending::Cancel;
+
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert!(
+        result["replace"]["pending_cancelled"]
+            .to_string()
+            .contains("arrival-1"),
+        "the exit poll didn't cancel the arrival: {result}"
+    );
+    assert_eq!(
+        *locked.lock().unwrap(),
+        Some(true),
+        "the exit poll cancelled the arrival without the lifecycle lock"
+    );
+}
+
+#[test]
+fn a_handoff_rerun_quotes_the_journals_profile() {
+    // #3437 review. The refusal interpolated the journal's recorded
+    // profile into a printed shell command without quoting it, and a
+    // journal's profile is a free-form string: whatever followed a
+    // semicolon became part of the command an operator copies. A
+    // plain profile still prints bare, which the handoff test above
+    // pins exactly.
+    let fixture = Fixture::new();
+    let record = dead_custody_lane(&fixture, "mu-worker");
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", record.token));
+    same_harness_switch_journal(&fixture, &journal, &[]);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    doc["phase"] = json!("handoff");
+    doc["harness_switch"]["profile"] = json!("a';touch pwned;echo '");
+    agent::atomic_json(&journal, &doc).unwrap();
+    let standing = fs::read(&journal).unwrap();
+
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(r#"--switch-profile 'a'\'';touch pwned;echo '\''' --expected-token"#),
+        "the profile printed unquoted: {error}"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), standing);
+
+    // A profile carrying a newline can't be printed on one line at
+    // all, so the refusal names the journal instead of a command.
+    doc["harness_switch"]["profile"] = json!("codex-fast\nrm -rf x");
+    agent::atomic_json(&journal, &doc).unwrap();
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("has an owed harness-switch handoff at "),
+        "{error}"
+    );
+    assert!(
+        !error.contains("--switch-profile") && !error.contains("rm -rf"),
+        "the refusal printed a command nobody should run: {error}"
+    );
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        record.token
+    );
+}
+
+#[test]
+fn a_dead_headless_wrapper_is_blocked_by_damage_the_pane_plan_blocks_on() {
+    // Headless revive read the whole set but launched the wrapper
+    // past damage (#3437 review), where the pane plan says blocked
+    // for the same torn carry. The preflight both the plan and the
+    // launch ask reads the carry and the switch scope strictly now,
+    // with the sound half still named and nothing judged: a wrapper
+    // publishes no generation, so no batch may spend what it names.
+    let fixture = Fixture::new();
+    dead_headless_custody_lane(&fixture, "mu-worker");
+    let registry = fixture.root.join("registry");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let carry = super::unrestored_carry(&registry, "mu-worker", &token, &["old-1"]);
+    fs::write(&carry, "{ not json\n").unwrap();
+    let switch = registry.join(format!(".restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    // Main's fence answers first now, since the switch is owed;
+    // the torn carry still rides in the damage beside its ids.
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted harness switch"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["journal-1"]),
+        "the torn carry hid the sound switch set: {plan}"
+    );
+    assert_custody_damage(&plan, "it isn't JSON");
+
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("interrupted harness switch") && error.contains("may stand unnamed"),
+        "{error}"
+    );
+    assert!(error.contains("except journal-1"), "{error}");
+    assert!(
+        launches.calls().is_empty(),
+        "a wrapper launched past damage"
+    );
+    assert!(
+        carry.is_file() && switch.is_file(),
+        "a refusal spent a copy"
+    );
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+
+    // A malformed switch set blocks on the same terms, with the
+    // carry sound this time.
+    let fixture = Fixture::new();
+    dead_headless_custody_lane(&fixture, "mu-worker");
+    let registry = fixture.root.join("registry");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let carry = super::unrestored_carry(&registry, "mu-worker", &token, &["old-1"]);
+    let switch = registry.join(format!(".restarts/{token}.json"));
+    same_harness_switch_journal(&fixture, &switch, &["journal-1"]);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&switch).unwrap()).unwrap();
+    doc["orphan_custody_unrestored"] = json!("journal-1");
+    agent::atomic_json(&switch, &doc).unwrap();
+    let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("doesn't name its unrestored prompts as a list of ids"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{plan}"
+    );
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("doesn't name its unrestored prompts as a list of ids")
+            && error.contains("except old-1"),
+        "{error}"
+    );
+    assert!(
+        launches.calls().is_empty(),
+        "a wrapper launched past damage"
+    );
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1"]));
+    assert!(switch.is_file());
+}
+
+#[test]
+fn a_refresh_names_its_set_and_a_pipe_refuses_every_record_write() {
+    // A refresh that failed in the record half answered with no ids
+    // (#3437 review), although its journal refusal had named the
+    // whole set for a while. And `--fresh`, `--refresh-profile` and
+    // a launch-arguments change didn't judge a pipe at the lane's
+    // own restart journal at all, so each one wrote the record
+    // beside a journal nobody could read.
+    let (fixture, token, carry) = dead_carry_lane();
+    let error = fixture
+        .manager()
+        .refresh_profile("mu-worker")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "agent \"mu-worker\" was not started from a launch profile, so there is none \
+             to refresh from"
+        ),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1"),
+        "the record half answered bare: {error}"
+    );
+    assert!(carry.is_file(), "a refusal spent the carry");
+
+    // The pipe, asked of all three writes in one thread so a
+    // regression fails instead of hanging the suite in an open.
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    crate::restore::pipe_at(&journal);
+    let record_path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    let before = fs::read(&record_path).unwrap();
+    let pipes = vec![journal.clone()];
+    let (fixture, errors) =
+        crate::restore::without_hanging("record writes past a pipe journal", &pipes, move || {
+            let manager = fixture.manager();
+            let errors = vec![
+                manager
+                    .mark_fresh_revive("mu-worker", "the operator asked")
+                    .unwrap_err()
+                    .to_string(),
+                manager
+                    .refresh_profile("mu-worker")
+                    .unwrap_err()
+                    .to_string(),
+                manager
+                    .set_launch_args("mu-worker", &LaunchArgsChange::Add("--verbose".to_owned()))
+                    .unwrap_err()
+                    .to_string(),
+                manager
+                    .set_launch_args("mu-worker", &LaunchArgsChange::Clear)
+                    .unwrap_err()
+                    .to_string(),
+            ];
+            (fixture, errors)
+        });
+    for error in &errors {
+        assert!(
+            error.contains("stands there and couldn't be read"),
+            "{error}"
+        );
+        assert!(
+            error.contains("except old-1") && error.contains("may stand unnamed"),
+            "the pipe refusal dropped the sound half: {error}"
+        );
+        assert!(
+            !error.contains(&token),
+            "the error printed a token: {error}"
+        );
+    }
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        before,
+        "a record write landed beside the pipe"
+    );
+    assert!(
+        journal.exists() && carry.is_file(),
+        "a refusal replaced or spent what it couldn't judge"
+    );
+    drop(fixture);
+}
+
+#[test]
+fn a_kept_old_name_meets_the_journal_under_the_current_one() {
+    // `set-launch-args` passed the raw name to its journal refusal
+    // while its lock resolved the alias (#3437 review), so a kept
+    // old name found no journal and then met the bare incomplete
+    // refusal on load, with no set beside it. Every door
+    // canonicalises now, and the pending journal answers under the
+    // name it was written for.
+    let (fixture, token, carry) = lone_carry_live_lane();
+    fixture
+        .manager()
+        .rename_keep_alias("mu-worker", "mu-parser", Some("14d"))
+        .unwrap();
+    dead_recorded_lane(&fixture, "mu-parser");
+    super::super::revive::fail_once("launching");
+    assert!(
+        fixture
+            .manager()
+            .revive("mu-parser", false, None, TIMEOUT)
+            .is_err(),
+        "the pending journal didn't stand"
+    );
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    assert!(
+        revive_journal.is_file(),
+        "no journal under the current name"
+    );
+
+    let launch_args = fixture
+        .manager()
+        .set_launch_args("mu-worker", &LaunchArgsChange::Add("--verbose".to_owned()))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        launch_args.contains(
+            "agent 'mu-parser' has an interrupted revive; run `agentctl revive mu-parser \
+             --expected-token sha256:"
+        ),
+        "the old name got the bare refusal: {launch_args}"
+    );
+    assert!(launch_args.contains("except old-1"), "{launch_args}");
+    for error in [
+        fixture
+            .manager()
+            .refresh_profile("mu-worker")
+            .unwrap_err()
+            .to_string(),
+        fixture
+            .manager()
+            .mark_fresh_revive("mu-worker", "the operator asked")
+            .unwrap_err()
+            .to_string(),
+        fixture
+            .manager()
+            .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(
+            error.contains("mu-parser") && error.contains("except old-1"),
+            "a door kept the raw name: {error}"
+        );
+    }
+    assert!(
+        revive_journal.is_file() && carry.is_file(),
+        "a refusal spent what it named"
+    );
+    assert_eq!(
+        fixture.manager().read_record("mu-parser").unwrap().token,
+        token
+    );
+}
+
 fn standing_replace(fixture: &Fixture, token: &str, name: &str, new: &str, phase: &str) -> PathBuf {
     let restarts = fixture.root.join("registry/.restarts");
     agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
@@ -4496,8 +19294,11 @@ fn standing_replace(fixture: &Fixture, token: &str, name: &str, new: &str, phase
         &path,
         &json!({
             "schema": "agentctl-restart/v1", "name": name, "token": token,
-            "session": "fresh", "phase": phase,
-            "harness_switch": {"from": "muse", "harness": "muse", "profile": null, "session": "fresh"},
+            // One session per operation: two journals sharing one
+            // would ask the handoff proof a question these tests
+            // aren't about.
+            "session": format!("fresh-{token}"), "phase": phase,
+            "harness_switch": {"from": "muse", "harness": "muse", "profile": null, "session": format!("fresh-{token}")},
             "replace": {"new_name": new, "brief": "b", "digest": "d"},
         }),
     )
@@ -6278,6 +21079,24 @@ fn every_new_plan_refuses_a_switch_journal_and_a_pending_revive_names_it() {
     );
     let all = fixture.manager().revive_all(true, TIMEOUT).unwrap();
     assert_eq!(all["blocked"], 1, "{all}");
+    // The journal's own command isn't a new plan, though. It binds
+    // the token and the recorded profile first, then plans the
+    // published rerun the real command below takes, so the dry run
+    // doesn't refuse work its own rerun finishes.
+    let plan = fixture
+        .manager()
+        .harness_switch_plan("worker", "claude-fast", &after.token)
+        .unwrap_or_else(|error| panic!("the plan refused its own rerun: {error}"));
+    assert_eq!(plan["action"], "harness-switch-plan", "{plan}");
+    assert_eq!(plan["rerun"], "published", "{plan}");
+    assert_eq!(plan["phase"], "exited", "{plan}");
+    assert!(
+        plan["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("carry the archived queue again"),
+        "{plan}"
+    );
     for error in [
         fixture
             .manager()
@@ -6294,7 +21113,7 @@ fn every_new_plan_refuses_a_switch_journal_and_a_pending_revive_names_it() {
         fixture.manager().refresh_profile("worker").unwrap_err(),
         fixture
             .manager()
-            .harness_switch_plan("worker", "claude-fast", &after.token)
+            .harness_switch_plan("worker", "some-other-profile", &after.token)
             .unwrap_err(),
         fixture
             .manager()
@@ -6347,6 +21166,21 @@ fn a_handoff_rerun_revives_a_dead_switch_lane() {
         .revive("worker", true, None, TIMEOUT)
         .unwrap();
     assert_eq!(plan["action"], "blocked", "{plan}");
+    // Its own dry plan says what the rerun actually does: this lane
+    // is proved dead, so promising only the handoff work for a
+    // generation already running would hide the revive.
+    let plan = fixture
+        .manager()
+        .harness_switch_plan("worker", "codex-fast", &after.token)
+        .unwrap_or_else(|error| panic!("the dead handoff didn't plan: {error}"));
+    assert_eq!(plan["rerun"], "handoff", "{plan}");
+    assert!(
+        plan["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("bring the lane back through a revive"),
+        "{plan}"
+    );
     let result = switch_rerun(&fixture, &after.token, true).unwrap();
     assert_eq!(result["notes"], json!([]), "{result}");
     assert!(!journal.exists(), "{result}");
@@ -6664,25 +21498,67 @@ fn a_duplicate_replace_journal_never_exits_the_taught_lane_again() {
 
 #[test]
 fn a_journal_copy_that_wont_go_leaves_the_handoff_reachable() {
-    // The sweep removes duplicates first and this run's journal
-    // last, so a copy that won't go leaves the exact-token handoff
-    // and the marker standing for the rerun the note names, rather
-    // than manufacturing the leftover-alone shape on its own.
+    // Cleanup judges the whole set and stops at the first copy
+    // that won't go, so the exact-token handoff and the marker
+    // stand for the rerun the note names rather than the sweep
+    // manufacturing the leftover-alone shape on its own. The
+    // directory turns read-only only once cleanup is next, because
+    // a claim that can't stamp its attempt mayn't run at all --
+    // that's the second arm below.
     use std::os::unix::fs::PermissionsExt as _;
     let (fixture, after, journal) = owed_switch();
     let old = crash_duplicate(&fixture, &journal, "oldtokenprobe789");
     let directory = fixture.root.join("registry/.restarts");
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+    let held = directory.clone();
+    super::super::revive::act_once("fresh-before-cleanup", move || {
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o500)).unwrap();
+    });
     let result = switch_rerun(&fixture, &after.token, true);
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
     let result = result.unwrap();
+    let notes = result["notes"].to_string();
     assert!(
-        result["notes"]
-            .to_string()
-            .contains("journals couldn't all be removed"),
+        notes.contains("journal cleanup owed") && notes.contains("couldn't be removed"),
         "{result}"
     );
     assert!(journal.exists() && old.exists(), "{result}");
+    assert!(
+        fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "the marker went beside journals that stand"
+    );
+    let result = switch_rerun(&fixture, &after.token, true).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists() && !old.exists(), "{result}");
+
+    // Read-only from the start is an error rather than a note. The
+    // attempt stamp is what every later standing proof asks about,
+    // so the run mayn't carry on unproved, and the handoff move,
+    // the published copy and the cleanup all write to the same
+    // directory besides. Nothing is claimed, though, which is what
+    // leaves the handoff reachable once the directory is writable.
+    let (fixture, after, journal) = owed_switch();
+    let old = crash_duplicate(&fixture, &journal, "oldtokenprobe790");
+    let standing = (fs::read(&journal).unwrap(), fs::read(&old).unwrap());
+    let directory = fixture.root.join("registry/.restarts");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+    let error = switch_rerun(&fixture, &after.token, true);
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = error.unwrap_err().to_string();
+    assert!(
+        error.contains("couldn't be stamped with this attempt")
+            && error.contains("once that directory is writable"),
+        "{error}"
+    );
+    assert_eq!(
+        (fs::read(&journal).unwrap(), fs::read(&old).unwrap()),
+        standing,
+        "a refused claim rewrote a journal"
+    );
     assert!(
         fixture
             .manager()
@@ -6828,21 +21704,23 @@ fn finish_crashed_handoff(fixture: &Fixture, record: &AgentRecord, label: &str) 
         result.get("departure").is_none(),
         "{label}: the rerun prepared a departure a handoff had already settled: {result}"
     );
-    // The processed brief doesn't carry into the new queue, so the
-    // handoff queues it again and the fake can't prove Muse
-    // read-back (see `typed`): it quarantines as possibly
-    // submitted, the journal keeps the brief it still owes in the
-    // current copy alone, and an inspected rerun is the designed
-    // remedy. That rerun is also what has to sweep a crash copy
-    // the `brief_owed` patch left behind.
-    let notes = result["notes"].to_string();
-    assert!(notes.contains("--brief-inspected"), "{label}: {result}");
-    let mut options = replace_options("New work");
-    options.brief_inspected = true;
-    let result = fixture
-        .manager()
-        .replace("mu-worker", &options)
-        .unwrap_or_else(|error| panic!("{label}: the inspected rerun refused: {error}"));
+    // The claimed journal names the brief even though the ordinary
+    // revive's fresh block doesn't, so the carry brings the
+    // processed brief over as the delivered task it is. Queueing
+    // it again was the old answer: the fake can't prove Muse
+    // read-back (see `typed`), so a delivered task quarantined as
+    // possibly submitted and needed an inspected rerun to close a
+    // journal nobody owed work on.
+    assert_eq!(
+        result["replace"]["brief_delivered"], true,
+        "{label}: {result}"
+    );
+    assert!(
+        result["queued_carried"].as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|row| row["id"] == "brief-1" && row["lane"] == "processed")),
+        "{label}: the processed brief didn't carry: {result}"
+    );
     assert_eq!(result["notes"], json!([]), "{label}: {result}");
     assert!(
         result.get("departure").is_none(),
@@ -6878,6 +21756,39 @@ fn finish_crashed_handoff(fixture: &Fixture, record: &AgentRecord, label: &str) 
     );
     assert_nothing_typed(fixture, &["/exit"]);
     result
+}
+
+#[test]
+fn a_dead_handoff_rerun_says_it_revived_the_lane() {
+    // #3437 loser retirement, cold delta. A lane that died after
+    // its handoff journal was kept really comes back through a
+    // revive on this rerun, and the result still said nothing was
+    // revived, exited or recycled again. Consumers reading
+    // `rerun` or `detail` got a false answer, even though the
+    // token the revive minted stood in the same document.
+    let (fixture, record, _journal) = realistic_handoff(true);
+    kill_lane(&fixture, &record);
+    forget_typed(&fixture);
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_or_else(|error| panic!("the dead handoff rerun refused: {error}"));
+    assert_eq!(result["rerun"], "handoff", "{result}");
+    assert_ne!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        record.token,
+        "no revive minted a generation, so this proves nothing: {result}"
+    );
+    let detail = result["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("brought the lane back through a revive"),
+        "{result}"
+    );
+    assert!(
+        !detail.contains("nothing was revived")
+            && !detail.contains("revived, exited and recycled nothing"),
+        "{result}"
+    );
 }
 
 #[test]
@@ -7159,8 +22070,11 @@ fn a_pre_move_journal_never_lands_over_another_journal() {
     // destroy. The post-revive move wrote its destination blind,
     // which a freshly minted token made hard to reach; the
     // record's token is a path another journal can already hold,
-    // so the move refuses there and both journals stand byte for
-    // byte, with no revive started behind the refusal.
+    // so the move refuses there and that journal stands byte for
+    // byte, with no revive started behind the refusal. This
+    // operation's own journal takes the claim's identity stamp
+    // before the move refuses, which the claim promises is the
+    // only field it touches, since the run may still refuse.
     let (fixture, record, journal) = realistic_handoff(true);
     let old = pre_move_journal(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN);
     let mut other = agent::read_private_json(&old).unwrap();
@@ -7182,8 +22096,21 @@ fn a_pre_move_journal_never_lands_over_another_journal() {
     assert!(error.contains("a different journal stands"), "{error}");
     assert!(error.contains("wasn't overwritten"), "{error}");
     assert_eq!(
-        (fs::read(&old).unwrap(), fs::read(&destination).unwrap()),
-        before
+        fs::read(&destination).unwrap(),
+        before.1,
+        "the other operation's journal changed"
+    );
+    let mut after = agent::read_private_json(&old).unwrap();
+    for key in ["operation_id", "attempt_id"] {
+        assert!(
+            after.as_object_mut().unwrap().remove(key).is_some(),
+            "{key} wasn't stamped by the claim: {after}"
+        );
+    }
+    assert_eq!(
+        after,
+        serde_json::from_slice::<Value>(&before.0).unwrap(),
+        "the refusal changed something besides this attempt's identity"
     );
     assert!(
         !fixture
@@ -7648,4 +22575,4788 @@ fn an_explicit_promote_refuses_a_pinned_record_and_names_the_owed_handoff() {
         fixture.manager().load("worker").unwrap().lifecycle,
         "launch_failed"
     );
+}
+
+/// What a real stop and fresh start left standing: the fresh
+/// lane's token, its whole queue tree with a prompt of its own in
+/// it, and the text typed anywhere up to that moment. A loser that
+/// proves its generation leaves all three exactly as they stand.
+type FreshLane =
+    Arc<std::sync::Mutex<Option<(String, QueueTree, Vec<String>, BTreeMap<String, String>)>>>;
+
+/// Stop whoever answers to `name`, start a fresh lane there
+/// through the production commands, and queue the fresh lane a
+/// prompt of its own. This is the crossing the state table asked
+/// for (#3437 review): the token rewrites the older winner tests
+/// plant can't show that a stop really was allowed in the window,
+/// or that the fresh lane's queue is a different queue.
+fn stop_and_start_fresh(
+    fixture: &Fixture,
+    name: &str,
+    start: &dyn Fn(&Fixture),
+) -> (String, QueueTree, Vec<String>, BTreeMap<String, String>) {
+    *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+    fixture
+        .manager()
+        .stop(name)
+        .unwrap_or_else(|error| panic!("the stop in the window refused: {error}"));
+    start(fixture);
+    fixture
+        .manager()
+        .queue_identified(name, "the winner's own work", None, None, Some("winner-1"))
+        .unwrap();
+    (
+        fixture.manager().load(name).unwrap().token,
+        queue_tree(fixture, name),
+        fixture.client.runs.lock().unwrap().clone(),
+        fixture.client.herdr_names.lock().unwrap().clone(),
+    )
+}
+
+fn fresh_lane_at(
+    fixture: &Arc<Fixture>,
+    name: &'static str,
+    point: &'static str,
+    start: impl Fn(&Fixture) + 'static,
+) -> FreshLane {
+    let planted: FreshLane = Arc::new(std::sync::Mutex::new(None));
+    let probe = Arc::clone(&planted);
+    let fixture = Arc::clone(fixture);
+    super::super::revive::act_once(point, move || {
+        *probe.lock().unwrap() = Some(stop_and_start_fresh(&fixture, name, &start));
+    });
+    planted
+}
+
+fn start_fresh_muse(name: &'static str) -> impl Fn(&Fixture) {
+    move |fixture: &Fixture| {
+        fixture
+            .manager()
+            .start(
+                name,
+                &fixture.root,
+                StartOptions {
+                    harness: "muse".to_owned(),
+                    harness_args: strings(&["--approval-mode", "never"]),
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("the fresh start in the window refused: {error}"));
+    }
+}
+
+/// The loser left the fresh lane exactly as the stop and start
+/// left it: same token, same queue tree whole, and nothing typed
+/// anywhere since.
+fn assert_fresh_lane_untouched(fixture: &Fixture, name: &str, planted: &FreshLane) {
+    let (token, tree, runs, names) = planted
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the fresh lane never landed in the window");
+    assert_eq!(
+        fixture.manager().load(name).unwrap().token,
+        token,
+        "the loser moved the fresh lane's record"
+    );
+    assert_eq!(
+        queue_tree(fixture, name),
+        tree,
+        "the loser carried into or drained the fresh lane's queue"
+    );
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        runs,
+        "the loser typed into a pane after the fresh lane landed"
+    );
+    assert_eq!(
+        *fixture.client.herdr_names.lock().unwrap(),
+        names,
+        "the loser renamed a pane after the fresh lane landed"
+    );
+}
+
+#[test]
+fn a_fresh_lane_before_the_carry_collects_no_archived_queue() {
+    // #3437 review, the original carry. `finish_revive` unlinks the
+    // revive journal and drops its locks, and the wrapper then
+    // copied the archive by name with no lock and no generation
+    // check, so an operator who stopped the published lane and
+    // started a fresh one in that window got the old task's queue
+    // in the fresh lane and a drain behind it that could type the
+    // brief there. A bare revive is the shape a compliant stop can
+    // still cross, since a switch or restart journal pins the name;
+    // the carry proves the published token inside its own lock now,
+    // and the archive keeps the queue whole.
+    let fixture = Arc::new(finished_muse("mu-worker"));
+    fixture
+        .manager()
+        .queue_identified("mu-worker", "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let planted = fresh_lane_at(
+        &fixture,
+        "mu-worker",
+        "revive-before-queue-carry",
+        start_fresh_muse("mu-worker"),
+    );
+
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since its revive published a generation"),
+        "{error}"
+    );
+    assert_fresh_lane_untouched(&fixture, "mu-worker", &planted);
+    assert!(
+        fixture
+            .root
+            .join(format!(
+                "registry/archive/mu-worker-{token}/queue/inbox/old-1.json"
+            ))
+            .is_file(),
+        "the archive lost the queue the carry refused to move"
+    );
+}
+
+#[test]
+fn a_fresh_lane_between_drain_probes_is_not_drained_for_the_loser() {
+    // #3437 review, the drain behind the carry. A bound carry on
+    // its own still handed the drain's minute to whoever took the
+    // name in it, because each probe loaded by name and delivered
+    // while working. The carried prompt is a slash command, which
+    // waits for an idle pane, so the first probe really blocks and
+    // the drain really is between probes with no lock held when the
+    // operator stops the published lane and starts a fresh one with
+    // a prompt of its own. The next probe proves the published
+    // generation in its hold and refuses, rather than typing the
+    // winner's work for this revive.
+    let fixture = Arc::new(Fixture::new());
+    fixture.use_pane("drain-winner-3437");
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "cx-worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                resume: Some("cx-conversation".to_owned()),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    fixture
+        .manager()
+        .queue_identified("cx-worker", "/status", None, None, Some("old-1"))
+        .unwrap();
+    let before = fixture.manager().load("cx-worker").unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(before.pane_id.clone().unwrap());
+    fixture.client.started.store(false, Ordering::Relaxed);
+
+    // The pane goes working only once the carry has crossed, so the
+    // relaunch itself judges an ordinary lane; the fresh lane then
+    // lands in the lock-free wait that follows the blocked probe.
+    let planted: FreshLane = Arc::new(std::sync::Mutex::new(None));
+    let probe = Arc::clone(&planted);
+    let racing = Arc::clone(&fixture);
+    super::super::revive::act_once("revive-before-queue-drain", move || {
+        *racing.client.status.lock().unwrap() = Some("working".to_owned());
+        let fixture = Arc::clone(&racing);
+        super::super::revive::act_once("drain-between-probes", move || {
+            *probe.lock().unwrap() =
+                Some(stop_and_start_fresh(&fixture, "cx-worker", &|fixture| {
+                    fixture
+                        .manager()
+                        .start(
+                            "cx-worker",
+                            &fixture.root,
+                            StartOptions {
+                                harness: "codex".to_owned(),
+                                resume: Some("winner-conversation".to_owned()),
+                                harness_args: vec!["--yolo".to_owned()],
+                                ..StartOptions::default()
+                            },
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("the fresh start in the window refused: {error}")
+                        });
+                }));
+        });
+    });
+
+    let error = fixture
+        .manager()
+        .revive("cx-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since its revive published a generation"),
+        "{error}"
+    );
+    assert_fresh_lane_untouched(&fixture, "cx-worker", &planted);
+}
+
+#[test]
+fn a_rerun_the_name_moved_past_carries_and_drains_nothing() {
+    // #3437 review, the published rerun. Its carry already proved
+    // the standing, but the drain behind it fed on whoever answered
+    // to the name, and the waiting read between them did too. A
+    // compliant stop can't cross the standing journal on its own,
+    // and a concurrent rerun can't finish first any more either,
+    // since the operation lock refuses it at entry. What still
+    // crosses is a build that doesn't take that lock finishing the
+    // operation and cleaning its journal and debt up, after which
+    // an operator stops the lane and starts a fresh one with work
+    // of its own. The loser meets that lane at its carry in one leg
+    // and at its drain in the other, and refuses in both.
+    for point in ["revive-before-queue-carry", "revive-before-queue-drain"] {
+        let fixture = Arc::new(finished_muse("worker"));
+        write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+        fixture
+            .manager()
+            .queue_identified("worker", "also fix old-1", None, None, Some("old-1"))
+            .unwrap();
+        fixture
+            .manager()
+            .cancel_message("worker", "old-1", "not wanted after all")
+            .unwrap();
+        *fixture.client.screen_after_run.lock().unwrap() = Some(
+            "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+        );
+        let before = fixture.manager().load("worker").unwrap();
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{}.json", before.token));
+        let switch = |fixture: &Fixture, expected: &str| {
+            fixture.manager().harness_switch(
+                "worker",
+                "codex-fast",
+                expected,
+                false,
+                TIMEOUT,
+                TIMEOUT,
+                true,
+                false,
+            )
+        };
+        super::super::revive::kill_once("revive-journal-removed");
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            switch(&fixture, &before.token)
+        }));
+        assert!(crashed.is_err(), "{point}: the kill didn't land");
+        assert!(journal.is_file(), "{point}");
+        // Work that arrived for the published lane after the kill:
+        // the rerun drains whatever waits, so this is what gives
+        // its drain a probe to refuse in.
+        fixture
+            .manager()
+            .queue_identified("worker", "an arrival", None, None, Some("arrival-1"))
+            .unwrap();
+        let planted: FreshLane = Arc::new(std::sync::Mutex::new(None));
+        let probe = Arc::clone(&planted);
+        let racing = Arc::clone(&fixture);
+        let racing_journal = journal.clone();
+        super::super::revive::act_once(point, move || {
+            // The older build's finished cleanup, which is the only
+            // state a compliant stop can cross.
+            fs::remove_file(&racing_journal).unwrap();
+            let debts = racing.root.join("registry/.revive-debts");
+            if debts.is_dir() {
+                for entry in fs::read_dir(&debts).unwrap() {
+                    fs::remove_file(entry.unwrap().path()).unwrap();
+                }
+            }
+            *probe.lock().unwrap() = Some(stop_and_start_fresh(
+                &racing,
+                "worker",
+                &start_fresh_muse("worker"),
+            ));
+        });
+
+        let error = switch(&fixture, &before.token).unwrap_err().to_string();
+        assert!(
+            error.contains("agent was replaced since it was read"),
+            "{point}: {error}"
+        );
+        assert_fresh_lane_untouched(&fixture, "worker", &planted);
+        assert!(
+            !journal.exists(),
+            "{point}: the loser brought the finished operation's journal back"
+        );
+    }
+}
+
+#[test]
+fn a_fresh_lane_in_a_plain_restarts_tail_gets_no_notice_or_rename() {
+    // #3437 review, plain restart's tail. The journal removal was
+    // unconditional and everything after it ran by name — an
+    // unlocked load, the pane rename, peer re-pins, the public slot
+    // rebind and a re-arm notice — with only the custody
+    // consumption noticing the token had moved. Removing the
+    // journal is exactly what opens the name to a compliant stop,
+    // so the operator below really can stop the relaunched lane and
+    // start a fresh one with work of its own before the load. Each
+    // cluster proves the published generation in its own hold now,
+    // and the loser refuses before its notice can name somebody
+    // else's stopped background items to the fresh lane.
+    let fixture = Arc::new(finished_muse("mu-worker"));
+    fixture
+        .manager()
+        .queue_identified("mu-worker", "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let planted = fresh_lane_at(
+        &fixture,
+        "mu-worker",
+        "restart-before-load",
+        start_fresh_muse("mu-worker"),
+    );
+
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agent was replaced since its revive published a generation"),
+        "{error}"
+    );
+    assert_fresh_lane_untouched(&fixture, "mu-worker", &planted);
+    assert!(
+        !fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"))
+            .exists(),
+        "the restart's own journal came back"
+    );
+}
+
+#[test]
+fn a_failed_switch_carry_keeps_the_journal_on_both_runs() {
+    // #3437 review. A carry that didn't finish mustn't read as a
+    // completed switch on either run. The original run carries
+    // inside the revive journal now, so a failure or a kill there
+    // leaves the candidate published with its marker, the revive
+    // journal at `published`, the switch's own `exited` journal,
+    // and the debt owed, and the error names the switch rerun that
+    // can finish it rather than a bare revive that fence refuses.
+    // A published rerun meeting an archive an older build never
+    // carried refuses in the tail instead, because the handoff
+    // copy would file the operation under the live token and a
+    // handoff rerun carries nothing. The copy itself was a plain
+    // `fs::copy` besides: a kill inside it left a partial document
+    // under the prompt's own name, which the rerun read as a
+    // duplicate. Copies land whole through a synced temporary and a
+    // hard link now, so the kill leg finds no target at all and the
+    // rerun copies the exact archived bytes.
+    for shape in ["original-fail", "rerun-fail", "kill-staged"] {
+        let fixture = finished_muse("worker");
+        write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+        fixture
+            .manager()
+            .queue_identified("worker", "also fix old-1", None, None, Some("old-1"))
+            .unwrap();
+        fixture
+            .manager()
+            .cancel_message("worker", "old-1", "not wanted after all")
+            .unwrap();
+        *fixture.client.screen_after_run.lock().unwrap() = Some(
+            "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+        );
+        let before = fixture.manager().load("worker").unwrap();
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{}.json", before.token));
+        let switch = |fixture: &Fixture| {
+            fixture.manager().harness_switch(
+                "worker",
+                "codex-fast",
+                &before.token,
+                false,
+                TIMEOUT,
+                TIMEOUT,
+                true,
+                false,
+            )
+        };
+        if shape == "rerun-fail" {
+            super::super::revive::kill_once("revive-journal-removed");
+            let crashed =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| switch(&fixture)));
+            assert!(crashed.is_err(), "{shape}: the kill didn't land");
+            // This build already carried, so the published rerun
+            // would copy nothing and the staged checkpoint would
+            // never fire. Taking the copy back out leaves the
+            // older-build state that rerun exists to finish.
+            uncarry(&fixture.manager().queue("worker").unwrap(), &["old-1"]);
+            super::super::revive::fail_once("revive-queue-copy-staged");
+            let error = switch(&fixture).unwrap_err().to_string();
+            assert!(
+                error.contains("couldn't be carried") && error.contains("journal remains"),
+                "{shape}: {error}"
+            );
+        } else if shape == "original-fail" {
+            super::super::revive::fail_once("revive-queue-copy-staged");
+            let error = switch(&fixture).unwrap_err().to_string();
+            assert!(
+                error.contains("couldn't be carried")
+                    && error.contains("the revive journal stands for a rerun")
+                    && error.contains("this operation's own journal stands beside it")
+                    && error.contains("rerun the same harness switch"),
+                "{shape}: {error}"
+            );
+        } else {
+            super::super::revive::kill_once("revive-queue-copy-staged");
+            let crashed =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| switch(&fixture)));
+            assert!(crashed.is_err(), "{shape}: the kill didn't land");
+        }
+        // Inside the revive journal: the candidate published, but
+        // the journal still pins the name, so the record reads raw.
+        let inside = shape != "rerun-fail";
+        let revive_journal = fixture
+            .root
+            .join(format!("registry/.revives/{}.json", before.token));
+        assert_eq!(
+            revive_journal.exists(),
+            inside,
+            "{shape}: the revive journal stands on the wrong side of the unlink"
+        );
+        if inside {
+            let doc = agent::read_private_json(&revive_journal).unwrap();
+            assert_eq!(doc["phase"], "published", "{shape}: {doc}");
+            assert!(
+                fixture.manager().load("worker").is_err(),
+                "{shape}: the standing journal no longer pins the name"
+            );
+        }
+        let published = if inside {
+            fixture.manager().read_record("worker").unwrap()
+        } else {
+            fixture.manager().load("worker").unwrap()
+        };
+        let debt = queue_debt(&fixture, &published.token);
+        assert_eq!(debt["queue"]["carry"], "owed", "{shape}: {debt}");
+        assert_ne!(published.token, before.token, "{shape}");
+        assert!(
+            published.extra.contains_key("harness_switch"),
+            "{shape}: the marker went with a half-carried archive"
+        );
+        let doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(doc["phase"], "exited", "{shape}: {doc}");
+        assert!(
+            !fixture
+                .root
+                .join(format!("registry/.restarts/{}.json", published.token))
+                .exists(),
+            "{shape}: the handoff copy stranded the archive"
+        );
+        let queue = fixture.manager().queue("worker").unwrap();
+        assert!(
+            !queue.join("cancelled/old-1.json").exists(),
+            "{shape}: a torn copy stood under the prompt's own name"
+        );
+
+        let result = switch(&fixture)
+            .unwrap_or_else(|error| panic!("{shape}: the rerun didn't finish: {error}"));
+        assert_eq!(result["notes"], json!([]), "{shape}: {result}");
+        assert_eq!(
+            fs::read(queue.join("cancelled/old-1.json")).unwrap(),
+            fs::read(fixture.root.join(format!(
+                "registry/archive/worker-{}/queue/cancelled/old-1.json",
+                before.token
+            )))
+            .unwrap(),
+            "{shape}: the rerun didn't copy the archived document whole"
+        );
+        assert!(
+            !journal.exists(),
+            "{shape}: a finished switch left its journal"
+        );
+        assert!(
+            !fixture
+                .manager()
+                .load("worker")
+                .unwrap()
+                .extra
+                .contains_key("harness_switch"),
+            "{shape}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_restart_carry_keeps_its_journal_and_sends_no_notice() {
+    // #3437 review. Plain restart removed its journal
+    // unconditionally after its second drain, ignoring both a carry
+    // error and a drain error, so a half-carried archive read as a
+    // completed restart with a re-arm notice on top. The carry runs
+    // inside the revive journal now, after the candidate publishes,
+    // so its failure also has to be worded for what actually
+    // happened: the harness relaunched, both journals and the debt
+    // stand, and the restart rerun finishes its own interrupted
+    // relaunch.
+    let fixture = finished_muse("mu-worker");
+    fixture
+        .manager()
+        .queue_identified("mu-worker", "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    super::super::revive::fail_once("revive-queue-copy-staged");
+
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("relaunched and published its harness")
+            && error.contains("couldn't be carried")
+            && error.contains("its restart journal remains at")
+            && error.contains("rerun `agentctl restart mu-worker`")
+            && !error.contains("pane holds a shell"),
+        "{error}"
+    );
+    assert!(journal.is_file(), "the restart took its journal anyway");
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    let doc = agent::read_private_json(&revive_journal).unwrap();
+    assert_eq!(doc["phase"], "published", "{doc}");
+    let published = fixture.manager().read_record("mu-worker").unwrap();
+    assert_ne!(published.token, token);
+    let debt = queue_debt(&fixture, &published.token);
+    assert_eq!(debt["queue"]["carry"], "owed", "{debt}");
+    assert_eq!(debt["queue"]["operation"], "restart", "{debt}");
+    assert!(
+        fixture
+            .root
+            .join(format!(
+                "registry/archive/mu-worker-{token}/queue/inbox/old-1.json"
+            ))
+            .is_file(),
+        "the archive lost the queue"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("You were restarted in place")),
+        "the re-arm notice went out over a half-carried queue"
+    );
+
+    // The rerun the error names resumes the interrupted relaunch
+    // and finishes it, rather than meeting the pending journal as a
+    // stranger or launching a second generation.
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_or_else(|error| panic!("the restart rerun didn't finish: {error}"));
+    assert!(
+        !journal.exists(),
+        "a finished restart left its journal: {result}"
+    );
+    assert!(
+        !revive_journal.exists(),
+        "a finished restart left the revive journal: {result}"
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(
+        ["inbox", "inbox.v2", "inflight", "processed", "failed"]
+            .iter()
+            .any(|lane| queue.join(format!("{lane}/old-1.json")).is_file()),
+        "the rerun never carried old-1: {result}"
+    );
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        published.token,
+        "the rerun launched a second generation: {result}"
+    );
+}
+
+/// Take the carry back out of the live queue, leaving the state a
+/// build that carried behind the unlink left when it crashed there:
+/// the debt owed, the archive whole, and nothing crossed. This build
+/// carries inside the revive journal, so no kill point reaches that
+/// scene any more, but an upgrade rerun still meets it and the debt
+/// routes exist to collect it. Barriers the operation queued
+/// directly stay, since they weren't carry work. Every id named has
+/// to actually stand in the queue, or the scene proves nothing and a
+/// future placement change would make it vacuous in silence.
+fn uncarry(queue: &Path, ids: &[&str]) {
+    for id in ids {
+        let mut removed = 0;
+        for lane in [
+            "inbox",
+            "inbox.v2",
+            "inflight",
+            "processed",
+            "failed",
+            "cancelled",
+            "cancel",
+        ] {
+            for name in [format!("{id}.json"), format!("{id}.json.error")] {
+                if fs::remove_file(queue.join(lane).join(name)).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        assert!(
+            removed > 0,
+            "{id} wasn't in the live queue, so this scene proves nothing"
+        );
+    }
+}
+
+/// The queue debt standing for `token`, read as the document on disk.
+fn queue_debt(fixture: &Fixture, token: &str) -> Value {
+    let path = fixture
+        .root
+        .join(format!("registry/.revive-debts/{token}.json"));
+    let debt = agent::read_private_json(&path)
+        .unwrap_or_else(|error| panic!("no queue debt stands at {}: {error}", path.display()));
+    assert!(
+        debt["queue"].is_object(),
+        "the debt recorded no queue: {debt}"
+    );
+    debt
+}
+
+/// A prompt the old generation already processed, with a pending
+/// copy of the same id beside it. Only the recorded processed ids
+/// can tell a later carry not to replay that copy, since the live
+/// queue it would land in has never seen the id.
+fn queue_processed_and_pending(fixture: &Fixture, name: &str) {
+    fixture
+        .manager()
+        .queue_identified(name, "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    fixture
+        .manager()
+        .queue_identified(name, "already typed", None, None, Some("done-1"))
+        .unwrap();
+    let queue = fixture.manager().queue(name).unwrap();
+    let processed = queue.join("processed");
+    agent::create_private_directory(&processed, "test processed lane", false, false).unwrap();
+    fs::copy(
+        queue.join("inbox/done-1.json"),
+        processed.join("done-1.json"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_bare_revive_killed_after_the_journal_unlink_leaves_its_queue_debt() {
+    // #3437 replace-custody, class 2, rows II-D15/D16/F18. A bare
+    // revive was the shape with no route at all: the journal went,
+    // the candidate was live, and nothing on disk said the archive's
+    // queue was still owed, so a live lane's skip was the only
+    // answer anybody got. The debt stands before the unlink now,
+    // keyed to the published token, and it still says its carry is
+    // owed when the finish returns, because the wrapper's drain has
+    // to merge what it delivered into the processed proof first.
+    //
+    // Two scenes share the assertions, since the shortcut serves
+    // both. This build carries inside the journal, so a kill after
+    // the unlink leaves debt and carry both durable with only the
+    // amendment owed. A build that carried behind the unlink
+    // crashed in that window instead, leaving the debt owed beside
+    // a queue the archive never reached; taking the copy back out
+    // is that upgrade state, and it's the leg that proves the
+    // shortcut collects from the archive alone rather than calling
+    // a standing copy its own earlier attempt.
+    for scene in ["this-build", "older-build"] {
+        let fixture = finished_muse("mu-worker");
+        queue_processed_and_pending(&fixture, "mu-worker");
+        dead_lane(&fixture);
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        let journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+        super::super::revive::kill_once("revive-journal-removed");
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.manager().revive("mu-worker", false, None, TIMEOUT)
+        }));
+        assert!(crashed.is_err(), "{scene}: the kill didn't land");
+        assert!(
+            !journal.exists(),
+            "{scene}: the revive journal still stands"
+        );
+        let published = fixture.manager().load("mu-worker").unwrap();
+        assert_ne!(published.token, token, "{scene}");
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        assert!(
+            queue.join("inbox/old-1.json").is_file(),
+            "{scene}: the carry hadn't crossed inside the journal"
+        );
+        if scene == "older-build" {
+            uncarry(&queue, &["old-1"]);
+        }
+
+        let debt = queue_debt(&fixture, &published.token);
+        assert_eq!(
+            debt["queue"]["archive"],
+            format!("mu-worker-{token}"),
+            "{scene}"
+        );
+        assert_eq!(debt["queue"]["operation"], "revive", "{scene}");
+        assert_eq!(debt["queue"]["carry"], "owed", "{scene}: {debt}");
+        assert_eq!(debt["queue"]["cleanup"]["state"], "none", "{scene}");
+        assert_eq!(debt["queue"]["processed_ids"], json!(["done-1"]), "{scene}");
+        assert!(
+            debt["queue"]["operation_id"].as_str().is_some(),
+            "{scene}: a bare revive minted no operation identity: {debt}"
+        );
+
+        // The rerun launches nothing, types nothing, and finishes
+        // the queue instead.
+        let launches = fixture.client.environments.lock().unwrap().len();
+        let runs = fixture.client.runs.lock().unwrap().len();
+        let result = fixture
+            .manager()
+            .revive("mu-worker", false, None, TIMEOUT)
+            .unwrap_or_else(|error| panic!("{scene}: the debt rerun: {error}"));
+        assert_eq!(result["action"], "revive-debt", "{scene}: {result}");
+        assert_eq!(result["revive_debt_standing"], false, "{scene}: {result}");
+        assert!(
+            queue.join("inbox/old-1.json").is_file(),
+            "{scene}: old-1 never crossed"
+        );
+        assert!(
+            !queue.join("inbox/done-1.json").exists(),
+            "{scene}: the carry replayed a prompt the debt recorded as processed"
+        );
+        assert!(
+            !fixture
+                .root
+                .join(format!("registry/.revive-debts/{}.json", published.token))
+                .exists(),
+            "{scene}: a settled debt still stands"
+        );
+        assert_eq!(
+            fixture.client.environments.lock().unwrap().len(),
+            launches,
+            "{scene}: the rerun launched something"
+        );
+        assert_eq!(
+            fixture.client.runs.lock().unwrap().len(),
+            runs,
+            "{scene}: the debt settlement drained something"
+        );
+    }
+}
+
+#[test]
+fn a_plain_restart_and_a_replace_write_the_same_queue_debt() {
+    // #3437 replace-custody, class 2, rows II-F18/H2 and III-13/15.
+    // A restart's journal sits under the old token, where no rerun
+    // of the published lane ever looks, and a replace's handoff
+    // rerun carries nothing; the debt is what names the archive,
+    // the brief and the cleanup for both.
+    let fixture = finished_muse("mu-worker");
+    queue_processed_and_pending(&fixture, "mu-worker");
+    dead_lane(&fixture);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    super::super::revive::kill_once("revive-journal-removed");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture
+            .manager()
+            .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+    }));
+    assert!(crashed.is_err(), "the restart kill didn't land");
+    let published = fixture.manager().load("mu-worker").unwrap();
+    let debt = queue_debt(&fixture, &published.token);
+    assert_eq!(debt["queue"]["operation"], "restart");
+    assert_eq!(debt["queue"]["carry"], "owed");
+    assert_eq!(debt["queue"]["cleanup"]["state"], "owed");
+    assert_eq!(debt["queue"]["cleanup"]["journal"], format!("{token}.json"));
+    assert_eq!(debt["queue"]["processed_ids"], json!(["done-1"]));
+    let journal = agent::read_private_json(
+        &fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json")),
+    )
+    .unwrap();
+    assert_eq!(
+        debt["queue"]["operation_id"], journal["operation_id"],
+        "the debt and the restart journal name different operations"
+    );
+    // A bare revive finishes it, stale journal included, rather
+    // than minting a generation past the archive.
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "revive-debt", "{result}");
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(queue.join("inbox/old-1.json").is_file());
+    assert!(!queue.join("inbox/done-1.json").exists());
+    assert!(
+        !fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"))
+            .exists(),
+        "the stale restart journal still stands"
+    );
+
+    let fixture = finished_muse("mu-worker");
+    queue_processed_and_pending(&fixture, "mu-worker");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let mut options = replace_options("Fix the parser");
+    options.pending = ReplacePending::Cancel;
+    super::super::revive::kill_once("revive-journal-removed");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the replace kill didn't land");
+    let published = fixture.manager().read_record("mu-worker").unwrap();
+    let debt = queue_debt(&fixture, &published.token);
+    let journal = agent::read_private_json(
+        &fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json")),
+    )
+    .unwrap();
+    assert_eq!(debt["queue"]["operation"], "replace");
+    assert_eq!(debt["queue"]["carry"], "owed");
+    assert_eq!(debt["queue"]["cleanup"]["state"], "owed");
+    assert_eq!(debt["queue"]["processed_ids"], json!(["done-1"]));
+    assert_eq!(
+        debt["queue"]["brief"]["id"], journal["replace"]["message_id"],
+        "the debt doesn't name the journal's brief"
+    );
+    assert_eq!(
+        debt["queue"]["brief"]["digest"],
+        journal["replace"]["digest"]
+    );
+    assert_eq!(debt["queue"]["operation_id"], journal["operation_id"]);
+
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    // The fake can't prove Muse read-back, so the brief quarantines
+    // and the cleanup really is still owed. The debt says so with
+    // the note in it, where the journal recorded an owed brief and
+    // nothing else a kill could have kept.
+    let debt = queue_debt(&fixture, &published.token);
+    assert_eq!(debt["queue"]["carry"], "done");
+    assert_eq!(debt["queue"]["cleanup"]["state"], "owed");
+    assert!(
+        debt["queue"]["cleanup"]["notes"]
+            .to_string()
+            .contains("--brief-inspected"),
+        "{debt}"
+    );
+    assert_eq!(
+        debt["queue"]["cleanup"]["journal"],
+        format!("{}.json", published.token),
+        "the debt didn't follow its journal to the handoff copy"
+    );
+    options.brief_inspected = true;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        !fixture
+            .root
+            .join(format!("registry/.revive-debts/{}.json", published.token))
+            .exists(),
+        "a finished replace left its debt"
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(
+        !queue.join("inbox/done-1.json").exists(),
+        "the published rerun replayed the processed prompt"
+    );
+}
+
+#[test]
+fn concurrent_fresh_operations_refuse_before_anything_exits_or_recycles() {
+    // #3437 replace-custody, class 2, rows I-B23/D17/D18/D19. Two
+    // replaces expecting one generation each persisted a whole
+    // custody set from memory and wrote the one planned journal,
+    // and two reruns of a single operation were worse, since both
+    // had loaded the same set id and a generation proof can't tell
+    // them apart at all. Both contenders arrive here at the exact
+    // window — custody cancelled, journal planned, nothing exited
+    // — and both refuse before they settle, cancel, exit or
+    // recycle anything, leaving the holder's files byte for byte.
+    let fixture = Arc::new(finished_muse("mu-worker"));
+    let (script, log) = slotted_wrkslots(&fixture, "happy");
+    slot_the_lane(&fixture);
+    queue_old_prompts(&fixture, "mu-worker", true);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let custody = fixture
+        .root
+        .join(format!("registry/.restarts/custody/{token}.json"));
+    let mut options = slotted_replace_options();
+    options.pending = ReplacePending::Cancel;
+
+    let probe: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&probe);
+    let racing = Arc::clone(&fixture);
+    let racing_script = script.clone();
+    let racing_options = options.clone();
+    let racing_journal = journal.clone();
+    let racing_custody = custody.clone();
+    let racing_log = log.clone();
+    super::super::revive::act_once("fresh-before-journal", move || {
+        let before = (
+            fs::read(&racing_journal).unwrap(),
+            fs::read(&racing_custody).unwrap(),
+            fs::read_to_string(&racing_log).unwrap_or_default(),
+            racing.client.runs.lock().unwrap().clone(),
+            racing.client.keys_sent.lock().unwrap().clone(),
+        );
+        // The holder's journal and custody name one operation and
+        // one attempt, which is the identity a contender would
+        // otherwise have overwritten from memory.
+        let journal_doc: Value = serde_json::from_slice(&before.0).unwrap();
+        let custody_doc: Value = serde_json::from_slice(&before.1).unwrap();
+        assert!(
+            journal_doc["operation_id"].as_str().is_some(),
+            "{journal_doc}"
+        );
+        assert_eq!(custody_doc["operation_id"], journal_doc["operation_id"]);
+        assert_eq!(custody_doc["attempt_id"], journal_doc["attempt_id"]);
+        let mut manager = racing.manager();
+        manager.revive_wrkslots_executable = Some(racing_script.clone());
+        // A different operation, then a rerun of this very one, then
+        // a plain restart sharing their journal path.
+        let mut different = racing_options.clone();
+        different.brief = "Different work entirely".to_owned();
+        let mut errors = vec![
+            manager
+                .replace("mu-worker", &different)
+                .unwrap_err()
+                .to_string(),
+            manager
+                .replace("mu-worker", &racing_options)
+                .unwrap_err()
+                .to_string(),
+            manager
+                .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+                .unwrap_err()
+                .to_string(),
+        ];
+        assert_eq!(
+            fs::read(&racing_journal).unwrap(),
+            before.0,
+            "a contender rewrote the holder's journal"
+        );
+        assert_eq!(
+            fs::read(&racing_custody).unwrap(),
+            before.1,
+            "a contender rewrote or took the holder's custody"
+        );
+        assert_eq!(
+            fs::read_to_string(&racing_log).unwrap_or_default(),
+            before.2,
+            "a contender reached wrkslots, so it preflighted or recycled"
+        );
+        assert_eq!(
+            *racing.client.runs.lock().unwrap(),
+            before.3,
+            "a contender typed"
+        );
+        assert_eq!(
+            *racing.client.keys_sent.lock().unwrap(),
+            before.4,
+            "a contender sent keys, so it exited something"
+        );
+        seen.lock().unwrap().append(&mut errors);
+    });
+
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script.clone());
+    let result = manager.replace("mu-worker", &options).unwrap();
+    let errors = probe.lock().unwrap().clone();
+    assert_eq!(errors.len(), 3, "the contenders never ran");
+    for error in &errors {
+        assert!(
+            error.contains("already running")
+                && error.contains("before it settled, cancelled, exited or recycled"),
+            "{error}"
+        );
+    }
+    assert_eq!(result["action"], "replaced", "{result}");
+    // The quarantined brief is the fake's usual owed note, and the
+    // inspected rerun the note names finishes the holder's work
+    // once, with no contender's operation anywhere in it.
+    options.brief_inspected = true;
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script.clone());
+    let result = manager.replace("mu-worker", &options).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.contains(" recycle ") && !line.contains("--preflight"))
+            .count(),
+        1,
+        "the slot didn't recycle exactly once:\n{calls}"
+    );
+}
+
+#[test]
+fn a_journal_another_attempt_rewrote_refuses_the_standing_proof() {
+    // The operation lock keeps a compliant contender out, and this
+    // is the half for a build that doesn't take it (#3437
+    // replace-custody, class 2). The generation hasn't moved and
+    // no revive journal stands, so the old pair proof saw nothing
+    // wrong; the attempt in the judged standing is what catches a
+    // journal somebody else wrote during the wait, before the exit
+    // types anything.
+    let fixture = finished_muse("mu-worker");
+    queue_old_prompts(&fixture, "mu-worker", true);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let keys = fixture.client.keys_sent.lock().unwrap().clone();
+    let racing = journal.clone();
+    super::super::revive::act_once("fresh-before-journal", move || {
+        let mut doc = agent::read_private_json(&racing).unwrap();
+        assert!(doc["attempt_id"].as_str().is_some(), "{doc}");
+        doc["attempt_id"] = json!("00000000000000000000000000000000");
+        agent::atomic_json(&racing, &doc).unwrap();
+    });
+    let mut options = replace_options("Fix the parser");
+    options.pending = ReplacePending::Cancel;
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("replaced"), "{error}");
+    assert_eq!(
+        *fixture.client.keys_sent.lock().unwrap(),
+        keys,
+        "the exit typed past a journal another attempt wrote"
+    );
+    assert!(
+        journal.is_file(),
+        "the refusal took the other attempt's journal"
+    );
+    assert!(
+        fixture
+            .root
+            .join(format!("registry/.restarts/custody/{token}.json"))
+            .is_file(),
+        "the refusal spent custody it couldn't prove standing for"
+    );
+}
+
+/// How many times the fake pane was actually typed `needle`. The
+/// queue files a carry leaves standing aren't typing, so this reads
+/// the client's runs alone and a replay can't hide behind `any()`.
+fn typed_count(fixture: &Fixture, needle: &str) -> usize {
+    fixture
+        .client
+        .runs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|text| text.contains(needle))
+        .count()
+}
+
+#[test]
+fn a_switch_rerun_after_an_intervening_restart_types_nothing_twice() {
+    // #3437 replace-custody, class 3, rows II-F14/X4/X5. The first
+    // drain types the archived prompt into B, and B's processed copy
+    // is then the only live proof it crossed. An intervening restart
+    // publishes C from B's queue without that processed lane, so
+    // carrying the older archive again used to pass C's duplicate
+    // check and type the prompt a second time. This build's fence
+    // refuses that restart beside the switch journal, and the first
+    // leg pins that; the debt still has to protect the state an
+    // older build (which allowed the restart) leaves behind, so the
+    // other legs move the journal and debt aside while a real restart
+    // publishes C and then put both back exactly as they stood.
+    // `revive-queue-drained` is the harder kill, since it lands
+    // before the drain's delivery reaches the debt.
+    for point in ["fence", "fresh-before-handoff-copy", "revive-queue-drained"] {
+        let fixture = finished_muse("worker");
+        write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+        // A pending prompt refuses the switch at entry, so this one
+        // arrives during the exit in the exact document shape an
+        // enqueue writes, which is the window the carry exists for.
+        fixture
+            .manager()
+            .queue_identified("worker", "shape", None, None, Some("shape-1"))
+            .unwrap();
+        let queue = fixture.manager().queue("worker").unwrap();
+        let mut arrival = agent::read_private_json(&queue.join("inbox/shape-1.json")).unwrap();
+        fixture
+            .manager()
+            .cancel_message("worker", "shape-1", "shape only")
+            .unwrap();
+        arrival["id"] = json!("cross-1");
+        arrival["text"] = json!("fix the unique-crossing-prompt");
+        let inbox = queue.join("inbox/cross-1.json");
+        super::super::revive::act_once("fresh-before-revive", move || {
+            agent::atomic_json(&inbox, &arrival).unwrap();
+        });
+        *fixture.client.screen_after_run.lock().unwrap() = Some(
+            "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+        );
+        let before = fixture.manager().load("worker").unwrap();
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{}.json", before.token));
+        let switch = |fixture: &Fixture| {
+            fixture.manager().harness_switch(
+                "worker",
+                "codex-fast",
+                &before.token,
+                false,
+                TIMEOUT,
+                TIMEOUT,
+                true,
+                false,
+            )
+        };
+        super::super::revive::kill_once(if point == "fence" {
+            "fresh-before-handoff-copy"
+        } else {
+            point
+        });
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| switch(&fixture)));
+        assert!(
+            crashed.is_err(),
+            "{point}: the kill didn't land: {:?}",
+            crashed.ok()
+        );
+        assert_eq!(
+            typed_count(&fixture, "unique-crossing-prompt"),
+            1,
+            "{point}: the first drain didn't type the prompt exactly once: {:?}",
+            fixture.client.runs.lock().unwrap()
+        );
+        let published = fixture.manager().load("worker").unwrap();
+        let debt = fixture
+            .root
+            .join(format!("registry/.revive-debts/{}.json", published.token));
+        assert!(journal.is_file() && debt.is_file(), "{point}");
+        if point == "fence" {
+            let refused = fixture.manager().restart("worker", false, TIMEOUT, TIMEOUT);
+            assert!(
+                refused.is_err(),
+                "{point}: a restart walked past the switch: {refused:?}"
+            );
+        } else {
+            let held_journal = fixture.root.join("held-switch.json");
+            let held_debt = fixture.root.join("held-debt.json");
+            fs::rename(&journal, &held_journal).unwrap();
+            fs::rename(&debt, &held_debt).unwrap();
+            let restarted = fixture
+                .manager()
+                .restart("worker", false, TIMEOUT, TIMEOUT)
+                .unwrap_or_else(|error| panic!("{point}: the intervening restart: {error}"));
+            assert_eq!(restarted["action"], "restarted", "{point}: {restarted}");
+            assert_ne!(
+                fixture.manager().load("worker").unwrap().token,
+                published.token,
+                "{point}"
+            );
+            assert_eq!(
+                typed_count(&fixture, "unique-crossing-prompt"),
+                1,
+                "{point}: the restart replayed it"
+            );
+            fs::rename(&held_journal, &journal).unwrap();
+            fs::rename(&held_debt, &debt).unwrap();
+        }
+        let result = switch(&fixture)
+            .unwrap_or_else(|error| panic!("{point}: the switch rerun didn't finish: {error}"));
+        assert_eq!(result["notes"], json!([]), "{point}: {result}");
+        assert_eq!(
+            typed_count(&fixture, "unique-crossing-prompt"),
+            1,
+            "{point}: the rerun replayed a prompt the intermediate generation typed: {:?}",
+            fixture.client.runs.lock().unwrap()
+        );
+        assert!(
+            !journal.exists(),
+            "{point}: a finished switch left its journal"
+        );
+    }
+}
+
+fn run_codex_switch(fixture: &Fixture, token: &str) -> super::Result<Value> {
+    fixture.manager().harness_switch(
+        "worker",
+        "codex-fast",
+        token,
+        false,
+        TIMEOUT,
+        TIMEOUT,
+        true,
+        false,
+    )
+}
+
+/// A Codex switch killed at `point`, with a failed prompt, a
+/// cancelled one and two prompts that arrived during the exit. The
+/// carry runs inside the revive journal now, so a test that needs
+/// damage in place before it kills at `orientation-queued`; the
+/// default below lands after the unlink, where a published rerun
+/// carries again.
+fn switch_killed_before_carry() -> (Fixture, String, PathBuf) {
+    switch_killed_at("revive-journal-removed")
+}
+
+fn switch_killed_at(point: &'static str) -> (Fixture, String, PathBuf) {
+    let fixture = finished_muse("worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let queue = fixture.manager().queue("worker").unwrap();
+    for id in ["failed-1", "old-1", "shape-1"] {
+        fixture
+            .manager()
+            .queue_identified("worker", &format!("fix {id}"), None, None, Some(id))
+            .unwrap();
+    }
+    let mut arrival = agent::read_private_json(&queue.join("inbox/shape-1.json")).unwrap();
+    fixture
+        .manager()
+        .cancel_message("worker", "shape-1", "shape only")
+        .unwrap();
+    fixture
+        .manager()
+        .cancel_message("worker", "old-1", "not wanted")
+        .unwrap();
+    fs::rename(
+        queue.join("inbox/failed-1.json"),
+        queue.join("failed/failed-1.json"),
+    )
+    .unwrap();
+    fs::write(
+        queue.join("failed/failed-1.json.error"),
+        "{\"error\":\"boom\"}",
+    )
+    .unwrap();
+    super::super::revive::act_once("fresh-before-revive", move || {
+        for (id, text) in [
+            ("cross-1", "fix the unique-crossing-prompt"),
+            ("done-1", "fix the unique-processed-prompt"),
+        ] {
+            arrival["id"] = json!(id);
+            arrival["text"] = json!(text);
+            agent::atomic_json(&queue.join(format!("inbox/{id}.json")), &arrival).unwrap();
+        }
+    });
+    *fixture.client.screen_after_run.lock().unwrap() = Some(
+        "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+    );
+    let token = fixture.manager().load("worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    super::super::revive::kill_once(point);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_codex_switch(&fixture, &token)
+    }));
+    assert!(crashed.is_err(), "the kill didn't land");
+    (fixture, token, journal)
+}
+
+#[test]
+fn a_carry_repairs_a_torn_copy_and_refuses_what_it_cant_read() {
+    // #3437 replace-custody, class 3, rows II-F3/F4/F6/F9/F10/F12.
+    // Copies land whole now, but a partial document an older build
+    // left under the prompt's own name still stood in the live queue,
+    // and every rerun called it a duplicate. A lane that wouldn't
+    // list read as empty, and the failed and cancelled copies checked
+    // only their own directory, so one id could stand in two phases.
+    // Repair needs proof, too: garbage under a prompt's name isn't
+    // a torn copy of the archived bytes, and a source that doesn't
+    // name its own message can't vouch for anything.
+    for shape in [
+        "torn",
+        "unreadable-lane",
+        "duplicate",
+        "two-phases",
+        "torn-source",
+        "garbage-not-prefix",
+        "source-without-id",
+    ] {
+        let (fixture, token, journal) = switch_killed_at("orientation-queued");
+        let archive = fixture
+            .root
+            .join(format!("registry/archive/worker-{token}/queue"));
+        let queue = fixture.manager().queue("worker").unwrap();
+        for lane in ["inbox", "processed", "failed", "cancelled"] {
+            fs::create_dir_all(queue.join(lane)).unwrap();
+        }
+        let truncate = |source: &Path, target: &Path| {
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let bytes = fs::read(source).unwrap();
+            fs::write(target, &bytes[..bytes.len() / 2]).unwrap();
+        };
+        match shape {
+            "torn" => {
+                truncate(
+                    &archive.join("inbox/cross-1.json"),
+                    &queue.join("inbox/cross-1.json"),
+                );
+                truncate(
+                    &archive.join("inbox/done-1.json"),
+                    &queue.join("processed/done-1.json"),
+                );
+                truncate(
+                    &archive.join("failed/failed-1.json"),
+                    &queue.join("failed/failed-1.json"),
+                );
+            }
+            "unreadable-lane" => {
+                fs::rename(archive.join("failed"), archive.join("failed-held")).unwrap();
+                fs::write(archive.join("failed"), "not a directory").unwrap();
+            }
+            "duplicate" => {
+                for (from, id) in [("failed", "failed-1"), ("cancelled", "old-1")] {
+                    fs::copy(
+                        archive.join(format!("{from}/{id}.json")),
+                        queue.join(format!("processed/{id}.json")),
+                    )
+                    .unwrap();
+                }
+            }
+            "two-phases" => {
+                for lane in ["inbox", "processed"] {
+                    fs::copy(
+                        archive.join("inbox/cross-1.json"),
+                        queue.join(format!("{lane}/cross-1.json")),
+                    )
+                    .unwrap();
+                }
+            }
+            "torn-source" => truncate(
+                &archive.join("failed/failed-1.json"),
+                &archive.join("failed/failed-1.json"),
+            ),
+            "garbage-not-prefix" => {
+                fs::write(queue.join("inbox/cross-1.json"), "{ not this prompt").unwrap();
+            }
+            _ => {
+                let mut doc =
+                    agent::read_private_json(&archive.join("failed/failed-1.json")).unwrap();
+                doc.as_object_mut().unwrap().remove("id");
+                agent::atomic_json(&archive.join("failed/failed-1.json"), &doc).unwrap();
+            }
+        }
+        if matches!(
+            shape,
+            "unreadable-lane"
+                | "two-phases"
+                | "torn-source"
+                | "garbage-not-prefix"
+                | "source-without-id"
+        ) {
+            let error = run_codex_switch(&fixture, &token).unwrap_err().to_string();
+            assert!(
+                error.contains("couldn't be carried") && error.contains("revive journal stands"),
+                "{shape}: {error}"
+            );
+            assert!(
+                journal.is_file()
+                    && fixture
+                        .root
+                        .join(format!("registry/.revives/{token}.json"))
+                        .is_file(),
+                "{shape}: the failed carry took a journal"
+            );
+            if shape == "garbage-not-prefix" {
+                assert_eq!(
+                    fs::read_to_string(queue.join("inbox/cross-1.json")).unwrap(),
+                    "{ not this prompt",
+                    "the carry overwrote damage it couldn't prove was its own"
+                );
+            }
+            assert_eq!(
+                typed_count(&fixture, "unique-crossing-prompt"),
+                0,
+                "{shape}"
+            );
+            // Clearing the damage by hand is what the journal was kept for.
+            match shape {
+                "unreadable-lane" => {
+                    fs::remove_file(archive.join("failed")).unwrap();
+                    fs::rename(archive.join("failed-held"), archive.join("failed")).unwrap();
+                }
+                "two-phases" => fs::remove_file(queue.join("processed/cross-1.json")).unwrap(),
+                "garbage-not-prefix" => fs::remove_file(queue.join("inbox/cross-1.json")).unwrap(),
+                "source-without-id" => {
+                    let mut doc =
+                        agent::read_private_json(&archive.join("failed/failed-1.json")).unwrap();
+                    doc["id"] = json!("failed-1");
+                    agent::atomic_json(&archive.join("failed/failed-1.json"), &doc).unwrap();
+                }
+                _ => {
+                    let mut doc =
+                        agent::read_private_json(&archive.join("inbox/cross-1.json")).unwrap();
+                    doc["id"] = json!("failed-1");
+                    agent::atomic_json(&archive.join("failed/failed-1.json"), &doc).unwrap();
+                }
+            }
+        }
+        let result = run_codex_switch(&fixture, &token)
+            .unwrap_or_else(|error| panic!("{shape}: the rerun didn't finish: {error}"));
+        assert_eq!(result["notes"], json!([]), "{shape}: {result}");
+        assert_eq!(
+            typed_count(&fixture, "unique-crossing-prompt"),
+            1,
+            "{shape}: {:?}",
+            fixture.client.runs.lock().unwrap()
+        );
+        assert!(!journal.exists(), "{shape}");
+        if shape == "torn" {
+            assert_eq!(
+                typed_count(&fixture, "unique-processed-prompt"),
+                0,
+                "a torn processed copy replayed"
+            );
+            assert_eq!(
+                fs::read(queue.join("processed/done-1.json")).unwrap(),
+                fs::read(archive.join("inbox/done-1.json")).unwrap()
+            );
+            assert_eq!(
+                fs::read(queue.join("failed/failed-1.json")).unwrap(),
+                fs::read(archive.join("failed/failed-1.json")).unwrap()
+            );
+            assert!(
+                queue.join("failed/failed-1.json.error").is_file(),
+                "the sidecar never crossed"
+            );
+        }
+        if shape == "duplicate" {
+            for id in ["failed-1", "old-1"] {
+                let phases: Vec<&str> = [
+                    "inbox",
+                    "inbox.v2",
+                    "inflight",
+                    "processed",
+                    "failed",
+                    "cancelled",
+                ]
+                .into_iter()
+                .filter(|lane| queue.join(format!("{lane}/{id}.json")).exists())
+                .collect();
+                assert_eq!(phases, ["processed"], "{id} stands in {phases:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_carry_drops_a_replace_custody_tombstone_and_keeps_the_rest() {
+    // A replace only writes its custody tombstone over a prompt
+    // that already stands, so a lone one in an archive names a
+    // prompt its sender withdrew, never an id somebody cancelled
+    // before it arrived. Carrying it would doom whatever a later
+    // generation queues under the freed id. Every other lone
+    // tombstone keeps its force, the shared replace words without
+    // a custody set included, since those words alone don't prove
+    // a replace wrote them.
+    let (fixture, token, _journal) = switch_killed_before_carry();
+    let archive = fixture
+        .root
+        .join(format!("registry/archive/worker-{token}/queue"));
+    let queue = fixture.manager().queue("worker").unwrap();
+    for (id, reason) in [
+        (
+            "reused-1",
+            "queued for the task this replace ended \
+             (custody 0123456789abcdef0123456789abcdef)",
+        ),
+        ("future-1", "do not run it"),
+        ("shared-1", "queued for the task this replace ended"),
+    ] {
+        agent::atomic_json(
+            &archive.join(format!("cancel/{id}.json")),
+            &json!({"id": id, "reason": reason, "cancelled_at": 1.0}),
+        )
+        .unwrap();
+    }
+    run_codex_switch(&fixture, &token).unwrap();
+    assert!(
+        !queue.join("cancel/reused-1.json").exists(),
+        "a replace custody tombstone crossed into the new queue"
+    );
+    for id in ["future-1", "shared-1"] {
+        assert_eq!(
+            fs::read(queue.join(format!("cancel/{id}.json"))).unwrap(),
+            fs::read(archive.join(format!("cancel/{id}.json"))).unwrap(),
+            "{id} lost the force of its tombstone in the carry"
+        );
+    }
+
+    fixture
+        .manager()
+        .queue_identified(
+            "worker",
+            "fix the unique-reused-after-carry-prompt",
+            None,
+            None,
+            Some("reused-1"),
+        )
+        .unwrap();
+    let drained = fixture
+        .manager()
+        .drain_one(
+            "worker",
+            "reused-1",
+            agent::DrainOptions {
+                ready_timeout: Duration::ZERO,
+                ..agent::DrainOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        drained.delivered,
+        ["reused-1"],
+        "the drain didn't type the prompt queued under the freed id: {drained:?}"
+    );
+    assert!(drained.cancelled.is_empty(), "{drained:?}");
+}
+
+#[test]
+fn a_switch_whose_drain_errors_keeps_its_journal() {
+    // #3437 replace-custody, class 3, row II-G12. A switch has no
+    // brief to collect a note on, so a drain error alone used to
+    // leave the tail nothing to say and cleanup removed the journal
+    // and marker over an undrained queue.
+    let (fixture, token, journal) = switch_killed_before_carry();
+    let queue = fixture.manager().queue("worker").unwrap();
+    let inflight = queue.join("inflight");
+    let held = queue.join("inflight-held");
+    super::super::revive::act_once("revive-before-queue-drain", move || {
+        fs::rename(&inflight, &held).unwrap();
+        fs::write(&inflight, "not a directory").unwrap();
+    });
+    let error = run_codex_switch(&fixture, &token).unwrap_err().to_string();
+    assert!(
+        error.contains("couldn't be drained") && error.contains("journal remains"),
+        "{error}"
+    );
+    assert!(journal.is_file(), "the drain error took the journal");
+    assert!(fixture
+        .manager()
+        .load("worker")
+        .unwrap()
+        .extra
+        .contains_key("harness_switch"));
+    fs::remove_file(queue.join("inflight")).unwrap();
+    fs::rename(queue.join("inflight-held"), queue.join("inflight")).unwrap();
+    let result = run_codex_switch(&fixture, &token).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert_eq!(typed_count(&fixture, "unique-crossing-prompt"), 1);
+    assert!(!journal.exists());
+}
+
+#[test]
+fn a_kill_in_the_journal_cleanup_finishes_from_the_debt_on_either_side_of_the_marker_save() {
+    // #3437 review. The cleanup removed every journal copy and
+    // only then saved the record without its harness-switch
+    // marker, so a kill in that window left a live marker with no
+    // journal and a debt still calling the cleanup owed — a shape
+    // no rerun could finish, since the tail that owned the marker
+    // was exactly what the missing journal would have resumed. A
+    // kill just after the save stranded the debt the same way. A
+    // clean tail records its proved journal set and the marker's
+    // session in the debt before the first removal now, so the
+    // debt settlement ends either side of the save, and the same
+    // command stops there instead of switching the lane again.
+    for point in [
+        "fresh-cleanup-recorded",
+        "fresh-cleanup-journal-removed",
+        "fresh-cleanup-before-marker-save",
+        "fresh-cleanup-marker-saved",
+    ] {
+        let fixture = finished_muse("mu-worker");
+        write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        let switch = |fixture: &Fixture, expected: &str| {
+            fixture.manager().harness_switch(
+                "mu-worker",
+                "codex-fast",
+                expected,
+                false,
+                TIMEOUT,
+                TIMEOUT,
+                true,
+                false,
+            )
+        };
+        super::super::revive::kill_once(point);
+        let crashed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| switch(&fixture, &token)));
+        assert!(crashed.is_err(), "{point}: the kill didn't land");
+        let record = fixture.manager().load("mu-worker").unwrap();
+        assert_ne!(record.token, token, "{point}");
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{}.json", record.token));
+        let debt_path = fixture
+            .root
+            .join(format!("registry/.revive-debts/{}.json", record.token));
+        let debt: Value = serde_json::from_slice(&fs::read(&debt_path).unwrap()).unwrap();
+        assert_eq!(
+            debt["queue"]["cleanup"]["finishing"]["journals"],
+            json!([format!("{}.json", record.token)]),
+            "{point}: the debt didn't record the proved set: {debt}"
+        );
+        assert!(
+            debt["queue"]["cleanup"]["finishing"]["session"]
+                .as_str()
+                .is_some_and(|session| !session.is_empty()),
+            "{point}: {debt}"
+        );
+        if point == "fresh-cleanup-recorded" {
+            assert!(journal.is_file(), "{point}: a removal beat the record");
+            assert!(record.extra.contains_key("harness_switch"), "{point}");
+        } else {
+            assert!(!journal.exists(), "{point}: the journal came back");
+            assert_eq!(
+                record.extra.contains_key("harness_switch"),
+                point != "fresh-cleanup-marker-saved",
+                "{point}: the marker isn't on the side the kill left it"
+            );
+        }
+        let notices = typed_count(&fixture, "[agentctl harness switch]");
+
+        // The dry run plans the route the real rerun takes, on the
+        // original command's token as well as the published one.
+        let plan = fixture
+            .manager()
+            .harness_switch_plan("mu-worker", "codex-fast", &token)
+            .unwrap_or_else(|error| panic!("{point}: the plan refused its rerun: {error}"));
+        assert_eq!(
+            plan["rerun"],
+            if point == "fresh-cleanup-recorded" {
+                "handoff"
+            } else {
+                "cleanup"
+            },
+            "{point}: {plan}"
+        );
+        assert!(
+            journal.exists() == (point == "fresh-cleanup-recorded"),
+            "{point}: the plan changed the journal"
+        );
+
+        let result = switch(&fixture, &token)
+            .unwrap_or_else(|error| panic!("{point}: the rerun didn't finish: {error}"));
+        if point == "fresh-cleanup-recorded" {
+            assert_eq!(result["rerun"], "handoff", "{point}: {result}");
+        } else {
+            assert_eq!(
+                result["action"], "harness-switch-cleanup-finished",
+                "{point}: {result}"
+            );
+            assert_eq!(result["rerun"], "cleanup", "{point}: {result}");
+            assert!(
+                result["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only the recorded journal cleanup"),
+                "{point}: {result}"
+            );
+            assert_eq!(
+                typed_count(&fixture, "[agentctl harness switch]"),
+                notices,
+                "{point}: the cleanup rerun typed the handoff notice again"
+            );
+        }
+        let done = fixture.manager().load("mu-worker").unwrap();
+        assert_eq!(done.token, record.token, "{point}: the rerun minted again");
+        assert!(!done.extra.contains_key("harness_switch"), "{point}");
+        assert!(!journal.exists(), "{point}");
+        assert!(
+            !debt_path.exists(),
+            "{point}: the debt stayed owed: {result}"
+        );
+    }
+
+    // A bare revive settles the same shape through its debt
+    // shortcut, since the debt — not a journal — carries it now.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    super::super::revive::kill_once("fresh-cleanup-before-marker-save");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+    }));
+    assert!(crashed.is_err());
+    let published = fixture.manager().load("mu-worker").unwrap().token;
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "revive-debt", "{result}");
+    assert_eq!(result["revive_debt_standing"], false, "{result}");
+    let done = fixture.manager().load("mu-worker").unwrap();
+    assert_eq!(done.token, published);
+    assert!(!done.extra.contains_key("harness_switch"));
+}
+
+#[test]
+fn a_cleanup_removes_nothing_while_a_copy_wont_read() {
+    // #3437 review. An unreadable copy in the lane's scope joined
+    // the failures and the sound copies went anyway, which left
+    // exactly the journal nobody could judge standing alone beside
+    // the marker. The set stands whole now, and a kill between
+    // two sound copies still finishes through whichever one the
+    // rerun finds, with the debt naming the set either way.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let torn = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let planted = torn.clone();
+    super::super::revive::act_once("fresh-before-cleanup", move || {
+        fs::write(&planted, "{ torn").unwrap();
+    });
+    let switch = |fixture: &Fixture, expected: &str| {
+        fixture.manager().harness_switch(
+            "mu-worker",
+            "codex-fast",
+            expected,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+    };
+    let result = switch(&fixture, &token).unwrap();
+    assert!(
+        result["notes"].to_string().contains("journal cleanup owed"),
+        "{result}"
+    );
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", record.token));
+    assert!(
+        journal.is_file(),
+        "the sound journal went past the torn copy"
+    );
+    assert!(torn.is_file());
+    assert!(record.extra.contains_key("harness_switch"));
+    let debt: Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .root
+                .join(format!("registry/.revive-debts/{}.json", record.token)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        debt["queue"]["cleanup"].get("finishing").is_none(),
+        "a cleanup nobody could judge recorded itself as finishing: {debt}"
+    );
+    fs::remove_file(&torn).unwrap();
+    let result = switch(&fixture, &token).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists());
+
+    // Two sound copies, killed between their removals.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let restarts = fixture.root.join("registry/.restarts");
+    let copy = restarts.join(format!("{token}.json"));
+    let planted = restarts.clone();
+    let target = copy.clone();
+    super::super::revive::act_once("fresh-before-cleanup", move || {
+        let standing: Vec<PathBuf> = fs::read_dir(&planted)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(standing.len(), 1, "{standing:?}");
+        plant_handoff_original(&standing[0], &target);
+    });
+    super::super::revive::kill_once("fresh-cleanup-journal-removed");
+    let crashed =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| switch(&fixture, &token)));
+    assert!(crashed.is_err(), "the kill between removals didn't land");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let journal = restarts.join(format!("{}.json", record.token));
+    assert!(
+        journal.exists() ^ copy.exists(),
+        "the kill didn't fall between the two removals"
+    );
+    let debt: Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .root
+                .join(format!("registry/.revive-debts/{}.json", record.token)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        debt["queue"]["cleanup"]["finishing"]["journals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{debt}"
+    );
+    let result = switch(&fixture, &token).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists() && !copy.exists(), "{result}");
+    assert!(!fixture
+        .manager()
+        .load("mu-worker")
+        .unwrap()
+        .extra
+        .contains_key("harness_switch"));
+}
+
+#[test]
+fn a_replace_killed_in_its_cleanup_finishes_only_the_cleanup() {
+    // The replace side of the same window, renamed lane included:
+    // the brief quarantines in the fake, so the inspected rerun is
+    // the clean tail, and a kill in its cleanup mustn't make the
+    // next rerun of the same brief cancel, exit or recycle the
+    // lane whose new task already started. The original name
+    // reaches it through the debt, since no journal is left to
+    // name the new one.
+    let fixture = finished_muse("mu-worker");
+    let mut options = replace_options("Fix the parser");
+    options.new_name = Some("mu-parser".to_owned());
+    options.message_id = Some("brief-1".to_owned());
+    let first = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(first["name"], "mu-parser", "{first}");
+    options.brief_inspected = true;
+    super::super::revive::kill_once("fresh-cleanup-before-marker-save");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the cleanup kill didn't land: {first}");
+    let record = fixture.manager().load("mu-parser").unwrap();
+    assert!(record.extra.contains_key("harness_switch"));
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["rerun"], "cleanup", "{plan}");
+    assert_eq!(plan["name"], "mu-parser", "{plan}");
+    let briefs = typed_count(&fixture, "## Your task");
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["action"], "replace-cleanup-finished", "{result}");
+    assert_eq!(result["name"], "mu-parser", "{result}");
+    assert_eq!(
+        typed_count(&fixture, "## Your task"),
+        briefs,
+        "the brief typed again"
+    );
+    let done = fixture.manager().load("mu-parser").unwrap();
+    assert_eq!(done.token, record.token);
+    assert!(!done.extra.contains_key("harness_switch"));
+    assert!(!fixture
+        .root
+        .join(format!("registry/.revive-debts/{}.json", record.token))
+        .exists());
+}
+
+#[test]
+fn a_forced_fresh_replace_with_the_abandon_flag_refuses_before_anything_moves() {
+    // #3437 review. `--abandon-candidate` on a fresh replace used
+    // to ride through the cancellations, the forced interrupt, the
+    // exit and the slot recycle, and only the revive at the end
+    // refused it — because the replace hadn't launched a candidate
+    // yet. Entry judges the flag now, so this lane keeps its turn,
+    // its queue, its slot and its record exactly as they stood.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "cx-worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: strings(&["--yolo"]),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    for flag in [&fixture.client.started, &fixture.client.exit_to_shell] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    *fixture.client.screen.lock().unwrap() =
+        Some("$ sleep 3600\nsome shell output\nesc to interrupt\n".to_owned());
+    *fixture.client.screen_after_escape.lock().unwrap() = Some(
+        "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+    );
+    fixture
+        .manager()
+        .queue_identified("cx-worker", "also fix old-1", None, None, Some("old-1"))
+        .unwrap();
+    let mut record = fixture.manager().load("cx-worker").unwrap();
+    record.slot = Some("slot-a".to_owned());
+    record.slot_project = Some(fixture.root.to_string_lossy().into_owned());
+    record.slot_isolation = Some("cgroup".to_owned());
+    if let Some(spec) = record.launch_spec.as_mut() {
+        spec["slot"] = json!("slot-a");
+        spec["slot_isolation"] = json!("cgroup");
+        spec["slot_project"] = json!(fixture.root.to_string_lossy());
+    }
+    fixture.manager().save(&record).unwrap();
+    let log = fixture.root.join("wrkslots.log");
+    let script = fixture.root.join("wrkslots");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let before = queue_tree(&fixture, "cx-worker");
+    let record_path = fixture.root.join("registry/agents/cx-worker/agent.json");
+    let record_before = fs::read(&record_path).unwrap();
+    let mut options = replace_options("New work");
+    options.force = true;
+    options.pending = ReplacePending::Cancel;
+    options.abandon_candidate = true;
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+
+    // The dry run refuses on the same terms, rather than printing
+    // a clean plan for a command the real run won't take.
+    let plan_error = manager
+        .replace_plan("cx-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        plan_error.contains("no interrupted revive candidate"),
+        "{plan_error}"
+    );
+    let error = manager
+        .replace("cx-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no interrupted revive candidate to abandon")
+            && error.contains("without --abandon-candidate")
+            && error.contains("Nothing was cancelled, interrupted, exited or recycled"),
+        "{error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape landed on the running turn"
+    );
+    assert_eq!(queue_tree(&fixture, "cx-worker"), before, "the queue moved");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        record_before,
+        "the record moved"
+    );
+    assert!(
+        !log.exists(),
+        "wrkslots was called: {}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    assert!(
+        fs::read_dir(fixture.root.join("registry/.restarts"))
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "a journal stands"
+    );
+}
+
+#[test]
+fn dry_plans_read_the_abandon_and_inspected_flags_and_name_the_route_that_works() {
+    // #3437 review. Both dry runs refused every pending journal
+    // with a bare revive as the remedy — including the operation's
+    // own candidate, where that revive meets the fence — and
+    // neither read `--abandon-candidate` or `--brief-inspected`.
+    // Each standing shape plans its real route here, and every
+    // refusal names a rerun the journals actually allow.
+
+    // Interrupted before the revive: a rerun, not a stranger, and
+    // no candidate for the flag yet.
+    let (fixture, _token, _journal, mut options) = marker_rerun();
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["rerun"], "interrupted", "{plan}");
+    options.abandon_candidate = true;
+    let error = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("hasn't launched a revive candidate yet")
+            && error.contains("without --abandon-candidate"),
+        "{error}"
+    );
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("hasn't launched a revive candidate yet"),
+        "{error}"
+    );
+
+    // Launching and unproven: the flag is the route, and the plan
+    // without it says so instead of promising a launch.
+    let (fixture, _token, _journal, mut options) = marker_rerun();
+    super::super::revive::kill_once("launching");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }))
+    .is_err());
+    let error = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("can't be proved alive or dead")
+            && error.contains("agentctl replace mu-worker")
+            && error.contains("--abandon-candidate")
+            && error.contains("fences a bare revive"),
+        "{error}"
+    );
+    options.abandon_candidate = true;
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["rerun"], "pending-revive", "{plan}");
+    assert_eq!(plan["candidate"]["state"], "unproven", "{plan}");
+    assert_eq!(plan["candidate"]["abandon"], true, "{plan}");
+    assert_eq!(plan["candidate"]["explicit"], true, "{plan}");
+
+    // A ready candidate judges on the launching terms now (#3437
+    // review), so a live one reads live and is never abandoned;
+    // the remedy drops the flag rather than naming the fenced bare
+    // revive.
+    let (fixture, _token, _journal, mut options) = marker_rerun();
+    super::super::revive::kill_once("ready");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }))
+    .is_err());
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["candidate"]["state"], "live", "{plan}");
+    options.abandon_candidate = true;
+    for error in [
+        fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .unwrap_err()
+            .to_string(),
+        fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(
+            error.contains("is not abandoned") && error.contains("without --abandon-candidate"),
+            "{error}"
+        );
+    }
+    let (fixture, _token, _journal, mut options) = marker_rerun();
+    super::super::revive::kill_once("launched");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }))
+    .is_err());
+    options.abandon_candidate = true;
+    let error = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("is not abandoned")
+            && error.contains("replace itself verifies and publishes"),
+        "{error}"
+    );
+
+    // Published: the plan and the result both say the queue came
+    // again and nothing revived, and the flag refuses at entry.
+    let (fixture, _token, _journal, mut options) = marker_rerun();
+    super::super::revive::kill_once("revive-journal-removed");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }))
+    .is_err());
+    options.abandon_candidate = true;
+    for error in [
+        fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .unwrap_err()
+            .to_string(),
+        fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(
+            error.contains("already published and is running")
+                && error.contains("without --abandon-candidate"),
+            "{error}"
+        );
+    }
+    options.abandon_candidate = false;
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["rerun"], "published", "{plan}");
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["rerun"], "published", "{result}");
+    assert!(
+        result["detail"]
+            .as_str()
+            .unwrap()
+            .contains("carried the archived queue again"),
+        "{result}"
+    );
+
+    // Handoff with an owed brief: inspected is what lets the
+    // journal close, and the plan says which side it's on.
+    let (fixture, _token, _journal, mut options) = marker_rerun();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    super::super::revive::act_once("fresh-before-revive", move || {
+        agent::cancel(&queue, "brief-1", "not wanted after all").unwrap();
+    });
+    let first = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert!(first["notes"].to_string().contains("brief-1"), "{first}");
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["rerun"], "handoff", "{plan}");
+    assert_eq!(plan["brief_inspected"], false, "{plan}");
+    assert!(
+        plan["brief"]
+            .as_str()
+            .unwrap()
+            .contains("--brief-inspected"),
+        "{plan}"
+    );
+    options.brief_inspected = true;
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["brief_inspected"], true, "{plan}");
+    assert!(
+        plan["brief"].as_str().unwrap().contains("may close"),
+        "{plan}"
+    );
+    options.abandon_candidate = true;
+    let error = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("journal stands at handoff"), "{error}");
+    options.abandon_candidate = false;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["rerun"], "handoff", "{result}");
+    assert!(
+        result["detail"]
+            .as_str()
+            .unwrap()
+            .contains("only the owed handoff work"),
+        "{result}"
+    );
+
+    // A switch has no flag of its own. Its dry plan names the
+    // two-step route for an unproven candidate, and that route
+    // really works: the bare flag abandons, refuses the launch
+    // beside the switch journal, and the switch then finishes.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    super::super::revive::kill_once("launching");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+    }))
+    .is_err());
+    let error = fixture
+        .manager()
+        .harness_switch_plan("mu-worker", "codex-fast", &token)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agentctl revive mu-worker --abandon-candidate")
+            && error.contains("rerunning that switch afterwards"),
+        "{error}"
+    );
+    // The dry abandonment says the same two steps in the real
+    // run's order (#3437 loser retirement): the candidate would
+    // go, since abandoning launches nothing, and only then does
+    // the relaunch fence the switch journal. Blocking on the
+    // stranger first promised less than the real run does and
+    // never said the candidate would go at all.
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    let switch_journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let (revive_bytes, switch_bytes) = (
+        fs::read(&revive_journal).unwrap(),
+        fs::read(&switch_journal).unwrap(),
+    );
+    let plan = fixture
+        .manager()
+        .revive_with("mu-worker", true, None, TIMEOUT, true)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    let reason = plan["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("candidate would be abandoned")
+            && reason.contains("the relaunch after it is then blocked")
+            && reason.contains("interrupted harness switch"),
+        "the dry abandonment didn't mirror the real run: {plan}"
+    );
+    assert_eq!(fs::read(&revive_journal).unwrap(), revive_bytes, "{plan}");
+    assert_eq!(fs::read(&switch_journal).unwrap(), switch_bytes, "{plan}");
+    assert!(
+        !fixture.root.join("registry/.revives/.abandoned").exists(),
+        "a dry run abandoned the candidate: {plan}"
+    );
+
+    let bare = fixture
+        .manager()
+        .revive_with("mu-worker", false, None, TIMEOUT, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bare.contains("interrupted harness switch"),
+        "the bare abandon didn't fence the relaunch beside the switch journal: {bare}"
+    );
+    // Exactly what the plan promised: the candidate went, the
+    // stranger stands byte for byte, and nothing launched.
+    assert!(!revive_journal.exists(), "{bare}");
+    assert!(
+        fixture.root.join("registry/.revives/.abandoned").is_dir(),
+        "{bare}"
+    );
+    assert_eq!(fs::read(&switch_journal).unwrap(), switch_bytes, "{bare}");
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "codex-fast",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        !fixture
+            .manager()
+            .load("mu-worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "{result}"
+    );
+}
+
+/// No revive debt stands anywhere in the registry, whichever token
+/// an operation published on its way through.
+fn assert_no_revive_debts(fixture: &Fixture) {
+    let directory = fixture.root.join("registry/.revive-debts");
+    let standing: Vec<PathBuf> = fs::read_dir(&directory)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        standing.is_empty(),
+        "revive debts still stand: {standing:?}"
+    );
+}
+
+/// A replace killed at `point`, with one prompt arriving while the
+/// old session ended. That arrival stands only in the predecessor's
+/// archive until a carry collects it, since nothing requeues an
+/// ordinary prompt the way the marker rerun requeues an absent brief.
+fn replace_killed_in_the_carry(point: &'static str) -> (Fixture, String, PathBuf, ReplaceOptions) {
+    let fixture = finished_muse("mu-worker");
+    queue_processed_and_pending(&fixture, "mu-worker");
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    let mut arrival = agent::read_private_json(&queue.join("inbox/old-1.json")).unwrap();
+    arrival["id"] = json!("cross-1");
+    arrival["text"] = json!("fix the unique-predecessor-prompt");
+    let inbox = queue.join("inbox/cross-1.json");
+    super::super::revive::act_once("fresh-before-revive", move || {
+        agent::atomic_json(&inbox, &arrival).unwrap();
+    });
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{token}.json"));
+    let mut options = replace_options("Fix the parser");
+    options.pending = ReplacePending::Cancel;
+    options.message_id = Some("brief-1".to_owned());
+    super::super::revive::kill_once(point);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "{point}: the kill didn't land");
+    (fixture, token, journal, options)
+}
+
+#[test]
+fn a_dead_published_candidate_still_collects_the_archive_its_debt_names() {
+    // #3437 replace-custody, class 4. The published rerun requires
+    // a candidate proved alive, so a candidate that stopped before
+    // its queue carry finished took the ordinary revive instead —
+    // and that revive archives only the dead candidate's own
+    // queue, which the predecessor's archive never reached. The
+    // entry had already deferred the operation's own debt on the
+    // word that the caller would carry it, but the route that
+    // actually ran carried a different archive. A severed replace
+    // then stranded the debt outright, since no live record
+    // answers to its published token any more.
+    //
+    // This build carries inside the revive journal, so no kill
+    // point reaches a dead candidate whose archive never crossed:
+    // a kill before the unlink leaves a pending journal the rerun
+    // resumes, and one after it leaves the archive already in the
+    // candidate's queue, where the ordinary revive would collect
+    // it by accident. Each leg therefore takes the carry back out,
+    // which is the state an older build's crash leaves and the one
+    // entry settlement exists to collect.
+    let (fixture, token, journal, mut options) =
+        replace_killed_in_the_carry("revive-journal-removed");
+    let candidate = fixture.manager().read_record("mu-worker").unwrap();
+    assert_ne!(candidate.token, token);
+    let debt = queue_debt(&fixture, &candidate.token);
+    assert_eq!(debt["queue"]["archive"], format!("mu-worker-{token}"));
+    assert_eq!(debt["queue"]["carry"], "owed", "{debt}");
+    uncarry(
+        &fixture.manager().queue("mu-worker").unwrap(),
+        &["brief-1", "cross-1", "old-1"],
+    );
+    dead_recorded_lane(&fixture, "mu-worker");
+
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_or_else(|error| panic!("the dead candidate's rerun: {error}"));
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_ne!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        candidate.token,
+        "the rerun didn't revive the dead candidate"
+    );
+    assert!(
+        result["queued_carried"].to_string().contains("cross-1"),
+        "the predecessor archive's prompt never crossed: {result}"
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    // The brief's failed barrier keeps holding the queue, so the
+    // prompt behind it waits in the inbox rather than filing failed
+    // beside a barrier nobody has answered.
+    assert!(
+        queue.join("inbox/cross-1.json").is_file(),
+        "the carried prompt isn't in the live queue: {result}"
+    );
+    assert_eq!(result["queued_pending"], json!(["cross-1"]), "{result}");
+    assert!(
+        result["queued_drain"]["blocked"]
+            .to_string()
+            .contains("cross-1 waits for barrier prompt brief-1"),
+        "the prompt isn't held by the brief's barrier: {result}"
+    );
+    assert!(
+        queue.join("cancelled/old-1.json").is_file(),
+        "the predecessor's cancelled prompt didn't cross"
+    );
+    assert!(
+        !queue.join("inbox/done-1.json").exists(),
+        "the carry replayed a prompt the debt recorded as processed"
+    );
+    // The fake can't prove Muse read-back, so the brief stays
+    // owed until somebody inspects the pane, exactly as it does
+    // when the candidate stays alive. The debt that records that
+    // has to be the live generation's, or nothing could finish it.
+    let live = fixture.manager().load("mu-worker").unwrap();
+    let debt = queue_debt(&fixture, &live.token);
+    assert_eq!(debt["queue"]["operation"], "replace", "{debt}");
+    assert_eq!(debt["queue"]["carry"], "done", "{debt}");
+    assert_eq!(debt["queue"]["cleanup"]["state"], "owed", "{debt}");
+    assert_eq!(debt["queue"]["brief"]["id"], "brief-1", "{debt}");
+    options.brief_inspected = true;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists(), "a finished replace left its journal");
+    assert_no_revive_debts(&fixture);
+
+    // The candidate can also stop between the entry judgement and
+    // the published one, which is exactly the window in which the
+    // entry deferred the debt to a route that then didn't run.
+    let (fixture, _token, journal, mut options) =
+        replace_killed_in_the_carry("revive-journal-removed");
+    uncarry(
+        &fixture.manager().queue("mu-worker").unwrap(),
+        &["brief-1", "cross-1", "old-1"],
+    );
+    let fixture = Arc::new(fixture);
+    let candidate = fixture.manager().read_record("mu-worker").unwrap();
+    let racing = fixture.clone();
+    super::super::revive::act_once("fresh-before-published-judgement", move || {
+        dead_recorded_lane(&racing, "mu-worker");
+    });
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_or_else(|error| panic!("the candidate that stopped mid-entry: {error}"));
+    assert!(
+        result["queued_carried"].to_string().contains("cross-1"),
+        "the predecessor archive's prompt never crossed: {result}"
+    );
+    assert_ne!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        candidate.token,
+        "the rerun didn't revive the candidate that stopped"
+    );
+    options.brief_inspected = true;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists(), "a finished replace left its journal");
+    assert_no_revive_debts(&fixture);
+
+    // A switch keeps its queue whole and its former tokens, so its
+    // debt wouldn't strand the same way — but the archive was just
+    // as lost to the generation that stands.
+    let (fixture, token, journal) = switch_killed_before_carry();
+    let candidate = fixture.manager().read_record("worker").unwrap();
+    let debt = queue_debt(&fixture, &candidate.token);
+    assert_eq!(debt["queue"]["archive"], format!("worker-{token}"));
+    assert_eq!(debt["queue"]["carry"], "owed", "{debt}");
+    uncarry(
+        &fixture.manager().queue("worker").unwrap(),
+        &["cross-1", "done-1", "failed-1", "old-1", "shape-1"],
+    );
+    dead_recorded_lane(&fixture, "worker");
+    let result = run_codex_switch(&fixture, &token)
+        .unwrap_or_else(|error| panic!("the dead switch candidate's rerun: {error}"));
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert_ne!(
+        fixture.manager().load("worker").unwrap().token,
+        candidate.token,
+        "the rerun didn't revive the dead switch candidate"
+    );
+    assert_eq!(
+        typed_count(&fixture, "unique-crossing-prompt"),
+        1,
+        "the predecessor archive's prompt never crossed: {result} {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    let queue = fixture.manager().queue("worker").unwrap();
+    assert!(
+        queue.join("failed/failed-1.json").is_file()
+            && queue.join("failed/failed-1.json.error").is_file(),
+        "the predecessor's failed prompt or its sidecar didn't cross"
+    );
+    assert!(
+        queue.join("cancelled/old-1.json").is_file(),
+        "the predecessor's cancelled prompt didn't cross"
+    );
+    assert!(!journal.exists(), "a finished switch left its journal");
+    assert_no_revive_debts(&fixture);
+
+    // A second kill, in the cleanup behind that rerun. The debt
+    // the clean tail records its finishing set in has to be the
+    // live generation's, or the rerun that follows has no journal
+    // and no debt left to finish from.
+    let (fixture, token, journal) = switch_killed_before_carry();
+    uncarry(
+        &fixture.manager().queue("worker").unwrap(),
+        &["cross-1", "done-1", "failed-1", "old-1", "shape-1"],
+    );
+    dead_recorded_lane(&fixture, "worker");
+    super::super::revive::kill_once("fresh-cleanup-journal-removed");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_codex_switch(&fixture, &token)
+    }))
+    .is_err());
+    assert!(!journal.exists(), "the cleanup kill didn't land");
+    let live = fixture.manager().read_record("worker").unwrap();
+    let debt = queue_debt(&fixture, &live.token);
+    assert!(
+        debt["queue"]["cleanup"]["finishing"].is_object(),
+        "the live generation's debt didn't record the cleanup: {debt}"
+    );
+    let result = run_codex_switch(&fixture, &token)
+        .unwrap_or_else(|error| panic!("the cleanup rerun: {error}"));
+    assert_eq!(
+        typed_count(&fixture, "unique-crossing-prompt"),
+        1,
+        "the cleanup rerun typed the prompt again: {result} {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    assert!(
+        !fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "the marker still stands: {result}"
+    );
+    assert_no_revive_debts(&fixture);
+}
+
+#[test]
+fn brief_inspected_unblocks_an_in_flight_brief_at_entry() {
+    // #3437 replace-custody, class 4. `--brief-inspected` used to
+    // reach only the tail's owed-work notes, while the brief judge
+    // at entry refused an in-flight brief whatever the operator
+    // had already looked at. A rerun whose candidate had died
+    // never got as far as the tail, and a bare revive stayed
+    // fenced beside the journal, so the lane had no route at all.
+    // The flag doesn't deliver the brief and it mustn't queue it
+    // again either, since the pane may already hold it; a foreign
+    // prompt under the id still refuses, because inspecting a pane
+    // can't turn somebody else's prompt into this brief.
+
+    // Quarantine has one spelling in the queue: the carry files an
+    // in-flight item in `failed/` as possibly submitted (see
+    // `carry_over_queue`), the settlement's earlier carry included,
+    // and no drain types
+    // it. An inbox copy would be the brief queued again, which is
+    // exactly what the guide promises won't happen.
+    let assert_quarantined =
+        |fixture: &Fixture, result: &Value, runs: usize, leg: &str, behind: Option<&str>| {
+            let queue = fixture.manager().queue("mu-worker").unwrap();
+            assert!(
+                queue.join("failed/brief-1.json").is_file()
+                    && !queue.join("inbox/brief-1.json").exists()
+                    && !queue.join("inflight/brief-1.json").exists(),
+                "{leg}: the uncertain brief didn't stay quarantined: {result}"
+            );
+            let sidecar =
+                fs::read_to_string(queue.join("failed/brief-1.json.error")).unwrap_or_default();
+            assert!(
+                sidecar.contains("possibly_submitted"),
+                "{leg}: the quarantine doesn't say possibly submitted: {sidecar}"
+            );
+            // Named once, in the archived half, and nowhere a drain
+            // could have typed it from. Work behind it still waits,
+            // because inspection lets the journal close while the
+            // failed barrier keeps holding the queue until an operator
+            // answers it, so the drain names that hold and its escape
+            // instead of reporting ordinary pending work.
+            assert_eq!(
+                result["queued_archived"]
+                    .to_string()
+                    .matches("\"brief-1\"")
+                    .count(),
+                1,
+                "{leg}: the brief isn't named exactly once as archived: {result}"
+            );
+            for field in ["queued_carried", "queued_pending", "queued_delivered"] {
+                assert!(
+                    !result[field].to_string().contains("brief-1"),
+                    "{leg}: the uncertain brief reached {field}: {result}"
+                );
+            }
+            for list in ["delivered", "pending", "cancelled", "quarantined"] {
+                assert!(
+                    !result["queued_drain"][list].to_string().contains("brief-1"),
+                    "{leg}: the uncertain brief reached queued_drain.{list}: {result}"
+                );
+            }
+            match behind {
+                None => assert_eq!(
+                    result["queued_drain"]["blocked"],
+                    Value::Null,
+                    "{leg}: a drain with nothing behind the brief reported a hold: {result}"
+                ),
+                Some(id) => {
+                    let blocked = result["queued_drain"]["blocked"]
+                        .as_str()
+                        .unwrap_or_default();
+                    assert!(
+                        blocked.contains(&format!("{id} waits for barrier prompt brief-1"))
+                            && blocked.contains("cancel verb always releases it"),
+                        "{leg}: the drain didn't name the hold and its escape: {result}"
+                    );
+                    assert!(
+                        result["queued_drain"]["pending"].to_string().contains(id),
+                        "{leg}: the held prompt left the pending list: {result}"
+                    );
+                    let held = agent::receipt(&queue, id).unwrap().0;
+                    assert_eq!(held["state"], "held", "{leg}: {held}");
+                }
+            }
+            assert!(
+                fixture.client.runs.lock().unwrap()[runs..]
+                    .iter()
+                    .all(|text| !text.contains("Fix the parser")),
+                "{leg}: the inspected rerun typed the brief: {:?}",
+                fixture.client.runs.lock().unwrap()
+            );
+        };
+
+    // The marker stands and nothing has revived yet.
+    let (fixture, token, journal, mut options) = marker_rerun();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::rename(
+        queue.join("inbox/brief-1.json"),
+        queue.join("inflight/brief-1.json"),
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("in flight") && error.contains("--brief-inspected"),
+        "the refusal didn't name the flag that works: {error}"
+    );
+    assert!(journal.is_file(), "the refusal cleaned the journal up");
+    assert_eq!(fixture.manager().load("mu-worker").unwrap().token, token);
+    // The plan meets the same judge, so it can't promise the rerun
+    // the real command just refused.
+    let error = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("in flight") && error.contains("--brief-inspected"),
+        "the plan promised a refused rerun: {error}"
+    );
+    options.brief_inspected = true;
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["rerun"], "interrupted", "{plan}");
+    assert!(
+        plan["brief"].as_str().unwrap().contains("inspected"),
+        "{plan}"
+    );
+    let runs = fixture.client.runs.lock().unwrap().len();
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_or_else(|error| panic!("the inspected marker rerun: {error}"));
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        !result["queued_carried"].to_string().contains("brief-1"),
+        "an inspected in-flight brief queued again: {result}"
+    );
+    assert_quarantined(&fixture, &result, runs, "marker", None);
+    assert!(!journal.exists(), "a finished replace left its journal");
+
+    // The same flag buys nothing for a foreign prompt.
+    let (fixture, _token, journal, mut options) = marker_rerun();
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    fs::remove_file(queue.join("inbox/brief-1.json")).unwrap();
+    fs::write(
+        queue.join("inflight/brief-1.json"),
+        json!({"id": "brief-1", "text": "somebody elses prompt",
+               "queued_at": 1760000000.0, "delivery_attempts": 0})
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    options.brief_inspected = true;
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("different prompt"), "{error}");
+    assert!(journal.is_file(), "the refusal cleaned the journal up");
+
+    // A revive journal pending beside the brief takes the same
+    // judge in the queue the stopped generation occupies, so the
+    // flag has to reach that call too.
+    let (fixture, _token, journal, mut options) = marker_rerun();
+    super::super::revive::kill_once("ready");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }))
+    .is_err());
+    let queue = fixture.root.join("registry/agents/mu-worker/queue");
+    fs::rename(
+        queue.join("inbox/brief-1.json"),
+        queue.join("inflight/brief-1.json"),
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("in flight") && error.contains("--brief-inspected"),
+        "the pending refusal didn't name the flag that works: {error}"
+    );
+    options.brief_inspected = true;
+    let runs = fixture.client.runs.lock().unwrap().len();
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_or_else(|error| panic!("the inspected pending rerun: {error}"));
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert_quarantined(&fixture, &result, runs, "pending", None);
+    assert!(!journal.exists(), "a finished replace left its journal");
+
+    // The candidate published, the carry copied the queue across,
+    // the drain left the brief in flight, and then the candidate
+    // stopped. This is the shape with no other route: the
+    // published rerun needs a live candidate, and the journal
+    // fences a bare revive.
+    let (fixture, _token, journal, mut options) =
+        replace_killed_in_the_carry("revive-before-queue-drain");
+    let candidate = fixture.manager().read_record("mu-worker").unwrap();
+    let debt = queue_debt(&fixture, &candidate.token);
+    assert_eq!(debt["queue"]["carry"], "owed", "{debt}");
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(
+        queue.join("inbox/brief-1.json").is_file() && queue.join("inbox/cross-1.json").is_file(),
+        "the kill didn't land after the copy and before the drain"
+    );
+    fs::rename(
+        queue.join("inbox/brief-1.json"),
+        queue.join("inflight/brief-1.json"),
+    )
+    .unwrap();
+    dead_recorded_lane(&fixture, "mu-worker");
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("in flight") && error.contains("--brief-inspected"),
+        "the refusal didn't name the flag that works: {error}"
+    );
+    assert!(journal.is_file(), "the refusal cleaned the journal up");
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        candidate.token,
+        "the lane revived past the refusal"
+    );
+    options.brief_inspected = true;
+    let runs = fixture.client.runs.lock().unwrap().len();
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_or_else(|error| panic!("the inspected dead candidate's rerun: {error}"));
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        !result["queued_carried"].to_string().contains("brief-1"),
+        "an inspected in-flight brief queued again: {result}"
+    );
+    assert!(
+        result["queued_carried"].to_string().contains("cross-1"),
+        "the predecessor archive's prompt never crossed: {result}"
+    );
+    assert_quarantined(&fixture, &result, runs, "dead-candidate", Some("cross-1"));
+    // Inspection closed the journal; the cancel the result names is
+    // what lets the queue move. Without this leg the test would
+    // never say whether the hold can end at all.
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(
+        queue.join("inbox/cross-1.json").is_file(),
+        "the held prompt didn't stay queued: {result}"
+    );
+    fixture
+        .manager()
+        .cancel_message("mu-worker", "brief-1", "the operator set it aside")
+        .unwrap();
+    let drained = fixture
+        .manager()
+        .drain(
+            "mu-worker",
+            agent::DrainOptions {
+                ready_timeout: Duration::from_secs(30),
+                deliver_while_working: true,
+                ..agent::DrainOptions::default()
+            },
+        )
+        .unwrap();
+    // The fake can't prove Muse read-back, so the claimed prompt
+    // files as possibly submitted rather than delivered. What the
+    // cancel changed is the gate: nothing blocks, nothing waits,
+    // and cross-1 is the prompt the drain took.
+    assert_eq!(drained.blocked, None, "{drained:?}");
+    assert!(drained.pending.is_empty(), "{drained:?}");
+    assert_eq!(
+        drained.quarantined,
+        vec!["cross-1".to_owned()],
+        "{drained:?}"
+    );
+    assert!(!journal.exists(), "a finished replace left its journal");
+    assert_no_revive_debts(&fixture);
+
+    // The brief can also stand only in the predecessor archive. A
+    // current build carries inside the revive journal, so no crash
+    // of its own leaves that shape any more; a debt an older build
+    // left still does, and the settlement has to collect it. In
+    // flight there, the carry quarantines it and the flag is still
+    // what lets the rerun go on; processed there, the brief's own
+    // proof crosses as a processed row, since an absent id is the
+    // one the judge would queue again.
+    for shape in ["inflight", "processed"] {
+        let (fixture, token, journal, mut options) =
+            replace_killed_in_the_carry("revive-journal-removed");
+        let archive = fixture
+            .root
+            .join(format!("registry/archive/mu-worker-{token}/queue"));
+        fs::rename(
+            archive.join("inbox/brief-1.json"),
+            archive.join(format!("{shape}/brief-1.json")),
+        )
+        .unwrap();
+        // Both copies crossed before the journal went, so taking
+        // the live ones out is what plants the older build's debt.
+        // A kill at the debt instead would leave a pending revive
+        // journal and quietly repeat the pending arm above.
+        let live = fixture.manager().queue("mu-worker").unwrap();
+        fs::remove_file(live.join("inbox/brief-1.json")).unwrap();
+        fs::remove_file(live.join("inbox/cross-1.json")).unwrap();
+        dead_recorded_lane(&fixture, "mu-worker");
+        if shape == "inflight" {
+            for error in [
+                fixture
+                    .manager()
+                    .replace_plan("mu-worker", &options)
+                    .unwrap_err()
+                    .to_string(),
+                fixture
+                    .manager()
+                    .replace("mu-worker", &options)
+                    .unwrap_err()
+                    .to_string(),
+            ] {
+                assert!(
+                    error.contains("--brief-inspected"),
+                    "{shape}: the refusal didn't name the flag that works: {error}"
+                );
+            }
+            options.brief_inspected = true;
+        }
+        let runs = fixture.client.runs.lock().unwrap().len();
+        let result = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{shape}: the dead candidate's rerun: {error}"));
+        assert_eq!(result["notes"], json!([]), "{shape}: {result}");
+        if shape == "inflight" {
+            assert!(
+                !result["queued_carried"].to_string().contains("brief-1"),
+                "{shape}: the brief queued again: {result}"
+            );
+        }
+        assert!(
+            result["queued_carried"].to_string().contains("cross-1"),
+            "{shape}: the predecessor archive's prompt never crossed: {result}"
+        );
+        let queue = fixture.manager().queue("mu-worker").unwrap();
+        if shape == "processed" {
+            assert_eq!(
+                result["replace"]["brief_delivered"], true,
+                "{shape}: {result}"
+            );
+            // Its proof crosses as a processed row, which isn't the
+            // brief queueing again: no inbox or in-flight copy
+            // stands for a drain to type.
+            assert!(
+                result["queued_carried"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == "brief-1" && row["lane"] == "processed"),
+                "{shape}: the brief's processed proof didn't cross: {result}"
+            );
+            assert!(
+                !queue.join("inbox/brief-1.json").exists()
+                    && !queue.join("inflight/brief-1.json").exists()
+                    && queue.join("processed/brief-1.json").is_file(),
+                "{shape}: a delivered brief queued again"
+            );
+        } else {
+            assert_quarantined(&fixture, &result, runs, shape, Some("cross-1"));
+        }
+        assert!(
+            !journal.exists(),
+            "{shape}: a finished replace left its journal"
+        );
+        assert_no_revive_debts(&fixture);
+    }
+}
+
+/// An exact handoff clone at `clone`, holding `ids` alone: the
+/// standing document whole, with only the set a later write may
+/// move changed.
+fn plant_handoff_clone(standing: &Path, clone: &Path, ids: &[&str]) {
+    let mut doc: Value = serde_json::from_slice(&fs::read(standing).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "handoff", "{doc}");
+    doc["orphan_custody_unrestored"] = json!(ids);
+    agent::atomic_json(clone, &doc).unwrap();
+}
+
+#[test]
+fn cleanup_finishes_an_exact_second_handoff_prompts_first() {
+    // The handoff stem was the one path the proof never bound, and
+    // bounding it to the current token would brick a real handoff
+    // an intervening restart left under a former one. Cleanup
+    // finishes what the exemption promised instead: an exact clone
+    // outside the lineage proves whole against the real handoff,
+    // its prompts land in the carry before anything goes, and the
+    // marker only strips once no copy stands.
+    //
+    // A published rerun first. The original stands at `exited`
+    // under its starting token, the candidate runs, and the clone
+    // stands at a token no lineage names, where only the marker
+    // discovers it. The claim exempts it beside the original, the
+    // tail writes the real handoff, and cleanup used to refuse the
+    // handoff-handoff pair and report success over the clone.
+    let (fixture, before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    let restarts = fixture.root.join("registry/.restarts");
+    let journal = restarts.join(format!("{}.json", after.token));
+    let original = restarts.join(format!("{}.json", before.token));
+    let clone = restarts.join("clone-generation.json");
+    plant_handoff_original(&journal, &original);
+    plant_handoff_clone(&journal, &clone, &["clone-1"]);
+    fs::remove_file(&journal).unwrap();
+    assert!(
+        !after
+            .former_tokens()
+            .iter()
+            .any(|held| held == "clone-generation")
+            && after.token != "clone-generation",
+        "the clone stood inside the lineage after all"
+    );
+    fixture.manager().pause("worker", false).unwrap();
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &after.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap_or_else(|error| panic!("the published rerun didn't finish the clone: {error}"));
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        result["orphan_custody_unrestored"]
+            .to_string()
+            .contains("clone-1"),
+        "the clone's prompts went with it: {result}"
+    );
+    assert!(
+        !journal.exists() && !original.exists() && !clone.exists(),
+        "cleanup reported success over a standing copy: {result}"
+    );
+    assert!(
+        !fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "the marker stayed after a clean cleanup"
+    );
+    assert!(retired_files(&fixture).is_empty(), "{result}");
+
+    // A clone arriving during the tail, where no fence runs again,
+    // and a kill between the removals beside it. The carry has to
+    // hold the clone's prompts by then, since the file that held
+    // them may already be gone and no scope would ask again.
+    for kill in [false, true] {
+        let fixture = finished_muse("mu-worker");
+        write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        let restarts = fixture.root.join("registry/.restarts");
+        let clone = restarts.join("clone-generation.json");
+        let planted = restarts.clone();
+        let target = clone.clone();
+        super::super::revive::act_once("fresh-before-cleanup", move || {
+            let standing: Vec<PathBuf> = fs::read_dir(&planted)
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect();
+            assert_eq!(standing.len(), 1, "{standing:?}");
+            plant_handoff_clone(&standing[0], &target, &["clone-1"]);
+        });
+        let switch = |fixture: &Fixture, expected: &str| {
+            fixture.manager().harness_switch(
+                "mu-worker",
+                "codex-fast",
+                expected,
+                false,
+                TIMEOUT,
+                TIMEOUT,
+                true,
+                false,
+            )
+        };
+        if kill {
+            super::super::revive::kill_once("fresh-cleanup-journal-removed");
+            let crashed =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| switch(&fixture, &token)));
+            assert!(crashed.is_err(), "the cleanup kill didn't land");
+            let record = fixture.manager().load("mu-worker").unwrap();
+            assert!(
+                record.extra.contains_key("harness_switch"),
+                "the marker stripped before the cleanup finished"
+            );
+            let carry = unrestored_carry(&fixture, &record.token);
+            assert!(
+                custody_carry_ids(&carry)
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == "clone-1")),
+                "a removal beat the carry: {}",
+                custody_carry_ids(&carry)
+            );
+        }
+        let result = switch(&fixture, &token)
+            .unwrap_or_else(|error| panic!("kill={kill}: the tail clone didn't finish: {error}"));
+        assert_eq!(result["notes"], json!([]), "kill={kill}: {result}");
+        assert!(
+            result.to_string().contains("clone-1"),
+            "kill={kill}: the clone's prompts weren't named: {result}"
+        );
+        let record = fixture.manager().load("mu-worker").unwrap();
+        assert!(!clone.exists(), "kill={kill}: the clone outlived cleanup");
+        assert!(
+            !restarts.join(format!("{}.json", record.token)).exists(),
+            "kill={kill}: {result}"
+        );
+        assert!(
+            !record.extra.contains_key("harness_switch"),
+            "kill={kill}: {result}"
+        );
+    }
+}
+
+#[test]
+fn resume_shares_the_handoff_clone_limit() {
+    // `only_handoff_pin` qualified every file at `handoff` on phase
+    // alone, so resume wrote beside a second operation the claim
+    // would have fenced whole. Each further handoff proves itself
+    // an exact clone now, on the cleanup's own terms.
+    let (fixture, before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    let restarts = fixture.root.join("registry/.restarts");
+    let journal = restarts.join(format!("{}.json", after.token));
+    let original = restarts.join(format!("{}.json", before.token));
+    let clone = restarts.join("clone-generation.json");
+    plant_handoff_original(&journal, &original);
+    plant_handoff_clone(&journal, &clone, &["clone-1"]);
+    let manager = fixture.manager();
+    assert!(
+        manager.only_handoff_pin("worker", &after.token).unwrap(),
+        "a proved pair beside its exact clone isn't the only pin"
+    );
+    fixture.manager().pause("worker", false).unwrap();
+    assert!(!fixture.manager().load("worker").unwrap().paused);
+
+    // A different operation at `handoff` isn't that pin, and
+    // neither is custody beside any file in the set.
+    let mut doc: Value = serde_json::from_slice(&fs::read(&clone).unwrap()).unwrap();
+    doc["harness_switch"]["profile"] = json!("another-profile");
+    agent::atomic_json(&clone, &doc).unwrap();
+    assert!(
+        !manager.only_handoff_pin("worker", &after.token).unwrap(),
+        "a different handoff qualified on phase alone"
+    );
+    plant_handoff_clone(&journal, &clone, &["clone-1"]);
+    let custody = restarts.join("custody/clone-generation.json");
+    agent::create_private_directory(custody.parent().unwrap(), "test custody", false, false)
+        .unwrap();
+    agent::atomic_json(&custody, &json!({"schema": "test"})).unwrap();
+    assert!(
+        !manager.only_handoff_pin("worker", &after.token).unwrap(),
+        "custody beside a clone still let resume write beside it"
+    );
+    assert!(journal.is_file() && original.is_file() && clone.is_file());
+}
+
+#[test]
+fn an_unreadable_live_record_isnt_an_absent_one() {
+    // Every pending caller read the live record with `.ok()`, so a
+    // record that won't parse and a proved-absent one both meant
+    // no third generation. The journal under a former token inside
+    // the stopped lineage then retired, or adopted, ahead of the
+    // refusal the finish was always going to make.
+    for reserving in [true, false] {
+        let (fixture, token, revive_journal, carry, candidate) =
+            dead_candidate_custody_with_former(Some("older-generation"));
+        let mut record = fixture.manager().read_record("mu-worker").unwrap();
+        record.token = "older-generation".to_owned();
+        record.extra.remove("harness_switch");
+        rewrite_record_raw(&fixture, &record);
+        let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+        fs::write(&path, "{ not json\n").unwrap();
+        let journal = fixture
+            .root
+            .join("registry/.restarts/older-generation.json");
+        plant_switch_doc(
+            &journal,
+            &former_switch_doc(
+                if reserving { "mu-worker" } else { "mu-old" },
+                "older-generation",
+                &["journal-1"],
+            ),
+        );
+        let standing = fs::read(&journal).unwrap();
+        let revive_bytes = fs::read(&revive_journal).unwrap();
+        let carries = carry_snapshot(&[&carry, &candidate]);
+        let plan = fixture.manager().revive("mu-worker", true, None, TIMEOUT);
+        if let Ok(plan) = &plan {
+            assert!(
+                plan.get("retired_switch_journals").is_none(),
+                "reserving={reserving}: the plan retired beside an unreadable record: {plan}"
+            );
+        }
+        let error = fixture
+            .manager()
+            .revive("mu-worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("journal-1"),
+            "reserving={reserving}: the refusal dropped the journal's prompts: {error}"
+        );
+        assert_fenced_without_adoption("unreadable-third", &fixture, &journal, &standing, &carries);
+        assert_eq!(fs::read(&revive_journal).unwrap(), revive_bytes);
+        assert_eq!(fs::read(&path).unwrap(), b"{ not json\n");
+        let _ = token;
+    }
+
+    // The finish on its own, beside a readable third journal that
+    // reserves nobody. The checkpoint plants it after the locked
+    // reading, so rebuilding the judgement from the carries plus
+    // only the non-adoptable switches is the one thing that can
+    // drop its ids here.
+    let (fixture, token, _journal, _custody, carry) = settled_without_a_journal();
+    add_former_token(&fixture, "mu-worker", "older-generation");
+    let path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    let journal = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    let replaced = token.clone();
+    let planted = journal.clone();
+    super::super::revive::act_once("ready", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "older-generation")).unwrap();
+        plant_switch_doc(
+            &planted,
+            &former_switch_doc("mu-old", "older-generation", &["journal-1"]),
+        );
+    });
+    let outcome = fixture
+        .manager()
+        .revive_deferring_custody("mu-worker", false, None, TIMEOUT);
+    let error = outcome.result.unwrap_err().to_string();
+    assert!(
+        error.contains("names neither of") && error.contains("by hand"),
+        "{error}"
+    );
+    assert!(
+        error.contains("except old-1, journal-1"),
+        "the finish dropped a third journal that reserves nobody: {error}"
+    );
+    assert_eq!(outcome.unrestored, ["old-1", "journal-1"]);
+    assert!(outcome.reported.is_none());
+    assert!(journal.is_file() && carry.is_file());
+}
+
+/// Orphan custody beside a pending revive whose candidate recorded
+/// a pane, with the custody put back where an upgrade finds it.
+fn custody_beside_pending() -> (Fixture, String, PathBuf, PathBuf, PathBuf) {
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+    let aside = fixture.root.join("custody-aside.json");
+    fs::rename(&custody, &aside).unwrap();
+    super::super::revive::fail_once("launched");
+    assert!(fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .is_err());
+    fs::rename(&aside, &custody).unwrap();
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    (fixture, token, journal, custody, revive_journal)
+}
+
+#[test]
+fn a_prior_switch_beside_a_pending_revive_gets_an_honest_answer() {
+    // The allowance skipped whatever stood at the switch path and
+    // then named a bare revive, which fences that switch, while
+    // the switch rerun fences the pending journal. The settle
+    // itself is safe; the advice now depends on the candidate.
+    let (fixture, token, journal, custody, revive_journal) = custody_beside_pending();
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    clear_switch_marker(&fixture, "mu-worker");
+    write_profiles(&fixture, &[("muse-worker", "muse", &[])]);
+    let revive_bytes = fs::read(&revive_journal).unwrap();
+    // The dry plan says the same thing, changing nothing.
+    let before = registry_files(&fixture);
+    let plan_error = fixture
+        .manager()
+        .harness_switch_plan("mu-worker", "muse-worker", &token)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(registry_files(&fixture), before, "the plan settled custody");
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "muse-worker",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    for advice in [&plan_error, &error] {
+        assert!(
+            !advice.contains("run `agentctl revive mu-worker` now"),
+            "circular revive advice: {advice}"
+        );
+        assert!(
+            advice.contains("isn't that switch's own candidate")
+                && advice.contains("the candidate is live"),
+            "{advice}"
+        );
+    }
+    assert!(plan_error.contains("a real run would put"), "{plan_error}");
+    assert!(!custody.exists(), "the settle kept the custody: {error}");
+    assert_eq!(fs::read(&revive_journal).unwrap(), revive_bytes);
+    assert!(journal.is_file());
+    assert_eq!(
+        fixture.manager().read_record("mu-worker").unwrap().token,
+        token
+    );
+
+    // A candidate that can't be running has a real route, and the
+    // first step of it has to work: abandoning marks the attempt
+    // failed and only then meets the switch fence.
+    let (fixture, token, journal, custody, revive_journal) = custody_beside_pending();
+    let staged: Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .root
+                .join(format!("registry/.revives/{token}/new/agent.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let pane = staged["pane_id"].as_str().unwrap().to_owned();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(pane.clone());
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|row| row.pane_id != pane);
+    same_harness_switch_journal(&fixture, &journal, &["journal-1"]);
+    clear_switch_marker(&fixture, "mu-worker");
+    write_profiles(&fixture, &[("muse-worker", "muse", &[])]);
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "mu-worker",
+            "muse-worker",
+            &token,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("--abandon-candidate") && error.contains("rerunning that switch"),
+        "{error}"
+    );
+    assert!(!custody.exists() && journal.is_file() && revive_journal.is_file());
+    let error = fixture
+        .manager()
+        .revive_with("mu-worker", false, None, TIMEOUT, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("interrupted harness switch"),
+        "abandoning didn't reach the switch fence: {error}"
+    );
+    assert!(
+        !revive_journal.exists(),
+        "the named abandonment left the pending journal: {error}"
+    );
+    assert!(journal.is_file(), "the switch journal went with it");
+}
+
+#[test]
+fn a_renamed_lanes_ordinary_journal_names_the_restart() {
+    // A pending revive beside a non-reserving ordinary journal
+    // read as pending alone, since the allowance never classified
+    // a pin that reserves none of the claimed names. The named
+    // revive minted a new token and the ordinary journal stayed
+    // pinning the old name, where the restart finishes both.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+    let aside = fixture.root.join("custody-aside.json");
+    fs::rename(&custody, &aside).unwrap();
+    super::super::revive::fail_once("archived");
+    assert!(fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .is_err());
+    fs::rename(&aside, &custody).unwrap();
+    agent::atomic_json(
+        &journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-old",
+            "old_token": token, "phase": "exited", "session": "thread",
+            "discarded_queued_input": [], "stopped_background_items": [],
+        }),
+    )
+    .unwrap();
+    let revive_journal = fixture.root.join(format!("registry/.revives/{token}.json"));
+    let (journal_bytes, revive_bytes) = (
+        fs::read(&journal).unwrap(),
+        fs::read(&revive_journal).unwrap(),
+    );
+    let before = registry_files(&fixture);
+    let plan_error = fixture
+        .manager()
+        .replace_plan("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        registry_files(&fixture),
+        before,
+        "the plan changed the lane"
+    );
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    for advice in [&plan_error, &error] {
+        assert!(
+            advice.contains("run `agentctl restart mu-worker` now")
+                && advice.contains("revive it left pending"),
+            "{advice}"
+        );
+    }
+    assert!(!custody.exists(), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert_eq!(fs::read(&revive_journal).unwrap(), revive_bytes);
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_or_else(|error| panic!("the named restart didn't finish both: {error}"));
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(
+        !journal.exists() && !revive_journal.exists() && !custody.exists(),
+        "{result}"
+    );
+}
+
+#[test]
+fn dry_plans_give_the_settle_advice_the_real_run_gives() {
+    // Neither fresh plan learned about the allowance, so both told
+    // the operator to rerun a restart the custody itself refuses.
+    // Each plan now answers with the real run's route, in the dry
+    // tense, and changes nothing on the way.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(true);
+    settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+    ordinary_exited_journal(&fixture, &journal, &token);
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let before = registry_files(&fixture);
+    let plans = [
+        fixture
+            .manager()
+            .replace_plan("mu-worker", &replace_options("Other work entirely"))
+            .unwrap_err()
+            .to_string(),
+        fixture
+            .manager()
+            .harness_switch_plan("mu-worker", "codex-fast", &token)
+            .unwrap_err()
+            .to_string(),
+    ];
+    assert_eq!(registry_files(&fixture), before, "a plan settled custody");
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    for plan in &plans {
+        assert!(
+            plan.contains("a real run would put the cancelled prompts back")
+                && plan.contains("run `agentctl restart mu-worker` now"),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("rerun that restart, switch, or replace"),
+            "the circular fence advice survived: {plan}"
+        );
+    }
+    assert!(
+        error.contains("run `agentctl restart mu-worker` now"),
+        "{error}"
+    );
+    assert!(!custody.exists() && journal.is_file());
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+
+    // A pending journal alone, through the pending plan.
+    let (fixture, _token, _journal, custody, revive_journal) = custody_beside_pending();
+    let before = registry_files(&fixture);
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &replace_options("Other work entirely"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(registry_files(&fixture), before);
+    assert!(
+        plan.contains("a real run would put the cancelled prompts back in the queue that")
+            && plan.contains("run `agentctl revive mu-worker` now"),
+        "{plan}"
+    );
+    assert!(custody.is_file() && revive_journal.is_file());
+}
+
+#[test]
+fn custody_beside_a_handoff_pair_settles_and_the_same_command_finishes() {
+    // The pair proof requires no custody beside either file, so
+    // custody older than the copy made the copy fence every route
+    // and no route could settle the custody first. The allowance
+    // proves the pair apart from the custody check, settles the
+    // file under the original's token, and names this same command
+    // — which this test then runs, since a remedy nobody tried is
+    // how the brick passed before.
+    let (fixture, token, journal, custody, _before) = orphaned_custody(false);
+    settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+    let aside = fixture.root.join("custody-aside.json");
+    fs::rename(&custody, &aside).unwrap();
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let switch = |fixture: &Fixture, expected: &str| {
+        fixture.manager().harness_switch(
+            "mu-worker",
+            "codex-fast",
+            expected,
+            false,
+            TIMEOUT,
+            TIMEOUT,
+            true,
+            false,
+        )
+    };
+    super::super::revive::kill_once("fresh-before-cleanup");
+    let crashed =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| switch(&fixture, &token)));
+    assert!(crashed.is_err(), "the cleanup kill didn't land");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let handoff = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", record.token));
+    assert!(handoff.is_file() && !journal.exists());
+    plant_handoff_original(&handoff, &journal);
+    agent::create_private_directory(custody.parent().unwrap(), "test custody", false, false)
+        .unwrap();
+    fs::rename(&aside, &custody).unwrap();
+    let (handoff_bytes, original_bytes) =
+        (fs::read(&handoff).unwrap(), fs::read(&journal).unwrap());
+
+    // The plan gives the same advice and changes nothing.
+    let before = registry_files(&fixture);
+    let plan = fixture
+        .manager()
+        .harness_switch_plan("mu-worker", "codex-fast", &record.token)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(registry_files(&fixture), before, "the plan settled custody");
+    assert!(
+        plan.contains("handoff pair") && plan.contains("rerun this same command"),
+        "{plan}"
+    );
+
+    let error = switch(&fixture, &record.token).unwrap_err().to_string();
+    assert!(
+        error.contains("handoff pair")
+            && error.contains("rerun this same command now")
+            && error.contains("old-1"),
+        "{error}"
+    );
+    assert!(!custody.exists(), "the settle kept the custody: {error}");
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        original_bytes,
+        "the settle rewrote the original it doesn't own"
+    );
+    assert_ne!(
+        fs::read(&handoff).unwrap(),
+        handoff_bytes,
+        "the switch journal didn't learn the unrestored set"
+    );
+    let doc: Value = serde_json::from_slice(&fs::read(&handoff).unwrap()).unwrap();
+    assert_eq!(doc["phase"], "handoff", "{doc}");
+    assert!(
+        doc["orphan_custody_unrestored"]
+            .to_string()
+            .contains("old-1"),
+        "{doc}"
+    );
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    assert!(
+        queue.join("inbox/old-2.json").is_file(),
+        "the prompts didn't go back"
+    );
+
+    // The named rerun, finishing the pair whole.
+    let result = switch(&fixture, &record.token)
+        .unwrap_or_else(|error| panic!("the named rerun didn't finish the pair: {error}"));
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        result.to_string().contains("old-1"),
+        "the settled prompt wasn't named: {result}"
+    );
+    assert!(
+        !handoff.exists() && !journal.exists() && !custody.exists(),
+        "{result}"
+    );
+    assert!(
+        !fixture
+            .manager()
+            .load("mu-worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "{result}"
+    );
+}
+
+/// The switch rerun the closing-fence tests share.
+fn switch_mu_worker(fixture: &Fixture, expected: &str) -> Result<Value> {
+    fixture.manager().harness_switch(
+        "mu-worker",
+        "codex-fast",
+        expected,
+        false,
+        TIMEOUT,
+        TIMEOUT,
+        true,
+        false,
+    )
+}
+
+/// A real handoff killed before its cleanup, with real queue
+/// custody held aside: the starting token and its journal path, the
+/// published token and handoff, and the custody a test can put
+/// under whichever token its shape needs.
+fn handoff_beside_real_custody() -> (Fixture, String, PathBuf, String, PathBuf, PathBuf) {
+    let (fixture, token, journal, custody, _before) = orphaned_custody(false);
+    settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+    let aside = fixture.root.join("custody-aside.json");
+    fs::rename(&custody, &aside).unwrap();
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    super::super::revive::kill_once("fresh-before-cleanup");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        switch_mu_worker(&fixture, &token)
+    }));
+    assert!(crashed.is_err(), "the cleanup kill didn't land");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    assert!(record.extra.contains_key("harness_switch"));
+    let handoff = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", record.token));
+    assert!(handoff.is_file() && !journal.exists());
+    (fixture, token, journal, record.token, handoff, aside)
+}
+
+/// Put held-aside custody under `token`, answering with its path.
+fn restore_custody_aside(fixture: &Fixture, aside: &Path, token: &str) -> PathBuf {
+    let custody = standing_custody_path(fixture, token);
+    agent::create_private_directory(custody.parent().unwrap(), "test custody", false, false)
+        .unwrap();
+    fs::rename(aside, &custody).unwrap();
+    custody
+}
+
+#[test]
+fn custody_under_the_starting_token_settles_instead_of_deleting_two_handoffs() {
+    // The static shape no race is involved in (#3437 review): a
+    // real handoff at the published token, an exact clone outside
+    // the lineage, and custody older than the copy under the token
+    // both documents name, where no journal stands at all. The
+    // proof checked custody beside the two files in hand, so it
+    // passed, the settle keyed custody to the handoff and found
+    // nothing, and cleanup deleted both journals over prompts
+    // cancelled under a token no route asks about again. The proof
+    // and the allowance ask the starting path now, so the custody
+    // settles and the named rerun finishes the pair.
+    let (fixture, starting, _original, published, handoff, aside) = handoff_beside_real_custody();
+    let clone = fixture
+        .root
+        .join("registry/.restarts/clone-generation.json");
+    plant_handoff_clone(&handoff, &clone, &["clone-1"]);
+    let custody = restore_custody_aside(&fixture, &aside, &starting);
+    let (handoff_bytes, clone_bytes) = (fs::read(&handoff).unwrap(), fs::read(&clone).unwrap());
+
+    let before = registry_files(&fixture);
+    let plan = fixture
+        .manager()
+        .harness_switch_plan("mu-worker", "codex-fast", &published)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(registry_files(&fixture), before, "the plan settled custody");
+    assert!(
+        plan.contains("rerun without --dry-run first") && plan.contains("handoff pair"),
+        "{plan}"
+    );
+    let error = switch_mu_worker(&fixture, &published)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("handoff pair") && error.contains("rerun this same command now"),
+        "{error}"
+    );
+    assert!(
+        !custody.exists(),
+        "the starting custody didn't settle: {error}"
+    );
+    assert_eq!(fs::read(&clone).unwrap(), clone_bytes);
+    assert_ne!(
+        fs::read(&handoff).unwrap(),
+        handoff_bytes,
+        "the switch journal didn't learn the unrestored set"
+    );
+    assert!(
+        fixture
+            .manager()
+            .load("mu-worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "the settle stripped the marker"
+    );
+    assert!(
+        fixture
+            .manager()
+            .queue("mu-worker")
+            .unwrap()
+            .join("inbox/old-2.json")
+            .is_file(),
+        "the prompts didn't go back"
+    );
+    let result = switch_mu_worker(&fixture, &published)
+        .unwrap_or_else(|error| panic!("the named rerun didn't finish: {error}"));
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(result.to_string().contains("clone-1"), "{result}");
+    assert!(
+        !handoff.exists() && !clone.exists() && !custody.exists(),
+        "{result}"
+    );
+    assert!(!fixture
+        .manager()
+        .load("mu-worker")
+        .unwrap()
+        .extra
+        .contains_key("harness_switch"));
+
+    // A lone handoff over the same custody has the same route,
+    // since cleanup's recheck would otherwise keep the journal
+    // and name a rerun that circles.
+    let (fixture, starting, _original, published, handoff, aside) = handoff_beside_real_custody();
+    let custody = restore_custody_aside(&fixture, &aside, &starting);
+    let error = switch_mu_worker(&fixture, &published)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("under the starting token") && error.contains("rerun this same command now"),
+        "{error}"
+    );
+    assert!(!custody.exists() && handoff.is_file(), "{error}");
+    assert!(fixture
+        .manager()
+        .load("mu-worker")
+        .unwrap()
+        .extra
+        .contains_key("harness_switch"));
+    let result = switch_mu_worker(&fixture, &published).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!handoff.exists(), "{result}");
+}
+
+#[test]
+fn the_closing_fence_catches_clones_the_cleanup_scope_cant_finish() {
+    // A clone arriving in the unlocked tail, in each shape the
+    // judged set can't include (#3437 review). The window is the
+    // one the exact-clone test already plants in; only the
+    // disqualifier is new, beside a markerless rerun whose scope
+    // never lists the directory at all.
+    for shape in ["different-operation", "unbindable-exited"] {
+        let fixture = finished_muse("mu-worker");
+        write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        let restarts = fixture.root.join("registry/.restarts");
+        let clone = restarts.join("clone-generation.json");
+        let planted = restarts.clone();
+        let target = clone.clone();
+        super::super::revive::act_once("fresh-before-cleanup", move || {
+            let standing: Vec<PathBuf> = fs::read_dir(&planted)
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect();
+            assert_eq!(standing.len(), 1, "{standing:?}");
+            if shape == "different-operation" {
+                plant_handoff_clone(&standing[0], &target, &["clone-1"]);
+                let own: Value = serde_json::from_slice(&fs::read(&standing[0]).unwrap()).unwrap();
+                let mut doc: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+                let other = if own["operation_id"] == "a".repeat(32) {
+                    "b".repeat(32)
+                } else {
+                    "a".repeat(32)
+                };
+                doc["operation_id"] = json!(other);
+                agent::atomic_json(&target, &doc).unwrap();
+            } else {
+                // `exited` under a stem its document can't bind: the
+                // document still names the starting token.
+                plant_handoff_original(&standing[0], &target);
+                let mut doc: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+                doc["orphan_custody_unrestored"] = json!(["clone-1"]);
+                agent::atomic_json(&target, &doc).unwrap();
+            }
+        });
+        let result = switch_mu_worker(&fixture, &token).unwrap();
+        let notes = result["notes"].to_string();
+        assert!(
+            notes.contains("journal cleanup owed")
+                && notes.contains("journal cleanup refused")
+                && notes.contains("won't finish the cleanup")
+                && notes.contains("an operator has to inspect it"),
+            "{shape}: {result}"
+        );
+        let record = fixture.manager().load("mu-worker").unwrap();
+        assert!(
+            record.extra.contains_key("harness_switch"),
+            "{shape}: the marker stripped over the clone: {result}"
+        );
+        assert!(clone.is_file(), "{shape}: the clone went: {result}");
+        assert!(
+            restarts.join(format!("{}.json", record.token)).is_file(),
+            "{shape}: the carried journal went past the fence: {result}"
+        );
+        // The refusal came before the carry and the debt, so no
+        // finishing set stands for a settlement to strip past.
+        let debt: Value = serde_json::from_slice(
+            &fs::read(
+                fixture
+                    .root
+                    .join(format!("registry/.revive-debts/{}.json", record.token)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            debt["queue"]["cleanup"].get("finishing").is_none(),
+            "{shape}: {debt}"
+        );
+    }
+
+    // A markerless handoff rerun, which only a replace reaches:
+    // the scope has no adoptable session, so it never lists the
+    // directory and even an exact clone is invisible to the
+    // judgement. The fence reads the whole directory, which is the
+    // only reason anything sees it.
+    let fixture = finished_muse("mu-worker");
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    let mut options = replace_options("Fix the parser");
+    options.profile = Some("codex-fast".to_owned());
+    super::super::revive::kill_once("fresh-before-cleanup");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture.manager().replace("mu-worker", &options)
+    }));
+    assert!(crashed.is_err(), "the clean cleanup kill didn't land");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let handoff = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", record.token));
+    assert!(handoff.is_file());
+    let clone = fixture
+        .root
+        .join("registry/.restarts/clone-generation.json");
+    let standing = handoff.clone();
+    let target = clone.clone();
+    let record_path = fixture.root.join("registry/agents/mu-worker/agent.json");
+    super::super::revive::act_once("fresh-before-cleanup", move || {
+        // The marker goes during the tail, as a hand edit or an
+        // older build would leave it, so cleanup's own scope is
+        // the markerless one.
+        let mut doc: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        doc.as_object_mut().unwrap().remove("harness_switch");
+        agent::atomic_json(&record_path, &doc).unwrap();
+        plant_handoff_clone(&standing, &target, &["clone-1"]);
+    });
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    let notes = result["notes"].to_string();
+    assert!(
+        notes.contains("journal cleanup owed")
+            && notes.contains("won't finish the cleanup")
+            && notes.contains("an operator has to inspect it"),
+        "{result}"
+    );
+    assert!(handoff.is_file() && clone.is_file(), "{result}");
+    assert!(
+        !fixture
+            .manager()
+            .load("mu-worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "the markerless lane gained a marker: {result}"
+    );
+}
+
+#[test]
+fn custody_landing_during_the_tail_keeps_every_journal_and_the_marker() {
+    // The two custody windows (#3437 review). A clone that earned
+    // its exemption at entry can lose it when custody lands during
+    // the notice wait, and the fence exempts the custody directory,
+    // so custody planted after the debt records the judged clone
+    // needs the per-journal recheck instead. Either way the reruns
+    // the note names settle the custody and then finish.
+    for point in ["fresh-before-cleanup", "fresh-cleanup-recorded"] {
+        let (fixture, _starting, _original, published, handoff, aside) =
+            handoff_beside_real_custody();
+        let clone = fixture
+            .root
+            .join("registry/.restarts/clone-generation.json");
+        plant_handoff_clone(&handoff, &clone, &["clone-1"]);
+        let custody = standing_custody_path(&fixture, "clone-generation");
+        let planted = custody.clone();
+        super::super::revive::act_once(point, move || {
+            agent::create_private_directory(
+                planted.parent().unwrap(),
+                "test custody",
+                false,
+                false,
+            )
+            .unwrap();
+            fs::rename(&aside, &planted).unwrap();
+        });
+        let result = switch_mu_worker(&fixture, &published).unwrap();
+        let notes = result["notes"].to_string();
+        assert!(
+            notes.contains("journal cleanup owed") && notes.contains("settles the custody first"),
+            "{point}: {result}"
+        );
+        if point == "fresh-cleanup-recorded" {
+            assert!(
+                notes.contains("replace queue custody stands"),
+                "{point}: the recheck didn't name the custody: {result}"
+            );
+        }
+        assert!(
+            handoff.is_file() && clone.is_file() && custody.is_file(),
+            "{point}: cleanup deleted over standing custody: {result}"
+        );
+        assert!(
+            fixture
+                .manager()
+                .load("mu-worker")
+                .unwrap()
+                .extra
+                .contains_key("harness_switch"),
+            "{point}: the marker stripped: {result}"
+        );
+        // The carry the recorded window leaves behind is harmless:
+        // the journals still hold the same prompts, and the named
+        // reruns merge the readings rather than losing either.
+        let error = switch_mu_worker(&fixture, &published)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("handoff pair"), "{point}: {error}");
+        assert!(
+            !custody.exists() && handoff.is_file() && clone.is_file(),
+            "{point}"
+        );
+        let result = switch_mu_worker(&fixture, &published).unwrap();
+        assert_eq!(result["notes"], json!([]), "{point}: {result}");
+        assert!(result.to_string().contains("clone-1"), "{point}: {result}");
+        assert!(!handoff.exists() && !clone.exists(), "{point}: {result}");
+        assert!(!fixture
+            .manager()
+            .load("mu-worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"));
+    }
+}
+
+#[test]
+fn the_allowance_never_settles_a_pair_its_rerun_cant_discover() {
+    // The pair side used to come from every pin in the registry
+    // (#3437 review), so a markerless clone outside the lineage
+    // earned a settle beside custody under either file, and the
+    // refusal promised a rerun that still couldn't discover the
+    // clone. Nothing settles now, the custody stands whole, and
+    // the operator hears why no rerun finishes it.
+    for beside in ["handoff", "clone"] {
+        let (fixture, _starting, _original, published, handoff, aside) =
+            handoff_beside_real_custody();
+        clear_switch_marker(&fixture, "mu-worker");
+        let clone = fixture
+            .root
+            .join("registry/.restarts/clone-generation.json");
+        plant_handoff_clone(&handoff, &clone, &["clone-1"]);
+        let custody = restore_custody_aside(
+            &fixture,
+            &aside,
+            if beside == "handoff" {
+                &published
+            } else {
+                "clone-generation"
+            },
+        );
+        let standing = registry_files(&fixture);
+        let plan = fixture
+            .manager()
+            .harness_switch_plan("mu-worker", "codex-fast", &published)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            registry_files(&fixture),
+            standing,
+            "{beside}: a plan moved a file"
+        );
+        let error = switch_mu_worker(&fixture, &published)
+            .unwrap_err()
+            .to_string();
+        for advice in [&plan, &error] {
+            assert!(
+                advice.contains("scope can't discover it")
+                    && advice.contains("no rerun finishes this lane")
+                    && advice.contains("an operator has to inspect"),
+                "{beside}: {advice}"
+            );
+            assert!(
+                !advice.contains("rerun this same command now"),
+                "{beside}: the circular promise survived: {advice}"
+            );
+        }
+        assert_eq!(
+            registry_files(&fixture),
+            standing,
+            "{beside}: the refusal mutated ahead of itself"
+        );
+        assert!(custody.is_file() && handoff.is_file() && clone.is_file());
+    }
+}
+
+#[test]
+fn a_live_or_unreadable_new_name_never_settles_through_the_name_choice() {
+    // Claimed names always include the journal's `new_name`, so
+    // trying the proof under every one of them made the judgement
+    // answer "this lane itself" with a third lane live there
+    // (#3437 review). The proof runs under the current name alone,
+    // and a scoped clone beside custody then blocks honestly.
+    for shape in ["live", "unreadable"] {
+        let (fixture, _token, _journal, custody, _before) = orphaned_custody(false);
+        settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+        let aside = fixture.root.join("custody-aside.json");
+        fs::rename(&custody, &aside).unwrap();
+        let mut options = replace_options("Fix the parser");
+        options.new_name = Some("mu-parser".to_owned());
+        let workspace = fixture
+            .manager()
+            .load("mu-worker")
+            .unwrap()
+            .workspace_id
+            .unwrap();
+        fixture.client.extra_tabs.lock().unwrap().push((
+            workspace,
+            "stray-tab".to_owned(),
+            "mu-parser".to_owned(),
+        ));
+        let first = fixture.manager().replace("mu-worker", &options).unwrap();
+        assert!(
+            first["notes"]
+                .to_string()
+                .contains("rename to mu-parser owed"),
+            "{shape}: {first}"
+        );
+        let record = fixture.manager().load("mu-worker").unwrap();
+        let handoff = fixture
+            .root
+            .join(format!("registry/.restarts/{}.json", record.token));
+        let clone = fixture
+            .root
+            .join("registry/.restarts/clone-generation.json");
+        plant_handoff_clone(&handoff, &clone, &["clone-1"]);
+        let custody = restore_custody_aside(&fixture, &aside, "clone-generation");
+        if shape == "live" {
+            dead_custody_lane(&fixture, "mu-other");
+            rename_lane_raw(&fixture, "mu-other", "mu-parser");
+        } else {
+            let directory = fixture.root.join("registry/agents/mu-parser");
+            agent::create_private_directory(&directory, "test agent", false, false).unwrap();
+            fs::write(directory.join("agent.json"), "{ not json\n").unwrap();
+        }
+        options.brief_inspected = true;
+        let standing = registry_files(&fixture);
+        let plan = fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        let error = fixture
+            .manager()
+            .replace("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        for advice in [&plan, &error] {
+            assert!(
+                advice.contains("live or unreadable record stands at its new_name")
+                    && advice.contains("no rerun finishes this lane")
+                    && advice.contains("an operator has to inspect"),
+                "{shape}: {advice}"
+            );
+            assert!(
+                !advice.contains("rerun this same command now"),
+                "{shape}: {advice}"
+            );
+        }
+        assert_eq!(
+            registry_files(&fixture),
+            standing,
+            "{shape}: the refusal settled or moved a file"
+        );
+        assert!(
+            custody.is_file() && handoff.is_file() && clone.is_file(),
+            "{shape}"
+        );
+        assert!(
+            fixture
+                .manager()
+                .load("mu-worker")
+                .unwrap()
+                .extra
+                .contains_key("harness_switch"),
+            "{shape}"
+        );
+    }
+}
+
+#[test]
+fn a_finishing_cleanup_plan_settles_its_custody_before_naming_the_restart() {
+    // A recorded cleanup beside an ordinary exited journal and
+    // standing custody (#3437 review). The dry plan gained the
+    // fence without the allowance, so it told the operator to
+    // rerun a restart that refuses the custody and names this
+    // command back. The plan now says to rerun without --dry-run
+    // before it names any finishing route, and the real run
+    // settles the custody and then names that restart honestly.
+    let (fixture, token, _journal, custody, _before) = orphaned_custody(false);
+    settle_by_later_decision(&fixture.manager().queue("mu-worker").unwrap(), "old-1");
+    let aside = fixture.root.join("custody-aside.json");
+    fs::rename(&custody, &aside).unwrap();
+    write_profiles(&fixture, &[("codex-fast", "codex", &["--yolo"])]);
+    super::super::revive::kill_once("fresh-cleanup-before-marker-save");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        switch_mu_worker(&fixture, &token)
+    }));
+    assert!(crashed.is_err(), "the marker-save kill didn't land");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let journal = fixture
+        .root
+        .join(format!("registry/.restarts/{}.json", record.token));
+    assert!(!journal.exists() && record.extra.contains_key("harness_switch"));
+    ordinary_exited_journal(&fixture, &journal, &record.token);
+    let custody = restore_custody_aside(&fixture, &aside, &record.token);
+    let standing = registry_files(&fixture);
+    let plan = fixture
+        .manager()
+        .harness_switch_plan("mu-worker", "codex-fast", &record.token)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(registry_files(&fixture), standing, "the plan moved a file");
+    let dry = plan.find("rerun without --dry-run first").expect(&plan);
+    let route = plan.find("agentctl restart mu-worker").expect(&plan);
+    assert!(dry < route, "the dry tense named the route first: {plan}");
+    let error = switch_mu_worker(&fixture, &record.token)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("restart journal no route could finish past it")
+            && error.contains("run `agentctl restart mu-worker` now"),
+        "{error}"
+    );
+    assert!(!custody.exists(), "the custody didn't settle: {error}");
+    assert!(journal.is_file(), "{error}");
+    assert!(fixture
+        .manager()
+        .load("mu-worker")
+        .unwrap()
+        .extra
+        .contains_key("harness_switch"));
+}
+
+#[test]
+fn an_exiting_journal_beside_a_dead_candidate_names_abandonment_then_the_restart() {
+    // The guide promises abandonment where the candidate check
+    // allows it (#3437 review), but this shape demanded an operator
+    // unconditionally. Abandoning launches nothing, so a dead
+    // candidate goes past the restart fence and the restart can
+    // finish its own journal; the test runs both named steps.
+    let (fixture, token, journal, custody, revive_journal) = custody_beside_pending();
+    ordinary_exited_journal(&fixture, &journal, &token);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    doc["phase"] = json!("exiting");
+    agent::atomic_json(&journal, &doc).unwrap();
+    let options = replace_options("New work");
+    // A live candidate really does need an operator.
+    let standing = registry_files(&fixture);
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(registry_files(&fixture), standing);
+    assert!(
+        plan.contains("the candidate is live")
+            && plan.contains("need an operator to say which operation"),
+        "{plan}"
+    );
+    // The candidate dies, and the advice changes with the evidence.
+    let staged: Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .root
+                .join(format!("registry/.revives/{token}/new/agent.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let pane = staged["pane_id"].as_str().unwrap().to_owned();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(pane.clone());
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|row| row.pane_id != pane);
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    for advice in [&plan, &error] {
+        assert!(
+            advice.contains("can't be running")
+                && advice.contains("agentctl revive mu-worker --abandon-candidate")
+                && advice.contains("agentctl restart mu-worker"),
+            "{advice}"
+        );
+        assert!(
+            !advice.contains("need an operator"),
+            "the unconditional operator survived: {advice}"
+        );
+    }
+    assert!(plan.contains("rerun without --dry-run first"), "{plan}");
+    assert!(!custody.exists() && journal.is_file() && revive_journal.is_file());
+    let error = fixture
+        .manager()
+        .revive_with("mu-worker", false, None, TIMEOUT, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !revive_journal.exists(),
+        "abandoning left the pending journal: {error}"
+    );
+    assert!(
+        journal.is_file(),
+        "abandoning took the restart journal: {error}"
+    );
+    // The named restart resumes its journal past every fence. This
+    // fixture's lane lost its pane with the dead candidate, so the
+    // relaunch itself is where the fake runs out, and that error
+    // names the restart rerun rather than an operator.
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("exited its harness but could not relaunch it")
+            && error.contains("rerun `agentctl restart mu-worker`"),
+        "the restart didn't resume its journal: {error}"
+    );
+}
+
+#[test]
+fn a_revive_all_real_outcome_replaces_the_dry_plan_it_disproved() {
+    // Identity merging cleared a plan only where the real run
+    // retired exactly the same bytes (#3437 review). Custody
+    // landing between the plan and the effect therefore left the
+    // batch promising the one retirement the real run proved it
+    // mustn't make, and a journal recreated under another digest
+    // left the dry row beside the real one. A returned outcome is
+    // known either way, so its rows replace the plan's whole.
+    for shape in ["custody-lands", "recreated"] {
+        let (fixture, _token, _carry) = dead_carry_lane();
+        let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+        let custody = standing_custody_path(&fixture, "older-generation");
+        let planted = journal.clone();
+        let held = custody.clone();
+        super::super::revive::act_once("revive-all-before-real", move || {
+            if shape == "custody-lands" {
+                agent::create_private_directory(
+                    held.parent().unwrap(),
+                    "test custody",
+                    false,
+                    false,
+                )
+                .unwrap();
+                fs::write(&held, "{\"schema\":\"test\"}\n").unwrap();
+            } else {
+                let mut doc: Value = serde_json::from_slice(&fs::read(&planted).unwrap()).unwrap();
+                doc["orphan_custody_unrestored"] = json!(["journal-2"]);
+                agent::atomic_json(&planted, &doc).unwrap();
+            }
+        });
+        let report = fixture.manager().revive_all(false, TIMEOUT).unwrap();
+        let row = custody_row(&report, "mu-worker");
+        if shape == "custody-lands" {
+            assert_eq!(row["action"], "blocked", "{row}");
+            assert!(
+                row.get("retired_switch_journals").is_none(),
+                "the disproved dry row survived: {row}"
+            );
+            assert!(
+                !row.to_string().contains("a real run would retire"),
+                "the warning still promised the retirement: {row}"
+            );
+            assert!(journal.is_file() && custody.is_file(), "{row}");
+            assert!(retired_files(&fixture).is_empty(), "{row}");
+        } else {
+            assert_eq!(row["revived"], true, "{row}");
+            let retired = row["retired_switch_journals"].as_array().unwrap();
+            assert_eq!(
+                retired.len(),
+                1,
+                "the dry row stood beside the real one: {row}"
+            );
+            assert_eq!(retired[0]["dry_run"], false, "{row}");
+            assert_eq!(retired[0]["unrestored"], json!(["journal-2"]), "{row}");
+            assert!(
+                !journal.exists() && retired_files(&fixture).len() == 1,
+                "{row}"
+            );
+        }
+    }
+
+    // A dry batch keeps its plan, in a plan's tense: the journal
+    // still pins the lane and nothing stays readable under
+    // custody/retired/ until a real run moves it.
+    let (fixture, _token, _carry) = dead_carry_lane();
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let report = fixture.manager().revive_all(true, TIMEOUT).unwrap();
+    let row = custody_row(&report, "mu-worker");
+    let retired = row["retired_switch_journals"].as_array().unwrap();
+    assert_eq!(retired.len(), 1, "{row}");
+    assert_eq!(retired[0]["dry_run"], true, "{row}");
+    let warning = row["warnings"].to_string();
+    assert!(
+        warning.contains("this is a plan only and nothing moved")
+            && warning.contains("still pins the lane by name")
+            && warning.contains("until a real run moves it there"),
+        "{row}"
+    );
+    assert!(
+        !warning.contains("so it no longer pins"),
+        "the dry warning spoke in the past tense: {row}"
+    );
+    assert!(
+        journal.is_file() && retired_files(&fixture).is_empty(),
+        "{row}"
+    );
+}
+
+#[test]
+fn a_torn_record_arriving_during_a_lock_wait_retires_no_loser() {
+    // Both archived branches asked only whether the live record
+    // read, and the standing snapshot read it with `.ok()`, so a
+    // torn `agent.json` arriving during the wait looked like the
+    // absence the unlocked reading judged (#3437 review). Absence
+    // is proved again inside the locks now, in the headless branch,
+    // the interactive rename and the fresh entry's pending scope.
+    for shape in ["interactive", "headless"] {
+        let (fixture, token, archive, journal) = if shape == "interactive" {
+            let (fixture, token, _carry) = dead_carry_lane();
+            let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+            let archive = archive_lane_raw(&fixture, &token);
+            (fixture, token, archive, journal)
+        } else {
+            let fixture = Fixture::new();
+            dead_headless_custody_lane(&fixture, "mu-worker");
+            let token = fixture.manager().load("mu-worker").unwrap().token;
+            super::unrestored_carry(
+                &fixture.root.join("registry"),
+                "mu-worker",
+                &token,
+                &["old-1"],
+            );
+            let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+            let archive = archive_lane_raw(&fixture, &token);
+            (fixture, token, archive, journal)
+        };
+        let standing = fs::read(&journal).unwrap();
+        let root = fixture.root.clone();
+        super::super::revive::act_once("archived-before-lock", move || {
+            let directory = root.join("registry/agents/mu-worker");
+            agent::create_private_directory(&directory, "test agent", true, false).unwrap();
+            fs::write(directory.join("agent.json"), "{ not json\n").unwrap();
+        });
+        let error = fixture
+            .manager()
+            .revive_archived("mu-worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("agent.json") || error.to_lowercase().contains("json"),
+            "{shape}: {error}"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), standing, "{shape}: {error}");
+        assert!(retired_files(&fixture).is_empty(), "{shape}: {error}");
+        assert!(
+            archive.is_dir(),
+            "{shape}: the archive renamed over it: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("registry/agents/mu-worker/agent.json")).unwrap(),
+            "{ not json\n",
+            "{shape}"
+        );
+        let _ = token;
+    }
+
+    // The fresh entry's unlocked pending scope, on the same terms.
+    let (fixture, _token, _carry) = dead_carry_lane();
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let standing = fs::read(&journal).unwrap();
+    // The revive that mints the pending journal would retire this
+    // loser itself, so it stands aside until that journal exists.
+    fs::remove_file(&journal).unwrap();
+    super::super::revive::fail_once("archived");
+    assert!(fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .is_err());
+    fs::write(&journal, &standing).unwrap();
+    let root = fixture.root.clone();
+    super::super::revive::act_once("fresh-before-entry-locks", move || {
+        let directory = root.join("registry/agents/mu-worker");
+        agent::create_private_directory(&directory, "test agent", true, false).unwrap();
+        fs::write(directory.join("agent.json"), "{ not json\n").unwrap();
+    });
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(fs::read(&journal).unwrap(), standing, "{error}");
+    assert!(retired_files(&fixture).is_empty(), "{error}");
+}
+
+#[test]
+fn a_kept_old_name_settles_its_debt_and_a_legacy_journal_takes_its_copys_id() {
+    // The prelude judged debts under the canonical name while the
+    // shortcut looked under the raw one, so a kept old name retired
+    // a loser for a settlement that never happened.
+    let fixture = finished_muse("mu-worker");
+    fixture
+        .manager()
+        .rename_keep_alias("mu-worker", "mu-parser", Some("14d"))
+        .unwrap();
+    let token = fixture.manager().read_record("mu-parser").unwrap().token;
+    owe_revive_debt(&fixture, "mu-parser", &token);
+    let debt = fixture
+        .root
+        .join(format!("registry/.revive-debts/{token}.json"));
+    let journal = loser_journal_for(&fixture, "mu-parser", "older-generation", &["journal-1"]);
+    let plan = fixture
+        .manager()
+        .revive("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "revive-debt", "{plan}");
+    assert_eq!(plan["name"], "mu-parser", "{plan}");
+    assert!(journal.is_file() && debt.is_file(), "a plan moved a file");
+    let result = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "revive-debt", "{result}");
+    assert!(
+        !journal.exists() && retired_files(&fixture).len() == 1,
+        "{result}"
+    );
+    assert!(!debt.exists(), "the debt still stands: {result}");
+    assert!(
+        result["retired_switch_journals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1),
+        "{result}"
+    );
+
+    // A legacy own journal beside a stamped copy. Minting a fresh
+    // operation id gave cleanup two ids to judge, and it stripped
+    // the marker over the copy the claim had just exempted.
+    let (fixture, before, _result, after) = switch_to_capture_slot("codex", "reported", true);
+    let restarts = fixture.root.join("registry/.restarts");
+    let journal = restarts.join(format!("{}.json", after.token));
+    let original = restarts.join(format!("{}.json", before.token));
+    plant_handoff_original(&journal, &original);
+    let stamped: Value = serde_json::from_slice(&fs::read(&original).unwrap()).unwrap();
+    assert!(
+        stamped["operation_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{stamped}"
+    );
+    let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    doc.as_object_mut().unwrap().remove("operation_id");
+    doc.as_object_mut().unwrap().remove("attempt_id");
+    agent::atomic_json(&journal, &doc).unwrap();
+    fixture.manager().pause("worker", false).unwrap();
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &after.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap_or_else(|error| panic!("the legacy pair didn't finish: {error}"));
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(
+        !journal.exists() && !original.exists(),
+        "cleanup stripped the marker over the stamped copy: {result}"
+    );
+    assert!(
+        !fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "{result}"
+    );
+
+    // The stale sweep reports what it took, in the result itself.
+    let (fixture, _token, _carry) = dead_carry_lane();
+    let stale = fixture
+        .root
+        .join("registry/.restarts/older-generation.json");
+    plant_switch_doc(
+        &stale,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "old_token": "older-generation", "phase": "exited", "session": "thread",
+            "discarded_queued_input": [], "stopped_background_items": [],
+        }),
+    );
+    let result = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert!(
+        result["swept_stale_restart_journals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1),
+        "the sweep deleted unreported: {result}"
+    );
+    assert!(!stale.exists());
+}
+
+#[test]
+fn an_archived_headless_lane_retires_its_loser_without_spending_the_carry() {
+    // The archived headless branch had no loser at all (routes map
+    // section 6): it retires before the fence and publishes no
+    // generation, so the carry it writes has to stand whole.
+    let fixture = Fixture::new();
+    dead_headless_custody_lane(&fixture, "mu-worker");
+    let registry = fixture.root.join("registry");
+    let token = fixture.manager().load("mu-worker").unwrap().token;
+    let carry = super::unrestored_carry(&registry, "mu-worker", &token, &["old-1"]);
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let standing = fs::read(&journal).unwrap();
+    archive_lane_raw(&fixture, &token);
+    let launches = super::headless::pretend_wrapper_launch(custody_spawned_wrapper());
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, None, TIMEOUT)
+        .unwrap();
+    assert!(
+        plan["retired_switch_journals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0]["dry_run"] == true),
+        "{plan}"
+    );
+    assert!(journal.is_file() && launches.calls().is_empty());
+    let result = fixture
+        .manager()
+        .revive_archived("mu-worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        token,
+        "a wrapper published a generation"
+    );
+    assert!(
+        !journal.exists() && retired_files(&fixture).len() == 1,
+        "{result}"
+    );
+    assert_eq!(
+        fs::read(&retired_files(&fixture)[0]).unwrap(),
+        standing,
+        "the quarantine isn't the judged bytes"
+    );
+    let rows = result["retired_switch_journals"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{result}");
+    assert_eq!(rows[0]["dry_run"], false);
+    assert_eq!(rows[0]["unrestored"], json!(["journal-1"]));
+    assert!(
+        !result["retired_switch_journals"]
+            .to_string()
+            .contains("older-generation"),
+        "a raw former token reached the row: {result}"
+    );
+    assert_eq!(
+        custody_carry_ids(&carry),
+        json!(["old-1", "journal-1"]),
+        "the carry was spent or trimmed"
+    );
+    assert!(
+        result["warnings"]
+            .to_string()
+            .contains("except old-1, journal-1"),
+        "{result}"
+    );
+    assert!(!launches.calls().is_empty());
+}
+
+#[test]
+fn the_fresh_mark_reports_its_retirement_and_the_fold_names_both_halves() {
+    // The mark on its own first (routes map section 7), then the
+    // manager method the dispatch now calls whole, with a second
+    // loser landing at the checkpoint between its halves.
+    let (fixture, token, carry) = dead_carry_lane();
+    let journal = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let standing = fs::read(&journal).unwrap();
+    let (marked, retired) = fixture.manager().mark_fresh_revive_expected_custody(
+        "mu-worker",
+        "the operator asked for a fresh revive (--fresh)",
+        Some(&token),
+    );
+    let fresh = marked.unwrap();
+    assert_eq!(retired.len(), 1);
+    assert!(!journal.exists());
+    assert_eq!(fs::read(&retired_files(&fixture)[0]).unwrap(), standing);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1", "journal-1"]));
+    let record = fixture.manager().load("mu-worker").unwrap();
+    assert_eq!(record.extra["fresh_revive"]["session"], fresh);
+    assert_eq!(
+        record.extra["fresh_revive"]["reason"],
+        "the operator asked for a fresh revive (--fresh)"
+    );
+    let result = fixture
+        .manager()
+        .revive_after_retirement("mu-worker", Some(&token), TIMEOUT, &retired)
+        .unwrap();
+    assert_eq!(
+        result["retired_switch_journals"].as_array().map(Vec::len),
+        Some(1),
+        "the revive renamed or dropped the mark's retirement: {result}"
+    );
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{result}"
+    );
+
+    let (fixture, token, _carry) = dead_carry_lane();
+    add_former_token(&fixture, "mu-worker", "second-generation");
+    let first = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let second = fixture
+        .root
+        .join("registry/.restarts/second-generation.json");
+    let planted = second.clone();
+    super::super::revive::act_once("revive-fresh-marked", move || {
+        plant_switch_doc(
+            &planted,
+            &former_switch_doc("mu-worker", "second-generation", &["journal-2"]),
+        );
+    });
+    let result = fixture
+        .manager()
+        .revive_fresh("mu-worker", Some(&token), TIMEOUT)
+        .unwrap();
+    assert!(!first.exists() && !second.exists(), "{result}");
+    assert_eq!(
+        result["retired_switch_journals"].as_array().map(Vec::len),
+        Some(2),
+        "the fold lost a half: {result}"
+    );
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1", "journal-2"]),
+        "{result}"
+    );
+    assert!(
+        !result["retired_switch_journals"]
+            .to_string()
+            .contains("second-generation"),
+        "{result}"
+    );
+
+    // A refresh that fails after retiring names its retirement,
+    // where the dispatch used to answer the error whole. The CLI
+    // test covers the successful fold with real profile drift.
+    let (fixture, token, carry) = dead_carry_lane();
+    let first = loser_journal(&fixture, "older-generation", &["journal-1"]);
+    let error = fixture
+        .manager()
+        .revive_refreshing_profile("mu-worker", Some(&token), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("none to refresh from")
+            && error.contains("superseded switch journal retirement")
+            && error.contains("(journal-1)"),
+        "{error}"
+    );
+    assert!(!first.exists() && retired_files(&fixture).len() == 1);
+    assert_eq!(custody_carry_ids(&carry), json!(["old-1", "journal-1"]));
 }

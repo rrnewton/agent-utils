@@ -2087,6 +2087,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 result["name"] = sessions.alias_used["new"]
             result["alias"] = sessions.alias_used
         print(json.dumps(_shown(result, args), indent=2, sort_keys=True))
+        # A restart over a queue nobody could judge isn't a success,
+        # even though its result is the record: this edition writes
+        # no restart journal for Rust's rerun to finish from, so the
+        # harness stays relaunched and the document above carries
+        # the error, the pending work and the recovery. Rust fails
+        # the same restart at 75 with its journal standing, and a
+        # caller reading only the exit code shouldn't get a kinder
+        # answer here. A bare revive keeps its zero in both
+        # editions, since its drain error rides a result either way.
+        if (args.command == "restart" and isinstance(result, dict)
+                and result.get("queued_drain_error")):
+            return 75
         return 0
     except (AgentPending, AgentPossiblySubmitted) as exc:
         if _json_requested(args):

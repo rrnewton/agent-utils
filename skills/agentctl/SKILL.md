@@ -234,8 +234,9 @@ Use the installed command as the authority:
   send you shouldn't make, since unrelated work sent to a running lane makes every later turn
   carry context that doesn't help. A lane that isn't idle refuses, `--when-idle` waits, and
   `--force` interrupts the turn and stops its background items. Prompts queued for the old
-  task refuse until `--cancel-pending` or `--finish-pending-first`, chat bindings and children
-  don't follow unless `--keep-bindings`, and a slotted lane's slot is recycled through
+  task refuse until `--cancel-pending` or `--finish-pending-first` (a replace that then
+  refuses before its exit commits puts every cancelled prompt back exactly as it stood, a rerun after a kill included),
+  chat bindings and children don't follow unless `--keep-bindings`, and a slotted lane's slot is recycled through
   wrkslots with caches kept and a fresh branch, though that path still needs its real-lane proof.
   Name the new lane for its harness (`mu-…`, `cl-…`, `cx-…`). #3137)
 - `agentctl progress NAME --file STATUS --matching TEXT --hours H` (declare what progress looks

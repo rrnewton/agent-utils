@@ -27,7 +27,7 @@ from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256, _bind_command,
     _PinnedAgentDirectory, _WorkspaceClient, _differing_session_selectors, _existing_slot_directory,
     _has_unowned_marker, _missing_target, _name, _native_session,
-    _recorded_session_selectors,
+    _recorded_session_selectors, _rust_loser_remedy,
     _refuse_native_session_disagreement, _rename_directory_noreplace_at,
     _slot_shell_command, _spec_native_session, _spec_native_source, _with_model_override,
     discovered_slot_project,
@@ -1368,7 +1368,7 @@ def plan(manager: ManagedAgents, name: str, *, expected_token: str | None = None
         # As in Rust: a live skip doesn't make an owed handoff a
         # row `revive --all` may walk past.
         if (refusal := _switch_journal_refusal(manager, record)) is not None:
-            return _plan(record, "blocked", refusal)
+            return _plan(record, "blocked", f"{refusal}; nothing was changed")
         if record.lifecycle != "running":
             return _plan(record, "skip", "record lifecycle is not running")
         if manager.client.process_liveness(_old_process(record)) == "alive":
@@ -1750,17 +1750,27 @@ def _switch_journal_rerun(record: AgentRecord, document: dict[str, object]) -> s
     This edition has neither verb, so its refusals name the
     edition and the command that actually works, escape included,
     rather than telling the operator to rerun something it will
-    only refuse again.
+    only refuse again. The command names the journal's own lane:
+    where the refused name is only a replace's `new_name`, a rerun
+    of that name finds no record, and this record's token marker
+    isn't the source lane's to expect either.
     """
+    source = document.get("name")
+    lane = source if isinstance(source, str) and source else record.name
     if isinstance(document.get("replace"), dict):
-        return (f"rerun `agentctl replace {record.name}` with the same brief in the Rust "
+        return (f"rerun `agentctl replace {lane}` with the same brief in the Rust "
                 "edition (add --brief-inspected after inspecting the pane if its "
                 "teaching or brief was cancelled, failed or lost)")
     switch = document.get("harness_switch")
     profile = switch.get("profile") if isinstance(switch, dict) else None
-    if isinstance(profile, str) and profile:
-        return (f"rerun `agentctl restart {record.name} --switch-profile {profile} "
-                f"--expected-token {token_marker(record.token)}` in the Rust edition "
+    # One plain shell word, on the Rust printed-word terms: a
+    # profile carrying spaces or quoting isn't a command this
+    # refusal may print.
+    if isinstance(profile, str) and re.fullmatch(r"[A-Za-z0-9._-]+", profile):
+        expected = (f" --expected-token {token_marker(record.token)}"
+                    if lane == record.name else "")
+        return (f"rerun `agentctl restart {lane} --switch-profile {profile}"
+                f"{expected}` in the Rust edition "
                 "(add --orientation-inspected after inspecting the pane if its "
                 "teaching was cancelled, failed or lost)")
     return ("rerun that harness switch in the Rust edition (add "
@@ -1768,33 +1778,47 @@ def _switch_journal_rerun(record: AgentRecord, document: dict[str, object]) -> s
             "was cancelled, failed or lost)")
 
 
-def _standing_switch_journal(
-        manager: ManagedAgents, name: str) -> dict[str, object] | None:
-    """The switch or replace journal the strict reader pins on ``name``.
+def _standing_switch_journals(
+        manager: ManagedAgents, name: str) -> list[dict[str, object]]:
+    """Every switch or replace journal the strict reader pins on ``name``.
 
-    The strict reader decides whether anything stands, malformed
-    journals included, because it raises on a document nobody can
-    say which record it pins. Only then does the loose discovery
-    say which switch or replace it is, so an ordinary restart
-    journal answers ``None`` here and keeps the strict pin's own
-    words at the caller's fence.
+    The strict reader decides the whole set, malformed journals
+    included, because it raises on a document nobody can say which
+    record it pins. Loose discovery took the first match in
+    filename order, so an owed journal and a superseded copy
+    together produced whichever sorted first and hid the other.
+    An ordinary restart journal answers nothing here and keeps the
+    strict pin's own words at the caller's fence.
     """
-    if name not in manager._restart_journal_names():
-        return None
-    return _switch_journal(manager, name)
+    return [journal.document for journal in manager._restart_journals()
+            if name in journal.names
+            and isinstance(journal.document.get("harness_switch"), dict)]
 
 
 def _switch_journal_refusal(
         manager: ManagedAgents, record: AgentRecord,
         action: str = "revive or restart it") -> str | None:
-    document = _standing_switch_journal(manager, record.name)
-    if document is None:
+    documents = _standing_switch_journals(manager, record.name)
+    if not documents:
         return None
-    what, verb = _switch_journal_what(document)
-    return (f"agent {record.name!r} has an interrupted {what}, so the handoff is "
-            f"still owed, and this edition has no {verb}; "
-            f"{_switch_journal_rerun(record, document)}; this edition "
+    reasons = []
+    for document in documents:
+        what, verb = _switch_journal_what(document)
+        source = document.get("name")
+        sources = [source if isinstance(source, str) and source else record.name]
+        # The named rerun and the retirement remedy both belong here.
+        # This edition has no token lineage, so it can't tell the owed
+        # journal the rerun finishes from a superseded copy a Rust
+        # owner route would retire, and saying only one of them sends
+        # half the operators to a command that can't help.
+        reasons.append(
+            f"agent {record.name!r} carries a pending restart journal, an "
+            f"interrupted {what}, so the handoff is still owed if that "
+            f"journal is the operation's own, and this edition has no {verb}; "
+            f"{_switch_journal_rerun(record, document)}; "
+            f"{_rust_loser_remedy(sources)}; this edition "
             f"won't {action} meanwhile")
+    return "; also ".join(reasons)
 
 
 def _note_owed_switch_journal(
@@ -1806,23 +1830,28 @@ def _note_owed_switch_journal(
     finish; it's the snapshot's honesty where a journal stands
     by the time a plan or a result is worded. A journal nobody
     can read leaves no note rather than failing work that already
-    landed, since the strict fences refuse it by name.
+    landed, since the strict fences refuse it by name. The note
+    carries the refusal's conditional remedy too, because this
+    edition can't tell an owed journal from a superseded copy and
+    a bare "still owed" would call the copy work no rerun finishes.
     """
     try:
-        document = _standing_switch_journal(manager, record.name)
+        documents = _standing_switch_journals(manager, record.name)
     except AgentDeliveryError:
         return
-    if document is None:
-        return
-    what, _verb = _switch_journal_what(document)
-    note = (f"its interrupted {what} journal still stands, so the handoff is still "
-            f"owed: {_switch_journal_rerun(record, document)}")
-    notes = result.get("notes")
-    if isinstance(notes, list):
-        notes.append(note)
-    else:
-        result["notes"] = [note]
-
+    for document in documents:
+        what, _verb = _switch_journal_what(document)
+        source = document.get("name")
+        sources = [source if isinstance(source, str) and source else record.name]
+        note = (f"its interrupted {what} journal still stands, so the handoff is "
+                f"still owed if that journal is the operation's own: "
+                f"{_switch_journal_rerun(record, document)}; "
+                f"{_rust_loser_remedy(sources)}")
+        notes = result.get("notes")
+        if isinstance(notes, list):
+            notes.append(note)
+        else:
+            result["notes"] = [note]
 
 def _brief_carries_orientation(prompt: str) -> bool:
     """Whether a journalled first prompt carries the orientation.
@@ -1877,8 +1906,8 @@ def _judge_standing_brief(item: tuple[str, dict[str, object], Path], identifier:
     if not _item_matches(document, identifier, prompt):
         raise AgentDeliveryError(
             f"message id {identifier} already holds a different prompt ({state}), not this "
-            "replace's journalled brief; nothing new was queued, and the replace journal "
-            "stands until that id is dealt with by hand")
+            "replace's journalled brief, so the replace won't adopt it; nothing new was "
+            "queued, and the replace journal stands until that id is dealt with by hand")
     order, problem = agent._parsed_delivery_order(document)
     if problem is not None or isinstance(order, agent.DeliveryAfter):
         why = problem or f"it waits after {cast(agent.DeliveryAfter, order).id} instead of carrying a barrier"
@@ -2053,7 +2082,8 @@ def _rejudge_orientation(queue: Path, orientation: dict[str, object], paused: bo
 def _finish_queue(
         manager: ManagedAgents, journal: dict[str, object], original: AgentRecord,
         candidate: AgentRecord, archive: Path,
-) -> tuple[dict[str, object] | None, str | None, dict[str, list[dict[str, object]]]]:
+) -> tuple[dict[str, object] | None, str | None, dict[str, list[dict[str, object]]],
+           str | None]:
     """Queue the teaching and carry the old queue, inside the journal.
 
     The journal decides the teaching, never the caller and never the
@@ -2162,7 +2192,12 @@ def _finish_queue(
         _stamp_barrier(queue, brief[0], brief[1])
     if orientation is not None:
         _rejudge_orientation(queue, orientation, candidate.paused)
-    return orientation, gap, carry
+    # The brief travels beside the carry, as Rust's finished queue
+    # has it. A brief standing only in the new queue carries no
+    # row, and one the gone switch journal named may stand
+    # nowhere at all, so neither the rows nor the orientation can
+    # tell the drain producer this finish named a brief.
+    return orientation, gap, carry, brief[0] if brief is not None else None
 
 
 def _complete(manager: ManagedAgents, journal: dict[str, object]) -> dict[str, object]:
@@ -2301,7 +2336,7 @@ def _complete_locked(manager: ManagedAgents, journal: dict[str, object]) -> dict
     # ``archived_prompts_error``, so a crash or a write failure in
     # between lost a resumed lane's pending barrier and its queue
     # with nothing left for a rerun to revisit.
-    orientation, orientation_gap, carry = _finish_queue(
+    orientation, orientation_gap, carry, brief_id = _finish_queue(
         manager, journal, original, candidate, archive)
     directory = manager.registry / ".revives"
     with manager._pinned_parent_directory(directory, label="revive journal directory") as parent:
@@ -2341,6 +2376,14 @@ def _complete_locked(manager: ManagedAgents, journal: dict[str, object]) -> dict
         result["orientation"] = orientation
     if orientation_gap is not None:
         result["orientation_gap"] = orientation_gap
+    if brief_id is not None:
+        # An internal key the producer consumes before any caller
+        # sees the result: Rust keeps its brief id in the finished
+        # queue beside the result, so a public field here would
+        # split a shape the editions otherwise share. Every route
+        # that finishes a journal runs that producer -- a bare
+        # revive, a `revive --all` row and a restart alike.
+        result["_finished_brief_id"] = brief_id
     # The neighbour fence refused a restart journal before this
     # completion, so a note here can only name one that stands by
     # the time the result is worded; this edition can't finish
@@ -2507,6 +2550,22 @@ def _carry_over_queue_locked(
         except (AgentDeliveryError, OSError):
             return None
 
+    def judge_source_id(path: Path, identifier: str, document: dict[str, object]) -> None:
+        # Rust's judge, in its words and at its places in each lane.
+        # The queue reader rejects a non-string id, but it accepts a
+        # missing one and never compares a present one with the file
+        # name, so this carry used to move either shape into the live
+        # queue under the stem. The next Rust carry then refused the
+        # queue's own copy on every rerun, which is the poisoning the
+        # Rust fix names. Digests and ordinary acknowledged failures
+        # stay forensic before this runs, as they do there, since
+        # neither one copies anything into the live queue.
+        if document.get("id") != identifier:
+            raise AgentDeliveryError(
+                f"archived queue file {display_token_shapes(str(path))} doesn't name "
+                f"message {identifier} in its document, so the carry won't copy or "
+                "repair anything from it")
+
     def paths(lane: str) -> list[Path]:
         directory = old_queue / lane
         return sorted(directory.glob("*.json")) if directory.is_dir() else []
@@ -2561,6 +2620,7 @@ def _carry_over_queue_locked(
             if (acknowledged and not is_brief
                     and agent._barrier_rank(document, identifier) is None):
                 continue
+            judge_source_id(path, identifier, document)
             if supersedes(document, identifier):
                 archived.append(supersede(document, identifier, "failed"))
                 continue
@@ -2577,6 +2637,7 @@ def _carry_over_queue_locked(
         document = read(path)
         if document is None:
             continue
+        judge_source_id(path, identifier, document)
         if supersedes(document, identifier):
             archived.append(supersede(document, identifier, "inflight"))
             continue
@@ -2598,6 +2659,7 @@ def _carry_over_queue_locked(
             document = read(path)
             if document is None:
                 continue
+            judge_source_id(path, identifier, document)
             reason: str | None = None
             detail = ""
             tombstone = old_queue / "cancel" / f"{identifier}.json"
@@ -2636,6 +2698,7 @@ def _carry_over_queue_locked(
         document = read(path)
         if document is None:
             continue
+        judge_source_id(path, path.stem, document)
         if _standing_item(new_queue, path.stem) is None:
             move(path, new_queue / "cancelled", document)
         archived.append({**row(document, path.stem, "cancelled"),
@@ -2647,6 +2710,8 @@ def _carry_over_queue_locked(
         # ran, so the new queue keeps it whole, barrier or not.
         path = old_queue / "processed" / f"{brief[0]}.json"
         document = read(path) if path.is_file() else None
+        if document is not None:
+            judge_source_id(path, brief[0], document)
         if document is not None and _standing_item(new_queue, brief[0]) is None:
             move(path, new_queue / "processed", document)
             carried.append(row(document, brief[0], "processed"))
@@ -2692,7 +2757,8 @@ def _carried_order(path: Path) -> tuple[bool, float, str]:
     return (numeric is None, numeric if numeric is not None else 0.0, path.name)
 
 
-def _deliver_carried(manager: ManagedAgents, name: str, result: dict[str, object]) -> None:
+def _deliver_carried(manager: ManagedAgents, name: str, result: dict[str, object],
+                     *, always_report: bool = False) -> None:
     """Drain what a revive carried, once its locks are released (#1413).
 
     This edition does not honour ``inbox.v2`` expiry lanes, and its
@@ -2703,37 +2769,122 @@ def _deliver_carried(manager: ManagedAgents, name: str, result: dict[str, object
     when nothing carried, and
     every reported state comes from the queue afterwards, so a
     barrier a watcher landed doesn't keep an earlier drain's reason.
+
+    ``always_report`` is a restart's own drain. Rust runs one after
+    the wrapper's whatever carried, so an empty carry still meets
+    a queue damaged in the meantime; this edition has only the one
+    producer, and skipping it for an empty carry would leave that
+    damage, and a prompt queued during the relaunch, out of the
+    one report the operator gets.
+
+    A paused lane always reaches the producer too, restart or not,
+    because Rust's wrapper takes its paused arm before it asks
+    what carried. So does a brief on its own: that wrapper drains
+    when carried ids, an orientation or a brief exist, and a
+    brief standing only in the new queue -- where an earlier
+    finish's ensure leaves it -- carries no row of its own, so
+    skipping the producer there left the lane without its task
+    and the journal already gone. The early return below
+    therefore covers only the unpaused empty shape with no brief
+    standing, where that wrapper genuinely drains nothing and
+    the editions agree in silence.
     """
+    brief_id = result.pop("_finished_brief_id", None)
     carried = result.get("queued_carried")
     rows = ([cast(dict[str, object], item) for item in carried if isinstance(item, dict)]
             if isinstance(carried, list) else [])
     ids = [cast(str, row["id"]) for row in rows]
     orientation = result.get("orientation")
     orientation = cast(dict[str, object], orientation) if isinstance(orientation, dict) else None
-    if not rows and orientation is None:
-        return
     queue = manager._directory(name) / "queue"
     try:
         paused = manager._load(name).paused
     except Exception:
         paused = False
+    if (not rows and orientation is None and not isinstance(brief_id, str)
+            and not always_report and not paused):
+        return
     drain_error: str | None = None
+    named_pending: set[str] = set()
     if paused:
-        result["queued_drain"] = {
-            "delivered": [], "pending": sorted(
-                path.stem for lane in ("inbox", "inbox.v2")
-                for path in (queue / lane).glob("*.json")) if queue.is_dir() else [],
-            "outcome": "paused",
-            "detail": "the agent is paused, so nothing drained; the queue waits, "
-                      "ordered, until it resumes"}
+        # A paused queue that won't read is a drain error, not an
+        # empty queue, on the Rust wrapper's terms. Globbing the
+        # inboxes answered `pending: []` for a lane sealed at mode
+        # 0 or replaced by a file, and the revive journal had
+        # already gone by then, so nothing anywhere said the
+        # carried work was standing in a queue nobody had judged.
+        # The whole queue validates before either inbox lists, and
+        # only a genuinely absent one answers empty. The report
+        # still carries no `blocked`, deliberately: Rust's paused
+        # arms don't compute one, a drain after the resume names the
+        # barrier in full, and inventing the field here alone
+        # would split a shape the editions otherwise share.
+        try:
+            pending = agent._pending_identifiers(str(queue))
+        except Exception as exc:  # noqa: BLE001 - the error field is the whole record left
+            drain_error = str(exc)
+            result["queued_drain_error"] = drain_error
+        else:
+            result["queued_drain"] = {
+                "delivered": [], "pending": pending,
+                "outcome": "paused",
+                "detail": "the agent is paused, so nothing drained; the queue waits, "
+                          "ordered, until it resumes"}
     elif any(row.get("lane") == "inbox.v2" for row in rows):
-        pass
+        # Refusing to drain v2 here is right, but the queue still
+        # gets judged: this producer is where damage gets named,
+        # and a carried v2 item beside a lane replaced by a file
+        # used to report exactly what a sound queue reported,
+        # with the journal already gone. The paused arm's reader
+        # validates the whole queue before either inbox lists.
+        # Its pending list isn't reported as a drain, though,
+        # since nothing drained. That list is what names the
+        # undrained work below, because the reader lists by file
+        # name rather than by document: a carried document torn,
+        # sealed, symlinked or replaced by a directory in the
+        # window still stands pending in it, where a load-based
+        # scan answers None and a restart then drops the id and
+        # the notes gated on it together, reading clean over
+        # work nobody can load. Naming it defers it to the Rust
+        # drainer, whose drain quarantines a torn item at its own
+        # turn; a drain error here would instead tell the
+        # operator to fix by hand a queue that drainer settles.
+        # A misnamed or newly expired document waits on the same
+        # terms, and work a concurrent Rust drain already
+        # processed or filed failed isn't in the list at all, so
+        # nothing resurrects settled work.
+        try:
+            named_pending = set(agent._pending_identifiers(str(queue)))
+        except Exception as exc:  # noqa: BLE001 - the error field is the whole record left
+            drain_error = str(exc)
+            result["queued_drain_error"] = drain_error
+            # Structural damage doesn't unname the work still
+            # visible beside it. A sealed inbox hides its own
+            # names, which nobody can list, but a torn v2 item
+            # beside a lane replaced by a file stays a name this
+            # report can still carry next to its error.
+            named_pending = {
+                identifier for identifier in ids
+                if any(os.path.lexists(queue / lane / f"{identifier}.json")
+                       for lane in ("inbox", "inbox.v2"))}
+        # The reader lists the inboxes only, and a concurrent
+        # drain can leave a carried item in flight. A sound one
+        # reads inflight below; a torn one needs its name here.
+        named_pending.update(
+            identifier for identifier in ids
+            if os.path.lexists(queue / "inflight" / f"{identifier}.json"))
     else:
         try:
             drained = manager.drain(name, ready_timeout=60.0, deliver_while_working=True)
+            # The block rides beside the lists, as the Rust wrapper
+            # reports it: pending work a failed barrier holds looks
+            # like ordinary pending work without the sentence that
+            # names the barrier and the cancel that releases it.
             result["queued_drain"] = {
                 "delivered": list(drained.delivered), "pending": list(drained.pending),
-                "quarantined": list(drained.quarantined), "outcome": drained.outcome}
+                "cancelled": list(drained.cancelled),
+                "quarantined": list(drained.quarantined), "blocked": drained.blocked,
+                "outcome": drained.outcome}
         except Exception as exc:  # noqa: BLE001 - a failed drain leaves items pending, never archived
             drain_error = str(exc)
             result["queued_drain_error"] = drain_error
@@ -2742,7 +2893,13 @@ def _deliver_carried(manager: ManagedAgents, name: str, result: dict[str, object
         return None if item is None else item[0]
 
     result["queued_delivered"] = [i for i in ids if state(i) == "delivered"]
-    result["queued_pending"] = [i for i in ids if state(i) in ("pending", "inflight")]
+    # Only the undrained arm fills ``named_pending``. A paused
+    # queue lists a torn item in its drain by name in both
+    # editions, and a drain that ran quarantines one, so neither
+    # arm needs a name-based list beside where the work stands.
+    result["queued_pending"] = [
+        i for i in ids
+        if i in named_pending or state(i) in ("pending", "inflight")]
     if orientation is not None:
         _rejudge_orientation(queue, orientation, paused)
         if orientation.get("delivered") is not True and not paused and drain_error:
@@ -2840,8 +2997,9 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
                 manager._refuse_coordinated_lifecycle("revive", held)
             return _complete(manager, pending[0])
         manager._refuse_pending_rename(name)
-        # A restart journal or a departure owns the lane's bytes;
-        # this edition's revive has no journal yet to own a pin with.
+        # A restart journal reserves the name for the operation it
+        # still owes, and a departure owns the record; this edition's
+        # revive has no journal yet to own a pin with.
         if (reason := manager._journal_write_pin(name)) is not None:
             raise AgentDeliveryError(f"revive refused: {reason}; nothing was changed")
         old, content, identity = _read_record(manager, manager._directory(name), name)
@@ -3139,7 +3297,9 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         result = revive(manager, name, expected_token=record.token, startup_timeout=startup_timeout,
                         planned_conversation=planned.conversation)
     if result.get("revived") is True:
-        _deliver_carried(manager, name, result)
+        _deliver_carried(manager, name, result, always_report=True)
+    drain_error = result.get("queued_drain_error")
+    drain_error = drain_error if isinstance(drain_error, str) else None
     old_pid = None if identity is None else identity.pid
     new = manager._load(name)
     renamed = False
@@ -3175,23 +3335,99 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     # queues internally behind whatever barrier orders the queue.
     notice_id = f"restart-{session[:8]}"
     notified = False
-    try:
-        queue = manager._directory(name) / "queue"
-        if new.paused:
-            if _standing_item(queue, notice_id) is None:
-                agent.queue_internal_items(
-                    str(queue), manager._target(new),
-                    (agent.InternalQueueItem(notice_id, notice,
-                                             send_kind="restart-notice"),),
-                    recipient_agent=name, recipient_token=new.token)
-        else:
-            manager._send_kind(name, notice, send_kind="restart-notice",
-                               message_id=notice_id)
-        notified = True
-    except Exception:
-        notified = False
+    # A queue nobody judged gets no re-arm notice, as in Rust,
+    # where the error keeps the restart journal and stops the tail
+    # before the notice. This edition writes no restart journal and
+    # the revive's has already gone, so it can't offer that rerun;
+    # the result below carries the error and the recovery instead,
+    # which is the whole record there's left to carry it in. Work a
+    # barrier merely holds isn't damage, and its notice still
+    # queues behind the hold.
+    if drain_error is None:
+        try:
+            queue = manager._directory(name) / "queue"
+            if new.paused:
+                if _standing_item(queue, notice_id) is None:
+                    agent.queue_internal_items(
+                        str(queue), manager._target(new),
+                        (agent.InternalQueueItem(notice_id, notice,
+                                                 send_kind="restart-notice"),),
+                        recipient_agent=name, recipient_token=new.token)
+            else:
+                manager._send_kind(name, notice, send_kind="restart-notice",
+                                   message_id=notice_id)
+            notified = True
+        except Exception:
+            notified = False
     orientation = result.get("orientation")
+    carried = result.get("queued_carried")
+    carried_v2 = any(isinstance(row, dict) and row.get("lane") == "inbox.v2"
+                     for row in (carried if isinstance(carried, list) else []))
+    # Where the notice stands decides whether it's owed in words,
+    # rather than the flag alone: a send can queue its notice and
+    # still give up on a pane that won't take it yet, and an
+    # earlier attempt's notice can already stand in the queue a
+    # drain error kept this restart from sending over. A failed
+    # or cancelled copy answers nothing, though, so it doesn't
+    # suppress the wording.
+    notice_item = _standing_item(manager._directory(name) / "queue", notice_id)
+    notice_answered = notified or (
+        notice_item is not None
+        and notice_item[0] in ("pending", "inflight", "delivered"))
     notes: list[str] = []
+    if drain_error is not None:
+        if carried_v2:
+            # The error names the damage, not an edition, and this
+            # edition's own drain would only refuse the v2 work
+            # again once the queue is sound. The recovery therefore
+            # has to name the Rust drainer itself.
+            recovery = (
+                f"fix the queue by hand, then run `agentctl resume {name}` and "
+                f"`agentctl drain {name}` in the Rust edition, since this "
+                "edition doesn't drain inbox.v2/" if new.paused else
+                f"fix the queue by hand, then run `agentctl drain {name}` in "
+                "the Rust edition, since this edition doesn't drain inbox.v2/")
+        else:
+            recovery = (
+                f"fix the queue by hand, then run `agentctl resume {name}` and "
+                f"`agentctl drain {name}`" if new.paused else
+                f"once the cause is fixed, run `agentctl drain {name}`, with the "
+                "edition the error names where it names one")
+        unread = ("paused queue couldn't be read" if new.paused
+                  else "queue couldn't be judged" if carried_v2
+                  else "queue couldn't be drained")
+        notes.append(
+            f"the harness relaunched, but its {unread} "
+            f"({drain_error}), so the restart didn't send its re-arm notice "
+            f"over a queue nobody judged; {recovery}"
+            + ("; its re-arm notice already stands in the queue"
+               if notice_answered else
+               ", and tell the lane what the restart stopped, since that "
+               "notice is still owed"))
+    elif result.get("queued_drain") is None and carried_v2:
+        # The one shape always_report still doesn't drain: carried
+        # inbox.v2/ work, which this edition's drain refuses whole.
+        # Its send refuses the queue on the same terms, so the
+        # re-arm notice ordinarily never queues either, and
+        # ``notified: false`` alone left a later Rust drain typing
+        # the carried work to a lane nobody had told what its
+        # restart stopped. The pending list doesn't gate the note
+        # whole, either: a concurrent Rust drain can settle every
+        # carried item in the window and leave newer v2 work
+        # refusing the notice, and that notice is owed in words
+        # even where no carried work is left to name.
+        owed = ("" if notice_answered else
+                "; its re-arm notice didn't queue here either, so tell the "
+                "lane what the restart stopped, since that notice is still owed")
+        if result.get("queued_pending"):
+            notes.append(
+                "the queue wasn't drained here, because this edition doesn't "
+                "drain inbox.v2/; the pending work in this report waits for "
+                f"the Rust drainer{owed}")
+        elif owed:
+            notes.append(
+                "the queue wasn't drained here, because this edition doesn't "
+                f"drain inbox.v2/{owed}")
     if isinstance(orientation, dict):
         _rejudge_orientation(manager._directory(name) / "queue",
                              cast(dict[str, object], orientation), new.paused)
@@ -3209,7 +3445,19 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
     new_identity = new.custom_process_identity or new.harness_identity
     # A plain restart refreshes through its revive (#1928).
     refresh_report = result.get("profile_refresh")
-    return {
+    replayed = [
+        {"old_id": row["id"], "new_id": row["id"], "lane": row["lane"]}
+        for row in (carried if isinstance(carried, list) else [])
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+        and isinstance(row.get("lane"), str)]
+    # The whole drain, on Rust's restart terms, beside the queue
+    # lists this result used to drop with it. A dead lane skips the
+    # idle proof that wants an empty queue, so a carried failed
+    # barrier with work behind it is an ordinary restart here, and
+    # it read as a clean one: no pending id, no barrier, no cancel,
+    # and empty notes, with the re-arm notice queued behind a hold
+    # nothing had named.
+    restarted: dict[str, object] = {
         "name": name, "action": "restarted", "pane_id": new.pane_id,
         "previous_pane_id": record.pane_id,
         "harness_pid": None if new_identity is None else new_identity.pid,
@@ -3218,6 +3466,11 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         "discarded_queued_input": discarded_queued_input,
         "stopped_background_items": stopped_background_items,
         "slot_owner": slot, "notified": notified,
+        "replayed_prompts": replayed,
+        "queued_delivered": result.get("queued_delivered", []),
+        "queued_pending": result.get("queued_pending", []),
+        "queued_archived": result.get("queued_archived", []),
+        "drain": result.get("queued_drain"),
         "orientation": orientation if isinstance(orientation, dict) else None,
         "orientation_gap": result.get("orientation_gap"), "notes": notes,
         "profile_refresh": (
@@ -3225,6 +3478,9 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
             if isinstance(refresh_report, dict) else None
         ),
     }
+    if drain_error is not None:
+        restarted["queued_drain_error"] = drain_error
+    return restarted
 
 
 def restart_team(manager: ManagedAgents, caller: str, *, when_idle: bool = False,

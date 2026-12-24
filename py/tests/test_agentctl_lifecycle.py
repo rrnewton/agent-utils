@@ -2104,6 +2104,32 @@ def test_restart_when_idle_exits_a_model_failure_pane_herdr_calls_working(
         "Watch build END (watching monitor)"], result
 
 
+def test_restart_takes_the_operation_lock_the_rust_edition_takes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3437 review. The guide said one fresh or restart operation
+    # runs on a lane at a time, but the lock had two callers and
+    # both were Rust, so a Python restart could enter during a
+    # Rust restart's idle wait. The same file, held the way Rust
+    # holds it, refuses this restart before any input now.
+    manager, fake, _old = _live_model_failure_pane(tmp_path, monkeypatch)
+    locks = tmp_path / "registry" / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(locks / "worker.operation.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    submitted = list(fake.submitted)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(AgentDeliveryError, match="already running"):
+            manager.restart(
+                "worker", when_idle=True, wait_timeout=5, stop_background_tasks=True)
+        assert fake.submitted == submitted
+    finally:
+        os.close(descriptor)
+    result = manager.restart(
+        "worker", when_idle=True, wait_timeout=5, stop_background_tasks=True)
+    assert result["action"] == "restarted", result
+
+
 def test_restart_refuses_live_panel_items_and_the_flag_records_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

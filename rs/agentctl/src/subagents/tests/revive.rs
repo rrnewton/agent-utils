@@ -1120,6 +1120,12 @@ fn auto_repin_repins_a_hand_restarted_harness_and_refuses_mismatches() {
     assert_eq!(fixture.manager().load("worker").unwrap(), before);
 }
 
+/// The prompts an unrestored-custody carry file holds now.
+fn carry_ids(carry: &Path) -> Value {
+    let doc: Value = serde_json::from_slice(&fs::read(carry).unwrap()).unwrap();
+    doc["orphan_custody_unrestored"].clone()
+}
+
 fn journal_path(fixture: &Fixture, record: &AgentRecord) -> PathBuf {
     fixture
         .root
@@ -1135,9 +1141,9 @@ fn stage_path(fixture: &Fixture, record: &AgentRecord) -> PathBuf {
         .join("new")
 }
 
-type FileSnapshot = BTreeMap<PathBuf, (u64, u64, u32, Option<Vec<u8>>)>;
+pub(super) type FileSnapshot = BTreeMap<PathBuf, (u64, u64, u32, Option<Vec<u8>>)>;
 
-fn files(path: &Path) -> FileSnapshot {
+pub(super) fn files(path: &Path) -> FileSnapshot {
     fn visit(root: &Path, path: &Path, result: &mut FileSnapshot) {
         // The lock-waiter visibility directory is not registry content:
         // `lock_wait::register` creates `.waiting/<agent>` whenever a
@@ -1237,11 +1243,26 @@ fn restart_refuses_an_unknown_session_without_touching_the_pane() {
     old.resume = None;
     fixture.manager().save(&old).unwrap();
     let before = files(&fixture.root.join("registry"));
-    assert!(fixture
+    let runs = fixture.client.runs.lock().unwrap().len();
+    let error = fixture
         .manager()
         .restart("worker", false, Duration::from_secs(5), TIMEOUT)
-        .is_err());
-    assert_eq!(files(&fixture.root.join("registry")), before);
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no recorded or running session"), "{error}");
+    // A plain restart takes the one-operation lock a switch and a
+    // replace take, before it judges anything, so its empty lock
+    // file is the one thing a first restart may leave behind. The
+    // layout tripwires already stood in `before`, and everything
+    // else — record bytes, journals, the pane — is untouched.
+    let mut after = files(&fixture.root.join("registry"));
+    let lock = after
+        .remove(&PathBuf::from("locks/worker.operation.lock"))
+        .expect("the restart never took its operation lock");
+    assert_eq!(lock.3, Some(Vec::new()), "{lock:?}");
+    assert_eq!(after, before);
+    assert_eq!(fixture.client.runs.lock().unwrap().len(), runs);
+    assert!(fixture.client.closed.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1290,19 +1311,49 @@ fn invalid_revive_journal_error_masks_the_token_in_its_path() {
     let directory = fixture.root.join("registry/.revives");
     DirBuilder::new().mode(0o700).create(&directory).unwrap();
     agent::atomic_json(&directory.join(format!("{token}.json")), &json!({})).unwrap();
-    let error = fixture
+    // The loser prelude meets the journal list first now, and a dry
+    // plan answers every judgement it can't make as a blocked row
+    // naming the custody beside it, a list that won't list
+    // included. The row has more places to leak the token than the
+    // error did — reason, damage and warnings all quote the path —
+    // so the whole document is what's checked.
+    let before = files(&fixture.root.join("registry"));
+    let plan = fixture
         .manager()
         .revive("worker", true, None, TIMEOUT)
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
     assert!(
-        error.to_string().contains("invalid revive journal"),
-        "{error}"
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid revive journal"),
+        "{plan}"
     );
-    assert!(!error.to_string().contains(token), "{error}");
     assert!(
-        error
+        plan["orphan_custody_damage"]
             .to_string()
+            .contains("the revive journal list couldn't be read"),
+        "{plan}"
+    );
+    assert!(!plan.to_string().contains(token), "{plan}");
+    assert!(
+        plan.to_string()
             .contains(&crate::subagents::token_marker(token)),
+        "{plan}"
+    );
+    assert_eq!(files(&fixture.root.join("registry")), before);
+    // The real revive still refuses outright, on the same masked
+    // terms.
+    let error = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("invalid revive journal"), "{error}");
+    assert!(!error.contains(token), "{error}");
+    assert!(
+        error.contains(&crate::subagents::token_marker(token)),
         "{error}"
     );
 }
@@ -1592,12 +1643,20 @@ fn revive_preserves_entire_old_queue_and_requested_task_without_replaying_either
     let old_directory = fixture.root.join("registry/agents/worker");
     let queue = old_directory.join("queue");
     agent::create_private_directory(&queue, "test old queue", false, false).unwrap();
-    for directory in ["pending", "failed", "processed"] {
+    // Real queue documents, each naming the message its file name
+    // does: the carry judges that identity before it copies
+    // anything, and `pending/` isn't a lane it reads at all.
+    for (directory, id) in [
+        ("pending", "pending-1"),
+        ("failed", "failed-1"),
+        ("processed", "processed-1"),
+    ] {
         let path = queue.join(directory);
         agent::create_private_directory(&path, "test queue lane", false, false).unwrap();
         agent::atomic_json(
-            &path.join("message.json"),
-            &json!({"text":"Do not replay", "lane":directory}),
+            &path.join(format!("{id}.json")),
+            &json!({"id":id, "text":"Do not replay", "lane":directory,
+                    "queued_at": agent_queue::queue::unix_seconds() - 10.0}),
         )
         .unwrap();
     }
@@ -1630,10 +1689,20 @@ fn revive_preserves_entire_old_queue_and_requested_task_without_replaying_either
     assert!(new.goal_messages.is_empty());
     assert!(fixture.client.runs.lock().unwrap().is_empty());
     assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
-    assert!(!fixture
-        .root
-        .join("registry/agents/worker/queue/pending/message.json")
-        .exists());
+    let new_queue = fixture.root.join("registry/agents/worker/queue");
+    assert!(
+        !new_queue.join("pending/pending-1.json").exists(),
+        "a directory no lane reads crossed into the live queue"
+    );
+    assert_eq!(
+        fs::read(new_queue.join("failed/failed-1.json")).unwrap(),
+        fs::read(archive.join("queue/failed/failed-1.json")).unwrap(),
+        "the failed filing didn't carry whole"
+    );
+    assert!(
+        !new_queue.join("processed/processed-1.json").exists(),
+        "an ordinary processed prompt carried, where a rerun could replay it"
+    );
 }
 
 #[test]
@@ -1708,6 +1777,301 @@ fn revive_archived_completes_while_this_process_already_holds_the_queue_locks() 
         .unwrap();
     assert_eq!(revived["revived"], json!(true), "{revived}");
     drop(held);
+}
+
+/// A codex `worker` stopped into the archive, its pane dead, holding
+/// `old-1` in its unrestored-custody carry.
+fn archived_worker_with_carry() -> (Fixture, AgentRecord, PathBuf, PathBuf) {
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture.client.report_session.store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    let stopped = fixture.manager().stop("worker").unwrap();
+    let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+    kill_owned(&fixture, &record);
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "worker",
+        &record.token,
+        &["old-1"],
+    );
+    (fixture, record, archive, carry)
+}
+
+#[test]
+fn a_real_archived_revive_judges_the_generation_before_the_rename() {
+    // #3437 review. The dry run had the token binding and the real
+    // pane path didn't: it renamed the archive back and saved it
+    // running with no lock at all, so a wrong or malformed token
+    // answered replaced or invalid with the lane restored anyway.
+    // The pure arguments go first now, the archive is re-read under
+    // the lifecycle lock, a pending journal is the authoritative
+    // generation, and a journal list that won't list refuses before
+    // the rename rather than leaving the set no remedy.
+    let (fixture, record, archive, carry) = archived_worker_with_carry();
+    let manager = fixture.manager();
+    let still_archived = |fixture: &Fixture, archive: &Path| {
+        assert!(archive.is_dir(), "the archive was renamed back");
+        assert!(
+            !fixture.root.join("registry/agents/worker").exists(),
+            "a live record stands where the archive was"
+        );
+    };
+    let error = manager
+        .revive_archived("worker", false, Some("other-generation"), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "agent was replaced before revive");
+    still_archived(&fixture, &archive);
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    for (expected, timeout, wanted) in [
+        (Some("Not A Token!"), TIMEOUT, "expected-token is invalid"),
+        (Some(""), TIMEOUT, "expected-token is invalid"),
+        (
+            None,
+            Duration::ZERO,
+            "startup timeout must be between 0 and 300 seconds",
+        ),
+    ] {
+        let error = manager
+            .revive_archived("worker", false, expected, timeout)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, wanted);
+        still_archived(&fixture, &archive);
+        assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    }
+    // The generation the archive actually names still revives, and
+    // the finished result is what spends the carry it named.
+    let result = manager
+        .revive_archived("worker", false, Some(&record.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(
+        result["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{result}"
+    );
+    assert!(
+        !carry.exists(),
+        "the finished revive left the carry: {result}"
+    );
+    let published = manager.load("worker").unwrap();
+    assert_ne!(published.token, record.token);
+    assert!(
+        !fixture
+            .root
+            .join(format!(
+                "registry/.restarts/custody/{}.unrestored.json",
+                published.token
+            ))
+            .exists(),
+        "the published carry stands unspent: {result}"
+    );
+
+    // A journal list that won't list refuses before the rename too,
+    // since the entries that settle custody error on that same list
+    // before they settle anything. Nobody ruled a journal out, so
+    // the stored half answers only when the expectation fits it: a
+    // stranger gets the list's damage and no generation's prompts.
+    let (fixture, record, archive, carry) = archived_worker_with_carry();
+    let revives = fixture.root.join("registry/.revives");
+    agent::create_private_directory(&revives, "revive journal directory", false, false).unwrap();
+    fs::write(revives.join("stray"), "not a journal\n").unwrap();
+    let manager = fixture.manager();
+    let error = manager
+        .revive_archived("worker", false, Some("other-generation"), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unexpected entry in revive journal directory")
+            && error.contains("the revive journal list couldn't be read"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("old-1"),
+        "a stranger was quoted the stored half: {error}"
+    );
+    still_archived(&fixture, &archive);
+    let error = manager
+        .revive_archived("worker", false, Some(&record.token), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unexpected entry in revive journal directory")
+            && error.contains("except old-1")
+            && error.contains("may stand unnamed")
+            && error.contains("the revive journal list couldn't be read"),
+        "the unlistable refusal dropped the stored half: {error}"
+    );
+    still_archived(&fixture, &archive);
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+
+    // An archive another operation rewrote while this one waited
+    // for the lock is judged as it stands. Without the re-read the
+    // token the first reading saw would pass, the rename would land,
+    // and only the live revive would answer replaced — so the
+    // archive still standing is what shows the re-read ran.
+    let (fixture, record, archive, carry) = archived_worker_with_carry();
+    let path = archive.join("agent.json");
+    let replaced = record.token.clone();
+    super::super::revive::act_once("archived-before-lock", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "replacement-generation")).unwrap();
+    });
+    let error = fixture
+        .manager()
+        .revive_archived("worker", false, Some(&record.token), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "agent was replaced before revive");
+    still_archived(&fixture, &archive);
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+
+    // A pending journal is the authoritative generation, as in the
+    // live plan: the newest archive isn't guaranteed to be that
+    // journal's old generation, and this one names a third token
+    // the journal knows neither of. Expecting the stored record is
+    // therefore a replacement, answered before anything renames and
+    // without quoting any of the three copies.
+    let (fixture, token, revive_journal, carry, candidate) =
+        super::launch_spec::dead_candidate_custody();
+    let mut record = fixture.manager().read_record("mu-worker").unwrap();
+    record.token = "third-generation".to_owned();
+    // Raw, past the pin: a third generation beside a pending revive
+    // is a crash state no guarded writer could reach, and the
+    // guarded save refusing it is main's fence working.
+    rewrite_record_raw(&fixture, &record);
+    let third = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "mu-worker",
+        "third-generation",
+        &["old-7"],
+    );
+    let archive = fixture
+        .root
+        .join("registry/archive/mu-worker-third-generation");
+    agent::create_private_directory(
+        archive.parent().unwrap(),
+        "test agent archive",
+        false,
+        false,
+    )
+    .unwrap();
+    fs::rename(fixture.root.join("registry/agents/mu-worker"), &archive).unwrap();
+    let error = fixture
+        .manager()
+        .revive_archived("mu-worker", false, Some("third-generation"), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "agent was replaced before revive");
+    assert!(archive.is_dir(), "the archive was renamed back");
+    assert!(
+        !fixture.root.join("registry/agents/mu-worker").exists(),
+        "a live record stands where the archive was"
+    );
+    assert!(revive_journal.is_file());
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(carry_ids(&candidate), json!(["old-9"]));
+    assert_eq!(carry_ids(&third), json!(["old-7"]));
+
+    // Expecting the journal's own generation, or nothing at all,
+    // used to pass that binding and rename the third lane back
+    // (#3437 review): the finish refused it only after it stood
+    // live and running, with adoptable custody moved along the way.
+    // The archive's generation is judged where it sits now, and
+    // the refusal names the set it couldn't finish.
+    let journal_bytes = fs::read(&revive_journal).unwrap();
+    let archive_bytes = fs::read(archive.join("agent.json")).unwrap();
+    for expected in [Some(token.as_str()), None] {
+        let error = fixture
+            .manager()
+            .revive_archived("mu-worker", false, expected, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("isn't the generation the pending revive names"),
+            "{expected:?}: {error}"
+        );
+        assert!(error.contains("old-1"), "{expected:?}: {error}");
+        assert!(
+            archive.is_dir(),
+            "{expected:?}: the archive was renamed back"
+        );
+        assert!(
+            !fixture.root.join("registry/agents/mu-worker").exists(),
+            "{expected:?}: a live record stands where the archive was"
+        );
+        assert_eq!(fs::read(archive.join("agent.json")).unwrap(), archive_bytes);
+        assert_eq!(fs::read(&revive_journal).unwrap(), journal_bytes);
+        assert_eq!(carry_ids(&carry), json!(["old-1"]));
+        assert_eq!(carry_ids(&candidate), json!(["old-9"]));
+        assert_eq!(carry_ids(&third), json!(["old-7"]));
+    }
+    // The plan blocks on the same shape rather than planning a
+    // revive through an archive that can't finish it.
+    let plan = fixture
+        .manager()
+        .revive_archived("mu-worker", true, Some(&token), TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .to_string()
+            .contains("isn't the generation the pending revive names"),
+        "{plan}"
+    );
+    assert!(archive.is_dir());
+}
+
+#[test]
+fn an_archived_revive_chooses_its_archive_under_the_lock() {
+    // #3437 review. Each branch re-read the directory entry had
+    // chosen, so an archive another operation superseded while this
+    // one waited for the lock was still the one judged, and a
+    // directory that had moved answered as a read failure rather
+    // than as the archive that now stands.
+    let (fixture, record, archive, _carry) = archived_worker_with_carry();
+    let moved = fixture
+        .root
+        .join("registry/archive/worker-replacement-generation");
+    let standing = moved.clone();
+    let replaced = record.token.clone();
+    super::super::revive::act_once("archived-before-lock", move || {
+        fs::rename(&archive, &moved).unwrap();
+        let path = moved.join("agent.json");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "replacement-generation")).unwrap();
+    });
+    let result = fixture
+        .manager()
+        .revive_archived("worker", false, Some("replacement-generation"), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    // The revive archives the generation it chose at that same
+    // path, which is how the choice shows.
+    let archived: Value =
+        serde_json::from_slice(&fs::read(standing.join("agent.json")).unwrap()).unwrap();
+    assert_eq!(archived["token"], "replacement-generation", "{archived}");
+    assert_ne!(
+        fixture.manager().load("worker").unwrap().token,
+        "replacement-generation"
+    );
 }
 
 #[test]
@@ -2597,20 +2961,42 @@ fn revive_pending_journal_refuses_symlink_or_hardlink_authority() {
             fs::hard_link(&saved, &path).unwrap();
         }
         let before = files(&fixture.root.join("registry"));
+        // Authority is what's refused, and it still is: the pinned
+        // open won't follow the link at all, and a hard link reads
+        // as an unsafe artifact because its link count isn't one.
+        // A dry plan answers that as a blocked row rather than an
+        // error now that the loser prelude meets the journal list
+        // first, so the reason is asserted by name here — a plan
+        // that merely blocked on the retained file beside the link
+        // would say nothing about the journal's authority. The
+        // journal sorts before that file, which is why the list
+        // refuses on the journal itself.
+        let needle = if link == "symlink" {
+            "cannot open pinned agent file"
+        } else {
+            "unsafe revive recovery artifact"
+        };
+        let plan = fixture
+            .manager()
+            .revive("worker", true, None, TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "blocked", "{link}: {plan}");
         assert!(
-            fixture
-                .manager()
-                .revive("worker", true, None, TIMEOUT)
-                .is_err(),
-            "{link}"
+            plan["reason"].as_str().unwrap_or_default().contains(needle),
+            "{link}: {plan}"
         );
         assert!(
-            fixture
-                .manager()
-                .revive("worker", false, None, TIMEOUT)
-                .is_err(),
-            "{link}"
+            plan["orphan_custody_damage"]
+                .to_string()
+                .contains("the revive journal list couldn't be read"),
+            "{link}: {plan}"
         );
+        let error = fixture
+            .manager()
+            .revive("worker", false, None, TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(needle), "{link}: {error}");
         assert_eq!(files(&fixture.root.join("registry")), before, "{link}");
         assert_eq!(
             fixture.client.environments.lock().unwrap().len(),
@@ -3454,6 +3840,251 @@ fn a_dead_candidate_is_abandoned_with_its_evidence_and_the_agent_launches_again(
     }
 }
 
+/// A revive killed at `point`, past the ready digest, with a prompt
+/// in the old queue and the staged candidate's record.
+fn interrupted_ready(point: &str) -> (Fixture, AgentRecord, AgentRecord) {
+    let (fixture, old) = recoverable("claude", false);
+    let queue = fixture.root.join("registry/agents/worker/queue/inbox");
+    agent::create_private_directory(&queue, "test queue lane", true, false).unwrap();
+    agent::atomic_json(
+        &queue.join("m-1.json"),
+        &json!({"id": "m-1", "text": "[from lane-a via agentctl · reply: agentctl send lane-a]\nplease run the gate"}),
+    )
+    .unwrap();
+    super::super::revive::kill_once(match point {
+        "ready" => "ready",
+        "stopped" => "stopped",
+        _ => "archived",
+    });
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+    }));
+    assert!(crashed.is_err(), "{point}: the kill didn't land");
+    let journal: Value =
+        serde_json::from_slice(&fs::read(journal_path(&fixture, &old)).unwrap()).unwrap();
+    assert_eq!(journal["phase"], "ready", "{point}: {journal}");
+    assert!(journal["ready_record_sha256"].is_string(), "{point}");
+    let (_, candidate, _) =
+        super::super::revive::read_record_at(&stage_path(&fixture, &old), "worker").unwrap();
+    assert_eq!(candidate.lifecycle, "running", "{point}");
+    (fixture, old, candidate)
+}
+
+#[test]
+fn a_ready_candidate_that_dies_abandons_on_the_launching_terms() {
+    // #3437 review. `launching` and `ready` differ by one journal
+    // write, and the candidate had published nothing in either
+    // case, yet only the first could be abandoned: a candidate
+    // that died beside a ready journal could be neither verified
+    // nor marked failed, and the verification error named the
+    // exact flag the entry judge then refused. The old generation
+    // stands in three places across those kills — under its name
+    // running, under its name stopped, and only in the archive,
+    // with no lane answering to the name at all — so the
+    // abandonment puts it back running before the journal moves.
+    for point in ["ready", "stopped", "archived"] {
+        let (fixture, old, candidate) = interrupted_ready(point);
+        let pane = candidate.pane_id.clone().unwrap();
+        fixture
+            .client
+            .dead_panes
+            .lock()
+            .unwrap()
+            .insert(pane.clone());
+        fixture
+            .client
+            .panes
+            .lock()
+            .unwrap()
+            .retain(|row| row.pane_id != pane);
+        let plan = fixture
+            .manager()
+            .revive("worker", true, None, TIMEOUT)
+            .unwrap();
+        assert_eq!(plan["action"], "revive", "{point}: {plan}");
+        let result = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap_or_else(|error| panic!("{point}: {error}"));
+        assert_eq!(result["revived"], true, "{point}: {result}");
+        assert!(
+            result["abandoned_candidate"]["evidence"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("is gone"),
+            "{point}: {result}"
+        );
+        let (_, kept) = abandoned_attempt(&fixture, &old);
+        assert_eq!(kept["phase"], "ready", "{point}: {kept}");
+        assert_eq!(kept["explicit"], false, "{point}");
+        let new = fixture.manager().load("worker").unwrap();
+        assert_ne!(new.token, old.token, "{point}");
+        assert_ne!(new.token, candidate.token, "{point}");
+        assert_eq!(new.lifecycle, "running", "{point}");
+        assert_eq!(
+            result["queued_carried"],
+            json!([{"id": "m-1", "sender": "lane-a", "first_line": "please run the gate", "lane": "inbox"}]),
+            "{point}: {result}"
+        );
+    }
+}
+
+#[test]
+fn an_unprovable_ready_candidate_takes_the_flag_and_a_live_one_refuses_it() {
+    // #3437 review, the other two answers. A ready candidate whose
+    // pane now runs something agentctl can't identify isn't proved
+    // dead, so a plain rerun refuses and names the flag — and that
+    // flag has to be a route the fence accepts, which is the
+    // circle this closes. A live one keeps its refusal.
+    let (fixture, old, candidate) = interrupted_ready("archived");
+    let pane = candidate.pane_id.clone().unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(pane.clone());
+    fixture
+        .client
+        .foreground_argv
+        .lock()
+        .unwrap()
+        .insert(pane, vec![vec!["sleep".to_owned(), "600".to_owned()]]);
+    let error = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("--abandon-candidate` marks it failed"),
+        "{error}"
+    );
+    assert!(journal_path(&fixture, &old).exists(), "{error}");
+    let result = fixture
+        .manager()
+        .revive_with("worker", false, None, TIMEOUT, true)
+        .unwrap_or_else(|error| panic!("the named flag didn't work: {error}"));
+    assert_eq!(result["revived"], true, "{result}");
+    let (_, kept) = abandoned_attempt(&fixture, &old);
+    assert_eq!(kept["explicit"], true, "{kept}");
+
+    let (fixture, old, _) = interrupted_ready("ready");
+    let before = files(&fixture.root.join("registry"));
+    let error = fixture
+        .manager()
+        .revive_with("worker", false, None, TIMEOUT, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is not abandoned"), "{error}");
+    assert_eq!(files(&fixture.root.join("registry")), before);
+    assert!(journal_path(&fixture, &old).exists());
+    // And the plain rerun that refusal names publishes it.
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+}
+
+#[test]
+fn a_third_generation_beside_a_ready_journal_gets_no_circular_advice() {
+    // #3437 review. Nothing here will choose between a journal's
+    // candidate and a lane it didn't judge, so this stays an
+    // operator's decision — but an honest one, naming the journal
+    // and the hand move, rather than a flag the entry judge refuses
+    // or a bare rerun that meets the same wall.
+    let (fixture, old, candidate) = interrupted_ready("ready");
+    let path = fixture.root.join("registry/agents/worker/agent.json");
+    let mut record = agent::read_private_json(&path).unwrap();
+    record["token"] = json!("0123456789abcdef0123456789abcdef");
+    agent::atomic_json(&path, &record).unwrap();
+    assert_ne!(record["token"], json!(old.token));
+    assert_ne!(record["token"], json!(candidate.token));
+    for flag in [false, true] {
+        let error = fixture
+            .manager()
+            .revive_with("worker", false, None, TIMEOUT, flag)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("names neither of") && error.contains("by hand"),
+            "flag={flag}: {error}"
+        );
+        assert!(
+            !error.contains("--abandon-candidate` marks it failed"),
+            "flag={flag}: {error}"
+        );
+    }
+    let plan = fixture
+        .manager()
+        .revive("worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(plan["reason"].to_string().contains("by hand"), "{plan}");
+    assert!(journal_path(&fixture, &old).exists(), "the journal went");
+}
+
+#[test]
+fn a_kill_between_an_abandonments_two_renames_finishes_on_the_next_revive() {
+    // #3437 review. The journal rename was the decision, an
+    // explicit unproven abandonment included, and nothing read
+    // the `abandoned.json` beside it: the next revive met the
+    // orphaned setup and refused any candidate carrying a pane as
+    // possibly launched. The next mint finishes that exact move
+    // once the kept journal, the stopped record, the candidate
+    // and the standing old generation all agree, and a candidate
+    // whose harness runs now stops it instead.
+    for live_again in [false, true] {
+        let (fixture, old, candidate) = interrupted_after_launch("claude");
+        let pane = candidate.pane_id.clone().unwrap();
+        fixture
+            .client
+            .dead_panes
+            .lock()
+            .unwrap()
+            .insert(pane.clone());
+        super::super::revive::kill_once("abandon-journal-moved");
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture
+                .manager()
+                .revive("worker", false, Some(&old.token), TIMEOUT)
+        }));
+        assert!(crashed.is_err(), "live={live_again}: the kill didn't land");
+        assert!(!journal_path(&fixture, &old).exists());
+        assert!(
+            stage_path(&fixture, &old).join("agent.json").is_file(),
+            "the operation directory moved after all"
+        );
+        if live_again {
+            fixture.client.dead_panes.lock().unwrap().remove(&pane);
+            fixture.client.started.store(true, Ordering::Relaxed);
+            let error = fixture
+                .manager()
+                .revive("worker", false, Some(&old.token), TIMEOUT)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("live now"), "{error}");
+            assert!(
+                stage_path(&fixture, &old).join("agent.json").is_file(),
+                "{error}"
+            );
+            // Stopping that harness is the remedy it names, and the
+            // rerun after it finishes the move first.
+            fixture.client.dead_panes.lock().unwrap().insert(pane);
+        }
+        let result = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap_or_else(|error| panic!("live={live_again}: {error}"));
+        assert_eq!(result["revived"], true, "{result}");
+        let (_, kept) = abandoned_attempt(&fixture, &old);
+        assert_eq!(kept["new_token"], json!(candidate.token), "{kept}");
+        assert_ne!(fixture.manager().load("worker").unwrap().token, old.token);
+    }
+}
+
 #[test]
 fn stop_retires_a_dead_revive_candidate_without_relaunching() {
     let (fixture, old, candidate) = interrupted_after_launch("claude");
@@ -3477,6 +4108,255 @@ fn stop_retires_a_dead_revive_candidate_without_relaunching() {
     let (_, kept) = abandoned_attempt(&fixture, &old);
     assert_eq!(kept["new_token"], json!(candidate.token));
     assert_eq!(fixture.client.environments.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_stop_expecting_another_generation_abandons_nothing() {
+    // #3437 review. Both stop doors moved a provably dead
+    // candidate's journal away before either one checked the
+    // expected token, because the ordinary load refuses a pending
+    // revive and there was no record to check until the candidate
+    // was out of the way. A wrong token therefore stranded the
+    // candidate copy's carry where no standing reader looks for it.
+    // The abandonment already proves the generation — a verdict
+    // comes back only when the active record names the journal's old
+    // token — so that one branch judges the caller's token first,
+    // and every other error keeps the words it already had.
+    let (fixture, old, candidate) = interrupted_after_launch("claude");
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(candidate.pane_id.clone().unwrap());
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "worker",
+        &old.token,
+        &["old-1"],
+    );
+    let candidate_carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "worker",
+        &candidate.token,
+        &["old-9"],
+    );
+    let journal = journal_path(&fixture, &old);
+    let journal_bytes = fs::read(&journal).unwrap();
+    let staged = stage_path(&fixture, &old).join("agent.json");
+    let standing = || {
+        assert_eq!(
+            fs::read(&journal).unwrap(),
+            journal_bytes,
+            "the journal moved or changed"
+        );
+        assert!(staged.is_file(), "the operation directory moved");
+        assert_eq!(carry_ids(&carry), json!(["old-1"]));
+        assert_eq!(carry_ids(&candidate_carry), json!(["old-9"]));
+        assert!(
+            !fixture.root.join("registry/.revives/.abandoned").exists(),
+            "an attempt was abandoned"
+        );
+        let record = fixture.manager().read_record("worker").unwrap();
+        assert_eq!(record.token, old.token);
+        assert_eq!(record.lifecycle, "running");
+    };
+    let expecting = |token: &str| StopOptions {
+        expected_token: Some(token.to_owned()),
+        ..StopOptions::default()
+    };
+    for token in ["someone-elses-generation", ""] {
+        let error = fixture
+            .manager()
+            .stop_with_options("worker", expecting(token))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error, "agent \"worker\" was replaced before this operation",
+            "token={token:?}"
+        );
+        standing();
+        // The handover's preflight asks the same abandonment, and it
+        // used to abandon on the same terms.
+        let error = fixture
+            .manager()
+            .stop_preflight("worker", &expecting(token))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error, "agent \"worker\" was replaced before this operation",
+            "token={token:?}"
+        );
+        standing();
+    }
+    // The generation the journal proves still stops, abandoning the
+    // dead candidate on the way and relaunching nothing.
+    fixture
+        .manager()
+        .stop_with_options("worker", expecting(&old.token))
+        .unwrap();
+    assert!(!journal.exists());
+    let (_, kept) = abandoned_attempt(&fixture, &old);
+    assert_eq!(kept["new_token"], json!(candidate.token));
+    assert_eq!(fixture.client.environments.lock().unwrap().len(), 2);
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(carry_ids(&candidate_carry), json!(["old-9"]));
+
+    // Only the dead branch gained a check. A live candidate was
+    // never this stop's to move, whatever token it expected, so
+    // both doors keep the incomplete refusal the load already gave
+    // rather than answering replaced for a lane nobody judged.
+    let (fixture, old, candidate) = interrupted_after_launch("claude");
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "worker",
+        &old.token,
+        &["old-1"],
+    );
+    let candidate_carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "worker",
+        &candidate.token,
+        &["old-9"],
+    );
+    let journal = journal_path(&fixture, &old);
+    let journal_bytes = fs::read(&journal).unwrap();
+    let error = fixture
+        .manager()
+        .stop_with_options("worker", expecting("someone-elses-generation"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "revive of 'worker' is incomplete");
+    let error = fixture
+        .manager()
+        .stop_preflight("worker", &expecting("someone-elses-generation"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("revive of 'worker' is incomplete; rerun `agentctl revive worker"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert!(stage_path(&fixture, &old).join("agent.json").is_file());
+    assert!(!fixture.root.join("registry/.revives/.abandoned").exists());
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(carry_ids(&candidate_carry), json!(["old-9"]));
+    assert_eq!(
+        fixture.manager().read_record("worker").unwrap().token,
+        old.token
+    );
+}
+
+#[test]
+fn a_stop_preflight_judges_a_dead_candidate_without_moving_it() {
+    // #3437 review: judging the stop token first fixed the
+    // wrong-token mutation, but a correct-token preflight still
+    // abandoned the dead candidate before the guards that may
+    // refuse the stop, so a slot nobody could judge left the
+    // candidate journal moved away and its copy's carry where no
+    // standing reader looks for it. A preflight moves nothing now,
+    // in refusal and in success alike; the stop itself still
+    // abandons on its way through.
+    let (fixture, old, candidate) = interrupted_after_launch("claude");
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(candidate.pane_id.clone().unwrap());
+    let carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "worker",
+        &old.token,
+        &["old-1"],
+    );
+    let candidate_carry = super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "worker",
+        &candidate.token,
+        &["old-9"],
+    );
+    let journal = journal_path(&fixture, &old);
+    let journal_bytes = fs::read(&journal).unwrap();
+    let staged = stage_path(&fixture, &old).join("agent.json");
+    let standing = || {
+        assert_eq!(
+            fs::read(&journal).unwrap(),
+            journal_bytes,
+            "the preflight moved or changed the journal"
+        );
+        assert!(staged.is_file(), "the operation directory moved");
+        assert!(
+            !fixture.root.join("registry/.revives/.abandoned").exists(),
+            "the preflight abandoned an attempt"
+        );
+        assert_eq!(carry_ids(&carry), json!(["old-1"]));
+        assert_eq!(carry_ids(&candidate_carry), json!(["old-9"]));
+        assert_eq!(
+            fixture.manager().read_record("worker").unwrap().token,
+            old.token
+        );
+    };
+    let expecting = || StopOptions {
+        expected_token: Some(old.token.clone()),
+        ..StopOptions::default()
+    };
+
+    // The slot guard, which is the refusal the review named: the
+    // record holds a slot whose blockers nobody here can judge.
+    let mut record = fixture.manager().read_record("worker").unwrap();
+    record.slot = Some("worker-slot".to_owned());
+    fixture.manager().save_as_owner(&record).unwrap();
+    let error = fixture
+        .manager()
+        .stop_preflight("worker", &expecting())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("blockers cannot be judged"),
+        "the slot guard didn't refuse: {error}"
+    );
+    standing();
+
+    // A guard past the slot plan refuses on the same terms.
+    record.slot = None;
+    fixture.manager().save_as_owner(&record).unwrap();
+    let error = fixture
+        .manager()
+        .stop_preflight(
+            "worker",
+            &StopOptions {
+                expected_record_sha256: Some("0".repeat(64)),
+                ..expecting()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("--expected-record-sha256 requires"),
+        "{error}"
+    );
+    standing();
+
+    // Success is a judgement too, since a handover can still fail
+    // after it. The stop that follows abandons and retires.
+    assert_eq!(
+        fixture
+            .manager()
+            .stop_preflight("worker", &expecting())
+            .unwrap(),
+        old.token
+    );
+    standing();
+    fixture
+        .manager()
+        .stop_with_options("worker", expecting())
+        .unwrap();
+    assert!(!journal.exists(), "the stop didn't abandon the candidate");
+    let (_, kept) = abandoned_attempt(&fixture, &old);
+    assert_eq!(kept["new_token"], json!(candidate.token));
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(carry_ids(&candidate_carry), json!(["old-9"]));
 }
 
 #[test]
@@ -4174,13 +5054,17 @@ fn an_archived_interactive_lane_with_its_own_journal_finishes_through_it() {
 fn a_strangers_planned_replace_cant_settle_this_lanes_debt() {
     // Debt settlement used to exempt a prior journal by path
     // before the claim proved whose it was. The loose reader
-    // matches another lane's planned replace when this lane is
+    // matched another lane's planned replace when this lane was
     // its `new_name`, so a caller whose flags and brief matched
     // every recorded choice — the journal below records exactly
     // the options this call passes — amended and saved the pinned
     // record as owner, and the claim only refused the operation
     // afterwards. The finished stamp makes that save visible: an
-    // amendment clears it.
+    // amendment clears it. The scope reading no longer takes a
+    // stranger's token for this lane's prior at all, so main's
+    // strict fence is the refusal that answers now, and it stands
+    // ahead of the custody and debt settlements below it; the
+    // unchanged bytes are what pin that order.
     let (fixture, mut old) = live_muse_worker();
     let manager = fixture.manager();
     old.set_finished(Some(&Finished::verdict(
@@ -4236,10 +5120,13 @@ fn a_strangers_planned_replace_cant_settle_this_lanes_debt() {
         branches: Vec::new(),
         expected_token: None,
         message_id: None,
+        abandon_candidate: false,
     };
     let error = manager.replace("worker", &options).unwrap_err().to_string();
     assert!(
-        error.contains("another lane's replace reserves \"worker\" as its new name"),
+        error.contains("agent 'worker' has an interrupted replace in its planned phase")
+            && error.contains("which this route doesn't own")
+            && error.contains("nothing was changed"),
         "{error}"
     );
     assert_eq!(
@@ -10154,17 +11041,34 @@ fn the_stale_sweep_takes_ordinary_journals_and_leaves_a_switch() {
             "harness_switch": {"from": "muse", "harness": "codex", "profile": null, "session": "fresh"}}),
     );
     let switch_before = fs::read(&switch).unwrap();
+    let stale_before = fs::read(&stale).unwrap();
     let error = fixture
         .manager()
         .restart("worker", false, Duration::from_secs(30), TIMEOUT)
         .unwrap_err()
         .to_string();
-    // The sweep ran, and the switch then fenced the claim, which it
-    // couldn't do if the sweep had taken it.
-    assert!(!stale.exists());
-    assert_eq!(fs::read(&switch).unwrap(), switch_before);
+    // The switch fenced the restart, and a refusal sweeps nothing
+    // (#3437 loser retirement): the strict reader already skips a
+    // stale ordinary journal beside a live record, so deleting one
+    // ahead of this fence would be a second mutation no field
+    // reports. Both files stand byte for byte.
     assert!(error.contains("interrupted harness switch"), "{error}");
+    assert_eq!(fs::read(&stale).unwrap(), stale_before);
+    assert_eq!(fs::read(&switch).unwrap(), switch_before);
     assert_eq!(fixture.manager().load("worker").unwrap().token, old.token);
+
+    // The claim's sweep is the one that takes it, once a restart
+    // actually proceeds: with the switch gone the stale ordinary
+    // journal neither fences the restart nor outlives it.
+    fs::remove_file(&switch).unwrap();
+    let result = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap();
+    assert!(
+        !stale.exists(),
+        "the claim left the stale journal: {result}"
+    );
 }
 
 #[test]
@@ -10222,7 +11126,14 @@ fn bare_revive_refuses_what_the_loose_reader_let_through_and_supersedes_a_depart
             "handoff",
             "agent 'worker' has an interrupted harness switch in its handoff phase",
         ),
-        ("malformed", "invalid restart journal"),
+        // The retirement judgement reads this lane's scope strictly
+        // before the stranger fence, so its richer refusal answers
+        // instead of main's bare `invalid restart journal`: the
+        // masked path, why it can't be used, and how a person clears
+        // it, with the custody damage beside it. It fails closed on
+        // exactly the same file, and the switch-damage tests assert
+        // this same wording.
+        ("malformed", "can't be used (it isn't JSON"),
     ] {
         let (fixture, old) = recoverable("muse", true);
         match kind {
@@ -10259,9 +11170,32 @@ fn bare_revive_refuses_what_the_loose_reader_let_through_and_supersedes_a_depart
         );
         assert_eq!(manager.load("worker").unwrap().token, old.token, "{kind}");
         if kind == "malformed" {
+            assert!(
+                error.contains(&crate::subagents::token_marker(&old.token))
+                    && error.contains("move it aside")
+                    && error.contains("may stand unnamed"),
+                "{error}"
+            );
+            assert!(!error.contains(&old.token), "{error}");
             let plan = manager.revive("worker", true, None, TIMEOUT).unwrap();
             assert_eq!(plan["action"], "blocked", "{plan}");
             assert!(plan["reason"].as_str().unwrap().contains(needle), "{plan}");
+            assert!(
+                plan["orphan_custody_damage"]
+                    .to_string()
+                    .contains("couldn't be read"),
+                "{plan}"
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .root
+                        .join(format!("registry/.restarts/{}.json", old.token))
+                )
+                .unwrap(),
+                b"{no",
+                "a refusal moved the malformed journal"
+            );
         }
     }
     // A departure alone is superseded, deliberately, and the
@@ -10719,6 +11653,11 @@ fn a_fresh_restart_whose_teaching_hasnt_landed_keeps_its_barrier() {
                "reason": "the operator asked for a fresh conversation"}),
     );
     fixture.manager().save(&old).unwrap();
+    // The restarted Muse sits at an idle composer, so the drain
+    // after the resume can prove what it typed.
+    *fixture.client.muse_editor.lock().unwrap() = Some(
+        super::herdr_compatibility::MuseEditor::new("Launch overrides", false, None),
+    );
     let result = fixture
         .manager()
         .restart("worker", false, Duration::from_secs(30), TIMEOUT)
@@ -10751,6 +11690,240 @@ fn a_fresh_restart_whose_teaching_hasnt_landed_keeps_its_barrier() {
         "held",
         "the notice waits behind the teaching"
     );
+    assert_eq!(result["drain"]["outcome"], "paused", "{result}");
+    // Resuming drains the teaching first and the re-arm notice
+    // behind it, each once: neither was lost to the journal's
+    // removal and neither types twice.
+    let typed = fixture.client.literal_pastes.lock().unwrap().len();
+    fixture.manager().pause("worker", false).unwrap();
+    let drained = fixture
+        .manager()
+        .drain(
+            "worker",
+            agent::DrainOptions {
+                ready_timeout: Duration::from_secs(30),
+                deliver_while_working: true,
+                ..agent::DrainOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(drained.delivered.len(), 2, "{drained:?}");
+    let runs: Vec<String> = fixture.client.literal_pastes.lock().unwrap()[typed..]
+        .iter()
+        .map(|(_, text)| text.clone())
+        .collect();
+    let at = |needle: &str| {
+        runs.iter()
+            .position(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("nothing typed {needle:?}: {runs:?}"))
+    };
+    assert!(
+        at("Run agentctl orientation") < at("You were restarted in place"),
+        "{runs:?}"
+    );
+    assert_eq!(
+        runs.iter()
+            .filter(|text| text.contains("You were restarted in place"))
+            .count(),
+        1,
+        "{runs:?}"
+    );
+}
+
+#[test]
+fn a_plain_restart_names_the_barrier_holding_its_queue() {
+    // The blocked sentence reached the carried drains and both
+    // bare-handoff drains, and missed this one. A plain restart
+    // drops the wrapper's `queued_drain`, and its own report kept
+    // only delivered, pending and an outcome that reads `pending`
+    // either way, so work a failed barrier holds looked like
+    // ordinary pending work with no cancel named. No race reaches
+    // this: an ordinary restart keeps the old conversation's
+    // order, barrier and all.
+    let (fixture, mut old) = recoverable("muse", false);
+    old.session_agent = Some("muse".to_owned());
+    old.session_value = Some("sess-1".to_owned());
+    fixture.manager().save(&old).unwrap();
+    *fixture.client.muse_editor.lock().unwrap() = Some(
+        super::herdr_compatibility::MuseEditor::new("Launch overrides", false, None),
+    );
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    agent::create_private_directory(&queue.join("failed"), "test queue lane", true, false).unwrap();
+    agent::atomic_json(
+        &queue.join("failed/teach-1.json"),
+        &json!({"id": "teach-1", "text": "the teaching",
+                "queued_at": agent_queue::queue::unix_seconds() - 3600.0,
+                "delivery_attempts": 3,
+                "delivery_error": "the paste may have been submitted",
+                "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    )
+    .unwrap();
+    agent::atomic_json(
+        &queue.join("failed/teach-1.json.error"),
+        &json!({"error": "the paste may have been submitted"}),
+    )
+    .unwrap();
+
+    let result = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(result["drain"]["delivered"], json!([]), "{result}");
+    assert_eq!(result["drain"]["pending"], json!(["m-1"]), "{result}");
+    assert_eq!(result["drain"]["cancelled"], json!([]), "{result}");
+    assert_eq!(result["drain"]["quarantined"], json!([]), "{result}");
+    // The stable spelling both packages share, not the enum's
+    // debug form: Python's drain has always read `pending` here.
+    assert_eq!(result["drain"]["outcome"], "pending", "{result}");
+    assert_eq!(result["queued_pending"], json!(["m-1"]), "{result}");
+    let blocked = result["drain"]["blocked"].as_str().unwrap_or_default();
+    assert!(
+        blocked.contains("m-1 waits for barrier prompt teach-1")
+            && blocked.contains("cancel verb always releases it"),
+        "the restart didn't name the hold and its escape: {result}"
+    );
+    assert_eq!(agent::receipt(&queue, "m-1").unwrap().0["state"], "held");
+    assert!(
+        !fixture
+            .root
+            .join("registry/.restarts")
+            .join(format!("{}.json", old.token))
+            .exists(),
+        "a blocked drain isn't damage a journal stands over: {result}"
+    );
+
+    // The escape the sentence names is the one that works: the
+    // held prompt and the re-arm notice behind it drain in order.
+    fixture
+        .manager()
+        .cancel_message("worker", "teach-1", "the operator set it aside")
+        .unwrap();
+    let drained = fixture
+        .manager()
+        .drain(
+            "worker",
+            agent::DrainOptions {
+                ready_timeout: Duration::from_secs(30),
+                deliver_while_working: true,
+                ..agent::DrainOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(drained.blocked, None, "{drained:?}");
+    assert!(
+        drained.delivered.contains(&"m-1".to_owned()),
+        "the cancel didn't release the held prompt: {drained:?}"
+    );
+    assert!(
+        fixture
+            .client
+            .literal_pastes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, text)| text.contains("queued prompt m-1")),
+        "the held prompt never typed"
+    );
+}
+
+#[test]
+fn a_paused_queue_that_wont_read_keeps_the_restart_journal() {
+    // A paused lane not draining isn't damage, but a queue nobody
+    // can judge is. The wrapper answered `pending: []` for it and
+    // the restart's own paused arm copied that swallow, so damage
+    // landing between the two drains removed the journal and sent
+    // the re-arm notice over a queue no read had judged. Both arms
+    // name the error now: the wrapper as its drain error, and the
+    // restart by keeping its journal for the rerun.
+    let (fixture, mut old) = live_muse_worker();
+    old.paused = true;
+    fixture.manager().save(&old).unwrap();
+    *fixture.client.muse_editor.lock().unwrap() = Some(
+        super::herdr_compatibility::MuseEditor::new("Launch overrides", false, None),
+    );
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    let inflight = queue.join("inflight");
+    let held = queue.join("inflight-held");
+    super::super::revive::act_once("restart-before-drain", move || {
+        fs::rename(&inflight, &held).unwrap();
+        fs::write(&inflight, "not a directory").unwrap();
+    });
+    let error = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("paused queue couldn't be read") && error.contains("journal remains"),
+        "{error}"
+    );
+    let journal = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{}.json", old.token));
+    assert!(journal.is_file(), "the unreadable queue took the journal");
+    assert!(
+        !fs::read_dir(queue.join("inbox"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("restart-")),
+        "the re-arm notice crossed a queue nobody judged"
+    );
+
+    // Clearing the damage by hand lets a restart run cleanly
+    // again, re-arm notice and all; the stale journal the error
+    // kept is swept by that run rather than fencing it.
+    fs::remove_file(queue.join("inflight")).unwrap();
+    fs::rename(queue.join("inflight-held"), queue.join("inflight")).unwrap();
+    let result = fixture
+        .manager()
+        .restart("worker", false, Duration::from_secs(30), TIMEOUT)
+        .unwrap_or_else(|error| panic!("the restart after the damage cleared: {error}"));
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert_eq!(result["drain"]["outcome"], "paused", "{result}");
+    assert_eq!(result["drain"]["pending"], json!([]), "{result}");
+    assert!(!journal.exists(), "the finished restart kept its journal");
+    assert_eq!(result["notified"], true, "{result}");
+    assert!(
+        fs::read_dir(queue.join("inbox"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("restart-")),
+        "the rerun didn't queue the re-arm notice: {result}"
+    );
+
+    // The wrapper's own arm, on a bare revive where no restart
+    // tail follows it to catch the damage.
+    let (fixture, mut old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    old.paused = true;
+    fixture.manager().save(&old).unwrap();
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    let inflight = queue.join("inflight");
+    let held = queue.join("inflight-held");
+    super::super::revive::act_once("revive-before-queue-carry", move || {
+        fs::rename(&inflight, &held).unwrap();
+        fs::write(&inflight, "not a directory").unwrap();
+    });
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert!(
+        result["queued_drain_error"].is_string(),
+        "a bare revive reported a clean paused drain over damage: {result}"
+    );
+    assert!(result.get("queued_drain").is_none(), "{result}");
+    fs::remove_file(queue.join("inflight")).unwrap();
+    fs::rename(queue.join("inflight-held"), queue.join("inflight")).unwrap();
+    fixture.manager().pause("worker", false).unwrap();
+    let drained = fixture
+        .manager()
+        .drain("worker", DrainOptions::default())
+        .unwrap();
+    assert_eq!(drained.delivered, ["m-1"], "{drained:?}");
 }
 
 const ACKED: &str = "failed-archive-2026-12-16";

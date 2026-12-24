@@ -4604,6 +4604,32 @@ _PROOF_ASSIGNED = "assigned"
 _MAX_PARK_SECONDS = 7.0 * 86_400.0
 _FINISHED_VERDICT_CHARS = 160
 _ABSENT = object()
+def _journal_sources(sources: Sequence[str]) -> str:
+    """The lanes standing restart journals name, as a refusal spells
+    them. A refused name may stand only as a replace's `new_name`,
+    where a rerun of that name finds no record and no archive, so
+    the source lane is the one every remedy has to send the
+    operator to."""
+    return " or ".join(repr(source) for source in sorted(set(sources)))
+
+
+def _rust_loser_remedy(sources: Sequence[str] = ()) -> str:
+    """The conditional remedy every restart-journal refusal carries
+    (#3437 loser retirement). This edition has no token lineage to
+    attribute a switch or replace copy strictly, so it retires
+    nothing and names no custody ids; a Rust owner route on the
+    lane the journal names makes that judgement. Guidance hands
+    over no sources, because it's infallible and the names it
+    prints may be every counted lane an unreadable journal pinned
+    rather than lanes any journal named; the journal's own lane
+    is the honest answer there, exactly as the Rust edition
+    spells its constant."""
+    lane = _journal_sources(sources) if sources else "its own lane"
+    return (
+        "if it's a superseded switch or replace copy no operation can "
+        f"finish, a Rust revive, restart, or switch rerun of {lane} "
+        "retires it into `.restarts/custody/retired/` and reports it; "
+        "this edition won't retire it")
 
 
 @dataclass(frozen=True)
@@ -4706,6 +4732,39 @@ class _Departures:
                 f"malformed departure marker(s) {', '.join(self.malformed)}: a corrupt "
                 "marker can't be told from a departure, so tree reads and writes stop "
                 "until an operator removes it; `agentctl org audit` still lists what stands")
+
+
+@dataclass(frozen=True)
+class _RestartJournal:
+    """One standing `.restarts/` journal the strict reader judged:
+    the lane its document names, every name it reserves (a
+    replace's `new_name` included), its phase, and the exact path
+    and document, so a refusal can name the source lane and resume
+    can judge a handoff pair whole rather than by phase alone."""
+
+    name: str
+    names: frozenset[str]
+    phase: str
+    path: Path
+    document: dict[str, object]
+
+
+def _json_strict_equal(left: object, right: object) -> bool:
+    """Whole-document JSON equality on the Rust reader's terms,
+    where `1`, `1.0` and `true` are three different values.
+    Python's `==` folds all three together, so a clone that
+    changed a term's kind would otherwise read as the original."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return (left.keys() == right.keys()
+                and all(_json_strict_equal(left[key], right[key])
+                        for key in left))
+    if isinstance(left, list) and isinstance(right, list):
+        return (len(left) == len(right)
+                and all(_json_strict_equal(one, other)
+                        for one, other in zip(left, right)))
+    return bool(left == right)
 
 
 def _byte_len(value: str) -> int:
@@ -5067,6 +5126,43 @@ class ManagedAgents:
         raise AgentDeliveryError(
             f"agent {name!r} kept moving between registry layouts while its lifecycle lock was taken"
         )
+
+    @contextmanager
+    def _operation_lock(self, name: str, what: str) -> Iterator[None]:
+        """The one fresh or restart operation a lane can have running,
+        on the Rust edition's terms and lock file (#3437 review).
+
+        Python's restart took no such lock, so it could enter during
+        a Rust restart's idle wait, where its strict reader skips a
+        planned ordinary journal just as Rust's does. The standing
+        proofs caught the moved generation before anything wrote by
+        name, but the claim that one operation runs at a time wasn't
+        true across editions. Nobody waits for this lock, which is
+        why it can't deadlock the global order, and it isn't
+        counted as a reentrant hold: a second attempt in this
+        process contends rather than reading as the first one's."""
+        self._prepare()
+        _name(name)
+        registry_layout.prepare_locks(self.registry)
+        descriptor = agent._open_private_lock(
+            str(registry_layout.locks_directory(self.registry)
+                / f"{name}.operation.lock"),
+            "agent operation lock",
+        )
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise AgentDeliveryError(
+                    f"another restart, harness switch or replace of {name!r} is "
+                    f"already running, so {what} refused before it settled, "
+                    "cancelled, exited or recycled anything; rerun it once that "
+                    "operation finishes, and it will judge the journal that "
+                    "operation leaves"
+                ) from None
+            yield
+        finally:
+            os.close(descriptor)
 
     @contextmanager
     def _chat_binding_lock(self) -> Iterator[None]:
@@ -5587,9 +5683,11 @@ class ManagedAgents:
 
     def _pending_journal_names(self) -> set[str]:
         """Every name a pending revive, rename, or restart journal reserves.
-        A journal pins exact record bytes, so guidance names none
-        of these lanes in a subset or a park command; an unreadable
-        journal raises, and the caller pins every name instead."""
+        Only a revive journal pins exact record bytes by digest,
+        while the others still owe their operation, so guidance
+        names none of these lanes in a subset or a park command; an
+        unreadable journal raises, and the caller pins every name
+        instead."""
         from agentctl.revive import journals
 
         names = {str(journal["name"]) for journal in journals(self)}
@@ -5599,10 +5697,11 @@ class ManagedAgents:
         return names | self._restart_journal_names()
 
     def _restart_journal_names(self) -> set[str]:
-        return {name for names, _ in self._restart_journals() for name in names}
+        return {name for journal in self._restart_journals()
+                for name in journal.names}
 
-    def _restart_journals(self) -> list[tuple[set[str], str]]:
-        """The standing restart journals as (names, phase), and so the names `.restarts/` pins, as the Rust reader judges
+    def _restart_journals(self) -> list[_RestartJournal]:
+        """The standing restart journals, each keeping the lane its document names beside the names it reserves, as the Rust reader judges
         them. Two shapes share the directory: an ordinary restart
         names `old_token`, and a `planned` one pins nobody, since
         nothing has been typed and the route's own reader ignores
@@ -5620,7 +5719,7 @@ class ManagedAgents:
         if not os.path.lexists(directory):
             return []
         agent._validate_private_directory(str(directory), "restart journal directory")
-        journals: list[tuple[set[str], str]] = []
+        journals: list[_RestartJournal] = []
         for path in sorted(directory.iterdir()):
             if path.name.startswith("."):
                 continue
@@ -5629,6 +5728,18 @@ class ManagedAgents:
                 return AgentDeliveryError(
                     f"invalid restart journal: {agent.display_path(str(path))}; "
                     "nobody can say which record it pins")
+            if path.name == "custody":
+                # Saved queue files a replace set aside, in their
+                # own collection beside the journals. Only the real
+                # private directory's exempt, as in Rust: a file, a
+                # symlink or a world-readable directory at that name
+                # isn't one this suite wrote.
+                try:
+                    agent._validate_private_directory(
+                        str(path), "replace custody directory")
+                except Exception:
+                    raise invalid() from None
+                continue
 
             if not (path.suffix == ".json" and _TOKEN_SHAPE.fullmatch(path.stem)
                     and path.is_file() and not path.is_symlink()):
@@ -5675,7 +5786,8 @@ class ManagedAgents:
             names = {name}
             if isinstance(new_name, str):
                 names.add(new_name)
-            journals.append((names, str(phase)))
+            journals.append(_RestartJournal(
+                name, frozenset(names), str(phase), path, document))
         return journals
 
     def _direct_report_split_guidance(
@@ -5777,11 +5889,18 @@ class ManagedAgents:
                 f"{'is' if len(departing) == 1 else 'are'} departing and "
                 "can't move or park until the departure settles")
         if journalled:
+            # The conditional remedy every journal refusal
+            # carries, worded for a list: a superseded copy has
+            # no completion, so that sentence alone would
+            # leave the operator waiting for an event that won't
+            # come, and guidance never asks the loser judgement
+            # that could say which of these journals is one.
             first_steps.append(
                 f"{', '.join(journalled)} "
                 f"{'carries' if len(journalled) == 1 else 'carry'} a "
                 "pending revive, rename, or restart journal and can't move "
-                "or park until completion rejudges the carried record")
+                "or park until completion rejudges the carried record; "
+                f"for each such journal, {_rust_loser_remedy()}")
         if len(counted) > cap * 2:
             first_steps.append(
                 "this span sits far past the cap, so several moves or parks "
@@ -6058,8 +6177,86 @@ class ManagedAgents:
                         f"debt {agent.display_path(str(path))}: it doesn't name "
                         "a schema, a published token and the old generation's "
                         "token set this build can judge)")
+            # The queue half is additive (#3437 replace-custody,
+            # class 2): a marker an older build wrote has none,
+            # which means nobody recorded the queue rather than that
+            # none is owed, and this edition still sends the lane to
+            # Rust either way. A queue half that stands gets judged
+            # as strictly here as the Rust reader judges it, since
+            # a state neither build knows can't say whether an
+            # archived queue is still owed.
+            queue = debt.get("queue")
+            if queue is not None:
+                cleanup = queue.get("cleanup") if isinstance(queue, dict) else None
+                brief = queue.get("brief") if isinstance(queue, dict) else None
+                def ids(key: str) -> bool:
+                    rows = queue.get(key) if isinstance(queue, dict) else None
+                    return (isinstance(rows, list)
+                            and all(isinstance(item, str)
+                                    and agent._MESSAGE_ID.fullmatch(item)
+                                    for item in rows))
+                journal = cleanup.get("journal") if isinstance(cleanup, dict) else None
+                finishing = (cleanup.get("finishing")
+                             if isinstance(cleanup, dict) else None)
+                # A finishing cleanup (#3437 review) is a licence
+                # to remove the journals it lists and strip the
+                # marker it names, so it gets the Rust reader's
+                # whole judgement here too rather than passing as
+                # an additive key nobody looked at.
+                def journal_name(value: object) -> bool:
+                    return (isinstance(value, str)
+                            and value.endswith(".json")
+                            and _TOKEN_SHAPE.fullmatch(value[:-5]) is not None)
+                finishing_ok = finishing is None or (
+                    isinstance(finishing, dict)
+                    and isinstance(cleanup, dict)
+                    and cleanup.get("state") == "owed"
+                    and isinstance(queue, dict)
+                    and queue.get("operation") in ("replace", "harness-switch")
+                    and isinstance(finishing.get("session"), str)
+                    and finishing["session"]
+                    and not any(ch in finishing["session"] for ch in "\0\n\r")
+                    and (finishing.get("profile") is None
+                         or (isinstance(finishing.get("profile"), str)
+                             and finishing["profile"]
+                             and "\0" not in finishing["profile"]))
+                    and isinstance(finishing.get("journals"), list)
+                    and bool(finishing["journals"])
+                    and all(journal_name(item) for item in finishing["journals"])
+                    and len(set(finishing["journals"])) == len(finishing["journals"]))
+                if not (isinstance(queue, dict)
+                        and isinstance(queue.get("archive"), str)
+                        and queue["archive"]
+                        and "/" not in queue["archive"]
+                        and "\\" not in queue["archive"]
+                        and queue.get("operation") in (
+                            "revive", "restart", "replace", "harness-switch")
+                        and (queue.get("operation_id") is None
+                             or (isinstance(queue["operation_id"], str)
+                                 and re.fullmatch(r"[0-9a-f]{32}",
+                                                  queue["operation_id"])))
+                        and ids("processed_ids")
+                        and ("uncertain_ids" not in queue or ids("uncertain_ids"))
+                        and (brief is None
+                             or (isinstance(brief, dict)
+                                 and isinstance(brief.get("id"), str)
+                                 and agent._MESSAGE_ID.fullmatch(brief["id"])))
+                        and queue.get("carry") in ("owed", "done")
+                        and isinstance(cleanup, dict)
+                        and cleanup.get("state") in ("none", "owed", "done")
+                        and (journal is None
+                             or (isinstance(journal, str)
+                                 and journal.endswith(".json")
+                                 and _TOKEN_SHAPE.fullmatch(journal[:-5])))
+                        and finishing_ok
+                        and not (cleanup.get("state") == "owed" and journal is None)):
+                    return ("the revive debts can't be judged (malformed revive "
+                            f"debt {agent.display_path(str(path))}: its queue half "
+                            "doesn't name an archive, an operation and carry and "
+                            "cleanup states this build can judge)")
             if {debt["published_token"], *old} & tokens:
-                return "a revive debt still owes the tree its amendment"
+                return ("a revive debt still owes its amendment or its "
+                        "archived queue")
         return None
 
     def _coordination_refusal(
@@ -7441,10 +7638,16 @@ class ManagedAgents:
         """Why a non-owner route may not rewrite `name`'s record.
 
         A pending revive, rename, or restart journal reserves the
-        name (both names of a rename or a replace included) and
-        pins exact record bytes by digest. A departure marker pins
-        only the exact current token, so an old token's marker pins
-        no successor and an empty token asks about journals alone.
+        name (both names of a rename or a replace included). Only
+        the revive journal pins exact record bytes by digest. A
+        rename, restart, switch or replace journal carries no such
+        digest, but it still owes its operation — the move it
+        recorded, or a restart's target, queue policy, slot plan,
+        departure and tail — and the record belongs to that
+        operation until it finishes. A departure marker owns the
+        record for only the exact current token, so an old token's
+        marker pins no successor and an empty token asks about
+        journals alone.
         Malformed markers and unreadable journals raise, because
         neither can be told from a pin on this record. This edition
         has no automatic writer to turn that into a reported skip
@@ -7486,22 +7689,25 @@ class ManagedAgents:
                 reasons.append(
                     f"{name!r} carries a pending rename journal "
                     f"({journal['old']!r} to {journal['new']!r}), which "
-                    "pins its exact record bytes; rerun "
+                    "reserves both names and still owes its rename; rerun "
                     f"`agentctl rename {journal['old']} {journal['new']}` "
-                    "to finish it first, because rewriting the record "
-                    "would make completion refuse bytes it can no longer prove")
-        if name in self._restart_journal_names():
+                    "to finish it first")
+        if reserving := [journal for journal in self._restart_journals()
+                          if name in journal.names]:
+            sources = [journal.name for journal in reserving]
             reasons.append(
                 f"{name!r} carries a pending restart journal (an "
                 "interrupted restart, harness switch, or replace), which "
-                "pins its exact record bytes; rerun that restart, switch, "
-                "or replace with the same flags in the Rust edition to "
-                "finish it first, because rewriting the record would "
-                "make completion refuse bytes it can no longer prove")
+                "reserves the name and still owes its operation (its "
+                "target, queue policy, slot plan, departure and tail); "
+                f"rerun that restart, switch, or replace for "
+                f"{_journal_sources(sources)} with the same flags in the "
+                f"Rust edition to finish it first; "
+                f"{_rust_loser_remedy(sources)}")
         return "; also ".join(reasons) or (
             f"{name!r} carries a pending revive, rename, or restart "
-            "journal, which pins its exact record bytes; finish that "
-            "journal first")
+            "journal, which reserves the name and still owes its "
+            "operation; finish that journal first")
 
     def _refuse_pinned_record(self, what: str, record: AgentRecord) -> None:
         """Refuse `what` before its side effects while a pin stands."""
@@ -7516,10 +7722,11 @@ class ManagedAgents:
         """Refuse finishing `name`'s revive journal beside a pin it
         doesn't own, judged under the lane's lifecycle and identity
         locks. A rename journal naming the lane on either side, a
-        restart journal naming it, and a departure for the
-        journal's old token each own bytes completion would
-        publish over, and malformed markers fail closed. This
-        edition writes no `.restarts/` journal and prepares no
+        restart journal naming it each reserve the name for an
+        operation completion would publish over, a departure for
+        the journal's old token owns the record, and malformed
+        markers fail closed. This edition writes no `.restarts/`
+        journal and prepares no
         departure, so it owns neither kind and needs no exception:
         a switch's revive journal standing beside its own restart
         journal belongs to the Rust route that wrote both. The
@@ -7534,13 +7741,16 @@ class ManagedAgents:
                     f"{journal['new']!r}); rerun `agentctl rename "
                     f"{journal['old']} {journal['new']}` first; "
                     "nothing was changed")
-        if name in self._restart_journal_names():
+        if reserving := [journal for journal in self._restart_journals()
+                          if name in journal.names]:
+            sources = [journal.name for journal in reserving]
             raise AgentRefused(
                 f"revive refused: {name!r} also carries a pending "
                 "restart journal (an interrupted restart, harness "
-                "switch, or replace); rerun that restart, switch, or "
-                "replace with the same flags in the Rust edition "
-                "first; nothing was changed")
+                f"switch, or replace); rerun that restart, switch, or "
+                f"replace for {_journal_sources(sources)} with the same "
+                f"flags in the Rust edition first; "
+                f"{_rust_loser_remedy(sources)}; nothing was changed")
         departures = self._read_departures()
         departures.require_clean()
         if old_token in departures.tokens:
@@ -7552,15 +7762,148 @@ class ManagedAgents:
                 f"`agentctl org departure cancel {name}`); nothing "
                 "was changed")
 
+    def _handoff_pair_proved(
+            self, name: str, handoff: _RestartJournal,
+            original: _RestartJournal) -> bool:
+        """Whether `handoff` and `original` are the pair a handoff
+        leaves, on the Rust claim's whole-document terms (#3437).
+
+        Production copies the original document whole and changes
+        only its phase, so this asks for that shape rather than a
+        checklist a new journal field could outdate. Later writes
+        can move five things — the claim's attempt stamp (and the
+        operation id on a legacy journal), an owed brief on the
+        copy, the departure account a re-prepared severing patches
+        into the current copy alone, and the unrestored set an
+        orphan settle extends or an adoption clears file by file —
+        and those are the only
+        differences allowed. Names, every replace term or no
+        replace on either side, the session and the starting token
+        therefore all have to agree, which is what stops a clone
+        vouching for itself through its own filename. This edition
+        judges no token lineage, so the proof it can make is
+        exactly this one: two documents in hand, no attribution
+        by name alone.
+        """
+        switch = handoff.document.get("harness_switch")
+        if not (isinstance(switch, dict)
+                and isinstance(switch.get("session"), str)
+                and switch["session"]):
+            return False
+        # The original stands under the starting token its document
+        # names, in a phase the copy can leave behind: `exited`
+        # ordinarily, `planned` for a dead lane's switch, `exiting`
+        # in the published-archive shapes. The caller has already
+        # required exactly one handoff. Rust's cleanup finishes an
+        # exact second copy prompts-first, which is what lets its
+        # claim and resume carry one; this edition deletes nothing,
+        # so its limit stays strict and a second handoff fences
+        # here until a Rust rerun finishes it.
+        if handoff.phase != "handoff" or original.phase not in (
+                "planned", "exiting", "exited"):
+            return False
+        if original.document.get("token") != original.path.stem \
+                or not _TOKEN_SHAPE.fullmatch(original.path.stem):
+            return False
+        # The same operation id where one stands. A legacy original
+        # has none and the claim stamps the copy, so absence on one
+        # side passes; a malformed one isn't a shape production
+        # writes.
+        def operation(document: dict[str, object]) -> tuple[bool, str | None]:
+            value = document.get("operation_id")
+            if value is None:
+                return True, None
+            if isinstance(value, str) and _JOURNAL_ID.fullmatch(value):
+                return True, value
+            return False, None
+
+        left, right = operation(handoff.document), operation(original.document)
+        if not (left[0] and right[0]
+                and (left[1] is None or right[1] is None
+                     or left[1] == right[1])):
+            return False
+
+        def normalised(document: dict[str, object]) -> dict[str, object]:
+            copied = copy.deepcopy(document)
+            for key in ("phase", "attempt_id", "operation_id",
+                        "orphan_custody_unrestored"):
+                copied.pop(key, None)
+            if isinstance((replace := copied.get("replace")), dict):
+                replace.pop("brief_owed", None)
+                replace.pop("departure", None)
+            return copied
+
+        if not _json_strict_equal(normalised(handoff.document),
+                                  normalised(original.document)):
+            return False
+        # Custody is discarded long before the copy lands, and
+        # creation refuses a reserved target, so either one
+        # standing means this isn't a pair anyone may write beside
+        # or delete. Any custody entry counts as standing, a
+        # dangling link included; only proved absence passes.
+        for journal in (handoff, original):
+            try:
+                os.lstat(journal.path.parent / "custody" / journal.path.name)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False
+        return self._replace_target_unheld(name, original.document)
+
+    def _replace_target_unheld(
+            self, name: str, document: dict[str, object]) -> bool:
+        """Whether no live lane holds a journal's replace target, as
+        the Rust judgement reads it: no replace, this lane itself
+        and a reserved name no lane can take all pass, a queue-only
+        directory passes, and a record that stands, or won't read,
+        is a live lane this journal may still name."""
+        replace = document.get("replace")
+        new_name = replace.get("new_name") if isinstance(replace, dict) else None
+        if not isinstance(new_name, str) or new_name == name \
+                or new_name in registry_layout.RESERVED_NAMES:
+            return True
+        try:
+            directory = self._directory(new_name)
+        except Exception:
+            return False
+        try:
+            os.lstat(directory)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        try:
+            agent._validate_private_directory(str(directory), "agent directory")
+        except Exception:
+            return False
+        try:
+            os.lstat(directory / "agent.json")
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return False
+
     def _only_handoff_pin(self, name: str, token: str) -> bool:
         """Whether a handoff journal is the only pin on `name`.
 
         This is the one pin `resume` may write beside, in both
         editions: by `handoff` the revive has published the live
         harness and the journal owes only work beside it, none of
-        which judges the live record by digest. Every earlier
-        phase still builds or exits from the record, and a revive,
-        rename, or departure pins exact bytes.
+        which judges the live record by digest. A kill between the
+        handoff copy and the original's removal leaves the proved
+        pair standing, and requiring handoff of every file
+        deadlocked resume against the rerun that needs the lane
+        unpaused, so resume is a second place a marker-matched
+        copy doesn't fence its own operation. The allowance stays
+        exact all the same: exactly one handoff, alone or beside
+        the one original `_handoff_pair_proved` proves whole, so a
+        second handoff, a clone with different terms, or custody
+        beside either file refuses like any other earlier journal.
+        A revive journal pins exact bytes by digest, a rename
+        journal reserves both names and still owes its move, and a
+        departure marker owns the record.
         """
         from agentctl.revive import journals
 
@@ -7573,9 +7916,17 @@ class ManagedAgents:
         if any(name in (journal["old"], journal["new"])
                for journal in self._rename_journals()):
             return False
-        reserving = [phase for names, phase in self._restart_journals()
-                     if name in names]
-        return bool(reserving) and all(phase == "handoff" for phase in reserving)
+        reserving = [journal for journal in self._restart_journals()
+                     if name in journal.names]
+        handoffs = [journal for journal in reserving
+                    if journal.phase == "handoff"]
+        if len(handoffs) != 1:
+            return False
+        earlier = [journal for journal in reserving
+                   if journal.phase != "handoff"]
+        return not earlier or (
+            len(earlier) == 1
+            and self._handoff_pair_proved(name, handoffs[0], earlier[0]))
 
     def _refuse_reserved_name(self, name: str, what: str) -> None:
         """Refuse creating `name` while a journal reserves it, before
@@ -7583,7 +7934,7 @@ class ManagedAgents:
         and a revive journal's name are all names a standing
         operation built its target around. Malformed markers fail
         closed here too, adopt included, as they do in Rust: a new
-        token can't break a departure's digest, but adopt still
+        token isn't the one a departure owns, but adopt still
         writes an edge and identity claims into a tree nobody can
         judge while a corrupt marker stands, and the refusal names
         the operator action that clears it."""
@@ -8183,10 +8534,13 @@ class ManagedAgents:
     ) -> dict[str, object]:
         """Restart one live agent in its own pane with its recorded session."""
         from agentctl.revive import restart
-        return restart(self, name, when_idle=when_idle, wait_timeout=wait_timeout,
-                       startup_timeout=startup_timeout,
-                       stop_background_tasks=stop_background_tasks,
-                       discard_queued_input=discard_queued_input)
+        _name(name)
+        name = self._resolve_alias(name)
+        with self._operation_lock(name, "the restart"):
+            return restart(self, name, when_idle=when_idle, wait_timeout=wait_timeout,
+                           startup_timeout=startup_timeout,
+                           stop_background_tasks=stop_background_tasks,
+                           discard_queued_input=discard_queued_input)
 
     def restart_team(
         self, caller: str, *, when_idle: bool = False,
@@ -14778,14 +15132,19 @@ class ManagedAgents:
                                 "pending revive journal, which pins its "
                                 f"exact record bytes; rerun `agentctl revive {held}` "
                                 "to finish it first; nothing was changed")
-                    restarts = self._restart_journal_names()
-                    if restarts & {old, new}:
+                    if reserving := [journal
+                                      for journal in self._restart_journals()
+                                      if journal.names & {old, new}]:
+                        sources = [journal.name for journal in reserving]
                         raise AgentRefused(
                             f"rename refused: {old!r} or {new!r} also carries "
                             "a pending restart journal (an interrupted "
-                            "restart, harness switch, or replace); rerun that "
-                            "restart, switch, or replace with the same flags "
-                            "in the Rust edition first; nothing was changed")
+                            f"restart, harness switch, or replace); rerun that "
+                            f"restart, switch, or replace for "
+                            f"{_journal_sources(sources)} with the same flags "
+                            f"in the Rust edition first; "
+                            f"{_rust_loser_remedy(sources)}; "
+                            "nothing was changed")
                     departures = self._read_departures()
                     departures.require_clean()
                     if str(found["token"]) in departures.tokens:
@@ -16673,8 +17032,8 @@ class ManagedAgents:
         replace whose handoff owes its notice because the lane was
         paused would otherwise be stuck in a circle, and the
         operator's explicit resume is the decision that ends human
-        input ownership. `_only_handoff_pin` says why that phase
-        alone qualifies.
+        input ownership. `_only_handoff_pin` says which exact
+        handoff shapes qualify.
         """
         with self._lock(name):
             record = self._load(name)

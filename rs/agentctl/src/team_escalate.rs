@@ -166,17 +166,15 @@ fn escalation_config_path_from(
 /// configuration (the [`Delivery::Unconfigured`] path); an unreadable or
 /// malformed file is an error, with the file and line named for malformed
 /// content, so a broken route file is loud instead of silently empty.
+/// The config reader's terms (#3437 review), since the driver's
+/// preparation reaches this file before `team act` reads its ledger:
+/// a pipe here hung an enqueue that runs no driver at all, and a
+/// dangling link disarmed the escalation in silence.
 pub fn load_escalation_config(path: &Path) -> AgentResult<EscalationConfig> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(EscalationConfig::default());
-        }
-        Err(error) => {
-            return Err(fail(format!("cannot read {}: {error}", path.display())));
-        }
-    };
-    parse_escalation_config(&text, path)
+    match crate::restore::read_config_text(path)? {
+        Some(text) => parse_escalation_config(&text, path),
+        None => Ok(EscalationConfig::default()),
+    }
 }
 
 /// One `[[route]]` section being read.
@@ -640,6 +638,22 @@ mod tests {
         let error = load_escalation_config(&directory).unwrap_err().to_string();
         assert!(error.contains("cannot read"), "{error}");
         assert!(error.contains(&directory.display().to_string()), "{error}");
+        // The driver's preparation reaches this file before `team
+        // act` reads its ledger (#3437 review), so a pipe here hung
+        // an enqueue that runs no driver, and a dangling link
+        // disarmed the escalation in silence.
+        let path = directory.join("escalation.toml");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the name is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let error = load_escalation_config(&path).unwrap_err().to_string();
+        assert!(error.contains("not a regular file"), "{error}");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(directory.join("gone"), &path).unwrap();
+        assert!(
+            load_escalation_config(&path).is_err(),
+            "a dangling link read as no routes"
+        );
         fs::remove_dir_all(&directory).unwrap();
     }
 

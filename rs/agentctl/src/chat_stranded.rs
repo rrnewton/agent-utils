@@ -102,7 +102,26 @@ fn read_document(path: &Path) -> Result<Value, String> {
             path.display()
         ));
     }
-    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    // The stat above keeps a link from counting, and the bounded
+    // regular-file reader closes the swap after it (#3437
+    // review): a regular file replaced by a FIFO between the two
+    // steps is reported instead of hanging the listing, and one
+    // that grew past the cap in that window is reported too,
+    // since the cap applies during the read and not only to the
+    // metadata this started from.
+    let bytes = crate::subagents::read_regular_file_up_to(path, MAX_DOCUMENT_BYTES + 1)
+        .and_then(|bytes| {
+            bytes.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no file stands there")
+            })
+        })
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(format!(
+            "{}: larger than {MAX_DOCUMENT_BYTES} bytes",
+            path.display()
+        ));
+    }
     serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 

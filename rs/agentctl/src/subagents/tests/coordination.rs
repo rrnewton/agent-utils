@@ -558,7 +558,7 @@ fn a_departure_rehomes_reports_and_a_revived_token_is_exact() {
         .unwrap()
         .to_owned();
     let preparation = manager
-        .prepare_departure("lead", &token, unix_seconds(), None, None)
+        .prepare_departure("lead", &token, unix_seconds(), None, None, &[])
         .unwrap();
     assert!(preparation.nonce.is_some());
     assert_eq!(document(&fixture, "worker")["managed_by"]["agent"], "coord");
@@ -1027,6 +1027,38 @@ fn split_guidance_names_only_lanes_a_writer_would_accept() {
         error.contains("have the coordinator or the owner park"),
         "{error}"
     );
+
+    // Journalled reports carry the conditional remedy every
+    // journal refusal carries, worded for the list. Guidance
+    // never asks the loser judgement, so it can't say whether
+    // either journal is a superseded copy; saying only that
+    // completion rejudges the carried record would leave the
+    // operator waiting for a completion such a copy never has.
+    // Two lanes, because the singular wording can't prove the
+    // sentence survives a list of names.
+    let (fixture, _) = setup(&["coord", "lane-a", "lane-b"]);
+    designate(&fixture, &fixture.manager(), "coord");
+    for name in ["lane-a", "lane-b"] {
+        managed(&fixture, name, "coord");
+        replace_journal(&fixture, name, "exited");
+    }
+    cap_is(&fixture, 2);
+    let error = fixture
+        .manager()
+        .start_headless("new-lane", &fixture.root, headless())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "lane-a, lane-b carry a pending revive, rename, or restart journal and \
+             can't move or park until completion rejudges the carried record; for \
+             each such journal, if it's a superseded switch or replace copy no \
+             operation can finish, a Rust revive, restart, or switch rerun of its \
+             own lane retires it into `.restarts/custody/retired/` and reports it"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("no counted report can move yet"), "{error}");
 }
 
 #[test]
@@ -1162,8 +1194,8 @@ fn a_stamp_reads_a_real_queue_and_moves_every_report_it_may() {
         "coord"
     );
     assert!(reports.iter().any(|r| r.name == "parked"), "{reports:?}");
-    // The journal pins its record's exact bytes, so completion is
-    // what rejudges that edge.
+    // The journal reserves the name and still owes its operation,
+    // so completion is what rejudges that edge.
     assert_eq!(
         fs::read(directory(&fixture, "journalled").join("agent.json")).unwrap(),
         journalled_before
@@ -1297,7 +1329,7 @@ fn stopping_a_manager_through_the_real_route_rehomes_its_span() {
     assert_eq!(
         fs::read(directory(&fixture, "journalled").join("agent.json")).unwrap(),
         journalled_before,
-        "a journal's pinned bytes moved"
+        "a journalled record moved"
     );
     assert!(
         crate::subagents::coordination::read_departures(&registry(&fixture))
@@ -1330,7 +1362,7 @@ fn a_marker_waits_for_the_rewrites_it_would_otherwise_split() {
     )
     .unwrap();
     let error = manager
-        .prepare_departure("lead", &token, unix_seconds(), None, None)
+        .prepare_departure("lead", &token, unix_seconds(), None, None, &[])
         .unwrap_err()
         .to_string();
     fs::set_permissions(
@@ -1348,7 +1380,7 @@ fn a_marker_waits_for_the_rewrites_it_would_otherwise_split() {
     assert_eq!(document(&fixture, "a-lane")["managed_by"]["agent"], "coord");
     assert_eq!(document(&fixture, "z-lane")["managed_by"]["agent"], "lead");
     let prepared = manager
-        .prepare_departure("lead", &token, unix_seconds(), None, None)
+        .prepare_departure("lead", &token, unix_seconds(), None, None, &[])
         .unwrap();
     assert!(prepared.nonce.is_some());
     assert_eq!(document(&fixture, "z-lane")["managed_by"]["agent"], "coord");
@@ -2435,6 +2467,15 @@ fn a_replace_that_crashed_after_the_exit_keeps_its_span() {
             .to_string(),
     ] {
         assert!(error.contains("journal"), "{error}");
+        // Org never asks the loser judgement, so its refusal has
+        // to carry the conditional remedy: "finish it first" alone
+        // names the one operation a superseded copy can't finish.
+        assert!(
+            error.contains("superseded switch or replace copy")
+                && error
+                    .contains("a Rust revive, restart, or switch rerun of its own lane retires it"),
+            "{error}"
+        );
     }
     assert_eq!(record_bytes(&fixture, "worker"), worker_before);
 
@@ -2464,9 +2505,9 @@ fn a_replace_that_crashed_after_the_exit_keeps_its_span() {
     assert_eq!(record_bytes(&fixture, "restarting"), restarting_before);
     assert_eq!(document(&fixture, "worker")["managed_by"]["agent"], "coord");
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("restarting") && w.contains("restart journal")),
+        warnings.iter().any(|w| w.contains("restarting")
+            && w.contains("restart journal")
+            && w.contains("a Rust revive, restart, or switch rerun of its own lane retires it")),
         "{warnings:?}"
     );
 }
@@ -3552,7 +3593,7 @@ fn departure_preparation_refuses_every_journal_on_the_subject() {
         }
         let before = record_bytes(&fixture, "worker");
         let error = manager
-            .prepare_departure("lead", &token, unix_seconds(), None, None)
+            .prepare_departure("lead", &token, unix_seconds(), None, None, &[])
             .unwrap_err()
             .to_string();
         assert!(
@@ -3578,13 +3619,27 @@ fn departure_preparation_owns_exactly_its_journals_and_tolerates_a_pinned_coordi
     standing_revive_journal(&fixture, "lead");
     let wrong = registry(&fixture).join(".restarts/other-generation.json");
     let error = manager
-        .prepare_departure("lead", &token, unix_seconds(), Some(&wrong), Some("lead"))
+        .prepare_departure(
+            "lead",
+            &token,
+            unix_seconds(),
+            Some(&wrong),
+            Some("lead"),
+            &[],
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("interrupted replace"), "{error}");
     let own = registry(&fixture).join(".restarts/lead-generation.json");
     let prepared = manager
-        .prepare_departure("lead", &token, unix_seconds(), Some(&own), Some("lead"))
+        .prepare_departure(
+            "lead",
+            &token,
+            unix_seconds(),
+            Some(&own),
+            Some("lead"),
+            &[],
+        )
         .unwrap();
     assert!(prepared.nonce.is_some());
     assert_eq!(document(&fixture, "worker")["managed_by"]["agent"], "coord");
@@ -3597,7 +3652,7 @@ fn departure_preparation_owns_exactly_its_journals_and_tolerates_a_pinned_coordi
     replace_journal(&fixture, "coord", "handoff");
     let coord_before = record_bytes(&fixture, "coord");
     assert!(manager
-        .prepare_departure("lead", &token, unix_seconds(), None, None)
+        .prepare_departure("lead", &token, unix_seconds(), None, None, &[])
         .unwrap()
         .nonce
         .is_some());

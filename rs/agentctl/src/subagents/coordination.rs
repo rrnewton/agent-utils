@@ -13,8 +13,8 @@
 //! stays free.
 
 use super::control::{
-    effective_tree, resolve, validated_purpose, ControlNode, Edge, EffectiveTree, CREATED_BY,
-    MANAGED_BY, PROOF_ANCESTRY, PROOF_ASSIGNED,
+    effective_tree, resolve, validated_purpose, ControlNode, Edge, EffectiveTree, RecordPin,
+    CONDITIONAL_RETIREMENT_REMEDY, CREATED_BY, MANAGED_BY, PROOF_ANCESTRY, PROOF_ASSIGNED,
 };
 use super::*;
 use crate::sender_header::Sender;
@@ -1988,9 +1988,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .cloned()
             .ok_or_else(|| refused(format!("{what} refused: {name:?} isn't in the snapshot")))?;
         // The org snapshot already refused every journal, but a
-        // departure marker is no journal: the lane's own stop
-        // pinned its exact bytes, and a revoke or a decline
-        // rewriting them would make that route refuse forever.
+        // departure marker is no journal: the lane's own stop owns
+        // its record, and a revoke or a decline shouldn't rewrite
+        // the record out from under that route.
         // Even a state that already stands refuses, since the
         // command shouldn't claim a departure it couldn't judge.
         if node.departing {
@@ -2698,10 +2698,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .as_ref()
                 .is_none_or(|journals| journals.contains(&node.name))
             {
-                Some(blocked(
+                Some(blocked(&format!(
                     "a pending revive, rename, or restart journal pins this record, or one \
-                     can't be read at all",
-                ))
+                     can't be read at all; {CONDITIONAL_RETIREMENT_REMEDY}"
+                )))
             } else {
                 None
             }
@@ -3821,13 +3821,32 @@ pub(super) struct RestartJournalPin {
 /// however it names itself. Ordinary restarts make no such copy
 /// and never qualify.
 pub(super) fn same_switch_operation(a: &Value, b: &Value) -> bool {
+    // The operation id agrees where both stand, as the handoff
+    // proof has it: a legacy original has none and the claim stamps
+    // the copy, so absence on one side passes, while two different
+    // ids are two operations however alike their documents read.
+    fn operation(document: &Value) -> Option<&str> {
+        document.get("operation_id").and_then(Value::as_str)
+    }
+    if matches!((operation(a), operation(b)), (Some(x), Some(y)) if x != y) {
+        return false;
+    }
     fn normalized(document: &Value) -> Option<Value> {
         if !document.get("harness_switch").is_some_and(Value::is_object) {
             return None;
         }
         let mut document = document.clone();
         if let Some(document) = document.as_object_mut() {
+            // Later writes move the phase, the claim's attempt
+            // stamp, a legacy journal's operation id and the
+            // unrestored set, beside the owed brief and the
+            // departure account in the replace half. Those are the
+            // only differences allowed, here and in the handoff
+            // proof, so the two proofs can't drift apart.
             document.remove("phase");
+            document.remove("attempt_id");
+            document.remove("operation_id");
+            document.remove("orphan_custody_unrestored");
             if let Some(replace) = document.get_mut("replace").and_then(Value::as_object_mut) {
                 replace.remove("brief_owed");
                 replace.remove("departure");
@@ -3866,13 +3885,17 @@ pub(super) fn restart_journal_is_own(
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Every name a pending revive, rename, or restart journal
-    /// reserves. A journal pins exact record bytes, and completion
-    /// rejudges the carried edge when it resumes, so no tree
-    /// transaction here rewrites one of these records: while a
-    /// journal's owner runs it holds the lifecycle lock and a
-    /// narrow set would wait out its two minutes, and after a
-    /// crash leaves the journal ready with nobody holding locks,
-    /// a rewrite would change the very bytes the journal pinned.
+    /// reserves. Only a revive journal pins exact record bytes by
+    /// digest. A rename, restart, switch or replace journal has no
+    /// such digest, but it still owes its operation — the recorded
+    /// move, or the target, queue policy, slot plan, departure and
+    /// tail — while completion rejudges the carried edge when it
+    /// resumes. No tree transaction here rewrites one of these
+    /// records, then: while a journal's owner runs it holds the
+    /// lifecycle lock and a narrow set would wait out its two
+    /// minutes, and after a crash leaves the journal ready with
+    /// nobody holding locks, a rewrite would take the record from
+    /// the operation that still owns it.
     /// A restart journal counts exactly as the other two, because
     /// a replace that crashes after the harness exits is the lane
     /// a watcher would otherwise dead-stamp, span and all, that
@@ -4005,6 +4028,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .ok_or_else(invalid)?;
             if file_name.starts_with('.') {
                 continue; // an atomic writer's temporary, or abandoned attempts
+            }
+            if file_name == "custody" {
+                // Saved queue files a replace set aside (#3437
+                // replace-custody), in their own collection beside
+                // the journals. Only the real private directory's
+                // exempt: a file, a symlink or a world-readable
+                // directory at that name isn't one this suite wrote.
+                agent::validate_private_directory(&path, "replace custody directory", false)
+                    .map_err(|_| invalid())?;
+                continue;
             }
             if !file_name
                 .strip_suffix(".json")
@@ -4237,26 +4270,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 continue;
             }
             if journals.contains(&node.name) {
-                warnings.push(format!(
-                    "direct reports: {:?} carries a pending revive, rename, or restart \
-                     journal, so it wasn't rewritten; the journal pins its record bytes, \
-                     and completion rejudges the carried edge when it resumes",
-                    node.name
-                ));
+                // The pin's own warning, conditional retirement
+                // remedy included, rather than a second copy here.
+                warnings.push(RecordPin::Journal.skipped_warning(&node.name));
                 continue;
             }
             // A departing report is pinned just as firmly, by its
-            // own stop rather than a journal. That route checks the
-            // record's exact bytes before it stops anything, so a
-            // manager's stamp or stop rewriting the report here
-            // would make the report's stop refuse, and a repeat
-            // with the same digest refuse again. Its stop settles
-            // the span when it runs.
+            // own stop rather than a journal. That stop owns the
+            // record, so a manager's stamp or stop shouldn't rewrite
+            // the report here. Its stop settles the span when it runs.
             if node.departing {
                 warnings.push(format!(
                     "direct reports: {:?} is departing, so it wasn't rewritten; its own \
-                     stop pinned its record bytes, and that stop settles its span when it \
-                     runs",
+                     stop owns its record, and that stop settles its span when it runs",
                     node.name
                 ));
                 continue;
@@ -4490,6 +4516,35 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         _now: f64,
         own_restart: Option<&Path>,
         own_revive: Option<&str>,
+        // Proved handoff copies of the caller's own operation
+        // (#3437 loser retirement), bytes included.
+        exempt: &[JudgedJournal],
+    ) -> Result<DeparturePreparation> {
+        self.prepare_departure_inner(agent, token, own_restart, own_revive, None, exempt)
+    }
+
+    /// A stop's departure preparation, which owns no journal by
+    /// name. The judge closure rejudges the dead revive candidate
+    /// inside the transaction's locks and exempts exactly that
+    /// journal; see `refuse_stranger_journals_for_stop_departure`.
+    pub(crate) fn prepare_departure_for_stop(
+        &self,
+        agent: &str,
+        token: &str,
+        _now: f64,
+        options: &StopOptions,
+    ) -> Result<DeparturePreparation> {
+        self.prepare_departure_inner(agent, token, None, None, Some(options), &[])
+    }
+
+    fn prepare_departure_inner(
+        &self,
+        agent: &str,
+        token: &str,
+        own_restart: Option<&Path>,
+        own_revive: Option<&str>,
+        stop: Option<&StopOptions>,
+        exempt: &[JudgedJournal],
     ) -> Result<DeparturePreparation> {
         let (locks, plan) = self.narrow_transaction(
             "departure preparation",
@@ -4513,13 +4568,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         "agent {agent:?} was replaced before its departure"
                     )));
                 }
-                manager.refuse_stranger_journals(
-                    "departure preparation",
-                    &[agent],
-                    own_restart,
-                    own_revive,
-                    None,
-                )?;
+                match stop {
+                    Some(options) => {
+                        manager.refuse_stranger_journals_for_stop_departure(agent, options)?
+                    }
+                    None => manager.refuse_stranger_journals_exempting(
+                        "departure preparation",
+                        &[agent],
+                        own_restart,
+                        own_revive,
+                        None,
+                        exempt,
+                    )?,
+                }
                 Ok((Self::rehome_names(&plan), plan))
             },
             Self::rehome_names,
@@ -4734,11 +4795,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         "the record was replaced after the pass observed it".to_owned(),
                     );
                 }
-                // A departing lane's record is the one a stop route
-                // pinned, exact bytes included, and a journal pins
-                // its own. Stamping either would make a digest route
-                // refuse, and a repeat with the same digest refuse
-                // again.
+                // A departing lane's record belongs to its stop route,
+                // and a journal reserves the name for the operation it
+                // still owes. A revive journal also pins exact bytes by
+                // digest, so stamping any of them is out of bounds.
                 if snapshot.departures.names_current_token(&record.token) {
                     return changed(
                         "the lane is departing, so a stop route owns its record".to_owned(),
@@ -5366,9 +5426,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// marker would stand, since unpark already decides a lane with
     /// none. Unreadable, archived, journalled and departing reports
     /// stay with unpark, their own revive and the audit: a journal
-    /// pins its record's exact bytes, so rewriting one here would
-    /// break the completion that rejudges the carried edge anyway,
-    /// and a departing report's bytes belong to its own stop.
+    /// reserves the name and still owes its operation (a revive
+    /// journal pins exact bytes by digest as well), so rewriting
+    /// one here would take the record from the completion that
+    /// rejudges the carried edge anyway, and a departing report's
+    /// record belongs to its own stop.
     pub(crate) fn revive_evicted_token_transaction(
         &self,
         agent: &str,

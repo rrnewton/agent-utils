@@ -195,30 +195,22 @@ fn canonical(path: &Path, what: &str) -> Result<PathBuf, String> {
 /// Read and validate the marker. Absent is `None`; anything present
 /// that cannot be proved is an error, because the readers are
 /// turnover and prune, and both must fail closed on a marker they
-/// cannot understand rather than move or delete under it.
+/// cannot understand rather than move or delete under it. The shared
+/// checked reader judges the file it opened (#3437 review), so a
+/// marker swapped for a pipe after a stat can't hang the run that
+/// stat meant to protect, and a dangling link isn't absence.
 pub(crate) fn read_marker(registry: &Path) -> Result<Option<Value>, String> {
     let path = marker_path(registry);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let bytes = match crate::subagents::read_regular_file(&path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
         Err(error) => {
             return Err(format!(
                 "team pin {} cannot be read: {error}",
                 path.display()
             ))
         }
-    }
-    match fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err(format!("team pin {} is not a regular file", path.display())),
-        Err(error) => {
-            return Err(format!(
-                "team pin {} cannot be read: {error}",
-                path.display()
-            ))
-        }
-    }
-    let bytes = fs::read(&path).map_err(|error| format!("team pin {}: {error}", path.display()))?;
+    };
     let document: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("team pin {} is not JSON: {error}", path.display()))?;
     let proved = document["schema"] == MARKER_SCHEMA
@@ -2242,5 +2234,58 @@ mod tests {
         assert!(!managed(
             "/state/agentctl/services/snapshots/0123456789ab/bin/agentctl"
         ));
+    }
+
+    #[test]
+    fn a_piped_or_dangling_team_pin_refuses_by_name() {
+        // #3437 review: the marker was statted and then read plain,
+        // so a pipe swapped in between hung turnover and prune
+        // behind the check that meant to stop it. Absence alone is
+        // still no marker, and a sound marker still reads.
+        let registry = std::env::temp_dir().join(format!(
+            "agentctl-team-pin-marker-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&registry).unwrap();
+        assert_eq!(read_marker(&registry), Ok(None));
+        let path = marker_path(&registry);
+        crate::restore::pipe_at(&path);
+        let read_registry = registry.clone();
+        let error = crate::restore::without_hanging(
+            "team pin marker",
+            std::slice::from_ref(&path),
+            move || read_marker(&read_registry).unwrap_err(),
+        );
+        assert!(
+            error.contains(&format!(
+                "team pin {} cannot be read: not a regular file",
+                path.display()
+            )),
+            "{error}"
+        );
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(registry.join("gone"), &path).unwrap();
+        let error = read_marker(&registry).unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        fs::remove_file(&path).unwrap();
+        fs::write(
+            &path,
+            json!({
+                "schema": MARKER_SCHEMA,
+                "superproject": "/harness",
+                "submodule": "tools/agent-utils"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_marker(&registry).unwrap().unwrap()["submodule"],
+            "tools/agent-utils"
+        );
+        let _ = fs::remove_dir_all(&registry);
     }
 }

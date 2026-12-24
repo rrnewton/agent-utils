@@ -95,13 +95,15 @@ fn snapshot_indices(service: &Service, snapshots: &[Snapshot]) -> Vec<usize> {
 }
 
 /// Whether a pin whose leaf answered not found is genuinely absent.
+/// Prune, turnover and verify share this walk (#3437 review), so
+/// the three can't disagree about a dangling collection.
 /// `lstat` answers that for a dangling symlink above the leaf too, so
 /// a `turnover-pins/` linked at a moved or deleted directory would
 /// otherwise read as no pin (#3022): walk to the first ancestor that
 /// is there, and only a directory proves the pin absent. A missing
 /// collection under a real registry is still no pin, as is a missing
 /// leaf in a real or symlinked directory.
-fn absent_pin(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn absent_pin(path: &Path) -> Result<Option<String>, String> {
     for ancestor in path.ancestors().skip(1) {
         match fs::symlink_metadata(ancestor) {
             Ok(_) => {
@@ -136,27 +138,14 @@ fn absent_pin(path: &Path) -> Result<Option<String>, String> {
 /// The reason a pin file names; `None` only when no pin is there. An
 /// empty pin is an error, as in turnover: it names no reason. A pin
 /// that is there but cannot be read is an error too (#3022), never an
-/// absent pin: `Host::read_file` answers `None` for both, and opening
-/// a pipe where a pin belongs would block for ever, so presence and
-/// the regular-file check come first, following a symlink as the read
-/// would. A dangling collection above the leaf is an error too, by
-/// [`absent_pin`].
+/// absent pin. The host's checked reader judges the file it opened
+/// (#3437 review), following a symlink as the read always did, so a
+/// pin swapped for a pipe after a stat can't hang prune behind the
+/// check that meant to stop it. A dangling collection above the leaf
+/// is an error too, by [`absent_pin`], since its leaf answers absent.
 fn pin_reason(host: &dyn Host, path: &Path) -> Result<Option<String>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return absent_pin(path),
-        Err(error) => return Err(format!("pin {} cannot be read: {error}", path.display())),
-    }
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err(format!("pin {} is not a regular file", path.display())),
-        Err(error) => return Err(format!("pin {} cannot be read: {error}", path.display())),
-    }
-    let Some(bytes) = host.read_file(path) else {
-        return Err(format!(
-            "pin {} cannot be read; fix it or remove it",
-            path.display()
-        ));
+    let Some(bytes) = host.read_file_checked(path)? else {
+        return absent_pin(path);
     };
     let reason = String::from_utf8_lossy(&bytes).trim().to_owned();
     if reason.is_empty() {
@@ -221,9 +210,11 @@ fn directory_entries(
 /// problem (#3022): the run directory's name carries only the short
 /// commit, so the protection lives in its files, and one unreadable
 /// `ROLLBACK.sh` must not delete the snapshot it was the only
-/// evidence for. Type checks follow symlinks, as the reads do, so a
-/// symlinked record still reads and a dangling one is a problem; a
-/// pipe is named without being opened. Records are read whole, never
+/// evidence for. The shared checked reader judges the file it
+/// opened (#3437 review), following symlinks as the reads always
+/// did, so a symlinked record still reads, a dangling one is a
+/// problem, and a record swapped for a pipe after the listing is
+/// named instead of hanging prune. Records are read whole, never
 /// through `Host::read_file`, whose silent cap could lose the commit
 /// at the end of a `report.json`.
 fn rollback_references(
@@ -261,18 +252,20 @@ fn rollback_references(
             .unwrap_or_default();
         if let Some(entries) = directory_entries(&run_dir, "rollback record", false, problems) {
             for path in entries {
-                match fs::metadata(&path) {
-                    Ok(metadata) if metadata.is_file() => match fs::read(&path) {
-                        Ok(bytes) => {
-                            text.push('\n');
-                            text.push_str(&String::from_utf8_lossy(&bytes));
-                        }
-                        Err(error) => problems.push(format!(
-                            "rollback record file {} cannot be read: {error}",
-                            path.display()
-                        )),
-                    },
-                    Ok(_) => problems.push(format!(
+                match crate::subagents::read_regular_file(&path) {
+                    Ok(Some(bytes)) => {
+                        text.push('\n');
+                        text.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    // The listing named it, so absence here means it
+                    // went between the listing and the open. That's a
+                    // record prune didn't read in full, not an empty
+                    // one it may delete under.
+                    Ok(None) => problems.push(format!(
+                        "rollback record file {} cannot be read: it vanished after the listing",
+                        path.display()
+                    )),
+                    Err(error) if error.kind() == ErrorKind::InvalidData => problems.push(format!(
                         "rollback record file {} is not a regular file",
                         path.display()
                     )),
@@ -799,8 +792,8 @@ mod tests {
     const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     /// A host with no units, a configurable binary commit, and real
-    /// file reads unless `refuse_reads` makes every read answer `None`
-    /// the way an unreadable file does in production.
+    /// file reads unless `refuse_reads` makes every read fail the way
+    /// an unreadable file does in production, checked reads included.
     #[derive(Default)]
     struct EmptyHost {
         commit: Option<String>,
@@ -840,10 +833,14 @@ mod tests {
             None
         }
         fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
+            self.read_file_checked(path).ok().flatten()
+        }
+        fn read_file_checked(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
             if self.refuse_reads {
-                None
+                Err(format!("cannot read {}: permission denied", path.display()))
             } else {
-                fs::read(path).ok()
+                crate::subagents::read_regular_file_up_to(path, 4 << 20)
+                    .map_err(|error| format!("cannot read {}: {error}", path.display()))
             }
         }
         fn process_exe(&self, _pid: u32) -> Option<PathBuf> {
@@ -1197,7 +1194,10 @@ mod tests {
             ..EmptyHost::default()
         };
         let error = pin_reason(&refusing, &pinned).unwrap_err();
-        assert!(error.contains("cannot be read"), "{error}");
+        assert!(
+            error.contains(&format!("cannot read {}", pinned.display())),
+            "{error}"
+        );
         assert_eq!(
             pin_reason(&host, &pinned),
             Ok(Some("do not move it".to_owned()))

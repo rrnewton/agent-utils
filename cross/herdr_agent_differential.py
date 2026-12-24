@@ -2440,6 +2440,31 @@ def _revive_dry_run(
     )
 
 
+# The drain and restart shapes a restart case has to pin, decided
+# rather than left for that case to discover. Two were plain parity
+# bugs and now match: every drain outcome uses the stable lowercase
+# spelling both queue packages share (`pending`, never Rust's enum
+# debug form `Pending`), and a restart result carries
+# `queued_pending` beside `queued_delivered` in both editions, so
+# the carried work still waiting isn't Python-only knowledge. The
+# other two differ on purpose, and the case should assert each
+# edition's own answer beside the fields they share. A restart's
+# `drain` is the drain that operation ran: Rust's revive wrapper
+# types the carried work first and its restart drain then delivers
+# only what landed in the window, while Python runs one producer,
+# so a clean Python restart names the carried id in
+# `drain.delivered` where Rust's second drain doesn't.
+# `queued_delivered` is the shared carried answer, and inventing a
+# second Python drain to empty the first one's report wouldn't make
+# either result truer. Damage splits the document for a plainer
+# reason: Rust refuses the restart and keeps its journal for a
+# rerun, while Python writes no restart journal, so its result is
+# the only record of the error, the pending work and the recovery.
+# Both exit 75, though, since a caller reading only the exit code
+# shouldn't get a kinder answer from the edition with no journal. A
+# brief on its own belongs on the same case list: both wrappers
+# drain for it, and the Python suite covers it until this harness
+# can stand a published replace journal up in both directions.
 def _revive_interop(harness: Harness, report: Report) -> None:
     """Recover each edition's producer bytes through the other canonical CLI."""
     common = ("--registry", "<ROOT>/registry", *FIXTURE_HERDR)
@@ -2512,8 +2537,12 @@ def _revive_interop(harness: Harness, report: Report) -> None:
                 if queued.returncode != 75 or not queue.exists():
                     continue
                 artifacts = {
-                    "inflight/interrupted.json": b'{"text":"uncertain inflight instruction"}\n',
-                    "failed/uncertain.json": b'{"possibly_submitted":true,"text":"never replay"}\n',
+                    # Both documents name their message, the way every
+                    # queue writer does: an id-less archived file is
+                    # damage the strict carry refuses by name (#3437),
+                    # and its own cases live in the Python suite.
+                    "inflight/interrupted.json": b'{"id":"interrupted","text":"uncertain inflight instruction"}\n',
+                    "failed/uncertain.json": b'{"id":"uncertain","possibly_submitted":true,"text":"never replay"}\n',
                     "quarantine/raw.json.error": b"opaque quarantine evidence\x00\xff\n",
                     ".queue-audit": b"keep all private queue artifacts\n",
                 }
@@ -2661,6 +2690,34 @@ def _revive_interop(harness: Harness, report: Report) -> None:
                     and result.get("queued_pending") == ["pending-work"],
                     "recovery relaunched a candidate, changed its recorded policy, or did not "
                     "keep the prompt queued before death pending with its own id (#1413)",
+                )
+                # The paused drain itself, whole and in both
+                # directions: the ready phase completes through a
+                # bare revive and the published one through a
+                # `revive --all` row, so one exact shape here pins
+                # both callers in both editions. Asserting only
+                # `queued_pending` let an edition skip its drain
+                # producer entirely and still pass. Work carries
+                # in this fixture, though. The paused empty shape,
+                # a brief on its own, a carried v2 document
+                # nobody can load and a queue damaged between the
+                # carry and the drain live in the Python suite,
+                # because this harness can't land damage in that
+                # window or stand a published replace journal up
+                # in both directions, and no restart case stands
+                # here at all yet.
+                report.require(
+                    label + "/paused-queued-drain",
+                    isinstance(result, dict)
+                    and result.get("queued_drain") == {
+                        "delivered": [], "pending": ["pending-work"],
+                        "outcome": "paused",
+                        "detail": "the agent is paused, so nothing drained; "
+                                  "the queue waits, ordered, until it resumes",
+                    }
+                    and "queued_drain_error" not in result
+                    and result.get("queued_delivered") == [],
+                    f"the paused revive didn't report the shared drain shape: {result!r}",
                 )
                 report.require(
                     label + "/exact-stale-pane-cleanup",

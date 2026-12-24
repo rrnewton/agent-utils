@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -7207,6 +7208,424 @@ def _replace_edition(harness: Harness, report: Report) -> None:
     )
 
 
+def _custody_dead_lane(harness: Harness, report: Report, label: str) -> PairCase | None:
+    """One managed lane in each root, its harness really dead.
+
+    The managed-dead shape alone isn't enough here: `_change` to an
+    empty shell leaves the fixture's stand-in process alive, so a
+    dry revive skips the lane before any journal fence runs. The
+    stand-in therefore dies for real, and its exit is the event
+    this waits for, bounded by the shared hang guard.
+    """
+    case = harness.case(label, {"empty_shell": False})
+    if not _start(harness, report, case, label + "/start"):
+        return None
+    process_ids = [_state(root).get("harness_pid")
+                   for root in (case.python_root, case.rust_root)]
+    for process_id in process_ids:
+        if isinstance(process_id, int):
+            try:
+                os.kill(process_id, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    while (time.monotonic() < deadline
+           and any(_fixture_process_alive(process_id) for process_id in process_ids)):
+        time.sleep(0.05)
+    dead = all(isinstance(process_id, int) and not _fixture_process_alive(process_id)
+               for process_id in process_ids)
+    report.require(label + "/harness-dead", dead,
+                   f"the fixture harnesses didn't die: {process_ids!r}")
+    if not dead:
+        return None
+    _change(case, {"empty_shell": True, "sessionless": True})
+    return case
+
+
+def _plant_exited_switch(root: Path, token: str, ids: list[str], session: str) -> bytes:
+    """Plant one `exited` harness-switch journal as the Rust writer
+    leaves it, answering with its exact bytes. The document binds
+    itself to the token that names its file, so the same journal
+    under a former token is a loser and under the record's own
+    token the owed switch."""
+    directory = root / "registry/.restarts"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.chmod(0o700)
+    payload = json.dumps({
+        "schema": "agentctl-restart/v1", "name": "worker", "token": token,
+        "session": session, "phase": "exited",
+        "discarded_queued_input": [], "stopped_background_items": [],
+        "harness_switch": {"from": "codex", "from_session": "codex-session",
+                           "harness": "codex", "profile": "codex-fast",
+                           "session": session},
+        "replace": None, "orphan_custody_unrestored": ids,
+    }).encode("utf-8")
+    path = directory / f"{token}.json"
+    path.write_bytes(payload)
+    path.chmod(0o600)
+    return payload
+
+
+def _plant_switch_journal(root: Path, stem: str,
+                          document: dict[str, object]) -> bytes:
+    directory = root / "registry/.restarts"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.chmod(0o700)
+    payload = json.dumps(document).encode("utf-8")
+    path = directory / f"{stem}.json"
+    path.write_bytes(payload)
+    path.chmod(0o600)
+    return payload
+
+
+def _handoff_pair_document(phase: str, **changes: object) -> dict[str, object]:
+    """One switch-and-replace journal starting from
+    `former-generation`, as the Rust writer leaves it. The handoff
+    copy is this document whole with its phase changed, so a pair
+    plants it twice and moves only what later writes may move."""
+    document: dict[str, object] = {
+        "schema": "agentctl-restart/v1", "name": "worker",
+        "token": "former-generation", "session": "switch-session",
+        "phase": phase,
+        "operation_id": "0123456789abcdef0123456789abcdef",
+        "attempt_id": "a" * 32,
+        "discarded_queued_input": [], "stopped_background_items": [],
+        "harness_switch": {"from": "codex", "from_session": "codex-session",
+                           "harness": "codex", "profile": "codex-fast",
+                           "session": "switch-session"},
+        "replace": {"new_name": "worker-next", "profile": None, "cwd": None,
+                    "model": None, "purpose": "the span", "managed_by": None,
+                    "takes_reports": False},
+        "orphan_custody_unrestored": ["handoff-prompt-1"],
+    }
+    document.update(changes)
+    return document
+
+
+def _custody_resume_pair(harness: Harness, report: Report) -> None:
+    """Resume beside a handoff pair, judged per edition (#3437).
+
+    Resume is a second place a marker-matched copy doesn't fence its
+    own operation, beside the switch or replace claim and its plans,
+    and Python learned the pair after Rust did: the proof needs two
+    documents in hand, never a token lineage. The scenes below
+    therefore assert each edition's own outcome and files plainly:
+    a proved pair resumes in both, a clone with different terms and
+    custody beside the original refuse in both, and an exact second
+    handoff splits them, because Rust's cleanup finishes that clone
+    prompts-first while Python deletes nothing and keeps its limit
+    strict. Pairing the outputs instead would have to normalise
+    their tokens before it could say anything, and it would hide
+    that last difference rather than pin it.
+    """
+    def lane(label: str) -> PairCase | None:
+        case = harness.case(label)
+        if not _start(harness, report, case, label + "/start"):
+            return None
+        _pair(harness, report, case, label + "/pause",
+              ("pause", "worker", *_COMMON))
+        for root in (case.python_root, case.rust_root):
+            # The published candidate a kill left mid-handoff: the
+            # marker names the journal's session, so the copy really
+            # is marker-matched, and the lineage holds its starting
+            # token.
+            path = root / "registry/agents/worker/agent.json"
+            document = _record_document(path)
+            document["former_tokens"] = ["former-generation"]
+            document["harness_switch"] = {
+                "from": document.get("harness", "codex"),
+                "from_session": "codex-session",
+                "session": "switch-session", "profile": "codex-fast",
+                "sever_bindings": False,
+            }
+            path.write_text(json.dumps(document), encoding="utf-8")
+        return case
+
+    def plant(case: PairCase, original: dict[str, object],
+              copy: dict[str, object]) -> None:
+        for root in (case.python_root, case.rust_root):
+            token = _record_document(
+                root / "registry/agents/worker/agent.json")["token"]
+            if not isinstance(token, str):
+                raise TypeError("fixture record token must be a string")
+            _plant_switch_journal(root, "former-generation", original)
+            _plant_switch_journal(root, token, copy)
+
+    def standing(case: PairCase) -> list[tuple[bytes, dict[str, bytes]]]:
+        return [((root / "registry/agents/worker/agent.json").read_bytes(),
+                 _artifact_bytes(root / "registry/.restarts"))
+                for root in (case.python_root, case.rust_root)]
+
+    case = lane("custody-fence/resume-pair")
+    if case is not None:
+        copy = _handoff_pair_document(
+            "handoff", attempt_id="b" * 32, orphan_custody_unrestored=[])
+        replace = copy["replace"]
+        if isinstance(replace, dict):
+            replace["brief_owed"] = True
+        plant(case, _handoff_pair_document("exited"), copy)
+        journals = [state[1] for state in standing(case)]
+        outcomes = harness.invoke(case, ("resume", "worker", *_COMMON))
+        for edition, root, outcome, before in zip(
+                ("python", "rust"), (case.python_root, case.rust_root),
+                outcomes, journals, strict=True):
+            document = _parsed(outcome)
+            record = _record_document(root / "registry/agents/worker/agent.json")
+            report.require(
+                f"custody-fence/resume-pair/{edition}-resumes",
+                outcome.returncode == 0 and isinstance(document, dict)
+                and document.get("name") == "worker"
+                and document.get("paused") is False
+                and not record.get("paused")
+                and isinstance(record.get("harness_switch"), dict)
+                and _artifact_bytes(root / "registry/.restarts") == before,
+                f"the {edition} edition fenced a proved handoff pair, or "
+                f"moved it: {outcome!r} {record!r}")
+        # Only the operator's explicit resume earns the exception.
+        # Pausing the lane again meets the same pair as a pin, in
+        # both editions, and moves nothing.
+        paused_before = standing(case)
+        outcomes = harness.invoke(case, ("pause", "worker", *_COMMON))
+        for edition, outcome in zip(("python", "rust"), outcomes, strict=True):
+            report.require(
+                f"custody-fence/resume-pair/{edition}-pause-fences",
+                outcome.returncode == 1
+                and "pending restart journal" in outcome.stderr,
+                f"the {edition} edition paused beside a handoff pair: "
+                f"{outcome!r}")
+        report.require(
+            "custody-fence/resume-pair/pause-immutable",
+            standing(case) == paused_before,
+            "a refused pause moved the record or the pair")
+
+    case = lane("custody-fence/resume-clone")
+    if case is None:
+        return
+
+    def refuses(label: str) -> None:
+        assert case is not None
+        before = standing(case)
+        outcomes = harness.invoke(case, ("resume", "worker", *_COMMON))
+        for edition, root, outcome in zip(
+                ("python", "rust"), (case.python_root, case.rust_root),
+                outcomes, strict=True):
+            record = _record_document(root / "registry/agents/worker/agent.json")
+            report.require(
+                f"{label}/{edition}-fences",
+                outcome.returncode == 1
+                and "pending restart journal" in outcome.stderr
+                and record.get("paused") is True,
+                f"the {edition} edition resumed beside an unproved copy: "
+                f"{outcome!r} {record!r}")
+        report.require(label + "/immutable", standing(case) == before,
+                       "a refused resume moved the record or a journal")
+
+    # One broken check at a time, in the same roots. A same-session
+    # original with different replace terms isn't the document the
+    # copy was copied from, however well the session matches.
+    clone = _handoff_pair_document("exited")
+    replace = clone["replace"]
+    if isinstance(replace, dict):
+        replace["purpose"] = "another span entirely"
+    plant(case, clone, _handoff_pair_document("handoff"))
+    refuses("custody-fence/resume-clone/different-terms")
+    # Custody beside the original is older than the copy by
+    # production's own order, so the pair isn't one anyone may write
+    # beside until the Rust rerun that owns it settles the set.
+    plant(case, _handoff_pair_document("exited"),
+          _handoff_pair_document("handoff"))
+    for root in (case.python_root, case.rust_root):
+        custody = root / "registry/.restarts/custody"
+        custody.mkdir(mode=0o700)
+        custody.chmod(0o700)
+        path = custody / "former-generation.json"
+        path.write_text("{}", encoding="utf-8")
+        path.chmod(0o600)
+    refuses("custody-fence/resume-clone/custody-beside")
+    # The exact pair, plus an exact second file at `handoff`, is
+    # where the editions split and neither answer is phase alone.
+    # Rust resumes, since the clone proves itself whole against the
+    # first handoff and cleanup finishes it prompts-first; Python
+    # deletes nothing, so its allowance stays exactly one handoff
+    # and the clone fences there until a Rust rerun finishes it.
+    for root in (case.python_root, case.rust_root):
+        (root / "registry/.restarts/custody/former-generation.json").unlink()
+        _plant_switch_journal(root, "clone-generation",
+                              _handoff_pair_document("handoff"))
+    journals = [state[1] for state in standing(case)]
+    python_before = standing(case)[0]
+    python, rust = harness.invoke(case, ("resume", "worker", *_COMMON))
+    report.require(
+        "custody-fence/resume-clone/second-handoff/python-fences",
+        python.returncode == 1
+        and "pending restart journal" in python.stderr
+        and _record_document(case.python_root
+                             / "registry/agents/worker/agent.json")
+        .get("paused") is True
+        and standing(case)[0] == python_before,
+        f"the Python edition resumed beside a second handoff: {python!r}")
+    document = _parsed(rust)
+    record = _record_document(case.rust_root / "registry/agents/worker/agent.json")
+    report.require(
+        "custody-fence/resume-clone/second-handoff/rust-resumes",
+        rust.returncode == 0 and isinstance(document, dict)
+        and document.get("name") == "worker"
+        and document.get("paused") is False
+        and not record.get("paused")
+        and _artifact_bytes(case.rust_root / "registry/.restarts") == journals[1],
+        f"the Rust edition fenced an exact second handoff its cleanup "
+        f"finishes, or moved it: {rust!r} {record!r}")
+
+
+def _custody_fence_edition(harness: Harness, report: Report) -> None:
+    """Loser retirement (#3437) is an intended edition difference.
+
+    The Python edition has no token lineage, carry or strict id
+    reader, so it retires nothing and names no custody ids; a Rust
+    owner route is the remedy, and its refusals say so. Rust fences
+    every owed journal all the same, ids named, and retires only a
+    strictly proved superseded copy. Dry revive pins both halves
+    without a launch: the loser plans a retirement in Rust and
+    blocks in Python, an owed `exited` switch blocks both, and
+    neither root's files change. Pinning the divergence per edition
+    beats normalising it away, since the difference is the contract.
+    Resume beside a handoff pair rides the same group and isn't a
+    divergence at all, which `_custody_resume_pair` states.
+    """
+    _custody_resume_pair(harness, report)
+    # Python names the exact switch rerun it can't run itself, token
+    # included, and only then the conditional retirement: a generic
+    # "rerun that restart, switch, or replace" would throw away the
+    # profile and token the journal already proved.
+    rust_remedy = (
+        "rerun `agentctl restart worker --switch-profile codex-fast "
+        "--expected-token sha256:")
+
+    def plan(outcome: Outcome) -> dict[str, object]:
+        document = _parsed(outcome)
+        return document if isinstance(document, dict) else {}
+
+    def immutable(case: PairCase, label: str,
+                  before: list[dict[str, bytes]]) -> None:
+        roots = (case.python_root, case.rust_root)
+        report.require(
+            label + "/immutable",
+            [_artifact_bytes(root / "registry") for root in roots] == before
+            and all(not (root / "registry/.restarts/custody").exists()
+                    and not (root / "registry/.revives").exists() for root in roots),
+            "a dry revive moved, adopted or journalled something")
+
+    case = _custody_dead_lane(harness, report, "custody-fence/loser")
+    if case is not None:
+        # A loser by the fence call's terms in both roots, byte for
+        # byte: the filename token stands in the record's lineage
+        # but outside its current generation, the document binds
+        # itself to that token, no marker names its session, and no
+        # queue custody stands beside it.
+        planted = b""
+        for root in (case.python_root, case.rust_root):
+            path = root / "registry/agents/worker/agent.json"
+            document = _record_document(path)
+            document["former_tokens"] = ["former-generation"]
+            path.write_text(json.dumps(document), encoding="utf-8")
+            planted = _plant_exited_switch(
+                root, "former-generation", ["former-switch-prompt-1"],
+                "former-session")
+        before = [_artifact_bytes(root / "registry")
+                  for root in (case.python_root, case.rust_root)]
+        python, rust = harness.invoke(
+            case, ("revive", "worker", "--dry-run", *_COMMON))
+        report.require(
+            "custody-fence/loser/python-blocks",
+            python.returncode == 0 and plan(python).get("action") == "blocked"
+            and rust_remedy in str(plan(python).get("reason"))
+            and "if it's a superseded switch or replace copy no operation "
+                "can finish, a Rust revive, restart, or switch rerun of "
+                "'worker' retires it into `.restarts/custody/retired/` and "
+                "reports it; this edition won't retire it"
+                in str(plan(python).get("reason"))
+            and "former-switch-prompt-1" not in python.stdout
+            and "orphan_custody_unrestored" not in plan(python)
+            and "retired_switch_journals" not in plan(python),
+            f"the Python edition judged or retired a former copy: {python!r}")
+        # The retired row's paths stand masked, because reports and
+        # receipts persist them: each filename becomes the first 12
+        # hex digits of its stem's SHA-256, and the quarantine stem
+        # is the journal's token beside its bytes' whole digest.
+        def masked(stem: str) -> str:
+            return "sha256:" + hashlib.sha256(stem.encode()).hexdigest()[:12]
+
+        journal = f"<ROOT>/registry/.restarts/{masked('former-generation')}.json"
+        quarantine = (
+            "<ROOT>/registry/.restarts/custody/retired/"
+            + masked("former-generation." + hashlib.sha256(planted).hexdigest())
+            + ".json")
+        warnings = plan(rust).get("warnings")
+        report.require(
+            "custody-fence/loser/rust-plans-retirement",
+            rust.returncode == 0 and plan(rust).get("action") == "revive"
+            and plan(rust).get("orphan_custody_unrestored")
+            == ["former-switch-prompt-1"]
+            and plan(rust).get("retired_switch_journals") == [{
+                "dry_run": True, "journal": journal,
+                "journal_sha256": hashlib.sha256(planted).hexdigest(),
+                "operation": "interrupted harness switch", "phase": "exited",
+                "quarantine": quarantine,
+                "unrestored": ["former-switch-prompt-1"],
+            }]
+            and isinstance(warnings, list)
+            and any(isinstance(warning, str)
+                    and "a real run would retire interrupted harness switch "
+                        "in its exited phase" in warning
+                    for warning in warnings)
+            and "former-generation" not in rust.stdout,
+            f"the Rust edition didn't plan the retirement whole: {rust!r}")
+        immutable(case, "custody-fence/loser", before)
+
+    case = _custody_dead_lane(harness, report, "custody-fence/owed")
+    if case is None:
+        return
+    # The same journal under each record's own token, which is what
+    # makes it owed: the switch still owes its launch, slot rebind,
+    # handoff notice and cleanup, so no bare route walks past it in
+    # either edition. Only the ids and the remedy differ.
+    for root in (case.python_root, case.rust_root):
+        token = _record_document(root / "registry/agents/worker/agent.json")["token"]
+        if not isinstance(token, str):
+            raise TypeError("fixture record token must be a string")
+        _plant_exited_switch(root, token, ["owed-switch-prompt-1"], "owed-session")
+    before = [_artifact_bytes(root / "registry")
+              for root in (case.python_root, case.rust_root)]
+    python, rust = harness.invoke(case, ("revive", "worker", "--dry-run", *_COMMON))
+    report.require(
+        "custody-fence/owed/both-block",
+        python.returncode == rust.returncode == 0
+        and plan(python).get("action") == plan(rust).get("action") == "blocked",
+        f"an owed switch didn't block both editions: {python!r} {rust!r}")
+    report.require(
+        "custody-fence/owed/rust-names-ids",
+        plan(rust).get("orphan_custody_unrestored") == ["owed-switch-prompt-1"]
+        and "interrupted harness switch in its exited phase"
+        in str(plan(rust).get("reason"))
+        and "rerun that restart, switch, or replace with the same flags "
+            "to finish it first" in str(plan(rust).get("reason"))
+        and "retired_switch_journals" not in plan(rust),
+        f"the Rust block lost the ids or the rerun: {rust!r}")
+    report.require(
+        "custody-fence/owed/python-names-rust",
+        rust_remedy in str(plan(python).get("reason"))
+        and "if it's a superseded switch or replace copy no operation "
+            "can finish, a Rust revive, restart, or switch rerun of "
+            "'worker' retires it into `.restarts/custody/retired/` and "
+            "reports it; this edition won't retire it"
+            in str(plan(python).get("reason"))
+        and "owed-switch-prompt-1" not in python.stdout
+        and "orphan_custody_unrestored" not in plan(python)
+        and "retired_switch_journals" not in plan(python),
+        f"the Python block named ids or lost the Rust remedy: {python!r}")
+    immutable(case, "custody-fence/owed", before)
+
+
 def _raw_slash_edition(harness: Harness, report: Report) -> None:
     """Slash-shaped `send` text and `--raw-slash` (#2838).
 
@@ -7691,8 +8110,8 @@ def _direct_reports(harness: Harness, report: Report) -> None:
     document = _json(rust)
     pinned_warning = (
         'direct reports: "lane-b" is departing, so it wasn\'t '
-        "rewritten; a stop route pinned its exact record bytes, and "
-        "the lane can move once the departure settles")
+        "rewritten; a stop route owns its record, and the lane can "
+        "move once the departure settles")
     report.require(
         "direct-reports/repair-audit-pinned/report",
         rust.returncode == 0 and isinstance(document, dict)
@@ -7969,7 +8388,7 @@ def _groups() -> list[tuple[str, object]]:
         ("model-override", _model_override_edition),
         ("raw-slash", _raw_slash_edition), ("direct-reports", _direct_reports), ("org", _org),
         ("restore", _restore_team), ("mcp", _mcp_stdio),
-        ("replace", _replace_edition),
+        ("replace", _replace_edition), ("custody-fence", _custody_fence_edition),
     ]
 
 

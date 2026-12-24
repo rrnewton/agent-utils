@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -68,10 +69,23 @@ pub trait Host {
     fn binary_version(&self, _binary: &Path) -> Option<String> {
         None
     }
-    /// The SHA-256 of a file, in lowercase hexadecimal.
+    /// The SHA-256 of a regular file, in lowercase hexadecimal;
+    /// `None` for anything else, a pipe included, never a hang.
     fn file_sha256(&self, path: &Path) -> Option<String>;
-    /// Read a small file.
+    /// Read a small file, degrading damage to absence for the
+    /// callers that always meant that.
     fn read_file(&self, path: &Path) -> Option<Vec<u8>>;
+    /// Read a small file on the regular-file reader's terms
+    /// (#3437 review): true absence is `Ok(None)` alone, while a
+    /// pipe, a dangling link or an unreadable file refuses by
+    /// name instead of hanging or reading as absent. The default
+    /// reads the real filesystem with `read_file`'s 4 MiB stop,
+    /// since every host's registries stand there; a host with
+    /// synthetic files at these paths would override it.
+    fn read_file_checked(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        crate::subagents::read_regular_file_up_to(path, 4 << 20)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))
+    }
     /// The executable a process runs, as `/proc/PID/exe` names it.
     fn process_exe(&self, pid: u32) -> Option<PathBuf>;
     /// The direct children of a process: `Some` when they could be
@@ -352,7 +366,18 @@ impl Host for SystemHost {
     }
 
     fn file_sha256(&self, path: &Path) -> Option<String> {
-        let mut file = fs::File::open(path).ok()?;
+        // The checked reader's open, kept streaming because a binary
+        // needn't stand in memory whole (#3437 review). A snapshot
+        // proof stats a file before it hashes it, and the plain open
+        // here would still wait on a pipe swapped in between.
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
         let mut hasher = Sha256::new();
         let mut buffer = vec![0_u8; 1 << 16];
         loop {
@@ -366,10 +391,10 @@ impl Host for SystemHost {
     }
 
     fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
-        let file = fs::File::open(path).ok()?;
-        let mut bytes = Vec::new();
-        file.take(4 << 20).read_to_end(&mut bytes).ok()?;
-        Some(bytes)
+        // The checked reader under the degrading shape, so a pipe
+        // at a health, teams, notify or cgroup file can't hang
+        // this host either; those callers still see no file.
+        self.read_file_checked(path).ok().flatten()
     }
 
     fn process_exe(&self, pid: u32) -> Option<PathBuf> {
@@ -685,5 +710,36 @@ mod tests {
         );
         assert_eq!(parse_version_commit("agentctl 0.1.0\n"), None);
         assert_eq!(parse_version_commit("commit abc\n"), None);
+    }
+
+    #[test]
+    fn hashing_a_pipe_answers_none_instead_of_waiting() {
+        // #3437 review: a snapshot proof stats a file before it
+        // hashes it, so the hash itself has to judge the file it
+        // opened or a pipe swapped in between hangs the proof.
+        let root = fake_proc("sha-pipe");
+        let path = root.join("agentctl");
+        fs::write(&path, "binary\n").unwrap();
+        let host = SystemHost {
+            systemctl: PathBuf::from("/bin/false"),
+            systemd_run: PathBuf::from("/bin/false"),
+        };
+        assert_eq!(
+            host.file_sha256(&path),
+            Some(hex(&Sha256::digest(b"binary\n")))
+        );
+        fs::remove_file(&path).unwrap();
+        crate::restore::pipe_at(&path);
+        let hashed = path.clone();
+        let found =
+            crate::restore::without_hanging("file hash", std::slice::from_ref(&path), move || {
+                SystemHost {
+                    systemctl: PathBuf::from("/bin/false"),
+                    systemd_run: PathBuf::from("/bin/false"),
+                }
+                .file_sha256(&hashed)
+            });
+        assert_eq!(found, None);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -281,7 +281,12 @@ fn the_module_names_only_reviewed_read_only_apis() {
             "crate::chat_trace::et_stamp",
             "crate::cli::tokens_shown",
             "crate::headless::ADAPTER",
+            // Reviewed for #3437: the bounded nonblocking
+            // regular-file reader the document scan reads through.
+            // It opens read-only, judges the descriptor, and
+            // writes, locks and spawns nothing.
             "crate::subagents::display_token_shapes",
+            "crate::subagents::read_regular_file_up_to",
             "crate::subagents::token_marker",
         ])
     );
@@ -306,7 +311,6 @@ fn the_module_names_only_reviewed_read_only_apis() {
         paths_after(source, "std::fs::"),
         expect(&[
             "std::fs::canonicalize",
-            "std::fs::read",
             "std::fs::read_dir",
             "std::fs::symlink_metadata"
         ])
@@ -1305,4 +1309,34 @@ fn stranded_nested_and_extension_tokens_mask_in_stored_errors() {
         last_error.contains("NotALoaderToken! is prose"),
         "{last_error}"
     );
+}
+
+#[test]
+fn a_piped_document_is_reported_instead_of_hanging_the_listing() {
+    // #3437 review: the stat kept a link from counting, and a
+    // plain read after it hung when the file became a FIFO
+    // between the two steps. The swap itself needs a hook inside
+    // the function, so this pins every shape the two steps can
+    // answer for, cap included.
+    let fixture = Fixture::new("piped-document");
+    let path = fixture.root.join("request.json");
+    crate::restore::pipe_at(&path);
+    let piped = path.clone();
+    let error = crate::restore::without_hanging(
+        "stranded document read",
+        std::slice::from_ref(&path),
+        move || read_document(&piped).unwrap_err(),
+    );
+    assert!(error.contains("not a regular file"), "{error}");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(fixture.root.join("aside.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(fixture.root.join("aside.json"), &path).unwrap();
+    assert!(read_document(&path).is_err(), "a link counted");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, vec![b' '; (MAX_DOCUMENT_BYTES + 1) as usize]).unwrap();
+    let error = read_document(&path).unwrap_err();
+    assert!(error.contains("larger than"), "{error}");
+    std::fs::write(&path, r#"{"phase": "pending"}"#).unwrap();
+    assert_eq!(read_document(&path).unwrap(), json!({"phase": "pending"}));
+    assert!(read_document(&fixture.root.join("absent.json")).is_err());
 }

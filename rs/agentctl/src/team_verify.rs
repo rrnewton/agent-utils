@@ -285,9 +285,14 @@ impl Pins {
 }
 
 fn pin_reason(path: &Path) -> std::result::Result<Option<String>, String> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    // Refuse, on the terms an empty or unreadable pin already had
+    // (#3437 review): a pipe can't hang the verify behind a kick,
+    // and a dangling link isn't an absent pin, since calling it
+    // absent would unhold a unit somebody pinned. Only true
+    // absence answers `None`.
+    let bytes = match crate::subagents::read_regular_file(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return crate::services::prune::absent_pin(path),
         Err(error) => return Err(format!("cannot read pin {}: {error}", path.display())),
     };
     let reason = String::from_utf8_lossy(&bytes).trim().to_owned();
@@ -989,21 +994,13 @@ pub(crate) fn collect_team_probe_snapshot<A: ManagedApi + ?Sized>(
     // This boot's restore report, through restore's own candidate order
     // (current restore/reports/ first, earlier locations after); a
     // shared-directory report counts only when proved to be this
-    // registry's (#2218).
-    let shared_dir = crate::restore::default_report_dir();
-    let boot_report = crate::restore::candidate_report_paths(registry, config, &boot_id)
-        .into_iter()
-        .find_map(|path| {
-            let report = crate::restore::read_report(&path)?;
-            crate::restore::report_counts_for_registry(
-                registry,
-                config,
-                &path,
-                &report,
-                shared_dir.as_deref(),
-            )
-            .then_some(report)
-        });
+    // registry's (#2218), on the strict readers' whole terms (#3437
+    // review): a shared explicit directory proves nothing either, and
+    // a report naming another boot counts for nobody wherever it
+    // stands, so verify never judges live lanes against another
+    // boot's or another team's outcome.
+    let boot_report =
+        crate::restore::read_boot_report(registry, config, &boot_id).map(|(_, report)| report);
     let manager = ManagedAgents::new(client, registry)?;
     let mut desired = desired_set(registry, config)?;
     // Team surfaces enumerate agents in the owner ordering (#2950
@@ -1043,17 +1040,31 @@ pub(crate) fn collect_team_probe_snapshot<A: ManagedApi + ?Sized>(
         .collect();
     // The tab-gardening verdict of this same pass (#2878): the census
     // runs under the effective watch configuration, as `tabs check`
-    // runs it standalone.
-    let check_config = RestoreConfig::load_for_watch(registry).unwrap_or_else(|_| config.clone());
+    // runs it standalone. An absent `watch.json` defaults inside the
+    // loader, but a file that stands there unreadable, damaged or in
+    // conflict takes the standalone check's own config-error report
+    // (#3437 review). Falling back to the restore config judged live
+    // tabs under defaults an operator may have turned off, and in a
+    // manifest that verdict rode beside facts a recovery acts on.
+    // The rest of the probe still stands, since a failed check was
+    // never a registry nobody could read.
     let health_path = watch_health_path(options.state_dir.as_deref());
-    let mut tabs_check = crate::tab_gardening::tabs_check(
-        client,
-        registry,
-        &check_config,
-        host,
-        options.tab_socket.as_deref(),
-        health_path.as_deref(),
-    );
+    let mut tabs_check = match RestoreConfig::load_for_watch(registry) {
+        Ok(check_config) => crate::tab_gardening::tabs_check(
+            client,
+            registry,
+            &check_config,
+            host,
+            options.tab_socket.as_deref(),
+            health_path.as_deref(),
+        ),
+        Err(error) => crate::tab_gardening::tabs_check_config_error(
+            registry,
+            host,
+            health_path.as_deref(),
+            error.to_string(),
+        ),
+    };
     crate::cli::note_unchecked_journals_in_tabs_check(&mut tabs_check, registry);
     Ok(TeamProbeSnapshot {
         epoch,
@@ -1507,6 +1518,48 @@ mod tests {
         let error = pin_for(&registry, "bridge.service").unwrap_err();
         assert!(error.contains("cannot read pin"), "{error}");
         let _ = fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn a_dangling_pin_elsewhere_cant_erase_a_valid_registry_pin() {
+        // #3437 review, final round. Detect used to read every pin
+        // at once and default the error, so a dangling global pin it
+        // doesn't use erased a valid registry pin into a forced
+        // restore. The per-unit reader never opens the global file,
+        // while a dangling collection above its own leaf fails closed
+        // rather than reading as no pin.
+        let registry = temp_registry("dangling-pins");
+        let state = temp_registry("dangling-pin-state");
+        fs::create_dir_all(registry.join("turnover-pins")).unwrap();
+        fs::write(
+            registry.join("turnover-pins/bridge.service.pin"),
+            "held for the window\n",
+        )
+        .unwrap();
+        fs::create_dir_all(state.join("services")).unwrap();
+        std::os::unix::fs::symlink(state.join("moved"), state.join("services/global.pin")).unwrap();
+        assert!(
+            read_pins(&registry, &["bridge.service".to_owned()], Some(&state)).is_err(),
+            "the fixture's global pin isn't dangling"
+        );
+        assert_eq!(
+            pin_for(&registry, "bridge.service")
+                .unwrap()
+                .unwrap()
+                .reason,
+            "held for the window"
+        );
+
+        fs::remove_dir_all(registry.join("turnover-pins")).unwrap();
+        std::os::unix::fs::symlink(registry.join("moved"), registry.join("turnover-pins")).unwrap();
+        let error = pin_for(&registry, "bridge.service").unwrap_err();
+        assert!(error.contains("does not resolve to a directory"), "{error}");
+        assert!(
+            read_pins(&registry, &["bridge.service".to_owned()], Some(&state)).is_err(),
+            "verify read a dangling collection as no pin"
+        );
+        let _ = fs::remove_dir_all(&registry);
+        let _ = fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -2095,5 +2148,451 @@ mod tests {
         let outcome = host.run(&["cat".to_owned()], None, Duration::from_secs(10));
         assert_eq!(outcome.status, Some(0));
         assert_eq!(outcome.stdout, "");
+    }
+
+    #[test]
+    fn a_piped_boot_report_and_alarm_dont_hang_verify() {
+        // #3437 review: a waiting `team act` reaches both files
+        // through its kick, and unreadable keeps meaning no
+        // report and no alarm rather than a hang. The turnover
+        // pin beside them refuses instead, as an empty pin always
+        // did, so the verify names it in a failing row.
+        let registry = temp_registry("piped-report-alarm");
+        let state = registry.join("state");
+        let reports = registry.join("reports");
+        let found = config(
+            &registry,
+            &json!({"schema": "agentctl-restore/v1",
+                    "report_dir": reports})
+            .to_string(),
+        );
+        let report_pipe = reports.join("boot-a.json");
+        crate::restore::pipe_at(&report_pipe);
+        let driver = team_driver_dir(&registry, Some(&state)).unwrap();
+        let alarm_pipe = driver.join("alarm.json");
+        crate::restore::pipe_at(&alarm_pipe);
+        let pin_pipe = registry.join("turnover.pin");
+        crate::restore::pipe_at(&pin_pipe);
+        let options = VerifyOptions {
+            state_dir: Some(state),
+            ack_timeout_seconds: 1800,
+            dismiss_allowlisted: false,
+            tab_socket: None,
+        };
+        // One budget per operation that could hang (#3437 review):
+        // the probe meets the report and pin pipes, and only the
+        // report built from it meets the alarm.
+        let client =
+            crate::client::HerdrClient::with_executable("direct", &PathBuf::from("/bin/false"))
+                .unwrap();
+        let host = CountingHost {
+            runs: std::cell::Cell::new(0),
+        };
+        let probe_registry = registry.clone();
+        let probe_found = found.clone();
+        let probe_options = options.clone();
+        let probe_client = client.clone();
+        let snapshot = crate::restore::without_hanging(
+            "team verify probe",
+            &[report_pipe, pin_pipe],
+            move || {
+                collect_team_probe_snapshot(
+                    &probe_client,
+                    &probe_registry,
+                    &host,
+                    &probe_found,
+                    &probe_options,
+                )
+                .unwrap()
+            },
+        );
+        let boot_report = snapshot.boot_report.clone();
+        let read_registry = registry.clone();
+        let report = crate::restore::without_hanging(
+            "team verify report",
+            std::slice::from_ref(&alarm_pipe),
+            move || {
+                verify_team_from_snapshot(&client, &read_registry, &found, &options, &snapshot)
+                    .unwrap()
+            },
+        );
+        assert_eq!(boot_report, None);
+        assert!(report["alarm"].is_null(), "{report}");
+        assert!(
+            report["checks"].as_array().unwrap().iter().any(|row| {
+                row["name"] == "units-bridges"
+                    && row["status"] == "fail"
+                    && row["evidence"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("cannot read pin"))
+            }),
+            "a piped pin didn't refuse by name: {report}"
+        );
+        // A dangling pin isn't an absent one, in either reader.
+        fs::remove_file(registry.join("turnover.pin")).unwrap();
+        std::os::unix::fs::symlink(registry.join("gone"), registry.join("turnover.pin")).unwrap();
+        assert!(pin_for(&registry, "bridge.service").is_err());
+        assert!(read_pins(&registry, &[], Some(&registry.join("state"))).is_err());
+        let _ = fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn a_piped_or_damaged_watch_config_refuses_tabs_in_verify_and_manifest() {
+        // #3437 review: the probe fell back to the restore config
+        // when the effective watch configuration wouldn't load, so
+        // verify and the manifest judged live tabs under defaults
+        // while standalone `tabs check` named the file. Absence
+        // still defaults in the loader; a file that stands there
+        // unreadable or damaged refuses the tab judgement by name,
+        // with the rest of the probe standing.
+        let registry = temp_registry("watch-config");
+        let found = config(&registry, r#"{"schema": "agentctl-restore/v1"}"#);
+        let options = VerifyOptions {
+            state_dir: Some(registry.join("state")),
+            ack_timeout_seconds: 1800,
+            dismiss_allowlisted: false,
+            tab_socket: None,
+        };
+        let client =
+            crate::client::HerdrClient::with_executable("direct", &PathBuf::from("/bin/false"))
+                .unwrap();
+        let tab_row = |report: &Value| {
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "tab-hygiene")
+                .expect("tab-hygiene row")
+                .clone()
+        };
+        let host = CountingHost {
+            runs: std::cell::Cell::new(0),
+        };
+        let report = verify_team(&client, &registry, &host, &found, &options).unwrap();
+        assert!(
+            !tab_row(&report)["evidence"]
+                .as_str()
+                .unwrap()
+                .contains("watch.json"),
+            "an absent watch.json stopped defaulting: {report}"
+        );
+
+        let watch = registry.join("watch.json");
+        crate::restore::pipe_at(&watch);
+        let verify_registry = registry.clone();
+        let verify_found = found.clone();
+        let verify_options = options.clone();
+        let verify_client = client.clone();
+        let verify_host = CountingHost {
+            runs: std::cell::Cell::new(0),
+        };
+        let report = crate::restore::without_hanging(
+            "team verify watch pipe",
+            std::slice::from_ref(&watch),
+            move || {
+                verify_team(
+                    &verify_client,
+                    &verify_registry,
+                    &verify_host,
+                    &verify_found,
+                    &verify_options,
+                )
+                .unwrap()
+            },
+        );
+        assert_eq!(report["ok"], false, "{report}");
+        let row = tab_row(&report);
+        assert_eq!(row["status"], "fail", "{report}");
+        assert!(
+            row["evidence"].as_str().unwrap().contains(&format!(
+                "the watch configuration cannot be read: cannot read {}: not a regular file",
+                watch.display()
+            )),
+            "{report}"
+        );
+        assert!(
+            row["fix"]
+                .as_str()
+                .unwrap()
+                .contains("fix watch.json or restore.json"),
+            "{report}"
+        );
+
+        // The manifest shares the probe, so its bounded verify
+        // carries the same refusal rather than a tab verdict.
+        let manifest_registry = registry.clone();
+        let manifest_found = found.clone();
+        let manifest_options = options.clone();
+        let manifest_client = client.clone();
+        let manifest_host = CountingHost {
+            runs: std::cell::Cell::new(0),
+        };
+        let manifest = crate::restore::without_hanging(
+            "team manifest watch pipe",
+            std::slice::from_ref(&watch),
+            move || {
+                crate::team_manifest::manifest_team(
+                    &manifest_client,
+                    &manifest_registry,
+                    &manifest_host,
+                    &manifest_found,
+                    &manifest_options,
+                )
+                .unwrap()
+            },
+        );
+        assert_eq!(manifest["ok"], false, "{manifest}");
+        let row = tab_row(&manifest["verify"]);
+        assert_eq!(row["status"], "fail", "{manifest}");
+        // The manifest carries the refusal as a class (#3437
+        // review), never the loader's own line: that line can quote
+        // the configuration file, as the shapes below plant.
+        assert_eq!(
+            row["evidence"], "the watch configuration cannot be read; no live tabs judged",
+            "{manifest}"
+        );
+        assert_eq!(
+            row["fix"],
+            "fix watch.json or restore.json in the registry, then rerun agentctl tabs check",
+            "{manifest}"
+        );
+
+        // Damaged JSON takes the same report, and the snapshot
+        // itself proves no census ran under defaults.
+        fs::remove_file(&watch).unwrap();
+        fs::write(&watch, "{not json").unwrap();
+        let host = CountingHost {
+            runs: std::cell::Cell::new(0),
+        };
+        let snapshot =
+            collect_team_probe_snapshot(&client, &registry, &host, &found, &options).unwrap();
+        assert!(
+            snapshot.tabs_check.document["unproven"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "config-unreadable"),
+            "{}",
+            snapshot.tabs_check.document
+        );
+        assert!(snapshot.tabs_check.document["own_workspace"].is_null());
+        let report =
+            verify_team_from_snapshot(&client, &registry, &found, &options, &snapshot).unwrap();
+        let row = tab_row(&report);
+        assert_eq!(row["status"], "fail", "{report}");
+        assert!(
+            row["evidence"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("invalid {}", watch.display())),
+            "{report}"
+        );
+
+        // #3437 review: the loader quotes the file in several of
+        // these errors, so standalone verify names the file and the
+        // reason while the whole manifest carries none of it. The
+        // restore shapes change that file after `found` loaded it,
+        // as a long-lived caller or an edit during the probe
+        // presents them; the loader parses `restore.json` first,
+        // so they reach the tab row the same way. A duplicate and a
+        // conflict quote no value — the loader names the field or
+        // the key — but their markers stand in the files all the
+        // same, and the manifest mustn't find another way to them.
+        // One probe per shape: the manifest returns the raw verify
+        // it projected from.
+        let restore = registry.join("restore.json");
+        let clean_restore = r#"{"schema": "agentctl-restore/v1"}"#;
+        let shapes = [
+            (
+                "an unknown watch key",
+                None,
+                Some(
+                    r#"{"schema": "agentctl-watch/v1", "WATCH-KEY-MARKER; also hygiene-daemon-dead": true}"#
+                        .to_owned(),
+                ),
+                "WATCH-KEY-MARKER",
+                &watch,
+                "unknown field `WATCH-KEY-MARKER; also hygiene-daemon-dead`",
+            ),
+            (
+                "a string where a boolean belongs",
+                None,
+                Some(
+                    r#"{"schema": "agentctl-watch/v1", "close_bare_shells": "MISTYPED-STRING-MARKER"}"#
+                        .to_owned(),
+                ),
+                "MISTYPED-STRING-MARKER",
+                &watch,
+                "MISTYPED-STRING-MARKER",
+            ),
+            (
+                "an unknown restore duty",
+                Some(
+                    r#"{"schema": "agentctl-restore/v1", "duties": {"RESTORE-DUTY-MARKER": true}}"#
+                        .to_owned(),
+                ),
+                None,
+                "RESTORE-DUTY-MARKER",
+                &restore,
+                "unknown field `RESTORE-DUTY-MARKER`",
+            ),
+            (
+                "an unknown resume-brief variable",
+                Some(
+                    r#"{"schema": "agentctl-restore/v1", "resume_brief": "resume {{RESUME-VARIABLE-MARKER}}"}"#
+                        .to_owned(),
+                ),
+                None,
+                "RESUME-VARIABLE-MARKER",
+                &restore,
+                "resume_brief names unknown variable {{RESUME-VARIABLE-MARKER}}",
+            ),
+            (
+                "a duplicated watch key",
+                None,
+                Some(
+                    r#"{"schema": "agentctl-watch/v1", "close_bare_shells": true, "close_bare_shells": "DUPLICATE-MARKER"}"#
+                        .to_owned(),
+                ),
+                "DUPLICATE-MARKER",
+                &watch,
+                "duplicate field `close_bare_shells`",
+            ),
+            (
+                "a watch key in both files",
+                Some(
+                    r#"{"schema": "agentctl-restore/v1", "herdr_unit": "CONFLICT-MARKER.service"}"#
+                        .to_owned(),
+                ),
+                Some(
+                    r#"{"schema": "agentctl-watch/v1", "herdr_unit": "CONFLICT-MARKER.service"}"#
+                        .to_owned(),
+                ),
+                "CONFLICT-MARKER",
+                &watch,
+                "herdr_unit is set in both",
+            ),
+        ];
+        for (tag, restore_body, watch_body, marker, file, reason) in shapes {
+            fs::write(&restore, restore_body.as_deref().unwrap_or(clean_restore)).unwrap();
+            match &watch_body {
+                Some(body) => fs::write(&watch, body).unwrap(),
+                None => {
+                    let _ = fs::remove_file(&watch);
+                }
+            }
+            let host = CountingHost {
+                runs: std::cell::Cell::new(0),
+            };
+            let (manifest, report) = crate::team_manifest::manifest_team_with_verify(
+                &client, &registry, &host, &found, &options,
+            )
+            .unwrap();
+            let row = tab_row(&report);
+            assert_eq!(row["status"], "fail", "{tag}: {report}");
+            let evidence = row["evidence"].as_str().unwrap();
+            assert!(
+                evidence.contains(&file.display().to_string()) && evidence.contains(reason),
+                "{tag}: standalone verify lost the file or the reason: {evidence}"
+            );
+            assert!(
+                row["fix"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fix watch.json or restore.json"),
+                "{tag}: {report}"
+            );
+            assert_eq!(manifest["ok"], false, "{tag}: {manifest}");
+            let row = tab_row(&manifest["verify"]);
+            assert_eq!(row["status"], "fail", "{tag}: {manifest}");
+            assert_eq!(
+                row["evidence"], "the watch configuration cannot be read; no live tabs judged",
+                "{tag}: {manifest}"
+            );
+            assert_eq!(
+                row["fix"],
+                "fix watch.json or restore.json in the registry, then rerun agentctl tabs check",
+                "{tag}: {manifest}"
+            );
+            assert!(
+                !manifest.to_string().contains(marker),
+                "{tag}: {marker} rode into the manifest: {manifest}"
+            );
+        }
+        let _ = fs::remove_dir_all(&registry);
+    }
+    #[test]
+    fn the_probe_takes_no_misfiled_or_foreign_boot_report() {
+        // #3437 review: the probe applied only the registry proof,
+        // and an explicit report_dir used to count outright even
+        // there, so verify (and the manifest sharing this probe)
+        // could judge live lanes against another boot's outcome or
+        // the report whichever team wrote last into a shared
+        // directory. The strict readers' whole filter answers now.
+        let registry = temp_registry("misfiled-report");
+        let reports = registry.join("shared-reports");
+        fs::create_dir_all(&reports).unwrap();
+        let found = config(
+            &registry,
+            &json!({"schema": "agentctl-restore/v1", "report_dir": reports}).to_string(),
+        );
+        let options = VerifyOptions {
+            state_dir: Some(registry.join("state")),
+            ack_timeout_seconds: 1800,
+            dismiss_allowlisted: false,
+            tab_socket: None,
+        };
+        let client =
+            crate::client::HerdrClient::with_executable("direct", &PathBuf::from("/bin/false"))
+                .unwrap();
+        let path = reports.join("boot-a.json");
+        let own = crate::restore::team_key(&registry);
+        let probe = |document: Value| {
+            fs::write(&path, document.to_string()).unwrap();
+            let host = CountingHost {
+                runs: std::cell::Cell::new(0),
+            };
+            collect_team_probe_snapshot(&client, &registry, &host, &found, &options)
+                .unwrap()
+                .boot_report
+        };
+        let document = |extra: Value| {
+            let mut report = json!({
+                "schema": "agentctl-restore-report/v1", "boot_id": "boot-a",
+                "registry_id": own, "complete": true,
+                "agents": [{"name": "theirs", "action": "revived"}],
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                if value.is_null() {
+                    report.as_object_mut().unwrap().remove(key);
+                } else {
+                    report[key] = value.clone();
+                }
+            }
+            report
+        };
+        assert_eq!(
+            probe(document(json!({"boot_id": "boot-b"}))),
+            None,
+            "a report naming another boot counted from this boot's file"
+        );
+        assert_eq!(
+            probe(document(json!({"epoch": {"boot_id": "boot-b"}}))),
+            None,
+            "an epoch naming another boot counted"
+        );
+        assert_eq!(
+            probe(document(json!({"boot_id": Value::Null}))),
+            None,
+            "a report naming no boot counted"
+        );
+        assert_eq!(
+            probe(document(json!({"registry_id": "another-team"}))),
+            None,
+            "another team's report counted through the shared directory"
+        );
+        let accepted = probe(document(json!({}))).expect("this registry's own report");
+        assert_eq!(accepted["boot_id"], "boot-a");
+        let _ = fs::remove_dir_all(&registry);
     }
 }
