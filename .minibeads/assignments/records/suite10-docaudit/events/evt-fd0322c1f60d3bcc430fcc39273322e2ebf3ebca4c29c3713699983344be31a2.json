@@ -1,0 +1,35 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-fd0322c1f60d3bcc430fcc39273322e2ebf3ebca4c29c3713699983344be31a2",
+  "op_id": "op-docaudit-check",
+  "op_fingerprint": "849d1bc6cf7bc1eddff280d8556cd56852229840d7ece73a2b9cc8e435eb58a5",
+  "assignment_id": "suite10-docaudit",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 296,
+  "causal_predecessors": [
+    "evt-e9b81a1b42354169c96d9963c5d6ea4b46e5e18e25e7ab83823381bcba46bac7"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-docaudit-worker",
+    "agent_generation_digest": "sha256:docaudit-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:17:13.101179035Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "ai_docs/plans/2026-12-23-suite10-exit-packet.md"
+      ],
+      "violations": [],
+      "byte_total": 11962,
+      "passed": true,
+      "source_violations": [],
+      "build_violations": [],
+      "judged_set": "33cbaf8b81b21a77569b28450e240ffbe3b46f3a94246899b2fd40aecf5e84e7"
+    }
+  },
+  "hash": "83b814fc508663fafd6099e80ae97a0212cecaf1caa6253aed3aee2cfe54086f"
+}

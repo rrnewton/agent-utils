@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-8efe83ad4dccf9e271f0a98be5ea91c182dc9cf8022dc2895921a5e50e7f1f19",
+  "op_id": "op-docaudit-deliverable",
+  "op_fingerprint": "1a5dd3abbb61adda94ab74ca66df23a5eb98e93e30b7976ba2e934fc80af186b",
+  "assignment_id": "suite10-docaudit",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 297,
+  "causal_predecessors": [
+    "evt-fd0322c1f60d3bcc430fcc39273322e2ebf3ebca4c29c3713699983344be31a2"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-docaudit-worker",
+    "agent_generation_digest": "sha256:docaudit-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:17:13.317389422Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "doc-audit",
+        "kind": "doc",
+        "description": "Exit packet corrected against the live counters, doctor and refs; stale numbers and claims fixed, no exit claim",
+        "heads": []
+      }
+    }
+  },
+  "hash": "5cd36ce31bb1e1a2e9485355ef3872804260df68890603433c6e48a8002c2219"
+}
