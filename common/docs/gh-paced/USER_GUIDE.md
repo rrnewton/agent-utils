@@ -2346,33 +2346,37 @@ costs its length. The colon search reads the bytes now rather than slicing the t
 colon can't stand inside a multibyte character, which keeps the shared search and its
 charging as they were; no unguarded fixed-byte slice remains beside it, because the instant
 window, a target's bound and a bounded joined stretch all extend to the end of a character
-standing astride their fixed byte, and the rest walk to a boundary, demand ASCII first, or
-slice bytes. The pin loop answers from the item rather than from the segment in front of
-each pin: the atoms a mark finished and the joined-base64 windows build once with their
-suffix answers beside them, only the atom a cut clips meets the predicate itself, and the
-one window a cut can invent starts at the cut and stands whole in a bounded stretch. A
-character class's outside is what its brackets say it is now, rather than what an earlier
-scan happened to keep. A character stands in the outside starting at a position exactly
-where its innermost opener stands in front of that position, so an outside is the direct
-characters of the block the position sits in, from there to the block's end, followed by one
-fixed tail for that block — its parent's direct characters behind the block, then the
-parent's own tail. Each block keeps its direct text indexed once and its tail as a summary
-it shares with every class inside it, however many blocks stand in front of the same tail
-and whether that tail is plain, joined or shaped, and no state travels from one class to the
-next. A summary answers for a string nobody builds, so atoms and outsides both carry one
-that concatenates in bounded work: an atom summary holds what the long-atom predicate reads,
-the assignment keys and final value, the last colon's name and tag, the segment budget's
-runs, the bracket chain a plain name needs and the trimmed core included, while a short core
-still meets the predicate itself and its own helpers decide every bounded piece. Percent
-escapes are part of that summary rather than a reason to leave it, since a direct atom's
-suffixes decode together round by round and an escape one piece leaves unfinished settles
-against a bounded stretch behind the join, with the tail's own suffixes answering for the
-rest. Joined-base64 windows are bounded beside that, so a summary keeps which of its windows
-stand far enough from either end to survive a concatenation and re-reads only the stretch
-around a join, where a window can appear, move or stop being one. Suffix and tail summaries
-chain as deep as the text or the brackets, so dropping one doesn't recurse along that chain
-either. Material behind pins or classes still refuses with a clean record, and nothing caps
-the tail.
+standing astride their fixed byte, the rest walk to a boundary, demand ASCII first, or slice
+bytes, and an unfinished escape's join reads no fixed stretch at all. The pin loop answers
+from the item rather than from the segment in front of each pin: the atoms a mark finished
+and the joined-base64 windows build once with their suffix answers beside them, only the
+atom a cut clips meets the predicate itself, and the one window a cut can invent starts at
+the cut and stands whole in a bounded stretch. A character class's outside is what its
+brackets say it is now, rather than what an earlier scan happened to keep. A character
+stands in the outside starting at a position exactly where its innermost opener stands in
+front of that position, so an outside is the direct characters of the block the position
+sits in, from there to the block's end, followed by one fixed tail for that block — its
+parent's direct characters behind the block, then the parent's own tail. Each block keeps
+its direct text indexed once and its tail as a summary it shares with every class inside it,
+however many blocks stand in front of the same tail and whether that tail is plain, joined
+or shaped, and no state travels from one class to the next. A summary answers for a string
+nobody builds, so atoms and outsides both carry one that concatenates in bounded work: an
+atom summary holds what the long-atom predicate reads, the assignment keys and final value,
+the last colon's name and tag, the segment budget's runs, the bracket chain a plain name
+needs and the trimmed core included, while a short core still meets the predicate itself and
+its own helpers decide every bounded piece. Percent escapes are part of that summary rather
+than a reason to leave it. Read with its right end open, an atom is its decoded prefix in
+front of at most one unfinished escape per decoding round, so each suffix a class cuts into
+already knows the prefix it decoded, a join settles the few pending escapes round by round
+against only the characters they consume behind it, and nesting past the bound answers as
+written from the summary. No fixed stretch stands behind a join, so a wide letter there
+isn't a panic, and a `25` chain costs its rounds rather than a square for the many classes
+in front of a long unfinished atom. Joined-base64 windows are bounded beside that, so a
+summary keeps which of its windows stand far enough from either end to survive a
+concatenation and re-reads only the stretch around a join, where a window can appear, move
+or stop being one. Suffix and tail summaries chain as deep as the text or the brackets, so
+dropping one doesn't recurse along that chain either. Material behind pins or classes still
+refuses with a clean record, and nothing caps the tail.
 
 An open query isn't ended by a nested link, and a list's second link refuses for its own
 query in every host spelling the target grammar reads. The query reader takes the same

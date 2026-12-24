@@ -12972,7 +12972,12 @@ fn wide_letters_and_pin_tails_answer_on_routes() {
 /// many blocks finishes and runs, joined or shaped material
 /// behind that same tail still refuses with a clean record,
 /// and classes cutting into a long escaped atom answer the
-/// same way in a header, an input and a search.
+/// same way in a header, an input and a search. Many classes
+/// in one block in front of a long unfinished atom stand here
+/// beside those, with a `25` chain behind the join and a wide
+/// letter where a fixed stretch behind that join used to cut,
+/// since the first unfinished shape had a small front in
+/// every block and couldn't say anything about any of them.
 #[test]
 fn split_names_and_block_tails_answer_on_routes() {
     let zone = "b.com 2024-01-01T10:30:00[UTC]?x";
@@ -13048,6 +13053,51 @@ fn split_names_and_block_tails_answer_on_routes() {
                 "a".repeat(800)
             ),
             "unfinished escapes",
+        ),
+        (
+            format!(
+                "{zone}[{}?{}%]{}41{}",
+                "?x@[a-z0-9.-]+".repeat(200),
+                "a".repeat(4000),
+                "25".repeat(30),
+                "a".repeat(100)
+            ),
+            format!(
+                "{zone}[{}?{}%]{}41{}",
+                "?x@[a-z0-9.-]+".repeat(200),
+                "a".repeat(4000),
+                "25".repeat(30),
+                "a".repeat(100)
+            ),
+            "many classes, long unfinished atom",
+        ),
+        (
+            format!(
+                "{zone}[{}%]{}41{}",
+                "aaaa[?x@[a-z0-9.-]+]".repeat(300),
+                "25".repeat(30),
+                "a".repeat(100)
+            ),
+            format!(
+                "{zone}[{}%]{}41{}",
+                "aaaa[?x@[a-z0-9.-]+]".repeat(300),
+                "25".repeat(30),
+                "a".repeat(100)
+            ),
+            "classes cutting into an unfinished atom",
+        ),
+        (
+            format!(
+                "{zone}[?x@[a-z0-9.-]+?%25]41{}\u{e9}{}",
+                "a".repeat(1021),
+                "a".repeat(100)
+            ),
+            format!(
+                "{zone}[?x@[a-z0-9.-]+?%25]41{}\u{e9}{}",
+                "a".repeat(1021),
+                "a".repeat(100)
+            ),
+            "wide letter behind an unfinished join",
         ),
     ] {
         let (sb, o) = credential_route(vec![

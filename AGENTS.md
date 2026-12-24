@@ -240,11 +240,12 @@ item share its finished atoms, a bounded joined-window stretch, one colon search
 item's own end, the pin loop below them answers from the item's atoms and windows built once
 while a character class's outside is its block's direct text in front of that block's fixed
 tail — a kept witness refused a plain name a bracket split and rescanned a common plain tail
-behind many blocks, so no state travels from one class to the next, and percent escapes stay
-inside an atom's suffix index wherever they stand — shipped differentials hold those
-readings to the predicate itself, split names and atom splits included, and the query, pin,
-class, block-tail and percent tails stand in the same charged table as the separated chain
-that hid them.
+behind many blocks, so no state travels from one class to the next, and an atom summary
+carries its decoded prefix with at most one pending escape per round, so a long unfinished
+atom in front of a `25` chain isn't a square or a wide-letter panic — shipped differentials
+hold those readings to the predicate itself, split names and atom splits included, and the
+query, pin, class, block-tail, percent and unfinished-atom tails stand in the same charged
+table as the separated chain that hid them.
 The guide names that stay
 list at fuller length, and this file carries the ones an agent reading only it needs.
 Don't put a secret in any of those places and expect the pacer to have stopped

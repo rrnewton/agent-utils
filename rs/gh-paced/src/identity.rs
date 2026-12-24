@@ -17082,15 +17082,15 @@ impl<'a> ShapedItem<'a> {
 /// the last colon is settled on first asking and kept, since
 /// only a port needs it whole and a chain of clocks shouldn't
 /// pay for every name inside it. Percent escapes are part of
-/// the summary rather than a reason to leave it: a direct
-/// atom's suffixes decode together, round by round, so an
-/// escape in the part the loop already passed, at the end, or
-/// repeated through the atom all answer from the same index,
-/// and a summary knows whether its text is clean, decodes,
-/// can't decode, or ends in an escape a later piece could
-/// still finish. Only that last case, where the boundary
-/// itself decides the decoding, meets the predicate on the
-/// materialised atom.
+/// the summary rather than a reason to leave it, since an
+/// atom read with its right end open is its decoded prefix in
+/// front of at most one unfinished escape per decoding
+/// round. Each suffix a class cuts into therefore carries the
+/// decoded prefix it already knows, a join settles the few
+/// pending escapes round by round against the characters
+/// they actually consume behind it, and nesting past the
+/// round bound answers as written from the summary, so
+/// nobody materialises an atom whole to judge a boundary.
 ///
 /// Joined-base64 windows are bounded, so an outside summary
 /// keeps which of its windows stand far enough from either
@@ -17759,17 +17759,60 @@ fn fields_concat(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> AtomFields {
     }
 }
 
-#[derive(Clone)]
-enum PercentState {
-    Clean,
-    Valid(Rc<AtomInfo>),
+/// One escape an atom leaves unfinished at one decoding
+/// round: the `%`, and the hex character that already
+/// follows it where one does.
+#[derive(Clone, Copy)]
+struct PendingEscape {
+    round: usize,
+    hex: Option<char>,
+}
+
+/// What an atom's percent escapes decode to, read with its
+/// right end open, since a piece behind it may still finish
+/// what it leaves unfinished.
+///
+/// Decoding runs round by round, and each round can leave at
+/// most one trailing escape unfinished, so an atom is its
+/// decoded prefix in front of at most one pending escape per
+/// round. That is the whole state a join needs. Standing
+/// alone, a pending escape or nesting past the round bound
+/// means the atom doesn't decode and the raw spelling
+/// answers, which is what `written` and a nonempty `pendings`
+/// each say without anybody materialising the atom to ask.
+/// A clean atom keeps no decoded copy, since it is its own.
+struct PercentForm {
+    written: bool,
+    done: Option<Rc<AtomInfo>>,
+    /// Left to right, which is round descending: a later
+    /// round's pending escape was covered by the earlier
+    /// round's, so it stands in front of it.
+    pendings: Vec<PendingEscape>,
+}
+
+fn clean_form() -> Rc<PercentForm> {
+    Rc::new(PercentForm {
+        written: false,
+        done: None,
+        pendings: Vec::new(),
+    })
+}
+
+fn written_form() -> Rc<PercentForm> {
+    Rc::new(PercentForm {
+        written: true,
+        done: None,
+        pendings: Vec::new(),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum HeadChar {
+    /// The character, and the raw offset behind the material
+    /// that produced it.
+    Char(char, usize),
+    None,
     Invalid,
-    /// The text ends inside an escape a later piece could
-    /// still finish. Standing alone it doesn't decode, so the
-    /// raw spelling answers; what a join does to it depends on
-    /// the boundary itself.
-    Pending,
-    Unknown,
 }
 
 struct AtomInfo {
@@ -17779,13 +17822,21 @@ struct AtomInfo {
     left_trim_f: AtomFields,
     right_trim_f: AtomFields,
     core_f: Option<AtomFields>,
-    core_percent: PercentState,
-    percent: PercentState,
     raw: Rc<AtomRaw>,
     shaped: std::cell::RefCell<Option<bool>>,
     pieces: Option<(Rc<AtomInfo>, Rc<AtomInfo>)>,
     suffixes: std::cell::RefCell<Vec<(usize, Rc<AtomInfo>)>>,
-    resolved: std::cell::RefCell<Option<PercentState>>,
+    percent_form: std::cell::RefCell<Option<Rc<PercentForm>>>,
+    core: std::cell::RefCell<Option<Rc<AtomInfo>>>,
+    /// (raw offset, round) to the first character standing
+    /// there at that round, kept on the summary itself since
+    /// every block in front of a common tail asks the same
+    /// tail the same questions.
+    head_chars: std::cell::RefCell<Vec<((usize, usize), HeadChar)>>,
+    /// The direct atom this summary is a suffix of, and where
+    /// in it, so a suffix of a suffix answers from the leaf's
+    /// own index rather than materialising the text again.
+    leaf: std::cell::RefCell<Option<(std::rc::Weak<AtomLeaf>, usize)>>,
 }
 
 fn take_atom_children(info: &mut AtomInfo) -> Vec<Rc<AtomInfo>> {
@@ -17800,16 +17851,15 @@ fn take_atom_children(info: &mut AtomInfo) -> Vec<Rc<AtomInfo>> {
             .drain(..)
             .map(|(_, suffix)| suffix),
     );
-    for percent in [
-        std::mem::replace(&mut info.percent, PercentState::Clean),
-        std::mem::replace(&mut info.core_percent, PercentState::Clean),
-    ] {
-        if let PercentState::Valid(decoded) = percent {
-            children.push(decoded);
+    if let Some(form) = info.percent_form.borrow_mut().take() {
+        if let Ok(form) = Rc::try_unwrap(form) {
+            if let Some(done) = form.done {
+                children.push(done);
+            }
         }
     }
-    if let Some(PercentState::Valid(decoded)) = info.resolved.borrow_mut().take() {
-        children.push(decoded);
+    if let Some(core) = info.core.borrow_mut().take() {
+        children.push(core);
     }
     let mut fields = vec![&mut info.f, &mut info.left_trim_f, &mut info.right_trim_f];
     if let Some(core) = &mut info.core_f {
@@ -17887,8 +17937,6 @@ fn atom_info(
     left_trim_f: AtomFields,
     right_trim_f: AtomFields,
     core_f: Option<AtomFields>,
-    core_percent: PercentState,
-    percent: PercentState,
     raw: Rc<AtomRaw>,
 ) -> Rc<AtomInfo> {
     Rc::new(AtomInfo {
@@ -17898,57 +17946,119 @@ fn atom_info(
         left_trim_f,
         right_trim_f,
         core_f,
-        core_percent,
-        percent,
         raw,
         shaped: std::cell::RefCell::new(None),
         pieces: None,
         suffixes: std::cell::RefCell::new(Vec::new()),
-        resolved: std::cell::RefCell::new(None),
+        percent_form: std::cell::RefCell::new(None),
+        core: std::cell::RefCell::new(None),
+        head_chars: std::cell::RefCell::new(Vec::new()),
+        leaf: std::cell::RefCell::new(None),
     })
 }
 
 fn empty_atom() -> Rc<AtomInfo> {
-    atom_info(
+    let info = atom_info(
         empty_fields(),
         0,
         0,
         empty_fields(),
         empty_fields(),
         None,
-        PercentState::Clean,
-        PercentState::Clean,
         Rc::new(AtomRaw(AtomRawKind::Leaf(Rc::from("")))),
-    )
+    );
+    *info.percent_form.borrow_mut() = Some(clean_form());
+    info
 }
 
 fn trim_atom(fields: &AtomFields, raw: Rc<AtomRaw>) -> Rc<AtomInfo> {
-    atom_info(
+    let info = atom_info(
         fields.clone(),
         fields.len,
         fields.len,
         fields.clone(),
         fields.clone(),
         None,
-        PercentState::Clean,
-        PercentState::Clean,
         raw,
+    );
+    // Trim characters hold no `%` and no hex digit, so a trim
+    // run is clean however long it is.
+    *info.percent_form.borrow_mut() = Some(clean_form());
+    info
+}
+
+/// The trim furniture between two cores, as one clean piece.
+fn middle_trim(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>, raw: &Rc<AtomRaw>) -> Rc<AtomInfo> {
+    let front = trim_atom(
+        &a.right_trim_f,
+        raw_slice(&a.raw, a.f.len - a.trim_right, a.f.len),
+    );
+    let behind = trim_atom(&b.left_trim_f, raw_slice(&b.raw, 0, b.trim_left));
+    let middle_f = fields_concat(&front, &behind);
+    trim_atom(
+        &middle_f,
+        raw_slice(raw, a.f.len - a.trim_right, a.f.len + b.trim_left),
     )
 }
 
+/// An atom's core, settled once and kept on the summary.
+///
+/// A joined atom's core is its pieces' cores around the trim
+/// between them, so it concatenates from summaries that
+/// already stand there rather than slicing the raw text: a
+/// core sliced whole made every assignment in front of a long
+/// common tail pay for that tail again. Only a leaf's core is
+/// a slice, and a leaf answers for its own text once. The
+/// one-sided chain walks rather than recursing, since trim
+/// can stand in front of a tail as deep as the brackets.
 fn core_atom(info: &Rc<AtomInfo>) -> Rc<AtomInfo> {
-    let fields = info.core_f.clone().expect("a core stands there");
-    atom_info(
-        fields.clone(),
-        0,
-        0,
-        empty_fields(),
-        empty_fields(),
-        Some(fields),
-        info.core_percent.clone(),
-        info.core_percent.clone(),
-        raw_slice(&info.raw, info.trim_left, info.f.len - info.trim_right),
-    )
+    let mut current = info.clone();
+    let mut chain = Vec::new();
+    let core = loop {
+        if current.trim_left == 0 && current.trim_right == 0 {
+            break current.clone();
+        }
+        if let Some(core) = current.core.borrow().as_ref() {
+            break core.clone();
+        }
+        match &current.pieces {
+            Some((a, b)) if a.core_f.is_some() && b.core_f.is_some() => {
+                let middle = middle_trim(a, b, &current.raw);
+                break atom_concat(&atom_concat(&core_atom(a), &middle), &core_atom(b));
+            }
+            Some((a, b)) => {
+                let next = if a.core_f.is_some() {
+                    a.clone()
+                } else {
+                    b.clone()
+                };
+                chain.push(current);
+                current = next;
+            }
+            None => {
+                let fields = current.core_f.clone().expect("a core stands there");
+                break atom_info(
+                    fields.clone(),
+                    0,
+                    0,
+                    empty_fields(),
+                    empty_fields(),
+                    Some(fields),
+                    raw_slice(
+                        &current.raw,
+                        current.trim_left,
+                        current.f.len - current.trim_right,
+                    ),
+                );
+            }
+        }
+    };
+    for node in chain.into_iter().chain([current]) {
+        if !Rc::ptr_eq(&node, &core) && node.core.borrow().is_none() {
+            *node.core.borrow_mut() = Some(core.clone());
+        }
+    }
+    core
 }
 
 fn char_atom(c: char) -> Rc<AtomInfo> {
@@ -18030,24 +18140,9 @@ fn char_atom(c: char) -> Rc<AtomInfo> {
             })
         }),
     };
-    let percent = if c == '%' {
-        PercentState::Pending
-    } else {
-        PercentState::Clean
-    };
     let raw = Rc::new(AtomRaw(AtomRawKind::Leaf(text)));
     if strong_trim_char(c) {
-        atom_info(
-            fields.clone(),
-            len,
-            len,
-            fields.clone(),
-            fields,
-            None,
-            PercentState::Clean,
-            percent,
-            raw,
-        )
+        atom_info(fields.clone(), len, len, fields.clone(), fields, None, raw)
     } else {
         atom_info(
             fields.clone(),
@@ -18056,40 +18151,8 @@ fn char_atom(c: char) -> Rc<AtomInfo> {
             empty_fields(),
             empty_fields(),
             Some(fields),
-            percent.clone(),
-            percent,
             raw,
         )
-    }
-}
-
-fn percent_concat(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> PercentState {
-    if a.f.len == 0 {
-        return b.percent.clone();
-    }
-    if b.f.len == 0 {
-        return a.percent.clone();
-    }
-    match (&a.percent, &b.percent) {
-        (PercentState::Unknown, _) | (_, PercentState::Unknown) => PercentState::Unknown,
-        // An escape the front piece left unfinished consumes
-        // characters the piece behind it hadn't decoded yet,
-        // so neither summary says what the join decodes to.
-        (PercentState::Pending, PercentState::Pending) => PercentState::Pending,
-        (PercentState::Pending, PercentState::Invalid) => PercentState::Invalid,
-        (PercentState::Pending, _) => PercentState::Unknown,
-        (PercentState::Invalid, _) | (_, PercentState::Invalid) => PercentState::Invalid,
-        (_, PercentState::Pending) => PercentState::Pending,
-        (PercentState::Clean, PercentState::Clean) => PercentState::Clean,
-        (PercentState::Clean, PercentState::Valid(decoded)) => {
-            PercentState::Valid(atom_concat(a, decoded))
-        }
-        (PercentState::Valid(decoded), PercentState::Clean) => {
-            PercentState::Valid(atom_concat(decoded, b))
-        }
-        (PercentState::Valid(left), PercentState::Valid(right)) => {
-            PercentState::Valid(atom_concat(left, right))
-        }
     }
 }
 
@@ -18121,18 +18184,9 @@ fn atom_concat(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> Rc<AtomInfo> {
     } else {
         b.right_trim_f.clone()
     };
-    let (core_f, mut core_percent) = match (&a.core_f, &b.core_f) {
+    let core_f = match (&a.core_f, &b.core_f) {
         (Some(_), Some(_)) => {
-            let front_trim = trim_atom(
-                &a.right_trim_f,
-                raw_slice(&a.raw, a.f.len - a.trim_right, a.f.len),
-            );
-            let behind_trim = trim_atom(&b.left_trim_f, raw_slice(&b.raw, 0, b.trim_left));
-            let middle_f = fields_concat(&front_trim, &behind_trim);
-            let middle = trim_atom(
-                &middle_f,
-                raw_slice(&raw, a.f.len - a.trim_right, a.f.len + b.trim_left),
-            );
+            let middle = middle_trim(a, b, &raw);
             let left = core_atom(a);
             let right = core_atom(b);
             let joined = atom_concat(&left, &middle);
@@ -18140,19 +18194,11 @@ fn atom_concat(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> Rc<AtomInfo> {
             // rather than from concatenating the core whole,
             // since that concatenation would ask for its own
             // core and find this same question waiting.
-            let core = fields_concat(&joined, &right);
-            let percent = match percent_concat(&middle, &right) {
-                PercentState::Unknown => PercentState::Unknown,
-                _ => {
-                    let behind = atom_concat(&middle, &right);
-                    percent_concat(&left, &behind)
-                }
-            };
-            (Some(core), percent)
+            Some(fields_concat(&joined, &right))
         }
-        (Some(core), None) => (Some(core.clone()), a.core_percent.clone()),
-        (None, Some(core)) => (Some(core.clone()), b.core_percent.clone()),
-        (None, None) => (None, PercentState::Clean),
+        (Some(core), None) => Some(core.clone()),
+        (None, Some(core)) => Some(core.clone()),
+        (None, None) => None,
     };
     let trim_left = if a.core_f.is_none() {
         a.f.len + b.trim_left
@@ -18164,10 +18210,6 @@ fn atom_concat(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> Rc<AtomInfo> {
     } else {
         b.trim_right
     };
-    let percent = percent_concat(a, b);
-    if trim_left == 0 && trim_right == 0 {
-        core_percent = percent.clone();
-    }
     let mut info = atom_info(
         fields,
         trim_left,
@@ -18175,8 +18217,6 @@ fn atom_concat(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> Rc<AtomInfo> {
         left_trim_f,
         right_trim_f,
         core_f,
-        core_percent,
-        percent,
         raw,
     );
     Rc::get_mut(&mut info).expect("a fresh summary").pieces = Some((a.clone(), b.clone()));
@@ -18249,6 +18289,18 @@ fn written_shaped(info: &Rc<AtomInfo>) -> bool {
 }
 
 fn atom_suffix(info: &Rc<AtomInfo>, mut from: usize) -> Rc<AtomInfo> {
+    if from == 0 {
+        return info.clone();
+    }
+    // A direct atom's suffixes answer from its leaf index,
+    // wherever a boundary cut into it, since materialising
+    // the remaining text for each distinct cut is the square
+    // a common tail makes of many classes.
+    if let Some((leaf, at)) = info.leaf.borrow().clone() {
+        if let Some(leaf) = leaf.upgrade() {
+            return leaf.suffix(at + from);
+        }
+    }
     if let Some((_, suffix)) = info.suffixes.borrow().iter().find(|(at, _)| *at == from) {
         return suffix.clone();
     }
@@ -18273,9 +18325,17 @@ fn atom_suffix(info: &Rc<AtomInfo>, mut from: usize) -> Rc<AtomInfo> {
                 current = b.clone();
             }
             None => {
-                let text = raw_text(&raw_slice(&current.raw, from, current.f.len));
-                charge_authority(text.len());
-                current = atom_from_text(&text);
+                let leaf = current.leaf.borrow().clone();
+                current = match leaf {
+                    Some((leaf, at)) if leaf.upgrade().is_some() => {
+                        leaf.upgrade().expect("checked").suffix(at + from)
+                    }
+                    _ => {
+                        let text = raw_text(&raw_slice(&current.raw, from, current.f.len));
+                        charge_authority(text.len());
+                        atom_from_text(&text)
+                    }
+                };
                 break;
             }
         }
@@ -18287,133 +18347,460 @@ fn atom_suffix(info: &Rc<AtomInfo>, mut from: usize) -> Rc<AtomInfo> {
     current
 }
 
-/// An escape one piece left unfinished, finished against the
-/// piece behind it without reading that piece whole. The
-/// unfinished cluster can only consume characters near the
-/// join, so a bounded stretch behind the join settles the
-/// decoding there, and the tail's own suffix index answers
-/// for everything behind that stretch. The tail leaf is kept
-/// on the summary itself, since every block in front of a
-/// common tail asks about the same one.
-fn pending_resolved(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> PercentState {
-    let front = raw_text(&a.raw);
-    charge_authority(front.len());
-    let text = raw_text(&raw_slice(&b.raw, 0, 1024.min(b.f.len)));
-    let mut at = 16.min(b.f.len);
-    while at > 0 && !text.is_char_boundary(at) {
-        at -= 1;
+/// The character one escape names, where its two characters
+/// are hex and the byte is one an atom may carry whole.
+fn decoded_escape(first: char, second: char) -> Option<char> {
+    if !first.is_ascii_hexdigit() || !second.is_ascii_hexdigit() {
+        return None;
     }
+    let byte = u8::from_str_radix(&format!("{first}{second}"), 16).ok()?;
+    atom_escape_byte(byte).then_some(byte as char)
+}
+
+fn raw_char_at(raw: &AtomRaw, mut offset: usize) -> Option<char> {
+    // A walk down the rope, since a tail of block tails can be
+    // as deep as the brackets and a boundary only ever asks
+    // about the characters near its own join.
+    let mut raw = raw;
     loop {
-        let boundary = format!("{front}{}", &text[..at.min(text.len())]);
-        match atom_percent_decoded(&boundary) {
-            Some(decoded) => {
-                let rest = atom_suffix(b, at);
-                let head = atom_from_text(&decoded);
-                return match resolved_percent(&rest) {
-                    PercentState::Clean => PercentState::Valid(atom_concat(
-                        &head,
-                        &with_percent(&rest, PercentState::Clean, rest.raw.clone()),
-                    )),
-                    PercentState::Valid(behind) => PercentState::Valid(atom_concat(&head, &behind)),
-                    PercentState::Pending => PercentState::Pending,
-                    PercentState::Invalid => PercentState::Invalid,
-                    PercentState::Unknown => PercentState::Unknown,
-                };
+        match &raw.0 {
+            AtomRawKind::Leaf(text) => return text.get(offset..)?.chars().next(),
+            AtomRawKind::Slice(inner, from, _) => {
+                offset += from;
+                raw = inner;
             }
-            None => match percent_undecoded(&boundary) {
-                PercentState::Invalid => return PercentState::Invalid,
-                PercentState::Pending if at < b.f.len && at < 1024 => {
-                    at += 1;
-                    while at < text.len() && !text.is_char_boundary(at) {
-                        at += 1;
-                    }
+            AtomRawKind::Concat(left, right, _) => {
+                let cut = raw_len(left);
+                if offset < cut {
+                    raw = left;
+                } else {
+                    offset -= cut;
+                    raw = right;
                 }
-                _ => return PercentState::Unknown,
-            },
+            }
         }
     }
 }
 
-fn resolved_percent(info: &Rc<AtomInfo>) -> PercentState {
-    // An explicit stack, since unfinished tails chain as deep
-    // as the brackets and a class can ask about the innermost
-    // one first.
-    let known = |info: &Rc<AtomInfo>| {
-        if matches!(info.percent, PercentState::Unknown) {
-            info.resolved
-                .borrow()
-                .clone()
-                .unwrap_or(PercentState::Unknown)
-        } else {
-            info.percent.clone()
+/// The first character standing at a raw offset after a given
+/// number of decoding rounds, without decoding the atom
+/// whole to find it.
+///
+/// A character at one round is either the character standing
+/// there at the round before, or the escape that character
+/// opens, so the question walks back round by round and only
+/// ever touches the material that produced that one
+/// character — a long encoded cluster included, whose raw
+/// length says nothing about how few characters it makes.
+/// The answers stay on the summary, because every block in
+/// front of a common tail asks that tail the same questions
+/// at the same offsets, and no fixed byte count appears
+/// anywhere in the walk: offsets are where characters
+/// actually stand, however wide they are.
+fn head_char(info: &Rc<AtomInfo>, offset: usize, round: usize) -> HeadChar {
+    if offset >= info.f.len {
+        return HeadChar::None;
+    }
+    if let Some((_, found)) = info
+        .head_chars
+        .borrow()
+        .iter()
+        .find(|(key, _)| *key == (offset, round))
+    {
+        return *found;
+    }
+    charge_authority(1);
+    let found = if round == 0 {
+        match raw_char_at(&info.raw, offset) {
+            Some(c) => HeadChar::Char(c, offset + c.len_utf8()),
+            None => HeadChar::None,
+        }
+    } else {
+        match head_char(info, offset, round - 1) {
+            HeadChar::Char('%', next) => match head_char(info, next, round - 1) {
+                HeadChar::Char(first, after_first) => {
+                    if !first.is_ascii_hexdigit() {
+                        HeadChar::Invalid
+                    } else {
+                        match head_char(info, after_first, round - 1) {
+                            HeadChar::Char(second, after) => decoded_escape(first, second)
+                                .map_or(HeadChar::Invalid, |c| HeadChar::Char(c, after)),
+                            other => other,
+                        }
+                    }
+                }
+                other => other,
+            },
+            other => other,
         }
     };
-    let mut stack = vec![(info.clone(), false)];
-    while let Some((current, visited)) = stack.pop() {
-        if !matches!(current.percent, PercentState::Unknown) || current.resolved.borrow().is_some()
-        {
-            continue;
-        }
-        if !visited {
-            stack.push((current.clone(), true));
-            if let Some((a, b)) = &current.pieces {
-                stack.push((a.clone(), false));
-                stack.push((b.clone(), false));
+    info.head_chars.borrow_mut().push(((offset, round), found));
+    found
+}
+
+/// The escapes one piece left unfinished, settled against the
+/// piece behind it round by round.
+///
+/// This is the join the successor review held the tree for,
+/// and both of its defects came from reading the boundary as
+/// text. The stretch behind the join was a fixed 1,024 bytes,
+/// so a wide letter astride that byte panicked in a header,
+/// an input and a search alike. And the front wasn't bounded
+/// at all: every class materialised the whole front atom
+/// again, then re-decoded it once per character a `25` chain
+/// behind the join added, which is a clean square for many
+/// classes in one block in front of a long unfinished atom,
+/// for classes cutting into that atom, and for the plainer
+/// spelling with no chain at all.
+///
+/// The front's summary already knows its decoded prefix and
+/// the few escapes it left pending, so neither side needs
+/// reading whole here. At each round the pending escape of
+/// that round stands in front of a bounded handful of
+/// characters, decoding that handful pulls at most the
+/// characters an escape actually consumes from the piece
+/// behind it, and [`head_char`] answers for those however
+/// much raw material made them. A `%` a round produces stays
+/// in the handful for the next round, which is what makes a
+/// `25` chain cost its rounds rather than its square, and an
+/// escape the piece behind it can't finish stays pending at
+/// its own round, in front of whatever that piece leaves
+/// pending itself. Nesting past the bound answers the same
+/// way an invalid escape does — the raw spelling, from the
+/// summary — instead of materialising the atom for every
+/// class in front of it.
+fn boundary_settled(
+    pendings: &[PendingEscape],
+    b: &Rc<AtomInfo>,
+) -> Option<(Vec<char>, Vec<PendingEscape>, Rc<AtomInfo>)> {
+    let mut head: Vec<char> = Vec::new();
+    let mut extracted = Vec::new();
+    let mut offset = 0usize;
+    let last = pendings.iter().map(|p| p.round).max().unwrap_or(0);
+    for round in 0..MAX_PERCENT_ROUNDS {
+        if let Some(pending) = pendings.iter().find(|p| p.round == round) {
+            let mut next = vec!['%'];
+            if let Some(hex) = pending.hex {
+                next.push(hex);
             }
+            next.extend(head);
+            head = next;
+        }
+        if !head.contains(&'%') {
+            if round >= last {
+                break;
+            }
+            // Nothing to decode until a later round's pending
+            // escape arrives, and the piece behind the join
+            // advances its rounds on its own in the meantime.
             continue;
         }
-        let resolved = match &current.pieces {
-            None => PercentState::Unknown,
-            Some((a, b)) => {
-                let front_state = known(a);
-                let behind_state = known(b);
-                let clean = |piece: &Rc<AtomInfo>, state: &PercentState| match state {
-                    PercentState::Valid(decoded) => Some(decoded.clone()),
-                    PercentState::Clean => {
-                        Some(with_percent(piece, PercentState::Clean, piece.raw.clone()))
+        charge_authority(head.len() + 1);
+        let mut chars = head;
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        let mut pending = None;
+        // Characters an escape at the handful's end consumes,
+        // pulled one at a time and only where an escape asks.
+        let ensure = |chars: &mut Vec<char>, want: usize, offset: &mut usize| {
+            while chars.len() <= want {
+                match head_char(b, *offset, round) {
+                    HeadChar::Char(c, next) => {
+                        chars.push(c);
+                        *offset = next;
                     }
-                    _ => None,
-                };
-                match (&front_state, &behind_state) {
-                    (PercentState::Pending, PercentState::Clean | PercentState::Valid(_)) => {
-                        pending_resolved(a, b)
-                    }
-                    (PercentState::Pending, PercentState::Pending) => PercentState::Pending,
-                    (PercentState::Invalid, _) | (_, PercentState::Invalid) => {
-                        PercentState::Invalid
-                    }
-                    (_, PercentState::Pending) => PercentState::Pending,
-                    _ => match (clean(a, &front_state), clean(b, &behind_state)) {
-                        (Some(front), Some(behind)) => {
-                            if matches!(front_state, PercentState::Clean)
-                                && matches!(behind_state, PercentState::Clean)
-                            {
-                                PercentState::Clean
-                            } else {
-                                PercentState::Valid(atom_concat(&front, &behind))
-                            }
-                        }
-                        _ => PercentState::Unknown,
-                    },
+                    HeadChar::None => return Some(false),
+                    HeadChar::Invalid => return None,
                 }
             }
+            Some(true)
         };
-        *current.resolved.borrow_mut() = Some(resolved);
+        while at < chars.len() {
+            if chars[at] != '%' {
+                out.push(chars[at]);
+                at += 1;
+                continue;
+            }
+            if !ensure(&mut chars, at + 1, &mut offset)? {
+                pending = Some(PendingEscape { round, hex: None });
+                break;
+            }
+            let first = chars[at + 1];
+            if !first.is_ascii_hexdigit() {
+                return None;
+            }
+            if !ensure(&mut chars, at + 2, &mut offset)? {
+                pending = Some(PendingEscape {
+                    round,
+                    hex: Some(first),
+                });
+                break;
+            }
+            out.push(decoded_escape(first, chars[at + 2])?);
+            at += 3;
+        }
+        head = out;
+        if let Some(pending) = pending {
+            extracted.push(pending);
+        }
     }
-    known(info)
+    if head.contains(&'%') {
+        // The rounds ran out with an escape still standing,
+        // which is nesting past the bound however the material
+        // behind the join would have finished it.
+        return None;
+    }
+    // Rounds ascending is right to left, and a form keeps its
+    // pending escapes left to right.
+    extracted.reverse();
+    Some((head, extracted, atom_suffix(b, offset)))
+}
+
+/// One decoding round over a leaf's own text, with the
+/// trailing escape it leaves unfinished kept apart rather
+/// than carried into the next round, since material behind
+/// the leaf may still finish that escape and the rounds in
+/// front of it shouldn't meet it as a literal `%` meanwhile.
+fn percent_round(text: &str) -> Option<(String, Option<Option<char>>, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    if !chars.contains(&'%') {
+        return Some((text.to_string(), None, false));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    while at < chars.len() {
+        if chars[at] != '%' {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        let Some(&first) = chars.get(at + 1) else {
+            return Some((out, Some(None), true));
+        };
+        if !first.is_ascii_hexdigit() {
+            return None;
+        }
+        let Some(&second) = chars.get(at + 2) else {
+            return Some((out, Some(Some(first)), true));
+        };
+        out.push(decoded_escape(first, second)?);
+        at += 3;
+    }
+    Some((out, None, true))
+}
+
+fn leaf_percent_form(info: &Rc<AtomInfo>) -> Rc<PercentForm> {
+    let text = raw_text(&info.raw);
+    charge_authority(text.len());
+    if !text.contains('%') {
+        return clean_form();
+    }
+    // Long plain runs stand apart from the escapes around
+    // them, since a plain run doesn't change in any round and
+    // copying one through every round of a deep cluster beside
+    // it made the rounds cost the atom's length each. The
+    // ordinary join machinery settles the pieces, so a pending
+    // escape still consumes the plain characters behind it,
+    // and only a stretch where escapes actually stand close
+    // together meets the rounds below whole.
+    let mut cuts = vec![0usize];
+    let mut run = 0usize;
+    for (at, c) in text.char_indices().chain([(text.len(), '%')]) {
+        if c == '%' {
+            if at - run > 64 {
+                cuts.push(run);
+                cuts.push(at);
+            }
+            run = at + 1;
+        }
+    }
+    cuts.push(text.len());
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.len() > 2 {
+        let mut folded = empty_atom();
+        for pair in cuts.windows(2) {
+            if pair[0] < pair[1] {
+                folded = atom_concat(&folded, &atom_from_text(&text[pair[0]..pair[1]]));
+            }
+        }
+        return percent_form(&folded);
+    }
+    let mut current = text;
+    let mut pendings = Vec::new();
+    let done = |current: &str, pendings: Vec<PendingEscape>| {
+        Rc::new(PercentForm {
+            written: false,
+            done: Some(if current.is_empty() {
+                empty_atom()
+            } else {
+                atom_from_text(current)
+            }),
+            pendings,
+        })
+    };
+    for round in 0..MAX_PERCENT_ROUNDS {
+        charge_authority(current.len());
+        let Some((next, pending, has_percent)) = percent_round(&current) else {
+            return written_form();
+        };
+        if !has_percent {
+            if round == 0 {
+                return clean_form();
+            }
+            pendings.reverse();
+            return done(&current, pendings);
+        }
+        if let Some(hex) = pending {
+            pendings.push(PendingEscape { round, hex });
+        }
+        current = next;
+    }
+    if current.contains('%') {
+        // Nesting past the bound doesn't decode, and the raw
+        // spelling answers from the summary itself.
+        return written_form();
+    }
+    pendings.reverse();
+    done(&current, pendings)
+}
+
+fn form_done(info: &Rc<AtomInfo>, form: &PercentForm) -> Rc<AtomInfo> {
+    form.done.clone().unwrap_or_else(|| info.clone())
+}
+
+/// An atom's percent form, settled from its pieces once and
+/// kept on the summary, so each suffix a class cuts into
+/// carries the decoded prefix it already knows and no query
+/// re-decodes a front another query settled.
+///
+/// An explicit stack, since suffixes and unfinished tails
+/// chain as deep as the text or the brackets and a class can
+/// ask about the innermost one first. A joined atom waits on
+/// its front piece, then on whatever stands behind the
+/// boundary its pending escapes consumed, which is a suffix
+/// of the piece behind it rather than that piece whole.
+fn percent_form(info: &Rc<AtomInfo>) -> Rc<PercentForm> {
+    enum Frame {
+        Start(Rc<AtomInfo>),
+        Front(Rc<AtomInfo>),
+        Rest {
+            node: Rc<AtomInfo>,
+            clean_front: bool,
+            done_front: Rc<AtomInfo>,
+            head: Vec<char>,
+            pendings: Vec<PendingEscape>,
+            rest: Rc<AtomInfo>,
+        },
+    }
+    let cached = |node: &Rc<AtomInfo>| node.percent_form.borrow().clone();
+    if let Some(form) = cached(info) {
+        return form;
+    }
+    let mut stack = vec![Frame::Start(info.clone())];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Start(node) => {
+                if cached(&node).is_some() {
+                    continue;
+                }
+                match &node.pieces {
+                    None => {
+                        let form = leaf_percent_form(&node);
+                        *node.percent_form.borrow_mut() = Some(form);
+                    }
+                    Some((a, _)) => {
+                        stack.push(Frame::Front(node.clone()));
+                        stack.push(Frame::Start(a.clone()));
+                    }
+                }
+            }
+            Frame::Front(node) => {
+                if cached(&node).is_some() {
+                    continue;
+                }
+                let (a, b) = node.pieces.clone().expect("a joined atom");
+                let front = cached(&a).expect("the front settles first");
+                if front.written {
+                    *node.percent_form.borrow_mut() = Some(written_form());
+                    continue;
+                }
+                let clean_front = front.done.is_none() && front.pendings.is_empty();
+                let done_front = form_done(&a, &front);
+                let (head, pendings, rest) = if front.pendings.is_empty() {
+                    (Vec::new(), Vec::new(), b.clone())
+                } else {
+                    match boundary_settled(&front.pendings, &b) {
+                        Some(settled) => settled,
+                        None => {
+                            *node.percent_form.borrow_mut() = Some(written_form());
+                            continue;
+                        }
+                    }
+                };
+                stack.push(Frame::Rest {
+                    node,
+                    clean_front,
+                    done_front,
+                    head,
+                    pendings,
+                    rest: rest.clone(),
+                });
+                stack.push(Frame::Start(rest));
+            }
+            Frame::Rest {
+                node,
+                clean_front,
+                done_front,
+                head,
+                mut pendings,
+                rest,
+            } => {
+                if cached(&node).is_some() {
+                    continue;
+                }
+                let behind = cached(&rest).expect("the rest settles first");
+                if behind.written {
+                    *node.percent_form.borrow_mut() = Some(written_form());
+                    continue;
+                }
+                if clean_front
+                    && head.is_empty()
+                    && pendings.is_empty()
+                    && behind.done.is_none()
+                    && behind.pendings.is_empty()
+                {
+                    *node.percent_form.borrow_mut() = Some(clean_form());
+                    continue;
+                }
+                let mut done = done_front;
+                if !head.is_empty() {
+                    let text: String = head.into_iter().collect();
+                    done = atom_concat(&done, &atom_from_text(&text));
+                }
+                done = atom_concat(&done, &form_done(&rest, &behind));
+                pendings.extend(behind.pendings.iter().copied());
+                *node.percent_form.borrow_mut() = Some(Rc::new(PercentForm {
+                    written: false,
+                    done: Some(done),
+                    pendings,
+                }));
+            }
+        }
+    }
+    cached(info).expect("the form settled")
 }
 
 fn atom_shaped(info: &Rc<AtomInfo>) -> bool {
     if let Some(shaped) = *info.shaped.borrow() {
         return shaped;
     }
-    let shaped = match resolved_percent(info) {
-        PercentState::Valid(decoded) => written_shaped(&decoded),
-        PercentState::Unknown => {
-            let text = raw_text(&info.raw);
-            charge_authority(text.len());
-            strong_shaped_atom(&text)
-        }
+    let form = percent_form(info);
+    // An atom that doesn't decode — an invalid escape,
+    // nesting past the bound, or an escape nothing behind it
+    // finished — answers as written, from its own summary.
+    let shaped = match &form.done {
+        Some(done) if !form.written && form.pendings.is_empty() => written_shaped(done),
         _ => written_shaped(info),
     };
     *info.shaped.borrow_mut() = Some(shaped);
@@ -18440,75 +18827,6 @@ fn atom_escape_byte(byte: u8) -> bool {
                 | b']'
                 | b'%'
         )
-}
-
-fn with_percent(info: &Rc<AtomInfo>, percent: PercentState, raw: Rc<AtomRaw>) -> Rc<AtomInfo> {
-    let core_percent = if info.trim_left == 0 && info.trim_right == 0 {
-        percent.clone()
-    } else {
-        info.core_percent.clone()
-    };
-    let mut held = atom_info(
-        info.f.clone(),
-        info.trim_left,
-        info.trim_right,
-        info.left_trim_f.clone(),
-        info.right_trim_f.clone(),
-        info.core_f.clone(),
-        core_percent,
-        percent,
-        raw,
-    );
-    Rc::get_mut(&mut held).expect("a fresh summary").pieces = info.pieces.clone();
-    held
-}
-
-fn percent_undecoded(text: &str) -> PercentState {
-    // Decode round by round, carrying an escape the text ends
-    // inside, so a trailing `%4` doesn't read as the permanent
-    // invalid a `%zz` in the middle is.
-    let mut text = text.to_string();
-    for _ in 0..MAX_PERCENT_ROUNDS {
-        if !text.contains('%') {
-            return PercentState::Unknown;
-        }
-        let bytes = text.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let (mut i, mut complete) = (0, false);
-        while i < bytes.len() {
-            if bytes[i] != b'%' {
-                out.push(bytes[i]);
-                i += 1;
-                continue;
-            }
-            if i + 1 >= bytes.len() {
-                out.push(b'%');
-                break;
-            }
-            if i + 2 >= bytes.len() {
-                if !bytes[i + 1].is_ascii_hexdigit() {
-                    return PercentState::Invalid;
-                }
-                out.extend_from_slice(&bytes[i..]);
-                break;
-            }
-            let Some(byte) = text
-                .get(i + 1..i + 3)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-                .filter(|byte| atom_escape_byte(*byte))
-            else {
-                return PercentState::Invalid;
-            };
-            out.push(byte);
-            i += 3;
-            complete = true;
-        }
-        text = String::from_utf8(out).unwrap_or_default();
-        if !complete {
-            return PercentState::Pending;
-        }
-    }
-    PercentState::Unknown
 }
 
 fn budget_from_text(text: &str) -> Budget {
@@ -18666,16 +18984,6 @@ fn fields_from_text(text: &str) -> AtomFields {
     }
 }
 
-fn percent_from_text(text: &str) -> PercentState {
-    if !text.contains('%') {
-        PercentState::Clean
-    } else if let Some(decoded) = atom_percent_decoded(text) {
-        PercentState::Valid(atom_from_text(&decoded))
-    } else {
-        percent_undecoded(text)
-    }
-}
-
 fn atom_from_text(text: &str) -> Rc<AtomInfo> {
     if text.is_empty() {
         return empty_atom();
@@ -18686,11 +18994,10 @@ fn atom_from_text(text: &str) -> Rc<AtomInfo> {
     let trim_right = text.len() - text.trim_end_matches(strong_trim_char).len();
     let core =
         (trim_left + trim_right < text.len()).then(|| &text[trim_left..text.len() - trim_right]);
-    let percent = percent_from_text(text);
-    let (core_f, core_percent) = match core {
-        None => (None, PercentState::Clean),
-        Some(_) if trim_left == 0 && trim_right == 0 => (Some(fields.clone()), percent.clone()),
-        Some(core) => (Some(fields_from_text(core)), percent_from_text(core)),
+    let core_f = match core {
+        None => None,
+        Some(_) if trim_left == 0 && trim_right == 0 => Some(fields.clone()),
+        Some(core) => Some(fields_from_text(core)),
     };
     atom_info(
         fields,
@@ -18707,8 +19014,6 @@ fn atom_from_text(text: &str) -> Rc<AtomInfo> {
             empty_fields()
         },
         core_f,
-        core_percent,
-        percent,
         Rc::new(AtomRaw(AtomRawKind::Leaf(Rc::from(text)))),
     )
 }
@@ -18719,198 +19024,21 @@ struct AtomLeaf {
     text: Rc<str>,
     whole: Rc<AtomInfo>,
     suffixes: std::cell::RefCell<Option<Vec<Option<Rc<AtomInfo>>>>>,
-}
-
-#[derive(Clone, Copy)]
-enum PercentNode {
-    Empty,
-    Invalid,
-    Node {
-        ch: char,
-        next: usize,
-        has_percent: bool,
-    },
-}
-
-fn atom_suffix_percents(text: &str, chars: &[(usize, char)]) -> Vec<PercentState> {
-    let n = chars.len();
-    let mut original_percent = vec![false; n + 1];
-    for i in (0..n).rev() {
-        original_percent[i] = chars[i].1 == '%' || original_percent[i + 1];
-    }
-    if !original_percent[0] {
-        return vec![PercentState::Clean; n + 1];
-    }
-    // Every suffix decodes together. A round turns each suffix
-    // into a character in front of another suffix's round, so
-    // the escapes a cut clips, the ones in the part already
-    // passed and the ones repeated through the atom all settle
-    // in the same passes, and no suffix is decoded whole to
-    // answer a class that cut into it.
-    let mut states: Vec<PercentNode> = (0..=n)
-        .map(|i| {
-            if i == n {
-                PercentNode::Empty
-            } else {
-                PercentNode::Node {
-                    ch: chars[i].1,
-                    next: i + 1,
-                    has_percent: original_percent[i],
-                }
-            }
-        })
-        .collect();
-    let node = |states: &[PercentNode], i: usize| match states[i] {
-        PercentNode::Node { ch, next, .. } => Some((ch, next)),
-        _ => None,
-    };
-    for _ in 0..MAX_PERCENT_ROUNDS {
-        charge_authority(text.len());
-        let mut next_states = states.clone();
-        let mut complete = false;
-        for i in (0..n).rev() {
-            let PercentNode::Node { ch, next, .. } = states[i] else {
-                continue;
-            };
-            if ch != '%' {
-                next_states[i] = match next_states[next] {
-                    PercentNode::Invalid => PercentNode::Invalid,
-                    behind => PercentNode::Node {
-                        ch,
-                        next,
-                        has_percent: matches!(
-                            behind,
-                            PercentNode::Node {
-                                has_percent: true,
-                                ..
-                            }
-                        ),
-                    },
-                };
-                continue;
-            }
-            let Some((first, after_first)) = node(&states, next) else {
-                next_states[i] = PercentNode::Node {
-                    ch,
-                    next,
-                    has_percent: true,
-                };
-                continue;
-            };
-            let Some((second, after_second)) = node(&states, after_first) else {
-                next_states[i] = if first.is_ascii_hexdigit() {
-                    PercentNode::Node {
-                        ch,
-                        next,
-                        has_percent: true,
-                    }
-                } else {
-                    PercentNode::Invalid
-                };
-                continue;
-            };
-            let hex = format!("{first}{second}");
-            let Some(byte) = u8::from_str_radix(&hex, 16)
-                .ok()
-                .filter(|byte| first.is_ascii() && second.is_ascii() && atom_escape_byte(*byte))
-            else {
-                next_states[i] = PercentNode::Invalid;
-                continue;
-            };
-            complete = true;
-            let decoded = byte as char;
-            next_states[i] = match next_states[after_second] {
-                PercentNode::Invalid => PercentNode::Invalid,
-                behind => PercentNode::Node {
-                    ch: decoded,
-                    next: after_second,
-                    has_percent: decoded == '%'
-                        || matches!(
-                            behind,
-                            PercentNode::Node {
-                                has_percent: true,
-                                ..
-                            }
-                        ),
-                },
-            };
-        }
-        states = next_states;
-        if !complete {
-            break;
-        }
-    }
-    // Decoded suffixes share their tails the same way, so
-    // their summaries build from the end in one pass.
-    let mut decoded: Vec<Option<Rc<AtomInfo>>> = vec![None; n + 1];
-    decoded[n] = Some(empty_atom());
-    let mut percents: Vec<PercentState> = vec![PercentState::Clean; n + 1];
-    for i in (0..n).rev() {
-        percents[i] = if !original_percent[i] {
-            PercentState::Clean
-        } else {
-            match states[i] {
-                PercentNode::Empty => PercentState::Clean,
-                PercentNode::Invalid => PercentState::Invalid,
-                PercentNode::Node {
-                    ch,
-                    next,
-                    has_percent,
-                } => {
-                    if !has_percent {
-                        let behind = decoded[next].clone().unwrap_or_else(empty_atom);
-                        let info = atom_concat(&char_atom(ch), &behind);
-                        decoded[i] = Some(info.clone());
-                        PercentState::Valid(info)
-                    } else if ch == '%' {
-                        // A complete escape still standing after
-                        // the shared round bound is nesting nobody
-                        // should have to read from a summary; the
-                        // predicate itself answers that atom.
-                        match node(&states, next) {
-                            None => PercentState::Pending,
-                            Some((_, after)) if matches!(states[after], PercentNode::Empty) => {
-                                PercentState::Pending
-                            }
-                            _ => PercentState::Unknown,
-                        }
-                    } else {
-                        match &percents[next] {
-                            PercentState::Pending => PercentState::Pending,
-                            PercentState::Invalid => PercentState::Invalid,
-                            _ => PercentState::Unknown,
-                        }
-                    }
-                }
-            }
-        };
-        // A clean suffix behind a decoded character still
-        // needs its decoded summary where an earlier suffix
-        // reaches it through an escape.
-        if decoded[i].is_none() {
-            if let PercentNode::Node {
-                ch,
-                next,
-                has_percent: false,
-            } = states[i]
-            {
-                let behind = decoded[next].clone().unwrap_or_else(empty_atom);
-                decoded[i] = Some(atom_concat(&char_atom(ch), &behind));
-            }
-        }
-    }
-    percents
+    weak: std::rc::Weak<AtomLeaf>,
 }
 
 impl AtomLeaf {
-    fn new(text: &str) -> Self {
-        let leaf = Self {
-            text: Rc::from(text),
-            whole: empty_atom(),
-            suffixes: std::cell::RefCell::new(None),
-        };
-        let whole = atom_from_text(text);
-        Self { whole, ..leaf }
+    fn new(text: &str) -> Rc<Self> {
+        Rc::new_cyclic(|weak| {
+            let whole = atom_from_text(text);
+            *whole.leaf.borrow_mut() = Some((weak.clone(), 0));
+            Self {
+                text: Rc::from(text),
+                whole,
+                suffixes: std::cell::RefCell::new(None),
+                weak: weak.clone(),
+            }
+        })
     }
 
     fn suffix(&self, from: usize) -> Rc<AtomInfo> {
@@ -18924,16 +19052,22 @@ impl AtomLeaf {
             // the next.
             let text = &self.text;
             charge_authority(text.len());
-            let chars: Vec<(usize, char)> = text.char_indices().collect();
-            let percents = atom_suffix_percents(text, &chars);
             let raw: Rc<AtomRaw> = Rc::new(AtomRaw(AtomRawKind::Leaf(text.clone())));
             let mut suffixes: Vec<Option<Rc<AtomInfo>>> = vec![None; text.len() + 1];
             let mut info = empty_atom();
             suffixes[text.len()] = Some(info.clone());
-            for (i, (at, c)) in chars.iter().enumerate().rev() {
-                info = atom_concat(&char_atom(*c), &info);
-                info = with_percent(&info, percents[i].clone(), raw_slice(&raw, *at, text.len()));
-                suffixes[*at] = Some(info.clone());
+            // Each suffix is a character in front of the next,
+            // so its percent form settles from that suffix's
+            // form in bounded work however the escapes fall:
+            // in the part already passed, at the end, repeated
+            // through the atom, or left unfinished by a cut.
+            for (at, c) in text.char_indices().rev() {
+                info = atom_concat(&char_atom(c), &info);
+                if let Some(node) = Rc::get_mut(&mut info) {
+                    node.raw = raw_slice(&raw, at, text.len());
+                }
+                *info.leaf.borrow_mut() = Some((self.weak.clone(), at));
+                suffixes[at] = Some(info.clone());
             }
             *self.suffixes.borrow_mut() = Some(suffixes);
         }
@@ -19138,7 +19272,7 @@ impl DirectIndex {
         if let Some(leaf) = self.atoms[i].2.borrow().as_ref() {
             return leaf.clone();
         }
-        let leaf = Rc::new(AtomLeaf::new(&self.text[self.atoms[i].0..self.atoms[i].1]));
+        let leaf = AtomLeaf::new(&self.text[self.atoms[i].0..self.atoms[i].1]);
         *self.atoms[i].2.borrow_mut() = Some(leaf.clone());
         leaf
     }
@@ -19499,8 +19633,11 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
                 // target's bound and a bounded joined stretch
                 // all start from a fixed byte and then extend
                 // to the end of a character standing astride
-                // it, and the rest walk to a boundary, demand
-                // ASCII first, or slice bytes.
+                // it, the rest walk to a boundary, demand
+                // ASCII first, or slice bytes, and an
+                // unfinished escape's join reads no fixed
+                // stretch at all, which is where a wide letter
+                // panicked one round later.
                 colon_at = text.as_bytes()[from..limit]
                     .iter()
                     .position(|b| *b == b':')
@@ -41759,6 +41896,106 @@ mod tests {
                 ),
                 true,
             ),
+            // The unfinished shape above has a small front in
+            // every block, which is how the join behind it
+            // shipped a square a flat table couldn't say
+            // anything about. Many classes in one block here
+            // share one long unfinished atom, a `25` chain
+            // behind the join makes the rounds many, and the
+            // plainer `%25]41` spelling stands beside it
+            // because that one already charged a clean square
+            // on its own. Classes cutting into the atom ask
+            // about a different front each, so caching one
+            // shared join wouldn't settle them, and nesting
+            // past the round bound answers from the summary in
+            // the embedded seat as readily as in the others,
+            // whether the bound is crossed at the join or
+            // inside the atom itself.
+            (
+                "zone classes in one block, long unfinished atom",
+                format!(
+                    "{zone}[{}?{}%]{}41{}",
+                    "?x@[a-z0-9.-]+".repeat(250),
+                    "a".repeat(5000),
+                    "25".repeat(30),
+                    "a".repeat(100)
+                ),
+                true,
+            ),
+            (
+                "zone classes in one block, plain unfinished atom",
+                format!(
+                    "{zone}[{}?{}%25]41{}",
+                    "?x@[a-z0-9.-]+".repeat(250),
+                    "a".repeat(5000),
+                    "a".repeat(100)
+                ),
+                true,
+            ),
+            (
+                "zone classes cutting into an unfinished atom",
+                format!(
+                    "{zone}[{}%]{}41{}",
+                    "aaaa[?x@[a-z0-9.-]+]".repeat(400),
+                    "25".repeat(30),
+                    "a".repeat(100)
+                ),
+                true,
+            ),
+            (
+                "zone classes cutting into a plain unfinished atom",
+                format!(
+                    "{zone}[{}%25]41{}",
+                    "aaaa[?x@[a-z0-9.-]+]".repeat(400),
+                    "a".repeat(100)
+                ),
+                true,
+            ),
+            (
+                "zone nesting past the bound behind the join",
+                format!(
+                    "{zone}[{}?{}%]{}41{}",
+                    "?x@[a-z0-9.-]+".repeat(250),
+                    "a".repeat(5000),
+                    "25".repeat(40),
+                    "a".repeat(100)
+                ),
+                true,
+            ),
+            (
+                "zone classes in one block, overnested atom",
+                format!(
+                    "{zone}[{}?{}%{}41]{}",
+                    "?x@[a-z0-9.-]+".repeat(250),
+                    "a".repeat(5000),
+                    "25".repeat(40),
+                    "a".repeat(100)
+                ),
+                true,
+            ),
+            (
+                "zone classes cutting into an overnested atom",
+                format!(
+                    "{zone}[{}%{}41]{}",
+                    "aaaa[?x@[a-z0-9.-]+]".repeat(400),
+                    "25".repeat(40),
+                    "a".repeat(100)
+                ),
+                true,
+            ),
+            // A wide letter where a fixed stretch behind the
+            // join used to cut, in the charged table as well as
+            // on the routes, since that stretch panicked
+            // rather than costing anything.
+            (
+                "zone unfinished atom, wide letter behind the join",
+                format!(
+                    "{zone}[?x@[a-z0-9.-]+?%25]41{}\u{e9}{}",
+                    "a".repeat(1021),
+                    "a".repeat(100)
+                ),
+                true,
+            ),
         ];
         for (name, chain, refused) in &chains {
             for seat in ["embedded", "header", "input", "record"] {
@@ -42110,6 +42347,7 @@ mod tests {
             format!("{}%41abc123456", "a[?x@[a-z0-9.-]+?]".repeat(30)),
             format!("%41{}abc123456", "a[?x@[a-z0-9.-]+?]".repeat(30)),
             format!("{}41{}", "[?x@[a-z0-9.-]+?%25]".repeat(20), "a".repeat(112)),
+            "[?x@[a-z0-9.-]+?elasticsearch8.1%25%]331".to_string(),
             format!(
                 "{}{}?dXNlcj/wYXNz",
                 "[?x@[a-z0-9.-]+?o/r@3cda9943ff3f]".repeat(20),
@@ -42213,6 +42451,39 @@ mod tests {
                 "a=".repeat(25)
             ),
             format!("{}éabc123456", "a".repeat(104)),
+            // Escapes left unfinished at several rounds at
+            // once, where the join behind them finishes the
+            // earliest one first; a cluster whose hex
+            // characters are themselves escaped, so few
+            // characters stand for a long raw stretch; nesting
+            // at and past the round bound; and wide letters
+            // around a join, which no fixed byte count may cut.
+            "elasticsearch8.1%25%331".to_string(),
+            format!("{}%25%34%41{}", "a".repeat(56), "b".repeat(56)),
+            format!("{}%2525%25%34{}", "a".repeat(56), "b".repeat(56)),
+            format!("{}%25a%34{}", "a".repeat(56), "b".repeat(56)),
+            format!("{}%%41{}", "a".repeat(56), "b".repeat(56)),
+            format!("{}%25%32%35%34%31{}", "a".repeat(56), "b".repeat(56)),
+            format!("{}%{}41{}", "a".repeat(56), "25".repeat(31), "b".repeat(56)),
+            format!("{}%{}41{}", "a".repeat(56), "25".repeat(32), "b".repeat(56)),
+            format!("{}%{}41{}", "a".repeat(56), "25".repeat(40), "b".repeat(56)),
+            format!(
+                "{}%{}41{}",
+                "a".repeat(56),
+                "25".repeat(40),
+                "\u{e9}".repeat(56)
+            ),
+            format!(
+                "{}%25{}\u{20000}{}",
+                "a".repeat(56),
+                "b".repeat(56),
+                "c".repeat(56)
+            ),
+            format!("a={}%25]41{}", "a".repeat(56), "b".repeat(56)),
+            format!("{}.%25{}", "a".repeat(56), "b".repeat(56)),
+            format!("....{}%34....", "a".repeat(56)),
+            format!("{}%zz{}", "a".repeat(56), "b".repeat(56)),
+            format!("{}%2f{}", "a".repeat(56), "b".repeat(56)),
         ];
         let (mut splits, mut shaped_atoms) = (0usize, 0usize);
         for text in &atoms {
