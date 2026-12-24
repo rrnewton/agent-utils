@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-08cd9d434584a0b31c835542621f0f4e71be378d3021d610a1305fec4fdacc2f",
+  "op_id": "op-help-ev2",
+  "op_fingerprint": "b5cf83a5c3d3a08e1c8283e0983535a9e306dcf51e46e33b0c5fd90308666610",
+  "assignment_id": "suite10-helpaudit",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 318,
+  "causal_predecessors": [
+    "evt-d87523318a3b5285bb98b837ba2ff3a51ce8ac0a128ac2836c481fbb78092ea7"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-help-worker",
+    "agent_generation_digest": "sha256:help-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:34:15.422412607Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-62128d440055",
+        "kind": "handoff",
+        "reference": "ai_docs/plans/2026-12-23-suite10-dogfood-log.md",
+        "text": "14 help/behavior mismatches logged with probes, plus 2 non-help findings; not covered: two-machine merge, redact --apply, outbox claim replay, -h summaries, --json on every verb. ai_docs/plans/2026-12-23-suite10-typed-assignments.md shows a modification in this worktree that this lane did not make"
+      }
+    }
+  },
+  "hash": "8c31ac028ba23ac521a8ea832a4c6b601f29501dee34d5b2321c5c06da0bd09a"
+}
