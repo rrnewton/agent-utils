@@ -9152,7 +9152,7 @@ fn dated_atom(w: &str) -> bool {
     };
     let at = time_zone.find(['Z', '+', '-']).unwrap_or(time_zone.len());
     let (time, zone) = time_zone.split_at(at);
-    let (time, fraction) = match time.split_once('.') {
+    let (time, fraction) = match time.split_once(['.', ',']) {
         Some((time, fraction)) => (time, Some(fraction)),
         None => (time, None),
     };
@@ -9168,7 +9168,8 @@ fn dated_atom(w: &str) -> bool {
             .collect()
     };
     let time_ok = (1..=3).contains(&fields.len())
-        && fields.iter().all(|f| digits_between(f, 2, 2))
+        && digits_between(fields[0], 1, 2)
+        && fields[1..].iter().all(|f| digits_between(f, 2, 2))
         && number(fields[0]) <= 23
         && fields.get(1).is_none_or(|m| number(m) <= 59)
         && fields.get(2).is_none_or(|s| number(s) <= 60)
@@ -10043,6 +10044,7 @@ fn canonical_atom(w: &str, lower: &str) -> bool {
         && (port_flag(w)
             || cve_id(lower)
             || cxx_package(w)
+            || soname(w)
             || distribution_version(w)
             || build_metadata_version(w)))
         || (w.len() <= 96 && (timestamped_file(w) || dated_file(w)))
@@ -10404,6 +10406,52 @@ fn cxx_package(w: &str) -> bool {
     library && segment_budget(w)
 }
 
+/// A CamelCase library's soname: `libQt5Core.so.5`,
+/// `libQt6Widgets.so.6`, `libKF5ConfigCore.so.5.15.2`. The
+/// general three-run component keeps its tail lowercase,
+/// because code writes `b64encode` that way while base64 with
+/// a digit in it doesn't, and widening that arm would reopen
+/// the base64 line it draws. So the soname answers whole and
+/// bounded instead: `lib`, a short capitalised identifier, one
+/// short digit run, a CamelCase tail in the case it was written,
+/// then a library extension with the numeric components the
+/// C++ library beside it already bounds, and the whole name
+/// inside the segment budget. A four-digit run, digits in the
+/// tail, a base64 tail or a six-digit component meets the
+/// ordinary shapes again.
+fn soname(w: &str) -> bool {
+    let Some(rest) = w.strip_prefix("lib") else {
+        return false;
+    };
+    let head = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let (head, rest) = rest.split_at(head);
+    let (digits, rest) = split_digits(rest);
+    let tail = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let (tail, rest) = rest.split_at(tail);
+    if head.is_empty()
+        || head.len() > 8
+        || !head.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        || !identifier_letters(head)
+        || !digits_between(digits, 1, 2)
+        || tail.is_empty()
+        || tail.len() > 16
+        || !tail.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        || !identifier_letters(tail)
+    {
+        return false;
+    }
+    let components = |s: &str| {
+        let parts: Vec<&str> = s.split('.').collect();
+        (1..=3).contains(&parts.len()) && parts.iter().all(|p| bounded_digits(p, 5))
+    };
+    let library = if let Some(tail) = rest.strip_prefix(".so") {
+        tail.is_empty() || tail.strip_prefix('.').is_some_and(components)
+    } else {
+        matches!(rest, ".a" | ".dll" | ".dylib")
+    };
+    library && segment_budget(w)
+}
+
 /// A distribution's own version: `3.0.2-0ubuntu1.15`,
 /// `7.81.0-1ubuntu1.15`, an epoch in `1:2.34-3ubuntu1`, a
 /// letter in the upstream in `1.1.1f-1ubuntu2.22` and
@@ -10574,6 +10622,15 @@ fn distribution_version(w: &str) -> bool {
             if parts < 2 {
                 return false;
             }
+            rest = after;
+        }
+        if let Some(after) = rest.strip_prefix("~exp") {
+            // Debian's experimental upload (`1.0-1~exp1`), one
+            // more finite revision suffix beside the backport
+            // and the PPA, taking its own one or two digits.
+            let Some(after) = bounded(after, 1, 2) else {
+                return false;
+            };
             rest = after;
         }
         if let Some(after) = rest
@@ -11228,6 +11285,39 @@ fn index_work() -> usize {
 #[cfg(test)]
 fn reset_index_work() {
     INDEX_WORK.with(|work| work.set(0));
+}
+
+// What the authority machinery examined together, for tests that
+// assert work rather than a clock. Production keeps no counter,
+// and this one stands apart from the index counter above on
+// purpose: the authority scan charged no index and no XML scan,
+// which is exactly how a token full of addresses stayed
+// quadratic beside twenty-two green production-reader shapes,
+// while folding it into `INDEX_WORK` would move those tests'
+// constants for reasons that aren't theirs. A pass charges the
+// bytes it actually travelled — a sign search the distance to
+// the sign it found, an openings or context build its whole
+// input at each call, so a suffix call still shows up whole, a
+// shaped question the segment it judged — because a fiat
+// multiple of the input is where a square hides.
+#[cfg(test)]
+thread_local! {
+    static AUTHORITY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn authority_work() -> usize {
+    AUTHORITY_WORK.with(|work| work.get())
+}
+
+#[cfg(test)]
+fn reset_authority_work() {
+    AUTHORITY_WORK.with(|work| work.set(0));
+}
+
+fn charge_authority(_bytes: usize) {
+    #[cfg(test)]
+    AUTHORITY_WORK.with(|work| work.set(work.get() + _bytes));
 }
 
 /// Whether one cut is a field for `mode`, before the comment
@@ -13996,6 +14086,7 @@ struct AuthorityOpening {
 }
 
 fn authority_openings(text: &str) -> Vec<AuthorityOpening> {
+    charge_authority(text.len());
     let bytes = text.as_bytes();
     let mut found = Vec::new();
     for at in 0..bytes.len() {
@@ -14075,13 +14166,26 @@ fn authority_openings(text: &str) -> Vec<AuthorityOpening> {
 /// caller decodes, and the record's join still has to know a
 /// `%40` ends the userinfo it opened.
 fn at_sign(text: &str) -> Option<(usize, usize)> {
-    let literal = text.find('@').map(|at| (at, at + 1));
-    let escaped = text
-        .as_bytes()
-        .windows(3)
-        .position(|w| w == b"%40")
-        .map(|at| (at, at + 3));
-    [literal, escaped].into_iter().flatten().min()
+    // One pass to whichever spelling stands first. Searching
+    // for both regardless made the missing spelling cost the
+    // whole remainder at every sign, so a comma-joined mailing
+    // list in one token paid its length for every address in
+    // it; the loops that walk signs now pay only for the
+    // distance to each one. Both marks are ASCII, so neither
+    // can straddle a character.
+    let bytes = text.as_bytes();
+    for at in 0..bytes.len() {
+        if bytes[at] == b'@' {
+            charge_authority(at + 1);
+            return Some((at, at + 1));
+        }
+        if bytes[at] == b'%' && bytes.get(at + 1..at + 3) == Some(b"40") {
+            charge_authority(at + 3);
+            return Some((at, at + 3));
+        }
+    }
+    charge_authority(text.len());
+    None
 }
 
 fn carries_at_sign(text: &str) -> bool {
@@ -14092,8 +14196,32 @@ fn carries_at_sign(text: &str) -> bool {
 /// put in brackets. An address keeps its colons; `[user:…]`
 /// doesn't become one for standing where a host belongs.
 fn bracket_host(inside: &str) -> bool {
-    let host = inside.split('%').next().unwrap_or(inside);
+    // No address spelling is longer than 45 bytes, so a zone's
+    // `%` stands inside that window or the bracket holds no
+    // host. Splitting the whole interior made every unclosed
+    // bracket in a list cost the suffix behind it. The general
+    // IPvFuture grammar isn't accepted here, because
+    // `[v1.user:FAKE-…]/x` satisfies it — unreserved characters
+    // and colons are all it asks for — so `[v1.fe80::a+en1]`
+    // keeps refusing beside a zone index that runs.
+    let window = &inside.as_bytes()[..inside.len().min(46)];
+    let (host, zone) = match window.iter().position(|b| *b == b'%') {
+        Some(at) => (&inside[..at], Some(&inside[at + 1..])),
+        None if inside.len() <= 45 => (inside, None),
+        None => return false,
+    };
+    // A zone is an interface name, at most fifteen bytes and
+    // no list inside it: `[fe80::1%eth0-FAKE-…]` and
+    // `[fe80::1%eth0,user:FAKE-…]` aren't hosts.
     host.parse::<std::net::IpAddr>().is_ok()
+        && zone.is_none_or(|zone| {
+            !zone.is_empty()
+                && zone.len() <= 15
+                && (zone.len() <= 9 || !strong_shaped_word(zone))
+                && zone
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        })
 }
 
 /// What one authority held, in ranges of the text scanned. A
@@ -14120,8 +14248,18 @@ struct AuthorityScan {
 
 /// Whether a shaped word stands in `text`, spacing and all.
 fn shaped_in_text(text: &str) -> bool {
+    charge_authority(text.len());
     text.split(spacing_char)
         .any(|word| !word.is_empty() && strong_shaped_word(word))
+}
+
+/// [`strong_shaped_word`] where the authority machinery asks
+/// it, charged at the word's width. Charging inside the
+/// predicate itself would count the line index's constant
+/// questions as authority work.
+fn authority_shaped(word: &str) -> bool {
+    charge_authority(word.len());
+    strong_shaped_word(word)
 }
 
 /// A bare shaped colon in the suffix no authority claimed: the
@@ -14131,19 +14269,13 @@ fn shaped_in_text(text: &str) -> bool {
 /// and a plain spaced password with no marker beside it is the
 /// price.
 fn bare_password(suffix: &str) -> bool {
-    let suffix = match at_sign(suffix) {
-        // Only what stands behind the last `@` can still be
-        // unfinished; an address in front doesn't finish a
-        // shaped colon behind it.
-        Some(_) => {
-            let mut rest = suffix;
-            while let Some((_, end)) = at_sign(rest) {
-                rest = &rest[end..];
-            }
-            rest
-        }
-        None => suffix,
-    };
+    // Only what stands behind the last `@` can still be
+    // unfinished; an address in front doesn't finish a
+    // shaped colon behind it.
+    let mut suffix = suffix;
+    while let Some((_, end)) = at_sign(suffix) {
+        suffix = &suffix[end..];
+    }
     bare_colons(suffix).next().is_some()
 }
 
@@ -14155,12 +14287,12 @@ fn bare_password(suffix: &str) -> bool {
 /// while a time or a ratio stays digits in every segment it
 /// has.
 fn bare_colons(suffix: &str) -> impl Iterator<Item = (usize, &str)> {
+    charge_authority(suffix.len());
     suffix.match_indices(':').filter_map(move |(at, _)| {
         let rest = &suffix[at + 1..];
         let segment = rest.split(':').next().unwrap_or(rest);
         let core = segment.trim_end_matches(['?', '#']);
-        (at > 0
-            && !core.is_empty()
+        (!core.is_empty()
             && !core.bytes().all(|b| b.is_ascii_digit())
             && (segment.len() >= 12
                 || segment.bytes().any(|b| b.is_ascii_digit())
@@ -14173,6 +14305,37 @@ fn bare_colons(suffix: &str) -> impl Iterator<Item = (usize, &str)> {
 /// its password colons.
 fn bare_strong(suffix: &str) -> bool {
     bare_colons(suffix).any(|(_, segment)| shaped_in_text(segment))
+}
+
+/// Whether shaped material stands in `text[from..]`, answered
+/// from one word list the first question builds. An empty
+/// colon asks this about everything behind its sign, and a
+/// decoded token in the record (`https://u:%20@h,` repeated)
+/// gave that question room to re-read the whole suffix at
+/// every link where nothing shaped turned up. Whole words
+/// answer from suffix sums; only the partial word behind the
+/// sign is judged on the spot, and spaced passwords can't
+/// share one, since each of them starts with the spacing that
+/// ends the last.
+fn shaped_behind(text: &str, from: usize, cache: &mut Option<Vec<(usize, usize, bool)>>) -> bool {
+    let words = cache.get_or_insert_with(|| {
+        charge_authority(text.len());
+        let mut words: Vec<(usize, usize, bool)> = spacing_words(text)
+            .into_iter()
+            .map(|(at, word)| (at, at + word.len(), strong_shaped_word(word)))
+            .collect();
+        let mut shaped = false;
+        for word in words.iter_mut().rev() {
+            shaped = shaped || word.2;
+            word.2 = shaped;
+        }
+        words
+    });
+    let next = words.partition_point(|(at, _, _)| *at <= from);
+    if next > 0 && words[next - 1].1 > from && shaped_in_text(&text[from..words[next - 1].1]) {
+        return true;
+    }
+    words.get(next).is_some_and(|(_, _, shaped)| *shaped)
 }
 
 /// Every authority a word or a joined span holds, in order.
@@ -14201,20 +14364,30 @@ fn scan_authorities(text: &str) -> AuthorityScan {
 
 fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) -> AuthorityScan {
     let openings = authority_openings(text);
-    // Every `@` once, so a list of ports doesn't read the
-    // suffix behind each one looking for the same sign.
-    let mut signs: Vec<(usize, usize)> = text
-        .match_indices('@')
-        .map(|(at, _)| (at, at + 1))
-        .chain(
-            text.as_bytes()
-                .windows(3)
-                .enumerate()
-                .filter(|(_, w)| *w == b"%40")
-                .map(|(at, _)| (at, at + 3)),
-        )
-        .collect();
-    signs.sort_unstable();
+    // Every sign, host boundary and closing bracket once, in
+    // one pass. A list of ports shouldn't read the suffix
+    // behind each one looking for the same sign, and neither
+    // should a host with no path behind it (`https:u@h,`
+    // repeated) or a bracket nobody closed (`https://[a@b,`
+    // repeated), which were the squares standing beside the
+    // sign search itself.
+    charge_authority(text.len());
+    let mut signs: Vec<(usize, usize)> = Vec::new();
+    let mut boundaries: Vec<usize> = Vec::new();
+    let mut closers: Vec<usize> = Vec::new();
+    for (at, c) in text.char_indices() {
+        match c {
+            '@' => signs.push((at, at + 1)),
+            '%' if text.as_bytes().get(at + 1..at + 3) == Some(b"40") => {
+                signs.push((at, at + 3));
+            }
+            '/' | '\\' | '?' | '#' => boundaries.push(at),
+            ']' => closers.push(at),
+            c if spacing_char(c) => boundaries.push(at),
+            _ => {}
+        }
+    }
+    let mut shaped_cache: Option<Vec<(usize, usize, bool)>> = None;
     let first_sign = |from: usize| {
         signs
             .get(signs.partition_point(|(at, _)| *at < from))
@@ -14234,6 +14407,12 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
     }
     let mut next = 0;
     let mut finished = 0;
+    // The ranges authorities took, so the finish can ask the
+    // gaps between them. A bare item in the middle of a list
+    // isn't in the suffix behind the last authority, and
+    // asking only that suffix is how a finished link behind
+    // the item sheltered it.
+    let mut taken: Vec<(usize, usize)> = Vec::new();
     let mut ambiguous: Option<bool> = None;
     // A pending authority stands at the head with no opening of
     // its own; separators there are its own where nothing of
@@ -14284,9 +14463,9 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
         }
         let mut bracket = false;
         if text[from..].starts_with('[') {
-            if let Some(rel) = text[from..].find(']') {
-                if bracket_host(&text[from + 1..from + rel]) {
-                    from = from + rel + 1;
+            if let Some(&close) = closers.get(closers.partition_point(|at| *at <= from)) {
+                if bracket_host(&text[from + 1..close]) {
+                    from = close + 1;
                     bracket = true;
                 }
             }
@@ -14295,9 +14474,11 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
             .char_indices()
             .find(|(_, c)| matches!(c, ':' | '/' | '\\' | '?' | '#' | '@'))
             .map(|(rel, c)| (from + rel, c));
+        charge_authority(special.map_or(text.len() - from, |(mark, _)| mark - from + 1));
         if let Some(later) = openings.get(next).filter(|later| {
             later.start >= at && special.is_none_or(|(mark, _)| later.start <= mark)
         }) {
+            taken.push((opening.start, later.start));
             current = Some((
                 *later,
                 false,
@@ -14316,16 +14497,18 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
                     was_dotted || text[at..].contains('.'),
                     at == text.len(),
                     schemeful,
-                    was_shaped || strong_shaped_word(&text[at..]),
+                    was_shaped || authority_shaped(&text[at..]),
                 ));
             }
-            return finish_scan(scan, text, finished, ambiguous);
+            taken.push((opening.start, text.len()));
+            return finish_scan(scan, text, finished, ambiguous, &taken);
         };
         match c {
             '@' => {
-                let host_end = text[mark + 1..]
-                    .find(|c: char| matches!(c, '/' | '\\' | '?' | '#') || spacing_char(c))
-                    .map_or(text.len(), |rel| mark + 1 + rel);
+                let host_end = boundaries
+                    .get(boundaries.partition_point(|at| *at <= mark))
+                    .copied()
+                    .unwrap_or(text.len());
                 scan.held.push(AuthorityHeld::Userinfo {
                     userinfo: (at, mark),
                     host: (mark + 1, host_end),
@@ -14343,15 +14526,22 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
                 // (`https://github.com:/o/r`) unless shaped
                 // material and an `@` make it a password, which
                 // is the port ambiguity with no digits in it.
-                if port_like(password) || password.starts_with(['/', '\\', '?', '#']) {
+                let segment_end = openings
+                    .get(next)
+                    .map_or(text.len(), |later| later.start)
+                    .max(mark + 1);
+                // The openings this scan already derived answer
+                // whether another link stands behind a port.
+                // Rediscovering them over the whole suffix made
+                // a token full of ports pay its length per port.
+                let later_opening = openings.get(next).is_some_and(|later| later.start > mark);
+                if port_like(password, &text[mark + 1..segment_end], later_opening)
+                    || password.starts_with(['/', '\\', '?', '#'])
+                {
                     // A later `@` in the same span makes shaped
                     // material behind the digits a password;
                     // without one in the span, the join decides
                     // whether to go looking for it.
-                    let segment_end = openings
-                        .get(next)
-                        .map_or(text.len(), |later| later.start)
-                        .max(mark + 1);
                     let shaped = shaped_in_text(&text[mark + 1..segment_end]);
                     if shaped {
                         if let Some((sign, end)) = first_sign(mark + 1) {
@@ -14366,14 +14556,16 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
                                 scan.tail = Some(Unfinished::Password);
                                 return scan;
                             }
-                            push_userinfo(&mut scan, text, at, sign, end, opening);
+                            push_userinfo(&mut scan, text, at, sign, end, opening, &boundaries);
                             finished = end;
+                            taken.push((opening.start, finished));
                             skip_openings(&openings, &mut next, finished);
                             continue;
                         }
                     }
                     ambiguous = Some(ambiguous.unwrap_or(false) || shaped);
                     finished = mark + 1;
+                    taken.push((opening.start, finished));
                     continue;
                 }
                 if let Some((sign, end)) = first_sign(mark + 1) {
@@ -14382,14 +14574,17 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
                     // whole span the join took. Stopping at the
                     // first `@` here is how a refusal recorded
                     // the password it had just refused.
-                    if password.starts_with(spacing_char) && shaped_in_text(&text[end..]) {
+                    if password.starts_with(spacing_char)
+                        && shaped_behind(text, end, &mut shaped_cache)
+                    {
                         scan.held.push(AuthorityHeld::Password);
                         scan.tail = Some(Unfinished::Password);
                         scan.password_start = Some(at);
                         return scan;
                     }
-                    push_userinfo(&mut scan, text, at, sign, end, opening);
+                    push_userinfo(&mut scan, text, at, sign, end, opening, &boundaries);
                     finished = end;
+                    taken.push((opening.start, finished));
                     skip_openings(&openings, &mut next, finished);
                     continue;
                 }
@@ -14399,10 +14594,11 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
                 return scan;
             }
             _ => {
-                if strong_shaped_word(&text[at..mark]) {
+                if authority_shaped(&text[at..mark]) {
                     if let Some((sign, end)) = first_sign(mark) {
-                        push_userinfo(&mut scan, text, at, sign, end, opening);
+                        push_userinfo(&mut scan, text, at, sign, end, opening, &boundaries);
                         finished = end;
+                        taken.push((opening.start, finished));
                         skip_openings(&openings, &mut next, finished);
                         continue;
                     }
@@ -14411,8 +14607,9 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
                 finished = mark + c.len_utf8();
             }
         }
+        taken.push((opening.start, finished));
     }
-    finish_scan(scan, text, finished, ambiguous)
+    finish_scan(scan, text, finished, ambiguous, &taken)
 }
 
 fn push_userinfo(
@@ -14422,10 +14619,12 @@ fn push_userinfo(
     sign: usize,
     after: usize,
     opening: AuthorityOpening,
+    boundaries: &[usize],
 ) {
-    let host_end = text[after..]
-        .find(|c: char| matches!(c, '/' | '\\' | '?' | '#') || spacing_char(c))
-        .map_or(text.len(), |rel| after + rel);
+    let host_end = boundaries
+        .get(boundaries.partition_point(|at| *at < after))
+        .copied()
+        .unwrap_or(text.len());
     scan.held.push(AuthorityHeld::Userinfo {
         userinfo: (at, sign),
         host: (after, host_end),
@@ -14442,62 +14641,471 @@ fn skip_openings(openings: &[AuthorityOpening], next: &mut usize, finished: usiz
     }
 }
 
+/// What makes a token hold a list, an address or a path
+/// rather than free text standing alone.
+fn list_context(c: char) -> bool {
+    matches!(
+        c,
+        ',' | ';'
+            | '|'
+            | '&'
+            | '@'
+            | '/'
+            | '\\'
+            | '?'
+            | '#'
+            | '='
+            | '、'
+            | '；'
+            | '｜'
+            | '／'
+            | '，'
+            | '？'
+            | '＃'
+            | '＝'
+            | '＠'
+    )
+}
+
+/// Whether a word in front of a spaced item looks like a link,
+/// an address or a list item rather than prose. Any comma or
+/// slash was too much: `and/or commit:3cda9943ff3f` and
+/// `Results, host:buildhost030` refused as headers, because
+/// ordinary prose carries both constantly. A link followed
+/// directly by a labelled sha is genuinely indistinguishable
+/// from a link followed by a password, so that one stays a
+/// named price; prose punctuation doesn't have to.
+fn spaced_context(word: &str) -> bool {
+    if word.chars().all(list_context) {
+        return true;
+    }
+    // Percent context counts in the record too, where the
+    // words were split before anything decoded them.
+    if word.contains('%') {
+        if let Some(decoded) = percent_decoded(word) {
+            // An encoded mark is deliberate context however
+            // prose would read it decoded (`a%2Fb` isn't
+            // `and/or`).
+            if decoded != word && (decoded.contains(list_context) || spaced_context(&decoded)) {
+                return true;
+            }
+        }
+    }
+    if word.contains('@') || word.starts_with(['/', '\\']) {
+        return true;
+    }
+    let ends_sep = word
+        .trim_end_matches([')', ']', '}', '>', '"', '\'', '`'])
+        .ends_with([',', ';', '|', '&']);
+    // A bare host, an address, a bracketed host and an
+    // endpoint path are linkish on their own; one slash
+    // between two words (`and/or`) is prose.
+    let host = word.trim_end_matches([')', ']', '}', '>', '"', '\'', '`', ',', ';']);
+    let bare_host = bracket_host(host.trim_matches(['[', ']']))
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || host.rsplit_once(':').is_some_and(|(h, p)| {
+            !h.is_empty()
+                && digits_between(p, 1, 5)
+                && (h.contains('.') || !h.contains(['/', '\\']))
+        })
+        || (host.contains('.')
+            && host
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_')));
+    bare_host
+        || word.matches(['/', '\\']).count() >= 2
+        || word
+            .char_indices()
+            .any(|(at, c)| matches!(c, '?' | '#' | '=') && at + 1 < word.len())
+        || (word.contains('.') && (word.contains(['/', '\\', '?', '#']) || ends_sep))
+        || (ends_sep && word.contains(['/', '\\', '=', '?', '#']))
+        || !authority_openings(word).is_empty()
+}
+/// An address or a clock, in the case it was written. A
+/// fractional time is shaped segment by segment
+/// (`00.123456Z` alone is), so the whole spelling has to
+/// answer the way a dated atom does.
+fn ip_or_clock(s: &str) -> bool {
+    let s = s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | ','
+        )
+    });
+    // The zone has to be a zone whole, which the bracket
+    // reader doesn't need to know: `[fe80::1%eth0]:FAKE-…`
+    // isn't an address with a long zone.
+    let address = match s.split_once('%') {
+        Some((host, zone)) => {
+            host.parse::<std::net::IpAddr>().is_ok()
+                && !zone.is_empty()
+                && zone.len() <= 15
+                && (zone.len() <= 9 || !strong_shaped_word(zone))
+                && zone
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        }
+        None => s.parse::<std::net::IpAddr>().is_ok(),
+    };
+    // Lowercase `t`/`z`, a named zone and Java's bracketed
+    // zone are the same instant; a UUID behind a label is the
+    // identifier it validates as.
+    let dated = dated_atom(s)
+        || dated_atom(&s.replace('t', "T").replace('z', "Z"))
+        || [
+            "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT", "UTC", "GMT",
+        ]
+        .iter()
+        .any(|zone| s.strip_suffix(zone).is_some_and(dated_atom))
+        || (s.ends_with(']')
+            && s.rsplit_once('[').is_some_and(|(head, zone)| {
+                dated_atom(head)
+                    && zone[..zone.len() - 1]
+                        .chars()
+                        .all(|c| c.is_alphabetic() || matches!(c, '/' | '_' | '-' | '+'))
+            }));
+    let uuid = s.rsplit(':').next().is_some_and(|id| {
+        let parts: Vec<&str> = id.split('-').collect();
+        parts.len() == 5
+            && [8, 4, 4, 4, 12]
+                .iter()
+                .zip(&parts)
+                .all(|(n, p)| p.len() == *n && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    if dated || address || uuid {
+        return true;
+    }
+    let rest = ["Z", "z", "AM", "PM", "am", "pm", "EST", "UTC", "GMT"]
+        .iter()
+        .find_map(|suffix| s.strip_suffix(suffix))
+        .unwrap_or(s);
+    let (time, offset_ok) = match rest.find(['+', '-']) {
+        Some(at) if at > 0 => {
+            let offset = &rest[at + 1..];
+            let ok = match offset.split_once(':') {
+                Some((h, m)) => {
+                    digits_between(h, 2, 2)
+                        && digits_between(m, 2, 2)
+                        && h.parse::<u32>().is_ok_and(|h| h <= 14)
+                        && m.parse::<u32>().is_ok_and(|m| m <= 59)
+                }
+                None => {
+                    digits_between(offset, 2, 2)
+                        || (digits_between(offset, 4, 4)
+                            && offset[..2].parse::<u32>().is_ok_and(|h| h <= 14)
+                            && offset[2..].parse::<u32>().is_ok_and(|m| m <= 59))
+                }
+            };
+            (&rest[..at], ok)
+        }
+        _ => (rest, true),
+    };
+    let (time, fraction) = match time.split_once(['.', ',']) {
+        Some((time, fraction)) => (time, Some(fraction)),
+        None => (time, None),
+    };
+    let fields: Vec<&str> = time.split(':').collect();
+    offset_ok
+        && (2..=3).contains(&fields.len())
+        && digits_between(fields[0], 1, 2)
+        && fields[1..].iter().all(|f| digits_between(f, 2, 2))
+        && fields[0].parse::<u32>().is_ok_and(|h| h <= 23)
+        && fields[1].parse::<u32>().is_ok_and(|m| m <= 59)
+        && fields
+            .get(2)
+            .is_none_or(|s| s.parse::<u32>().is_ok_and(|s| s <= 60))
+        && fraction.is_none_or(|f| digits_between(f, 1, 12))
+}
+
+/// Whether a multi-colon core is ordinary: a date, address,
+/// clock or UUID stands in it as an anchored subspan, and
+/// nothing shaped rides behind that subspan. Judging the core
+/// whole made a label, a quoted key, an XML tag or a sentence
+/// period break the exemption, so a JSON log line and a
+/// well-formed feed refused outright. Candidates start and
+/// end at boundaries within a bounded window of the colon,
+/// because no instant or address is longer, and the caller
+/// judges only the piece since its last mark or settled core,
+/// so a chain of datetimes doesn't re-read its own history.
+fn ordinary_multi_colon(core: &str, colon: usize) -> bool {
+    charge_authority(core.len());
+    let mut starts = vec![0];
+    let mut ends = vec![core.len()];
+    for (at, c) in core.char_indices() {
+        if !c.is_alphanumeric() {
+            starts.push(at + c.len_utf8());
+            ends.push(at);
+        }
+    }
+    for &start in &starts {
+        if start > colon || colon - start > 72 {
+            continue;
+        }
+        for &end in &ends {
+            if end <= colon || end - start > 96 || end <= start {
+                continue;
+            }
+            let cand = &core[start..end];
+            let suffix = &core[end..];
+            let suffix_ok = suffix.is_empty()
+                || suffix == "."
+                || (suffix
+                    .starts_with(['<', '>', '"', '\'', '`', ')', ']', '}', ',', ';', '!', '?'])
+                    && !shaped_in_text(suffix))
+                || (suffix.starts_with('.')
+                    && suffix[1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic())
+                    && !shaped_in_text(suffix));
+            if cand.contains(':')
+                && ip_or_clock(cand)
+                && suffix_ok
+                && !shaped_in_text(&core[..start])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Where a bare list item/// The end of an instant or address starting at `start`, when
+/// one stands there. A datetime's first colon reads as an
+/// assignment whose key is the date, and handing its whole
+/// suffix to the benign reader made a field file full of
+/// datetimes quadratic beside refusing a sentence-ending one.
+fn ordinary_at(text: &str, start: usize) -> Option<usize> {
+    let rest = &text[start..(start + 96).min(text.len())];
+    let mut ends = vec![rest.len()];
+    for (at, c) in rest.char_indices() {
+        if !c.is_alphanumeric() {
+            ends.push(at);
+        }
+    }
+    ends.into_iter()
+        .filter(|end| *end > 0 && rest[..*end].contains(':') && ip_or_clock(&rest[..*end]))
+        .max()
+        .map(|end| start + end)
+}
+
+/// Where a bare list item's claimed password begins in one
+/// word, when a gap between authorities holds one.
+///
+/// The head test is inverted from the guard it replaces,
+/// which listed the characters a name may hold and therefore
+/// had one spelling too: `user+tag` and `~user` are ordinary
+/// usernames, `üser` and `user%x` aren't furniture, and a
+/// bracket in front of a plain name joined its head and
+/// sheltered the password behind it. What the guard actually
+/// protected was narrower. In an escaped named credential the
+/// last separator before the colon is the backslash of its
+/// closing quote, so the head is exactly that quote, and a
+/// quoted key (`{"a":1,"sha":"abc123456"}`) ends in one too.
+/// Only a quoted key with a quoted value keeps that price,
+/// while furniture around a name, a stray trailing quote, or
+/// an empty item where a name would stand doesn't matter and
+/// isn't enumerated either.
+///
+/// Every shaped colon gets asked, not the first one, since a
+/// furniture-headed colon used to hide the item behind it and
+/// a plain segment in front of the shaped one
+/// (`user:x:FAKE-…:xx`) put a colon in the head. A colon in
+/// the head also means the segment may have lost the context
+/// that made it ordinary, so a fractional datetime or a zoned
+/// address in a list answers whole before the claim lands,
+/// and a colon right behind that core still gets judged.
+///
+/// Context may stand anywhere in the word, behind the item
+/// as readily as in front of it, and a link, address or list
+/// item within four words in front counts too, because a
+/// space after a comma is a list and one ordinary item in a
+/// space-separated list isn't prose. A bare shaped colon with
+/// nothing of the kind near it keeps its standing price, and
+/// so does prose punctuation, which `spaced_context` doesn't
+/// call a link.
+fn bare_item_start(
+    text: &str,
+    words: &[(usize, &str)],
+    at: usize,
+    taken: &[(usize, usize)],
+    contexts: &[bool],
+) -> Option<usize> {
+    let (word_start, word) = words[at];
+    // Every list mark in the word once, and the spaced context
+    // once: reverse-scanning the prefix at every shaped colon
+    // made a colon chain whose context sat far away, or didn't
+    // exist, pay its length per colon.
+    charge_authority(word.len());
+    let marks: Vec<(usize, usize)> = word
+        .char_indices()
+        .filter(|(_, c)| list_context(*c))
+        .map(|(at, c)| (at, at + c.len_utf8()))
+        .collect();
+    let spaced = (1..=5).any(|back| at >= back && contexts[at - back])
+        || (1..=5).any(|ahead| contexts.get(at + ahead).copied().unwrap_or(false));
+    if marks.is_empty() && !spaced {
+        return None;
+    }
+    let mut ordinary_until = 0;
+    let mut mark_at = 0;
+    let mut taken_at = 0;
+    for (colon, segment) in bare_colons(word) {
+        let colon_abs = word_start + colon;
+        while marks.get(mark_at).is_some_and(|(mark, _)| *mark < colon) {
+            mark_at += 1;
+        }
+        while taken.get(taken_at).is_some_and(|(_, to)| *to <= colon_abs) {
+            taken_at += 1;
+        }
+        if colon_abs < ordinary_until
+            || taken
+                .get(taken_at)
+                .is_some_and(|(from, to)| *from <= colon_abs && colon_abs < *to)
+            || !shaped_in_text(segment)
+        {
+            continue;
+        }
+        // Material behind an `@` in the same word is the host
+        // the sign loop and the scrubber answer for, unless a
+        // later mark starts a new item there.
+        // Context behind the item claims it only where a list
+        // separator or a fresh link stands there: a scheme's
+        // own slash and query marks (`custom:/b.com#frag?x=…`)
+        // aren't company, and a colon inside a fragment whose
+        // segment holds a query is that fragment's.
+        if mark_at == 0 && !spaced {
+            // A shaped word in front of the next mark is the
+            // item; a scheme's colon stands right against its
+            // slash, with nothing shaped between them.
+            let behind = marks.first().map_or(word.len(), |(mark, _)| *mark);
+            if behind <= colon + 1 || !shaped_in_text(&word[colon + 1..behind]) {
+                continue;
+            }
+        }
+        if mark_at > 0 && &word[marks[mark_at - 1].0..marks[mark_at - 1].1] == "#" {
+            if let Some((before, _)) = segment.split_once('?') {
+                if !shaped_in_text(before) {
+                    continue;
+                }
+            }
+        }
+        let start = if mark_at > 0 {
+            word_start + marks[mark_at - 1].1
+        } else {
+            word_start
+        };
+        let head = &text[start..colon_abs];
+        // Only a quoted key with a quoted value keeps the
+        // price: `{"sha":"abc123456"}` and the escaped named
+        // credential. A stray trailing quote (`user":FAKE-…`)
+        // isn't a quoted key in any reading.
+        let quote = |c: char| matches!(c, '"' | '\'' | '`' | '»' | '”' | '’' | '›');
+        if let Some(q) = head.chars().last().filter(|c| quote(*c)) {
+            let value = segment.trim_start_matches('\\');
+            let paired = (head.matches(q).count() >= 2 || head.len() == q.len_utf8())
+                && value.starts_with(q)
+                && value[q.len_utf8()..].contains(q);
+            if paired {
+                continue;
+            }
+        }
+        if head.contains(':') {
+            let core_end = marks
+                .get(mark_at)
+                .map_or(colon_abs + 1 + segment.len(), |(mark, _)| {
+                    (word_start + mark).min(colon_abs + 1 + segment.len())
+                })
+                .max(colon_abs + 1);
+            let piece = start.max(ordinary_until);
+            let piece = if piece < colon_abs {
+                piece + text[piece..colon_abs].len()
+                    - text[piece..colon_abs].trim_start_matches(':').len()
+            } else {
+                piece
+            };
+            if ordinary_multi_colon(&text[piece..core_end], colon_abs - piece) {
+                // Shaped material behind the instant's separator
+                // is still the segment's, the way a single
+                // colon's segment holds it whole.
+                if shaped_in_text(&text[core_end..colon_abs + 1 + segment.len()]) {
+                    return Some(start);
+                }
+                ordinary_until = core_end;
+                continue;
+            }
+        }
+        return Some(start);
+    }
+    // An encoded colon is still the item's colon in the
+    // record, where words were split before decoding.
+    if spaced && word.contains('%') {
+        if let Some(decoded) = percent_decoded(word) {
+            if decoded != word && bare_colons(&decoded).any(|(_, seg)| shaped_in_text(seg)) {
+                return Some(word_start);
+            }
+        }
+    }
+    None
+}
+
 fn finish_scan(
     mut scan: AuthorityScan,
     text: &str,
     finished: usize,
     ambiguous: Option<bool>,
+    taken: &[(usize, usize)],
 ) -> AuthorityScan {
-    // A bare shaped password that reached an `@` in the
-    // suffix no opening claimed (`…,user:FAKE-…?x @host`, a
-    // scheme with one separator beside it). Strong material
-    // behind the colon is the line, since a note beside a
-    // mention isn't a password.
-    let mut rest = &text[finished..];
-    while let Some((sign, end)) = at_sign(rest) {
-        let before = &rest[..sign];
-        if bare_strong(before) {
-            scan.held.push(AuthorityHeld::Password);
-            break;
+    // A bare shaped password that reached an `@` in a gap no
+    // opening claimed (`…,user:FAKE-…?x @host`, a scheme with
+    // one separator beside it, an item in the middle of a
+    // list). Strong material behind the colon is the line,
+    // since a note beside a mention isn't a password.
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0;
+    for &(from, to) in taken {
+        if from > cursor {
+            gaps.push((cursor, from));
         }
-        rest = &rest[end..];
+        cursor = cursor.max(to);
+    }
+    if cursor < text.len() {
+        gaps.push((cursor, text.len()));
+    }
+    'gaps: for &(from, to) in &gaps {
+        let mut rest = &text[from..to];
+        while let Some((sign, end)) = at_sign(rest) {
+            if bare_strong(&rest[..sign]) {
+                scan.held.push(AuthorityHeld::Password);
+                break 'gaps;
+            }
+            rest = &rest[end..];
+        }
     }
     // Strong material in a token that already holds a list,
     // an address or a path isn't free text standing alone, so
-    // it claims the token even where no `@` follows it
-    // (`https://e.com/a,user:FAKE-…:xx`). A bare shaped colon
-    // with nothing of the kind beside it keeps the standing
-    // prices: alone it stays, and four plain words are its
-    // bound.
+    // it claims the span even where no `@` follows it
+    // (`https://e.com/a,user+tag:FAKE-…:xx`), wherever in the
+    // list it stands, and a spaced list item claims the way
+    // the tight one does. A bare shaped colon with nothing of
+    // the kind beside it keeps the standing prices: alone it
+    // stays, and four plain words are its bound.
     if scan.password_start.is_none() {
-        let suffix = &text[finished..];
-        let token = suffix.split(spacing_char).next().unwrap_or(suffix);
-        // What stands behind the last `@` in the token, with
-        // that `@` itself counting as the context.
-        let (offset, item) = match token.rfind('@') {
-            Some(sign) => (sign + 1, &token[sign + 1..]),
-            None => (0, token),
-        };
-        if let Some((colon, _)) = bare_colons(item).find(|(_, segment)| shaped_in_text(segment)) {
-            let before = &text[..finished + offset + colon];
-            if before.contains([',', ';', '|', '&', '@', '/', '\\']) {
-                let start = before
-                    .rfind([',', ';', '|', '&', '@', '/', '\\'])
-                    .map_or(finished + offset, |mark| mark + 1);
-                // The item's head has to look like a name, since
-                // an escaped named credential in free text is a
-                // standing price and its quotes aren't one.
-                let head = &text[start..finished + offset + colon];
-                if !head.is_empty()
-                    && head
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        charge_authority(text.len());
+        let words = spacing_words(text);
+        let contexts: Vec<bool> = words.iter().map(|(_, w)| spaced_context(w)).collect();
+        for at in 0..words.len() {
+            if let Some(start) = bare_item_start(text, &words, at, taken, &contexts) {
+                scan.held.push(AuthorityHeld::Password);
+                if at_sign(&text[start..]).is_none() || taken.iter().any(|(from, _)| *from > start)
                 {
-                    scan.held.push(AuthorityHeld::Password);
-                    if at_sign(&text[start..]).is_none() {
-                        scan.password_start = Some(start);
-                    }
+                    // A claimed item with a link behind it still
+                    // has to leave the record, sign or no sign:
+                    // the `@` pass would keep everything behind
+                    // an address in that later link.
+                    scan.password_start = Some(start);
                 }
+                break;
             }
         }
     }
@@ -14531,7 +15139,8 @@ impl JoinLookahead {
         };
         for at in (0..words.len()).rev() {
             let word = words[at].1;
-            look.at[at] = if carries_at_sign(word) {
+            let sign = at_sign(word);
+            look.at[at] = if sign.is_some() {
                 Some(at)
             } else {
                 look.at[at + 1]
@@ -14539,9 +15148,9 @@ impl JoinLookahead {
             // An address isn't the shaped word itself, however
             // its digits spell it: what stands in front of its
             // sign has to be shaped for the word to count.
-            let shaped_word = match at_sign(word) {
-                Some((sign, _)) => strong_shaped_word(&word[..sign]),
-                None => strong_shaped_word(word),
+            let shaped_word = match sign {
+                Some((sign, _)) => authority_shaped(&word[..sign]),
+                None => authority_shaped(word),
             };
             look.shaped[at] = if shaped_word && authority_openings(word).is_empty() {
                 Some(at)
@@ -14639,7 +15248,7 @@ fn authority_lookahead(
             Some(Unfinished::EmptyPassword) => {
                 let shaped_next = words
                     .get(j + 1)
-                    .is_some_and(|(_, w)| strong_shaped_word(w) || carries_at_sign(w));
+                    .is_some_and(|(_, w)| authority_shaped(w) || carries_at_sign(w));
                 return (empty_password_upto(words, j, look).is_some()
                     || (schemeful && !dotted && shaped_next))
                     .then_some((j, scan.tail));
@@ -14682,6 +15291,31 @@ fn authority_lookahead(
 fn joined_word_ranges(text: &str, words: &[(usize, &str)]) -> Vec<(usize, usize)> {
     let look = JoinLookahead::new(words);
     let next_at = &look.at;
+    let contexts: Vec<bool> = words.iter().map(|(_, w)| spaced_context(w)).collect();
+    let bare: Vec<bool> = (0..words.len())
+        .map(|at| {
+            bare_item_start(text, words, at, &[], &contexts).is_some()
+                && (authority_openings(words[at].1).is_empty()
+                    || scan_authorities(words[at].1)
+                        .held
+                        .iter()
+                        .any(|h| matches!(h, AuthorityHeld::Password)))
+        })
+        .collect();
+    // Whitespace gaps before each word, summed once. The bare
+    // bound used to count them all the way to the next `@`
+    // word at every step of every range, so bare chains with
+    // one address at the end paid the word list per range,
+    // spaced and invisible spellings alike.
+    let mut white_gaps = vec![0usize; words.len() + 1];
+    for j in 1..words.len() {
+        white_gaps[j + 1] = white_gaps[j]
+            + usize::from(
+                text[words[j - 1].0 + words[j - 1].1.len()..words[j].0]
+                    .chars()
+                    .any(char::is_whitespace),
+            );
+    }
     let mut ranges = Vec::new();
     let mut at = 0;
     while at < words.len() {
@@ -14709,7 +15343,7 @@ fn joined_word_ranges(text: &str, words: &[(usize, &str)]) -> Vec<(usize, usize)
                         at = upto;
                         break;
                     }
-                    if !(invisible || carries_at || strong_shaped_word(next)) {
+                    if !(invisible || carries_at || authority_shaped(next)) {
                         break;
                     }
                     at += 1;
@@ -14757,16 +15391,8 @@ fn joined_word_ranges(text: &str, words: &[(usize, &str)]) -> Vec<(usize, usize)
                     // the span is. Without an `@` coming it still
                     // ends the join, and the bound itself doesn't
                     // move: five plain words keep theirs.
-                    let punctuation_reaches = next_at[at + 1].is_some_and(|sign| {
-                        let white = (at + 1..sign)
-                            .filter(|j| {
-                                text[words[j - 1].0 + words[j - 1].1.len()..words[*j].0]
-                                    .chars()
-                                    .any(char::is_whitespace)
-                            })
-                            .count();
-                        plain + white <= 4
-                    });
+                    let punctuation_reaches = next_at[at + 1]
+                        .is_some_and(|sign| plain + (white_gaps[sign] - white_gaps[at + 1]) <= 4);
                     if !(invisible
                         || carries_at
                         || (plain < 4
@@ -14782,6 +15408,22 @@ fn joined_word_ranges(text: &str, words: &[(usize, &str)]) -> Vec<(usize, usize)
                         plain += 1;
                     }
                 }
+            }
+        }
+        // A bare list item behind spacing joins the span that
+        // carries its context, plain items in between included,
+        // so the call and the record read it where the tight
+        // spelling already stood. A fresh opening answers on
+        // its own, as it always has, and a shaped path behind
+        // one isn't a bare item.
+        if contexts[first..=at].iter().any(|c| *c) {
+            if let Some(next) = (at + 1..(at + 6).min(words.len())).find(|n| bare[*n]) {
+                at = next;
+            }
+        }
+        if bare[first..=at].iter().any(|b| *b) {
+            if let Some(next) = (at + 1..(at + 6).min(words.len())).find(|n| contexts[*n]) {
+                at = next;
             }
         }
         ranges.push((first, at));
@@ -14886,7 +15528,15 @@ fn query_plus_spaced(text: &str, one_value: bool) -> Option<String> {
             }
         }
         if spacing_char(c) {
-            if !one_value {
+            // An open query is the only seat that needs to read
+            // through spacing in one value. A fragment doesn't,
+            // since nothing form-decodes it, and keeping it open
+            // across a space only sheltered the bare second link
+            // behind that space (`https://a.com#frag
+            // b.com?x=Bearer+…` ran in a header and as a homepage
+            // while the field file beside them refused). A line
+            // of text still ends every seat at its spacing.
+            if !one_value || seat == Seat::Fragment {
                 seat = Seat::Path;
             }
             continue;
@@ -15468,6 +16118,9 @@ fn line_credential_indexed(
         )
     });
     for (index, assignment) in assignments.iter().enumerate() {
+        if ordinary_at(line, assignment.key_start).is_some_and(|end| end > assignment.sep_at) {
+            continue;
+        }
         let rest = &line[assignment.value_at..];
         // The separator says what may introduce the next field:
         // parameters behind an `=`, config fields behind a colon.
@@ -16940,14 +17593,13 @@ fn embedded_url_credential(text: &str) -> bool {
     // record. A claimed password needs no `@` in this seat
     // either, and a bare `git` or `x-access-token` still isn't
     // a token.
-    // A body is lines, though: a comment marker doesn't reach
-    // through a newline for a field on the next line, where a
-    // target value reads through its spacing whole.
+    // Spacing is spacing here too, newlines included: a
+    // list item on the next line of a header or an input body
+    // is still the list's item, and splitting lines first is
+    // how it travelled where every other spacing refused.
     let read = |text: &str| {
-        text.split(['\n', '\r']).any(|line| {
-            authority_credential(line, |userinfo, _| {
-                matches!(userinfo, "git" | "x-access-token")
-            })
+        authority_credential(text, |userinfo, _| {
+            matches!(userinfo, "git" | "x-access-token")
         })
     };
     read(text)
@@ -18254,6 +18906,53 @@ pub fn target_credential(value: &str, account: &str) -> Option<&'static str> {
         .or_else(|| decoded.as_deref().and_then(|d| target_userinfo(d, account)))
 }
 
+/// The scp-like candidates in `scp`, last `@` first, as
+/// `(user, host)` pairs whose prefix holds no path and whose
+/// host holds no further `@`. One pass collects the signs, the
+/// colons and the first slash, because walking the signs
+/// backwards and testing the full prefix and suffix at each
+/// one made a bare address chain quadratic in a homepage and
+/// a repository value alike, however flat the authority scan
+/// beside them became.
+fn scp_candidates(scp: &str) -> Vec<(&str, &str)> {
+    charge_authority(scp.len());
+    let mut signs = Vec::new();
+    let mut colons = Vec::new();
+    let mut first_slash = None;
+    let mut slashes = Vec::new();
+    for (at, c) in scp.char_indices() {
+        match c {
+            '@' => signs.push(at),
+            ':' => colons.push(at),
+            '/' | '\\' => {
+                first_slash.get_or_insert(at);
+                slashes.push(at);
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for (index, &at) in signs.iter().enumerate().rev() {
+        if at == 0 || first_slash.is_some_and(|slash| slash < at) {
+            continue;
+        }
+        let Some(&colon) = colons.get(colons.partition_point(|c| *c <= at)) else {
+            continue;
+        };
+        let host = &scp[at + 1..colon];
+        if host.is_empty()
+            || signs.get(index + 1).is_some_and(|next| *next < colon)
+            || slashes
+                .get(slashes.partition_point(|s| *s <= at))
+                .is_some_and(|slash| *slash < colon)
+        {
+            continue;
+        }
+        found.push((&scp[..at], host));
+    }
+    found
+}
+
 /// The userinfo half of [`target_credential`], for one spelling.
 fn target_userinfo(value: &str, account: &str) -> Option<&'static str> {
     if password_shaped(value) {
@@ -18282,16 +18981,8 @@ fn target_userinfo(value: &str, account: &str) -> Option<&'static str> {
     }
     // The scp-like form, read where `repository_target` reads it.
     let scp = value.split(['?', '#']).next().unwrap_or("");
-    for (at, _) in scp.match_indices('@').rev() {
-        let (user, rest) = (&scp[..at], &scp[at + 1..]);
-        if user.is_empty() || user.contains(['/', '\\']) {
-            continue;
-        }
-        if let Some((host, _)) = rest.split_once(':') {
-            if !host.is_empty() && !host.contains(['/', '\\', '@']) {
-                return (!safe(user, None, true)).then_some("userinfo of its own");
-            }
-        }
+    if let Some((user, _)) = scp_candidates(scp).first() {
+        return (!safe(user, None, true)).then_some("userinfo of its own");
     }
     let parts = bare_parts(value);
     let first = parts.first().copied().unwrap_or("");
@@ -18522,7 +19213,7 @@ fn authority_marker(token: &str) -> Option<usize> {
 /// audit found it. Six digits aren't a port anyone writes, so
 /// `user:123456?x` claims its password, while five digits alone
 /// before a `?` stay the ambiguity a port can't be told from.
-fn port_like(password: &str) -> bool {
+fn port_like(password: &str, segment: &str, later_opening: bool) -> bool {
     let digits = password.len()
         - password
             .trim_start_matches(|c: char| c.is_ascii_digit())
@@ -18534,7 +19225,19 @@ fn port_like(password: &str) -> bool {
     rest.is_empty()
         || rest.starts_with(['/', '\\', '?', '#'])
         || rest.chars().all(|c| !c.is_alphanumeric())
-        || (rest.starts_with([',', ';']) && !authority_openings(rest).is_empty())
+        // A list separator closes a port however the list is
+        // spelled, so a valid port in a pipe list runs the way
+        // the comma spelling always did. Where no link stands
+        // behind the separator (`https://e.com:8080,docs`), the
+        // segment up to the next opening has to hold neither
+        // shaped material nor a sign, since shaped material
+        // with no `@` only marks a span ambiguous and
+        // `8080,FAKE-…` would travel on that. A plain word
+        // behind the separator is the price a port with a path
+        // already carried.
+        || (rest.starts_with([',', ';', '|', '&'])
+            && (later_opening
+                || (at_sign(segment).is_none() && !shaped_in_text(segment))))
 }
 
 /// Where a token's claimed userinfo begins, when a password
@@ -18608,6 +19311,18 @@ fn scrub_token_plain(token: &str) -> (String, bool) {
         if start >= at {
             floor = at + 1;
             continue;
+        }
+        // A shaped word where the host belongs, behind a colon
+        // (`10:30:45@FAKE-…`), isn't a host the record may
+        // keep just because the call claimed the userinfo.
+        let host = token[at + 1..]
+            .trim_start_matches('@')
+            .split(|c: char| list_context(c) || spacing_char(c))
+            .next()
+            .unwrap_or("");
+        if chunk.contains(':') && strong_shaped_word(host) {
+            out.push_str(&token[cursor..start]);
+            return (out, true);
         }
         out.push_str(&token[cursor..start]);
         cursor = at + 1;
@@ -19900,18 +20615,10 @@ pub fn repository_target(value: &str) -> Option<(Option<String>, String)> {
     // (`git@tenant:o/r@x`), so an `@` counts only when nothing before it
     // is a path and the host after it holds no further `@`.
     let scp = value.split(['?', '#']).next().unwrap_or("");
-    for (at, _) in scp.match_indices('@').rev() {
-        let (user, rest) = (&scp[..at], &scp[at + 1..]);
-        if user.is_empty() || user.contains(['/', '\\']) {
-            continue;
-        }
-        if let Some((host, _)) = rest.split_once(':') {
-            if !host.is_empty() && !host.contains(['/', '\\', '@']) {
-                let host = normalize_hostname(host);
-                if !host.is_empty() {
-                    return Some((None, host));
-                }
-            }
+    for (_, host) in scp_candidates(scp) {
+        let host = normalize_hostname(host);
+        if !host.is_empty() {
+            return Some((None, host));
         }
     }
     let parts = bare_parts(value);
@@ -27382,6 +28089,142 @@ mod tests {
         );
     }
 
+    /// A token full of addresses costs its length, through
+    /// the readers a caller actually meets.
+    ///
+    /// The authority scan charged no index and no XML scan, so
+    /// the pairs and XML tests beside this one stayed green
+    /// while a comma-joined mailing list paid its length for
+    /// every address in it: the sign search looked for both
+    /// spellings regardless, and the missing one always cost
+    /// the whole remainder. The squares beside it are in the
+    /// table too, because each one re-read a suffix the scan
+    /// had already derived — a host with no path behind it, a
+    /// port asking whether another link stands behind it, a
+    /// bracket nobody closed, an empty colon asking about
+    /// everything behind its sign in a decoded token, the bare
+    /// join counting whitespace gaps to a distant address, and
+    /// both scp loops testing a full prefix and suffix at every
+    /// sign. The counter charges the bytes each pass actually
+    /// travelled, and nothing caps a chain, so material at the
+    /// end of one still refuses.
+    #[test]
+    fn many_addresses_in_one_token_cost_their_length() {
+        fn charged<T>(name: &str, text: &str, ask: impl FnOnce() -> T) -> T {
+            reset_authority_work();
+            let answer = ask();
+            assert!(
+                authority_work() <= text.len() * 64,
+                "{name}: {} bytes cost {} examined across the authority machinery",
+                text.len(),
+                authority_work()
+            );
+            answer
+        }
+        let n = 500;
+        let shapes: Vec<(&str, String, bool)> = vec![
+            ("addresses", "a@b".repeat(n), false),
+            ("escaped addresses", "a%40b".repeat(n), false),
+            ("mailing list", "user@example.com,".repeat(n), false),
+            ("ports", "https://e.com:8080,a@b,".repeat(n), true),
+            ("hosts", "https:u@h,".repeat(n), true),
+            ("escaped hosts", "https:u:p%40h,".repeat(n), true),
+            ("brackets", format!("{}]", "https://[a@b,".repeat(n)), true),
+            ("links", "https://e.com/a,".repeat(n), false),
+        ];
+        for (name, text, credential) in &shapes {
+            assert_eq!(
+                charged(&format!("{name} field"), text, || {
+                    api_field_file_credential(text.as_bytes())
+                })
+                .is_some(),
+                *credential,
+                "{name}"
+            );
+            let clean = charged(&format!("{name} record"), text, || strip_credentials(text));
+            assert_eq!(strip_credentials(&clean), clean, "{name} record");
+        }
+        // The spaced password only becomes spaced inside the
+        // record's decoded token, so the record is its seat;
+        // the bare chains need a whole word list, which a
+        // header and the record have and a field line doesn't.
+        let spaced = "https://u:%20@h,".repeat(n);
+        charged("spaced passwords record", &spaced, || {
+            strip_credentials(&spaced)
+        });
+        for (name, text) in [
+            (
+                "bare chain",
+                format!("{}@h", "x:abc123456 a b c d ".repeat(n)),
+            ),
+            (
+                "invisible bare chain",
+                format!("{}@h", "x:abc123456\u{200b}a\u{200b}b\u{200b}".repeat(n)),
+            ),
+            ("queries", "b.com?x=1 ".repeat(n)),
+        ] {
+            charged(&format!("{name} header"), &text, || {
+                credential_header(&format!("Accept: {text}"))
+            });
+            charged(&format!("{name} record"), &text, || {
+                strip_credentials(&text)
+            });
+        }
+        // Distant or absent context, which is where the bare
+        // item loop squared beside the address shapes: every
+        // comma in the table above sits a few bytes from its
+        // item, and none of these does.
+        let dt = "2024-01-01T10:30:00.123456Z";
+        for (name, text) in [
+            ("colon chain", format!("x{}", ":abc123456".repeat(n))),
+            ("quoted shas", "\"sha\":\"abc123456\"".repeat(n)),
+            (
+                "datetimes query",
+                format!(",{}", format!("{dt}?").repeat(n)),
+            ),
+            (
+                "clocks query",
+                format!(",{}", "10:30:00.123456Z?".repeat(n)),
+            ),
+            ("zones query", format!(",{}", "[fe80::1%eth0]?".repeat(n))),
+            (
+                "datetimes field",
+                dt.to_string() + &format!(":{dt}").repeat(n),
+            ),
+        ] {
+            charged(&format!("{name} record"), &text, || {
+                strip_credentials(&text)
+            });
+            charged(&format!("{name} header"), &text, || {
+                credential_header(&format!("Accept: {text}"))
+            });
+            if name == "datetimes field" {
+                charged("datetimes field file", &text, || {
+                    api_field_file_credential(text.as_bytes())
+                });
+            }
+        }
+        let addresses = "a@b".repeat(n);
+        assert!(charged("addresses target", &addresses, || {
+            target_credential(&addresses, "octocat")
+        })
+        .is_some());
+        assert_eq!(
+            charged("addresses repository", &addresses, || {
+                repository_target(&addresses)
+            }),
+            None
+        );
+        // Material at the end of a long chain still belongs to
+        // the chain.
+        let fake = "FAKE-SYNTH-123456";
+        let tail = format!("{}https://e.com/a,user+tag:{fake}", "a@b,".repeat(n));
+        assert!(charged("material at the end", &tail, || {
+            embedded_url_credential(&tail)
+        }));
+        assert!(!strip_credentials(&tail).contains(fake));
+    }
+
     /// Clean values cost their length where the caller stands, the
     /// header's unshared Digest first among them.
     ///
@@ -31331,6 +32174,248 @@ mod tests {
         ] {
             if api_field_file_credential(format!("{doc}\n").as_bytes()).is_some() {
                 misses.push(format!("bracket control refused {doc:?}"));
+            }
+        }
+        // A list item's username has no one spelling. The
+        // guard this replaced listed the characters a name may
+        // hold, so one character changed a clean refusal into
+        // a record holding the password, and spacing after the
+        // comma did the same work as the character did.
+        for text in [
+            format!("https://e.com/a,user+tag:{fake}"),
+            format!("https://e.com/a,~user:{fake}"),
+            format!("https://e.com/a,user!x:{fake}:xx"),
+            format!("https://e.com/a,user:x:{fake}:xx"),
+            format!("https://e.com/a,(user:{fake})"),
+            format!("https://e.com/a,üser:{fake}"),
+            format!("https://e.com/a,user%x:{fake}"),
+            format!("https://e.com/a,o'reilly:{fake}"),
+            format!("https://e.com/a,user=tag:{fake}"),
+            format!("https://e.com/a,user$x:{fake}"),
+            format!("https://e.com/a,user*x:{fake}"),
+            format!("https://e.com/a,[user]:{fake}"),
+            format!("https://e.com/a,{{user}}:{fake}"),
+            format!("https://e.com/a,😀:{fake}"),
+            format!("https://e.com/a,user:::{fake}"),
+            format!("https://e.com/a,:user:{fake}"),
+            format!("https://e.com/a,:{fake}"),
+            format!("https://e.com/a,user:8080:{fake}"),
+            format!("https://e.com/a,10:30:{fake}"),
+            format!("https://e.com/a?user:{fake}"),
+            format!("https://e.com/a#user:{fake}"),
+            format!("https://e.com/a, user+tag:{fake}"),
+            format!("https://e.com/a user+tag:{fake}"),
+            format!("https://e.com/a,\tuser+tag:{fake}"),
+            format!("https://e.com/a, user:x:{fake}:xx"),
+            format!("https://e.com/a (user:{fake})"),
+            format!("a@b.com, user+tag:{fake}"),
+            format!("a@b.com user+tag:{fake}"),
+            format!("https://e.com/a, , user:{fake}"),
+            format!("https://e.com/a,2024-01-01T10:30:00.123456Z:{fake}"),
+            format!("https://e.com/a,[fe80::1%eth0]:{fake}"),
+        ] {
+            misses.extend(credential("list-item", &text));
+            if credential_header(&format!("Accept: {text}")).is_none() {
+                misses.push(format!("list-item header ran {text:?}"));
+            }
+        }
+        // The tight spellings refuse in a field file too; a
+        // spaced one there is prose until a command stands on
+        // its line, which is the field's standing distinction.
+        for text in [
+            format!("https://e.com/a,user+tag:{fake}"),
+            format!("https://e.com/a,~user:{fake}"),
+            format!("https://e.com/a,(user:{fake})"),
+            format!("curl https://e.com/a, user+tag:{fake}"),
+        ] {
+            if api_field_file_credential(format!("{text}\n").as_bytes()).is_none() {
+                misses.push(format!("list-item field ran {text:?}"));
+            }
+        }
+        // Quoted keys, dates and addresses keep their lists.
+        // A fractional datetime is shaped segment by segment,
+        // so it has to answer whole, and an escaped named
+        // credential keeps the price the guard protected.
+        for text in [
+            "{\"a\":1,\"sha\":\"abc123456\"}".to_string(),
+            "https://e.com/a,\"sha\":\"abc123456\"".to_string(),
+            "https://e.com/a,2024-01-01T10:30:00.123456Z".to_string(),
+            "https://e.com/a, 2024-01-01T10:30:00.123456Z".to_string(),
+            "https://e.com/a,[fe80::1%eth0]".to_string(),
+            "https://e.com/a,2001:db8:85a3::8a2e:370:7334".to_string(),
+            "https://e.com/a,10:30:00.123456Z".to_string(),
+            "https://e.com/a, user:hunter".to_string(),
+            "https://e.com/a, time 10:30:45".to_string(),
+            "https://e.com:8080|https://b.com/docs".to_string(),
+            "https://e.com:8080&https://b.com/docs".to_string(),
+            "https://e.com:8080|b.com/docs".to_string(),
+            "see https://e.com:8080,docs and more".to_string(),
+        ] {
+            if strip_credentials(&text) != text
+                || embedded_url_credential(&text)
+                || target_credential(&text, "octocat").is_some()
+            {
+                misses.push(format!(
+                    "ordinary list claimed {text:?} -> {:?}",
+                    strip_credentials(&text)
+                ));
+            }
+        }
+        for text in [
+            format!("https://e.com:8080,{fake}"),
+            "https://e.com:8080,hunter@host".to_string(),
+            format!("https://e.com:8080|{fake}"),
+        ] {
+            misses.extend(credential("port-list", &text));
+        }
+        // Spacing is a list separator for a fragment too. An
+        // open query still reads through spacing, which is the
+        // control that proves the two readings didn't collapse,
+        // and an unspaced pipe or ampersand keeps its price
+        // where a spaced one refuses through the space.
+        for text in [
+            format!("https://a.com#frag b.com?x=Bearer+{fake}"),
+            format!("https://a.com#frag\tb.com?x=Bearer+{fake}"),
+            format!("https://a.com#frag\nb.com?x=Bearer+{fake}"),
+            format!("https://a.com#frag /b.com?x=Bearer+{fake}"),
+            format!("https://a.com#frag custom:b.com?x=Bearer+{fake}"),
+            format!("https://a.com#frag custom:/b.com?x=Bearer+{fake}"),
+            format!("https://a.com#frag //b.com?x=Bearer+{fake}"),
+            format!("user#frag ?x=Bearer+{fake}"),
+            format!("user#frag |b.com?x=Bearer+{fake}"),
+            format!("user#frag &y?z=Bearer+{fake}"),
+            format!("https://a.com#frag b.com?token+{fake}"),
+        ] {
+            if target_credential(&text, "octocat").is_none()
+                || credential_header(&format!("Accept: {text}")).is_none()
+                || api_field_file_credential(format!("{text}\n").as_bytes()).is_none()
+                || strip_credentials(&text).contains(fake)
+            {
+                misses.push(format!("spaced second link ran {text:?}"));
+            }
+        }
+        // A query opened behind the space reads through the
+        // next one in one value, where a field line still ends
+        // it at its token.
+        let continuation = format!("a#f b?x=1 Bearer+{fake}");
+        if target_credential(&continuation, "octocat").is_none()
+            || credential_header(&format!("Accept: {continuation}")).is_none()
+            || api_field_file_credential(format!("{continuation}\n").as_bytes()).is_some()
+        {
+            misses.push(format!("query continuation moved {continuation:?}"));
+        }
+        for text in [
+            format!("user?x=1#frag Bearer+{fake}"),
+            format!("user#frag|b.com?x=Bearer+{fake}"),
+            format!("user#x=1&y?z=Bearer+{fake}"),
+            format!("user#frag?x=Bearer+{fake}"),
+        ] {
+            if target_credential(&text, "octocat").is_some()
+                || credential_header(&format!("Accept: {text}")).is_some()
+            {
+                misses.push(format!("fragment price moved {text:?}"));
+            }
+        }
+        // Base64 beside a credential refuses; a comment on its
+        // own names nothing, which is the qualifier the guide
+        // now carries. The finite atom lists gained a soname
+        // and an experimental upload, with their controls.
+        for doc in ["# dXNlcj/wYXNz\n", "a comment dXNlcj/wYXNz here\n"] {
+            if api_field_file_credential(doc.as_bytes()).is_some()
+                || !strip_credentials(doc).contains("dXNlcj")
+            {
+                misses.push(format!("bare base64 price moved {doc:?}"));
+            }
+        }
+        for doc in [
+            "token: expired libQt5Core.so.5",
+            "token: expired libQt6Widgets.so.6",
+            "token: expired libKF5ConfigCore.so.5.15.2",
+            "token: expired 1.0-1~exp1",
+            "oauth 2.0 libQt5Core.so.5 1.0-1~exp12",
+        ] {
+            if api_field_file_credential(format!("{doc}\n").as_bytes()).is_some() {
+                misses.push(format!("ordinary atom refused {doc:?}"));
+            }
+        }
+        for doc in [
+            "token: expired libSynth1234Core.so.5",
+            "token: expired libQt5Core1234.so.5",
+            "token: expired libQt5dXNlcjpw.so.5",
+            "token: expired libQt5Core.so.123456",
+            "token: expired 1.0-1~exp123",
+            "token: expired 1.0-1~exp1synth1234",
+        ] {
+            if api_field_file_credential(format!("{doc}\n").as_bytes()).is_none() {
+                misses.push(format!("atom control ran {doc:?}"));
+            }
+        }
+        // The seams an independent audit found in this round's
+        // own fix: a finished link behind the item, plain items
+        // between the context and the password, a stray quote,
+        // and a zone with a password in it. Ordinary prose and
+        // labelled instants beside them keep theirs.
+        for text in [
+            format!("https://e.com/a,user:{fake},https://b.com/docs"),
+            format!("https://github.com/o/r,user:{fake},https://b.com/docs"),
+            format!("user:{fake},https://b.com/docs"),
+            format!("https://e.com/a, user:{fake},https://b.com/docs"),
+            format!("https://e.com/a, docs user:{fake}"),
+            format!("https://e.com/a, mirror two user:{fake}"),
+            format!("https://e.com/a, 10:30 user:{fake}"),
+            format!("https://e.com/a, b.com user:{fake}"),
+            format!("https://e.com/a,user\":{fake}"),
+            format!("https://e.com/a,\"user\":{fake}"),
+            format!("https://e.com/a,[fe80::1%eth0-{fake}]"),
+            format!("b.com?user:{fake}"),
+            format!("b.com#user:{fake}"),
+            format!("https://e.com/a,\nuser:{fake}"),
+            format!("a%40b.com user+tag:{fake}"),
+        ] {
+            misses.extend(credential("audit-seam", &text));
+            if credential_header(&format!("Accept: {text}")).is_none() {
+                misses.push(format!("audit-seam header ran {text:?}"));
+            }
+        }
+        for text in [
+            "Log: {\"a\":1,\"created_at\":\"2024-01-01T10:30:00.123456Z\"}".to_string(),
+            "<?xml version=\"1.0\"?><feed><updated>2024-01-01T10:30:00.123456Z</updated><id>urn:uuid:550e8400-e29b-41d4-a716-446655440000</id></feed>".to_string(),
+            "https://e.com/a,ts:2024-01-01T10:30:00.123456Z".to_string(),
+            "2024-01-01T10:30:00.123456Z,2024-01-02T10:30:00.123456Z.".to_string(),
+            "https://e.com/a,9:30:00.123456Z".to_string(),
+            "https://e.com/a,urn:uuid:550e8400-e29b-41d4-a716-446655440000".to_string(),
+        ] {
+            if api_field_file_credential(format!("{text}\n").as_bytes()).is_some() {
+                misses.push(format!("ordinary instant refused {text:?}"));
+            }
+        }
+        for text in [
+            format!("b.com user:{fake}"),
+            format!("repos/o/r user:{fake}"),
+            format!("192.0.2.1:8080 user:{fake}"),
+            format!("[fe80::1%eth0] user:{fake}"),
+            format!("https://e.com/a, docs two three four user:{fake}"),
+            format!("b.com#user:{fake}?x=1"),
+            format!("https://e.com/a,\"user\":\"{fake}"),
+            format!("https://[fe80::1%eth0-{fake}]/x"),
+            format!("user:{fake} https://e.com/a"),
+            format!("https://e.com/a docs user:{fake}?https:b.com/docs"),
+            format!("a%3Fb user:{fake}"),
+        ] {
+            misses.extend(credential("reaudit", &text));
+        }
+        if strip_credentials(&format!("https://e.com/a,10:30:45@{fake}")).contains(fake) {
+            misses.push("clock host record kept the value".to_string());
+        }
+        for text in [
+            "and/or commit:3cda9943ff3f passed",
+            "Results, commit:3cda9943ff3f passed",
+            "hello, host:buildhost030 is up",
+        ] {
+            if credential_header(&format!("Accept: {text}")).is_some()
+                || strip_credentials(text) != text
+            {
+                misses.push(format!("prose punctuation claimed {text:?}"));
             }
         }
         assert!(misses.is_empty(), "{}", misses.join("\n"));

@@ -2524,7 +2524,15 @@ fn apply_watch(c: &mut Classification, rest: &[String], cfg: &Config) {
 /// an ordinary file under `contents/`, and a branch may really carry
 /// a dot, a semicolon or a capital that a structural word may not.
 pub fn normalize_endpoint(endpoint: &str) -> String {
-    crate::identity::strip_credentials(&cleaned_endpoint(endpoint))
+    // Scrub before cleaning as well as after it. Cleaning
+    // strips the scheme and host, which are exactly the list
+    // context a spaced bare item claims through, so
+    // `https://e.com/a user+tag:FAKE-…` arrived at the
+    // scrubber as `a user+tag:FAKE-…` and the refusal recorded
+    // the password it had just refused.
+    crate::identity::strip_credentials(&cleaned_endpoint(&crate::identity::strip_credentials(
+        endpoint,
+    )))
 }
 
 /// [`normalize_endpoint`] before the credential scrubber runs. A

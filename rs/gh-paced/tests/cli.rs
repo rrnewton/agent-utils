@@ -11706,4 +11706,114 @@ fn every_authority_and_host_spelling_answers_on_routes() {
         let (sb, o) = credential_field_file(&content);
         assert_ran(&sb, &o, &content);
     }
+    // A list item's username in the spellings the guard used
+    // to shelter, with no `@` anywhere, on every route the
+    // review found it in. Spacing after the comma is a list
+    // too, and a field file still needs a command on the line
+    // for the spaced spelling.
+    for text in [
+        format!("https://e.com/a,user+tag:{FAKE}"),
+        format!("https://e.com/a,~user:{FAKE}"),
+        format!("https://e.com/a,user!x:{FAKE}:xx"),
+        format!("https://e.com/a,user:x:{FAKE}:xx"),
+        format!("https://e.com/a,(user:{FAKE})"),
+        format!("https://e.com/a,üser:{FAKE}"),
+        format!("https://e.com/a, user+tag:{FAKE}"),
+        format!("https://e.com/a user+tag:{FAKE}"),
+    ] {
+        let (sb, o) = credential_route(vec!["repo".into(), "clone".into(), text.clone()]);
+        assert_refused_clean(&sb, &o, &[FAKE], &text);
+        let (sb, o) = credential_route(vec![
+            "repo".into(),
+            "edit".into(),
+            "o/r".into(),
+            "--homepage".into(),
+            text.clone(),
+        ]);
+        assert_refused_clean(&sb, &o, &[FAKE], &text);
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_refused_clean(&sb, &o, &[FAKE], &text);
+        assert_search_clean(&text, &[FAKE]);
+    }
+    for content in [
+        format!("https://e.com/a,user+tag:{FAKE}"),
+        format!("curl https://e.com/a, user+tag:{FAKE}"),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_refused_clean(&sb, &o, &[FAKE], &content);
+    }
+    // A spaced bare second link in a header and a homepage,
+    // beside the comma items above, with the unspaced pipe
+    // keeping its price on the same routes.
+    for text in [
+        format!("https://a.com#frag b.com?x=Bearer+{FAKE}"),
+        format!("https://a.com#frag\tb.com?x=Bearer+{FAKE}"),
+        format!("https://a.com#frag /b.com?x=Bearer+{FAKE}"),
+        format!("https://a.com#frag custom:b.com?x=Bearer+{FAKE}"),
+        format!("user#frag ?x=Bearer+{FAKE}"),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_refused_clean(&sb, &o, &[FAKE], &text);
+        let (sb, o) = credential_route(vec![
+            "repo".into(),
+            "edit".into(),
+            "o/r".into(),
+            "--homepage".into(),
+            text.clone(),
+        ]);
+        assert_refused_clean(&sb, &o, &[FAKE], &text);
+        assert_search_clean(&text, &[FAKE]);
+    }
+    for text in [
+        format!("user#frag|b.com?x=Bearer+{FAKE}"),
+        format!("user?x=1#frag Bearer+{FAKE}"),
+        "https://e.com:8080|https://b.com/docs".to_string(),
+        "https://e.com/a,2024-01-01T10:30:00.123456Z".to_string(),
+        "{\"a\":1,\"sha\":\"abc123456\"}".to_string(),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_ran(&sb, &o, &text);
+    }
+    // A finished link behind the item, plain items between,
+    // and the endpoint record, which cleaning used to strip
+    // of the context the item claimed through.
+    for text in [
+        format!("https://e.com/a,user:{FAKE},https://b.com/docs"),
+        format!("https://e.com/a, docs user:{FAKE}"),
+        format!("b.com user:{FAKE}"),
+        format!("user:{FAKE} https://e.com/a"),
+    ] {
+        let (sb, o) = credential_route(vec!["api".into(), text.clone()]);
+        assert_refused_clean(&sb, &o, &[FAKE], &text);
+        assert_search_clean(&text, &[FAKE]);
+    }
+    let (sb, o) = credential_route(vec![
+        "api".into(),
+        format!("https://e.com/a user+tag:{FAKE}"),
+    ]);
+    assert_refused_clean(&sb, &o, &[FAKE], "endpoint record");
+    for content in [
+        "token: expired libQt5Core.so.5".to_string(),
+        "token: expired 1.0-1~exp1".to_string(),
+        "# dXNlcj/wYXNz".to_string(),
+        "see https://e.com:8080,docs and more".to_string(),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_ran(&sb, &o, &content);
+    }
 }

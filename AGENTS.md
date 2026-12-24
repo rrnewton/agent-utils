@@ -162,19 +162,41 @@ fragment assignment refuses where query and matrix spellings run,
 `//café.com/x?sha=abc123456` beside a reference refuses, and `f(*args)` with a
 shaped field behind it refuses where the bare spelling runs; six-digit build numbers and a mixed `GHSA-…` identifier refuse, unlisted runtime and
 family names refuse too, and the cert-manager image refuses under any owner, and `curl --ciphers` runs in a field, a body and a header, refusing in a field only with a URL behind it.
-Every authority the text actually has answers rather than the first marker in it, so a
-finished link in front of a marked password refuses with clean records, a list's second
-link refuses for its own query in every host spelling, and a bare password answers at
-every colon while four plain words stay the bare bound. Chunking doesn't launder a value
-across an atom's segments, and the canonical groups meet each other, so `server.log.1`,
-`libstdc++.so.6`, `access.log.2024-01-15` in a real sentence, a cross compiler and Debian
-and semver spellings run for the shapes they validate, where a real header stays stricter
-than a field and `k3d5.6`, `scrypt16384` and `app.9f3a.js` stay prices. The decimal edge is
-`f64::MAX` itself in either build, and a file's numbers don't stop at range: an exact zero,
-the private-number map and float rounding answer the same way in both builds, numbers of at
-least `1e308` keep their distinction, and status prints one order with a shipped test
-holding the whole report. Clean pairs in a header and nested XML share the index and scan
-their text needed, with two adversarial shapes named in the guide rather than capped. The guide names that stay
+Every authority the text actually has answers rather than the first marker in it, and a bare
+list item's username has no one spelling: the head test asks for a quoted key with a quoted
+value instead of listing what a name may hold, every shaped colon gets asked, and the scan
+asks the gaps between its authorities, so `user+tag:FAKE-…` before, between or after
+finished links refuses with a clean record. Context counts anywhere in a tight word (`?#=`,
+fullwidth included), a link, bare host, address or endpoint path claims a spaced item
+through four plain words between them where five travel and the item in front of its context
+answers too, and newlines are spacing in a header and `--input`, where a field file still
+reads lines and its spaced item stays prose until a command stands on its own line; an
+endpoint scrubs before it's cleaned. An instant, address or UUID answers as an anchored
+subspan (a JSON log, an Atom feed, a label, a sentence period), a zone is bounded in a list
+and an authority alike, and a two-algorithm `Content-Digest`, a labelled sha beside a link
+and a shaped word alone stay prices where `and/or` prose runs. Spacing ends a fragment in
+one value while an open query still reads through it there, the field and `--input`
+continuation and unspaced pipe, ampersand and other punctuation priced exactly in the guide.
+A port in a `,;|&` list and `,docs` behind one run where shaped material or a sign behind
+the separator refuses, an IPvFuture address refuses because its grammar would take
+`[v1.user:FAKE-…]`, and base64 refuses beside a credential where a bare comment runs.
+Chunking doesn't launder a value across an atom's segments, and the canonical groups meet
+each other, so `server.log.1`, `libstdc++.so.6`, `libQt5Core.so.5`, `1.0-1~exp1`,
+`access.log.2024-01-15` in a real sentence, a cross compiler and Debian and semver spellings
+run for the shapes they validate, with their controls refusing, where a real header stays
+stricter than a field and `k3d5.6`, `scrypt16384` and `app.9f3a.js` stay prices and the
+lists stay finite. The decimal edge is `f64::MAX` itself in either build, and a file's
+numbers don't stop at range: an exact zero, the private-number map and float rounding answer
+the same way in both builds, numbers of at least `1e308` keep their distinction, and status
+prints one order with a shipped test holding the whole report. Clean pairs in a header,
+nested XML and many addresses in one token aren't squares — `at_sign` makes one pass, the
+scan collects signs, boundaries and closers once and reuses its openings, brackets,
+shaped-behind, white-gap, scp and bare-item work answer from lists built once, and datetime
+assignments skip their suffix — with a separate authority counter and shipped production
+shapes, distant context included, beside the line-index counter's scope. The two adversarial
+XML shapes keep their exact generators and numbers in the guide rather than a cap, and those
+two are the XML shapes, not a claim about every reader.
+The guide names that stay
 list at fuller length, and this file carries the ones an agent reading only it needs.
 Don't put a secret in any of those places and expect the pacer to have stopped
 it.

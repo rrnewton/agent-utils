@@ -1865,6 +1865,290 @@ still belongs to an earlier round's paragraph, and the standalone spot checks, f
 and the farm haven't run. What only a front end could confirm — a decoded `+` in a nested
 query, JSON5, wide bytes, a port nobody writes — stays inference.
 
+Corrections from the CHANGES review of 0.16.0 sit here rather than only in a later round,
+because the sentences above weren't true when they were written. Every authority the text
+actually has didn't answer, and a bare password didn't answer at every colon: the bare-item
+guard listed the characters a username may hold, so `https://e.com/a,user+tag:FAKE-…` put
+its password back into the refusal record, `~user` ran as a homepage with the value in a
+searched audit, `user!x:…:xx`, `user:x:…:xx` and a bracketed plain name travelled the same
+way, and every head outside `[A-Za-z0-9._-]` did it, `üser` and `user%x` included. A list's
+second link didn't refuse for its own query in every spelling either, since spacing was the
+gap: `https://a.com#frag b.com?x=Bearer+FAKE-…` refused in a field file and ran in a header
+and as a homepage, a tab, a newline, `/b.com…` and `custom:b.com…` behind the space
+included, because one value read through its spacing and a fragment only ended at a fresh
+opening or a comma or semicolon. The timing scope was the larger overshoot. Two adversarial
+XML shapes weren't the ones that still weren't flat, because the authority scan charged no
+index and no scan and wasn't in the counter's list of what it can't see, which is exactly
+why twenty-two production-reader shapes stayed green beside it: `a@b` repeated 100,000 times
+took 25.595 s at 300 KB in a field file, `a%40b` took 56.703 s, a comma-joined mailing list
+of 30,000 addresses took 13.398 s and a search paid 2.350 s at 90 KB on a call that ran, at
+load about 33 to 37 on 316 threads, so it wasn't hot-host evidence. The two XML shapes
+weren't reproducible from the description given here, either, so a reader couldn't check the
+numbers this entry quotes for them. Three smaller sentences want their qualifiers beside
+those. `dXNlcj/wYXNz` refused beside a credential rather than in a comment on its own, since
+`# dXNlcj/wYXNz` and `a comment dXNlcj/wYXNz here` ran and kept the value in a searched
+record. A valid port in a pipe or ampersand list and `https://e.com:8080,docs` refused as
+claimed passwords where the comma list ran, `https://[v1.fe80::a+en1]/x` refused in every
+seat without anybody naming it, and `libQt5Core.so.5` and `1.0-1~exp1` refused beside a
+token where their neighbours ran. Strict mypy ran on five paths covering 21 source files,
+where the paragraph above says five Python files; the check was clean either way. This
+copy's verification paragraph also says gh-paced alone passed 294 library tests where the
+run passed 295, and the changelog's copy of the same paragraph had it right. 0.17.0 changes
+those readers and names the limits that stay.
+
+0.17.0 answers that review. A CHANGES review of 0.16.0 watched the five blockers from the
+round before settle in the shapes that named them — the numbers in particular came back
+clean in every comparison — and found two defects the new scanner brought with it, a bare
+list item whose username had one spelling and a token full of `@` signs that was quadratic,
+beside a spaced bare second link that kept its query in a header and a homepage. Independent
+audits of the fix then found the joins beside those fixes rather than the fixes themselves:
+a finished link behind the item, plain items between the context and the password, a stray
+quote, a zone with a password in it in a list and then in a real authority, a bare host and
+an endpoint path that weren't spaced context, the item in front of its context, newlines,
+the endpoint's own record, and two squares in the bare-item loop itself where the context
+sat far away or didn't exist. They're fixed below rather than named. The farm stays held
+until a successor delta review says otherwise, and nobody in this round ran a real gh.
+
+A bare list item's username has no one spelling, because the head test is inverted from the
+guard it replaces. That guard listed the characters a name may hold, so
+`https://e.com/a,user+tag:FAKE-…` put its password back into the refusal record, `~user` ran
+as a homepage, and a bracket in front of a plain name sheltered the password behind it; the
+reader asks instead for the one thing the guard was actually protecting, which is a quoted
+key with a quoted value. Only a matching quote pair keeps that price — the quote that closes
+the head has to open it too, or stand there alone as an escaped named credential leaves it,
+and the value has to open and close with that same quote — so `{"a":1,"sha":"abc123456"}`
+and the escaped named credential travel while a stray trailing quote, an unclosed value,
+`user":FAKE-…`, `"user":"FAKE-…` with nothing closing it, a mismatched pair, an empty item
+and furniture around a name all refuse. Every shaped colon gets asked rather than the first
+one beside that, since a furniture-headed colon used to hide the item behind it and a plain
+segment in front of the shaped one put a colon in the head, which is why `user:x:FAKE-…:xx`,
+`user:8080:FAKE-…`, `user:::FAKE-…`, `:FAKE-…` and four colons in a row refuse where a time
+or a ratio stays digits in each segment it has. Sub-delimiters in any position, `üser`,
+`user%x`, `o'reilly`, a CJK or emoji name, a combining mark and a percent head aren't
+enumerated either, because nothing about a username is a list any more.
+
+Where the item stands doesn't matter any more, and neither does what stands beside it. The
+scan keeps the ranges its authorities took and asks the gaps between them, so an item before
+the first link, between two finished links or after the last one refuses with a clean
+record, however the later links are spelled and whether they carry ports, bracketed hosts,
+userinfo or a `%40` tail; asking only the suffix behind the last authority is how a finished
+link behind the item first sheltered it. Context may stand anywhere in a tight word, behind
+the item as readily as in front of it, and the marks that count are the ones a list, an
+address or a path actually uses — comma, semicolon, pipe, ampersand, `@`, slash and
+backslash, `?`, `#` and `=`, with the fullwidth spellings of each beside them — so
+`b.com?user:FAKE-…`, `b.com#user:FAKE-…`, `b.com#user:FAKE-…?x=1`, `docs？user:FAKE-…` and
+`user:FAKE-…,docs` refuse, although a scheme's own slash and query marks aren't company for
+its colon and a colon inside a fragment whose segment holds only a query's material is that
+fragment's. Spacing is a list too. A link, a bare host or address, a bracketed host, an
+endpoint path such as `repos/o/r`, a separator standing as its own word, or percent-encoded
+context in front of or behind the item claims it through as many as four plain words between
+the two, because the context itself is the fifth word the reader looks at; five plain words
+between them travel and keep the value in a searched record, in either order, and that's the
+spaced bound stated exactly rather than rounded. An item in front of its context answers on
+the same terms, so `user:FAKE-… https://e.com/a` and `curl user:FAKE-… https://e.com/a`
+refuse, and an opening inside the item word (`user:FAKE-…?https:b.com/docs`) doesn't stop
+the join. Newlines are spacing in a header and an `--input` body, CR, CRLF, blank lines and
+lines of plain words between included, since a list item on the next line is still the
+list's item. A field file still reads lines, though, so a spaced item there is prose until a
+command stands on its own line, and an item on the line after a command runs there and as an
+inline field and a body file; that's the field's standing distinction rather than a gap in
+the spacing. An api endpoint scrubs before it's cleaned as well as after, because cleaning
+strips the scheme and host that a spaced item claims through, and `https://e.com/a
+user+tag:FAKE-…` used to reach the scrubber as `a user+tag:FAKE-…` and record the password
+the call had just refused.
+
+An ordinary instant, address or UUID answers as an anchored subspan of the core that holds
+it, which is what lets a label, a quoted key, an XML tag or a sentence period stand around
+one. Judging the core whole made a well-formed JSON log line and an Atom feed refuse
+outright; `Log: {"a":1,"created_at":"2024-01-01T10:30:00.123456Z"}`, a feed whose `updated`
+carries that instant beside a `urn:uuid:` identifier, `ts:2024-01-01T10:30:00.123456Z`, a
+chained pair of datetimes closing a sentence, an unpadded `9:30:00.123456Z`, lowercase `t`
+and `z`, a named zone and Java's bracketed zone all run now, with the calendar and clock
+still asked of the subspan itself, so an impossible date refuses while `99:10:30:45.123456`
+and `24:00:00.123456Z` run on the valid clock standing inside each, and nothing shaped in
+front of the subspan or behind its separator travels on the instant's back. A zone index is
+an interface name in a list and in a real authority alike, at most fifteen bytes with no
+list inside it, so `[fe80::1%eth0]`, `[fe80::1%enp0s31f6]` and `[fe80::1%vlan100]` run where
+`[fe80::1%eth0-FAKE-…]` and `[fe80::1%eth0,user:FAKE-…]` refuse as a list item and as
+`https://[fe80::1%eth0-FAKE-…]/x` too, and a shaped word where a host belongs behind a colon
+(`10:30:45@FAKE-…`, doubled sign included) doesn't stay in the record for being a host. The
+prices beside those are worth naming rather than smoothing over. A `Content-Digest` carrying
+two algorithms refuses, as the one-algorithm spelling does, because shaped material behind a
+colon in a list is the claim and a digest isn't a name this reader vouches for. A link
+followed within four plain words by `commit:3cda9943ff3f` or `host:buildhost030` refuses for
+the same reason, since a labelled sha beside a link can't be told from a password beside
+one, while `and/or commit:3cda9943ff3f passed`, `Results, commit:3cda9943ff3f passed` and
+`hello, host:buildhost030 is up` run, because prose punctuation isn't a link; `and/or
+user:FAKE-…` and `Results, user:FAKE-…` travelling is the other half of that bargain. A
+shaped word with no colon at all stands as a price of its own: `https://e.com/a,FAKE-…`, a
+shaped path, a shaped host and `docs FAKE-…` travel and stay in a searched record, since a
+commit sha in a path is the honest version of the same word, although shaped material behind
+an instant's separator or in front of one is still the segment's and refuses the way a
+single colon's segment always held it.
+
+Spacing ends a fragment in a one-value seat, because an open query is the only seat that
+needs to read through spacing there. `https://a.com#frag b.com?x=Bearer+FAKE-…` ran in a
+header and as a homepage while the field file beside them refused, since the reader left a
+fragment only at a fresh opening or a comma or semicolon; a bare second link behind a space,
+a tab or a newline refuses for its own query now, `/b.com…`, `//b.com…`, `custom:b.com…`,
+`custom:/b.com…`, `user#frag ?x=Bearer+…` and a spaced pipe or ampersand included. A query
+opened behind that space still reads through the next one in one value — `a#f b?x=1
+Bearer+FAKE-…` refuses in a target and a header — which is the control that proves the two
+readings didn't collapse into one. A field line and an `--input` line still end that
+continuation at their spacing, so the same text runs there, and the `--input` half of that
+price is named here rather than left to the field's sentence. One fragment with no spacing
+in it keeps its `+` whatever punctuation stands inside it, and only the pipe and ampersand
+were named before: `user#frag|b.com?x=Bearer+…` and its `&` spelling travel with clean
+records beside `)`, `]`, `>`, the quotes, a backtick, `}`, `=`, `+` and `/` in the same
+seat, a `?` inside one fragment, a query then a fragment then a query, and a fragment opened
+behind a spaced query, while a matrix `user;x=Bearer+…`, a path `user/x=Bearer+…` and
+`user#f Bearer+…` travel and keep the value in a searched record, since nothing form-decodes
+any of them.
+
+A list separator closes a port however the list is spelled, so a valid port in a pipe or
+ampersand list runs the way the comma and semicolon spellings always did, and `see
+https://e.com:8080,docs and more` runs beside them. Where no link stands behind the
+separator, the segment up to the next opening has to hold neither shaped material nor a
+sign, because shaped material with no `@` only marks a span ambiguous and `8080,FAKE-…`
+would travel on that; `https://e.com:8080,FAKE-…`, the pipe spelling and
+`https://e.com:8080,hunter@host` refuse, and a plain word behind the separator is the price
+a port with a path already carried. An invalid port refusing is a settled bargain and it
+hasn't moved. `https://[v1.fe80::a+en1]/x` refuses in every seat, which is a choice rather
+than an oversight: the bracket reader asks `IpAddr` and a bounded zone, and it doesn't
+accept the general IPvFuture grammar, because `[v1.user:FAKE-…]/x` satisfies that grammar —
+unreserved characters and colons are all it asks for — so a zone index runs and an IPvFuture
+address doesn't. The finite atom lists gained a CamelCase soname and a Debian experimental
+upload beside those. `libQt5Core.so.5`, `libQt6Widgets.so.6` and
+`libKF5ConfigCore.so.5.15.2` run beside a token, bounded whole at `lib`, a short capitalised
+identifier, one short digit run, a CamelCase tail in the case it was written and the numeric
+components the C++ library already bounds, because widening the general three-run
+component's lowercase tail would reopen the base64 line it draws; a four-digit run
+(`libSynth1234Core.so.5`), digits in the tail, a base64 tail and a six-digit component
+refuse. `1.0-1~exp1` runs with `1.0-1~exp12` beside it, one more finite revision suffix
+taking its own one or two digits, while `1.0-1~exp123` and `1.0-1~exp1synth1234` refuse, and
+those lists stay finite and incomplete. Mixed-case base64 wants its qualifier in the same
+breath: `dXNlcj/wYXNz` refuses beside a credential, in `token: expired # …`, a field and a
+header alike, but `# dXNlcj/wYXNz` and `a comment dXNlcj/wYXNz here` run and keep the value
+in a searched record, since a comment on its own names nothing and claiming it would refuse
+ordinary paths in prose.
+
+Many addresses in one token aren't a square, and neither is the bare-item loop beside them.
+`at_sign` makes one pass to whichever spelling stands first, where searching for both
+regardless made the missing spelling cost the whole remainder at every sign, and the scan
+beside it collects every sign, host boundary and closing bracket once in a single pass, so a
+host with no path behind it and a bracket nobody closed answer from that list by binary
+search rather than reading the suffix again. A port asks the openings the scan already
+derived whether another link stands behind it instead of rediscovering them over the whole
+suffix, no address spelling is longer than 45 bytes so a bracket's zone stands inside a
+46-byte window or the bracket holds no host, and an empty colon's question about everything
+behind its sign answers from one word list with suffix sums, only the partial word behind
+the sign judged on the spot. The bare join counts its whitespace gaps once before each word
+rather than all the way to a distant address at every step of every range, both scp-like
+loops take their candidates from one pass over the signs, colons and slashes, and the
+bare-item loop indexes every list mark and every spaced context in its word once, judges
+only the ordinary piece since its last mark or settled core, and charges each of those
+scans. A datetime's first colon doesn't hand its whole suffix to the assignment reader
+either, since an assignment whose key an instant already covers is skipped where it stands.
+Through the real release binary with a recorder fake, `a@b` repeated 100,000 times in a
+field file went from 25.595 s at 300 KB to 0.348 s, `a%40b` at the same count from 56.703 s
+to 0.471 s, and a comma-joined mailing list of 30,000 addresses from 13.398 s to 0.530 s, at
+load about 33 to 44 on 316 threads, so none of it is hot-host evidence; a search pays the
+same shape flat on a call that runs, which is the seat that made the square worth more than
+a refusal's cost. Nothing caps a chain, and material at the end of one still belongs to the
+chain.
+
+Two adversarial XML shapes still aren't flat, and they're given closely enough here for a
+reader to check the numbers rather than guess at them. Both go through
+`api_field_file_credential`, with `n` the repetition count. The first is `"<token>"*n +
+"Digest " + "response=expired, "*n + "</token> x"*n`, nested elements whose texts share a
+start but each add a tail, so the pairs fold walks the pairs once per distinct end; it
+carries no credential, and it costs 171.8 units per byte at n=100 (3,507 bytes) and 620.7 at
+n=400 (14,007 bytes). The second is `"x: " + "a=<?pi a=<token>expired ?> "*n`, many unclosed
+tokens inside instructions; it does carry a credential, and it costs 89.2 units per byte at
+n=100 (2,703 bytes) and 283.9 at n=400 (10,803 bytes). Neither is a document anybody writes,
+and a correct fix would redesign the pairs cache so a step's boundary doesn't carry its end
+with it, so that scope is better named than capped — capping depth would cost a real
+document. Those two are the XML shapes that aren't flat rather than a claim about every
+reader, since the authority scan beside them needed its own counter before anybody could say
+even that much.
+
+The authority machinery has a counter of its own now, and it stands apart from the
+line-index counter on purpose. The scan charged no index and no XML scan, which is exactly
+how a token full of addresses stayed quadratic beside twenty-two green production-reader
+shapes, while folding it into the older counter would move those tests' constants for
+reasons that aren't theirs. A pass charges the bytes it actually travelled — a sign search
+the distance to the sign it found, an openings or context build its whole input at each call
+so a suffix call still shows up whole, a shaped question the segment it judged, the bare
+item's mark index and ordinary piece included — because a fiat multiple of the input is
+where a square hides, and production keeps no counter at all. The shipped shapes go through
+production readers where the caller stands, at 500 repetitions against a bound of 64 times
+the length: addresses, escaped addresses, a mailing list, ports, hosts with no path, escaped
+hosts, unclosed brackets and links through a field file and the record, spaced passwords in
+the record's decoded token, bare and invisible chains and queries through a header and the
+record, addresses through a target and a repository value, and material at the end of a long
+chain. Distant or absent context stands in that table too, since every comma in the first
+half sits a few bytes from its item and none of these does: a shaped colon chain with no
+context at all, unseparated quoted shas, and datetimes, clocks and zoned addresses behind
+one leading comma with queries between them, beside a colon-joined datetime chain through a
+field file as well as a header and the record. What the two counters still can't see is
+worth stating in the same place. The line-index counter doesn't see the scheme name search,
+the spaced-name and value readers beyond their shared passes, the anchor reader's own cache,
+wide decoding, the number walk's string cache or anything a whole call does around one
+line's index; the authority counter doesn't see the rest of a scrubber pass around the scan
+it charges — percent decoding's fixed rounds, the target tail, segment, bearer and
+named-credential passes — or the sorting of the openings it charges once by length, the
+binary searches a scp candidate list makes, a shaped question's inner alphabet runs beyond
+the segment's width, and any reader that examines text without charging an index, a scan or
+the authority machinery at all. A scrubber pass a test doesn't read is still a pass no
+counter here judges. No shipped test asserts a clock for these readers.
+
+The shipped seats grew where the review and the audits found them missing, and they still
+say so in their own comments. Unit tables carry a list item's username in the spellings the
+guard used to shelter, tight, spaced, tabbed and bracketed, empty and multi-colon items,
+quoted keys and their stray-quote and unclosed neighbours, datetimes, clocks, addresses and
+UUIDs in lists beside the shaped material that rides with them, a finished link behind the
+item, plain items and ordinary items between the context and the password, a bare host, an
+endpoint path and the item in front of its context, `?#=` context tight and percent-encoded,
+zones in a list and in an authority, prose punctuation running, port lists through every
+separator, the spaced second link beside the open-query continuation and the unspaced
+prices, and the soname, experimental upload and bare base64 prices with their controls. The
+cli tests carry the routes: `repo clone`, a homepage, a header and `search issues` for a
+`user+tag` list item with no `@` and its kin, a field file for the tight spelling and for a
+command's line, a header, a homepage and a search for the spaced bare second link, an
+endpoint and a search for a finished link behind the item, plain items between, a bare host
+and the item first, the endpoint record by name, and a field file for the soname, the
+experimental upload, a bare base64 comment and a port with `,docs` behind it. The charged
+authority shapes stand in the charged-test paragraphs rather than here, distant context included.
+Those tables still don't claim the routes they don't carry. Extra routes, the full spacing
+cross, inline and body and stdin spellings of the spaced shapes, a searched audit for every
+atom or endpoint case and the timing rows themselves stay probe evidence, and that isn't a
+closing list, since the search seats, gist edit, release notes and editor named around it
+rest on probes too.
+
+Verification ran hermetically in an empty environment with a fake HOME and a PATH that holds
+no gh, and the counts below are the ones those runs printed. The combined Rust suite passed
+gh-paced alone and beside its neighbours: 296 library tests, 142 cli tests, 9, 11 and 33 in
+its other test binaries, and 71, 4 and 48 beside them, with dagrun's 6 focused
+synchronization tests in the same run. The graph suite passed 135 tests, the planner's
+Python suite 157, and the nine Python suites 243. Formatting passed, clippy passed with
+warnings denied across the four packages' targets after three lints in this round's own code
+were fixed rather than allowed, and strict mypy reported no issues in 21 source files across
+five paths. The validate self-check and the document checks passed too — the renderer's
+check, editions, documented defaults, the site, issue parsing, confidential and client
+names, issue numbers and tool versions — after the client-name check caught a host name in
+this round's own examples, which now use a neutral one. Host load ran about 27 to 38 on 316
+threads while those suites ran, so none of it is hot-host evidence. Independent audits drove
+the real release binary through recorder fakes beside the suites: 5,590 leak cases and a
+208-case smoke, 4,252 new join cases in the re-audit, 2,383 ordinary cases, and a final
+rerun of 10,050 cases, with the timing rows above taken the same way and the distant-context
+shapes timed again after their fix at 15, 60 and 240 KB, where they came back linear. That
+final rerun is why the remaining prices are stated as exactly as they are: one slash between
+two words, a bare item in furniture, five plain words between a context and an item, a
+shaped word with no colon, prose in a field file or a JSON body string, and a query
+continuation in a field or `--input` line still travel, and this paragraph doesn't claim
+otherwise. The farm stays held until a successor delta review of this tree, nobody ran a
+real gh, and the full gate, farm and any landing wait for that review.
+
 The endpoint's two readings and the priced scan's per-command inventory are
 below, since they belong to classification rather than identity. The identity rounds were checked
 hermetically, against recorder fakes with synthetic values and no gh on
