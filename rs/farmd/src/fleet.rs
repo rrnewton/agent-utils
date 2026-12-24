@@ -142,8 +142,40 @@ fn survey(
         }
         rows.push(row);
     }
-    rows.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.id.cmp(&b.id)));
+    rows.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| natural_cmp(&a.id, &b.id))
+    });
     (load, rows)
+}
+
+/// Names in the order a person reads them: each run of digits compares as a
+/// number, so `desk-2` comes before `desk-10`. Plain order breaks ties.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    /// The leading run of digits, or of other characters, and what follows it.
+    fn run(s: &str) -> (&str, &str, bool) {
+        let digits = s.starts_with(|c: char| c.is_ascii_digit());
+        let end = s
+            .find(|c: char| c.is_ascii_digit() != digits)
+            .unwrap_or(s.len());
+        (&s[..end], &s[end..], digits)
+    }
+    let (mut left, mut right) = (a, b);
+    while !left.is_empty() && !right.is_empty() {
+        let ((x, left_rest, x_digits), (y, right_rest, y_digits)) = (run(left), run(right));
+        let order = if x_digits && y_digits {
+            let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+            x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+        } else {
+            x.cmp(y)
+        };
+        if order.is_ne() {
+            return order;
+        }
+        (left, right) = (left_rest, right_rest);
+    }
+    left.len().cmp(&right.len()).then_with(|| a.cmp(b))
 }
 
 /// The farm this instant: totals and every worker, online ones first.
@@ -459,6 +491,32 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_797_000_000_000;
+
+    #[test]
+    fn worker_names_sort_by_the_numbers_in_them() {
+        let want = [
+            "1box",
+            "desk",
+            "desk-1",
+            "desk-01",
+            "desk-2",
+            "desk-2a",
+            "desk-10",
+            "desk-10-3",
+            "desk-10-20",
+            "gpu",
+            "gpu-99999999999999999999999",
+            "gpu-100000000000000000000000",
+        ];
+        let mut got = want;
+        got.reverse();
+        got.sort_by(|a, b| natural_cmp(a, b));
+        // "desk-1" and "desk-01" are the same number: plain order decides.
+        let mut expected = want;
+        expected.swap(2, 3);
+        assert_eq!(got, expected);
+        assert!(natural_cmp("desk-2", "desk-2").is_eq());
+    }
 
     fn state_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
