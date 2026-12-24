@@ -5,8 +5,8 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
-0.51.1 through 0.51.11 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.12 are one unlanded stack over 0.50.9, so nobody
+0.51.1 through 0.51.11 and 0.51.13 are breaking patches, which doesn't contradict that
+rule. 0.51.0 through 0.51.13 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
@@ -16,13 +16,43 @@ again.
 
 ## [Unreleased]
 
+## [0.51.13] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullet below is what breaks. Python's drain
+  refuses a lone filing naming a different id than its file again,
+  where the reclassification pre-check this stack's replay wrote let
+  that copy slip past, so a drain ignored it or let a misnamed
+  barrier hold the queue in its place, and the same queue raised
+  only once some other filing earned the scan. No crate code moved,
+  so the internal `agent-queue` crate stays at its unlanded 0.2.0
+  and agent-teams needs no new patch.
+
+- The pre-check compares every readable candidate's present id with
+  its file name now, an archived holding barrier included (owner
+  358 review). A missing id stays allowed, and an unreadable filing
+  still doesn't count, because the loader refuses it in both
+  readers, so a lone filing that wasn't possibly submitted, under
+  its own name or none, remains the one candidate reclassification
+  always passes over. Rust doesn't move, since its reclassification always passed a lone unreadable
+  copy over whatever the error was and its predicate was exact as
+  written. The guide's lock-free paragraph also takes its real
+  scope — a queue hold adds no wait of its own, though busy work
+  beside it keeps the loop polling, as does a composer-unreadable
+  refusal in Rust — the 0.51.12 entries mention the guide and skill
+  terms they changed, and `reclassified` says settlements beside
+  transcript proof in both editions.
+
 ## [0.51.12] - 2026-12-24
 
 ### Fixed
 
 - Twelve public docstrings in the Python package no longer name Rust
-  or lean on the other edition, which the published-package check
-  refuses (owner 358 review). Each one says the behaviour in its own
+  or lean on the other edition, and the guide twice and the agentctl
+  skill once say "the shared queue" where they said "the queue
+  crate", which the published-package check refuses (owner 358
+  review). Each one says the behaviour in its own
   terms instead: the slash brief's Unicode `White_Space` trim, the
   watcher words a start has to teach, the queue lanes this package
   won't touch, and the rerun a refused promotion names. The code,

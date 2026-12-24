@@ -6684,8 +6684,10 @@ under the locks, then releases them and looks again every half second,
 retaking the locks for a new ready-looking state, housekeeping, or one
 final attempt, until the pane is ready or the smaller of `--ready-timeout`
 and the deadline has passed. Work the queue itself holds — a barrier or a
-duplicate copy — isn't a readiness wait, so that answer returns at once
-rather than polling the pane.
+duplicate copy — isn't a readiness wait, so a drain only that hold stopped
+returns at once rather than polling the pane; the hold adds no wait of its
+own, though busy work beside it that can still type keeps the loop polling,
+as does a composer-unreadable refusal in Rust.
 Likewise a typed prompt whose paste a verified harness (Claude Code, Codex,
 Muse) has not drawn within 10 seconds is not waited for under the locks: it is
 reported `stranded_prompt` (`late_paste`, with what the composer showed),

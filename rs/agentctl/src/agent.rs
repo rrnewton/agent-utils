@@ -125,7 +125,8 @@ pub struct QueueResult {
     #[serde(skip)]
     pub blocked_id: Option<String>,
     /// Prompt identifiers in `delivered` that this drain didn't type: a filing the
-    /// transcript check proved delivered, so an earlier drain typed it (#2875). Watch
+    /// transcript check proved delivered, or one a processed record or another
+    /// settlement already answered, so an earlier drain typed it (#2875). Watch
     /// needs the split, because counting those as typed this pass credits the pass
     /// with input it never sent (#1434). Not part of the command's JSON output, where
     /// `delivered` already names them.

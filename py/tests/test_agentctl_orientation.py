@@ -3931,3 +3931,34 @@ def test_a_failed_barrier_duplicate_still_holds_the_backlog(
                reached_target="proven_not", reached_pane="no")
     assert delivery.expire_pending(str(plain), 60.0, 100000.0) == ["w-1"]
     assert (plain / "cancelled" / "w-1.json").exists()
+
+
+def test_a_lone_misnamed_filing_counts_as_reclassification_work(
+        tmp_path: Path) -> None:
+    # The drain resolves the pane only where reclassification could
+    # act (#3412), and a filing naming a different id than its file
+    # is such work whatever else stands: the scan refuses that copy
+    # by name, so the pre-check mustn't let a drain ignore it, or
+    # let a misnamed barrier hold the queue in its place.
+    plain = tmp_path / "plain-mismatch"
+    _queue_doc(plain, "failed", "a-1", "another prompt", id="other-1")
+    assert delivery._has_reclassification_work(str(plain), None)
+
+    archived = tmp_path / "archived-barrier-mismatch"
+    _queue_doc(archived, _ACKED, "teach-1", "the teaching", id="other-1",
+               delivery_order=_BARRIER)
+    assert delivery._has_reclassification_work(str(archived), None)
+
+    # The control keeps its answer: a lone filing that wasn't
+    # possibly submitted, under its own name or none, is the one
+    # candidate reclassification always passes over.
+    control = tmp_path / "lone-plain"
+    _queue_doc(control, "failed", "a-1", "the prompt")
+    assert not delivery._has_reclassification_work(str(control), None)
+    # None is the other half of that control, since a missing id
+    # stays allowed where a present one has to agree.
+    unnamed = tmp_path / "lone-no-id"
+    (unnamed / "failed").mkdir(parents=True)
+    delivery._atomic_json(str(unnamed / "failed" / "a-1.json"),
+                          {"text": "the prompt", "queued_at": time.time() - 60})
+    assert not delivery._has_reclassification_work(str(unnamed), None)

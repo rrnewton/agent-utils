@@ -103,7 +103,8 @@ class QueueResult:
     #: shared document still carries it when a result names one.
     unknown: tuple[str, ...] = ()
     #: Prompts in ``delivered`` that this drain didn't type: a filing the
-    #: transcript check proved delivered, so an earlier drain typed it
+    #: transcript check proved delivered, or one a processed record or
+    #: another settlement already answered, so an earlier drain typed it
     #: (#2875). Internal, as in the Rust edition: ``delivered`` already
     #: names them in the document, and the probe loop's merge needs the
     #: split to take a reclassified id back out of an earlier attempt's
@@ -5714,23 +5715,29 @@ def _has_reclassification_work(root: str, max_artifact_bytes: int | None) -> boo
     possibly-submitted filing may earn transcript proof, and any
     identifier standing in more than one copy may need the processed
     record's settlement or the duplicates' refusal, torn and
-    disagreeing copies included. A lone filing that wasn't possibly
-    submitted is the one candidate reclassification always passes
-    over, malformed filings included: one bad file that listdir
-    happens to return first must not hide the work beside it (#3412).
+    disagreeing copies included, while a readable candidate naming
+    a different id than its file earns the scan's refusal by name
+    whatever else stands. A lone filing that wasn't possibly
+    submitted, under its own name or none, is the one candidate
+    reclassification always passes over, malformed filings
+    included: one bad file that listdir happens to return first
+    must not hide the work beside it (#3412).
     """
     failed = os.path.join(root, "failed")
     paths = [os.path.join(failed, name) for name in sorted(os.listdir(failed))
              if name.endswith(".json")] if os.path.isdir(failed) else []
     barriers = _holding_failed_barriers(root, max_artifact_bytes)
-    if any(barrier.document.get("possibly_submitted") is True for barrier in barriers):
+    if any(barrier.document.get("possibly_submitted") is True
+           or barrier.document.get("id") not in (None, barrier.id)
+           for barrier in barriers):
         return True
     for path in paths:
         try:
             filing = _load(path, max_artifact_bytes=max_artifact_bytes)
         except (AgentDeliveryError, OSError):
             continue
-        if filing.get("possibly_submitted") is True:
+        if (filing.get("possibly_submitted") is True
+                or filing.get("id") not in (None, os.path.basename(path)[:-5])):
             return True
     paths += [barrier.path for barrier in barriers if barrier.path not in paths]
     identifiers: list[str] = []
