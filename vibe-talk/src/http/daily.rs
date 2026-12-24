@@ -953,6 +953,17 @@ async fn learn_terms(
     ask_coding_agent(state, channel, now_ms, path, messages, unresolved, daily).await;
 }
 
+/// A fixed-width key for one glossary question. Channel ids have no length
+/// or charset bound upstream, so the raw id travels as an FNV-1a fingerprint.
+fn glossary_question_key(channel_id: &str, now_ms: i64) -> String {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let fingerprint = channel_id.bytes().fold(OFFSET, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+    });
+    format!("daily-glossary-{fingerprint:016x}-{now_ms}")
+}
+
 async fn ask_coding_agent(
     state: &AppState,
     channel: &ChannelInfo,
@@ -992,19 +1003,7 @@ async fn ask_coding_agent(
             .find(|m| m.content.to_lowercase().contains(&term.to_lowercase()))
             .map(|m| m.id.as_str().to_owned())
     });
-    let key_channel: String = channel
-        .id
-        .as_str()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let key = format!("daily-glossary-{key_channel}-{now_ms}");
+    let key = glossary_question_key(channel.id.as_str(), now_ms);
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         for term in &terms {
             let norm = crate::glossary_dynamic::normalize(term);
@@ -1058,6 +1057,21 @@ async fn post_question(
     if pending.posted || !channel.writable {
         return;
     }
+    let pending = if crate::ops::validate_idempotency_key(&pending.key).is_err() {
+        // Validation runs before any claim, so this key provably posted nothing.
+        let key = glossary_question_key(channel.id.as_str(), pending.asked_ms);
+        if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+            if let Some(question) = &mut held.pending_question {
+                question.key.clone_from(&key);
+            }
+        }
+        if save_state(path, daily).is_err() {
+            return;
+        }
+        PendingQuestion { key, ..pending }
+    } else {
+        pending
+    };
     let list = pending
         .terms
         .iter()
@@ -1162,6 +1176,20 @@ mod tests {
         assert!(
             load_state(&path).is_err(),
             "guessing at broken state would spend calls the bound prevents"
+        );
+    }
+
+    #[test]
+    fn every_channel_id_mints_a_key_the_poster_accepts() {
+        let long = "spaces/".to_owned() + &"x".repeat(200);
+        for id in ["spaces/A", "spaces:A", "spaces-A", &long, "チャンネル/123"] {
+            let key = glossary_question_key(id, 1_700_000_000_000);
+            assert_eq!(key.len(), 45, "{id}: {key}");
+            assert!(crate::ops::validate_idempotency_key(&key).is_ok(), "{key}");
+        }
+        assert_ne!(
+            glossary_question_key("spaces/A", 1),
+            glossary_question_key("spaces:A", 1)
         );
     }
 }

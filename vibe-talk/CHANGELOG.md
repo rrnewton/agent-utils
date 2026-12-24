@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.9 — 2026-12-23
+
+Every channel id mints a glossary question key the poster accepts, however long or punctuated the id is, and an unposted intent written under the old key format is rewritten to the key its question would carry today. (#3233 vibe-talk-glossary-calibration)
+
 ## 0.20.8 — 2026-12-23
 
 The daily glossary question's idempotency key is one the poster accepts now, so an enabled channel's question posts instead of standing as an intent that fails validation every pass. (#3233 vibe-talk-glossary-calibration)
