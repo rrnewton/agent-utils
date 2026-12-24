@@ -59,20 +59,30 @@ value is the cache root, default ``$XDG_CACHE_HOME/agent-utils/validation-adapte
 ``AGENT_UTILS_ADAPTER_CACHE_MAX_BYTES`` (default 1.5 GiB),
 ``AGENT_UTILS_ADAPTER_CACHE_MAX_ENTRIES`` (per name, default 12),
 ``AGENT_UTILS_ADAPTER_CACHE_MAX_AGE_DAYS`` (default 7) and
-``AGENT_UTILS_ADAPTER_CACHE_MIN_FREE_BYTES`` (default 20 GiB).
+``AGENT_UTILS_ADAPTER_CACHE_MIN_FREE_BYTES`` (default 20 GiB). A limit somebody set must
+be a finite number in range: a typo doesn't silently take the default, and ``nan`` or a
+negative cap doesn't read as a cache that's always over its cap, which used to delete
+every entry a prune could reach. The cache still never fails a build, since the build
+path catches the refusal and simply doesn't publish.
 
-Run as a script, ``prune`` prunes now (refusing while a ticket exists) and ``stats`` prints
-each entry.
+Run as a script, ``prune`` prunes now (refusing while a ticket exists, ``--dry-run``
+showing the plan either way) and ``stats`` prints each entry; both answer ``--json``
+with one document, refusals included. The whole command line is judged first, so a
+disabled cache doesn't answer a bogus line with success, and a removal only counts
+once the entry is actually gone.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -104,14 +114,30 @@ _OUTPUT_NEUTRAL = frozenset({
 _OUTPUT_NEUTRAL_PREFIXES = ("CARGO_TERM_", "CARGO_HTTP_", "CARGO_NET_", "CARGO_REGISTRIES_")
 
 
+class CacheConfigError(ValueError):
+    """A cache limit somebody set can't be used as written."""
+
+
+def _absolute(path: Path) -> Path:
+    # Resolved when the module loads, so a relative root keeps meaning
+    # the directory it meant then, whatever the caller changes into
+    # later. A home that can't be expanded, or a working directory
+    # that's gone, keeps the path as written: importing the cache
+    # must never be what fails a build.
+    try:
+        return path.expanduser().absolute()
+    except (OSError, RuntimeError):
+        return path
+
+
 def _default_root() -> Path | None:
     setting = os.environ.get("AGENT_UTILS_ADAPTER_CACHE", "")
     if setting == "off":
         return None
     if setting:
-        return Path(setting)
+        return _absolute(Path(setting))
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(base) / "agent-utils" / "validation-adapters"
+    return _absolute(Path(base) / "agent-utils" / "validation-adapters")
 
 
 #: Resolved once, when the helpers import this module: a test that later points HOME at a
@@ -119,11 +145,57 @@ def _default_root() -> Path | None:
 ROOT = _default_root()
 
 
-def _limit(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, "") or default)
-    except ValueError:
+def _limit(name: str, default: float, *, allow_zero: bool = False) -> float:
+    """One environment limit, judged before anything acts on it.
+
+    An empty variable still reads as unset, since timers export blanks
+    they never meant. Anything else must be finite and in range: every
+    comparison against NaN is false, so a NaN cap read as a cache that
+    was always over it and a prune deleted everything it could reach,
+    while a typo quietly took the default somebody thought they'd
+    replaced.
+    """
+    raw = os.environ.get(name, "")
+    if not raw:
         return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    floor = "non-negative" if allow_zero else "positive"
+    if not math.isfinite(value) or (value < 0 if allow_zero else value <= 0):
+        shown = raw if len(raw) <= 40 else raw[:37] + "..."
+        raise CacheConfigError(f"{name} must be a finite, {floor} number, not {shown!r}")
+    return value
+
+
+def _entry_limit() -> int:
+    value = _limit("AGENT_UTILS_ADAPTER_CACHE_MAX_ENTRIES", 12)
+    if value != int(value):
+        raise CacheConfigError(
+            f"AGENT_UTILS_ADAPTER_CACHE_MAX_ENTRIES must be a whole number, not {value:g}")
+    return int(value)
+
+
+@dataclass(frozen=True)
+class _Limits:
+    max_age_seconds: float
+    max_entries: int
+    max_bytes: float
+    min_free_bytes: float
+
+
+def _limits() -> _Limits:
+    # All four at once, before a prune or a publish acts on any of
+    # them: a bad free-space floor shouldn't be discovered after the
+    # prune it was supposed to bound has already deleted entries.
+    return _Limits(
+        max_age_seconds=_limit("AGENT_UTILS_ADAPTER_CACHE_MAX_AGE_DAYS", 7) * 86400,
+        max_entries=_entry_limit(),
+        max_bytes=_limit("AGENT_UTILS_ADAPTER_CACHE_MAX_BYTES", 1.5 * 2**30),
+        min_free_bytes=_limit("AGENT_UTILS_ADAPTER_CACHE_MIN_FREE_BYTES", 20 * 2**30,
+                              allow_zero=True),
+    )
 
 
 def _note(message: str) -> None:
@@ -364,6 +436,8 @@ def apply_stamp(
 
 def _verified(spec: Spec, key: str, entry: Path) -> dict[str, Path] | None:
     """The entry's executables if its manifest names ``key`` and every file hashes as recorded."""
+    if entry.is_symlink() or entry.parent.is_symlink():
+        return None  # a link isn't an entry a publisher wrote; see _entries
     try:
         manifest: object = json.loads((entry / MANIFEST).read_text())
     except (OSError, ValueError):
@@ -612,21 +686,94 @@ def _size(path: Path) -> int:
     return total
 
 
+def _root_is_directory(root: Path) -> bool | None:
+    """True for a directory, False when nothing is there, None for anything else.
+
+    Raises ``OSError`` when the script can't tell, as with a root
+    under a parent that can't be searched, and the caller decides
+    whether that's a refusal or a build that simply wasn't cached.
+    ``stat`` rather than the pathlib predicates, because those raise
+    there on Python 3.12 and answer False on 3.14, so they'd trace
+    back in one place and read a real cache as missing in another. A
+    link to a directory is a directory; a dangling or looping link
+    is something else, as a file is, while a root under a file isn't
+    there, which is how the predicates had it.
+    """
+    try:
+        info = root.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            root.lstat()  # a dangling link is there; its target isn't
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return None
+        raise
+    return True if stat.S_ISDIR(info.st_mode) else None
+
+
+def _real_directory(path: Path) -> os.stat_result | None:
+    """``path``'s own stat if it's a real directory, else None.
+
+    One ``lstat`` answers the whole question: a link, a file, or a
+    child that vanished between the listing and the look — publishers
+    and rival prunes move entries all the time — simply isn't a
+    directory here, and the entry's age comes back in the same call.
+    Anything the script can't tell raises, as with a child under a
+    directory that can be listed but not searched, because the
+    pathlib predicates raise there on Python 3.12 and answer False
+    on 3.14, which read a real cache as empty there and let a prune
+    delete the half of a mixed cache it happened to see.
+    """
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return info if stat.S_ISDIR(info.st_mode) else None
+
+
+def _listing(path: Path) -> list[Path]:
+    # A directory that went between the look and its listing holds
+    # nothing the walk can claim; one it can't read raises, which is
+    # the caller's refusal to make.
+    try:
+        return list(path.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
 def _entries(root: Path) -> list[tuple[float, Path]]:
+    # Links aren't entries, at either level. A publisher only ever
+    # renames a real staging directory into place, so a link here
+    # points at something the cache didn't write, and neither the
+    # statistics nor a prune should claim it. The root itself may
+    # still be a link, since that's the operator's own choice.
+    if not _root_is_directory(root):
+        return []
     found = []
-    for name_dir in root.iterdir() if root.is_dir() else []:
-        if not name_dir.is_dir():
+    for name_dir in _listing(root):
+        if _real_directory(name_dir) is None:
             continue
-        for entry in name_dir.iterdir():
-            if entry.is_dir():
-                try:
-                    found.append((entry.stat().st_mtime, entry))
-                except OSError:
-                    pass
+        for entry in _listing(name_dir):
+            if (info := _real_directory(entry)) is not None:
+                found.append((info.st_mtime, entry))
     return sorted(found)
 
 
-def _remove(entry: Path) -> None:
+def _remove(entry: Path) -> bool:
+    """Remove an entry; whether it's actually gone afterward.
+
+    The tree removal ignores its own errors, so a read-only parent
+    used to leave the entry standing while the prune reported it
+    removed and the size accounting spent its bytes anyway. Only a
+    genuine not-there counts as gone: an entry that became
+    unreachable between the plan and the removal can't be checked,
+    and the pathlib predicates called that a traceback on Python
+    3.12 and a removal on 3.14. This never raises, since a publish
+    cleaning up its staging directory shouldn't die here either.
+    """
     for dirpath, dirnames, filenames in os.walk(entry):
         for name in [*dirnames, *filenames]:
             try:
@@ -634,17 +781,29 @@ def _remove(entry: Path) -> None:
             except (OSError, NotImplementedError):
                 pass
     shutil.rmtree(entry, ignore_errors=True)
+    try:
+        entry.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False  # can't tell isn't gone
+    return False
 
 
-def prune(root: Path, admission_dir: Path | None = None, now: float | None = None) -> list[Path]:
-    """Remove stale, surplus and oversize entries; nothing while a gate ticket exists."""
-    if not root.is_dir() or tickets_present(admission_dir):
-        return []
-    clock = time.time() if now is None else now
-    max_age = _limit("AGENT_UTILS_ADAPTER_CACHE_MAX_AGE_DAYS", 7) * 86400
-    max_entries = int(_limit("AGENT_UTILS_ADAPTER_CACHE_MAX_ENTRIES", 12))
-    max_bytes = _limit("AGENT_UTILS_ADAPTER_CACHE_MAX_BYTES", 1.5 * 2**30)
-    removed: list[Path] = []
+def _prune_plan(root: Path, clock: float, limits: _Limits) -> list[Path]:
+    """What a prune would remove, judged whole before anything goes.
+
+    The size pass works from the root's size less the plan's own
+    bytes, because a plan has to assume its removals work if a dry
+    run is to name the entries the real prune takes. A failed
+    removal is where that differs from deleting as you go and
+    measuring again: the stuck entry's bytes are spent, so the cache
+    can stay over its cap without another entry being taken to
+    compensate, and the next prune or publish measures what's really
+    there. Apart from that, and whatever another publisher changes
+    in between, a dry run and the real thing name the same entries.
+    """
+    planned: list[Path] = []
     entries = _entries(root)
     per_name: dict[Path, int] = {}
     for mtime, entry in reversed(entries):  # newest first
@@ -652,24 +811,58 @@ def prune(root: Path, admission_dir: Path | None = None, now: float | None = Non
             # A damaged entry set aside, or a staging directory a publisher left behind; a
             # staging directory younger than an hour may still be in use.
             if entry.name.startswith(".corrupt-") or clock - mtime > 3600:
-                _remove(entry)
-                removed.append(entry)
+                planned.append(entry)
             continue
         count = per_name[entry.parent] = per_name.get(entry.parent, 0) + 1
-        if clock - mtime > max_age or count > max_entries:
-            _remove(entry)
-            removed.append(entry)
-    remaining = [entry for _, entry in entries if entry not in removed]
-    total = _size(root)
-    for entry in remaining:  # oldest first
-        if total <= max_bytes:
+        if clock - mtime > limits.max_age_seconds or count > limits.max_entries:
+            planned.append(entry)
+    total = _size(root) - sum(_size(entry) for entry in planned)
+    for _, entry in entries:  # oldest first
+        if total <= limits.max_bytes:
             break
-        if entry.name.startswith("."):
+        if entry.name.startswith(".") or entry in planned:
             continue
         total -= _size(entry)
-        _remove(entry)
-        removed.append(entry)
-    return removed
+        planned.append(entry)
+    return planned
+
+
+@dataclass(frozen=True)
+class _PruneOutcome:
+    ticket_present: bool
+    planned: list[Path]
+    removed: list[Path]
+
+
+def _prune(root: Path, admission_dir: Path | None = None, now: float | None = None,
+           *, dry_run: bool = False, limits: _Limits | None = None) -> _PruneOutcome:
+    judged = _limits() if limits is None else limits
+    # The ticket first, so the outcome says what was there when the
+    # prune looked rather than whether the root gave it anything to
+    # do. A ticket therefore holds a real prune of a missing root
+    # too, exactly as it holds one of an empty root.
+    ticket = tickets_present(admission_dir)
+    if ticket and not dry_run:
+        return _PruneOutcome(True, [], [])
+    if not _root_is_directory(root):
+        return _PruneOutcome(ticket, [], [])
+    planned = _prune_plan(root, time.time() if now is None else now, judged)
+    if dry_run:
+        return _PruneOutcome(ticket, planned, [])
+    return _PruneOutcome(False, planned, [entry for entry in planned if _remove(entry)])
+
+
+def prune(root: Path, admission_dir: Path | None = None, now: float | None = None) -> list[Path]:
+    """Remove stale, surplus and oversize entries; nothing while a gate ticket exists.
+
+    Only entries that are actually gone come back. A limit that can't
+    be used raises :class:`CacheConfigError` before anything is
+    deleted, which the build path catches like any cache failure,
+    and a cache the walk can't see into raises ``OSError`` the same
+    way — unless a ticket is queued, since the ticket comes first
+    and a held prune doesn't look at the root at all.
+    """
+    return _prune(root, admission_dir, now).removed
 
 
 def publish(
@@ -677,6 +870,9 @@ def publish(
     admission_dir: Path | None = None,
 ) -> Path | None:
     """Publish a clean build's executables under the key its inputs give; the entry, or None."""
+    limits = _limits()  # judged whole, before learning, pruning or writing anything
+    if (root / spec.name).is_symlink():
+        raise CacheConfigError(f"{root / spec.name} is a link, not a cache directory")
     target = target_dir.resolve()
     places: dict[str, str] = {}
     for binary in spec.binaries:
@@ -709,16 +905,16 @@ def publish(
         os.rename(entry, entry.with_name(f".corrupt-{keyed.key}-{uuid.uuid4().hex[:8]}"))
     busy = tickets_present(admission_dir)
     if not busy:
-        prune(root, admission_dir)
+        _prune(root, admission_dir, limits=limits)
     incoming = sum(path.stat().st_size for path in built.values())
-    max_bytes = _limit("AGENT_UTILS_ADAPTER_CACHE_MAX_BYTES", 1.5 * 2**30)
-    if _size(root) + incoming > max_bytes:
-        _note(f"{spec.name}: not published, the cache is at its {max_bytes / 2**30:.2f} GiB cap"
+    if _size(root) + incoming > limits.max_bytes:
+        _note(f"{spec.name}: not published, the cache is at its "
+              f"{limits.max_bytes / 2**30:.2f} GiB cap"
               + (" and a gate ticket exists, so nothing is pruned" if busy else ""))
         return None
-    min_free = _limit("AGENT_UTILS_ADAPTER_CACHE_MIN_FREE_BYTES", 20 * 2**30)
-    if shutil.disk_usage(root).free - incoming < min_free:
-        _note(f"{spec.name}: not published, under {min_free / 2**30:.0f} GiB of disk would be free")
+    if shutil.disk_usage(root).free - incoming < limits.min_free_bytes:
+        _note(f"{spec.name}: not published, under {limits.min_free_bytes / 2**30:.0f} GiB "
+              "of disk would be free")
         return None
     staging = root / spec.name / f".tmp-{keyed.key}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     staging.mkdir()
@@ -759,8 +955,11 @@ def summary() -> str:
         size = f"{_size(ROOT) / 2**20:.0f} MiB in {len(entries)} entries"
     except OSError:
         size = "size unknown"
-    cap = _limit("AGENT_UTILS_ADAPTER_CACHE_MAX_BYTES", 1.5 * 2**30) / 2**30
-    return f"adapter-cache: {'; '.join(EVENTS) or 'unused'}; cache {size}, cap {cap:.2f} GiB"
+    try:
+        cap = f"{_limit('AGENT_UTILS_ADAPTER_CACHE_MAX_BYTES', 1.5 * 2**30) / 2**30:.2f} GiB"
+    except CacheConfigError:
+        cap = "unusable"  # a log line mustn't be what fails a build step
+    return f"adapter-cache: {'; '.join(EVENTS) or 'unused'}; cache {size}, cap {cap}"
 
 
 def fetch_or_build(
@@ -827,25 +1026,208 @@ def fetch_or_build(
     return built
 
 
-def main(argv: Sequence[str]) -> int:
-    if ROOT is None:
-        print("adapter-cache: disabled (AGENT_UTILS_ADAPTER_CACHE=off)")
-        return 0
-    if argv == ["prune"]:
-        if tickets_present():
-            print("adapter-cache: a gate ticket is queued or running; nothing pruned")
-            return 0
-        for entry in prune(ROOT):
-            print(f"removed {entry}")
-        return 0
-    if argv == ["stats"]:
-        for mtime, entry in _entries(ROOT):
-            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
-            print(f"{stamp}  {_size(entry) / 2**20:8.1f} MiB  {entry.parent.name}/{entry.name}")
-        print(f"total {_size(ROOT) / 2**20:.1f} MiB in {ROOT}")
-        return 0
-    print("usage: adapter_cache.py prune|stats", file=sys.stderr)
+_HELP = """usage: adapter_cache.py stats [--json]
+       adapter_cache.py prune [--dry-run] [--json]
+
+The host cache of validation adapter executables. `stats` prints each
+entry and the cache's total; a root that doesn't exist yet is an empty
+cache, while a root that isn't a directory, can't be reached at
+all, or holds a directory the walk can't see into refuses, since a
+cache that's only half seen must not read as empty. `prune` removes
+stale, surplus and oversize entries, and nothing while a gate
+ticket is queued, running or deferred;
+`--dry-run` names what a prune would remove without removing it,
+ticket or not. `ticket_present` in the prune document says whether
+a ticket was there when the prune looked, a missing root or a
+disabled cache included. Links under the root
+aren't entries at either level, since a publisher only renames real
+directories into place.
+
+  --json      one versioned document on stdout, refusals included
+  --dry-run   prune only: show the plan, delete nothing
+  -h, --help  this help, on its own
+
+Environment: AGENT_UTILS_ADAPTER_CACHE (`off`, or the cache root;
+default $XDG_CACHE_HOME/agent-utils/validation-adapters),
+AGENT_UTILS_ADAPTER_CACHE_MAX_BYTES (1.5 GiB),
+AGENT_UTILS_ADAPTER_CACHE_MAX_ENTRIES (12 per name),
+AGENT_UTILS_ADAPTER_CACHE_MAX_AGE_DAYS (7) and
+AGENT_UTILS_ADAPTER_CACHE_MIN_FREE_BYTES (20 GiB). A limit somebody
+set must be finite and in range; an empty variable reads as unset.
+
+Exit 0 done, 1 a prune a ticket held or an entry that couldn't be
+removed, 2 a command line, limit or root that can't be used, or
+output that can't be written.
+
+Example: python3 py/tests/adapter_cache.py prune --dry-run --json
+"""
+
+
+def _shown(value: object) -> object:
+    """Strings with each lone surrogate spelled out, recursively.
+
+    A path that isn't UTF-8 arrives surrogateescaped, which no strict
+    JSON caller can read back. Valid text is unchanged.
+    """
+    if isinstance(value, str):
+        return "".join(f"\\u{ord(c):04x}" if 0xD800 <= ord(c) <= 0xDFFF else c
+                       for c in value)
+    if isinstance(value, dict):
+        return {key: _shown(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_shown(item) for item in value]
+    return value
+
+
+def _write(fd: int, text: str) -> OSError | None:
+    data = text.encode("utf-8", "backslashreplace")
+    while data:
+        try:
+            written = os.write(fd, data)
+        except OSError as error:
+            return error
+        if written <= 0:
+            return OSError("the write made no progress")
+        data = data[written:]
+    return None
+
+
+def _stdout(text: str, what: str) -> bool:
+    """The answer, checked: a broken pipe can't keep its exit."""
+    failure = _write(1, text)
+    if failure is None:
+        return True
+    _write(2, f"adapter-cache: cannot write {what} to stdout: {failure}\n")
+    return False
+
+
+def _emit(document: dict[str, object], what: str) -> bool:
+    return _stdout(json.dumps(_shown(document), sort_keys=True, allow_nan=False) + "\n", what)
+
+
+def _refuse(command: str | None, message: str, as_json: bool) -> int:
+    if as_json:
+        _emit({"schema": "adapter-cache-error/v1", "command": command,
+               "message": message, "exit_code": 2}, "the error document")
+    _write(2, f"adapter-cache: {message}\n")
+    if command is None:
+        _write(2, "usage: adapter_cache.py stats [--json] | "
+                  "prune [--dry-run] [--json] | --help\n")
     return 2
+
+
+def _kind(entry: Path) -> str:
+    if entry.name.startswith(".tmp-"):
+        return "staging"
+    if entry.name.startswith(".corrupt-"):
+        return "corrupt"
+    return "hidden" if entry.name.startswith(".") else "entry"
+
+
+def main(argv: Sequence[str]) -> int:
+    words = list(argv)
+    if words in (["-h"], ["--help"]):
+        return 0 if _stdout(_HELP, "the help") else 2
+    # The whole line first, whatever the cache's state: a disabled
+    # cache used to answer any words at all with success.
+    as_json = "--json" in words
+    if not words:
+        return _refuse(None, "a command is required: stats or prune", as_json)
+    command = words[0]
+    if command not in ("stats", "prune"):
+        return _refuse(None, f"unknown command {command!r}: stats or prune", as_json)
+    allowed = ("--json", "--dry-run") if command == "prune" else ("--json",)
+    flags: list[str] = []
+    for word in words[1:]:
+        if word not in allowed:
+            return _refuse(command, f"{command} doesn't take {word!r}", as_json)
+        if word in flags:
+            return _refuse(command, f"{word} was given more than once", as_json)
+        flags.append(word)
+    dry_run = "--dry-run" in flags
+    root = ROOT
+    # One classification, inside a handler: a root under a parent
+    # that can't be searched refuses at exit 2 with the one document,
+    # and the document's exists field is this answer rather than a
+    # second look after the work, which could raise or flip.
+    root_exists = False
+    if root is not None:
+        try:
+            classified = _root_is_directory(root)
+        except OSError as error:
+            return _refuse(command, f"cache root {root} can't be read: {error}", as_json)
+        if classified is None:
+            return _refuse(command, f"cache root {root} is not a directory", as_json)
+        root_exists = classified
+
+    if command == "stats":
+        try:
+            entries = [] if root is None else _entries(root)
+        except OSError as error:
+            return _refuse(command, f"cache root {root} can't be read: {error}", as_json)
+        if as_json:
+            document: dict[str, object] = {
+                "schema": "adapter-cache-stats/v1", "command": "stats",
+                "disabled": root is None, "root": None if root is None else str(root),
+                "exists": root_exists,
+                "entries": [{"name": entry.parent.name, "key": entry.name,
+                             "path": str(entry), "kind": _kind(entry),
+                             "bytes": _size(entry), "modified_at": mtime}
+                            for mtime, entry in entries],
+                "total_bytes": 0 if root is None else _size(root),
+            }
+            return 0 if _emit(document, "the statistics") else 2
+        if root is None:
+            text = "adapter-cache: disabled (AGENT_UTILS_ADAPTER_CACHE=off)\n"
+        else:
+            lines = [f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))}  "
+                     f"{_size(entry) / 2**20:8.1f} MiB  {entry.parent.name}/{entry.name}"
+                     for mtime, entry in entries]
+            lines.append(f"total {_size(root) / 2**20:.1f} MiB in {root}")
+            text = "\n".join(lines) + "\n"
+        return 0 if _stdout(text, "the statistics") else 2
+
+    if root is None:
+        if as_json:
+            document = {"schema": "adapter-cache-prune/v1", "command": "prune",
+                        "disabled": True, "root": None, "exists": False,
+                        "dry_run": dry_run, "ticket_present": tickets_present(),
+                        "planned": [], "removed": [], "failed": []}
+            return 0 if _emit(document, "the prune result") else 2
+        text = "adapter-cache: disabled (AGENT_UTILS_ADAPTER_CACHE=off)\n"
+        return 0 if _stdout(text, "the prune result") else 2
+    try:
+        limits = _limits()
+    except CacheConfigError as error:
+        return _refuse(command, str(error), as_json)
+    try:
+        outcome = _prune(root, dry_run=dry_run, limits=limits)
+    except OSError as error:
+        return _refuse(command, f"cache root {root} can't be read: {error}", as_json)
+    failed = [] if dry_run else [entry for entry in outcome.planned
+                                 if entry not in outcome.removed]
+    code = 1 if failed or outcome.ticket_present and not dry_run else 0
+    if as_json:
+        document = {"schema": "adapter-cache-prune/v1", "command": "prune",
+                    "disabled": False, "root": str(root), "exists": root_exists,
+                    "dry_run": dry_run, "ticket_present": outcome.ticket_present,
+                    "planned": [str(entry) for entry in outcome.planned],
+                    "removed": [str(entry) for entry in outcome.removed],
+                    "failed": [str(entry) for entry in failed]}
+        return code if _emit(document, "the prune result") else 2
+    if outcome.ticket_present and not dry_run:
+        text = "adapter-cache: a gate ticket is queued or running; nothing pruned\n"
+    elif dry_run:
+        text = "".join(f"would remove {entry}\n" for entry in outcome.planned)
+        if outcome.ticket_present:
+            text += "adapter-cache: a gate ticket is queued or running, " \
+                    "so a real prune would remove nothing\n"
+    else:
+        text = "".join(f"removed {entry}\n" for entry in outcome.removed)
+    written = _stdout(text, "the prune result") if text else True
+    for entry in failed:
+        _write(2, f"adapter-cache: could not remove {entry}\n")
+    return code if written else 2
 
 
 if __name__ == "__main__":
