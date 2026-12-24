@@ -187,8 +187,12 @@ the archive, while tombstones and failure sidecars copy as their
 exact bytes and a sidecar that isn't UTF-8 simply doesn't count in
 status. Its archived-queue sweep skips what the queue reader won't
 read, guards the notice row for a field the reader accepted, and
-keeps a row only where its filing succeeded, a sidecar that can't be
-written not unfiling the item beside it. The closing
+keeps a row only where the destination holds the filing. The
+publication is the line: a directory fsync that fails after the
+replace, or a source that can't be unlinked from a read-only lane,
+keeps its row, since the item is filed and nothing sweeps the
+archive again on its own, and a sidecar that can't be written
+doesn't unfile the item beside it. The closing
 duplicate-hold rescan is the drainer's too, over the paths it selected,
 since only it knows what that drain was asked to take.
 

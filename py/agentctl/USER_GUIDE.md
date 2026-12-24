@@ -6661,11 +6661,13 @@ tolerant reading and fallback; see "The direct-report cap" above.
 
 Python's `--deadline` is narrower, and it doesn't read
 `send_deadline_seconds` at all. The call's value, 600 seconds by default,
-starts its clock only inside the agent's lifecycle lock, so it doesn't
-bound that wait, which polls with no total bound while another operation
-holds the agent. Inside, a held delivery or pane lock gives up at the
-deadline and readiness is capped by what's left of it, but each lock wait
-attempts before it checks and the drain doesn't stop at its loop head.
+starts its clock before the first lifecycle lock, but it doesn't bound
+that wait or a later attempt's, which poll with no total bound while another
+operation holds the agent. A managed send or drain holds no lock between
+its locked attempts, and each attempt gets what's left of the deadline
+for a held delivery or pane lock beside a zero-length readiness probe,
+but each lock wait attempts before it checks and the drain doesn't stop
+at its loop head.
 Free locks and an idle pane's zero-length probe can therefore type a send
 or a drain prompt past a deadline that has already passed. A probe refusal
 isn't pending by promise, either: the drain asks the set-aside reading
@@ -6676,11 +6678,14 @@ their bound. Busyness stays pending, as a refusal below that bound does.
 Don't treat a Python deadline as a promise that nothing types or files
 after it, and use Rust where that promise is the point.
 
-In Rust, while the pane is not ready, a send or drain holds no lock: it queues the
-prompt and checks readiness under the locks, then releases them and checks
-again every half second until the pane is ready or the smaller of
-`--ready-timeout` and the deadline has passed, so `stop`, the chat bridge and
-other senders are never kept waiting behind it.
+In both editions, while the pane is not ready, a managed send or drain
+holds no lock between attempts: it queues the prompt and checks readiness
+under the locks, then releases them and looks again every half second,
+retaking the locks for a new ready-looking state, housekeeping, or one
+final attempt, until the pane is ready or the smaller of `--ready-timeout`
+and the deadline has passed. Work the queue itself holds — a barrier or a
+duplicate copy — isn't a readiness wait, so that answer returns at once
+rather than polling the pane.
 Likewise a typed prompt whose paste a verified harness (Claude Code, Codex,
 Muse) has not drawn within 10 seconds is not waited for under the locks: it is
 reported `stranded_prompt` (`late_paste`, with what the composer showed),
@@ -6830,11 +6835,21 @@ isn't a prompt: a revive carry copies tombstones and failure sidecars
 as their exact bytes and reads the prompts through the queue reader,
 while the archived-queue sweep skips what that reader won't read, in
 flight included, guards the notice row for a field the reader
-accepted, and keeps a row only where its filing succeeded. A torn or
-deeply nested item in those lanes therefore raises out of neither,
-and a directory
-planted at a sweep destination costs its own item, a sidecar that
-can't be written not unfiling the item beside it.
+accepted, and keeps a row only where its filing succeeded. A torn
+or deeply nested item in those lanes therefore raises out of
+neither, and a directory planted at a sweep destination costs
+its own item, a sidecar that can't be written
+not unfiling the item beside it. In Python the publication is the
+line: a directory fsync that fails after the replace, or a source
+that can't be unlinked from a read-only lane, doesn't drop the
+row, since the item is filed and nothing sweeps the archive again
+on its own. Rust rewrites the source in place first, so a
+read-only lane fails there before anything moves. Both editions
+let the notice that follows fail, too: a file, a directory or a
+read-only directory in the way of `.stranded-notices` or the
+coordinator's inbox, or a coordinator name that resolves to no
+one directory, loses the notice rather than raising out of an
+archive the rename has already published.
 
 A wait isn't a promise that every deadline ends expired, either. A
 readiness refusal judges the document the drain read before the wait,

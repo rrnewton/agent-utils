@@ -1,8 +1,14 @@
 """Focused tests for the Python archive set-aside mirror (#2028 v2)."""
 import json
+import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from agentctl import agent as delivery
+from agentctl import subagents
 from agentctl.client import HerdrClient
 from agentctl.subagents import ManagedAgents, _set_aside_archived_queue
 
@@ -297,3 +303,253 @@ def test_archive_move_still_raises_its_notice_beside_a_bad_row(tmp_path: Path) -
     assert "[stranded-archived] b-year1" in text
     assert "[stranded-archived] z-later" in text
     assert "g-blocked" not in text
+
+
+def test_archive_sweep_reports_a_filing_it_cant_unlink(tmp_path: Path) -> None:
+    # A read-only lane is the plain case behind the filing guard: the
+    # destination write landed and only the unlink failed, so the old
+    # single catch returned False with the item in two lanes and no
+    # row, notice or log. Nothing sweeps an archive again on its own,
+    # so that duplicate wouldn't heal. Rust can't make it, since it
+    # rewrites the source in place first and the lane fails there.
+    if os.geteuid() == 0:
+        pytest.skip("root unlinks from a read-only lane anyway")
+    queue = _queue(tmp_path / "queue")
+    raw = {"sender": "lead", "proof": "manager", "sender_token": "g"}
+    _put(queue, "inbox", "a-plain", "never typed")
+    _put(queue, "inbox", "z-later", "later work")
+    _put(queue, "inbox.v2", "b-raw", "/compact", raw_slash=raw,
+         possibly_submitted=True)
+    _put(queue, "inflight", "c-typed", "half typed", paste_started_at=1.0)
+    _put(queue, "inflight", "d-untyped", "never typed")
+    lanes = [queue / lane for lane in ("inbox", "inbox.v2", "inflight")]
+    for lane in lanes:
+        lane.chmod(0o555)
+    try:
+        items = _set_aside_archived_queue(queue)
+    finally:
+        for lane in lanes:
+            lane.chmod(0o700)
+
+    assert {item["id"]: item["outcome"] for item in items} == {
+        "a-plain": "stranded-archived",
+        "z-later": "stranded-archived",
+        "b-raw": "possibly_submitted",
+        "c-typed": "possibly_submitted",
+        "d-untyped": "stranded-archived",
+    }
+    # Both copies stand, and the row is what says so: the filing is
+    # real, sidecar included, and the source is forensic beside it.
+    for lane_name, identifier in (("inbox", "a-plain"), ("inbox", "z-later"),
+                                  ("inbox.v2", "b-raw"), ("inflight", "c-typed"),
+                                  ("inflight", "d-untyped")):
+        assert (queue / lane_name / f"{identifier}.json").exists(), identifier
+    assert (queue / "cancelled/a-plain.json").exists()
+    assert (queue / "cancelled/z-later.json").exists()
+    assert (queue / "cancelled/d-untyped.json").exists()
+    for identifier in ("b-raw", "c-typed"):
+        assert json.loads((queue / f"failed/{identifier}.json").read_text())[
+            "possibly_submitted"] is True
+        assert (queue / f"failed/{identifier}.json.error").exists()
+
+    # The same lane through the real move: the notice names the
+    # duplicate rather than the coordinator hearing nothing at all.
+    registry = tmp_path / "registry"
+    lead = registry / "agents" / "lead"
+    lead.mkdir(parents=True)
+    (lead / "agent.json").write_text("{}")
+    (registry / "coordinator.json").write_text(json.dumps({"name": "lead"}))
+    worker_queue = _queue(registry / "agents" / "worker" / "queue")
+    _put(worker_queue, "inbox", "a-plain", "never typed")
+    _put(worker_queue, "inbox", "z-later", "later work")
+    (worker_queue / "inbox").chmod(0o555)
+    archive = registry / "archive"
+    archive.mkdir()
+    destination = archive / "worker-old"
+    manager = ManagedAgents(HerdrClient(herdr_bin="absent-herdr"), registry)
+    try:
+        manager._move_to_archive("worker", destination, archive)
+    finally:
+        (destination / "queue/inbox").chmod(0o700)
+    assert (destination / "queue/inbox/a-plain.json").exists()
+    assert (destination / "queue/cancelled/a-plain.json").exists()
+    notices = list((lead / "queue" / "inbox").glob("*.json"))
+    assert len(notices) == 1
+    text = json.loads(notices[0].read_text())["text"]
+    assert "[stranded-archived] a-plain" in text
+    assert "[stranded-archived] z-later" in text
+
+
+def test_archive_sweep_asks_the_destination_when_the_write_raises(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The atomic write can also fail after its replace -- the
+    # directory fsync is the plain case -- so a raise doesn't say the
+    # item wasn't filed, and treating it as one left the same silent
+    # duplicate a read-only lane did. The destination answers, by its
+    # exact bytes: a standing collision or a FIFO the failed write
+    # left there isn't this filing, while a number that overflowed a
+    # float files as a literal the queue reader then refuses.
+    queue = _queue(tmp_path / "fsync" / "queue")
+    _put(queue, "inbox", "a-plain", "never typed")
+    (queue / "inbox/b-overflow.json").write_text(
+        '{"id":"b-overflow","text":"old","queued_at":1e999,"not_after":1}',
+        encoding="utf-8")
+    _put(queue, "inbox", "c-blocked", "blocked")
+    (queue / "cancelled/c-blocked.json").mkdir()
+    _put(queue, "inflight", "d-typed", "half typed", paste_started_at=1.0)
+    _put(queue, "inbox", "z-later", "later work")
+
+    def _no_fsync(path: str) -> None:
+        raise OSError(5, "Input/output error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "_fsync_dir", _no_fsync)
+        items = _set_aside_archived_queue(queue)
+
+    assert {item["id"]: item["outcome"] for item in items} == {
+        "a-plain": "stranded-archived",
+        "b-overflow": "stranded-expired",
+        "d-typed": "possibly_submitted",
+        "z-later": "stranded-archived",
+    }
+    for identifier in ("a-plain", "b-overflow", "z-later"):
+        assert (queue / f"cancelled/{identifier}.json").exists(), identifier
+        assert not (queue / f"inbox/{identifier}.json").exists(), identifier
+    assert "Infinity" in (queue / "cancelled/b-overflow.json").read_text()
+    assert (queue / "failed/d-typed.json").exists()
+    assert (queue / "failed/d-typed.json.error").exists()
+    assert (queue / "inbox/c-blocked.json").exists()
+
+    if os.geteuid() == 0:
+        return
+    # A write that never reached its replace: the destination lane is
+    # read-only, so no temporary file lands there at all. What already
+    # stands under each name mustn't answer for the filing.
+    standing = _queue(tmp_path / "standing" / "queue")
+    _put(standing, "inbox", "a-collision", "never typed")
+    (standing / "cancelled/a-collision.json").write_text(
+        json.dumps({"id": "a-collision", "text": "an older copy"}))
+    _put(standing, "inbox", "b-fifo", "never typed")
+    os.mkfifo(standing / "cancelled/b-fifo.json")
+    _put(standing, "inbox", "c-link", "never typed")
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text(json.dumps({"id": "c-link", "text": "somewhere else"}))
+    (standing / "cancelled/c-link.json").symlink_to(elsewhere)
+    (standing / "cancelled").chmod(0o555)
+    try:
+        items = _set_aside_archived_queue(standing)
+    finally:
+        (standing / "cancelled").chmod(0o700)
+    assert items == []
+    for identifier in ("a-collision", "b-fifo", "c-link"):
+        assert (standing / f"inbox/{identifier}.json").exists(), identifier
+
+
+def test_archive_move_loses_only_the_notice_it_cant_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Guarding the sweep wasn't the end of the chain. Its caller did a
+    # bare mkdir and atomic write for the notice, in both branches, so
+    # ordinary readable items still raised a raw I/O error out of an
+    # archive the rename had published and a stop whose pane had
+    # closed -- a directory at the self-notice destination, a file or
+    # a read-only directory in the way of the coordinator's inbox,
+    # where a full disk takes the same branch. Rust lets every notice
+    # error go, and serde refuses a lone surrogate before it sees one.
+    stamp = 1_700_000_000
+    monkeypatch.setattr(subagents, "time",
+                        SimpleNamespace(time=lambda: float(stamp)))
+    deep = "[" * 10000 + "]" * 10000
+    shapes = ("self-notices-file", "self-notice-dir", "self-notices-readonly",
+              "coord-inbox-file", "coord-queue-file", "coord-inbox-readonly",
+              "coordinator-surrogate", "coordinator-deep",
+              "coordinator-reserved", "coordinator-both-layouts",
+              "coordinator-nul", "self-ok")
+    for shape in shapes:
+        if shape.endswith("readonly") and os.geteuid() == 0:
+            continue
+        registry = tmp_path / shape / "registry"
+        lead = registry / "agents" / "lead"
+        lead.mkdir(parents=True)
+        (lead / "agent.json").write_text("{}")
+        designated = "worker" if shape.startswith("self") else "lead"
+        (registry / "coordinator.json").write_text(
+            json.dumps({"name": designated}))
+        queue = _queue(registry / "agents" / "worker" / "queue")
+        _put(queue, "inbox", "a-plain", "never typed")
+        _put(queue, "inbox", "z-later", "later work")
+        restore: list[Path] = []
+        if shape == "self-notices-file":
+            (registry / ".stranded-notices").write_text("not a directory")
+        elif shape == "self-notice-dir":
+            (registry / ".stranded-notices" / f"worker-{stamp}.json").mkdir(parents=True)
+        elif shape == "self-notices-readonly":
+            notices_dir = registry / ".stranded-notices"
+            notices_dir.mkdir()
+            notices_dir.chmod(0o555)
+            restore.append(notices_dir)
+        elif shape == "coord-inbox-file":
+            (lead / "queue").mkdir()
+            (lead / "queue/inbox").write_text("not a directory")
+        elif shape == "coord-queue-file":
+            (lead / "queue").write_text("not a directory")
+        elif shape == "coord-inbox-readonly":
+            inbox = lead / "queue" / "inbox"
+            inbox.mkdir(parents=True)
+            inbox.chmod(0o555)
+            restore.append(inbox)
+        elif shape == "coordinator-surrogate":
+            (registry / "coordinator.json").write_text(
+                r'{"name":"bad \ud800"}', encoding="utf-8")
+        elif shape == "coordinator-deep":
+            (registry / "coordinator.json").write_text(
+                '{"name":"lead","x":' + deep + "}", encoding="utf-8")
+        elif shape == "coordinator-reserved":
+            (registry / "coordinator.json").write_text(
+                json.dumps({"name": "archive"}))
+        elif shape == "coordinator-both-layouts":
+            (registry / "lead").mkdir()
+            (registry / "lead/agent.json").write_text("{}")
+        elif shape == "coordinator-nul":
+            (registry / "coordinator.json").write_text(
+                json.dumps({"name": "bad\x00name"}))
+        archive = registry / "archive"
+        archive.mkdir()
+        destination = archive / "worker-old"
+        manager = ManagedAgents(HerdrClient(herdr_bin="absent-herdr"), registry)
+        try:
+            manager._move_to_archive("worker", destination, archive)
+        finally:
+            for path in restore:
+                path.chmod(0o700)
+        # The archive and both filings stand whatever the notice did,
+        # and the control proves the self-notice still lands normally.
+        assert not (registry / "agents" / "worker").exists(), shape
+        assert (destination / "queue/cancelled/a-plain.json").exists(), shape
+        assert (destination / "queue/cancelled/z-later.json").exists(), shape
+        if shape == "self-ok":
+            filed = json.loads(
+                (registry / ".stranded-notices" / f"worker-{stamp}.json").read_text())
+            assert filed["agent"] == "worker"
+            assert [item["id"] for item in filed["items"]] == ["a-plain", "z-later"]
+
+    # The other publication path reads the archived record itself, so
+    # a deeply nested one answers nothing there rather than raising
+    # RecursionError, and a name no path can hold loses its notice
+    # after the sweep has filed the work.
+    for shape, record, swept in (
+            ("deep", '{"name":"worker","x":' + deep + "}", False),
+            ("surrogate", r'{"name":"bad \ud800"}', True),
+            ("slash", json.dumps({"name": "a/b"}), True)):
+        registry = tmp_path / f"at-{shape}" / "registry"
+        lead = registry / "agents" / "lead"
+        lead.mkdir(parents=True)
+        (lead / "agent.json").write_text("{}")
+        (registry / "coordinator.json").write_text(json.dumps({"name": "lead"}))
+        destination = registry / "archive" / "worker-old"
+        queue = _queue(destination / "queue")
+        _put(queue, "inbox", "a-plain", "never typed")
+        (destination / "agent.json").write_text(record, encoding="utf-8")
+        manager = ManagedAgents(HerdrClient(herdr_bin="absent-herdr"), registry)
+        manager._raise_archived_at(destination)
+        assert (queue / "cancelled/a-plain.json").exists() is swept, shape
+        assert (queue / "inbox/a-plain.json").exists() is not swept, shape

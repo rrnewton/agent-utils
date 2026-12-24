@@ -5,8 +5,8 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
-0.51.1 through 0.51.10 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.10 are one unlanded stack over 0.50.9, so nobody
+0.51.1 through 0.51.11 are breaking patches, which doesn't contradict that
+rule. 0.51.0 through 0.51.11 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
@@ -15,6 +15,68 @@ commit below it. Once 0.51 lands, a breaking change needs a new minor
 again.
 
 ## [Unreleased]
+
+## [0.51.11] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. Python lets
+  the stranded notice fail rather than raising out of an archive
+  the rename has already published, where a directory at the
+  self-notice destination or a file in the way of the coordinator's
+  inbox took the whole stop down after the pane had closed. Its
+  sweep also reports a filing the destination holds even where the
+  directory fsync or the source unlink then fails, where a
+  read-only lane used to leave that item in two lanes with no row,
+  notice or log. No crate code moved, so the internal
+  `agent-queue` crate stays at its unlanded 0.2.0 and agent-teams
+  needs no new patch.
+
+- The notice write takes the guard the sweep got in 0.51.10 (owner
+  358 review). `_raise_archived_stranded` still did a bare `mkdir`
+  and `_atomic_json` in both branches, so ordinary readable items
+  raised a raw I/O error once the sweep succeeded: a file where
+  `.stranded-notices` belongs, a directory under the self-notice's
+  name, a file or a read-only directory in the way of the
+  coordinator's inbox, where a full disk takes the same branch and a
+  retry couldn't find the source. The coordinator branch was halfway
+  there, since a notice name that exists in any form already skips
+  the notice. The whole notice is best-effort now, as both of Rust's
+  writes are, and it's silent the same way, with the filings
+  themselves standing forensic in the archive. A designated name no
+  path can hold answers nothing, as serde's refusal of a lone
+  surrogate does before Rust sees one; a designation that resolves
+  to no one directory, and a deeply nested designation or archived
+  record, lose the notice the same way rather than raising. The
+  filing had the mirror problem. `cancel()` and `quarantine()` put
+  the destination write and the unlink inside one catch, so a
+  failure after the write returned `False` with the destination
+  already filed. Publication is the line now. A write that raises
+  asks the destination whether it holds exactly these bytes, because
+  a directory fsync can fail after the replace while a standing
+  collision, a FIFO or a symlink the failed write left there isn't
+  this filing, and a number that overflowed a float files as a
+  literal the queue reader then refuses; the sidecar and the unlink
+  are best-effort after that, a bad sidecar not unfiling its item as
+  before. Rust can't make the duplicate at all, since it rewrites
+  the source in place first and a read-only lane fails there, before
+  anything moves. Committed tests drive read-only pending, second
+  and in-flight lanes through the sweep, one of them through the
+  real archive move and its notice, a failing directory fsync
+  beside an overflowing stamp and a blocked destination, a write
+  that never reached its replace beside a collision, a FIFO and a
+  symlink, and the blocked notice shapes in both branches beside a
+  surrogate, reserved, both-layouts, NUL and deeply nested
+  designation, a deeply nested archived record and a self-notice
+  that still lands.
+
+- The 0.51.10 bullet stops claiming the queue README names Python.
+  The word doesn't appear there at all, as its standalone check
+  wants, and the sentence never needed it: that paragraph's subject
+  is the drainer that won't take `inbox.v2/`, a waiting tombstone,
+  an `inbox/` `raw_slash` or a valid future hand edit, so the README
+  keeps its drainer-scoped wording while the guide and the matrix
+  name the edition. The 0.51.10 entry is corrected below.
 
 ## [0.51.10] - 2026-12-24
 
@@ -73,16 +135,24 @@ again.
   a bad-UTF-8 sidecar carried as exact bytes and then counted
   through a real status row.
 
-- The damaged-duplicate sentence names Python, in the guide, the
-  matrix and the queue README. It's true there, because Python's
-  drain judges the copies before it loads the pending one alone,
-  while Rust's pane drain loads the pending copy first: a damaged
-  pending copy beside a processed record alone quarantines raw
+- The damaged-duplicate sentence names Python in the guide and the
+  matrix, while the queue README keeps its drainer-scoped wording,
+  since its standalone check refuses an edition's name there. It's
+  true of Python, because Python's drain judges the copies before
+  it loads the pending one alone, while Rust's pane drain loads
+  the pending copy first: a damaged pending copy beside a
+  processed record alone quarantines raw
   there before the judgement sees the set, and a damaged other copy
   beside a readable pending one still errors in both when the
   judgement reads it. Nothing in the drain moved, since nothing
   types late in either edition, and the 0.51.9 entry is corrected
-  below.
+  below. (Two claims weren't whole here, and 0.51.11 answers them.
+  The sweep was guarded but its caller wasn't, so a directory at the
+  self-notice destination or a file in the way of the coordinator's
+  inbox still raised out of a published archive; and a filing the
+  sweep couldn't finish didn't always leave the item where it
+  stands, because a read-only lane or a directory fsync failing
+  after the replace left it filed in two lanes with no row at all.)
 
 ## [0.51.9] - 2026-12-24
 
@@ -128,8 +198,9 @@ again.
   in the guide, the matrix, the queue README and Python's help. The
   guide's hard-deadline paragraph is Rust's now, agent lock, exit 75
   and `send_deadline_seconds` included, because Python's clock starts
-  only inside the agent's lifecycle lock, it doesn't read that
-  setting, its lock waits attempt before they check, and readiness
+  before the first lifecycle lock but bounds neither that wait nor a
+  later attempt's, it doesn't read that setting, and each locked
+  attempt's lock waits attempt before they check while readiness
   keeps a zero-length probe, so free locks and an idle pane can type
   a send past the deadline too. A probe refusal isn't pending by
   promise: the set-aside reading asks first, and a permanent block

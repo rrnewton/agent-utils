@@ -6432,7 +6432,7 @@ class ManagedAgents:
         try:
             record = json.loads((destination / "agent.json").read_text(encoding="utf-8"))
             name = record.get("name") if isinstance(record, dict) else None
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return
         if isinstance(name, str):
             self._raise_archived_stranded(name, destination / "queue")
@@ -6443,9 +6443,27 @@ class ManagedAgents:
         if not items:
             return
         try:
+            self._file_archived_notice(name, items)
+        except (AgentDeliveryError, OSError, ValueError, RecursionError):
+            # The rename has already published the archive, so the
+            # notice is best-effort, as both of Rust's notice writes
+            # are: a file, a directory or a read-only directory in
+            # the way of `.stranded-notices` or the coordinator's inbox
+            # loses the notice rather than taking the whole stop down
+            # after the pane has closed, where a retry couldn't find
+            # the source. `ValueError` covers a designated or archived
+            # name no filesystem path can hold -- serde refuses a lone
+            # surrogate before Rust sees one -- and a designation that
+            # resolves to no one directory answers nothing here, as
+            # Rust's failed lookup does.
+            return
+
+    def _file_archived_notice(self, name: str, items: list[dict[str, str]]) -> None:
+        """File the stranded notice; the caller lets a failure go."""
+        try:
             designation = json.loads((self.registry / "coordinator.json").read_text(encoding="utf-8"))
             designated = designation.get("name") if isinstance(designation, dict) else None
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return
         if not isinstance(designated, str):
             return
@@ -11541,8 +11559,8 @@ class ManagedAgents:
         deadline = None if deadline_value is None else float(cast(float, deadline_value))
         if deadline is not None and deadline <= ready:
             return deadline, deadline, (
-                "the send deadline: --deadline, or send_deadline_seconds in "
-                "the registry's settings.json, default 600 s")
+                "the send deadline: --deadline, default 600 s; this edition "
+                "doesn't read send_deadline_seconds")
         return ready, deadline, "--ready-timeout"
 
     def _attempt_options(
@@ -17101,11 +17119,16 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
     already published the archive and a damaged file mustn't raise
     out of it. The notice row and the filing take the same care, as
     Rust's do: a field the reader accepted can still be the wrong
-    shape for the notice, and a filing the sweep can't make -- a
-    directory under the destination's name, say -- leaves that item
-    unreported where it stands rather than taking the later items
-    and the notice down with it. A sidecar that can't be written
-    doesn't unfile its item, either.
+    shape for the notice, and a destination the sweep can't publish
+    -- a directory under its name, say -- leaves that item unreported
+    where it stands rather than taking the later items and the notice
+    down with it. Publication is the line, not everything after it:
+    an item whose sidecar can't be written, whose directory fsync
+    fails after the replace, or whose source can't be unlinked from
+    a read-only lane is filed either way, so its row stays rather
+    than leaving a silent duplicate in two lanes. Rust can't make
+    that duplicate, because it rewrites the source in place first
+    and a read-only lane fails there, before anything moves.
     """
     import datetime as _dt
     items: list[dict[str, str]] = []
@@ -17150,48 +17173,109 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
                 "first_line": (text.splitlines()[0][:80] if isinstance(text, str) and text else ""),
                 "queued_et": stamp, "outcome": outcome}
 
+    def published(destination: Path, document: dict[str, object]) -> bool:
+        # Whether `destination` holds exactly this filing. Mere
+        # existence isn't enough, since a standing collision this
+        # sweep couldn't replace also exists, and the queue reader
+        # isn't right either: a number that overflowed a float
+        # files as a literal that reader then refuses. The read is
+        # nonblocking and regular files only, so a FIFO or a symlink
+        # the failed write left standing can't block the sweep or
+        # answer for somewhere else.
+        try:
+            expected = agent._json_text(document).encode("utf-8")
+        except (ValueError, RecursionError):
+            return False
+        descriptor = -1
+        try:
+            descriptor = os.open(destination, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != len(expected):
+                return False
+            found = bytearray()
+            while len(found) <= len(expected):
+                block = os.read(descriptor, len(expected) + 1 - len(found))
+                if not block:
+                    break
+                found.extend(block)
+            return bytes(found) == expected
+        except (OSError, ValueError):
+            return False
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+
+    def file(destination: Path, document: dict[str, object]) -> bool:
+        # The atomic write can fail after its replace has published
+        # the destination -- the directory fsync is the plain case --
+        # so a raise doesn't say the item wasn't filed. Ask the
+        # destination, and count the filing only where it holds
+        # these exact bytes.
+        try:
+            agent._atomic_json(str(destination), document)
+        except (AgentDeliveryError, OSError, ValueError):
+            return published(destination, document)
+        return True
+
+    def remove_source(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            # A read-only lane leaves the source beside the filing.
+            # The row stays, since nothing sweeps this archive again
+            # on its own and an unreported duplicate won't heal; the
+            # bytes are forensic in the archive either way.
+            pass
+
     def quarantine(path: Path, document: dict[str, object], error: str) -> bool:
         # The one filing both halves share (#2838, Rust
         # file_archived_possibly_submitted): the flag and every typing
         # stamp kept, the ordinary quarantine sidecar beside it, never
-        # the cancelled filing that relabels it untyped. Rust keeps
-        # the raised row only where its filing is_ok(), and a sidecar
-        # it can't write doesn't fail that filing; this answers the
-        # same way, so a directory planted at the destination costs
-        # its own item and nothing behind it.
+        # the cancelled filing that relabels it untyped. A directory
+        # planted at the destination costs its own item and nothing
+        # behind it, while a sidecar that can't be written doesn't
+        # fail the filing, as it doesn't in Rust. Neither does a
+        # source that can't be unlinked, which only this edition can
+        # meet: Rust rewrites the source in place before it moves
+        # anything, so a read-only lane fails its filing outright.
         failed = dict(document)
         failed.update({"possibly_submitted": True, "delivery_state": "failed",
                        "delivery_error": error, "delivery_failed_at": time.time()})
         failed_dir = queue / "failed"
         try:
             failed_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            destination = failed_dir / path.name
-            agent._atomic_json(str(destination), failed)
-            try:
-                agent._failed_metadata(
-                    str(destination), outcome="possibly_submitted", error=error)
-            except (AgentDeliveryError, OSError):
-                pass  # the item is filed either way, as in Rust
-            path.unlink(missing_ok=True)
-        except (AgentDeliveryError, OSError):
+        except OSError:
             return False
+        destination = failed_dir / path.name
+        if not file(destination, failed):
+            return False
+        try:
+            agent._failed_metadata(
+                str(destination), outcome="possibly_submitted", error=error)
+        except (AgentDeliveryError, OSError, ValueError):
+            pass  # the item is filed either way, as in Rust
+        remove_source(path)
         return True
 
     def cancel(path: Path, document: dict[str, object], reason: str, detail: str) -> bool:
-        # The cancelled half of the same per-item answer: a filing
-        # this sweep can't make leaves the item where it stands,
-        # unreported, where raising used to lose the later work and
-        # the whole notice after the archive had already published.
+        # The cancelled half of the same per-item answer: a
+        # destination this sweep can't publish leaves the item where
+        # it stands, unreported, where raising used to lose the later
+        # work and the whole notice after the archive had already
+        # published. Once the destination holds the filing the row
+        # stays, though, whatever the fsync or the unlink then does.
         aside = dict(document)
         aside.update({"delivery_state": "cancelled", "cancel_reason": reason,
                       "cancel_detail": detail, "cancelled_at": time.time()})
         cancelled = queue / "cancelled"
         try:
             cancelled.mkdir(mode=0o700, parents=True, exist_ok=True)
-            agent._atomic_json(str(cancelled / path.name), aside)
-            path.unlink(missing_ok=True)
-        except (AgentDeliveryError, OSError):
+        except OSError:
             return False
+        if not file(cancelled / path.name, aside):
+            return False
+        remove_source(path)
         return True
 
     for lane in ("inbox", "inbox.v2"):

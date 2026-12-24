@@ -261,8 +261,10 @@ exact original in `raw_text` (else `text`).
   either. Rust's is hard, counted from the call's start over the
   agent lock as well, read from `send_deadline_seconds` where the
   call doesn't name one, and it starts no prompt past it. Python's
-  clock starts only inside the agent's lifecycle lock, it doesn't
-  read that setting, its lock waits attempt before they check, and
+  clock starts before the first lifecycle lock but bounds neither
+  that wait nor a later attempt's, it doesn't read that setting, and
+  a managed send or drain holds no lock between attempts, as Rust's
+  doesn't. Each attempt's lock waits attempt before they check and
   readiness keeps a zero-length probe, so free locks and an idle
   pane can type a send or a drain prompt past it. A probe refusal
   isn't pending by promise in Python: the set-aside reading asks
@@ -901,7 +903,16 @@ included, guards the notice row for a field the reader accepted, and
 keeps a row only where its filing succeeded, rather than raising
 after the archive has been published; a directory planted at a
 destination costs its own item, and a sidecar that can't be written
-doesn't unfile the item beside it. Interactive
+doesn't unfile the item beside it. In Python the publication
+is the line, so a directory fsync that fails after the
+replace, or a source that can't be unlinked from a read-only lane,
+keeps its row, since the item is filed and nothing sweeps the
+archive again on its own; Rust rewrites the source in place first,
+so a read-only lane fails there before anything moves. Both
+editions let the notice that follows fail: a file, a directory or
+a read-only directory in the way of `.stranded-notices` or the
+coordinator's inbox, or a coordinator name that resolves to no
+one directory, loses the notice rather than the archive. Interactive
 agents of every harness and headless agents use the same queue
 message ID and tombstone (`cancel_message` in
 `rs/agentctl/src/subagents.rs`, `cancel` in
