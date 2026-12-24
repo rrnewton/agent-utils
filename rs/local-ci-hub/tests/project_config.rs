@@ -466,3 +466,57 @@ fn config_extension_selects_the_format() {
         "{text}"
     );
 }
+
+#[test]
+fn validate_headroom_and_scope_config_parses_and_validates() {
+    let root = Path::new("/proj");
+    let defaults = ProjectConfig::from_toml("", root).expect("empty parses");
+    assert_eq!(defaults.mem_available_floor_bytes, 0);
+    assert_eq!(defaults.max_loadavg_1m, None);
+    assert_eq!(defaults.scope_command, None);
+    assert!(defaults.scope_commands.is_empty());
+
+    let configured = ProjectConfig::from_toml(
+        "[validate]\n\
+         command = [\"make\", \"validate\"]\n\
+         mem_available_floor_bytes = 4294967296\n\
+         max_loadavg_1m = 12.5\n\
+         scope_command = [\"python3\", \"scripts/validation_scope.py\"]\n\
+         [validate.scope_commands]\n\
+         engine = [\"make\", \"validate-engine\"]\n\
+         regular = [\"make\", \"validate\"]\n",
+        root,
+    )
+    .expect("configured headroom + scope parses");
+    assert_eq!(configured.mem_available_floor_bytes, 4_294_967_296);
+    assert_eq!(configured.max_loadavg_1m, Some(12.5));
+    assert_eq!(
+        configured.scope_command,
+        Some(vec![
+            "python3".to_owned(),
+            "scripts/validation_scope.py".to_owned()
+        ])
+    );
+    assert_eq!(
+        configured.scope_commands.get("engine"),
+        Some(&vec!["make".to_owned(), "validate-engine".to_owned()])
+    );
+
+    let bad_load = ProjectConfig::from_toml("[validate]\nmax_loadavg_1m = 0.0\n", root)
+        .expect_err("non-positive max_loadavg_1m must refuse");
+    assert!(bad_load.contains("max_loadavg_1m"), "{bad_load}");
+
+    let empty_scope_cmd = ProjectConfig::from_toml("[validate]\nscope_command = []\n", root)
+        .expect_err("empty scope_command must refuse");
+    assert!(
+        empty_scope_cmd.contains("scope_command"),
+        "{empty_scope_cmd}"
+    );
+
+    let empty_override = ProjectConfig::from_toml("[validate.scope_commands]\nengine = []\n", root)
+        .expect_err("empty scope_commands entry must refuse");
+    assert!(
+        empty_override.contains("scope_commands"),
+        "{empty_override}"
+    );
+}

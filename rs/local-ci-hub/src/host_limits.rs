@@ -207,6 +207,25 @@ pub fn mem_available_bytes() -> u64 {
     mem_available_bytes_from(&read_meminfo())
 }
 
+/// 1-minute load average parsed from /proc/loadavg text, or None
+/// when absent or malformed.
+pub fn loadavg_1m_from(text: &str) -> Option<f64> {
+    let token = text.split_whitespace().next()?;
+    let value = token.parse::<f64>().ok()?;
+    if value.is_finite() && value >= 0.0 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// 1-minute load average from /proc/loadavg, or None when
+/// unreadable or malformed.
+pub fn loadavg_1m() -> Option<f64> {
+    let text = std::fs::read_to_string("/proc/loadavg").ok()?;
+    loadavg_1m_from(&text)
+}
+
 /// (free bytes for unprivileged users, total bytes) of the
 /// filesystem holding `path`, or None when unmeasurable.
 pub fn fs_free_total(path: &Path) -> Option<(u64, u64)> {
@@ -665,6 +684,33 @@ pub fn bounds_refusal(
     } else {
         None
     }
+}
+
+/// Optional project-configured host headroom refusal (available RAM
+/// floor and 1-minute loadavg ceiling). Disabled when `mem_floor` is
+/// 0 and `max_loadavg_1m` is `None`. When enabled, missing or
+/// unmeasurable readings fail closed.
+pub fn host_headroom_refusal(
+    mem_available_floor_bytes: u64,
+    max_loadavg_1m: Option<f64>,
+    mem_available: Option<u64>,
+    loadavg_1m: Option<f64>,
+) -> Option<&'static str> {
+    if mem_available_floor_bytes > 0 {
+        match mem_available {
+            Some(avail) if avail > 0 && avail >= mem_available_floor_bytes => {}
+            _ => return Some("admission-mem-floor"),
+        }
+    }
+    if let Some(max_load) = max_loadavg_1m {
+        if max_load.is_finite() && max_load > 0.0 {
+            match loadavg_1m {
+                Some(load) if load.is_finite() && load <= max_load => {}
+                _ => return Some("admission-loadavg-ceiling"),
+            }
+        }
+    }
+    None
 }
 
 impl HostLimits {
@@ -1410,6 +1456,57 @@ mod tests {
         assert_eq!(clamp_request(None, 4), (4, "host"));
         assert_eq!(clamp_request(Some(4), 4), (4, "instance"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn loadavg_1m_parses_proc_format_and_rejects_malformed() {
+        assert_eq!(loadavg_1m_from("1.25 0.90 0.75 2/512 12345\n"), Some(1.25));
+        assert_eq!(loadavg_1m_from("0.00 0.00 0.00 1/100 1"), Some(0.0));
+        assert_eq!(loadavg_1m_from(""), None);
+        assert_eq!(loadavg_1m_from("not-a-number 0.1 0.1"), None);
+        assert_eq!(loadavg_1m_from("-1.0 0.1 0.1"), None);
+        assert_eq!(loadavg_1m_from("NaN 0.1 0.1"), None);
+        assert_eq!(loadavg_1m_from("inf 0.1 0.1"), None);
+    }
+
+    #[test]
+    fn host_headroom_refusal_enforces_ram_and_loadavg_fail_closed() {
+        // Disabled: never refuses, even with None measurements.
+        assert_eq!(host_headroom_refusal(0, None, None, None), None);
+        // RAM floor: passes at/above floor, refuses below or missing/zero.
+        let floor = 4 * 1024 * 1024 * 1024;
+        assert_eq!(host_headroom_refusal(floor, None, Some(floor), None), None);
+        assert_eq!(
+            host_headroom_refusal(floor, None, Some(floor - 1), None),
+            Some("admission-mem-floor")
+        );
+        assert_eq!(
+            host_headroom_refusal(floor, None, Some(0), None),
+            Some("admission-mem-floor")
+        );
+        assert_eq!(
+            host_headroom_refusal(floor, None, None, None),
+            Some("admission-mem-floor")
+        );
+        // Loadavg ceiling: passes at/below ceiling, refuses above or missing.
+        assert_eq!(host_headroom_refusal(0, Some(8.0), None, Some(8.0)), None);
+        assert_eq!(
+            host_headroom_refusal(0, Some(8.0), None, Some(8.01)),
+            Some("admission-loadavg-ceiling")
+        );
+        assert_eq!(
+            host_headroom_refusal(0, Some(8.0), None, None),
+            Some("admission-loadavg-ceiling")
+        );
+        // Both enabled: RAM checked first, then loadavg.
+        assert_eq!(
+            host_headroom_refusal(floor, Some(8.0), Some(floor), Some(4.0)),
+            None
+        );
+        assert_eq!(
+            host_headroom_refusal(floor, Some(8.0), Some(floor - 1), Some(9.0)),
+            Some("admission-mem-floor")
+        );
     }
 
     #[test]

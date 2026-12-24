@@ -27,8 +27,19 @@ branch = "main"
 # remote = "origin"
 # fetch_floor = true
 # disk_floor_bytes = 0
+# mem_available_floor_bytes = 0
+# max_loadavg_1m = 8.0
 # cleanup_pending_max = 8
 # child_deadline_seconds = 0
+# Optional scope classifier run inside the materialized checkout
+# (receives LOCAL_CI_HUB_COMMIT, LOCAL_CI_HUB_FLOOR_SHA,
+# LOCAL_CI_HUB_BRANCH, LOCAL_CI_HUB_CELL; prints a scope name or
+# {"scope": "<name>"} on stdout). When scope_commands is non-empty,
+# an unknown scope fails closed as could-not-run.
+# scope_command = ["python3", "scripts/classify_scope.py"]
+# [validate.scope_commands]
+# fast = ["make", "validate-fast"]
+# full = ["make", "validate"]
 
 [ledger]
 team = "team"
