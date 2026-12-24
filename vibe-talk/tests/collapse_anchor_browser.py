@@ -8,7 +8,8 @@
 (c) neither is on screen (inside a message taller than the viewport): the collapsed message
     ends centered in the room.
 Each case collapses with the message's own fold control and judges only drawn geometry —
-offsets sampled after the page settles, never elapsed time or frame counts. It serves the
+offsets sampled after the list and the room around it stand still across flushed frames,
+never after a dwell. It serves the
 checked-out page and the fake API of `offline_cache_browser.py`: twelve long messages,
 the fourth a giant several viewports tall, alternating speakers so no two combine into
 one row. At 393x852 by touch and at 1280x800 on a desk.
@@ -43,7 +44,10 @@ GIANT = PROSE * 60
 LONG = PROSE * 2
 COUNT = 12
 GIANT_INDEX = 3
-STATE_S = 30.0
+# The bound on every condition wait is the hang backstop, never a budget (`#2707`
+# for this walk): each wait polls its own condition and checks it after, so a
+# loaded host takes longer and only a wedged page fails.
+STATE_S = browser_waits.HANG_BACKSTOP_MS / 1000
 STILL_PX = 1.0
 CENTER_PX = 2.0
 
@@ -74,9 +78,14 @@ GEOMETRY = """(id) => {
   const next = row.nextElementSibling;
   const n = next ? next.getBoundingClientRect() : null;
   let head = a.top;
-  for (const floating of ['channel-freshness', 'search-float']) {
+  // The head the pane measures (`floatingClearance`): the floating pills and
+  // any notice banner standing over the scroller.
+  for (const floating of ['channel-freshness', 'search-float', 'connection-banner',
+                           'summarizer-health-banner']) {
     const node = document.getElementById(floating);
-    if (node && !node.hidden) head = Math.max(head, node.getBoundingClientRect().bottom);
+    if (node && !node.hidden && node.getBoundingClientRect().height > 0) {
+      head = Math.max(head, node.getBoundingClientRect().bottom);
+    }
   }
   let over = 0;
   for (const tools of ['scroll-tools', 'read-steer', 'status-line']) {
@@ -109,31 +118,100 @@ def until(page: Page, script: str, what: str) -> None:
     check(bool(page.evaluate(script)), what)
 
 
+# One room sample, taken only after the work a scroll or a fold queued has had
+# its frames to run. A scroll's own handler decides the jump chip in the
+# rendering update, the list's resize observer puts its decision in the task
+# after that, and the chip's count of the rows below settles in a frame of its
+# own — so two frames, a task, and another frame separate every pair of
+# samples. Stillness without that flush proves nothing: a chip that hasn't
+# been decided yet is just as still as one that's standing there.
+ROOM_SAMPLE = """async () => {
+  const frame = () => new Promise((done) => requestAnimationFrame(done));
+  await frame(); await frame();
+  await new Promise((done) => setTimeout(done, 0));
+  await frame();
+  if (document.fonts && document.fonts.status !== 'loaded') return null;
+  const area = document.getElementById('scroll-area');
+  const list = document.getElementById('discord-log');
+  if (!area || !list) return null;
+  const round = (n) => Math.round(n * 10) / 10;
+  const box = (node) => {
+    if (!node) return null;
+    if (node.hidden) return 'hidden';
+    const r = node.getBoundingClientRect();
+    return [round(r.top), round(r.bottom), round(r.height)];
+  };
+  const a = area.getBoundingClientRect();
+  let first = null;
+  for (const row of list.children) {
+    if (!row.hasAttribute('data-id') || !row.getClientRects().length) continue;
+    const r = row.getBoundingClientRect();
+    if (r.bottom > a.top) { first = [row.getAttribute('data-id'), round(r.top - a.top)]; break; }
+  }
+  if (!first) return null;
+  // The room the fold will measure, read the pane's way: `floatingClearance`
+  // for the head, and the scroller's height less everything drawn over its
+  // foot for the foot. The overlays and each chip ride along by name, labels
+  // included, because a count changing under a standing chip can wrap the
+  // row and move the foot without any row moving first.
+  const heads = ['channel-freshness', 'search-float', 'connection-banner',
+                 'summarizer-health-banner'];
+  const feet = ['scroll-tools', 'read-steer', 'status-line'];
+  let head = a.top;
+  for (const id of heads) {
+    const node = document.getElementById(id);
+    if (node && !node.hidden && node.getBoundingClientRect().height > 0) {
+      head = Math.max(head, node.getBoundingClientRect().bottom);
+    }
+  }
+  let over = 0;
+  for (const id of feet) {
+    const node = document.getElementById(id);
+    if (node && !node.hidden) over += node.getBoundingClientRect().height;
+  }
+  const tools = document.getElementById('scroll-tools');
+  const visual = window.visualViewport;
+  return {
+    first, rows: list.children.length,
+    scrollTop: round(area.scrollTop), scrollHeight: area.scrollHeight,
+    clientHeight: area.clientHeight, area: [round(a.top), round(a.bottom), round(a.height)],
+    head: round(head), foot: round(a.top + (area.clientHeight || 0) - over), over: round(over),
+    viewport: [window.innerWidth, window.innerHeight,
+               visual ? round(visual.height) : null, visual ? round(visual.offsetTop) : null],
+    overlays: Object.fromEntries([...heads, ...feet].map(
+      (id) => [id, box(document.getElementById(id))])),
+    chips: tools ? [...tools.children].map((node) => [
+      node.id || node.tagName, box(node),
+      (node.textContent || '').trim().replace(/\\s+/g, ' ')]) : null,
+  };
+}"""
+
+
 def settled(page: Page) -> None:
-    """Wait until the first on-screen row stands still across two sampled frames."""
-    script = """() => {
-      const area = document.getElementById('scroll-area');
-      const list = document.getElementById('discord-log');
-      if (!area || !list) return null;
-      const top = area.getBoundingClientRect().top;
-      for (const row of list.children) {
-        if (!row.hasAttribute('data-id') || !row.getClientRects().length) continue;
-        const box = row.getBoundingClientRect();
-        if (box.bottom > top) return [row.getAttribute('data-id'), Math.round((box.top - top) * 10) / 10, area.scrollTop];
-      }
-      return null;
-    }"""
+    """Wait until the list and its whole room stand still across three flushed samples.
+
+    The old settle watched only the first on-screen row, sampled 100 ms apart,
+    and a gate red had the collapsed giant 16 px off center for exactly that
+    reason: the walk scrolled into the giant, the row stood still while the
+    jump chip that scroll had earned wasn't decided yet, and the fold then
+    measured a room without the chip and rendered the chip on its way out.
+    Half the chips' row is what the center was off by. Nothing here loosens a
+    tolerance; the walk just doesn't click or sample until the page has
+    finished deciding everything its own scroll set in motion.
+    """
     deadline = time.monotonic() + STATE_S
-    previous: object = page.evaluate(script)
-    stable = 0
+    previous: object = None
+    same = 0
     while time.monotonic() < deadline:
-        page.wait_for_timeout(100)
-        current: object = page.evaluate(script)
-        stable = stable + 1 if current == previous and current is not None else 0
-        if stable >= 2:
+        current: object = page.evaluate(ROOM_SAMPLE)
+        if current is not None and current == previous:
+            same += 1
+        else:
+            same = 1 if current is not None else 0
+        if same >= 3:
             return
         previous = current
-    raise AssertionError("the list never stood still")
+    raise AssertionError(f"the list and its room never stood still; last sample: {previous!r}")
 
 
 def geometry(page: Page, index: int) -> dict[str, object]:
@@ -167,6 +245,10 @@ def collapse(page: Page, index: int) -> dict[str, object]:
     """Tap message `index`'s fold control; answer its geometry once drawn collapsed."""
     until(page, f"() => !!document.querySelector('#discord-log > li[data-id=\"{message_id(index)}\"] button.fold')",
           f"message {index} has no fold control")
+    # The fold measures the room as it stands when it's pressed, so the room
+    # stands still first: a chip arriving between the case's placement and
+    # this press belongs in the measure, not after it.
+    settled(page)
     page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{message_id(index)}\"] button.fold').click()")
     until(page, f"() => document.querySelector('#discord-log > li[data-id=\"{message_id(index)}\"]')"
                 ".getAttribute('data-collapsed') === 'true'", f"message {index} never folded")
