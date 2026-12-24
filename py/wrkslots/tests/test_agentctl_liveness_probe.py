@@ -6,8 +6,9 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -377,3 +378,631 @@ def test_a_dead_verdict_names_the_newest_archived_record_and_its_time(
         "archived_at=2027-01-15T08:00:00+00:00\n",
     )
 
+
+
+# --- #3434 liveness-probes-cli: one bound line, whatever the evidence looks like ---
+
+FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "liveness_probe.py"
+
+
+def run_probe(
+    probe: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a probe as wrkslots does, keeping both streams, because both are the output."""
+    base = {
+        key: value for key, value in os.environ.items()
+        if key not in ("AGENTCTL_REGISTRY", "WRKSLOTS_PROJECT_ROOT")
+    }
+    base.update(env or {})
+    return subprocess.run(
+        [sys.executable, str(probe), *args], env=base, cwd=cwd,
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+
+
+def fixture_project(tmp_path: Path, agent: str = "w1", state: bytes = b"dead\n") -> Path:
+    project = tmp_path / "project"
+    (project / ".agent-liveness").mkdir(parents=True)
+    (project / ".agent-liveness" / agent).write_bytes(state)
+    return project
+
+
+def run_fixture(project: Path, agent: str = "w1") -> subprocess.CompletedProcess[str]:
+    return run_probe(FIXTURE, agent, env={"WRKSLOTS_PROJECT_ROOT": str(project)})
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [(b"dead\n", 0), (b"alive\n", 1), (b"unverifiable\n", 2), (b"  dead\t\r\n", 0)],
+)
+def test_the_fixture_probe_keeps_its_valid_lines_exactly(
+    tmp_path: Path, state: bytes, code: int
+) -> None:
+    done = run_fixture(fixture_project(tmp_path, state=state))
+    word = state.strip().decode()
+    assert (done.returncode, done.stdout, done.stderr) == (code, f"{word} agent=w1 rc={code}\n", "")
+
+
+def test_the_fixture_probe_still_judges_a_name_recorded_before_the_agent_rule(
+    tmp_path: Path,
+) -> None:
+    # wrkslots refuses new agent names outside the session tooling's rule, but a slot recorded
+    # earlier still needs this probe to be able to prove it free.
+    project = fixture_project(tmp_path, agent="Old_Name.1")
+    done = run_fixture(project, "Old_Name.1")
+    assert (done.returncode, done.stdout) == (0, "dead agent=Old_Name.1 rc=0\n")
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        b"x reason=no-agentctl-record\n",  # the bound attestation line, if echoed
+        b"dead\nagent=other rc=1\n",
+        b"dead agent=victim rc=0\n",
+        b"DEAD\n",
+        b"",
+        b"\xff\xfe\n",
+        b"dead\x00\n",
+        b"y" * 100_000,
+        b"dead" + b" " * 5000,
+    ],
+)
+def test_the_fixture_probe_never_echoes_a_state_it_cannot_judge(
+    tmp_path: Path, state: bytes
+) -> None:
+    done = run_fixture(fixture_project(tmp_path, state=state))
+    assert (done.returncode, done.stdout, done.stderr) == (
+        2, "unverifiable agent=w1 rc=2 reason=unknown-liveness-state\n", "",
+    )
+
+
+def test_a_missing_or_unreadable_fixture_is_one_bound_line(tmp_path: Path) -> None:
+    project = fixture_project(tmp_path)
+    done = run_fixture(project, "nobody")
+    assert (done.returncode, done.stdout) == (
+        2, "unverifiable agent=nobody rc=2 reason=no-liveness-file\n",
+    )
+    (project / ".agent-liveness/w1").unlink()
+    (project / ".agent-liveness/w1").mkdir()
+    done = run_fixture(project)
+    assert (done.returncode, done.stdout) == (
+        2, "unverifiable agent=w1 rc=2 reason=unreadable-liveness-file\n",
+    )
+    (project / ".agent-liveness/w1").rmdir()
+    os.mkfifo(project / ".agent-liveness/w1")  # a pipe must not block the probe
+    done = run_fixture(project)
+    assert (done.returncode, done.stdout) == (
+        2, "unverifiable agent=w1 rc=2 reason=unreadable-liveness-file\n",
+    )
+
+
+@pytest.mark.parametrize("root", [None, "", "missing", "a-file"])
+def test_the_fixture_probe_never_guesses_its_project_root(
+    tmp_path: Path, root: str | None
+) -> None:
+    # The current directory holds a fixture saying dead. An empty root used to read it, which
+    # is a dead verdict for a project nobody named.
+    cwd = fixture_project(tmp_path)
+    (tmp_path / "a-file").write_text("not a project\n", encoding="utf-8")
+    env = {} if root is None else {
+        "WRKSLOTS_PROJECT_ROOT": root if not root else str(tmp_path / root)
+    }
+    done = run_probe(FIXTURE, "w1", env=env, cwd=cwd)
+    assert (done.returncode, done.stdout, done.stderr) == (
+        2, "unverifiable agent=w1 rc=2 reason=no-project-root\n", "",
+    )
+
+
+@pytest.mark.parametrize("probe", [FIXTURE, PROBE])
+@pytest.mark.parametrize(
+    "args",
+    [
+        (), ("--help",), ("-h",), ("--",), ("w1", "extra"), ("../outside",), ("a/b",),
+        ("..",), ("w1 x",), ("w1\nx",), ("w" * 65,), ("",),
+    ],
+)
+def test_a_line_a_probe_cannot_judge_answers_unverifiable(
+    tmp_path: Path, probe: Path, args: tuple[str, ...]
+) -> None:
+    # Exit status 0 means dead, so no spelling of a bad line, --help included, may spend it.
+    project = fixture_project(tmp_path)
+    (tmp_path / "outside").write_text("dead\n", encoding="utf-8")
+    done = run_probe(probe, *args, env={"WRKSLOTS_PROJECT_ROOT": str(project)})
+    assert done.returncode == 2
+    assert done.stdout == ""
+    assert done.stderr.startswith("usage: ")
+    assert "0 " in done.stderr and "unverifiable" in done.stderr
+
+
+def test_a_verdict_nobody_received_is_unverifiable(tmp_path: Path) -> None:
+    # wrkslots trusts exit status 0 on its own, so a dead line that can't be written must not
+    # keep the status that authorises a removal.
+    project = fixture_project(tmp_path)
+    write_record(tmp_path / ".agentctl/archive/w1-abc", "w1")
+    for probe, env in (
+        (FIXTURE, {"WRKSLOTS_PROJECT_ROOT": str(project)}),
+        (PROBE, {"WRKSLOTS_PROJECT_ROOT": str(tmp_path)}),
+    ):
+        base = {
+            key: value for key, value in os.environ.items()
+            if key not in ("AGENTCTL_REGISTRY", "WRKSLOTS_PROJECT_ROOT")
+        }
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        child = subprocess.Popen(
+            [sys.executable, str(probe), "w1"], env={**base, **env},
+            stdout=write_end, stderr=subprocess.PIPE, text=True,
+        )
+        os.close(write_end)
+        _out, err = child.communicate(timeout=30)
+        assert (child.returncode, err) == (2, ""), probe
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"custom_process_identity": "junk"},
+        {"custom_process_identity": []},
+        {"custom_process_identity": {"pid": True, "starttime_ticks": 1, "boot_id": "b"}},
+        {"custom_process_identity": {"pid": 0, "starttime_ticks": 1, "boot_id": "b"}},
+        {"custom_process_identity": {"pid": -1, "starttime_ticks": 1, "boot_id": "b"}},
+        {"custom_process_identity": {"pid": 10**30, "starttime_ticks": 1, "boot_id": "b"}},
+        {"custom_process_identity": {"pid": 1, "starttime_ticks": True, "boot_id": "b"}},
+        {"custom_process_identity": {"pid": 1, "starttime_ticks": -1, "boot_id": "b"}},
+        {"custom_process_identity": {"pid": 1, "starttime_ticks": 1, "boot_id": ""}},
+        {"pane_id": 123},
+        {"pane_id": ""},
+        {"name_history": [{"name": ""}]},
+        {"former_names": [""]},
+    ],
+)
+def test_malformed_evidence_in_the_archive_is_not_evidence_done_without(
+    tmp_path: Path, fields: dict[str, object]
+) -> None:
+    # Every one of these used to be skipped on the way to a dead verdict, which is the one
+    # direction a removal decision can't afford a quiet guess in.
+    write_record(tmp_path / ".agentctl/archive/w1-abc", "w1", **fields)
+    code, line = run(tmp_path, "w1")
+    assert code == 2 and line.startswith("unverifiable agent=w1 rc=2 reason=error:")
+    assert len(line.splitlines()) == 1
+
+
+def test_an_identity_agentctl_never_pinned_is_still_absent_not_malformed(
+    tmp_path: Path, exited_identity: dict[str, object]
+) -> None:
+    write_record(
+        tmp_path / ".agentctl/archive/w1-abc", "w1",
+        custom_process_identity=exited_identity, foreign_shell_identity=None,
+        harness_identity=None, pane_id=None,
+    )
+    assert run(tmp_path, "w1")[0] == 0
+
+
+def test_an_empty_pane_does_not_find_a_process_to_be_alive_with(tmp_path: Path) -> None:
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(3600)"],
+        env=dict(os.environ, HERDR_PANE_ID=""),
+    )
+    try:
+        write_record(tmp_path / ".agentctl/agents/w1", "w1", pane_id="")
+        code, line = run(tmp_path, "w1")
+        assert code == 2 and "pane_id" in line
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.parametrize("entry", [".renames", "archive"])
+@pytest.mark.parametrize("shape", ["file", "dangling-link"])
+def test_a_registry_directory_that_is_not_one_is_unverifiable(
+    tmp_path: Path, exited_identity: dict[str, object], entry: str, shape: str
+) -> None:
+    registry = tmp_path / ".agentctl"
+    if entry == ".renames":
+        write_record(registry / "archive/w1-abc", "w1", custom_process_identity=exited_identity)
+    else:
+        registry.mkdir(parents=True)
+    if shape == "file":
+        (registry / entry).write_text("not a directory\n", encoding="utf-8")
+    else:
+        (registry / entry).symlink_to(tmp_path / "gone")
+    code, line = run(tmp_path, "w1")
+    # In particular this is never the bound no-record line a coordinator may attest over.
+    assert code == 2 and "is_not_a_directory" in line
+    assert "reason=no-agentctl-record" not in line
+
+
+@pytest.mark.parametrize("journal", [{"old": 1, "new": "w2"}, {"old": "w0"}, {"old": "", "new": "w2"}])
+def test_a_rename_journal_that_names_nobody_is_unverifiable(
+    tmp_path: Path, exited_identity: dict[str, object], journal: dict[str, object]
+) -> None:
+    registry = tmp_path / ".agentctl"
+    write_record(registry / "archive/w1-abc", "w1", custom_process_identity=exited_identity)
+    (registry / ".renames").mkdir()
+    (registry / ".renames/x.json").write_text(json.dumps(journal), encoding="utf-8")
+    code, line = run(tmp_path, "w1")
+    assert code == 2 and "does_not_name_both_ends" in line
+
+
+def test_an_archived_record_with_no_name_is_not_a_no_record_answer(tmp_path: Path) -> None:
+    write_record(tmp_path / ".agentctl/archive/w1-abc", "")
+    code, line = run(tmp_path, "w1")
+    assert code == 2 and "has_no_name" in line
+
+
+def foreign_broken(registry: Path) -> None:
+    foreign = registry / "agents" / "foreign"
+    foreign.mkdir(parents=True)
+    (foreign / "agent.json").write_text('"not a record"\n', encoding="utf-8")
+
+
+def test_a_skipped_foreign_record_rides_on_the_verdict_line(tmp_path: Path) -> None:
+    # The warning used to go to stderr, and a second line on either stream is exactly what
+    # makes wrkslots refuse a bound alive answer -- so the record the probe was taught to
+    # skip still blocked the verdict it was skipped for.
+    registry = tmp_path / ".agentctl"
+    foreign_broken(registry)
+    write_record(registry / "agents/w1", "w1", custom_process_identity=identity(os.getpid()))
+    done = run_probe(PROBE, "w1", env={"WRKSLOTS_PROJECT_ROOT": str(tmp_path)})
+    assert (done.returncode, done.stdout, done.stderr) == (
+        1,
+        "alive agent=w1 rc=1 reason=active-record-process-alive skipped_active=1\n",
+        "",
+    )
+    # Dead keeps its count too, because an archived record backs it (#295). No-record
+    # doesn't get the bound line: that line says the whole registry was read, and the
+    # skipped record's rename history -- the reason the probe reads foreign records at
+    # all -- could have carried the name.
+    (registry / "agents/w1/agent.json").unlink()
+    write_record(registry / "archive/w1-abc", "w1")
+    done = run_probe(PROBE, "w1", env={"WRKSLOTS_PROJECT_ROOT": str(tmp_path)})
+    assert done.returncode == 0 and done.stderr == "", done.stdout
+    assert done.stdout.rstrip("\n").endswith(" skipped_active=1")
+    done = run_probe(PROBE, "nobody", env={"WRKSLOTS_PROJECT_ROOT": str(tmp_path)})
+    assert (done.returncode, done.stdout, done.stderr) == (
+        2,
+        "unverifiable agent=nobody rc=2 reason=registry-not-read-whole skipped_active=1\n",
+        "",
+    )
+
+
+def test_truncating_the_record_that_carried_a_name_is_not_a_no_record_answer(
+    tmp_path: Path,
+) -> None:
+    # The same registry twice. Readable, the foreign record's history finds w1;
+    # truncated, nothing about w1 is known, so the bound line would be a lie a
+    # coordinator could attest over.
+    registry = tmp_path / ".agentctl"
+    write_record(registry / "agents/other", "other", name_history=[{"name": "w1"}])
+    assert run(tmp_path, "w1") == (
+        2, "unverifiable agent=w1 rc=2 reason=active-record-not-stopped\n"
+    )
+    (registry / "agents/other/agent.json").write_text(
+        '{"name": "other", "name_history": [{"name": "w1"}],', encoding="utf-8"
+    )
+    assert run(tmp_path, "w1") == (
+        2, "unverifiable agent=w1 rc=2 reason=registry-not-read-whole skipped_active=1\n"
+    )
+
+
+def skip_where_the_mode_denies_nothing() -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root reads through the mode bits")
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o111, 0o222])
+def test_an_archive_the_probe_cannot_list_is_not_an_empty_one(tmp_path: Path, mode: int) -> None:
+    # Path.glob swallows the permission error, so an archive really holding w1 used
+    # to come back as the bound no-record line at every one of these modes.
+    skip_where_the_mode_denies_nothing()
+    registry = tmp_path / ".agentctl"
+    write_record(registry / "archive/w1-abc", "w1")
+    (registry / "archive").chmod(mode)
+    try:
+        code, line = run(tmp_path, "w1")
+    finally:
+        (registry / "archive").chmod(0o755)
+    assert code == 2 and "Permission_denied" in line
+    assert "reason=no-agentctl-record" not in line
+
+
+@pytest.mark.parametrize("locked", ["archive/w1-abc", ".renames", "agents/w1", "agents"])
+def test_a_registry_directory_the_probe_cannot_look_into_is_unverifiable(
+    tmp_path: Path, exited_identity: dict[str, object], locked: str
+) -> None:
+    # The journal case is the one that used to answer dead: its journal names w1 as
+    # one end of a rename, and the glob never mentioned it couldn't look.
+    skip_where_the_mode_denies_nothing()
+    registry = tmp_path / ".agentctl"
+    write_record(registry / "archive/w1-abc", "w1", custom_process_identity=exited_identity)
+    if locked == ".renames":
+        (registry / ".renames").mkdir()
+        (registry / ".renames/x.json").write_text(
+            json.dumps({"old": "w1", "new": "w2"}), encoding="utf-8"
+        )
+    if locked in ("agents/w1", "agents"):
+        write_record(registry / "agents/w1", "w1")
+    (registry / locked).chmod(0)
+    try:
+        code, line = run(tmp_path, "w1")
+    finally:
+        (registry / locked).chmod(0o755)
+    assert code == 2 and "Permission_denied" in line, line
+    assert "reason=no-agentctl-record" not in line
+
+
+def test_a_foreign_directory_the_probe_cannot_look_into_is_a_skipped_record(
+    tmp_path: Path,
+) -> None:
+    # No different in kind from a malformed foreign record (#295): dead and alive
+    # keep the evidence they rest on, and the count costs the bound no-record line.
+    skip_where_the_mode_denies_nothing()
+    registry = tmp_path / ".agentctl"
+    write_record(registry / "agents/other", "other", name_history=[{"name": "w1"}])
+    (registry / "agents/other").chmod(0)
+    try:
+        assert run(tmp_path, "w1")[1].endswith(
+            "reason=registry-not-read-whole skipped_active=1\n"
+        )
+        write_record(registry / "archive/w1-abc", "w1")
+        code, line = run(tmp_path, "w1")
+        assert code == 0 and line.rstrip("\n").endswith(" skipped_active=1"), line
+    finally:
+        (registry / "agents/other").chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "shape", ["agents-link", "own-record-link", "foreign-record-link", "archive-loop"]
+)
+def test_a_dangling_or_looping_entry_is_not_a_missing_one(tmp_path: Path, shape: str) -> None:
+    # exists() calls a dangling link missing on every Python and an unreadable entry
+    # missing on some, which is how the queried agent's own record could vanish from
+    # the read and leave a bound no-record line behind it.
+    registry = tmp_path / ".agentctl"
+    registry.mkdir(parents=True)
+    if shape == "agents-link":
+        (registry / "agents").symlink_to(tmp_path / "gone")
+        wanted = "is_not_a_directory"
+    elif shape == "archive-loop":
+        (registry / "archive").mkdir()
+        (registry / "archive/loop").symlink_to(registry / "archive/loop")
+        wanted = "reason=error:"
+    else:
+        owner = "w1" if shape == "own-record-link" else "other"
+        (registry / "agents" / owner).mkdir(parents=True)
+        (registry / "agents" / owner / "agent.json").symlink_to(tmp_path / "gone")
+        wanted = "reason=error:" if owner == "w1" else "reason=registry-not-read-whole"
+    code, line = run(tmp_path, "w1")
+    assert code == 2 and wanted in line, line
+    assert "reason=no-agentctl-record" not in line
+
+
+@pytest.mark.parametrize(
+    ("shape", "code", "wanted"),
+    [
+        ("archive-alone", 2, "reason=error:"),
+        ("archive-beside-valid", 2, "reason=error:"),
+        ("archive-foreign-beside-valid", 2, "reason=error:"),
+        ("agents-own", 2, "reason=error:"),
+        ("agents-own-archived", 2, "reason=error:"),
+        ("agents-foreign", 2, "reason=registry-not-read-whole skipped_active=1"),
+        ("agents-foreign-archived", 0, " skipped_active=1"),
+        ("top-own", 2, "reason=error:"),
+        ("top-foreign", 2, "reason=registry-not-read-whole skipped_active=1"),
+    ],
+)
+def test_a_dangling_entry_itself_is_not_a_missing_one(
+    tmp_path: Path, shape: str, code: int, wanted: str
+) -> None:
+    # lstat protects only the final component. When the entry itself dangles,
+    # the kernel resolves it on the way to agent.json and answers the same
+    # ENOENT an empty directory gives, so the queried agent's active claim
+    # used to earn the bound no-record line -- or dead, with an archived
+    # record beside it and nothing on the line saying anything went unread.
+    # The archive stays fatal whoever the entry names, while a foreign
+    # active entry is a skipped record like a malformed one (#295).
+    registry = tmp_path / ".agentctl"
+    registry.mkdir(parents=True)
+    if shape.endswith(("beside-valid", "archived")):
+        write_record(registry / "archive/w1-def", "w1")
+    dangling = {
+        "archive-alone": registry / "archive/w1-abc",
+        "archive-beside-valid": registry / "archive/w1-abc",
+        "archive-foreign-beside-valid": registry / "archive/other-abc",
+        "agents-own": registry / "agents/w1",
+        "agents-own-archived": registry / "agents/w1",
+        "agents-foreign": registry / "agents/other",
+        "agents-foreign-archived": registry / "agents/other",
+        "top-own": registry / "w1",
+        "top-foreign": registry / "other",
+    }[shape]
+    dangling.parent.mkdir(parents=True, exist_ok=True)
+    dangling.symlink_to(tmp_path / "gone")
+    done = run_probe(PROBE, "w1", env={"WRKSLOTS_PROJECT_ROOT": str(tmp_path)})
+    assert (done.returncode, done.stderr) == (code, ""), done.stdout
+    assert wanted in done.stdout, done.stdout
+    assert "reason=no-agentctl-record" not in done.stdout
+    if code == 0:
+        assert done.stdout.startswith("dead agent=w1 rc=0 ")
+
+
+def test_stray_and_hidden_readable_entries_keep_their_old_answers(tmp_path: Path) -> None:
+    # Enumerating instead of globbing must not change what a readable registry means:
+    # stray files and empty directories still aren't records, while hidden journals
+    # and hidden or linked archived records still are.
+    registry = tmp_path / ".agentctl"
+    (registry / "archive").mkdir(parents=True)
+    (registry / "archive/README").write_text("x\n", encoding="utf-8")
+    (registry / "archive/empty").mkdir()
+    (registry / ".renames").mkdir()
+    (registry / ".renames/notes.txt").write_text("x\n", encoding="utf-8")
+    assert run(tmp_path, "w1") == (
+        2, "unverifiable agent=w1 rc=2 reason=no-agentctl-record\n"
+    )
+    write_record(registry / "archive/.w2-abc", "w2")
+    write_record(tmp_path / "elsewhere/w3-abc", "w3")
+    (registry / "archive/w3-abc").symlink_to(tmp_path / "elsewhere/w3-abc", target_is_directory=True)
+    assert run(tmp_path, "w2")[0] == 0
+    assert run(tmp_path, "w3")[0] == 0
+    (registry / ".renames/.x.json").write_text(
+        json.dumps({"old": "w2", "new": "w4"}), encoding="utf-8"
+    )
+    assert run(tmp_path, "w2") == (2, "unverifiable agent=w2 rc=2 reason=rename-incomplete\n")
+
+
+def loaded_probe() -> ModuleType:
+    """Load the probe in process, for races the entry point can't stage."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("agentctl_liveness_probe_under_test", PROBE)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def probe_after_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    registry: Path,
+    listed: Path,
+    move: Callable[[], None],
+) -> tuple[int, str]:
+    """Run the probe's main, making `move` just after `listed` is materialised."""
+    from typing import cast
+
+    main = cast(Callable[[list[str]], int], getattr(loaded_probe(), "main"))  # noqa: B009
+    real_iterdir = Path.iterdir
+    moved: list[bool] = []
+
+    def racy(self: Path) -> Iterator[Path]:
+        entries = list(real_iterdir(self))
+        if self == listed and not moved:
+            moved.append(True)
+            move()
+        return iter(entries)
+
+    monkeypatch.setenv("AGENTCTL_REGISTRY", str(registry))
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", racy)
+        code = main(["agentctl_liveness_probe.py", "w1"])
+    assert moved, f"{listed} was never listed"
+    return code, capsys.readouterr().out
+
+
+def test_a_registry_that_vanishes_mid_probe_is_not_layout_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only a missing agents/ means layout 1. The registry, agents/ or the archive
+    # vanishing between its check and its listing is a registry nobody read -- the
+    # registry case used to walk on to the archive and answer dead. A race like this
+    # can't be staged through the entry point, so the probe is loaded and its listing
+    # is made to fail the way the kernel would.
+    from typing import cast
+
+    check = cast(Callable[[str, Path], int], getattr(loaded_probe(), "check"))  # noqa: B009
+    registry = tmp_path / ".agentctl"
+    write_record(registry / "archive/w1-abc", "w1")
+    (registry / "agents").mkdir()
+    real_iterdir = Path.iterdir
+    for gone in (registry, registry / "agents", registry / "archive"):
+        def vanishing(self: Path, gone: Path = gone) -> Iterator[Path]:
+            if self == gone:
+                raise FileNotFoundError(2, "No such file or directory", str(self))
+            return real_iterdir(self)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "iterdir", vanishing)
+            with pytest.raises(FileNotFoundError):
+                check("w1", registry)
+
+
+def test_an_agent_that_migrates_mid_probe_does_not_fall_out_of_both_listings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Both listings are taken before any entry is checked, so an agent a
+    # migration moves from the top level to agents/ after agents/ was listed
+    # leaves a top-level name that no longer resolves and no agents/ name at
+    # all. Trusting that ENOENT gave the bound no-record line while the
+    # record sat in the registry; a listed entry that's gone is a record
+    # nobody read, so the race costs a transient unverifiable instead.
+    registry = tmp_path / ".agentctl"
+    write_record(registry / "w1", "w1")
+    (registry / "agents").mkdir()
+    def migrate() -> None:
+        (registry / "w1").rename(registry / "agents/w1")
+
+    code, line = probe_after_listing(
+        monkeypatch, capsys, registry, registry / "agents", migrate
+    )
+    assert (registry / "agents/w1/agent.json").is_file()
+    assert code == 2 and "reason=error:" in line, line
+    assert "reason=no-agentctl-record" not in line
+    # The control: the registry the race left behind, read without one.
+    assert run(tmp_path, "w1") == (
+        2, "unverifiable agent=w1 rc=2 reason=active-record-not-stopped\n"
+    )
+
+
+@pytest.mark.parametrize("shape", ["archive-entry-gone", "foreign-entry-gone", "agents-now-a-file"])
+def test_a_listed_entry_that_stops_resolving_is_not_an_empty_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shape: str,
+) -> None:
+    # The migration race's neighbours. An archived entry gone after the
+    # archive was listed can't leave dead resting on the rest, a foreign
+    # entry gone after agents/ was listed is skipped and counted, and
+    # agents/ itself replaced by a file answers NotADirectoryError for
+    # every entry under it -- the same answer a stray file gives, except
+    # that the entry isn't the thing that isn't a directory.
+    registry = tmp_path / ".agentctl"
+    if shape == "archive-entry-gone":
+        write_record(registry / "archive/w1-abc", "w1")
+        write_record(registry / "archive/w1-def", "w1")
+        listed = registry / "archive"
+
+        def move() -> None:
+            (registry / "archive/w1-abc").rename(tmp_path / "away")
+
+        wanted = "reason=error:"
+    elif shape == "foreign-entry-gone":
+        write_record(registry / "agents/other", "other", name_history=[{"name": "w1"}])
+        listed = registry / "agents"
+
+        def move() -> None:
+            (registry / "agents/other").rename(tmp_path / "away")
+
+        wanted = "reason=registry-not-read-whole skipped_active=1"
+    else:
+        write_record(registry / "agents/w1", "w1")
+        write_record(registry / "archive/w1-def", "w1")
+        listed = registry / "agents"
+
+        def move() -> None:
+            (registry / "agents").rename(tmp_path / "away")
+            (registry / "agents").write_text("not a directory\n", encoding="utf-8")
+
+        wanted = "reason=error:"
+    code, line = probe_after_listing(monkeypatch, capsys, registry, listed, move)
+    assert code == 2 and wanted in line, line
+    assert "reason=no-agentctl-record" not in line
+
+
+@pytest.mark.parametrize("probe", [FIXTURE, PROBE])
+def test_a_usage_nobody_received_is_unverifiable(probe: Path) -> None:
+    # No bad line exits 0 or 1, including one whose usage can't be written: 1 is the
+    # status a traceback spends, and it's also the status that means alive.
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    child = subprocess.Popen(
+        [sys.executable, str(probe), "--help"],
+        stdout=subprocess.PIPE, stderr=write_end, text=True,
+    )
+    os.close(write_end)
+    out, _err = child.communicate(timeout=30)
+    assert (child.returncode, out) == (2, "")
