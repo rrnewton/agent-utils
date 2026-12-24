@@ -17,7 +17,9 @@ here instead of restating them. The parent `AGENTS.md` still applies.
 ## Naming and layout
 
 - Put the date in every new file name: `YYYY-MM-DD-<topic>.md` (preferred),
-  or `<topic>-YYYYMMDD.md` for a doc tied to an issue or pull request.
+  or `<topic>-YYYYMMDD.md` for a doc tied to an issue or pull request. The
+  wiki cluster below is the one exemption, because a topic page is kept
+  current rather than dated once.
 - One level of subfolders; the root holds only `README.md`, `AGENTS.md`,
   `CHANGELOG.md` and `CHANGELOG-PROTOCOL.md` (this repository currently
   uses only `README.md` and `AGENTS.md`). File every new doc directly into
@@ -32,6 +34,16 @@ here instead of restating them. The parent `AGENTS.md` still applies.
   maintained. Do not cite them as current guidance.
 - `transient/` holds only one-line redirect stubs left where a document
   moved, so links posted earlier keep working. Add no new documents there.
+- `wiki/` holds the living middle layer (#3101 dreaming-wiki), one undated
+  page per topic under the schema in `wiki/SCHEMA.md`, plus the generated
+  `wiki/INDEX.md` and `wiki/RELATED_WORK.md`. Topic pages and those three
+  files are exempt from dated filenames, and nothing else is: a page's
+  front matter carries its date and status, every claim carries provenance,
+  and a claim that stops being true is invalidated with a dated line rather
+  than deleted. Settled user documentation still belongs in `common/docs/`.
+  Search it with `python3 scripts/wiki.py search`, which defaults to the
+  sliding window and keeps archived and superseded material one `--all`
+  away.
 
 ## Moving and superseding documents
 
