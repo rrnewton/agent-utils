@@ -293,3 +293,114 @@ bounds what a recycle can hold the lock through. Ten event-driven drills
 pass, including a contender whose `/proc` is masked. Cycle edges, git not
 taking the lock, and the systemd default stay named, so this still isn't an
 exit claim.
+
+### suite10-helpaudit: help against behavior
+
+A fresh worker claimed `suite10-helpaudit` at generation 1 (writable set: this
+file only) and read every `mb assignment` verb's `--help` as a list of claims,
+then probed each claim on a copy. The binary was a pinned copy of the debug
+build (sha256 `f06e5d15…`, `mb 0.32.0`, commit `d2f30a1`, built 2026-12-24
+23:09 UTC), so a rebuild mid-audit couldn't move the target. Probes ran in a
+scratch store outside the repository (fresh partition, one coordinator lane,
+three worker lanes, 100 journal events and 5 observations) and on a 19M copy of this repository's
+store with allocations left out. The human issue and comment hash was
+`6ee6d228…` before the claim and right after it; the final check is recorded
+under the evidence for this assignment.
+
+**Help that held.** More than expected, and the strongest areas are the ones
+that were reviewed hardest. `init` merges, refuses by name and writes nothing
+on an identical call. `create` derives its id from `--op`, returns the original
+on a retry and refuses a different payload as spent; `--build-dir` without a
+bound, a foreign partition, `--continued-deliverable` without `--revival-of`,
+every forbidden `--facts-json` key and every writable spelling it promises
+(absolute, `..`, `.`) all refuse. `claim`'s generation fence, the one active
+assignment per lane with coordinator and standing exemptions, `takeover` at the
+expected generation, a live lease not being contestable, and release raising
+the fence to generation 2 all behave as written. `amend` held on every claim
+I probed, including the finish door naming the amendment. `backfill`
+held too: automation-held, claimable only by the verified subject, archived
+work unclaimable, and a decision that lifts the hold and nothing else. Eleven
+read-only calls left the repository-store copy byte-identical (hashed before
+and after each, command history excluded; two more calls refused before they
+read anything), human issues never name an assignment id, and deleting
+`assignments/` on a copy left the human hash unchanged and `mb list` working,
+as the rollback sentence says. The round-1 friction about an absent task
+reference is fixed: human output now reads `(absent at dispatch)`.
+
+**Where help and behavior part.** Ranked by how likely each is to cost an
+operator time.
+
+1. `--claim-generation` is shown as optional (`[OPTIONS]`) on every holder
+   verb, and its help text is the paragraph written for `claim`, which says
+   omitting it "takes whichever comes next". Only `claim` does. `renew`,
+   `release`, `state`, `evidence`, `deliverable`, `deliverable-head`,
+   `link-message` and `check-writable` refuse with `missing-claim-generation`,
+   and `report` without it prints a `BLOCKED:` line, exits 75 and records a
+   refused finish for what is only a missing flag.
+2. `doctor` prints `0 queued` for a store with seven queued assignments. The
+   word means outbox entries (the JSON key is `outbox`), while `counters`
+   uses "queued" for the assignment state.
+3. `conflicts` says "with a holder where one exists", but for `stale-claim`
+   the printed holder is the caller of the refused attempt: a takeover that
+   expected the wrong generation while `reg/w2` held the work printed
+   `holder: reg/w1`, its own caller, and a stale claim on unheld work named
+   its caller too. `duplicate-claim` and the live-lease `claim-refused` do
+   name the real holder, so the one column means two things.
+4. `state` says it refuses finishing, blocking, waiting, closing and
+   reopening "by name". `finished`, `closed` and `abandoned` do, but `blocked`,
+   `waiting` and `reopened` aren't state names at all and die as argument
+   errors with exit 2; the real names (`waiting-event`, `blocked-actor`) show
+   up only in that error, because `--to` has no description. And
+   `--to released` is coordinator-only and lands in a terminal state, where
+   the `release` verb returns work to queued; help says neither.
+5. Coordinator-only verbs don't say so on their own help: `close`, `abandon`,
+   `reopen`, `recycle` and `dep add` read as open to anyone. The rule lives in
+   `init --coordinator-lane` and in the refusal. `evidence` says nothing about
+   who may add it, though it takes the holder or the coordinator (a
+   coordinator can add `harvest`-kind evidence to another lane's held work).
+6. `--writable-lease-until` is stored and never read: a 2020 lease still
+   passes `check-writable`. `--allocation-lease-until` matters only with
+   `--retention pinned`, where `doctor` raises `pinned-allocation-expired` and
+   exits 3; elsewhere, even with no allocation at all, it is accepted
+   silently. Help states no effect for either.
+7. `check-writable` promises "the human refusal on stderr and the `--json`
+   verdict still on stdout". Without `--json` stdout is empty and the refusal
+   is on stderr; with `--json` stderr is empty. And `--root` only locates the
+   files: the prefix test judges the path as spelled, so a root other than the
+   worktree root misjudges a correct path, which the help doesn't say.
+8. `deliverable` says "never a commit SHA", and a 40-hex id was accepted with
+   exit 0. Either enforce it or say heads carry SHAs and ids are opaque.
+9. `observe attention --minutes` says "whole minutes, rounded up", but `2.5`
+   is an argument error, so nothing is ever rounded.
+10. `renew` says "extend", and a lease shorter than the one left exits 0 and
+    writes nothing, with no word that it did nothing.
+11. `show` says "optionally with its journal"; the flag is `--events`.
+12. `--facts-json` promises backfill provenance is refused by name, but a
+    malformed `backfill` object fails first with a serde error ("missing field
+    `provenance`"); the named refusal arrives only once the object parses.
+13. `recycle` exits 3 when it keeps scratch it was asked to remove (a build
+    tree kept by `--keep-build-output` exits 0), and `outbox flush` exits 3 on
+    a refused entry; only `doctor`, `report` and `check-writable` state their
+    exit codes.
+14. The house rule is that help describes every argument. By a rough text scan
+    about 38 of 327 option entries have no description, among them `--to`,
+    `--closed-before` (RFC 3339 only, learned from the error; a bare date is
+    refused), `--inbox`, `--message`, `--action-json`, `--lease-seconds` on
+    `renew` and `takeover` (no unit), `--reason` on `release`, `close`,
+    `reopen` and `abandon`, and `--at` on `doctor` and `conflicts`. Several
+    `Example:` lines also run together into one paragraph in `claim`, `create`,
+    `redact` and `outbox queue`, because the newline between them collapses.
+
+Two things that aren't help mismatches came out of the same probes. `mb`
+panics with a broken-pipe message when stdout closes early, after the write has
+landed (`claim … | head -1` recorded the claim and then panicked), so a caller
+that pipes loses the receipt but not the claim. And a claim recorded with a
+backdated `--at` inside the five-minute window makes `counters` print a
+negative "ready to claim" duration (`-240s`).
+
+**Not covered, so don't read this as clean.** A real two-machine merge and
+`resolve-merge` (only the no-conflict refusal), `dep remove` ending a merged
+cycle, `redact --apply`, `abandon` on held work, `reopen` of finished but
+unclosed work, `outbox` replay of a claim after reconnect, the `-h` summary of
+every verb, and `--json` on every verb. The probes also used the debug build
+only.

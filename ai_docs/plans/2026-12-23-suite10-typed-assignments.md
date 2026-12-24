@@ -82,7 +82,10 @@ adds assignments, then disk declarations, without rebuilding the team, its store
 history. In practice that means three things. Initializing assignments works on a store that
 already holds human issues, and a test proves it. Assignment identifiers and configuration
 don't collide with anything the core owns. Disk declarations arrive per assignment, so no
-store migration stands between an assignments-only team and its first writable set.
+store migration stands between an assignments-only team and its first writable set. Allocations
+and recycling also need a scratch root, which an in-place re-init adds to the configuration
+without rewriting a record; the evals below say which of these steps they walk and which they
+don't.
 
 ## Storage: separate collections, not tags
 
@@ -618,39 +621,96 @@ of taste. Friction worth counting includes:
 
 ## Minimal evals
 
-Optional batteries can't be a loophole, so the smallest product gets tested as a product. A
-clean-environment eval script, in standard-library Python, runs with an empty home directory, a
-minimal command path, no tokens, and the network untouched. The eval walks the layers in order,
-on the same store, because the contract is about additions rather than about three separate
-installations:
+Optional batteries can't be a loophole, so the smallest product gets tested as a product. The
+clean-environment eval is `scripts/suite10_layer_eval.py`, in standard-library Python. Every
+`mb` call in it gets an allowlisted environment: an empty home and XDG tree inside its temp
+root, a command path of `/usr/bin:/bin`, and no tokens, proxies, or inherited variables.
+Assignment actor variables are added only to assignment commands. The network is untouched in
+the sense that nothing in the walk asks for it. The eval isn't a network sandbox and doesn't
+block syscalls, and this document shouldn't be read as saying it does. The eval walks the
+layers in order, on the same store, because the contract is about additions rather than about
+three separate installations:
 
-1. **Core alone.** Initialize a store, then create, list, and close a human issue with no
-   assignment configuration anywhere. A filesystem diff shows no assignments directory, no
-   service, and no hidden state. Ordinary commands print no assignment warning, since asking
-   for an absent feature refusing by name is an answer, while ambient warnings are a tax.
-2. **Core plus assignments.** Opt in place on that same store, which already holds human
-   issues. Run one dispatch through the finish door. Human issues stay byte-identical, core
-   commands behave as they did, and the layer below still means what it meant.
-3. **Core plus assignments plus disk.** Add a writable-set declaration to a new assignment,
-   with no store migration. Earlier assignments still fold the same way, and an assignment
-   without disk fields remains complete.
-4. **Rollback, exercised.** Delete the assignments directory and show the core eval still
-   passes. This proves our experimental rollback works. It isn't a downgrade promise, and the
-   eval's wording says so.
+1. **Core alone.** Initialize a store, create two human issues, list, close one, and show the
+   other, with no assignment configuration anywhere. Three checks follow. No path named
+   `assignments` exists anywhere under the temp root. No core command's output contains the
+   word "assignment" in any case, which is stricter than printing no warning, since asking for
+   an absent feature refusing by name is an answer, while ambient warnings are a tax. And every
+   file in the finished tree is a known core store file, with nothing written outside the
+   store, so the empty home collected no state. These checks read files only. "No service"
+   rests on nothing having been written, because the eval doesn't look at processes, and an
+   empty directory under some other name would go unseen.
+2. **Core plus assignments.** Opt in on that same store, which already holds human issues,
+   with `assignment init` and no scratch root. Run one disk-free dispatch through create,
+   claim, evidence, deliverable, the typed finish, and close. The door must print exactly one
+   generated `DONE:` line naming the assignment, and the writable-set guard must read
+   not-applicable. Afterward the human issues, comments, and core configuration are
+   byte-identical, which is every file except `command_history.log` (every command appends to
+   it, reads included) and the new `assignments/` directory, and `list --json` means what it
+   meant. Of the core commands, only `list` is compared at this layer; `show`, `create`, and
+   `close` run again in the rollback step.
+3. **Core plus assignments plus disk.** This step is larger than adding a writable set, and
+   the document shouldn't claim less than the script does. It first re-runs `assignment init`
+   on the same store with a scratch root. The receipt must name exactly the root it added, the
+   store's creation facts must not move, an identical re-init must write nothing, and a
+   different root must refuse as `scratch-root-conflict` without touching the config. The
+   scratch root belongs to allocations: with none configured, the prototype records an
+   allocation name but creates nothing and won't remove anything. A writable set alone needs
+   no root, since a dispatch declaring one is accepted on a store without one. Both facts come
+   from a probe against the debug `mb` on 2026-12-24, not from the eval, which never walks a
+   writable-set-only assignment; so "no store migration" is demonstrated for writable sets by
+   that probe, and for allocations the upgrade is one in-place config merge that rewrites no
+   record. The writable-set-only walk is an open item for the eval. A second assignment then
+   declares a writable set, a build directory with byte bounds, and an allocation.
+   `check-writable` must refuse an out-of-set path with exit 65 naming it, and accept the
+   in-set path. The assignment then records a harvest, finishes with the writable-set and
+   build-output guards passed, and closes. The recycle plan must be safe with exactly one
+   entry, and recycling under that plan's hash must remove the allocation and the build tree.
+   The record must name the recycled allocation, the journal must still hold the refused
+   check, the layer-1 assignment must fold to the same JSON as before, and the human issues
+   must not have moved by a byte. The refusal in this walk happens at `check-writable`. The
+   eval never attempts a finish with a missing or failed check, so the door's own refusal
+   (exit 75) is covered by the Rust tests, for example
+   `empty_writable_check_is_recorded_failed_and_the_finish_stays_shut`, and not by this eval.
+4. **Rollback, exercised.** Copy the store, delete `assignments/` in the copy, and run `list`
+   (equal to the earlier list), `show`, `create`, and `close` there. The copy's original
+   issue and config files must still match the layer-0 snapshot byte for byte, and
+   `assignments/` must not come back. That is lighter than "the core eval still passes": it
+   doesn't repeat step 1's file allowlist, and the store is the eval's own synthetic one, not
+   a copy of a real store. The drills script's rollback is lighter still, a `list` on a copy
+   of its own synthetic store. This proves our experimental rollback works. It isn't a
+   downgrade promise, and the eval's wording says so.
 
-One eval stays named as owed. The session manager's core eval belongs to the wider lifecycle
-design, and this slice doesn't touch the session manager, so it mustn't claim that eval passed.
-A dogfood report that borrows credit from tests nobody ran would poison the exit review.
+Each layer prints one PASS line. A failure names the layer and the step and keeps the temp
+root, and exit 0 means all four held. The validation graph runs the walk as
+`repository.minibeads.layer-eval` against the pinned `mb`, and
+`py/tests/test_suite10_layer_eval.py` tests the helpers where the eval could lie: an
+inherited token, a filesystem check that waves hidden state through, a failure that doesn't
+name its step. Receipt for this audit: `python3 -I scripts/suite10_layer_eval.py --mb
+ext/minibeads/target/debug/mb` at `0815b23d5e`, with a debug binary newer than every file
+under `ext/minibeads/src`, exited 0 with four PASS lines and the closing "not covered" line,
+on 2026-12-24.
 
-The focused tests underneath the evals make the thirteen serialization laws falsifiable, with
-injected clocks and no wall-clock budgets: stable identity in both directions, version refusals
-with unknown fields surviving, a deterministic fold under shuffled and duplicated delivery,
-idempotent append with spent operations refused, evidence that only grows, fenced generations,
-illegal sequences as named conflicts, offline revalidation with offline claims refused, exact
-round-trip including prose that quotes our own markers, human prose untouched, re-encoding that
-writes nothing, and partial failure that leaves a readable store. Semantic separation, partition
-refusal, one active assignment per worker, the finish guards, writable-set refusal, recycle-plan
-safety, and forbidden reuse keys each get their own test beside the laws.
+The session manager's core eval is a different product's eval, and the layer eval doesn't
+stand in for it. It is `scripts/agentctl_core_eval.py`, run in the validation graph as
+`agentctl.core-eval`. It landed after this document's first version, which called that eval
+owed. This slice doesn't touch the session manager, and the layer eval ends by printing that
+agentctl isn't covered, so nothing here cites that eval's result as this slice's. Anyone who
+needs the claim cites that eval's own run. A dogfood report that borrows credit from tests
+nobody ran would poison the exit review.
+
+The focused tests underneath the evals, `law01` through `law13` in
+`ext/minibeads/src/assignments/tests.rs`, make the thirteen serialization laws falsifiable,
+with injected clocks and no wall-clock budgets: stable identity in both directions, version
+refusals with unknown fields surviving, a deterministic fold under shuffled and duplicated
+delivery, idempotent append with spent operations refused, evidence that only grows, fenced
+generations, illegal sequences as named conflicts, conflicts named while timestamps settle
+nothing, offline revalidation with offline claims refused, exact round-trip including prose
+that quotes our own markers, human prose untouched, re-encoding that writes nothing, and
+partial failure that leaves a readable store. Beside the laws sit tests for partition refusal
+and one active assignment per worker (one test covers both), the finish guards, writable-set
+refusal, recycle-plan safety, and forbidden reuse keys. Semantic separation has no test of its
+own: it is asserted inside the human-prose law, `law11`.
 
 ## The dogfood
 
@@ -676,9 +736,9 @@ passed quietly; it's open, and the review says so.
 |---|---|
 | Recovery drills | Drill receipts for a killed holder, a crash mid-append, and outbox replay, each showing a readable store afterward, the named intermediate state, and no resent mail whose identifier was already linked |
 | Conflict and offline suite | The law tests passing on the shipped code: stale, duplicate, altered, missing, and cyclic conflicts each named with a holder; offline events revalidated or conflicted; offline claims refused; timestamps settling nothing |
-| Minimal-mode evals | A clean-environment run walking core alone, then assignments, then disk on the same store, with filesystem diffs proving no hidden state and human issues byte-identical; the owed session-manager eval still named as owed |
-| Disk enforcement | Dogfood receipts where a real writable-set check refused an out-of-set path at the finish door, and recycling removed real prototype allocations only after a rechecked plan; unsure data kept and reported at least once, or the absence of such a case stated plainly |
-| Rollback actually exercised | A transcript of deleting the assignments directory on a copy of a real store, followed by the core eval passing and human issues reading exactly as before |
+| Minimal-mode evals | A clean-environment run walking core alone, then assignments, then disk on the same store, with file checks showing no hidden state (files only; processes aren't inspected) and human issues byte-identical; the session manager's core eval cited only from its own run, never from this walk |
+| Disk enforcement | Dogfood receipts where a real writable-set check refused an out-of-set path at `check-writable` (exit 65), and where the finish door refused a missing, stale, or failed check (exit 75), or the absence of a door refusal in dogfood stated plainly, since the Rust tests cover it and the layer eval doesn't; recycling removed real prototype allocations only after a rechecked plan; unsure data kept and reported at least once, or the absence of such a case stated plainly |
+| Rollback actually exercised | A transcript of deleting the assignments directory on a copy of a real store, followed by the core eval passing and human issues reading exactly as before; the layer eval's and the drills' rollbacks run on their own synthetic stores, so they support this row without satisfying it |
 | Counters against thresholds | The D50 counters with denominators and windows, hand-recorded observations included, compared line by line with the thresholds above; any crossing named with the graduation it argues for |
 | Cold review of the fold and serializer | A reviewer who didn't build the slice reading the fold, the lock, and the finish door cold, with findings either fixed or carried as named open items; the review covers fenced generations, cycle admission, and crash windows specifically |
 

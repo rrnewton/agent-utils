@@ -1,0 +1,35 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-1ecc0a5f19c78887f3090b13a57530ba963878a12945fdcdf3f65572079ee084",
+  "op_id": "op-help-cw",
+  "op_fingerprint": "457ff82e9e03590b2da67a6d25589e74c6cabee11ecb40c1c8e010772c10cbf3",
+  "assignment_id": "suite10-helpaudit",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 316,
+  "causal_predecessors": [
+    "evt-1a19e4fee2fb97fae2b0105840742f31ef9bfc86a7beac4e4e56a6492888d659"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-help-worker",
+    "agent_generation_digest": "sha256:help-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:34:04.160052415Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "ai_docs/plans/2026-12-23-suite10-dogfood-log.md"
+      ],
+      "violations": [],
+      "byte_total": 24314,
+      "passed": true,
+      "source_violations": [],
+      "build_violations": [],
+      "judged_set": "69423fc82433f40e64f84cf4447bfc32ed96b801e15d2b0c8a323485f1478273"
+    }
+  },
+  "hash": "e2fb6adad9ec9882a7a8a762459fc6c88fd3fd47c07b8d410910be262e6b776e"
+}
