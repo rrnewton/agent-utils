@@ -454,6 +454,8 @@
         "scripts/validate_receipt.py",
         "scripts/validate_request.py",
         "scripts/validate_sampler.py",
+        "scripts/wiki.py",
+        "scripts/wiki_eval.py",
         "scripts/with-private-tmp",
         "scripts/workstream_check.py",
         "setup",
@@ -498,6 +500,7 @@
         "py/tests/test_validate_receipt.py",
         "py/tests/test_validate_request.py",
         "py/tests/test_validate_sampler.py",
+        "py/tests/test_wiki.py",
         "py/tests/test_workstream_check.py"
       ]
     },
