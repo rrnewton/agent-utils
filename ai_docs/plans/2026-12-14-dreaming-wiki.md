@@ -1,7 +1,11 @@
 # Dreaming: a wiki, a sliding window, and a smaller injected layer
 
-Governing plan for #3101 dreaming-wiki, 2026-12-14. A proposal until
-the owner has seen it; no approval is claimed. Owner request: no punitive process enforcement on
+Governing plan for #3101 dreaming-wiki, 2026-12-14, updated in place
+2026-12-23 with the existing-software evaluation, the measured search
+comparison and the first-slice decision. This file is the canonical plan;
+there's no separate plan document. The owner asked for the plan and for
+the competitor work in it, which isn't approval of nightly automation or
+of an AGENTS.md rewrite, and none is claimed. Owner request: no punitive process enforcement on
 any coordinator; treat process violations as feedback that AGENTS.md and
 skills do not prioritise the right information; plan a nightly dreaming
 phase that organises information into a wiki instead of a graveyard of docs,
@@ -127,6 +131,96 @@ that needs provisioning on restricted hosts isn't free.
   SQL statements is debt in the other direction. Most Python builds
   include FTS5; where one doesn't, the tool probes and refuses clearly,
   naming ripgrep.
+
+### What indexing buys over raw markdown, measured
+
+The frozen 30 questions below were run, verbatim, against the corpus as
+it stood on 2026-12-23 (450 markdown files across `ai_docs/`,
+`common/docs/`, `skills/` and `AGENTS.md`, about 6.5 MB of body text; this
+plan excluded, because it lists the questions and would otherwise find
+its own question sheet). Each question has a known source file or two,
+chosen by reading the corpus before any arm ran, and two questions
+(11, workstream captures, and 29, nightly baselines) turned out to have
+no markdown source at all: their answers live in a script docstring,
+which is a corpus gap that no search technology fixes and a dreaming
+pass can. Recall therefore carries 28 as its denominator. Cost is the
+bytes of the top five hits, with tokens at roughly four bytes each, and
+latency is the whole 30-question run on this host, corpus load included.
+
+| Arm | Gold at 1 | Gold in top 5 | MRR | Top-5 bytes | Stale hits | Run |
+| --- | --- | --- | --- | --- | --- | --- |
+| ripgrep, any content word | -- | 28/28 anywhere, 14/28 in first 5 files | -- | 23,081,561 total output | unfiltered | 0.64 s |
+| ripgrep, every content word | -- | 15/28, 5 questions empty | -- | 13.7 files a question | unfiltered | 1.69 s |
+| FTS5 sections, everything | 13/28 | 22/28 | 0.579 | 309,077 (~77k tok) | 19/150 | 2.0 s cold |
+| FTS5 sections, window | 19/28 | 24/28 | 0.762 | 431,215 (~108k tok) | 0/150 | 1.1 s |
+| FTS5 paragraphs, window | 19/28 | 24/28 | 0.768 | 151,449 (~38k tok) | 0/150 | 1.1 s |
+
+Ripgrep frames the problem rather than losing a contest. A skilled agent
+picks distinctive terms and does far better than either mechanical arm,
+but mechanically the choice is stark: any-word matching finds every
+known source buried in 254 files and three quarters of a megabyte of
+lines a question, while every-word matching loses half the answers
+because a real question contains words no single document holds
+together. Ranking is what an index buys. FTS5's BM25 puts the known
+source first for 13 questions with no scope at all, and the window --
+settled docs and skills, recent and cited working docs, no archived,
+superseded, changelog or rendered-copy material -- lifts that to 19 and
+removes every stale hit. Paragraphs match sections on recall for about
+a third of the bytes, which matters for how the tool should be used even
+though sections stay the default unit a reader can act on.
+
+### What semantic search would add, and what it costs
+
+Embeddings weren't measured, and the reason is concrete rather than
+procedural. No local model existed on this host on 2026-12-23: no QMD,
+Ollama or Hugging Face cache, and no sentence-transformers, torch or
+numpy in the Python here. Downloading QMD's roughly 2 GB of models onto
+tight disk through restricted egress to answer a planning question is
+the cost under discussion, so paying it for the measurement would beg
+it, and sending the corpus to a hosted embedding service isn't on the
+table at all -- transcripts aside, the working docs aren't ours to
+upload for an experiment.
+
+The ceiling is still visible from the keyword misses. Four of 28 known
+sources stay out of the top five, and they're exactly the paraphrase
+cases embeddings exist for: a version number as proof a binary is
+latest (the source talks about build stamps, never "latest"), network
+git on a restricted host (the source says Herdr and `with-proxy`, never
+"restricted"), what a standing agent is, and what check-only promises.
+A perfect semantic arm therefore gains at most 4/28 on recall here,
+plus whatever it does to ranking inside the top five. That's real, and
+it isn't obviously worth 2 GB of models, a Node 22 runtime this host
+doesn't ship, re-embedding whenever the model changes, and output that
+moves with model versions when the eval wants byte-for-byte repeats.
+Dreaming attacks the same four questions from the other side, since a
+wiki page written in the vocabulary people ask with is findable by
+keyword; the first slice measures how far that gets.
+
+Per tool, semantic value breaks down this way. QMD is the only candidate
+whose semantic search is local, first-class and built for agents --
+embedding model, re-ranker and query expansion all on device -- so it's
+the adoption trigger named below, at the install cost above and with an
+index to keep fresh. Basic Memory offers semantic and hybrid search too,
+but beside its own schema, watcher and optional cloud, and the local
+install still pulls models through PyPI; adopting it for embeddings
+means adopting a memory product. zk, Tantivy, sqlite-utils, mdBook,
+Quartz and this plan's FTS5 are keyword systems, differing in ranking
+and runtime rather than kind, and none of them would find the four
+paraphrase misses either. SilverBullet, Gollum, Foam and Obsidian keep
+search inside a server or an editor, so semantic plugins there don't
+help a headless agent or an eval. Privacy follows the same lines: local
+keyword and local embeddings both keep the corpus here, hosted anything
+doesn't, and offline use is free for FTS5 while QMD is offline only after
+its models arrive.
+
+The trigger stays measured, and now it has a number on it. If a later
+eval run -- same questions, same gold, models already present on some
+host -- shows a local hybrid arm recovering most of those four misses
+without losing the window's zero stale hits, QMD earns adoption for
+retrieval and we keep only the window collector. Until then, semantic
+search is a 4/28 ceiling at a 2 GB price, and the cheaper work is
+writing the wiki pages that close the vocabulary gap.
+
 
 So the build case is narrow, and it's worth saying plainly what it
 isn't. We aren't writing a search engine, a wiki, a renderer or a sync
@@ -256,8 +350,24 @@ stay small and capped, with the weekly skim above.
 
 Smallest first slice: the schema, the search tool over today's corpus, the
 eval questions, and one manual dreaming pass over one cluster, measured.
-No nightly automation, no AGENTS.md rewrite, and no code beyond the search
-tool until the owner has seen this plan.
+The owner asked for that slice on 2026-12-23, with the existing-software
+section above written first. No nightly automation and no AGENTS.md
+rewrite follow from it; both still wait for the measured result and the
+owner's word.
+
+Two interpretations the first slice had to make, recorded here because
+the design above doesn't quite say them. First, the window governs the
+`ai_docs/` layers, while settled material -- `AGENTS.md`,
+`ai_docs/AGENTS.md`, `common/docs/` and `skills/` -- is always in, since
+it's current by definition and a window that dropped it would search
+almost nothing until the wiki grew. Second, changelogs and rendered
+guides stay out of the window even though they sit in settled territory:
+a changelog's file date is recent while its entries are history, and its
+dense little sections out-ranked the current answer in the measurement
+above, while a rendered guide is a generated copy of a template that's
+already in. Link expansion is one hop from the windowed seeds, never the
+closure and never through settled pages into history, and archived or
+superseded material doesn't enter through a link at all.
 
 ## Sources
 
@@ -276,6 +386,16 @@ tool until the owner has seen this plan.
 - Generative Agents: <https://arxiv.org/abs/2304.03442>
 - zk: <https://github.com/zk-org/zk>; Tantivy:
   <https://github.com/quickwit-oss/tantivy>
+- Existing search and wiki tools, upstream READMEs and docs fetched
+  2026-12-23: QMD <https://github.com/tobi/qmd>, Basic Memory
+  <https://github.com/basicmachines-co/basic-memory>, mdBook
+  <https://github.com/rust-lang/mdBook>, Quartz
+  <https://github.com/jackyzha0/quartz>, SilverBullet
+  <https://github.com/silverbulletmd/silverbullet>, Gollum
+  <https://github.com/gollum/gollum>, Foam
+  <https://github.com/foambubble/foam>, Obsidian CLI
+  <https://help.obsidian.md/cli>, sqlite-utils
+  <https://github.com/simonw/sqlite-utils>
 
 ## Schema and search, specified before code
 
