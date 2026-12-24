@@ -1,0 +1,82 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-853d31ddcc97c1dea14c149fc360382a8a72c09c9a6f5059da71cfd7da69347c",
+  "op_id": "op-amend-finish",
+  "op_fingerprint": "9d33a8d69df9fac55bb44c02969aa97a63bbca063165af7512d440540554e152",
+  "assignment_id": "suite10-amend",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 260,
+  "causal_predecessors": [
+    "evt-94530bbfe399e763f9b147487d42ab49c6c8a393fefcecb10346afc0442db929"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-amend-worker",
+    "agent_generation_digest": "sha256:amend-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T13:05:52.809696737Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "amend-verb"
+        ],
+        "handoff_ref": "ext/minibeads/src/assignments/README.md",
+        "validation_refs": [
+          "cargo test (debug): lib 264, bin 447, assignment_cli 19, e2e 8, regressions 30",
+          "cargo fmt --check; cargo clippy --all-targets -- -D warnings",
+          "python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb",
+          "python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "mb assignment amend: coordinator-only widen/narrow of writable-set prefixes, checks retire by digest; version bump (Cargo.toml, Cargo.lock, CHANGELOG) is outside this lane's set and left to the version lane"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "7 paths inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: cargo test (debug): lib 264, bin 447, assignment_cli 19, e2e 8, regressions 30, cargo fmt --check; cargo clippy --all-targets -- -D warnings, python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb, python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: cargo test (debug): lib 264, bin 447, assignment_cli 19, e2e 8, regressions 30, cargo fmt --check; cargo clippy --all-targets -- -D warnings, python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb, python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: cargo test (debug): lib 264, bin 447, assignment_cli 19, e2e 8, regressions 30, cargo fmt --check; cargo clippy --all-targets -- -D warnings, python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb, python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "4cd8baacc4acd50b7c97d94480a7d1827627e9eec41b3d7237e4ad7a6e08ee98"
+}
