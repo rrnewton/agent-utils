@@ -2,10 +2,9 @@
 //!
 //! Every fresh conversation gets this text once, and `agentctl
 //! orientation` prints it again on request. One renderer serves both,
-//! so the injected text and the command can't drift apart, and the
-//! Python edition renders the same bytes for the same inputs (the
-//! cross differential pins the literal). Resumed conversations,
-//! ordinary sends, batches, and chat requests never repeat it.
+//! so the injected text and the command can't drift apart. Resumed
+//! conversations, ordinary sends, batches, and chat requests never
+//! repeat it.
 
 use std::path::Path;
 
@@ -73,9 +72,8 @@ fn rendered_away(character: char) -> bool {
 /// (tabs and newlines included), and a first character that isn't
 /// whitespace, `*`, `_`, `#` or a reply bullet. A marker
 /// that's a prefix of another still matches, so it isn't refused.
-/// The Python edition holds the same rule, and the pinned
-/// `--done-marker` flag takes it too, as a usage error rather than a
-/// fallback.
+/// The pinned `--done-marker` flag takes the same rule, as a usage
+/// error rather than a fallback.
 pub(crate) fn validate_markers(markers: &[String]) -> Result<(), String> {
     if markers.is_empty() || markers.len() > MAX_MARKERS {
         return Err(format!(
@@ -126,9 +124,8 @@ pub(crate) fn validate_markers(markers: &[String]) -> Result<(), String> {
 /// The registry's verdict words from `settings.json`, with a warning
 /// for the caller to print when a present value can't be used. A
 /// missing file or key, and a damaged file too, is the default
-/// without comment — damaged-file silence is what keeps the editions
-/// identical, since the Python reader can't tell damaged from
-/// absent — because a damaged settings file must never stop a start
+/// without comment, because a damaged settings file must never stop
+/// a start
 /// or a help command. A present-but-unusable value (not a list of
 /// strings [`validate_markers`] accepts) is the default whole, with
 /// the warning naming why: teaching words nothing listens for must

@@ -3186,8 +3186,7 @@ enum AttemptBound {
 /// item's turn, and again on the document the reload judgment merged
 /// after the readiness wait, when a copy that arrived while the lock
 /// was dropped can have spent the count — and both asks have to give
-/// the same answer, so they share this one reading. Python's
-/// `_attempt_bound` is the same judgment in the same words.
+/// the same answer, so they share this one reading.
 fn attempt_bound(
     root: &Path,
     directories: &QueueDirectories,

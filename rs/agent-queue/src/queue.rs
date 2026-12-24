@@ -636,7 +636,7 @@ fn duplicate_conflict(identifier: &str, copies: &[QueueCopy], field: &str) -> Er
 /// provenance, or a `send_kind` both copies carry — aren't one
 /// prompt, so they refuse rather than lose a copy. A kind only one
 /// copy carries wins over an absent or `null` one, since the other
-/// copy may simply predate the field.
+/// copy may simply not carry it.
 ///
 /// # Errors
 /// The copies disagree on the prompt itself, or no copy was given.

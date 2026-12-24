@@ -1990,8 +1990,7 @@ fn name_recipient<A: crate::subagents::ManagedApi + ?Sized>(
 
 /// The fields [`name_recipient`] writes, from parts already read. The
 /// shared printer falls back to the typed name and nulls where no record
-/// answers, as the Python edition's handler does, and it mustn't spell a
-/// second shape to do it.
+/// answers, and it mustn't spell a second shape to do it.
 fn name_recipient_fields(
     document: &mut Value,
     resolved: &str,
@@ -5454,11 +5453,10 @@ fn print_stop_recovery(context: &StopContext, recovery: &RecoveryAction) {
 
 /// The one agent `command` acts on, for the shared undelivered printer.
 ///
-/// The Python edition's handler keys off `args.name`, so every command it
-/// shares with this one names its recipient in a pending or
-/// possibly-submitted document, a start included. This match says the
-/// same thing for Rust, exhaustively, because a new command shouldn't
-/// inherit the sparse document by silence. Rust-only commands that queue
+/// Every command acting on one named agent names its recipient in a
+/// pending or possibly-submitted document, a start included. This
+/// match says so exhaustively, because a new command shouldn't
+/// inherit the sparse document by silence. Commands that queue
 /// or type for one agent are in — a replace, a delegate's target, a
 /// manager grant's charter, a headless lane's turnover, compact and
 /// cancel — beside the rest of the single-agent commands, a manager
@@ -5481,10 +5479,7 @@ fn print_stop_recovery(context: &StopContext, recovery: &RecoveryAction) {
 /// keeps the sparse document is a typed outcome that does bubble up
 /// with no one target: a handover, which revives one agent and stops
 /// another, idle, restore and the services, beside a hook, whose
-/// agent is the caller it guards and never a recipient. Python has
-/// no relationship sends, manager or org verbs, park, handover,
-/// restore or services, and no `args.name` stands for its batch
-/// commands either.
+/// agent is the caller it guards and never a recipient.
 fn undelivered_target(command: &Commands) -> Option<&str> {
     match command {
         Commands::Start(value) => Some(&value.agent.name),
@@ -5724,9 +5719,9 @@ impl UndeliveredContext {
 
     /// Name this context's agent in `document`, through the send's own
     /// reader where a manager stands and with the typed name and nulls
-    /// where none does. Python catches every failure of its record load
-    /// the same way, so a registry that can't be read still leaves a
-    /// receipt command rather than a document nobody can follow.
+    /// where none does. Every failure of the record load lands here,
+    /// so a registry that can't be read still leaves a receipt
+    /// command rather than a document nobody can follow.
     fn name_recipient(&self, document: &mut Value) {
         let environment = |name: &str| {
             (name == crate::term::BACKEND_ENV)
@@ -5760,8 +5755,8 @@ impl UndeliveredContext {
 }
 
 /// The one undelivered-prompt document (#2874), before its recipient is
-/// named. A send and the shared printer both build it here, so a field
-/// can't arrive in one and not the other.
+/// named. A send and the shared printer each come here for it, so a
+/// field can't arrive in one and not the other.
 fn undelivered_document(error: &AgentError) -> Option<Value> {
     let message = error.undelivered()?;
     Some(json!({
@@ -5780,8 +5775,7 @@ fn undelivered_document(error: &AgentError) -> Option<Value> {
 /// exactly as a send's does (owner 358 review), and so does every other
 /// single-agent command that reaches the shared printer. An outcome
 /// with no message id — a drain that waited out another operation's
-/// lock — has no prompt to follow, so it keeps the sparse document, as
-/// Python keeps it.
+/// lock — has no prompt to follow, so it keeps the sparse document.
 fn finished_undelivered(
     error: &AgentError,
     undelivered: Option<&UndeliveredContext>,

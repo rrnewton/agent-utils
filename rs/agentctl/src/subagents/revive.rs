@@ -1791,7 +1791,7 @@ struct QueueCarry {
 struct FinishedQueue {
     fresh: Option<FreshStart>,
     orientation: Option<(String, Option<String>)>,
-    /// A legacy replace whose brief had already been delivered
+    /// An older replace whose brief had already been delivered
     /// untaught, named in the result rather than papered over.
     orientation_gap: Option<String>,
     /// The replace brief this journal ordered, when it ordered one.
@@ -1801,9 +1801,8 @@ struct FinishedQueue {
 
 /// What a result says when a replace that began under an older
 /// agentctl can't be given a barrier any more, because its brief —
-/// which carried no orientation — has already been delivered.
-/// The Python edition carries the same words, and the harness
-/// matrix has to say the same thing in prose.
+/// which carried no orientation — has already been delivered. The
+/// harness matrix has to say the same thing in prose.
 pub(super) const LEGACY_REPLACE_ORIENTATION_GAP: &str = "this replace began under an older \
     agentctl whose first prompt carried no orientation, and that brief had already been \
     delivered when its journal was finished, so the fresh conversation finished untaught; \
@@ -2714,12 +2713,11 @@ fn fresh_start_from_mark(record: &AgentRecord) -> Option<FreshStart> {
 
 /// The mark's fresh start for a journal that carries no `fresh`
 /// field, when the candidate doesn't prove itself resumed. An
-/// older Rust journal needs this fallback, since its candidate
-/// really did start on the mark; a journal the Python edition
-/// wrote before it learned to refuse a mark doesn't, because
-/// that candidate resumed the old conversation and teaching it
-/// as fresh would supersede its queue. An asserted selector
-/// naming another conversation is the proof either way. A fresh
+/// older journal needs this fallback where its candidate really did
+/// start on the mark, and the asserted selector is what separates
+/// that case from the other one: a candidate asserting another
+/// conversation resumed the old one, so it doesn't take the
+/// fallback, since teaching it as fresh would supersede its queue. A fresh
 /// harness that mints its own ids asserts nothing, so its
 /// observed session or its silence still counts as fresh.
 fn fresh_start_for_candidate(old: &AgentRecord, candidate: &AgentRecord) -> Option<FreshStart> {
@@ -6994,7 +6992,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// already made equal. This reader refuses the whole set when
     /// one document can't be judged, pins a switch in every phase
     /// under either name, and leaves a plain restart's stale or
-    /// planned journal to that restart's own rules.
+    /// written-but-unstarted journal to that restart's own rules.
     fn standing_switch_journals(
         &self,
         name: &str,
@@ -7031,7 +7029,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// fences, in every phase and whatever harness the record now
     /// names: a published switch has already made the harnesses
     /// equal, so the old comparison let a plain restart overwrite
-    /// the owed handoff journal at `planned` and remove it on
+    /// the owed handoff journal in its first phase and remove it on
     /// success, and a stale sweep delete the copy left under an
     /// earlier token. Only the operation that wrote the journal may
     /// revive through it, naming it exactly as `own_restart`; a
@@ -8090,7 +8088,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// with a separate orientation barrier in front of it when an
     /// older build composed the brief without one. Returns the
     /// orientation id when there is a separate teaching, and the
-    /// named gap when a legacy brief had already been delivered,
+    /// named gap when an older brief had already been delivered,
     /// since no barrier can be put in front of a delivered prompt.
     ///
     /// The brief itself carries the barrier (owner 358): it opens
