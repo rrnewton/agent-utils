@@ -1,0 +1,40 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-b430e7556a51338cce36f065440fa8cfd0e0b183c9296f7d988f3ecccff204fd",
+  "op_id": "op-exitfix-claim",
+  "op_fingerprint": "b61ccc771e2ad7b4269a99af04a6bb23d094cd161c70a7e1ecfd306e43da7224",
+  "assignment_id": "suite10-exitfix",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 204,
+  "causal_predecessors": [
+    "evt-a265229f068d813f8fe20df364b2fd2eeccfc740b261280247b19844798f89c4"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-exitfix-worker",
+    "agent_generation_digest": "sha256:exitfix-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T05:08:42.680090594Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "claimed",
+    "payload": {
+      "claim": {
+        "schema": "mb-assignment-claim/1",
+        "assignment_id": "suite10-exitfix",
+        "holder": {
+          "registry": "dev-agent-utils",
+          "lane": "suite10-exitfix-worker",
+          "agent_generation_digest": "sha256:exitfix-worker-20261223"
+        },
+        "generation": 1,
+        "claimed_at": "2026-12-24T05:08:42.680090594Z",
+        "until": "2026-12-24T09:08:42.680090594Z",
+        "op_id": "op-exitfix-claim"
+      },
+      "to_state": "working"
+    }
+  },
+  "hash": "e8fc1f819d5e9a2441bff0f2633a594c509f19f3fab598ccde7968356dd68efb"
+}
