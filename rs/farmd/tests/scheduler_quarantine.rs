@@ -105,9 +105,9 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
     // `tray --once` prints the state it would draw, so neither sends a
     // job verb and neither provisions anything.
     let local_read_surfaces = ["dashboard", "tray", "machine-service", "mode", "config"];
-    // The reference server exposes terminal accounting to admins.
-    // This query does not belong to the cross-backend job interface.
-    let reference_admin_queries = ["memory-loss"];
+    // The reference server exposes accounting and the fleet to admins.
+    // These queries don't belong to the cross-backend job interface.
+    let reference_admin_queries = ["memory-loss", "fleet"];
     for verb in CLIENT_VERBS {
         assert!(commands.contains(&verb), "{verb} not in CLI {commands:?}");
     }

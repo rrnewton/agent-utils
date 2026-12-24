@@ -1082,7 +1082,11 @@ pub(crate) fn current_share(
     if presence.is_some_and(|p| p.full_now) {
         return Share::Full;
     }
-    policy.share_for(&control.mode, presence.map_or("idle", |p| p.state.as_str()))
+    let state = match presence.map(|p| p.state.as_str()) {
+        None | Some("unavailable") => "idle",
+        Some(state) => state,
+    };
+    policy.share_for(&control.mode, state)
 }
 
 fn status_summary(

@@ -287,7 +287,8 @@ test("jobs sort and filter, and a refresh keeps both", async () => {
   const listeners = {};
   let table = jobsPage(jobs());
   const env = load((e) => {
-    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ token: "sekret" }) };
+    if (e.calls.at(-1).url !== "/api/dashboard.html") return { ok: false, status: 404 };
     table = jobsPage(jobs()); // every poll brings a fresh table
     return page(e.now);
   }, "#token=sekret", (main) => {
@@ -298,7 +299,7 @@ test("jobs sort and filter, and a refresh keeps both", async () => {
   const order = () => table.body.rows.filter((r) => !r.hidden).map((r) => r.dataset.id).join("");
   const sortBy = (key) => {
     const button = { dataset: { sort: key } };
-    for (const fn of listeners.click) fn({ target: { closest: () => button } });
+    for (const fn of listeners.click) fn({ target: { closest: (what) => what === "button" ? button : null } });
   };
   const filter = (control) => { for (const fn of listeners.change) fn({ target: control }); };
   await env.advance(0);

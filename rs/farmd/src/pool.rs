@@ -7512,6 +7512,10 @@ mod tests {
             .unwrap()
             .remove("soak_memory_cap_bytes");
         wv["governor"].as_object_mut().unwrap().remove("background");
+        // On by default, and absent only where nothing governs the box.
+        let w: WorkerConfig = serde_json::from_value(wv.clone()).unwrap();
+        assert!(background_extra(&cfg, &node, &w).is_some());
+        wv.as_object_mut().unwrap().remove("governor");
         let w: WorkerConfig = serde_json::from_value(wv).unwrap();
         assert!(background_extra(&cfg, &node, &w).is_none());
     }
@@ -9052,7 +9056,15 @@ done < "$dir/names"
         std::fs::write(&pfile, serde_json::to_vec(&idle).unwrap()).unwrap();
         let ad_idle = capacity_ad_from(&cfg, &"c".repeat(64), observed);
         assert!(ad_idle.contains("FarmVetoed = False\n"), "{ad_idle}");
-        assert!(ad_idle.contains("FarmEnvelopeCpus = 12\n"), "{ad_idle}");
+        // By default Full is as many CPUs as the machine has.
+        let full = crate::policy::ModePolicy::default()
+            .full
+            .cpus
+            .min(cfg.cpus as u32);
+        assert!(
+            ad_idle.contains(&format!("FarmEnvelopeCpus = {full}\n")),
+            "{ad_idle}"
+        );
         assert!(
             ad_idle.contains("FarmEnvelopeMemoryMiB = 49152\n"),
             "{ad_idle}"

@@ -7417,7 +7417,7 @@ mod tests {
         assert_eq!(ad.budget_reason.as_deref(), Some("presence-missing"));
         assert!(ad.can_claim);
 
-        // Idle + Full with default ModePolicy -> 12 CPUs and 14 GiB GPU
+        // Idle + Full with default ModePolicy -> every CPU and 14 GiB GPU
         let idle = tray::presence_snapshot_for(
             Some(10 * 60 * 1000),
             &tray::ControlState::default_full(),
@@ -7425,7 +7425,8 @@ mod tests {
         );
         std::fs::write(&p1, serde_json::to_vec(&idle).unwrap()).unwrap();
         let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
-        assert_eq!(ad.free_cpu_millicores, 12_000);
+        let full_cpus = u64::from(crate::policy::ModePolicy::default().full.cpus);
+        assert_eq!(ad.free_cpu_millicores, full_cpus.min(cfg.cpus) * 1000);
         assert_eq!(ad.free_gpu_memory_bytes, Some(14u64 << 30));
         assert_eq!(ad.budget_percent, Some(100));
         assert_eq!(ad.budget_reason.as_deref(), Some("desktop-idle"));
@@ -7477,7 +7478,10 @@ mod tests {
         let full = resolve_presence_budget(&cfg, now + 154).unwrap();
         assert_eq!(full.effective_mode, "full");
         assert_eq!(full.reason, "full-now-override");
-        assert_eq!(full.limits.unwrap().cpus, 12);
+        assert_eq!(
+            full.limits.unwrap().cpus,
+            crate::policy::ModePolicy::default().full.cpus
+        );
         let light = resolve_presence_budget(&cfg, now + 155).unwrap();
         assert_eq!(light.effective_mode, "light");
         assert_eq!(light.limits.unwrap().cpus, 6);
