@@ -38,9 +38,12 @@ export interface DocumentsChannelScope {
    * Documents is being shown, entered from `from` where a mode switch
    * named it. The first visit stays on All channels; a later switch
    * from the channel (Transcripts standing in its pane included) takes
-   * that channel. Says whether the scope changed.
+   * that channel. `meetingList` is false where only the reader stands
+   * — a document link, a return to an open document — since the
+   * selector is hidden there and that arrival shouldn't spend the
+   * first visit. Says whether the scope changed.
    */
-  enter(from?: string): boolean;
+  enter(from?: string, meetingList?: boolean): boolean;
   /** A choice on the picker over Documents: the All value, or a channel. Says whether the scope changed. */
   choose(value: string): boolean;
   /**
@@ -125,8 +128,9 @@ export function createDocumentsChannelScope(
       load();
       return current;
     },
-    enter(from?: string): boolean {
+    enter(from?: string, meetingList = true): boolean {
       load();
+      if (!visited && !meetingList) return false;
       if (!visited) {
         // The first visit is the global list Documents always showed,
         // however the reader arrived; the switch below is for a reader

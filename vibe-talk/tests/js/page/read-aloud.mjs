@@ -6676,6 +6676,10 @@ async function openWiredDocument(page) {
   page.documents = [{
     key: "field-notes", title: "Field notes",
     content: WIRE_BLOCKS.join("\n\n") + "\n", outline: [],
+    // Explicitly unmentioned (`#3417`): an unplaced fixture document now
+    // stands in the first channel, and React's nowhere-to-post case
+    // needs a document no message mentions. All still lists it.
+    mentions: [],
   }];
   await signIn(page);
   await enterDocs(page);

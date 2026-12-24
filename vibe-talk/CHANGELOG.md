@@ -18,9 +18,13 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.1 — 2026-12-23
+
+The Documents channel filter now fits with the bar in the header as well as in the dock, and a long Fetch run can't cover the filter chips. Scrolling just after changing channel no longer mixes the old channel's documents into the new list, a background refresh can't leave the new list at the old channel's place, and opening a document link doesn't use up the first visit that shows All.
+
 ## 0.20.0 — 2026-12-23
 
-Documents now has the bar's channel selector, in the same place it stands in Channel, with an All choice at its head. The first visit shows All, which is the global list Documents always showed; after that, switching from a channel stays in that channel, and a choice in Documents moves neither the channel you're reading nor the voice call. A channel's list orders and counts its documents by that channel's own mentions, paging and full-text search stay inside it, and the type chips, Downloaded and Starred compose with it as before. On a phone Fetch moves to the right end of the filter row above the bar, since the row itself has no room for both it and the selector; nothing moves on a desktop.
+Documents now has the bar's channel selector, in the same place it stands in Channel, with an All choice at its head. The first visit shows All, which is the global list Documents always showed; after that, switching from a channel stays in that channel, and a choice in Documents moves neither the channel you're reading nor the voice call. A channel's list orders and counts its documents by that channel's own mentions, paging and full-text search stay inside it, and the type chips, Downloaded and Starred compose with it as before. On a phone Fetch moves to the right end of the filter row above the bar, since the row itself has no room for both it and the selector; a desktop keeps Fetch in the bar.
 
 ## 0.19.6 — 2026-12-23
 

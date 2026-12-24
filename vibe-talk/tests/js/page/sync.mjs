@@ -2738,7 +2738,15 @@ test("THE SCROLLER IS SIZED BY ITS CELL ALONE, so a change beside it does not la
   // picker is, so it hangs off nothing in the list. Exactly that rule.
   assert.match(cssBlock("#mention-popup"), /position:\s*fixed/, "the mention popup is not fixed in the top layer");
   const withoutMention = withoutGoto.replace(/#mention-popup\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
-  assert.doesNotMatch(withoutMention, /position:\s*(fixed|sticky)/, "something now escapes the scroller's containment");
+  // The Documents filter row's exceptions (`#3417 docs-channel-filter`):
+  // with the bar in the header, Fetch and its menu and since prompt stand
+  // fixed at the dock's bottom row, where the filter chips still are. The
+  // bar, the row and the dock all stand outside #scroll-area, so none of
+  // them hangs off the list. Exactly those two rules, nothing broader.
+  const withoutDocsFetch = withoutMention
+    .replace(/:root\[data-pane="docs"\]\[data-docs="list"\] #control-bar\[data-placement="top"\] #docs-fetch\s*\{[^}]*position:\s*fixed[^}]*\}/, " ")
+    .replace(/:root\[data-pane="docs"\]\[data-docs="list"\] #control-bar\[data-placement="top"\] \.docs-menu,\s*:root\[data-pane="docs"\]\[data-docs="list"\] #control-bar\[data-placement="top"\] \.docs-since\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
+  assert.doesNotMatch(withoutDocsFetch, /position:\s*(fixed|sticky)/, "something now escapes the scroller's containment");
 });
 
 test("A HIDDEN PAGE POLLS NOTHING: the poll waits for it to come back, and one that came due meanwhile runs then", async () => {

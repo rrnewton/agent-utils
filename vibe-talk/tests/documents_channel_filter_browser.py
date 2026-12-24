@@ -224,9 +224,9 @@ STATE_JS = """() => {
     fetch: fetchBox, mode: byId('view-switch'), bar: byId('control-bar'),
     pack: byId('bar-pack'), filter: byId('docs-filter-bar'),
     buckets: box(buckets),
-    bucketsPaddingRight: buckets ? parseFloat(getComputedStyle(buckets).paddingRight) : null,
+    filterPaddingRight: parseFloat(getComputedStyle(document.getElementById('docs-filter-bar')).paddingRight),
     chips: buckets ? buckets.querySelectorAll('.doc-bucket').length : 0,
-    menu: byId('docs-fetch-menu'),
+    menu: byId('docs-fetch-menu'), since: byId('docs-since'),
     fetchHit: hit ? (hit.id || hit.tagName) : null,
     fetchExpanded: fetch.getAttribute('aria-expanded'),
     selectorCount: document.querySelectorAll('#discord-channel').length,
@@ -347,18 +347,22 @@ def check_documents_geometry(page: Page, regime: str, channel_box: Json, label: 
           f"{label}: the star isn't immediately left of the hamburger: {now}")
     if regime == "phone":
         check_same_box(channel_box, selector, label)
-        # Fetch out of the bar row and at the filter row's right end, with the
-        # chips' reserved room at least the button and its inset.
+        # Fetch out of the bar row and at the filter row's right end. The
+        # reserve is the filter row's own padding, not the chip scroller's,
+        # and the boxes themselves say the chips stay reachable: the
+        # scroller ends before Fetch begins, whatever label Fetch wears.
         centre = num(fetch, "top") + num(fetch, "height") / 2
         check((num(fetch, "bottom") <= num(bar, "top") + 1
                or num(fetch, "top") >= num(bar, "bottom") - 1)
               and num(filter_bar, "top") - 1 <= centre <= num(filter_bar, "bottom") + 1
               and abs(num(fetch, "right") - (float(cast(int, now["innerWidth"])) - 8)) <= 1,
               f"{label}: Fetch isn't at the filter row's right end: {now}")
-        check(float(cast(float, now["bucketsPaddingRight"])) >= num(fetch, "width") + 8,
-              f"{label}: the chips don't reserve Fetch's width: {now}")
+        check(float(cast(float, now["filterPaddingRight"])) >= num(fetch, "width") + 16 - 1,
+              f"{label}: the filter row doesn't reserve Fetch's measured width: {now}")
+        check(num(box(now, "buckets"), "right") <= num(fetch, "left") - 7,
+              f"{label}: Fetch covers the filter chips: {now}")
     else:
-        # A desk is unchanged: Fetch in the bar's row, between the hamburger
+        # A desk keeps Fetch in the bar's row, between the hamburger
         # and the mode button. No same-box claim here, because the desktop
         # select sizes to the word it shows and All is a shorter word.
         check(num(hamburger, "right") <= num(fetch, "left") + 1
@@ -388,12 +392,14 @@ def check_list_request(requests: list[str], mark: int, channel: str | None, labe
         if parts.path == "/api/v1/documents":
             reads.append(urllib.parse.parse_qs(parts.query))
     check(bool(reads), f"{label}: no documents list request went out")
+    # The last read started is the one that painted, so a stray refresh in
+    # another scope can't mask it by merely existing in the window.
     if channel is None:
-        check(any("channel" not in read for read in reads),
+        check("channel" not in reads[-1],
               f"{label}: All still scoped its list request: {reads}")
     else:
-        check(any(read.get("channel") == [channel] for read in reads),
-              f"{label}: no list request carried channel={channel}: {reads}")
+        check(reads[-1].get("channel") == [channel],
+              f"{label}: the painted list request didn't carry channel={channel}: {reads}")
 
 
 def open_channel(page: Page, base: str, regime: str, label: str) -> Json:
@@ -459,7 +465,7 @@ def close_fetch_menu(page: Page, touch: bool, label: str) -> None:
 
 
 def walk(page: Page, base: str, regime: str, touch: bool, label: str,
-         requests: list[str], shots: Path | None, names: list[str]) -> None:
+         requests: list[str], shots: Path | None, names: list[str], scheme: str) -> None:
     def shot(name: str) -> None:
         if shots is not None:
             filename = f"{label}-{name}.png"
@@ -467,6 +473,9 @@ def walk(page: Page, base: str, regime: str, touch: bool, label: str,
             names.append(filename)
 
     channel_box = open_channel(page, base, regime, f"{label} channel")
+    # The scheme the shots claim, before any shutter rather than after.
+    check(state(page)["theme"] == scheme,
+          f"{label}: the page isn't in the {scheme} scheme")
     shot("1-channel")
 
     # The first visit is All, even straight from alpha, and its list request
@@ -560,10 +569,23 @@ def walk_bar_in_header(page: Page, base: str, requests: list[str]) -> None:
     now = check_documents_geometry(page, "phone", channel_box, f"{label} documents all")
     check_selector(now, ALL, DOCS_OPTIONS, f"{label} documents all")
     open_fetch_menu(page, True, "phone", f"{label} fetch menu")
-    close_fetch_menu(page, True, label)
+    # The since prompt too, in this placement: fixed over the filter row,
+    # whole in the viewport, and covering neither Fetch nor the chips.
+    press(page, "#docs-fetch-since", True)
+    until(page, "() => document.getElementById('docs-since').checkVisibility()",
+          f"{label}: the since prompt didn't open")
+    settled(page)
+    now = state(page)
+    check_whole(now, ("since", "fetch"), f"{label} since prompt")
+    check(num(box(now, "since"), "bottom") <= num(box(now, "filter"), "top") + 1
+          and now["fetchHit"] == "docs-fetch",
+          f"{label}: the since prompt covers the filter row or Fetch: {now}")
+    press(page, "#docs-since-cancel", True)
+    until(page, "() => document.getElementById('docs-since').hidden",
+          f"{label}: Cancel didn't put the since prompt away")
 
 
-def write_build_stamp(folder: Path, server: Server) -> None:
+def write_build_stamp(folder: Path, server: Server, binary: Path) -> None:
     """BUILD.txt in the mode-popup walk's format, from the shell this binary served."""
     with urllib.request.urlopen(f"{server.base}/",
                                 timeout=browser_waits.HANG_BACKSTOP_MS / 1000) as answer:
@@ -581,9 +603,12 @@ def write_build_stamp(folder: Path, server: Server) -> None:
         return done.stdout.strip() if done.returncode == 0 else "unknown"
 
     dirty = git("status", "--porcelain")
+    # The checkout's HEAD stands only for the binary this checkout built;
+    # a --binary elsewhere keeps the served page build and says no commit.
+    own = binary == ROOT / "target/release/vibe-talk"
     (folder / "BUILD.txt").write_text(
-        f"commit {git('rev-parse', 'HEAD') or 'unknown'}\n"
-        f"commit-date {git('log', '-1', '--format=%cI', 'HEAD') or 'unknown'}\n"
+        f"commit {(git('rev-parse', 'HEAD') or 'unknown') if own else 'unknown'}\n"
+        f"commit-date {(git('log', '-1', '--format=%cI', 'HEAD') or 'unknown') if own else 'unknown'}\n"
         f"page-build {script[0].split('.')[1]}\n"
         + "".join(f"asset {asset}\n" for asset in assets)
         + f"working-tree {'unknown' if dirty == 'unknown' else 'dirty' if dirty else 'clean'}\n",
@@ -647,7 +672,7 @@ def main() -> int:
         server = Server(work, args.binary)
         try:
             if args.screenshots is not None:
-                write_build_stamp(args.screenshots, server)
+                write_build_stamp(args.screenshots, server, args.binary)
             combos: list[tuple[str, Literal["light", "dark"], int, int, bool]] = [
                 ("phone", "light", 375, 667, True),
                 ("phone", "dark", 375, 667, True),
@@ -660,11 +685,7 @@ def main() -> int:
                     page, requests, errors = new_page(browser, width, height, touch, scheme)
                     label = f"{regime}-{scheme}"
                     walk(page, server.base, regime, touch, label,
-                         requests, args.screenshots, names)
-                    # The scheme the shots claim, read back from the page
-                    # rather than trusted from the context that asked for it.
-                    check(state(page)["theme"] == scheme,
-                          f"{label}: the page isn't in the {scheme} scheme")
+                         requests, args.screenshots, names, scheme)
                     check_clean(page, errors, label)
                     page.context.close()
                 page, requests, errors = new_page(
@@ -690,4 +711,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
