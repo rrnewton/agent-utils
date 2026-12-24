@@ -1,0 +1,37 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-3d8d588c110095aec1101da8cbcf72b74e454399da3285ed7a0503c0442f4e6c",
+  "op_id": "op-starv-deliv",
+  "op_fingerprint": "71455587345a39f4c1800d8838e9359f74e7ceb4be68be001f576f2e8c137e69",
+  "assignment_id": "suite10-starvation",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 159,
+  "causal_predecessors": [
+    "evt-d1c2a312f54f40262aa8004b9e75b17f10ecbebe96cdbef1ac0dfc00759f44b5"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-starv-worker",
+    "agent_generation_digest": "sha256:starv-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T03:52:23.635030008Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "starvation-fix",
+        "kind": "code",
+        "description": "A recycle section charges only work done: refusals take nothing and don't stick, a tree's content is charged once before any read, kept-regardless allocations aren't walked, and the entry-heavy case is named",
+        "heads": [
+          {
+            "head": "0a781b64a2423f2053b7eae631b3dc643ce403ca",
+            "note": ""
+          }
+        ]
+      }
+    }
+  },
+  "hash": "5dd0cc962cf056dae0026fd2b4821e92d5264cc95cd33309e5484670c532cec9"
+}
