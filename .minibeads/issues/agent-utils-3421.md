@@ -61,10 +61,15 @@ it sits inside a worktree Git itself lists.
   contribute nothing, since none of them is a worktree of the
   repository whose policy would judge them. A linked worktree that
   Git does list but whose tree can't be verified keeps the ordinary
-  refusal, rather than being quietly dropped from the total. The cold
+  refusal, rather than being quietly dropped from the total, and a
+  container the plan can't inspect or list refuses the same way in
+  both editions, since reading it as empty would publish a complete
+  total that's missing every nested cache. The cold
   review caught what that costs at this scale, though: a slot nobody
   named now reports `BLOCKED` with the error under `--yes` instead of
-  vetoing every other slot's clean, while `--only` still refuses.
+  vetoing every other slot's clean. A named dry run keeps that row
+  too, because it deletes nothing, and only a deleting `--only`
+  refuses outright.
 - The signature walk stays, and the two discoveries have to agree
   about overlap. A configured cache already selected is never
   reported twice, and a signed cargo target inside a selected cache
@@ -141,3 +146,17 @@ worth measuring there, since Git observations aren't charged to the
 allowance. Audit's registered rows still plan only the configured
 globs in Python while the Rust mirror adds the default target and the
 signature walk, which this change deliberately didn't move.
+
+[galaxy-preview] The successor closes the next review's two findings.
+Its probe showed the bulk guard also refused `--only <slot>
+--dry-run` outright, where the old code printed a `BLOCKED` row as
+JSON, so the guard now names a deleting run and the bulk case prices
+the blocked slot by name before it checks the refusal. The same
+probe put the container at mode 0 and got an empty plan, so both
+editions now refuse a `.muse/worktrees` they can't inspect or list
+in the same words, while an absent, symlinked or non-directory
+container still holds nothing; a Python case covers audit, the dry
+run and an unreadable `.Muse`, and a fourth differential holds the
+Rust mirror to the same cache error. Only the focused Python cases
+and the light checkers ran here, because the farm is still held on
+disk and nobody should read this note as a Rust build or a gate.

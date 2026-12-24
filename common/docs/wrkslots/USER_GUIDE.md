@@ -1374,10 +1374,14 @@ the ordinary refusal. `audit` plans those configured directories too, so the dis
 audit-then-clean remedy points at real reclaimable space, and a gate working inside a nested tree
 skips its slot exactly as one in the top checkout does. Audit's total still isn't the clean's:
 it counts wildcard residuals the clean keeps, and its default-target and signature coverage
-differs by edition, which this change deliberately didn't move. A planning refusal in one tree —
+differs by edition, which this change deliberately didn't move. A container the plan can't
+inspect or list isn't an empty one, either: audit reports the slot's cache size as an error
+rather than publishing a complete total that misses every nested cache, and both editions
+say so in the same words. A planning refusal in one tree —
 a symlinked cache, say, or a tree Git marks prunable — blocks that slot alone under `--yes`,
-with the error in its `BLOCKED` row and nothing deleted for it, while `--only` on the slot
-still refuses outright. Removal and abort don't expand nested trees, because they
+with the error in its `BLOCKED` row and nothing deleted for it. Naming the slot with `--only`
+keeps that row on a dry run, since a dry run deletes nothing, and only a deleting `--only`
+refuses outright. Removal and abort don't expand nested trees, because they
 judge a fenced or missing tree where Git's list still names the paths the slot had before it moved.
 
 Beyond the globs, `clean-caches` (and the audit cache census) also finds cargo target directories

@@ -75601,23 +75601,45 @@ def _nested_linked_worktree_cache_directories(
     they judge a fenced or missing tree through
     ``_cache_directories_for_checkout``, where Git's list still names
     the paths the slot had before it moved.
+
+    An absent container holds no nested trees, as does one that's a
+    symlink or isn't a directory at all. A container the plan can't
+    inspect or list refuses instead, though, since this is a
+    directory the plan went looking for: reading it as empty would
+    let audit publish a complete total that's missing every nested
+    cache, which is the failure the issue opens with in a new shape.
+    An unreadable ``.Muse`` refuses for the same reason, because
+    nothing then proves the container under it absent.
     """
 
     if not cache_globs:
         return ()
     container = checkout_path / ".Muse" / "worktrees"
-    if (
-        container.is_symlink()
-        or container.parent.is_symlink()
-        or not container.is_dir()
-    ):
-        return ()
+
+    def refuse(action: str, exc: OSError) -> NoReturn:
+        # The Rust mirror renders the same refusal, so the editions'
+        # cache errors stay byte for byte rather than each quoting
+        # its own language's OSError shape.
+        raise Refusal(
+            f"cannot {action} nested worktrees container {container}: "
+            f"{exc.strerror or exc} (errno {exc.errno})"
+        ) from exc
+
+    for path in (container.parent, container):
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return ()
+        except OSError as exc:
+            refuse("inspect", exc)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return ()
     if budget is not None:
         budget.debit(0.0)
     try:
         entries = sorted(container.iterdir(), key=lambda entry: entry.name)
-    except OSError:
-        return ()
+    except OSError as exc:
+        refuse("list", exc)
     listed = vcs.listed_worktrees(source_repository)
     nested: list[CacheDirectory] = []
     for entry in entries:
@@ -81390,7 +81412,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                     directories = tuple(cache for cache, _size in kept)
                     cache_bytes = sum(size for _cache, size in kept)
                 except (Refusal, OSError) as exc:
-                    if slot in requested:
+                    if slot in requested and not dry_run:
                         raise Refusal(
                             f"cannot clean selected slot {slot}: {exc}"
                         ) from exc
@@ -81403,7 +81425,11 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                     # The row says BLOCKED with the error, exactly as
                     # the read-only report already did, and a gated
                     # slot that would only be skipped can't abort the
-                    # run either.
+                    # run either. A named slot on a dry run keeps that
+                    # row too, since the run deletes nothing and an
+                    # operator pricing a full slot shouldn't get an
+                    # exit code where the JSON document was; only a
+                    # deleting --only refuses outright above.
                     directories = ()
                     skipped = []
                     cache_bytes = 0

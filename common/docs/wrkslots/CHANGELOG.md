@@ -5,6 +5,23 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.27.1] - 2026-12-23
+
+### Fixed
+
+- A named dry run keeps its `BLOCKED` row, and an unreadable
+  `.muse/worktrees` stops reading as empty (#3421
+  nested-worktree-caches). The bulk guard from 0.27.0 refused
+  `clean-caches --only <slot> --dry-run` outright where the old code
+  printed the row as JSON, which took the issue's opening command
+  away from the operator pricing a full slot; only a deleting
+  `--only` refuses now. Both editions also refused nothing when the
+  container couldn't be listed, so audit could publish a complete
+  total that missed every nested cache. A container the plan can't
+  inspect or list is a cache error in the same words in each
+  edition, while an absent, symlinked or non-directory one still
+  holds nothing.
+
 ## [0.27.0] - 2026-12-23
 
 ### Fixed

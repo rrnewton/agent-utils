@@ -1257,7 +1257,11 @@ fn dedup_cache_roots(mut roots: Vec<CacheRoot>) -> Vec<CacheRoot> {
 /// lists as a linked worktree of the checkout's own repository
 /// counts, each listed tree goes through `plan_one_checkout`, and
 /// the path from the checkout to the tree gets the symlink and
-/// mount refusals a cache path gets.
+/// mount refusals a cache path gets. An absent container, or one
+/// that's a symlink or isn't a directory, holds nothing; a
+/// container the plan can't inspect or list refuses with the
+/// oracle's words, since reading it as empty would publish a
+/// complete total that's missing every nested cache.
 fn nested_linked_worktree_cache_roots(
     checkout_path: &Path,
     name: &str,
@@ -1270,20 +1274,45 @@ fn nested_linked_worktree_cache_roots(
     if globs.is_empty() {
         return (Vec::new(), None);
     }
-    let container = checkout_path.join(".Muse").join("worktrees");
-    if container.is_symlink()
-        || container.parent().is_some_and(|parent| parent.is_symlink())
-        || !container.is_dir()
-    {
-        return (Vec::new(), None);
+    let parent = checkout_path.join(".Muse");
+    let container = parent.join("worktrees");
+    let refuse = |action: &str, error: &std::io::Error| {
+        let number = error.raw_os_error().unwrap_or_default();
+        let message = error.to_string();
+        let stripped = message
+            .strip_suffix(&format!(" (os error {number})"))
+            .unwrap_or(&message);
+        format!(
+            "cannot {action} nested worktrees container {}: {stripped} (errno {number})",
+            container.display()
+        )
+    };
+    for path in [&parent, &container] {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return (Vec::new(), None);
+            }
+            Ok(_) => {}
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                return (Vec::new(), None);
+            }
+            Err(error) => return (Vec::new(), Some(refuse("inspect", &error))),
+        }
     }
     if let Err(error) = budget.debit(0.0) {
         return (Vec::new(), Some(error));
     }
-    let Ok(listing) = std::fs::read_dir(&container) else {
-        return (Vec::new(), None);
+    let listing = match std::fs::read_dir(&container) {
+        Ok(listing) => listing,
+        Err(error) => return (Vec::new(), Some(refuse("list", &error))),
     };
-    let mut entries: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in listing {
+        match entry {
+            Ok(entry) => entries.push(entry.path()),
+            Err(error) => return (Vec::new(), Some(refuse("list", &error))),
+        }
+    }
     entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     let listed = match listed_worktrees(repository) {
         Ok(listed) => listed,

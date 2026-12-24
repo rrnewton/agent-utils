@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -386,6 +387,40 @@ def test_audit_nested_linked_worktree_caches_match_python(tmp_path: Path) -> Non
 
     _assert_cache_magnitude(root, tmp_path, "slot-a", 2 * 65536, 3 * 65536, "nested")
     _check(root, tmp_path)
+
+
+@pytest.mark.ordinary_environment(
+    reason="chmod 0 must actually deny the reader: the namespace shards map the user to root, whose DAC override reads it (#3421)"
+)
+@pytest.mark.skipif(os.geteuid() == 0, reason="chmod 000 does not deny root")
+def test_audit_unreadable_worktrees_container_matches_python(
+    tmp_path: Path,
+) -> None:
+    """#3421: a ``.muse/worktrees`` the plan can't list is a cache
+    error in both editions, in the same words, rather than an empty
+    container beside a complete total for the top checkout alone."""
+
+    root = _fixture(tmp_path)
+    config = root / ".wrkslots.yml"
+    config.write_text(config.read_text() + "cache_globs:\n  - .mypy_cache\n")
+    checkout = root / "worktrees" / "slot-a" / "repo"
+    _nested_worktree_cache(checkout, "suite/alpha", ".mypy_cache")
+    top = checkout / ".mypy_cache"
+    top.mkdir()
+    (top / "artifact").write_bytes(b"x" * 65536)
+    container = checkout / ".Muse" / "worktrees"
+    container.chmod(0)
+    try:
+        actual = _check(root, tmp_path)
+    finally:
+        container.chmod(0o755)
+    row = {str(item["slot"]): item for item in _rows(actual)}["slot-a"]
+    assert row["cache_status"] == "error"
+    assert row["cache_bytes"] is None
+    assert row["cache_error"] == (
+        f"cannot list nested worktrees container {container}: "
+        f"{os.strerror(errno.EACCES)} (errno {errno.EACCES})"
+    )
 
 
 # Unpinned: the real census path stays exercised in both editions.

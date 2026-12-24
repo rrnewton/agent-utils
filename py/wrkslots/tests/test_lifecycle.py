@@ -34016,7 +34016,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.27.0\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.27.1\ncommit ")
 
     repaired = _repair(project)
 
@@ -38415,7 +38415,8 @@ def test_clean_caches_bulk_blocks_one_bad_nested_tree_and_cleans_the_rest(
 ) -> None:
     """#3421: a slot nobody named can't veto the sweep. One nested tree's
     symlinked cache blocks its own slot, build root included, while the
-    slot beside it still cleans and ``--only`` still refuses."""
+    slot beside it still cleans, a named dry run keeps its BLOCKED row
+    as JSON, and a deleting ``--only`` still refuses."""
 
     project, _repository, _remote = make_project(
         tmp_path, cache_globs=(".mypy_cache",)
@@ -38439,9 +38440,106 @@ def test_clean_caches_bulk_blocks_one_bad_nested_tree_and_cleans_the_rest(
     assert not other.exists()
     assert shared.is_dir()
 
+    # The dry run is the command the issue opens with, so naming the
+    # blocked slot there can't turn its JSON row into an exit code.
+    report = command(
+        project, "clean-caches", "--only", "slot01", "--dry-run", "--format", "json"
+    )
+    assert report.returncode == 0, report.stderr
+    row = json.loads(report.stdout)["slots"][0]
+    assert row["action"] == "BLOCKED"
+    assert "symlink" in row["cache_error"]
+    assert row["paths"] == []
+    assert row["cache_bytes"] == 0
+    assert row["removed_bytes"] == 0
+    assert shared.is_dir()
+
     refused = command(project, "clean-caches", "--only", "slot01")
     assert refused.returncode == 3, refused.stderr
     assert shared.is_dir()
+
+
+@pytest.mark.ordinary_environment(
+    reason="chmod 0 must actually deny the reader: the namespace shards map the user to root, whose DAC override reads it (#3421)"
+)
+@pytest.mark.skipif(os.geteuid() == 0, reason="chmod 000 does not deny root")
+def test_an_unreadable_worktrees_container_is_an_error_not_an_empty_slot(
+    tmp_path: Path,
+) -> None:
+    """#3421: the plan went looking for ``.muse/worktrees``, so a
+    container it can't list keeps a refusal rather than letting audit
+    publish a complete total that counts only the top checkout. An
+    unreadable ``.Muse`` refuses too, since nothing proves the
+    container under it absent."""
+
+    project, _repository, _remote = make_project(
+        tmp_path, cache_globs=(".mypy_cache",)
+    )
+    assert create(project, slot="slot01", agent="codex-1", branch="codex/one").returncode == 0
+    tree = checkout(project, "slot01")
+    container = tree / ".Muse" / "worktrees"
+    nested = container / "alpha"
+    git(tree, "worktree", "add", "-b", "codex/alpha", str(nested), "HEAD")
+    top = _nested_cache(tree / ".mypy_cache")
+    cache = _nested_cache(nested / ".mypy_cache")
+
+    container.chmod(0)
+    try:
+        audit = command(project, "audit", "--format", "json")
+        assert audit.returncode == 0, audit.stderr
+        audit_row = next(
+            item
+            for item in json.loads(audit.stdout)["slots"]
+            if item["slot"] == "slot01"
+        )
+        assert audit_row["cache_status"] == "error"
+        assert audit_row["cache_bytes"] is None
+        assert audit_row["cache_error"] == (
+            f"cannot list nested worktrees container {container}: "
+            f"{os.strerror(errno.EACCES)} (errno {errno.EACCES})"
+        )
+
+        report = command(
+            project,
+            "clean-caches",
+            "--only",
+            "slot01",
+            "--dry-run",
+            "--format",
+            "json",
+        )
+        assert report.returncode == 0, report.stderr
+        row = json.loads(report.stdout)["slots"][0]
+        assert row["action"] == "BLOCKED"
+        assert row["cache_error"] == audit_row["cache_error"]
+        assert row["paths"] == []
+    finally:
+        container.chmod(0o755)
+    assert top.is_dir()
+    assert cache.is_dir()
+
+    container.parent.chmod(0)
+    try:
+        report = command(
+            project,
+            "clean-caches",
+            "--only",
+            "slot01",
+            "--dry-run",
+            "--format",
+            "json",
+        )
+        assert report.returncode == 0, report.stderr
+        row = json.loads(report.stdout)["slots"][0]
+        assert row["action"] == "BLOCKED"
+        assert row["cache_error"] == (
+            f"cannot inspect nested worktrees container {container}: "
+            f"{os.strerror(errno.EACCES)} (errno {errno.EACCES})"
+        )
+    finally:
+        container.parent.chmod(0o755)
+    assert top.is_dir()
+    assert cache.is_dir()
 
 
 def test_clean_caches_never_follows_a_symlinked_worktrees_container(
