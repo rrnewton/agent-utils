@@ -8188,22 +8188,29 @@ mod tests {
         let source = channel_name_source();
         // The other half, and the half that keeps the list above honest: a call site added later
         // is not covered by a list written today. `.label` is the shape of the defect, so it is
-        // allowed in exactly two places — the fallback inside `channelName`, and the alias editor
-        // in Settings, which names the configured label deliberately so the owner can see what
-        // clearing would go back to.
+        // allowed in exactly two places — the fallback inside `channelName`, and the channel
+        // facts line in Settings (`#3418 hide-channel` extracted it from the alias editor, so a
+        // Hide can redraw that line alone), which names the configured label deliberately so
+        // the owner can see what clearing would go back to.
         assert_eq!(
             channel_label_reads_in_voice_page(&source),
             3,
             "the page reads a channel's configured label somewhere other than the fallback \
-             inside channelName and the two sentences the alias editor shows"
+             inside channelName and the two sentences the channel facts line shows"
         );
         assert_eq!(
-            function_body(&source, "function renderAliasEditor(")
+            function_body(&source, "function renderChannelFacts(")
                 .matches(".label")
                 .count(),
             2,
-            "the alias editor in Settings must be where the other two readings of the configured \
-             label are; if they moved, this count is guarding the wrong thing"
+            "the channel facts line in Settings must be where the other two readings of the \
+             configured label are; if they moved, this count is guarding the wrong thing"
+        );
+        assert!(
+            function_body(&source, "function renderAliasEditor(")
+                .contains("renderChannelFacts(channel)"),
+            "the alias editor no longer draws the channel facts line, so the configured label \
+             the count above allows is not what Settings shows beside the name"
         );
     }
 
@@ -12286,7 +12293,7 @@ pub async fn show_channel(
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "unknown_channel",
-            "only a channel named in this server's configuration file can be hidden or shown again",
+            "only a channel named in this server's configuration file can be taken off the list or put back",
         ));
     };
     unhide_configured_channel(&state, &configured.id).await?;

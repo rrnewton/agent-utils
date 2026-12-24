@@ -1762,6 +1762,128 @@ async fn all_channels_searches_every_channel_the_server_answers_for() {
         .any(|scope| scope["channel"]["id"] == READ_CHANNEL && scope["state"] == "searched"));
 }
 
+#[tokio::test]
+async fn a_channel_hidden_from_the_picker_still_searches_and_reads_in_the_cli() {
+    // `#3418 hide-channel`, over a real cache: hiding is a synced setting about the
+    // picker, so the server's search finds the channel's messages and the cache-only
+    // CLI reads them, exactly as before. Removing the same channel then sweeps its
+    // rows (`#208`), and neither surface can find it — which is the owner's whole
+    // distinction, proved on one channel in one test.
+    let d = deployment("cache-search-picker-hidden").await;
+    d.fill_timeline().await;
+    let send = |method: &str, uri: String, body: Option<Value>| {
+        let state = d.state.clone();
+        let method = method.to_owned();
+        async move {
+            let mut builder = Request::builder()
+                .method(method.as_str())
+                .uri(uri)
+                .header("authorization", format!("Bearer {WRITE_TOKEN}"));
+            let request = match body {
+                Some(json) => builder
+                    .header("content-type", "application/json")
+                    .body(Body::from(json.to_string()))
+                    .expect("request"),
+                None => {
+                    builder = builder.header("accept", "application/json");
+                    builder.body(Body::empty()).expect("request")
+                }
+            };
+            let response = vibe_talk::http::router(state)
+                .oneshot(request)
+                .await
+                .expect("the router answers");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).expect("JSON"),
+            )
+        }
+    };
+    let (status, body) = send(
+        "PUT",
+        "/api/v1/client-settings".to_owned(),
+        Some(serde_json::json!({
+            "set": [{ "key": "vibe-talk.voice.picker-hidden-channels",
+                      "value": format!("[\"{READ_CHANNEL}\"]"), "updated_ms": 0 }],
+            "seed": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let body = ok(&d.state, "/api/v1/search?q=message%205&tz=UTC", WRITE_TOKEN).await;
+    assert_eq!(
+        hit_texts(&body),
+        ["message 5"],
+        "search lost a hidden channel: {body}"
+    );
+    assert!(body["scopes"]
+        .as_array()
+        .expect("scopes")
+        .iter()
+        .any(|scope| { scope["channel"]["id"] == READ_CHANNEL && scope["state"] == "searched" }));
+
+    // The CLI, over this deployment's own cache file.
+    let config = d._dir.path().join("app.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[[channels]]\nid = \"{READ_CHANNEL}\"\nlabel = \"build noise\"\n\n[owner]\nuser_ids = [\"UOWNER\"]\n"
+        ),
+    )
+    .expect("config");
+    let cache = d
+        ._dir
+        .path()
+        .join("message-cache")
+        .join("message-cache.sqlite3");
+    let cli = |config: &std::path::Path, cache: &std::path::Path| {
+        let options = vibe_talk::read_cli::parse_search(vec![
+            "message 5".to_owned(),
+            "--hours".to_owned(),
+            "24".to_owned(),
+            "--config".to_owned(),
+            config.display().to_string(),
+            "--cache".to_owned(),
+            cache.display().to_string(),
+        ])
+        .expect("parse")
+        .expect("options");
+        vibe_talk::read_cli::search_at(options, T0 + HOUR).expect("the CLI searches")
+    };
+    let found = cli(&config, &cache);
+    assert!(
+        found.contains("message 5"),
+        "the CLI lost a hidden channel: {found}"
+    );
+
+    let (status, body) = send("DELETE", format!("/api/v1/channels/{READ_CHANNEL}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    settled(&d.state).await;
+    let body = ok(&d.state, "/api/v1/search?q=message%205&tz=UTC", WRITE_TOKEN).await;
+    assert!(
+        hit_texts(&body).is_empty(),
+        "search kept a removed channel: {body}"
+    );
+    assert!(!body["scopes"]
+        .as_array()
+        .expect("scopes")
+        .iter()
+        .any(|scope| { scope["channel"]["id"] == READ_CHANNEL }));
+    let found = cli(&config, &cache);
+    assert!(
+        !found.contains("message 5"),
+        "the CLI kept a removed channel: {found}"
+    );
+}
+
 /// `#2425 vibe-talk-search-date-filter`: what one channel's scope says it examined.
 fn examined(body: &Value) -> i64 {
     body["scopes"][0]["examined"].as_i64().expect("examined")

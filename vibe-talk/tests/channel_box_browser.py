@@ -12,7 +12,7 @@ the section, or that opening it moves nothing above it. This measures both as th
   At 1280x800 and at 393x852 (a phone, touch and three device pixels to the pixel): signed in, both
   channels read so each has its cast -> Settings, Channels unfolded: Who is who is in the channel box,
   not in Messages, and lists the first channel's cast under a line naming it -> the hidden channels are
-  a fold headed "Hidden channels (3)", folded, and the last thing drawn in the section -> opened, its
+  a fold headed "Removed channels (3)", folded, and the last thing drawn in the section -> opened, its
   three rows show, and nothing above it in the section has moved by a pixel; folded again -> the box's
   picker on the second channel: its cast, the fold still folded and still last, and the picker and the
   line over it where they were -> All channels: one line asking for a channel, the fold still folded ->
@@ -225,7 +225,7 @@ def walk(context: BrowserContext, url: str, shots: Path | None, where: str) -> s
     check(found["inBox"] is True and found["inMessages"] is False,
           f"{where}: Who is who is not in the channel box (in the box {found['inBox']}, in Messages {found['inMessages']})")
     check(found["names"] == ["alice", "ci-bot"], f"{where}: Who is who lists {found['names']}, not the first channel's cast")
-    check(found["label"] == "Hidden channels (3)", f"{where}: the fold is headed {found['label']!r}")
+    check(found["label"] == "Removed channels (3)", f"{where}: the fold is headed {found['label']!r}")
     check(found["open"] is False and found["rows"] == [], f"{where}: the hidden channels are open as Settings opens")
     check_last(found, f"{where}, on the first channel")
     check(float(str(found["sideways"])) <= 0, f"{where}: Settings scrolls sideways by {found['sideways']}px")
@@ -272,17 +272,17 @@ def walk(context: BrowserContext, url: str, shots: Path | None, where: str) -> s
     show_section(page, "identity-group")
     shot(page, shots, f"{tag}-all-channels")
 
-    # Show again from inside the open fold.
+    # Put back from inside the open fold.
     page.click("#fold-hidden-channels")
-    page.click(f"#hidden-channel-list button[aria-label='Show {HIDDEN[0]['label']} again']")
-    page.wait_for_function("() => document.getElementById('fold-hidden-channels').textContent === 'Hidden channels (2)'",
+    page.click(f"#hidden-channel-list button[aria-label='Put back {HIDDEN[0]['label']}']")
+    page.wait_for_function("() => document.getElementById('fold-hidden-channels').textContent === 'Removed channels (2)'",
                            timeout=10_000)
     found = section(page)
     check(found["picker"] == HIDDEN[0]["id"], f"{where}: after Show again the box is on {found['picker']!r}")
     check(found["open"] is True and found["rows"] == [one["label"] for one in HIDDEN[1:]],
           f"{where}: after Show again the fold is open {found['open']} with {found['rows']}")
     check_last(found, f"{where}, after Show again")
-    return (f"at {where} Who is who in the box following its picker, the fold headed 'Hidden channels (3)', folded "
+    return (f"at {where} Who is who in the box following its picker, the fold headed 'Removed channels (3)', folded "
             f"and last, opening it moved none of the {len(before)} boxes above it, and Show again worked inside it")
 
 

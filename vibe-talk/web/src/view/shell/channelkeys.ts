@@ -69,10 +69,14 @@ export function createChannelKeys(deps: ChannelKeysDependencies): ChannelKeys {
       if (!deps.channelOnScreen()) return false;
       const picker = deps.picker();
       if (picker.hidden || picker.disabled) return false;
-      // In the order shown, across service groups. `#355 provider-grouped-channels`.
+      // In the order shown, across service groups. `#355 provider-grouped-channels`. The
+      // main level's only (`#3418 hide-channel`), so stepping never walks into a channel
+      // the owner hid. From a hidden channel being read, which isn't in that order, a step
+      // leaves for the end it points at rather than doing nothing.
       const order = deps.channelsInPickerOrder();
       const at = order.findIndex((channel) => String(channel.id) === String(deps.selectedChannelId()));
-      const next = at < 0 ? null : order[at + (event.key === "ArrowDown" ? 1 : -1)];
+      const down = event.key === "ArrowDown";
+      const next = at < 0 ? (down ? order[0] : order[order.length - 1]) : order[at + (down ? 1 : -1)];
       // At either end the list stops, rather than wrapping round to a channel at the other end.
       if (!next) return true;
       deps.chooseChannel(String(next.id));

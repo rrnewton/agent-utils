@@ -488,7 +488,7 @@ test("REMOVE IS OFFERED FOR A CHANNEL FROM THE FILE, WHICH IS HIDDEN AND CAN BE 
     "the hidden channel is still in the picker"
   );
   assert.match(page.el("remove-channel-state").text(), /configuration file/);
-  assert.match(page.el("remove-channel-state").text(), /shown again/);
+  assert.match(page.el("remove-channel-state").text(), /put back below/);
   // THE EMPTY STATE: the list is empty, and the box says what to do rather than that the server
   // has no channels, which is not true.
   assert.match(page.el("channel-facts").text(), /channel list is empty/);
@@ -499,7 +499,7 @@ test("REMOVE IS OFFERED FOR A CHANNEL FROM THE FILE, WHICH IS HIDDEN AND CAN BE 
   assert.equal(rows.length, 1);
   assert.match(rows[0].children[0].text(), new RegExp(CHANNEL.label));
   const showAgain = rows[0].children[1];
-  assert.equal(showAgain.text(), "Show again");
+  assert.equal(showAgain.text(), "Put back");
 
   await showAgain.click();
   await page.settle();
@@ -511,7 +511,7 @@ test("REMOVE IS OFFERED FOR A CHANNEL FROM THE FILE, WHICH IS HIDDEN AND CAN BE 
   );
   assert.equal(page.el("settings-channel").value, CHANNEL.id);
   assert.equal(page.el("hidden-channels").hidden, true, "a shown channel is still listed as hidden");
-  assert.match(page.el("remove-channel-state").text(), /Shown again/);
+  assert.match(page.el("remove-channel-state").text(), /Put back/);
 });
 
 test("the hidden channels client-config reports are offered back under the owner's own names", async () => {
@@ -559,7 +559,7 @@ function hiddenFoldProblems(html) {
   if (channelBoxCode(code).includes('id="hidden-channel-list"')) found.push("the hidden channels are inside the channel box");
   const fold = new RegExp('<section class="settings-group" id="hidden-channels" hidden>\\s*<div class="group-head">\\s*' +
     '<h3\\b[^>]*><button class="fold-toggle" id="fold-hidden-channels" type="button" aria-expanded="false" ' +
-    'aria-controls="fold-hidden-channels-body">Hidden channels</button></h3>\\s*</div>\\s*' +
+    'aria-controls="fold-hidden-channels-body">Removed channels</button></h3>\\s*</div>\\s*' +
     '<div class="fold-body" id="fold-hidden-channels-body" hidden="until-found">([\\s\\S]*?)</div>\\s*</section>').exec(section);
   if (!fold) {
     found.push("the hidden channels are not a fold of their own, hidden while there are none");
@@ -595,7 +595,7 @@ test("`#401 hidden-channels-fold`: folded on every load, its heading counting wh
   await page.el("open-settings").click();
   await page.el("fold-settings-channels").click();
   assert.equal(page.el("hidden-channels").hidden, false, "the hidden channels are not offered");
-  assert.equal(page.el("fold-hidden-channels").textContent, "Hidden channels (3)", "the heading does not count them");
+  assert.equal(page.el("fold-hidden-channels").textContent, "Removed channels (3)", "the heading does not count them");
   assert.equal(settingsFoldState(page, "hidden-channels"), false, "the hidden channels are open as Settings opens");
   // Drawn inside the folded body, so the browser's find still reaches a name.
   const rows = page.el("hidden-channel-list").children;
@@ -627,11 +627,11 @@ test("`#401 hidden-channels-fold`: folded on every load, its heading counting wh
   assert.equal(none.el("fold-settings-all").textContent, "Fold all", "the empty fold is counted by Expand all");
   // The negative control: a heading that does not count.
   const mute = newPage(new Map(), await brokenModule([{ file: "src/view/settings/channels.ts",
-    find: '    el("fold-hidden-channels").textContent = `Hidden channels (${rows.length})`;\n', replace: "" }]));
+    find: '    el("fold-hidden-channels").textContent = `Removed channels (${rows.length})`;\n', replace: "" }]));
   mute.hiddenChannels = HIDDEN_THREE.map((channel) => ({ ...channel }));
   await signIn(mute);
   await mute.el("open-settings").click();
-  assert.equal(mute.el("fold-hidden-channels").textContent, "Hidden channels",
+  assert.equal(mute.el("fold-hidden-channels").textContent, "Removed channels",
     "the negative control counted anyway, so the check above proves nothing");
 });
 
@@ -661,7 +661,7 @@ async function hiddenFoldAcrossPicker(open, script = SCRIPT) {
 test("`#401 hidden-channels-fold`: a picker change leaves the fold as the reader left it, closed or open (negative controls)", async () => {
   const closed = await hiddenFoldAcrossPicker(false);
   assert.deepStrictEqual(closed.states, [false, false], "a picker change opened the hidden channels");
-  assert.equal(closed.page.el("fold-hidden-channels").textContent, "Hidden channels (3)");
+  assert.equal(closed.page.el("fold-hidden-channels").textContent, "Removed channels (3)");
   const open = await hiddenFoldAcrossPicker(true);
   assert.deepStrictEqual(open.states, [true, true], "a picker change folded the hidden channels");
   // Settings left and opened again is the same visit.
@@ -690,10 +690,10 @@ test("`#401 hidden-channels-fold`: with two services, another service recounts t
   await page.el("open-settings").click();
   await page.settle();
   assert.equal(page.el("settings-service").value, "slack");
-  assert.equal(page.el("fold-hidden-channels").textContent, "Hidden channels (1)");
+  assert.equal(page.el("fold-hidden-channels").textContent, "Removed channels (1)");
   assert.equal(foldOpenOn(page, "hidden-channels"), false);
   await chooseService(page, "gchat");
-  assert.equal(page.el("fold-hidden-channels").textContent, "Hidden channels (2)", "the count is not the service's");
+  assert.equal(page.el("fold-hidden-channels").textContent, "Removed channels (2)", "the count is not the service's");
   assert.equal(foldOpenOn(page, "hidden-channels"), false, "another service opened the fold");
   await page.el("fold-hidden-channels").click();
   await chooseService(page, "slack");
@@ -719,8 +719,8 @@ test("`#401 hidden-channels-fold`: Show again works from inside the fold, recoun
   assert.ok(page.el("discord-channel").children.some((option) => option.value === HIDDEN_THREE[0].id),
     "Show again did not put the channel back in the picker");
   assert.equal(page.el("settings-channel").value, HIDDEN_THREE[0].id, "the box is not on the channel shown again");
-  assert.match(page.el("remove-channel-state").text(), /Shown again/);
-  assert.equal(page.el("fold-hidden-channels").textContent, "Hidden channels (1)", "the heading kept the old count");
+  assert.match(page.el("remove-channel-state").text(), /Put back/);
+  assert.equal(page.el("fold-hidden-channels").textContent, "Removed channels (1)", "the heading kept the old count");
   assert.equal(settingsFoldState(page, "hidden-channels"), true, "Show again folded the list it was pressed in");
   await page.el("hidden-channel-list").children[0].children[1].click();
   await page.settle();
@@ -4931,6 +4931,289 @@ test("`#355 provider-grouped-channels`: Alt+↓ and Alt+↑ step through the cha
   assert.equal(await step("ArrowDown"), SPACE_B.id, "Alt+↓ at the last channel shown did not stop");
   assert.equal(await step("ArrowUp"), SPACE_A.id);
   assert.equal(await step("ArrowUp"), TEAM_B.id, "Alt+↑ did not cross back into the first group");
+});
+
+// --- `#3418 hide-channel` --------------------------------------------------------------------------
+//
+// The owner: "in the list of channels under settings I want the option to hide a channel as
+// well as remove it... if I simply hide it, it will stop polluting my channel picker in the
+// app but will still be available to search. In order to find the previously hidden channels,
+// I suggest that if there are a non-zero number of hidden channels that we [have a] hidden
+// option in the channel picker and if you pick that it goes into a sub menu to actually pick
+// which hidden channel". The server's half — searchable, in the CLI, and gone only on Remove —
+// is tests/hidden_channels.rs and tests/message_cache_serve.rs; these are the page's.
+
+const PICKER_HIDDEN_KEY = "vibe-talk.voice.picker-hidden-channels";
+
+/** Two channels, signed in, with Settings' channel box open. */
+async function hidePage(arrange = null, store = new Map()) {
+  const page = newPage(store);
+  page.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+  if (arrange) arrange(page);
+  await signIn(page);
+  await page.el("open-settings").click();
+  await page.settle();
+  return page;
+}
+
+/** Choose one of the bar picker's entries, channel or submenu, as the reader does. */
+async function pickBar(page, value) {
+  page.el("discord-channel").value = String(value);
+  await page.el("discord-channel").dispatch("change");
+  await page.settle();
+}
+
+test("`#3418 hide-channel`: Hide takes a channel out of the picker, asks the server nothing, and Settings still lists it", async () => {
+  const page = await hidePage();
+  // All channels first: Hide names one channel, so it steps aside with Rename and Remove.
+  assert.equal(page.el("settings-channel").value, "*");
+  assert.equal(page.el("hide-channel").hidden, true, "Hide is offered for all channels at once");
+  assert.deepStrictEqual(pickerShape(page), [OTHER_CHANNEL.id, CHANNEL.id]);
+
+  await settingsChannel(page, OTHER_CHANNEL.id);
+  assert.equal(page.el("hide-channel").hidden, false);
+  assert.equal(page.el("hide-channel").textContent, "Hide");
+  await page.el("hide-channel").click();
+  await page.settle();
+  assert.deepStrictEqual(page.removeChannelCalls, [], "hiding reached the remove route");
+  assert.equal(page.storage.get(PICKER_HIDDEN_KEY), JSON.stringify([OTHER_CHANNEL.id]));
+  assert.deepStrictEqual(pickerShape(page), [CHANNEL.id, "*hidden"],
+    "the picker still lists the hidden channel, or lacks its Hidden entry");
+  assert.equal(page.el("discord-channel").children[1].textContent, "Hidden (1) ›");
+  assert.equal(String(page.el("discord-channel").value), CHANNEL.id, "hiding another channel moved the reader");
+  // Settings is where it gets shown again, so its own picker keeps it, and the box says so.
+  assert.deepStrictEqual(settingsOptions(page), ["*", OTHER_CHANNEL.id, CHANNEL.id]);
+  assert.equal(page.el("settings-channel").value, OTHER_CHANNEL.id);
+  assert.equal(page.el("hide-channel").textContent, "Show in picker");
+  assert.match(page.el("channel-facts").text(),
+    /Hidden from the channel picker; search and the command line still see it/);
+  assert.match(page.el("remove-channel-state").text(), /^Hidden\./);
+  assert.equal(page.el("hidden-channels").hidden, true, "a hidden channel joined the removed fold");
+
+  // The submenu: choosing Hidden chooses no channel, and the hidden one is picked from it.
+  await page.el("close-settings").click();
+  await page.settle();
+  await pickBar(page, "*hidden");
+  assert.equal(String(page.el("discord-channel").value), CHANNEL.id, "the Hidden entry chose a channel");
+  assert.deepStrictEqual(pickerShape(page), [CHANNEL.id, "*channels", OTHER_CHANNEL.id]);
+  assert.equal(page.el("discord-channel").children[0].hidden, true,
+    "the channel being read isn't the closed picker's hidden option");
+  assert.equal(page.el("discord-channel").children[1].textContent, "‹ Channels");
+  await pickBar(page, OTHER_CHANNEL.id);
+  assert.equal(String(page.el("discord-channel").value), OTHER_CHANNEL.id, "the submenu didn't pick its channel");
+  // Back to the main level from inside it, then shown again in Settings.
+  await pickBar(page, "*channels");
+  assert.deepStrictEqual(pickerShape(page), [OTHER_CHANNEL.id, CHANNEL.id, "*hidden"]);
+  assert.equal(String(page.el("discord-channel").value), OTHER_CHANNEL.id,
+    "leaving the submenu lost the channel being read");
+  await page.el("open-settings").click();
+  await settingsChannel(page, OTHER_CHANNEL.id);
+  await page.el("hide-channel").click();
+  await page.settle();
+  assert.equal(page.storage.has(PICKER_HIDDEN_KEY), false, "nothing hidden kept a value");
+  assert.deepStrictEqual(pickerShape(page), [OTHER_CHANNEL.id, CHANNEL.id],
+    "a Hidden entry stood with nothing hidden");
+  assert.equal(page.el("hide-channel").textContent, "Hide");
+});
+
+test("`#3418 hide-channel`: hiding the channel being read doesn't leave it, and removing one clears its hide choice", async () => {
+  const page = await hidePage();
+  await settingsChannel(page, CHANNEL.id);
+  await page.el("hide-channel").click();
+  await page.settle();
+  assert.equal(String(page.el("discord-channel").value), CHANNEL.id, "hiding threw the reader out of the channel");
+  assert.deepStrictEqual(pickerShape(page), [CHANNEL.id, OTHER_CHANNEL.id, "*hidden"]);
+  assert.equal(page.el("discord-channel").children[0].hidden, true);
+  // Removed while hidden: gone from the picker altogether, in the removed fold, and no
+  // hide choice rides along to keep it out of the picker when it comes back.
+  await page.el("remove-channel").click();
+  await page.settle();
+  assert.deepStrictEqual(page.removeChannelCalls, [CHANNEL.id]);
+  assert.equal(page.storage.has(PICKER_HIDDEN_KEY), false);
+  assert.deepStrictEqual(pickerShape(page), [OTHER_CHANNEL.id]);
+  assert.equal(page.el("fold-hidden-channels").textContent, "Removed channels (1)");
+  const row = page.el("hidden-channel-list").children[0];
+  // The accessible name contains the visible label, so voice control can press what it sees.
+  assert.equal(row.children[1].text(), "Put back");
+  assert.equal(row.children[1].getAttribute("aria-label"), `Put back ${CHANNEL.label}`);
+  await row.children[1].click();
+  await page.settle();
+  assert.deepStrictEqual(pickerShape(page), [OTHER_CHANNEL.id, CHANNEL.id],
+    "a channel put back stayed hidden from the picker");
+});
+
+test("`#3418 hide-channel`: a key that opens the picker still lets Hidden be picked, and leaving settles it", async () => {
+  const page = await hidePage();
+  await settingsChannel(page, OTHER_CHANNEL.id);
+  await page.el("hide-channel").click();
+  await page.settle();
+  await page.el("close-settings").click();
+  await page.settle();
+  const picker = page.el("discord-channel");
+  const key = async (one) => { await picker.dispatch("keydown", { key: one, preventDefault: () => {} }); };
+
+  // A closed arrow's own change doesn't pop the submenu, in the key's own task.
+  await key("ArrowDown");
+  await pickBar(page, "*hidden");
+  assert.deepStrictEqual(pickerShape(page), [CHANNEL.id, "*hidden"], "a closed arrow opened the submenu");
+  // Space opens a focused picker instead, and Ctrl/Cmd+K lets the select hear "k" first.
+  // The list's choice comes in a later task than either key, and it acts; then a click
+  // elsewhere, and Tab away, each settle the level with no dismissal blur in between.
+  for (const [opening, leave] of [
+    [" ", async () => page.documentEvent("pointerdown", { target: page.el("scroll-area"), pointerType: "mouse" })],
+    ["k", async () => key("Tab")],
+  ]) {
+    await key(opening);
+    page.expireTimers(0); // the key's own task ends
+    await pickBar(page, "*hidden");
+    assert.deepStrictEqual(pickerShape(page), [CHANNEL.id, "*channels", OTHER_CHANNEL.id],
+      `${JSON.stringify(opening)} refused the Hidden entry picked from the open list`);
+    await leave();
+    await picker.dispatch("blur");
+    await page.settle();
+    assert.deepStrictEqual(pickerShape(page), [CHANNEL.id, "*hidden"],
+      `leaving after ${JSON.stringify(opening)} left the picker in the submenu`);
+  }
+});
+
+test("`#3418 hide-channel`: every way of adding a channel back clears a stale hide", async () => {
+  // One sync window makes the stale id: one device hides, another removes before the hide
+  // lands, so its clear is a no-op and the hide arrives after the removal. Help promises
+  // Browse does the same thing Put back does, so no end may say a channel is in the picker
+  // while it stands under Hidden.
+  const stale = (page, id) => page.storage.set(PICKER_HIDDEN_KEY, JSON.stringify([String(id)]));
+  const shown = (page, id, where) => {
+    assert.ok(pickerHas(page, id), `${where}: the channel stands under Hidden`);
+    assert.equal(page.storage.has(PICKER_HIDDEN_KEY), false, `${where}: the stale hide is still kept`);
+  };
+
+  // Browse, answered; Browse with the answer lost and the add finished; and Browse where
+  // the server calls it a duplicate and its list really has it.
+  for (const [where, arrange, row] of [
+    ["a browsed add", () => {}, "Release Train"],
+    ["a browsed add whose answer was lost", (page) => { page.addChannelLost = "listed"; }, "Release Train"],
+    ["a browsed duplicate the list has", (page) => {
+      page.addChannelConflict = true;
+      page.addChannelConflictListed = true;
+    }, "Room 00"],
+  ]) {
+    const page = browsingPage();
+    stale(page, page.registeredChannelId);
+    arrange(page);
+    await openBrowser(page);
+    await directoryButton(page, row).click();
+    await page.settle();
+    shown(page, page.registeredChannelId, where);
+    assert.match(page.el("channel-directory-add-state").text(), /in the channel picker|already in your channel list/);
+  }
+
+  // The add form, with its answer lost and the channel newly found in the list read again.
+  const form = newPage();
+  stale(form, "1110000000000000009");
+  await signIn(form);
+  await form.el("open-settings").click();
+  await form.el("open-add-channel").click();
+  form.el("new-channel-id").value = "1110000000000000009";
+  form.el("new-channel-label").value = "late";
+  form.addChannelLost = "listed";
+  await form.el("add-channel").click();
+  await form.settle();
+  shown(form, "1110000000000000009", "the add form's lost answer");
+  assert.equal(form.el("add-channel-state").text(), 'Added. "late" is now in the channel picker.');
+
+  // A refused add clears nothing: the channel isn't back, so its hide is still the owner's.
+  const refused = browsingPage();
+  stale(refused, refused.registeredChannelId);
+  refused.addChannelFailures.push({ status: 502, error: "channel_unreadable", detail: "check the invite" });
+  await openBrowser(refused);
+  await directoryButton(refused, "Release Train").click();
+  await refused.settle();
+  assert.equal(refused.storage.get(PICKER_HIDDEN_KEY), JSON.stringify([refused.registeredChannelId]),
+    "a refused add cleared the hide choice anyway");
+});
+
+test("`#3418 hide-channel`: another device's frame hides and shows a channel here, without moving the reader", async () => {
+  const page = await hidePage();
+  await settingsChannel(page, OTHER_CHANNEL.id);
+  // The real reconciler over a real frame, as the live stream brings one. The assertion is
+  // on the redrawn picker, not the stored value: a forgotten apply case stores it correctly
+  // and draws nothing.
+  const frame = async (value, at) => {
+    page.pure("onSettingsFrame")({ data: JSON.stringify({
+      settings: [{ key: PICKER_HIDDEN_KEY, value, updated_ms: at }],
+    }) });
+    await page.settle();
+  };
+  await frame(JSON.stringify([OTHER_CHANNEL.id]), 5);
+  assert.deepStrictEqual(pickerShape(page), [CHANNEL.id, "*hidden"],
+    "another device's hide didn't redraw the picker");
+  assert.equal(page.el("hide-channel").textContent, "Show in picker",
+    "Settings stood open on the channel and didn't say so");
+  assert.equal(String(page.el("discord-channel").value), CHANNEL.id);
+  // A newer frame reversing it, and an older one that must not win.
+  await frame(null, 9);
+  assert.deepStrictEqual(pickerShape(page), [OTHER_CHANNEL.id, CHANNEL.id]);
+  await frame(JSON.stringify([OTHER_CHANNEL.id]), 6);
+  assert.deepStrictEqual(pickerShape(page), [OTHER_CHANNEL.id, CHANNEL.id],
+    "an older frame hid the channel again");
+});
+
+test("`#3418 hide-channel`: a cold start draws the picker without its hidden channels, and a value it can't read hides nothing", async () => {
+  const page = await hidePage();
+  await settingsChannel(page, OTHER_CHANNEL.id);
+  await page.el("hide-channel").click();
+  await page.settle();
+  // A reload over the same storage: the saved shell draws the picker before client-config,
+  // and the hide choice is this device's replica, so it doesn't wait for the server either.
+  const reloaded = newPage(page.storage, SCRIPT, (next) => {
+    next.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+  });
+  assert.deepStrictEqual(pickerShape(reloaded), [CHANNEL.id, "*hidden"], "a cold start listed a hidden channel");
+  await reloaded.settle();
+  assert.deepStrictEqual(pickerShape(reloaded), [CHANNEL.id, "*hidden"]);
+  // Corrupt, and an id the server no longer lists: nothing hidden, no Hidden entry.
+  for (const kept of ["not json", JSON.stringify(["1110000000000000999"]), JSON.stringify({ a: 1 })]) {
+    const store = new Map(page.storage);
+    store.set(PICKER_HIDDEN_KEY, kept);
+    const degraded = newPage(store, SCRIPT, (next) => {
+      next.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+    });
+    await degraded.settle();
+    assert.deepStrictEqual(pickerShape(degraded), [OTHER_CHANNEL.id, CHANNEL.id],
+      `${kept} hid a channel, or made a Hidden entry`);
+  }
+});
+
+test("`#3418 hide-channel`: two services group each level, and Alt+arrows skip what's hidden", async () => {
+  const page = newPage(new Map([[PICKER_HIDDEN_KEY, JSON.stringify([TEAM_B.id, SPACE_A.id])]]));
+  twoServices(page);
+  await signIn(page);
+  await showDiscord(page, tallChannel(5));
+  assert.deepStrictEqual(pickerShape(page), [
+    { group: "Slack", channels: [TEAM_A.id] },
+    { group: "Google Chat", channels: [SPACE_B.id] },
+    "*hidden",
+  ]);
+  const picker = page.el("discord-channel");
+  const step = async (key) => {
+    await press(page, focused(page) || page.el("scroll-area"), key, { altKey: true });
+    await page.settle();
+    return String(picker.value);
+  };
+  assert.equal(String(picker.value), TEAM_A.id);
+  assert.equal(await step("ArrowDown"), SPACE_B.id, "Alt+↓ walked into a hidden channel");
+  assert.equal(await step("ArrowDown"), SPACE_B.id, "Alt+↓ at the last shown channel did not stop");
+  // Into the submenu and onto a hidden channel; stepping from there leaves, rather than sticking.
+  await pickBar(page, "*hidden");
+  assert.deepStrictEqual(pickerShape(page), [
+    SPACE_B.id, "*channels",
+    { group: "Slack", channels: [TEAM_B.id] },
+    { group: "Google Chat", channels: [SPACE_A.id] },
+  ], "the submenu didn't group by service");
+  await pickBar(page, TEAM_B.id);
+  page.el("discord-channel").blur?.();
+  page.el("scroll-area").focus?.();
+  assert.equal(await step("ArrowDown"), TEAM_A.id, "Alt+↓ from a hidden channel went nowhere");
 });
 
 test("`#355 provider-grouped-channels`: with one service, Settings has no Service picker and asks the server what it always asked", async () => {

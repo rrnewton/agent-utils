@@ -50,6 +50,7 @@ export interface SettingsSyncViewDependencies {
     readonly THREAD_ORDER_KEY: string;
     readonly THREAD_CARD_FOLD_KEY: string;
     readonly RESUME_KEY: string;
+    readonly PICKER_HIDDEN_KEY: string;
   };
   readonly microphone: MicrophoneSettingsEditor;
   readonly prompts: CannedPromptsEditor;
@@ -87,6 +88,8 @@ export interface SettingsSyncViewDependencies {
   threadsMain(): void;
   threadOrder(): void;
   threadCardFold(): void;
+  /** `#3418 hide-channel`. Another device hid or showed a channel. */
+  pickerHidden(): void;
 }
 
 export function mountSettingsSyncView(deps: SettingsSyncViewDependencies) {
@@ -218,6 +221,9 @@ export function mountSettingsSyncView(deps: SettingsSyncViewDependencies) {
           break;
         case deps.keys.THREAD_CARD_FOLD_KEY:
           deps.threadCardFold();
+          break;
+        case deps.keys.PICKER_HIDDEN_KEY:
+          deps.pickerHidden();
           break;
         case IDENTITY_KEY: {
           // `#488 slack-app-agents`. Another device said who an account is: every row it wrote is

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.17.0 — 2026-12-23
+
+Settings can hide a channel as well as remove it, and the two couldn't be more different underneath. Removing takes a channel off the server's list, so neither search nor the command line can find it. Hiding is a synced setting about the picker alone: the channel leaves the bar picker's list on every device, and everything else keeps seeing it. While any channels are hidden, the picker ends with a Hidden entry that opens them as a submenu, where you pick one to read it; the channel you're reading is never lost at either level. The fold of channels taken off the list is called Removed channels now, since "hidden" belongs to the picker. (#3418 hide-channel)
+
 ## 0.16.2 — 2026-12-23
 
 A jump target no longer drifts a fraction at a time as messages load around it. Each load restored the row to the top it found, and the browser lands that write on a whole pixel, so the fractions added up while the stay-put hold, which knew where the jump had put the row, ignored anything under a whole pixel. It now holds the row within half a pixel of its landing.
