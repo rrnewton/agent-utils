@@ -114,11 +114,27 @@ comment keep the heading bargain: a blank line behind % doesn't free the
 document under it, that blank line is ASCII spacing, and a control byte isn't
 spacing in the byte-level shape reading, so \\x01[1e999] travels. Unquoted
 keys, UTF-16/32 and a number outside the finite f64 range count there too. Thirty digits and 1e308
-run; an integer's edge is the parser's range, so 17976931348623156 *
-10^292 runs while 17976931348623157 * 10^292 and f64::MAX as an integer
-refuse. The reader matches serde now, so that sliver answers the same
-alone, in [x,...], behind a tail or mismatched bracket and bracketed in
-a JSON string, where a new reader had made it depend on the route. A
+run; The decimal edge is f64::MAX itself, the way hex already answered it, and the digits
+answer for it in either build. Plain serde's edge depended on the spelling - it rejected
+the maximum written out and the integer just under it while running the same values with
+an exponent - and the workspace build turns on arbitrary precision, which rejects nothing,
+so the per-package build and the build production ships disagreed. The maximum now runs
+however it's spelled, in a document, alone, in a loose container, behind a tail, in a
+range and inside a stringified level, and anything past it refuses, one sticky digit
+included, with syntax errors around the number still serde's to judge. A float is a number
+in either build beside that. Arbitrary precision handed every float over as a map, so an
+ordinary {x:1.5} refused in the workspace build and a float among GraphQL variables
+overflowed the stack; the reader takes that map back only when its string is one in-range
+JSON number whole.
+Every JSON entry point judges numbers from their digits, so a config, state file,
+cooldown, rate-limit snapshot or audit line loads or refuses the same way in either build.
+Numbers of at least 1e308 lose their distinction there, which no legitimate value in those
+files needs, a known field still refuses them for standing outside its own range, and
+ordinary floats can still move by an ulp, which no comparison in those files rests on.
+Output order doesn't depend on the workspace either: status prints its classes in paced
+order - read, search, write, git_credential, the order production already printed - and
+every JSON document prints one key order, with the text and JSON outputs matching byte for
+byte between the builds. A
 byte-order mark names the encoding, so marked wide text decodes whole however
 many units don't fit the ASCII pattern, with the shared spacing definition in
 both decoders: spacing is spacing and a word is a word in every encoding, so
@@ -214,7 +230,7 @@ refuses alone or in an opening or mismatched container ([{] 1e999]),
 where a sentence or a fence mentioning one runs. Two dots are a range or an
 ellipsis rather than a fraction, and a dollar sign is money, so [x, 1..1e999],
 [...1e999], 1..-1e999 and [costs $1e999] refuse where x.1e999 and v1..v2 run,
-the parser's integer sliver behind both included. Hex, binary, octal and
+the digits answering for the edge behind both. Hex, binary, octal and
 underscore-separated literals answer beside decimal through one number scan
 the shape reader and the walk share. A fraction and a binary exponent belong
 to a base literal, so [x, 0x1.8p9999], 0x1p1024, 0b1.1p9999 and 0o7.7p9999
@@ -446,9 +462,10 @@ scrubs the bare comment. Shipped tests carry a named set of those spellings in
 search issues, an api search field and a field file - KeyError:, ValueError:
 and Error: staying in the searched audit, TokenError: and AuthError: travelling
 scrubbed while they refuse as data, escaped and literal spellings, a bare
-comment and the value alone beside ordinary tracebacks - which an earlier
-version of these documents claimed before any shipped test named ValueError: at
-all. The other search commands, an api search endpoint or --input, a GraphQL
+comment and the value alone, with two ordinary tracebacks beside them more narrowly, an
+exit in the search and an exit plus a start as a field file, without the api search seat
+or a check that the fake held their text - which an earlier version of these documents
+claimed before any shipped test named ValueError: at all. The other search commands, an api search endpoint or --input, a GraphQL
 search variable and the rest of the api routes still answer through probes. An endpoint, header or
 positional value reads through decoded %0A, %0D and literal newlines,
 so user?token=expired%0A... refuses where a real &sha= ends the value
@@ -681,35 +698,75 @@ container - and a second document behind a nested comment, [1] (* (*c*) *)
 routes (input from a file and from stdin, a field file, an inline field and a
 JSON body string) and the eight prose ones (a body file and body stdin, a
 title, a gist file and gist stdin, workflow JSON and a workflow field, and
-recover). The rest of this round didn't join it, and those shipped seats are
+recover). The rest of that round didn't join it, and those shipped seats are
 narrower than thirteen routes in a way worth stating rather than smoothing
-over. Shipped cli
-tests carry a target's query
-going whole and a query's + on a clone, a homepage, a gist clone, issue and run
-URLs, -R, an api endpoint, search/issues, a header and a search query's audit,
-and both sides of an atom's punctuation, base64 and scheme prose through a
-field file, an inline field, --input, a header and a search query's audit; a
-shipped unit test sweeps all 543 spacing spellings that aren't NUL behind a
-name, a scheme and a target query, beside field files, headers, targets and
-the scrubber itself. The nested comments, hex floats, emoji hosts, Hangul
-blank and astral spacing stand in unit tests over the shape reader, the walk
-and both wide decoders beside the table, with the key shapes crossed over the
-routes in probes. What rests on probes, then, is everything the table's exact
-cases don't name: astral spacing in wide text and wide credential reading
-beyond containers and shape, since wide prose carrying a plain token: still
-runs; the scrubbers' word splitting and the atom shapes on title, gist,
-workflow and recover routes; a query's + seats beyond the cli and unit seats
-just named; and the route crosses of an HTML leftover or stray closer, a
-trigram host, an emoji sequence such as a ZWJ family or a flag, and the exact
-f64 maximum in hex, whose readers the unit tests price. A reader shouldn't
+over. Shipped cli tests name their seats exactly rather than distributing behaviours over
+routes: only a clone gets both a literal space in its query and a +, a homepage, an issue
+URL and -R get the space alone, a gist clone, a run URL, an api endpoint, search/issues
+and a header carrying a link's query get the + alone, and a search audit gets a spaced
+query; ten shaped atom and base64 cases run as a field file, inline and in a search audit,
+--input gets one, a header gets two plus a strict jwt hs256 that refuses there, and the
+eighteen ordinary and scheme-prose neighbours run as a field file only; a shipped unit test sweeps all 543 spacing spellings that aren't NUL behind a name in a
+field file and the scrubber, behind a scheme in the scrubber, and in a target query in the
+scrubber and the target reader, its header cases standing beside that sweep rather than in
+it. The unit tests beside the table carry different cases in different readers: the walk
+carries the nested blocks, hex floats, emoji hosts and Hangul blank, the shape reader
+nested blocks in both markers, a hex float and astral spacing, and both wide decoders
+astral spacing, one nested block and one hex float, with no emoji host or Hangul blank
+there, while probes crossed the key shapes over the routes. Probes, rather than the table, carry the cli route cross of astral spacing in wide text -
+the wide unit test itself ships in both widths and both endiannesses, marked and unmarked,
+over body and input sources - beside wide credential reading beyond containers and shape,
+since wide prose carrying a plain token: still runs; the scrubbers' word splitting and the
+atom shapes on title, gist, workflow and recover routes; a query's + seats beyond the cli
+and unit seats just named; and the route crosses of an HTML leftover or stray closer, a
+trigram host, an emoji sequence such as a ZWJ family or a flag, and the exact f64 maximum
+in hex, whose readers the unit tests price. That isn't a closing list either, since the
+gist edit, release notes and editor named next and the other search seats named earlier
+rest on probes too. A reader shouldn't
 take the new cli tables wider than the routes and cases they name, so the table
 shouldn't be read as covering every join this help names. A gist edit, release notes, a secret or
 variable value, an alias's or extension's positional text and the editor route
 aren't in that cli route table either, so those joins rest on probes there; a
 gist edit refused at 65 for every case probed, clean containers included, so it
 isn't a route those joins can be read on at all without understanding what gh
-would do with the positional first. Everything after
-`--` arrives exactly apart from five named exceptions in the guide, a
+would do with the positional first. A password colon under an authority marker says what the span is, whatever punctuation the
+password holds, so its ?, #, / and backslash don't stop the join and no bound decides how
+long a marked password may be; bare, with no marker, four plain White_Space words are the
+bound that remains. A :// doesn't end a query that's already open, a nested link stays in
+the outer query, and a query or lone fragment with no = scrubs where really?basic+checks
+stands, because the record asks the call's own readers. A mark at the end of a word kept
+ordinary sentences back, although a real target's tail still goes whole. GraphQL and the
+curl pair ask the shared spacing predicate, defaults and an empty curl password included,
+without the pair taking the command's own next piece.
+
+Mixed-case base64 answers in the runs of its own alphabet, and a version tail,
+distribution extra and family tail answer in the case the text wrote them. A budget across
+an atom's segments means chunking doesn't launder a value, assignments and tags counting
+their two sides together and vouched names adding up to fourteen digits at most. Ordinary
+shapes came back by validating what makes them that thing: server.log.1, libc.so.6,
+-p8080:80, 1000ms, a CVE, C++ packages, distribution versions, timestamped files and
+invoice-12345.pdf all run, where a real header stays stricter than a field.
+
+The prices are exact rather than implied. Six-digit build numbers and a five-digit stem
+glued to a word refuse, a chain of one- and two-digit numbers travels as a version, a
+mixed GHSA- identifier refuses where a shouting one runs, and the runtime and family lists
+stay finite and incomplete. One four-digit filename stem is ordinary wherever the filename
+puts it, where a second chunk or a chunk beside a canonical shape doesn't fit. An invalid
+port is a claimed password, five digits before a ? stay the ambiguity, a bare password
+past four plain words and an escaped named credential stay in a searched audit, curl -u
+user: please check refuses, and cert-manager-controller and curl --ciphers still refuse.
+The guide names those prices at fuller length, and this summary doesn't close the list.
+
+The new tests name their seats too. Unit tables carry the scrubber, target reader, field
+files and headers named in their comments, with the authority ? case at all 543 spacing
+spellings; cli tests carry clone and search records, every endpoint spelling with the
+nested link also in a field file and a header, GraphQL through api graphql, and a field
+file for each atom shape they name beside inline, header and searched seats for the
+decisive spellings. The wide tables don't claim those routes, the other 543-spelling
+positions stay probe evidence, and the combined workspace run stands in the verification
+list because one package can't turn another crate's features on.
+
+Everything after `--` arrives exactly apart from five named exceptions in the guide, a
 shell alias's flags moving after its name among them. Output that a process started by gh writes after gh exits is
 delivered by a separate `gh-paced --drain` process, so gh-paced exits when gh
 does. `--edit-guard` and `--drain` are run by gh and gh-paced themselves.
@@ -866,11 +923,11 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   query[12:30] with no space writes, query ]12:30 and query [a]/12:30 write
   too, and query [12:30]=1 reads now, because the colon resets the hard
   segment. Real keys, endpoints and every = neighbour didn't loosen, and an
-  ordinary colon can't supply a missing query. A digit value in two
-  stringified levels is the exception this help once smoothed over: digits
-  ending at a slash or a backslash are a port, and the escaped quote supplies
-  that backslash, so query [12]:1 reads stringified twice where it writes
-  elsewhere, pre-existing and carrying no mutation cheaply.
+  ordinary colon can't supply a missing query. A digit value stringified twice or more is the exception this help once smoothed over,
+  since three levels read for the same reason two do: digits ending at a slash or a
+  backslash are a port, and the escaped quote supplies that backslash, so query [12]:1,
+  query [x]:1 and query[ 12]:1 read stringified twice or more where they write elsewhere,
+  pre-existing and carrying no mutation cheaply.
   The counts behind that are probes; the shipped test runs the bracketed pair
   at the default budgets. The assignment
   carries its contiguous name, extended across whitespace only inside a
@@ -915,7 +972,7 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   spelling writes as a name nobody can read; a non-breaking space in an
   endpoint value separates parameters as an escaped space did. A nested name
   writes on every route tried, the bracketed and digit colons above and a digit
-  value in two stringified levels aside, and
+  value stringified twice or more aside, and
   the guide names the three
   disagreements that remain. The glued value answers only for the first
   unrelated assignment in the same hard segment: q=slow query a=mutation
@@ -973,8 +1030,9 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   - the unshared question was each container's trim runs. The join audit did
   find real problems beside it. Prose question marks and hashes were quadratic
   in the scrubber, because the tail reader judged the whole segment at every
-  mark, and one pass in truncate_target_tail took 120 KB of a? from 7.37 s to
-  0.096 s, with a shipped shape pinning prose marks beside a target's. The atom
+  mark, and one pass in truncate_target_tail took 120 KB of a? from 7.37 s to 0.096 s in the timed
+  probe, with a shipped shape at half that size, a? and a# 30,000 times each, pinning
+  prose marks beside a target's. The atom
   shapes had also lost glued releases the old list ran, which a finite runtime
   family restores, so ubuntu2204, python312 and kubectl129 run while hunter123
   and python123456 refuse. Clippy had never run on the integrated tree, either,
@@ -995,7 +1053,7 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   0.487 s and prose 0.779 s at 950 KB, credential-dense fields 0.586 s at 900
   KB, and 12:30; 8,000 times classifies in 18 ms, although a long bracketed
   name keeps a large constant at 382 ms for 8,000 brackets. None of those
-  repetitions is hot-host evidence. This round's shapes ran whole in release at load 132 to
+  repetitions is hot-host evidence. 0.14.0's shapes ran whole in release at load 132 to
   140 on 316 threads, three runs each and the fastest named: token= with
   {token: repeated took 0.031 s at 2,000 levels (16 KB), 0.054 at 4,000,
   0.098 at 8,000 and 0.199 at 16,000 (128 KB) as a field file, where value:
@@ -1014,19 +1072,34 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   test missed, since it charged the empty reader a flat multiple and called it
   once per shape, so a reader that was already one forward pass stayed green
   while every key inside its container asked it about the levels under that
-  key. The shipped replay asks every credential assignment on the line both
+  key. A chain of prose nouns isn't a square any more, and neither is a chain of pairs. token is
+  both a noun the strip takes off and the name every scheme caller asks about, so each
+  occurrence used to strip every noun behind it, several times per ask, and the named
+  scrubber had joined that square when it learned the call's span. One strip records where
+  its chain ended for every place it stood, by offset and end, as the anchor strip does;
+  the value behind the nouns shares one scheme answer; and one reading folds a pairs chain
+  from the end and records what the pairs from every pair-start said together. Nothing
+  caps either chain, so a shaped value or pair at the very end still belongs to its
+  scheme, and thousands of pairs cost no stack. In release, 16,000 token nouns took 18.9 s
+  in a field file, 19.7 s in a header and 3.3 s in a search query, and they take 0.06,
+  0.09 and 0.09 s now, at host load about 33–42 on 316 threads; token=token repeated
+  16,000 times took 10.3 s in a field file and takes 0.06 s, at load about 35–36. Neither
+  side is hot-host evidence, and the exits didn't move in any row. The shipped tests
+  replay fourteen noun shapes and sixteen pairs shapes through the call's index and a
+  scrubber-style second index, both inside 32 units per byte, and each sharing mutant went
+  red by orders of magnitude rather than by a margin.
+  The shipped replay asks every credential assignment on the line both
   value questions, excused, material, mismatched, unclosed, quoted-key,
   equals-key, mixed and side-by-side containers included, and asks the anchor
-  reader for every anchor in chains of 16,000, with dot runs, slash runs and
-  unbalanced block chains charged in the walk, the shape reader and the comment
-  reader alike. Separate tests charge the walk's scans and the shape decoding:
+  reader for every anchor in chains of 16,000, with dot and slash runs charged in the walk alone, unbalanced block chains and deep
+  balanced blocks charged in the shape and comment readers, and one unbalanced block chain
+  in the walk, where no deep balanced block stands. Separate tests charge the walk's scans and the shape decoding:
   the sweep asserts sixteen times the length (11.62 units per byte for a closed
   ${x:? body at 80 KB, 13.20 at 950 KB, the long atom 7.80, 8.20 and 8.60 at 10,
   40 and 160 KB), one line's index asserts 64, the container replay 32, the
   anchor chains 16, the walk's runs twelve and the block chains eight in each
   reader that charges them. The line-index shapes measure, on this tree, token fields
-  at 44.73 units per byte (120 KB), tight tokens at 47.19 (56 KB), a late
-  tight = at 37.32 (76 KB), Digest pairs at 13.00 (176 KB), comment cuts at
+  at 44.86 units per byte (120 KB), tight tokens at 47.33 (56 KB), a late tight = at 37.32 (76 KB), Digest pairs at 14.18 (176 KB), comment cuts at
   34.65 and block comment cuts at 34.80 (84 KB), blocks between fields at
   22.49 (180 KB), tight semicolons at 27.10 (288 KB), a comment chain before a
   key at 10.00 (96 KB), many addresses at 7.79 (156 KB) and a long atom line
@@ -1034,17 +1107,18 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   The container replay measures 9.99 to 22.24 against its bound of 32, the
   excused container itself at 21.83 and anchors in front of one at 22.24, and
   the anchor chains measure 2.00 to 4.54 against 16. The
-  line-index counter covers the index, its queries, a bounded prefix and the
-  container and anchor passes the index shares; it doesn't see the rest of the
-  scheme or spaced-name readers, the value questions beside their trailing
-  queries and shared passes, the anchor reader's own cache, wide decoding, the
-  walk's string cache or a whole call, and the empty nesting, walk scans and
-  shape decoding are charged by their own tests rather than by that counter.
+  line-index counter sees the index build, its queries, each credential field's bounded
+  prefix and the shared passes asked through the index, a scheme's prose-noun strips and
+  pairs among them; it doesn't see the scheme name search, the spaced-name and value
+  readers beyond those shared passes, a strip or a pairs reading asked about a slice no
+  index holds, the anchor reader's own cache, wide decoding, the number walk's string
+  cache, any scrubber pass, since each scrubber builds indexes of its own that no test
+  reads, or anything a whole call does around one line's index. The empty nesting, walk
+  scans and shape decoding are charged by their own tests rather than by that counter.
   Four squares hid in that gap one round, a hang the next, and the callers'
   square behind that hang beside a counter that charged a flat multiple. No
   shipped test asserts a clock for the readers. The windows a review named are
-  redesigned rather than named, and so are the three shorter ones a later census
-  found beside them, which is why no sentence here closes the list: the 100 ms
+  redesigned rather than named, and so are the four shorter windows in three places that a later census found beside them, which is why no sentence here closes the list: the 100 ms
   late-signal loop, the header block, the stopped reader's test window and the
   stalled stderr synchronize on events, the reader in the pushback hook seen as
   the lock file's descriptor in /proc/<pid>/fd among them, and the lease child
@@ -1058,24 +1132,31 @@ DEFAULT BUDGETS (per host, per account; four hosts assumed)
   0.6 s with no upper bound to miss and a suspend during the sleep itself isn't
   exercised. Simulated deschedules past every old window still passed, and
   disabling the rescan still reddened the held-reader and stopped-reader tests,
-  the held one on the audit alone. What stays is a list, and the user guide
-  gives it whole: the slow consumer sleeps four seconds on purpose, since
-  reading late is the behaviour and a late gh makes the proof weaker rather than
-  red; the cut-delivery tests write a 429 in three stdout steps a second apart,
-  a real fixed window in the terminal half that nobody redesigned; the identity
-  capture's ten seconds are a production bound no setting moves, and the
-  interrupt test has to land its Ctrl-C inside them, where the refresh capture
-  is given an hour and the unknown-403 wait is the longest the configuration
-  allows at 300 s, because the signal has to land inside it; the stopped reader
-  keeps its three-second hook waits, the held reader holds the lock for at least
-  2.5 s, a watch keeps its deadline and kill grace, a late helper writes lines
-  half a second apart, and production's own polls lengthen a test without
-  changing its answer. The generous walls stand beside those, named because a
-  wall is still a number somebody chose: test polls run to 300 s throughout, the
-  fake's release files expire after ten minutes, the lease, capture and
-  descendant children each live 300 s unless killed first, and the lock waits a
-  test outlasts, the budget and credential bounds behind a frozen bucket and the
-  refresh capture are an hour.
+  the held one on the audit alone. What stays is a census in the user guide's classes section, and this help summarises it
+  rather than carrying it, because help length is real and a second full enumeration here
+  would only drift from the guide's: trust the guide for the numbers and items this
+  summary drops, a watch's deadline and kill grace and production's own polls among them,
+  the enumeration of the 300 s test polls, the /proc/<pid>/wchan dependency, a bucket
+  frozen a week ahead, and the zombie and drainer waits. In short, the slow consumer
+  sleeps four seconds on purpose, since reading late is the behaviour and a late gh makes
+  the proof weaker rather than red; the cut-delivery tests write a 429 in three stdout
+  steps a second apart, a real fixed window in the terminal half that nobody redesigned;
+  and the identity capture's ten seconds are a production bound no setting moves, a wall
+  in front of nearly every paced test rather than one interrupt, since every paced cli
+  call needs the fake's identity read inside them, although the interrupt test also has to
+  land its Ctrl-C there, where its refresh capture is given an hour and the first paced
+  call in most sandboxes still needs the refresh fake inside the default twenty seconds.
+  The unknown-403 wait is the longest the configuration allows at 300 s, the stopped
+  reader keeps its three-second hook waits, the held reader holds the lock for at least
+  2.5 s, and a late helper writes lines half a second apart. Generous walls stand beside
+  those: test polls run to 300 s, most of the fake's release files expire after ten
+  minutes while FAKE_GH_LATE_GO polls without a bound, lease, capture and descendant
+  children live 300 s unless killed first, and chosen lock, budget, credential and refresh
+  bounds are an hour, with defaults behind them of thirty seconds for the account lock and
+  a credential wait and 900 seconds for an ordinary wait, the one-second credential bounds
+  in the lock tests safe by outcome. The guide's census closes as a statement about the
+  shapes it found rather than a promise that no other window stands in the suite, and no
+  sentence in this summary closes it either.
   Read once is one classification: an ordinary call that reaches its snapshot
   classifies twice, a local call, a refused alias or one refused before its
   snapshot once, and a git-credential argument four times where it reaches a
@@ -1420,13 +1501,34 @@ fn loud_error(text: &str) {
 /// carries a version. `command` is null when the line never named one of gh-paced's own
 /// commands, which covers a paced line refused before gh starts: no gh output exists yet, so
 /// the document can't mix with it.
-fn error_document(command: Option<&str>, error: &str, exit_code: i32) -> serde_json::Value {
-    serde_json::json!({
-        "schema": "gh-paced-error/v1",
-        "command": command,
-        "error": error,
-        "exit_code": exit_code,
-    })
+/// A typed struct rather than a `json!` map, because a
+/// `serde_json::Map` keeps insertion order only where another
+/// crate in the workspace turned `preserve_order` on, and a caller
+/// diffing documents shouldn't see the build in them.
+#[derive(serde::Serialize)]
+struct ErrorDocument {
+    schema: &'static str,
+    command: Option<String>,
+    error: String,
+    exit_code: i32,
+}
+
+/// One account's place in a status answer: its report, or the
+/// error document that takes a failed account's place.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum StatusOutput {
+    Report(Box<status::Report>),
+    Error(ErrorDocument),
+}
+
+fn error_document(command: Option<&str>, error: &str, exit_code: i32) -> ErrorDocument {
+    ErrorDocument {
+        schema: "gh-paced-error/v1",
+        command: command.map(str::to_string),
+        error: error.to_string(),
+        exit_code,
+    }
 }
 
 fn fail(json: bool, command: Option<&str>, exit_code: i32, error: &str) -> i32 {
@@ -2331,7 +2433,7 @@ fn run_status(args: &[String], json: bool) -> i32 {
     let mut rc = 0;
     for a in &accounts {
         match status::report(&Paths::new(dir.clone(), a), &cfg, now) {
-            Ok(r) => reports.push(r),
+            Ok(r) => reports.push(StatusOutput::Report(Box::new(r))),
             Err(e) => {
                 let e = format!("status for {a}: {e}");
                 loud_error(&e);
@@ -2341,26 +2443,35 @@ fn run_status(args: &[String], json: bool) -> i32 {
                 // else is stuck. The document takes the failed account's place, in account
                 // order, and the accounts that could be read keep their established shape.
                 if json {
-                    reports.push(error_document(Some("status"), &e, EXIT_CONFIG));
+                    reports.push(StatusOutput::Error(error_document(
+                        Some("status"),
+                        &e,
+                        EXIT_CONFIG,
+                    )));
                 }
             }
         }
     }
     if json {
-        let v = if all {
-            serde_json::Value::Array(reports)
+        if all {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports).unwrap_or_default()
+            );
         } else {
-            reports
+            let v = reports
                 .into_iter()
                 .next()
-                .expect("one account makes a report or an error document")
-        };
-        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                .expect("one account makes a report or an error document");
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        }
     } else if reports.is_empty() && all && rc == 0 {
         println!("gh-paced: no account state in {}", dir.display());
     } else {
         for r in &reports {
-            print!("{}", status::render(r));
+            if let StatusOutput::Report(r) = r {
+                print!("{}", status::render(r));
+            }
         }
     }
     rc
@@ -2480,16 +2591,29 @@ fn run_classify(args: &[String], json: bool) -> i32 {
         .as_deref()
         .map(crate::identity::strip_credentials);
     if json {
-        let v = serde_json::json!({
-            "class": c.class.name(),
-            "cost": c.cost,
-            "command": c.command,
-            "reason": c.reason,
-            "warnings": c.warnings,
-            "refusal": c.refusal,
-            "alias": alias_note,
-            "admin_allow": c.admin_allow,
-        });
+        // Typed for the same reason the error document is: field
+        // order shouldn't depend on a workspace feature.
+        #[derive(serde::Serialize)]
+        struct Classification<'a> {
+            class: &'a str,
+            cost: u32,
+            command: &'a str,
+            reason: &'a str,
+            warnings: &'a [String],
+            refusal: &'a Option<String>,
+            alias: &'a Option<String>,
+            admin_allow: &'a Option<crate::admin_allow::AdminAllow>,
+        }
+        let v = Classification {
+            class: c.class.name(),
+            cost: c.cost,
+            command: &c.command,
+            reason: &c.reason,
+            warnings: &c.warnings,
+            refusal: &c.refusal,
+            alias: &alias_note,
+            admin_allow: &c.admin_allow,
+        };
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
         println!("class:   {}", c.class.name());

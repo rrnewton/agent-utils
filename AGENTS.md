@@ -160,8 +160,14 @@ cuts don't recognise `;sha->`, `;sha:=`, `;café=` or `;@scope=` beside those, a
 fragment assignment refuses where query and matrix spellings run,
 `https://[2001:db8::1]/x` refuses on its own shaped atoms beside a token,
 `//café.com/x?sha=abc123456` beside a reference refuses, and `f(*args)` with a
-shaped field behind it refuses where the bare spelling runs; the guide names the
-whole stay list, and this file carries the ones an agent reading only it needs.
+shaped field behind it refuses where the bare spelling runs; six-digit build numbers and a mixed `GHSA-…` identifier refuse, unlisted runtime and
+family names refuse too, and `cert-manager-controller` beside `curl --ciphers` still does.
+A marked password answers whole however long it runs, an open query isn't ended by a
+nested link, chunking doesn't launder a value across an atom's segments, and
+`server.log.1`, `-p8080:80`, `1000ms` and `invoice-12345.pdf` run for the shapes they
+validate, where a real header stays stricter than a field. The decimal edge is `f64::MAX`
+itself in either build, and status prints one order in both. The guide names that stay
+list at fuller length, and this file carries the ones an agent reading only it needs.
 Don't put a secret in any of those places and expect the pacer to have stopped
 it.
 
@@ -216,8 +222,9 @@ spellings aren't folded, a space before `]` doesn't hide a nested mutation,
 `query` on the endpoint writes beside it. A bracketed log time reads the same way,
 so `query [12:30] is:issue` and `query [::1] is:issue` run paginated at the
 default budgets, while `query[12:30]` with no space is a bracketed name and
-still writes; `query [12]:1` in two stringified levels reads as a backslash port
-beside that, pre-existing and carrying no mutation cheaply. The child environment takes directories
+still writes; `query [12]:1`, `query [x]:1` and `query[ 12]:1` stringified twice or more read as a
+backslash port beside that, since three levels read for the same reason two do,
+pre-existing and carrying no mutation cheaply. The child environment takes directories
 of scripts, binaries, runtimes, compilers, packages, vendors, code, tools, trust
 anchors, apps, programs, software, services, installs, venvs, classes, jars,
 functions, macros, keys, secrets and credentials in either number beside that,

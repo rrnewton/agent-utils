@@ -11,18 +11,105 @@ use crate::config::Config;
 use crate::pushback::has_no_end;
 use crate::state::{self, Paths, State};
 use crate::timefmt::human;
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Audit records shown by `status`.
 pub const RECENT: usize = 5;
 
+// The report is typed structs rather than `json!` maps, because a
+// `serde_json::Map` keeps insertion order only where another crate
+// in the workspace turned `preserve_order` on. Status printed its
+// classes alphabetically alone and in paced order in the build
+// production ships, and every JSON key moved with them. Field
+// order here is the output order in either build.
+
+/// One class's budget as status shows it.
+#[derive(Serialize)]
+pub struct ClassReport {
+    level: f64,
+    burst: f64,
+    per_minute: f64,
+    hour_used: u64,
+    per_hour: u32,
+    halved: bool,
+    blocked_until: Option<String>,
+    next_slot_secs: f64,
+}
+
+/// The paced classes, in paced order.
+#[derive(Serialize)]
+pub struct Classes {
+    read: ClassReport,
+    search: ClassReport,
+    write: ClassReport,
+    git_credential: ClassReport,
+}
+
+impl Classes {
+    fn rows(&self) -> [(&'static str, &ClassReport); 4] {
+        [
+            ("read", &self.read),
+            ("search", &self.search),
+            ("write", &self.write),
+            ("git_credential", &self.git_credential),
+        ]
+    }
+}
+
+/// One running invocation.
+#[derive(Serialize)]
+pub struct HolderReport {
+    pid: u32,
+    class: &'static str,
+    since_secs: f64,
+    alive: bool,
+}
+
+/// The active cooldown.
+#[derive(Serialize)]
+pub struct CooldownReport {
+    remaining_secs: Option<f64>,
+    until: String,
+    reason: String,
+    command: String,
+}
+
+/// One GitHub resource.
+#[derive(Serialize)]
+pub struct ResourceReport {
+    remaining: u64,
+    limit: u64,
+    reset: String,
+}
+
+/// The stored GitHub snapshot.
+#[derive(Serialize)]
+pub struct SnapshotReport {
+    age_secs: f64,
+    resources: BTreeMap<String, ResourceReport>,
+}
+
+/// One account's status.
+#[derive(Serialize)]
+pub struct Report {
+    account: String,
+    state_file: String,
+    classes: Classes,
+    in_flight: Vec<HolderReport>,
+    cooldown: Option<CooldownReport>,
+    rate_limit: Option<SnapshotReport>,
+    calls_since_refresh: u32,
+    recent: Vec<Value>,
+}
+
 /// Build the status report for one account at `now`.
-pub fn report(paths: &Paths, cfg: &Config, now: f64) -> Result<Value, String> {
+pub fn report(paths: &Paths, cfg: &Config, now: f64) -> Result<Report, String> {
     let st: State = state::load_readonly(paths)?;
     let pressure_of = |class: Class| st.rate_limit.as_ref().and_then(|s| s.pressure(class, now));
-    let mut classes = serde_json::Map::new();
-    for class in Class::PACED {
+    let class_report = |class: Class| {
         let base = cfg.limits(class);
         let halve = matches!(class, Class::Read | Class::Search | Class::Write)
             && pressure_of(class).is_some_and(|p| p.fraction <= cfg.halve_below_fraction);
@@ -33,196 +120,185 @@ pub fn report(paths: &Paths, cfg: &Config, now: f64) -> Result<Value, String> {
             .cloned()
             .unwrap_or_else(|| Bucket::full(base, now));
         b.refresh(limits, now);
-        classes.insert(
-            class.name().to_string(),
-            json!({
-                "level": (b.level * 100.0).round() / 100.0,
-                "burst": limits.burst,
-                "per_minute": limits.per_minute,
-                "hour_used": b.hour_used(),
-                "per_hour": limits.per_hour,
-                "halved": halve,
-                "blocked_until": b.blocked_until.filter(|t| *t > now).map(|t| human(t, now, cfg.display_tz)),
-                "next_slot_secs": (b.bucket_wait(limits, 1).max(b.hour_wait(limits, 1, now)) * 10.0).ceil() / 10.0,
-            }),
-        );
-    }
-    let in_flight: Vec<Value> = st
+        ClassReport {
+            level: (b.level * 100.0).round() / 100.0,
+            burst: limits.burst,
+            per_minute: limits.per_minute,
+            hour_used: b.hour_used(),
+            per_hour: limits.per_hour,
+            halved: halve,
+            blocked_until: b
+                .blocked_until
+                .filter(|t| *t > now)
+                .map(|t| human(t, now, cfg.display_tz)),
+            next_slot_secs: (b.bucket_wait(limits, 1).max(b.hour_wait(limits, 1, now)) * 10.0)
+                .ceil()
+                / 10.0,
+        }
+    };
+    let in_flight = st
         .in_flight
         .iter()
-        .map(|h| {
-            json!({
-                "pid": h.pid,
-                "class": h.class.name(),
-                "since_secs": (now - h.since).max(0.0).round(),
-                "alive": state::holder_alive_in(paths, h),
-            })
+        .map(|h| HolderReport {
+            pid: h.pid,
+            class: h.class.name(),
+            since_secs: (now - h.since).max(0.0).round(),
+            alive: state::holder_alive_in(paths, h),
         })
         .collect();
     let cooldown = st.cooldown.as_ref().filter(|c| c.until > now).map(|c| {
         let no_end = has_no_end(c.until);
-        json!({
-            "remaining_secs": if no_end { Value::Null } else { json!((c.until - now).ceil()) },
-            "until": if no_end {
+        CooldownReport {
+            remaining_secs: (!no_end).then(|| (c.until - now).ceil()),
+            until: if no_end {
                 "no end time".to_string()
             } else {
                 human(c.until, now, cfg.display_tz)
             },
-            "reason": c.reason,
-            "command": c.command,
-        })
+            reason: c.reason.clone(),
+            command: c.command.clone(),
+        }
     });
-    let snapshot = st.rate_limit.as_ref().map(|s| {
-        let resources: serde_json::Map<String, Value> = s
+    let snapshot = st.rate_limit.as_ref().map(|s| SnapshotReport {
+        age_secs: (now - s.fetched_at).max(0.0).round(),
+        resources: s
             .resources
             .iter()
             .filter(|(k, _)| matches!(k.as_str(), "core" | "graphql" | "search"))
             .map(|(k, r)| {
                 (
                     k.clone(),
-                    json!({"remaining": r.remaining, "limit": r.limit,
-                           "reset": human(r.reset, now, cfg.display_tz)}),
+                    ResourceReport {
+                        remaining: r.remaining,
+                        limit: r.limit,
+                        reset: human(r.reset, now, cfg.display_tz),
+                    },
                 )
             })
-            .collect();
-        json!({
-            "age_secs": (now - s.fetched_at).max(0.0).round(),
-            "resources": resources,
-        })
+            .collect(),
     });
-    Ok(json!({
-        "account": paths.account,
-        "state_file": paths.state().display().to_string(),
-        "classes": classes,
-        "in_flight": in_flight,
-        "cooldown": cooldown,
-        "rate_limit": snapshot,
-        "calls_since_refresh": st.calls_since_refresh,
-        "recent": audit::tail(&paths.audit(), RECENT),
-    }))
+    Ok(Report {
+        account: paths.account.clone(),
+        state_file: paths.state().display().to_string(),
+        classes: Classes {
+            read: class_report(Class::Read),
+            search: class_report(Class::Search),
+            write: class_report(Class::Write),
+            git_credential: class_report(Class::GitCredential),
+        },
+        in_flight,
+        cooldown,
+        rate_limit: snapshot,
+        calls_since_refresh: st.calls_since_refresh,
+        recent: audit::tail(&paths.audit(), RECENT),
+    })
 }
 
 /// Render a report as text.
-pub fn render(v: &Value) -> String {
-    let mut out = String::new();
+pub fn render(v: &Report) -> String {
+    // Numbers print the way JSON spells them, `1.0` included,
+    // because the text and `--json` show the same report.
+    let n = |x: f64| Value::from(x).to_string();
     let s = |v: &Value| {
         v.as_str()
             .map(str::to_string)
             .unwrap_or_else(|| v.to_string())
     };
-    out.push_str(&format!(
-        "gh-paced status for account {}\n",
-        s(&v["account"])
-    ));
-    out.push_str(&format!("  state file: {}\n", s(&v["state_file"])));
-    if let Some(cd) = v["cooldown"]
-        .as_object()
-        .filter(|cd| cd["remaining_secs"].is_null())
-    {
+    let mut out = String::new();
+    out.push_str(&format!("gh-paced status for account {}\n", v.account));
+    out.push_str(&format!("  state file: {}\n", v.state_file));
+    if let Some(cd) = v.cooldown.as_ref().filter(|cd| cd.remaining_secs.is_none()) {
         out.push_str(&format!(
             "  COOLDOWN: no end time, after {} on `{}`; every paced call is refused until a \
              person removes the `.cooldown` file beside the state file and the state file's \
              `cooldown` entry\n",
-            s(&cd["reason"]),
-            s(&cd["command"])
+            cd.reason, cd.command
         ));
-    } else if let Some(cd) = v["cooldown"].as_object() {
+    } else if let Some(cd) = &v.cooldown {
         out.push_str(&format!(
             "  COOLDOWN: {} s left (until {}) after {} on `{}`\n",
-            cd["remaining_secs"],
-            s(&cd["until"]),
-            s(&cd["reason"]),
-            s(&cd["command"])
+            n(cd.remaining_secs.unwrap_or(0.0)),
+            cd.until,
+            cd.reason,
+            cd.command
         ));
     } else {
         out.push_str("  cooldown: none\n");
     }
-    // `serde_json::Value`'s Display ignores width and alignment, so render each number to a
-    // String first; otherwise the columns do not line up.
     out.push_str("  class           tokens/burst   rate        last hour  next slot\n");
-    if let Some(classes) = v["classes"].as_object() {
-        for (name, c) in classes {
+    for (name, c) in v.classes.rows() {
+        out.push_str(&format!(
+            "  {:<15} {:>6}/{:<6}  {:>6}/min  {:>4}/{:<4}  {}{}\n",
+            name,
+            n(c.level),
+            n(c.burst),
+            n(c.per_minute),
+            c.hour_used,
+            c.per_hour,
+            if c.next_slot_secs.is_finite() && c.next_slot_secs > 0.0 {
+                format!("in {} s", n(c.next_slot_secs))
+            } else {
+                "now".to_string()
+            },
+            if c.halved {
+                "  (halved)".to_string()
+            } else if let Some(t) = &c.blocked_until {
+                format!("  (blocked after state recovery until {t})")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if v.in_flight.is_empty() {
+        out.push_str("  in flight: none\n");
+    } else {
+        for h in &v.in_flight {
             out.push_str(&format!(
-                "  {:<15} {:>6}/{:<6}  {:>6}/min  {:>4}/{:<4}  {}{}\n",
-                name,
-                c["level"].to_string(),
-                c["burst"].to_string(),
-                c["per_minute"].to_string(),
-                c["hour_used"].to_string(),
-                c["per_hour"].to_string(),
-                if c["next_slot_secs"].as_f64().unwrap_or(0.0) > 0.0 {
-                    format!("in {} s", c["next_slot_secs"])
+                "  in flight: pid {} {} for {} s{}\n",
+                h.pid,
+                h.class,
+                n(h.since_secs),
+                if h.alive {
+                    ""
                 } else {
-                    "now".to_string()
-                },
-                if c["halved"].as_bool().unwrap_or(false) {
-                    "  (halved)".to_string()
-                } else if let Some(t) = c["blocked_until"].as_str() {
-                    format!("  (blocked after state recovery until {t})")
-                } else {
-                    String::new()
+                    " (exited; reaped on next call)"
                 }
             ));
         }
     }
-    match v["in_flight"].as_array() {
-        Some(a) if !a.is_empty() => {
-            for h in a {
-                out.push_str(&format!(
-                    "  in flight: pid {} {} for {} s{}\n",
-                    h["pid"],
-                    s(&h["class"]),
-                    h["since_secs"],
-                    if h["alive"].as_bool().unwrap_or(false) {
-                        ""
-                    } else {
-                        " (exited; reaped on next call)"
-                    }
-                ));
-            }
-        }
-        _ => out.push_str("  in flight: none\n"),
-    }
-    if let Some(rl) = v["rate_limit"].as_object() {
-        out.push_str(&format!("  GitHub snapshot: {} s old\n", rl["age_secs"]));
-        if let Some(res) = rl["resources"].as_object() {
-            for (k, r) in res {
-                out.push_str(&format!(
-                    "    {:<8} {}/{} left, resets {}\n",
-                    k,
-                    r["remaining"],
-                    r["limit"],
-                    s(&r["reset"])
-                ));
-            }
+    if let Some(rl) = &v.rate_limit {
+        out.push_str(&format!("  GitHub snapshot: {} s old\n", n(rl.age_secs)));
+        for (k, r) in &rl.resources {
+            out.push_str(&format!(
+                "    {:<8} {}/{} left, resets {}\n",
+                k, r.remaining, r.limit, r.reset
+            ));
         }
     } else {
         out.push_str("  GitHub snapshot: none yet (fetched before the next API call)\n");
     }
     out.push_str(&format!(
         "  calls since snapshot: {}\n",
-        v["calls_since_refresh"]
+        v.calls_since_refresh
     ));
-    if let Some(recent) = v["recent"].as_array() {
-        if !recent.is_empty() {
-            out.push_str("  recent audit records:\n");
-            for r in recent {
-                let mut line = format!(
-                    "    {} {:<8} {:<10} {}",
-                    s(&r["et"]),
-                    s(&r["event"]),
-                    s(&r["class"]),
-                    s(&r["command"])
-                );
-                if let Some(rc) = r.get("rc") {
-                    line.push_str(&format!(" rc={rc}"));
-                }
-                if let Some(d) = r.get("detail").and_then(Value::as_str) {
-                    line.push_str(&format!(" ({d})"));
-                }
-                out.push_str(&line);
-                out.push('\n');
+    if !v.recent.is_empty() {
+        out.push_str("  recent audit records:\n");
+        for r in &v.recent {
+            let mut line = format!(
+                "    {} {:<8} {:<10} {}",
+                s(&r["et"]),
+                s(&r["event"]),
+                s(&r["class"]),
+                s(&r["command"])
+            );
+            if let Some(rc) = r.get("rc") {
+                line.push_str(&format!(" rc={rc}"));
             }
+            if let Some(d) = r.get("detail").and_then(Value::as_str) {
+                line.push_str(&format!(" ({d})"));
+            }
+            out.push_str(&line);
+            out.push('\n');
         }
     }
     out

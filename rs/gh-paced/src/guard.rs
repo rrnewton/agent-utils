@@ -5884,41 +5884,64 @@ mod tests {
         }
     }
 
-    /// The parser's sliver doesn't depend on the route into the
-    /// number. Rust's `f64` parse accepts integers and exponents
-    /// serde rejects, so the same value refused inside an object
-    /// and ran alone or behind a tail; a token near the edge meets
-    /// serde itself now, respelled strict where its spelling wasn't.
+    /// The edge doesn't depend on the route into the number, the
+    /// spelling it arrived in, or the build. Plain serde folds a
+    /// truncated significand into an `f64`, so it rejected the
+    /// integer just under `f64::MAX` and the maximum written out
+    /// while running the same values with an exponent, and the
+    /// workspace's arbitrary-precision build rejected neither and
+    /// handed the reader a map where a float belonged, which
+    /// refused an ordinary `{"x":1.5}` as stringified JSON nobody
+    /// could inspect to the bottom. The digits decide now, so the
+    /// maximum runs and anything past it refuses, alone, in a
+    /// document, behind a tail and inside a stringified level
+    /// alike. A shipped test can't turn another crate's features
+    /// on from inside this package, so the combined workspace run
+    /// stays the check that proves the other build gives these
+    /// same answers.
     #[test]
     fn the_integer_sliver_answers_the_same_everywhere() {
         let cfg = Config::default();
         let sliver = format!("17976931348623157{}", "0".repeat(292));
         let below = format!("17976931348623156{}", "0".repeat(292));
+        let over = format!("17976931348623158{}", "0".repeat(292));
         let max = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+        // One past the maximum, and the maximum with a sticky
+        // digit behind its last place.
+        let past = format!("{}9", &max[..max.len() - 1]);
         for text in [
-            sliver.clone(),
-            format!("-{sliver}"),
-            format!("+{sliver}"),
-            format!("# a comment\n{sliver}"),
-            format!("{sliver} // a note"),
-            format!("{{\"a\":{sliver}}}"),
-            format!("[{sliver}]"),
-            format!("[x,{sliver}]"),
-            format!("[{sliver}] tail"),
-            format!("[{sliver}] # a note"),
-            format!("[x,+{sliver}]"),
-            format!("[x,000{sliver}]"),
-            format!("[x,{sliver}.0]"),
-            format!("[x,{sliver}.]"),
-            format!("[{{] {sliver}]"),
-            max.to_string(),
-            format!("[x,{max}]"),
-            format!("{max}.0"),
+            over.clone(),
+            format!("-{over}"),
+            format!("+{over}"),
+            format!("# a comment\n{over}"),
+            format!("{over} // a note"),
+            format!("{{\"a\":{over}}}"),
+            format!("[{over}]"),
+            format!("[x,{over}]"),
+            format!("[{over}] tail"),
+            format!("[{over}] # a note"),
+            format!("[x,+{over}]"),
+            format!("[x,000{over}]"),
+            format!("[x,{over}.0]"),
+            format!("[x,{over}.]"),
+            format!("[{{] {over}]"),
+            format!("[x,1..{over}]"),
+            past.clone(),
+            format!("{{\"a\":{past}}}"),
+            format!("[x,{past}]"),
+            format!("{max}.1"),
+            format!("[x,{max}.0001]"),
             "1.7976931348623158e308".into(),
             "-1.7976931348623158e308".into(),
             "[x,1.7976931348623158e308]".into(),
             "[1.7976931348623158e308] tail".into(),
-            serde_json::json!({ "body": format!("[x,{sliver}]") }).to_string(),
+            "{\"a\":1.7976931348623158e308}".into(),
+            "[x,.17976931348623158e309]".into(),
+            "[x,1_7976931348623158e308]".into(),
+            "[x,17976931348623158e292]".into(),
+            format!("[x,1e{}]", "9".repeat(80)),
+            serde_json::json!({ "body": format!("[x,{over}]") }).to_string(),
+            serde_json::json!({ "body": format!("{{\"a\":{over}}}") }).to_string(),
         ] {
             for json in [true, false] {
                 let sources = vec![src("-b", inline(&text), json)];
@@ -5930,23 +5953,52 @@ mod tests {
         }
         for text in [
             below.clone(),
+            sliver.clone(),
+            format!("-{sliver}"),
+            format!("+{sliver}"),
+            max.to_string(),
+            format!("{max}.0"),
+            format!("[x,{max}.]"),
             format!("{{\"a\":{below}}}"),
+            format!("{{\"a\":{sliver}}}"),
+            format!("{{\"a\":{max}}}"),
             format!("[x,{below}]"),
-            format!("[{below}] tail"),
-            format!("[{below}] # a note"),
+            format!("[x,{sliver}]"),
+            format!("[{sliver}] tail"),
+            format!("[{sliver}] # a note"),
+            format!("[x,000{sliver}]"),
+            format!("[{{] {sliver}]"),
+            format!("[x,1..{sliver}]"),
             "1.7976931348623157e308".into(),
             "[x,1.7976931348623157e308]".into(),
             "[1.7976931348623157e308] tail".into(),
+            "{\"a\":1.7976931348623157e308}".into(),
             "17976931348623157e292".into(),
             "[x,17976931348623157e292]".into(),
+            "[x,.17976931348623157e309]".into(),
             "1e308".into(),
+            "[1e308] is big".into(),
             format!("[{}] is big", "9".repeat(308)),
+            format!("[x,1e-{}]", "9".repeat(80)),
+            format!("[x,0e{}]", "9".repeat(80)),
+            // Ordinary numbers in a classified body, which an
+            // arbitrary-precision build used to hand over as maps
+            // and this guard then read as stringified JSON without
+            // a bottom.
+            "{\"x\":1.5}".into(),
+            "[1.5,2.5,-0.0,1e308]".into(),
+            "{\"x\":123456789012345678901234567890}".into(),
+            "{\"x\":1.5,\"x\":2.5}".into(),
+            serde_json::json!({ "data": "{\"x\":1.5}" }).to_string(),
+            serde_json::json!({ "body": format!("[x,{sliver}]") }).to_string(),
         ] {
-            let sources = vec![src("-b", inline(&text), false)];
-            assert!(
-                matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
-                "{text:.80}"
-            );
+            for json in [true, false] {
+                let sources = vec![src("-b", inline(&text), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                    "{text:.80} json={json}"
+                );
+            }
         }
     }
 

@@ -1625,12 +1625,24 @@ fn in_variable(spans: &[(usize, usize)], at: usize) -> bool {
 /// value, since `<hunter>` is the named price and `<FAKE-…>` isn't
 /// a placeholder anyone meant to fill in later.
 fn nonmaterial_value(s: &str) -> bool {
+    nonmaterial_value_shared(s, None, None)
+}
+
+/// [`nonmaterial_value`] with the text's shared readings, so a
+/// scheme standing in front of a chain of prose nouns doesn't strip
+/// that chain once per assignment or anchor asking about it.
+fn nonmaterial_value_shared(
+    s: &str,
+    index: Option<&LineIndex<'_>>,
+    shared: Option<SharedValues<'_>>,
+) -> bool {
     let s = trim_spacing(s).trim_end_matches(['.', ',', ';']);
     if s.is_empty() {
         return true;
     }
     if let Some((inner, len, _)) = quoted_run(s) {
-        return len >= s.len() && (trim_spacing(inner).is_empty() || nonmaterial_value(inner));
+        return len >= s.len()
+            && (trim_spacing(inner).is_empty() || nonmaterial_value_shared(inner, index, shared));
     }
     nonmaterial_word(s)
         // A scheme's name alone holds no value, quoted as
@@ -1642,7 +1654,8 @@ fn nonmaterial_value(s: &str) -> bool {
             && s.ends_with('>')
             && !s[1..s.len() - 1].contains('<')
             && !strong_shaped_word(&s[1..s.len() - 1]))
-        || scheme_opening(s).is_some_and(|after| !scheme_value_credential(after))
+        || scheme_opening(s)
+            .is_some_and(|after| !scheme_value_shared(after, false, index, shared))
 }
 
 /// One quoted run at the start of `s`, as its contents, the byte
@@ -1712,13 +1725,15 @@ fn container_len(s: &str, work: &mut usize) -> Option<usize> {
 
 /// What the suffixes of one text share while its readers ask about
 /// each of their values: how every container a pass met read, and
-/// where every chain of YAML anchors or tags ended. One pass over
-/// a container settles the containers inside it, and one strip
-/// settles every anchor in its chain, but the callers used to throw
-/// both answers away. Each credential key inside an excused
-/// container therefore rescanned the levels under it, and each
-/// anchor on a line stripped the anchors behind it again, which
-/// turned two linear readers into the line's square.
+/// where every chain of YAML anchors or tags and every chain of a
+/// scheme's prose nouns ended. One pass over a container settles
+/// the containers inside it, and one strip settles every anchor or
+/// noun in its chain, but the callers used to throw those answers
+/// away. Each credential key inside an excused container therefore
+/// rescanned the levels under it, each anchor on a line stripped
+/// the anchors behind it again, and each `token` in a line of that
+/// word stripped every prose noun behind it, which turned linear
+/// readers into the line's square.
 ///
 /// Answers are keyed by where the slice starts and where it ends,
 /// because the end is part of the question. A container cut by the
@@ -1732,6 +1747,11 @@ fn container_len(s: &str, work: &mut usize) -> Option<usize> {
 struct ValueCache {
     containers: std::cell::RefCell<std::collections::HashMap<(usize, usize), ContainerReading>>,
     yaml_strips: std::cell::RefCell<std::collections::HashMap<(usize, usize), usize>>,
+    /// Where a scheme's prose-noun strip ended, by the slice it was
+    /// asked about. `token` is both a prose noun and the name every
+    /// scheme caller asks about, so a line of that word needs the
+    /// same sharing an anchor chain does.
+    scheme_strips: std::cell::RefCell<std::collections::HashMap<(usize, usize), usize>>,
     /// Whether a slice holds spacing anywhere, since a scheme
     /// behind a chain of anchors asks that about the same long
     /// container once per anchor.
@@ -1744,6 +1764,10 @@ struct ValueCache {
     /// or to the anchor reader's line, so the trailing questions
     /// behind an answer don't change under it.
     schemes: std::cell::RefCell<std::collections::HashMap<(usize, usize, bool), bool>>,
+    /// What the pairs from one pair-start said together, since a
+    /// pair's value can read as a scheme whose pairs are
+    /// everything behind it.
+    scheme_pairs: std::cell::RefCell<std::collections::HashMap<(usize, usize), SchemePairs>>,
 }
 
 /// Whether spacing stands anywhere in `s`, shared by the readers
@@ -4031,10 +4055,14 @@ pub(crate) fn credential_key(key: &str) -> bool {
         .any(|algo| {
             part.match_indices(algo).any(|(at, _)| {
                 let (before, after) = (&part[..at], &part[at + algo.len()..]);
-                before.is_empty()
-                    || after.is_empty()
-                    || matches!(before, "id" | "my" | "the" | "x" | "ssh" | "private")
-                    || glue(after)
+                // A digit behind `p12` makes a longer number, not
+                // the algorithm: `-p127.0.0.1:8080:80` is a port
+                // flag with an address in it.
+                !(*algo == "p12" && after.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+                    && (before.is_empty()
+                        || after.is_empty()
+                        || matches!(before, "id" | "my" | "the" | "x" | "ssh" | "private")
+                        || glue(after))
             })
         }) {
             return true;
@@ -4870,7 +4898,7 @@ fn value_material_shared(
         return true;
     }
     if let Some((inner, len, _)) = quoted_run(s) {
-        if nonmaterial_value(inner) {
+        if nonmaterial_value_shared(inner, index, shared) {
             return strict_trailing_with(&s[len..], mode, index);
         }
         return true;
@@ -5069,26 +5097,47 @@ impl Json {
     }
 
     /// [`Json::parse`], counting the bytes the number scan
-    /// examines. Serde goes first and the scan runs only on a
-    /// document serde read whole, because the other order walked
-    /// the remainder behind every assignment on a long line
-    /// before serde rejected `{x` in a few bytes, and that square
-    /// was the whole cost of a pasted minified config. Bytes serde
-    /// won't read answer `None` either way, so nothing is lost by
-    /// asking it first.
+    /// examines, plus the copy it blanks numbers in where one is
+    /// needed. Serde goes first and the scan runs only on a
+    /// document serde read whole or stopped on for a number's
+    /// range, because the other order walked the remainder behind
+    /// every assignment on a long line before serde rejected `{x`
+    /// in a few bytes, and that square was the whole cost of a
+    /// pasted minified config. Bytes serde won't read for any
+    /// other reason answer `None` either way, so nothing is lost
+    /// by asking it first.
     fn parse_work(bytes: &[u8], work: &mut usize) -> Option<Json> {
-        let value = serde_json::from_slice(bytes).ok()?;
-        // The bytes still answer for numbers outside the finite
-        // range, because which visitor a number reaches depends on
-        // features another crate in the workspace may have turned
-        // on: alone, serde reads `1e999` as infinity through
-        // `visit_f64`, while `arbitrary_precision` never sends it
-        // there at all. A body shouldn't parse in one build and
-        // refuse in another.
-        if json_number_out_of_range_work(bytes, work) {
-            return None;
+        // The digits answer for numbers, never serde's range,
+        // because that range depends on features another crate in
+        // the workspace may have turned on. Plain serde folds a
+        // truncated significand into an `f64` and multiplies by a
+        // power of ten, so it rejects `f64::MAX` written out and
+        // the integer just under it; `float_roundtrip` rounds
+        // correctly and rejects only what rounds to infinity; and
+        // `arbitrary_precision` rejects nothing and hands the
+        // visitor a map instead of a number. A body shouldn't
+        // parse in one build and refuse in another, so a document
+        // serde read still meets the digit scan, and a document
+        // serde stopped on for a number's range meets it too:
+        // past `f64::MAX` the answer is `None`, and inside it the
+        // numbers are blanked to `0` at their own width and serde
+        // judges what's left, which keeps every syntax error
+        // behind the number serde's to refuse.
+        match serde_json::from_slice(bytes) {
+            Ok(value) => (!json_number_out_of_range_work(bytes, work)).then_some(value),
+            // Serde names no typed code for this, only its words
+            // and a position. A test pins the in-range document
+            // its plain build rejects, so a wording change turns
+            // that test red rather than quietly moving the edge.
+            Err(error) if error.to_string().starts_with("number out of range") => {
+                let (out, blanked) = json_numbers_work(bytes, work, true);
+                if out {
+                    return None;
+                }
+                serde_json::from_slice(&blanked?).ok()
+            }
+            Err(_) => None,
         }
-        Some(value)
     }
 
     /// Every string under this value, duplicates included.
@@ -5117,19 +5166,84 @@ impl Json {
     }
 }
 
-/// Whether a number outside a string names a value the finite range
-/// can't hold.
+/// One strict JSON number at `at`, as the byte after it and
+/// whether it stands past `f64::MAX`. JSON's own grammar decides
+/// what a number is here — no `+`, no leading zero beside another
+/// digit, digits on both sides of a dot and behind an exponent
+/// marker — so blanking one can't make `01`, `1.` or `1e` into a
+/// document serde would have refused.
+fn json_number_at(bytes: &[u8], at: usize) -> Option<(usize, bool, bool)> {
+    let mut i = at;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    match bytes.get(i)? {
+        b'0' => i += 1,
+        b'1'..=b'9' => {
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    let int = &bytes[int_start..i];
+    let mut fraction: &[u8] = b"";
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        let start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        fraction = &bytes[start..i];
+    }
+    let mut exponent = 0i64;
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        let negative = bytes.get(j) == Some(&b'-');
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            let start = j;
+            while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            exponent = decimal_exponent(&bytes[start..j], negative);
+            i = j;
+        }
+    }
+    let (out, huge) = decimal_range(int, fraction, exponent);
+    Some((i, out, huge))
+}
+
+/// Whether a number outside a string names a value the finite
+/// range can't hold.
 ///
 /// A four-hundred digit integer refuses beside `1e999` and
 /// `1.8e308`, because serde alone can't read it at all while an
 /// arbitrary-precision build holds it exactly, and the same body
-/// shouldn't answer two ways. A string's
-/// contents aren't numbers however they're spelled, escaped quotes
-/// included, and `1e-999` and `0e999` are finite values that happen
-/// to be zero. A token that isn't a number at all is serde's to
-/// refuse, so this scan only answers for well-formed ones.
+/// shouldn't answer two ways. A string's contents aren't numbers
+/// however they're spelled, escaped quotes included, and `1e-999`
+/// and `0e999` are finite values that happen to be zero. A token
+/// that isn't a number at all is serde's to refuse, so this scan
+/// only answers for well-formed ones.
 fn json_number_out_of_range_work(bytes: &[u8], work: &mut usize) -> bool {
+    json_numbers_work(bytes, work, false).0
+}
+
+/// That scan, with every well-formed number blanked to `0` and
+/// spacing at its own width when `blank` stands, for the document
+/// serde stopped on for a number's range alone. One pass does
+/// both, and the counter charges the bytes the pass examines plus
+/// the copy where one is made.
+fn json_numbers_work(bytes: &[u8], work: &mut usize, blank: bool) -> (bool, Option<Vec<u8>>) {
     *work += bytes.len();
+    let mut blanked = blank.then(|| {
+        *work += bytes.len();
+        bytes.to_vec()
+    });
+    let mut out = false;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -5146,28 +5260,101 @@ fn json_number_out_of_range_work(bytes: &[u8], work: &mut usize) -> bool {
                     }
                 }
             }
-            b'-' | b'0'..=b'9' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_digit()
-                        || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
-                {
-                    i += 1;
+            b'-' | b'0'..=b'9' => match json_number_at(bytes, i) {
+                Some((end, past, _)) => {
+                    out |= past;
+                    if let Some(blanked) = &mut blanked {
+                        blanked[i] = b'0';
+                        blanked[i + 1..end].fill(b' ');
+                    }
+                    i = end;
                 }
-                let token = &bytes[start..i];
-                if std::str::from_utf8(token)
-                    .ok()
-                    .and_then(|t| t.parse::<f64>().ok())
-                    .is_some_and(|v| !v.is_finite())
-                {
-                    return true;
-                }
-            }
+                None => i += 1,
+            },
             _ => i += 1,
         }
     }
-    false
+    (out, blanked)
+}
+
+/// One JSON document read into a typed value, with its numbers
+/// judged from their digits first.
+///
+/// Every JSON entry point goes through here — the config file,
+/// the state and cooldown records, the rate-limit snapshot and
+/// the audit tail — because serde's range depends on features
+/// another crate in the workspace may have turned on, and a file
+/// shouldn't load in one build and refuse in another. An unknown
+/// config key holding `1e999` used to load in the workspace build
+/// and refuse alone, a state float standing at `f64::MAX` did the
+/// opposite, and an audit line with either number showed in one
+/// build and vanished in the other.
+///
+/// A number past the maximum is the same error in either build,
+/// position included, wherever it stands. A number at the
+/// maximum's own magnitude meets serde spelled as the maximum
+/// itself, since that's the `f64` it rounds to and plain serde
+/// rejects some of those spellings written out; the price is that
+/// numbers of at least `1e308` lose their distinction, which no
+/// legitimate config, state, snapshot or audit value needs, and a
+/// known field still refuses them for standing outside its own
+/// range. Ordinary floats can still move by an ulp under
+/// `float_roundtrip`, which no comparison here rests on.
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    let mut huge = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => match json_number_at(bytes, i) {
+                Some((end, true, _)) => {
+                    let line = bytes[..end].iter().filter(|b| **b == b'\n').count() + 1;
+                    let start = bytes[..end]
+                        .iter()
+                        .rposition(|b| *b == b'\n')
+                        .map_or(0, |at| at + 1);
+                    return Err(format!(
+                        "number out of range at line {line} column {}",
+                        end - start
+                    ));
+                }
+                Some((end, _, true)) => {
+                    huge.push((i, end));
+                    i = end;
+                }
+                Some((end, _, _)) => i = end,
+                None => i += 1,
+            },
+            _ => i += 1,
+        }
+    }
+    if huge.is_empty() {
+        return serde_json::from_slice(bytes).map_err(|e| e.to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut cursor = 0;
+    for (start, end) in huge {
+        out.extend_from_slice(&bytes[cursor..start]);
+        if bytes[start] == b'-' {
+            out.push(b'-');
+        }
+        out.extend_from_slice(b"1.7976931348623157e308");
+        cursor = end;
+    }
+    out.extend_from_slice(&bytes[cursor..]);
+    serde_json::from_slice(&out).map_err(|e| e.to_string())
 }
 
 impl<'de> serde::Deserialize<'de> for Json {
@@ -5219,6 +5406,34 @@ impl<'de> serde::Deserialize<'de> for Json {
                 let mut pairs = Vec::new();
                 while let Some(pair) = map.next_entry()? {
                     pairs.push(pair);
+                }
+                // An arbitrary-precision build hands every float
+                // and every integer past `u64` over as a map holding
+                // one private key and the number's own spelling,
+                // since no visitor method can carry it. Leaving
+                // that map standing made `{"x":1.5}` refuse as JSON
+                // inside a string nobody could inspect to the
+                // bottom — the string walker found the same map
+                // inside its own number, level after level — and a
+                // float among GraphQL variables overflowed the
+                // stack by the same shape with no bound on it. The
+                // spelling has to be one in-range JSON number whole,
+                // so an object somebody wrote with that key and a
+                // value that isn't a number stays the object it is.
+                // One whose value is an in-range number reads as
+                // that number in either build, which is the answer
+                // serde's own `Value` gives it and no wider: a
+                // number is material under a credential key, it
+                // holds no string for a document to hide in, and
+                // the raw byte scans still see however many digits
+                // somebody spelled it with.
+                if let [(key, Json::String(spelled))] = pairs.as_slice() {
+                    if key == "$serde_json::private::Number"
+                        && json_number_at(spelled.as_bytes(), 0)
+                            .is_some_and(|(end, out, _)| end == spelled.len() && !out)
+                    {
+                        return Ok(Json::Number);
+                    }
                 }
                 Ok(Json::Object(pairs))
             }
@@ -7019,63 +7234,116 @@ fn number_scan(bytes: &[u8], at: usize) -> Option<NumberScan> {
     })
 }
 
+/// `f64::MAX` written out, which is the edge every decimal
+/// spelling answers against.
+const F64_MAX_DIGITS: &[u8] = b"179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+
+/// A decimal exponent's digits as a number, saturating rather
+/// than wrapping however many of them somebody wrote. The
+/// magnitude question only needs to know the exponent stands far
+/// past the edge, and saturation keeps its sign.
+fn decimal_exponent(digits: &[u8], negative: bool) -> i64 {
+    let mut value = 0i64;
+    for b in digits.iter().filter(|b| b.is_ascii_digit()) {
+        value = value.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+    }
+    if negative {
+        value.saturating_neg()
+    } else {
+        value
+    }
+}
+
+/// Whether a decimal number stands past `f64::MAX`, answered from
+/// its digits the way a base literal answers from its bits.
+///
+/// The sign doesn't matter and neither does the spelling, which
+/// is the point. Underscores, a leading `+`, leading zeros, `.5`,
+/// `1.` and a fraction or exponent carrying the same value as a
+/// long integer all reduce to the significant digits, where they
+/// stand as a power of ten, and the digits behind them. Only a
+/// number of the same magnitude as the maximum needs its digits
+/// compared at all, and that comparison reads each significant
+/// digit once beside the maximum's own, padding whichever runs
+/// out with zeros: a million-digit fraction standing exactly on
+/// the edge costs its length rather than building a second copy
+/// of itself, and one nonzero digit behind the maximum's last
+/// place is the sticky digit that refuses it, as one sticky bit
+/// does in hex. Nothing here rounds, so a value that rounds down
+/// to the maximum from above it still refuses, and the maximum
+/// itself runs however it's spelled.
+fn decimal_out_of_range(int: &[u8], fraction: &[u8], exponent: i64) -> bool {
+    decimal_range(int, fraction, exponent).0
+}
+
+/// That answer beside whether the number stands at the maximum's
+/// own magnitude, which is where serde's builds stop agreeing
+/// about numbers that are still in range.
+fn decimal_range(int: &[u8], fraction: &[u8], exponent: i64) -> (bool, bool) {
+    let digits = || {
+        int.iter()
+            .chain(fraction.iter())
+            .copied()
+            .filter(u8::is_ascii_digit)
+    };
+    let significant = digits().skip_while(|b| *b == b'0').count();
+    if significant == 0 {
+        return (false, false);
+    }
+    let fraction_digits = fraction.iter().filter(|b| b.is_ascii_digit()).count() as i64;
+    let magnitude = (significant as i64 - 1)
+        .saturating_add(exponent)
+        .saturating_sub(fraction_digits);
+    if magnitude != 308 {
+        return (magnitude > 308, false);
+    }
+    let mut held = digits().skip_while(|b| *b == b'0');
+    for at in 0..significant.max(F64_MAX_DIGITS.len()) {
+        let digit = held.next().unwrap_or(b'0');
+        let most = F64_MAX_DIGITS.get(at).copied().unwrap_or(b'0');
+        if digit != most {
+            return (digit > most, true);
+        }
+    }
+    (false, true)
+}
 /// One number token at `at`, as the byte after it and whether the
 /// finite range can't hold it. Hex, binary, octal and
 /// underscore-separated literals answer beside decimal, and a
 /// token that isn't a number answers `None`.
 ///
-/// Rust's `f64` parse doesn't get the last word near the edge,
-/// because it accepts a sliver serde rejects —
-/// `17976931348623157 * 10^292`, `f64::MAX` written out and
-/// `1.7976931348623158e308` among them — and trusting it made the
-/// same integer refuse inside `{"a":…}` and run alone, in
-/// `[x,…]` and behind a tail. A finite decimal token at or past
-/// `1e308` therefore meets serde itself, respelled as the strict
-/// JSON number it is (`+`, leading zeros, a bare dot and `.5`
-/// don't change a value), so every route answers the way the
-/// document route does in the same build. The bound keeps ordinary
-/// numbers off that path, and nothing below it is near the sliver.
-/// A base literal needs no parse at all, since its bases are powers
-/// of two: the mantissa's bits and the binary exponent say exactly
-/// where it stands beside `f64::MAX`, however many digits stand on
-/// either side of the dot, where a mantissa folded into an `f64`
-/// first would overflow or vanish before its exponent could answer.
+/// No parse gets a word here, because every parse available moves
+/// the edge. Rust's `f64` parse rounds, so it accepts a value
+/// above `f64::MAX` that rounds back down to it. Serde's answer
+/// depends on features another crate in the workspace may have
+/// turned on, and its plain build folds a truncated significand
+/// into an `f64` first, which rejected `f64::MAX` written out as
+/// an integer and the integer just under it while running the
+/// same values spelled with an exponent, and an
+/// arbitrary-precision build rejected neither. Trusting either
+/// one made the same number refuse inside `{"a":…}` and run
+/// alone, or refuse in a per-package build and run in the
+/// workspace build production ships. The digits decide instead,
+/// here and in the strict document's own scan, so every route and
+/// every build gives one answer: the maximum runs, anything past
+/// it refuses. A base literal needs no parse either, since its
+/// bases are powers of two: the mantissa's bits and the binary
+/// exponent say exactly where it stands beside `f64::MAX`,
+/// however many digits stand on either side of the dot.
 fn number_token(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
     let scan = number_scan(bytes, at)?;
     let i = scan.end;
     if let Some(base) = scan.base {
         return Some((i, base_number_out_of_range(bytes, &scan, base)));
     }
-    let (int_start, int_end) = scan.int;
-    let fraction = scan.fraction;
-    let exponent = scan.exponent.map(|(marker, _, _)| marker);
-    let unseparated =
-        |range: &[u8]| -> Vec<u8> { range.iter().copied().filter(|b| *b != b'_').collect() };
-    let spelled = unseparated(&bytes[at..i]);
-    let value = std::str::from_utf8(&spelled)
-        .ok()
-        .and_then(|t| t.parse::<f64>().ok());
-    let out = match value {
-        Some(v) if !v.is_finite() => true,
-        Some(v) if v.abs() >= 1e308 => {
-            let mut strict = Vec::with_capacity(i - at + 2);
-            if bytes[at] == b'-' {
-                strict.push(b'-');
-            }
-            let int = unseparated(&bytes[int_start..int_end]);
-            let int = &int[int.iter().take_while(|b| **b == b'0').count()..];
-            strict.extend_from_slice(if int.is_empty() { b"0" } else { int });
-            if let Some((start, end)) = fraction.filter(|(start, end)| start < end) {
-                strict.push(b'.');
-                strict.extend(unseparated(&bytes[start..end]));
-            }
-            if let Some(start) = exponent {
-                strict.extend(unseparated(&bytes[start..i]));
-            }
-            Json::parse(&strict).is_none()
-        }
-        _ => false,
-    };
+    let exponent = scan.exponent.map_or(0, |(_, negative, range)| {
+        decimal_exponent(&bytes[range.0..range.1], negative)
+    });
+    let out = decimal_out_of_range(
+        &bytes[scan.int.0..scan.int.1],
+        scan.fraction.map_or(b"", |(start, end)| &bytes[start..end]),
+        exponent,
+    );
     Some((i, out))
 }
 
@@ -8180,21 +8448,29 @@ fn strong_shaped_atom(candidate: &str) -> bool {
     // shouting variable name, which is how the comments in
     // reports actually refer to the credential they name.
     let version = {
-        let v = lower.strip_prefix('v').unwrap_or(&lower);
+        // The tail is judged in the case the text wrote it, and
+        // as the plain name a prerelease is (`rc1`, `beta.1`,
+        // `20240115`). Bounding it at eight bytes without asking
+        // what it was let `1.2-abc12345` and `1.2-dXNlcjpw`
+        // travel where those tails alone refuse, and judging
+        // the lowercased copy would have kept the second one
+        // travelling, since base64 lowercases into a word.
+        let v = w
+            .strip_prefix(['v', 'V'])
+            .filter(|r| r.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+            .unwrap_or(w);
         let (head, tail) = v.split_once('-').unwrap_or((v, ""));
-        head.contains('.')
-            && head.bytes().next().is_some_and(|b| b.is_ascii_digit())
-            && head.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            && tail.len() <= 8
+        version_head(head) && (tail.is_empty() || (tail.len() <= 8 && plain_dotted(tail)))
     };
-    let dated = w.bytes().filter(|b| b.is_ascii_digit()).count() >= 8
-        && w.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'.' | b'+' | b'T' | b'Z'));
     if version
-        || dated
+        || dated_atom(w)
+        // A fixed anchor and its number, which is all a comment
+        // link carries. The number stops at sixteen digits, with
+        // room past a twelve-digit identifier, rather than
+        // running as long as the atom does.
         || lower
             .strip_prefix("issuecomment-")
-            .is_some_and(|r| r.bytes().all(|b| b.is_ascii_digit()))
+            .is_some_and(|r| digits_between(r, 1, 16))
         || (w
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
@@ -8214,8 +8490,41 @@ fn strong_shaped_atom(candidate: &str) -> bool {
         // comment marker although the same value refused as the
         // scheme's first word. Every component answers, because
         // punctuation beside it doesn't change what it is.
-        || w.split([':', '=', '.', '-', '_'])
-            .any(mixed_case_base64)
+        || mixed_case_base64_component(w)
+}
+
+/// Whether any component of an atom is mixed-case base64, where
+/// a component is one the text actually has rather than one a
+/// list of marks happens to cut. The split this replaced knew
+/// five marks (`: = . - _`), so `key[dXNlcjpwYXNz]=no`,
+/// `x(dXNlcjpwYXNz)`, a tilde, a brace, a quote and a trailing
+/// `+` all kept the value glued to furniture that failed the
+/// alphabetic test, in a comment and behind every lowercase
+/// scheme included. Base64's alphabet is ASCII alphanumerics
+/// and `+` here (a slash already ends an atom, and padding is
+/// furniture), so the components are the maximal runs of that
+/// alphabet, with a `+` at either end counting as the
+/// furniture it is rather than as part of the value. Anything
+/// else in the atom — brackets, quotes, operators, wide
+/// letters — is a boundary by construction, which is why this
+/// needs no list to keep current.
+fn mixed_case_base64_component(w: &str) -> bool {
+    let bytes = w.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !(bytes[at].is_ascii_alphanumeric() || bytes[at] == b'+') {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'+') {
+            at += 1;
+        }
+        if mixed_case_base64(w[start..at].trim_matches('+')) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Digits of at most `max`, and beside them a date, which is the
@@ -8226,13 +8535,129 @@ fn bounded_digits(t: &str, max: usize) -> bool {
     !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) && (t.len() <= max || date_digits(t))
 }
 
+fn calendar_date(year: u32, month: u32, day: u32) -> bool {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1900..=2099).contains(&year) && (1..=days).contains(&day)
+}
+
 fn date_digits(t: &str) -> bool {
     let number = |s: &str| s.parse::<u32>().unwrap_or(0);
     t.bytes().all(|b| b.is_ascii_digit())
         && matches!(t.len(), 6 | 8)
         && (1900..=2099).contains(&number(&t[..4]))
         && (1..=12).contains(&number(&t[4..6]))
-        && (t.len() == 6 || (1..=31).contains(&number(&t[6..8])))
+        && (t.len() == 6 || calendar_date(number(&t[..4]), number(&t[4..6]), number(&t[6..8])))
+}
+
+/// The dotted numbers in front of a version's tail, bounded the
+/// way the tail is. Nothing used to bound them, so
+/// `123456.789012-abcd1234` travelled on a head no release
+/// writes while `1.2-abcd1234` stood as the named bargain beside
+/// it. A part stops at five digits, which a Windows build needs
+/// (`10.0.22631.2861`), or it's a calendar date or month of its
+/// own (`20240115.1`, `1.0.20240115.1234`); one part may run to
+/// eight digits instead, because a vendor build number does
+/// (`17.5.0.22583795`), and a second one is what the audit's
+/// spelling carried. Five
+/// parts cover Oracle's `19.3.0.0.0`. Sixteen digits in all
+/// cover the longest heads in ordinary use — a Teams
+/// `24033.811.2738.2546` exactly, Office's `16.0.17328.20184`
+/// and a date with a build behind it with room left — where
+/// five five-digit parts would otherwise carry twenty-five.
+/// Numbers with no letter beside them never reach this test, so
+/// a bare `999999.888888` keeps the answer digits alone get.
+fn version_head(head: &str) -> bool {
+    let parts: Vec<&str> = head.split('.').collect();
+    (2..=5).contains(&parts.len())
+        && parts.iter().map(|p| p.len()).sum::<usize>() <= 16
+        && parts.iter().all(|p| digits_between(p, 1, 8))
+        && parts
+            .iter()
+            .filter(|p| p.len() > 5 && !date_digits(p))
+            .count()
+            <= 1
+}
+
+/// A date with a `T` or a `Z` on it, asked of the calendar and
+/// the clock. Eight digits and the right punctuation used to be
+/// enough, so `12345678T123456`, a February the thirty-first and
+/// an hour of twenty-five all travelled as dates. The spellings
+/// reports write keep running, dashed or compact on either side
+/// of the `T`, with a fraction to nanoseconds, `Z`, an offset,
+/// or no zone at all. A second of sixty stands the way it does
+/// in a timestamped filename, since a leap second is a real one.
+fn dated_atom(w: &str) -> bool {
+    if !w.is_ascii() {
+        return false;
+    }
+    let number = |s: &str| s.parse::<u32>().unwrap_or(0);
+    let (date_len, date_ok) = if w.len() >= 10 && &w[4..5] == "-" && &w[7..8] == "-" {
+        (
+            10,
+            digits_between(&w[..4], 4, 4)
+                && digits_between(&w[5..7], 2, 2)
+                && digits_between(&w[8..10], 2, 2)
+                && calendar_date(number(&w[..4]), number(&w[5..7]), number(&w[8..10])),
+        )
+    } else if w.len() >= 8 {
+        (8, date_digits(&w[..8]))
+    } else {
+        return false;
+    };
+    if !date_ok {
+        return false;
+    }
+    let rest = &w[date_len..];
+    let Some(time_zone) = rest.strip_prefix('T') else {
+        return rest == "Z";
+    };
+    let at = time_zone.find(['Z', '+', '-']).unwrap_or(time_zone.len());
+    let (time, zone) = time_zone.split_at(at);
+    let (time, fraction) = match time.split_once('.') {
+        Some((time, fraction)) => (time, Some(fraction)),
+        None => (time, None),
+    };
+    let fields: Vec<&str> = if time.contains(':') {
+        time.split(':').collect()
+    } else {
+        if !matches!(time.len(), 2 | 4 | 6) {
+            return false;
+        }
+        (0..time.len())
+            .step_by(2)
+            .map(|i| &time[i..i + 2])
+            .collect()
+    };
+    let time_ok = (1..=3).contains(&fields.len())
+        && fields.iter().all(|f| digits_between(f, 2, 2))
+        && number(fields[0]) <= 23
+        && fields.get(1).is_none_or(|m| number(m) <= 59)
+        && fields.get(2).is_none_or(|s| number(s) <= 60)
+        && fraction.is_none_or(|f| fields.len() >= 2 && digits_between(f, 1, 9));
+    let zone_ok = if zone.is_empty() || zone == "Z" {
+        true
+    } else if let Some(offset) = zone.strip_prefix(['+', '-']) {
+        let (hours, minutes) = match offset.split_once(':') {
+            Some((h, m)) => (h, Some(m)),
+            None if offset.len() == 4 => (&offset[..2], Some(&offset[2..])),
+            None => (offset, None),
+        };
+        digits_between(hours, 2, 2)
+            && number(hours) <= 14
+            && minutes.is_none_or(|m| {
+                digits_between(m, 2, 2) && number(m) <= 59 && (number(hours) < 14 || number(m) == 0)
+            })
+    } else {
+        false
+    };
+    time_ok && zone_ok
 }
 
 fn year_digits(t: &str) -> bool {
@@ -8250,19 +8675,56 @@ fn year_digits(t: &str) -> bool {
 /// `sha123456` and `sha-256-FAKE123456` don't ride along. The
 /// atom test and scheme prose share it, because `jwt hs256
 /// tokens` and `token: expired sha-256` ask one question.
+///
+/// The family doesn't take the bounds away with it. This test
+/// returns before the segment test sees the atom, and its loop
+/// used to bound each further segment without counting them,
+/// so `sha256-` followed by twenty `abcd1234` segments
+/// travelled whole at 186 bytes and `jwt sha256-synth1234-
+/// secr5678 tokens` ran as prose. The whole word now meets
+/// the 64 bytes every other path carries and the same
+/// [`segment_budget`] they do, scheme prose included, since
+/// it asks this test first.
+const FAMILIES: &[&str] = &[
+    "sha", "md", "aes", "rs", "es", "hs", "ps", "tls", "dtls", "http", "iso", "utf", "krb", "ntlm",
+    "oauth", "saml", "fido", "crc", "base", "ipv", "pop", "ssh", "pkcs", "asn", "rsa", "ecdsa",
+    "dsa", "hmac", "blake", "chacha", "argon", "pbkdf", "gb", "big", "koi", "windows", "latin",
+    "euc", "dh", "ecdh", "ed", "curve", "poly", "salsa", "camellia", "aria", "sm", "ripemd",
+    "shake", "keccak", "spnego", "socks", "grpc", "webrtc", "secp", "prime", "cp", "kyber",
+    "mlkem", "snmp", "smb", "nfs", "wep", "wpa", "sip", "rtp", "avc", "hevc", "avx", "sse", "bmi",
+    "znver", "neon",
+];
+
 fn family_word(lower: &str) -> bool {
-    const FAMILIES: &[&str] = &[
-        "sha", "md", "aes", "rs", "es", "hs", "ps", "tls", "http", "iso", "utf", "krb", "ntlm",
-        "oauth", "saml", "fido", "crc", "base", "ipv", "pop", "ssh", "pkcs", "asn", "rsa", "ecdsa",
-        "dsa", "hmac", "blake", "chacha", "argon", "pbkdf", "gb", "big", "koi", "windows", "latin",
-        "euc", "dh", "ecdh", "ed", "curve", "poly", "salsa", "camellia", "aria", "sm", "ripemd",
-        "shake", "keccak", "spnego", "socks", "grpc", "webrtc",
-    ];
+    lower.len() <= 64 && family_word_shape(lower) && segment_budget(lower)
+}
+
+/// [`family_word`] without its bounds, for the budget's own
+/// question about one alphanumeric run: a run has no segments
+/// to add up, and asking the bounded test there would ask the
+/// budget about itself.
+fn family_word_shape(lower: &str) -> bool {
+    // Spellings the family pattern can't reach: a curve whose
+    // name is one letter, two families glued together, and the
+    // few numbers five digits long that a family really
+    // carries. The pattern itself stops at four digits, which
+    // is where a runtime stops too, so `sha12345` no longer
+    // runs beside a refusing `python12345` for no reason the
+    // text gives.
     if matches!(
         lower,
         "x509"
             | "x25519"
             | "x448"
+            | "ed25519"
+            | "curve25519"
+            | "sr25519"
+            | "iso88591"
+            | "gb18030"
+            | "rsa16384"
+            | "p256"
+            | "p384"
+            | "p521"
             | "h264"
             | "h265"
             | "h266"
@@ -8274,6 +8736,18 @@ fn family_word(lower: &str) -> bool {
             | "s3"
             | "ec2"
             | "k8s"
+            | "chacha20poly1305"
+            | "hmacsha1"
+            | "hmacsha256"
+            | "hmacsha384"
+            | "hmacsha512"
+            | "hmacmd5"
+            | "sha1withrsa"
+            | "sha256withrsa"
+            | "sha384withrsa"
+            | "sha512withrsa"
+            | "md5withrsa"
+            | "eddsa"
     ) {
         return true;
     }
@@ -8290,7 +8764,7 @@ fn family_word(lower: &str) -> bool {
         let digits = rest
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(rest.len());
-        if digits == 0 || digits > 5 {
+        if digits == 0 || digits > 4 {
             return false;
         }
         let mut rest = &rest[digits..];
@@ -8310,7 +8784,12 @@ fn family_word(lower: &str) -> bool {
             return false;
         }
         rest = &rest[digits..];
-        // Further segments stay short whatever they hold.
+        // Further segments stay short whatever they hold, and
+        // a word carrying three or more digits isn't one of
+        // them however short it is, unless this reader already
+        // knows it (`chacha20-poly1305`). The segment budget
+        // says the same thing for the plain shapes that would
+        // otherwise take the atom when this test declines it.
         while let Some(after) = rest.strip_prefix(['-', '.']) {
             let end = after.find(['-', '.']).unwrap_or(after.len());
             let segment = &after[..end];
@@ -8323,6 +8802,7 @@ fn family_word(lower: &str) -> bool {
                 || head.len() > 8
                 || !head.bytes().all(|b| b.is_ascii_lowercase())
                 || !(tail.is_empty() || bounded_digits(tail, 4))
+                || (!head.is_empty() && tail.len() >= 3 && !known_digit_component(segment, segment))
             {
                 return false;
             }
@@ -8390,77 +8870,163 @@ fn architecture_word(lower: &str) -> bool {
 /// replaced a distribution list without keeping this part of
 /// it, which made the spellings that list had always run refuse
 /// beside the suffixed tags the shapes freed.
+///
+/// These are the finite names [`runtime_word`] and the
+/// glued-release test
+/// share. The list stays finite on purpose and it stays
+/// incomplete — a name nobody added still refuses, which the
+/// guide names rather than the code pretending otherwise — but
+/// the holes a survey found in its own terms are filled:
+/// `kubectl129` ran while `kubernetes129` refused, and
+/// `timescaledb2.14` wasn't named the way `elasticsearch8.11`
+/// was. Names that carry a digit themselves (`k3s`, `neo4j`,
+/// `log4j`) stand here too, since no letter-only head reaches
+/// them.
+const RUNTIMES: &[&str] = &[
+    "ubuntu",
+    "debian",
+    "fedora",
+    "centos",
+    "alpine",
+    "arch",
+    "gentoo",
+    "opensuse",
+    "rhel",
+    "windows",
+    "macos",
+    "python",
+    "node",
+    "golang",
+    "ruby",
+    "php",
+    "rust",
+    "java",
+    "kotlin",
+    "scala",
+    "perl",
+    "lua",
+    "erlang",
+    "elixir",
+    "haskell",
+    "dotnet",
+    "nginx",
+    "apache",
+    "postgres",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "mongodb",
+    "redis",
+    "kafka",
+    "spark",
+    "hadoop",
+    "airflow",
+    "elasticsearch",
+    "opensearch",
+    "cassandra",
+    "rabbitmq",
+    "django",
+    "flask",
+    "rails",
+    "laravel",
+    "symfony",
+    "angular",
+    "react",
+    "vue",
+    "svelte",
+    "nextjs",
+    "nuxt",
+    "gatsby",
+    "hugo",
+    "jekyll",
+    "wordpress",
+    "sqlite",
+    "openssl",
+    "glibc",
+    "musl",
+    "busybox",
+    "systemd",
+    "kernel",
+    "linux",
+    "freebsd",
+    "openbsd",
+    "netbsd",
+    "kubernetes",
+    "k3s",
+    "containerd",
+    "jenkins",
+    "gradle",
+    "maven",
+    "tomcat",
+    "keycloak",
+    "vault",
+    "consul",
+    "packer",
+    "vagrant",
+    "minikube",
+    "rancher",
+    "openshift",
+    "gitlab",
+    "gitea",
+    "nexus",
+    "harbor",
+    "traefik",
+    "envoy",
+    "istio",
+    "linkerd",
+    "cilium",
+    "calico",
+    "coredns",
+    "clickhouse",
+    "cockroach",
+    "cockroachdb",
+    "timescaledb",
+    "neo4j",
+    "log4j",
+    "slf4j",
+    "arangodb",
+    "scylladb",
+    "influxdb",
+    "prometheus",
+    "grafana",
+    "tensorflow",
+    "pytorch",
+    "swift",
+    "julia",
+    "yarn",
+    "pnpm",
+    "ios",
+    "android",
+    "ghc",
+    "ocaml",
+    "flutter",
+    "dart",
+    "groovy",
+    "clojure",
+    "crystal",
+    "sles",
+    "openjdk",
+    "temurin",
+    "corretto",
+    "gunicorn",
+    "celery",
+    "sentry",
+    "drupal",
+    "magento",
+    "junit",
+    "nodejs",
+    "deno",
+    "bun",
+    "caddy",
+    "haproxy",
+    "memcached",
+    "zookeeper",
+    "etcd",
+    "salt",
+    "kind",
+];
+
 fn runtime_word(lower: &str) -> bool {
-    const RUNTIMES: &[&str] = &[
-        "ubuntu",
-        "debian",
-        "fedora",
-        "centos",
-        "alpine",
-        "arch",
-        "gentoo",
-        "opensuse",
-        "rhel",
-        "windows",
-        "macos",
-        "python",
-        "node",
-        "golang",
-        "ruby",
-        "php",
-        "rust",
-        "java",
-        "kotlin",
-        "scala",
-        "perl",
-        "lua",
-        "erlang",
-        "elixir",
-        "haskell",
-        "dotnet",
-        "nginx",
-        "apache",
-        "postgres",
-        "postgresql",
-        "mysql",
-        "mariadb",
-        "mongodb",
-        "redis",
-        "kafka",
-        "spark",
-        "hadoop",
-        "airflow",
-        "elasticsearch",
-        "opensearch",
-        "cassandra",
-        "rabbitmq",
-        "django",
-        "flask",
-        "rails",
-        "laravel",
-        "symfony",
-        "angular",
-        "react",
-        "vue",
-        "svelte",
-        "nextjs",
-        "nuxt",
-        "gatsby",
-        "hugo",
-        "jekyll",
-        "wordpress",
-        "sqlite",
-        "openssl",
-        "glibc",
-        "musl",
-        "busybox",
-        "systemd",
-        "kernel",
-        "linux",
-        "freebsd",
-        "openbsd",
-        "netbsd",
-    ];
     PROGRAMS.iter().chain(RUNTIMES).any(|name| {
         lower
             .strip_prefix(name)
@@ -8475,7 +9041,15 @@ fn runtime_word(lower: &str) -> bool {
 /// doesn't, which is the line between `PostgreSQL` or
 /// `XMLHttpRequest` and `dXNlcjpwYXNz`.
 fn identifier_letters(s: &str) -> bool {
-    if s.is_empty() || s.len() > 21 || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+    s.len() <= 21 && identifier_shape(s)
+}
+
+/// [`identifier_letters`] without its length, for the one key
+/// whose canonical spelling runs past it: a glued `ssh` option
+/// (`oPreferredAuthentications`) is a one-letter flag in front
+/// of a CamelCase name, and the flag is what bounds it there.
+fn identifier_shape(s: &str) -> bool {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
         return false;
     }
     let bytes = s.as_bytes();
@@ -8491,6 +9065,212 @@ fn identifier_letters(s: &str) -> bool {
             }
         } else {
             at += 1;
+        }
+    }
+    true
+}
+
+/// Every run of letters in `s` written the way a name is, in
+/// the case the text wrote it. The family, runtime and
+/// architecture tests match a lowercased copy against finite
+/// names, and that's sound only where the copy can't hide
+/// anything: a runtime or an architecture is the name and its
+/// digits, while a family allows a short tail and further
+/// segments of any short word at all, so `sha256-dXNlcjpw` and
+/// `sha256dXNl12` travelled on a copy that read as a word.
+/// Asking the written case first keeps `PostgreSQL16`,
+/// `OpenSSL3`, `iOS172`, `1024MiB` and `3000MHz`, whose capitals
+/// stand where names put them, and loses nothing but spellings
+/// no name uses.
+fn written_as_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_alphabetic() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && bytes[at].is_ascii_alphabetic() {
+            at += 1;
+        }
+        if !identifier_shape(&s[start..at]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A quantity with its unit: `1000ms`, `1024Mi`, `100Mbps`,
+/// `3000MHz`, `1024GB`. A digit run past two used to need a
+/// one-letter unit, so `512Mi` ran only because it's five
+/// bytes long and the spellings a resource limit or a timeout
+/// is usually written in refused. The units are finite the
+/// way the families are — a number in front of any short word
+/// at all is a value that starts with one — and the number
+/// stops at six digits. That covers `100000ms` and not an hour
+/// or a day in milliseconds (`3600000ms`, `86400000ms`), which
+/// refused before this shape existed and stay a price, since
+/// seven digits aren't ordinary for ending in `ms`.
+fn unit_component(s: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "ns", "us", "ms", "s", "sec", "secs", "min", "mins", "h", "hr", "hrs", "d", "w", "m", "b",
+        "kb", "mb", "gb", "tb", "pb", "kib", "mib", "gib", "tib", "pib", "ki", "mi", "gi", "ti",
+        "pi", "bit", "bits", "byte", "bytes", "kbit", "mbit", "gbit", "tbit", "kbps", "mbps",
+        "gbps", "tbps", "hz", "khz", "mhz", "ghz", "thz", "rpm", "fps", "px", "em", "rem", "pt",
+        "kg", "g", "mg", "km", "cm", "mm", "kw", "mw", "v", "ma", "k", "iops", "qps", "rps", "tps",
+        "ops", "cpu", "cpus", "core", "cores", "x", "p", "i",
+    ];
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && digits <= 6
+        && digits < s.len()
+        && s[digits..].bytes().all(|b| b.is_ascii_alphabetic())
+        && UNITS.contains(&s[digits..].to_ascii_lowercase().as_str())
+}
+
+/// Whether one alphanumeric run is a name this reader already
+/// knows, rather than a word carrying digits nobody vouched
+/// for: a family, an architecture, a runtime or program with
+/// its release, or a quantity with its unit.
+fn known_digit_component(s: &str, lower: &str) -> bool {
+    s.len() <= 32
+        && written_as_name(s)
+        && (family_word_shape(lower)
+            || architecture_word(lower)
+            || runtime_word(lower)
+            || unit_component(s))
+}
+
+/// How the digit-bearing components of one atom add up, which
+/// is the question none of the segment tests used to ask. Each
+/// segment answered alone, so four segments a filename may
+/// carry one of made a hyphenated key: `synth1234-secr5678-
+/// valu9012` travelled beside a token in its hyphen, dot,
+/// underscore, `.json`, tag, build-metadata, comment,
+/// scheme-prose and program seats, `sha256-synth1234-secr5678`
+/// and `ubuntu2204-synth1234` rode on a known prefix, and the
+/// bare spellings refused beside every one of them.
+///
+/// The components are the alphanumeric runs the text actually
+/// has, so a colon, an equals sign, a bracket or a `+` doesn't
+/// reset the count the way judging a tag and its name apart
+/// would. A run that mixes letters and digits costs the digits
+/// nobody vouched for: a known name (`alpine319`, `sha256`,
+/// `1000ms`) costs one however many digits its release
+/// carries, a year or a calendar date costs three, and any
+/// other run costs its digits. Four is the whole atom's share,
+/// which is one `test1234.py`, one `backup2024-v2`, or
+/// `node20-alpine319` and `python312-slim1` with room to
+/// spare, while a second four-digit chunk — or one beside the
+/// known prefix that used to shelter it — is over. A run of
+/// pure digits can't count the same way, because versions,
+/// addresses and RPM releases are mostly pure numbers
+/// (`16.2.0-debian-12-r12`, `5.14.0-362.8.1.el9_3.x86_64`), so
+/// only a run past two digits costs anything there, a date
+/// costs one and the rest cost their length past two. The two
+/// shares also add up together, since a chunked value doesn't
+/// care whether its chunks carry letters: `synth1234-12345`
+/// and `word-1234-5678-9012` refuse, while
+/// `dump20240115_1230.sql` and `build2024-1234` stay ordinary.
+/// A chain of one- and two-digit numbers reads as a version
+/// or an address and travels, which is a price rather than a
+/// shape anyone can separate from one.
+///
+/// A known name's own digits add up too, under a cap of their
+/// own. One apiece however many digits they carried let four
+/// vouched runs fit however the digits divided —
+/// `123456ms-234567ms-345678ms-456789ms` at twenty-four digits,
+/// `python1234-node5678-ubuntu9012-ruby3456` at sixteen — while
+/// charging a four-digit release two would have taken
+/// `ubuntu2204-hunter123`, which is the filename bargain the
+/// share exists for. Fourteen vouched digits cover what
+/// ordinary atoms carry, `ubuntu2204-python312-node2011-ruby321`
+/// and `x25519-chacha20-poly1305-sha256` exactly and a range of
+/// quantities (`100000ms-200000ms`, `1000ms-2000ms-3000ms`)
+/// with room left, so two six-digit quantities still fit and a
+/// third doesn't.
+///
+/// `charged` is a share something outside the text already
+/// spent: a canonical shape beside a name, or a distribution
+/// version around its extra. A canonical spelling used to
+/// answer whole and leave its neighbour the full share, so one
+/// structured chunk rode beside it for free.
+///
+/// One combination doesn't fit at any share: a family beside a
+/// word carrying three or more digits nobody vouched for.
+/// `utf8-hunter123` and `hs256-secret2024` fit the share
+/// `backup2024-v2` needs, and `sha-256-abcd1234` splits the
+/// family from its number so no known name stood in the atom
+/// to charge at all, which is why the count remembers a family
+/// name whose number follows it as its own run. A runtime
+/// keeps the ordinary share, since `ubuntu2204-hunter123` is
+/// a filename's bargain and `ubuntu2204-synth1234` is already
+/// over it.
+fn segment_budget(s: &str) -> bool {
+    segment_budget_with(s, 0)
+}
+
+fn segment_budget_with(s: &str, charged: usize) -> bool {
+    let bytes = s.as_bytes();
+    let (mut mixed, mut pure, mut vouched) = (charged, 0usize, 0usize);
+    let (mut family, mut heavy, mut family_name) = (false, false, false);
+    let mut at = 0;
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_alphanumeric() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
+            at += 1;
+        }
+        let run = &s[start..at];
+        let digits = run.bytes().filter(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            family_name = run.len() <= 8 && FAMILIES.contains(&run.to_ascii_lowercase().as_str());
+            continue;
+        }
+        if digits == run.len() {
+            family = family || family_name;
+            pure += if date_digits(run) {
+                1
+            } else {
+                run.len().saturating_sub(2)
+            };
+        } else if run.len() > 32 {
+            // No plain component is this long, and the known
+            // names aren't asked about a long atom's run.
+            return false;
+        } else if known_digit_component(run, &run.to_ascii_lowercase()) {
+            family = family || family_word_shape(&run.to_ascii_lowercase());
+            mixed += 1;
+            vouched += digits;
+        } else {
+            // Each digit run in the component on its own, so a
+            // date glued to a word costs what a date costs
+            // rather than eight.
+            let mut rest = run;
+            let mut cost = 0;
+            while let Some(first) = rest.find(|c: char| c.is_ascii_digit()) {
+                let tail = &rest[first..];
+                let end = tail
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(tail.len());
+                let number = &tail[..end];
+                cost += if date_digits(number) || year_digits(number) {
+                    3
+                } else {
+                    number.len()
+                };
+                rest = &tail[end..];
+            }
+            heavy = heavy || cost >= 3;
+            mixed += cost;
+        }
+        family_name = false;
+        if mixed > 4 || pure > 4 || mixed + pure > 5 || vouched > 14 || (family && heavy) {
+            return false;
         }
     }
     true
@@ -8513,11 +9293,26 @@ fn plain_component(s: &str, structured: bool) -> bool {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    if family_word(&lower) || architecture_word(&lower) || runtime_word(&lower) {
+    if written_as_name(s)
+        && (family_word(&lower)
+            || architecture_word(&lower)
+            || runtime_word(&lower)
+            || unit_component(s))
+    {
         return true;
     }
     if s.bytes().all(|b| b.is_ascii_digit()) {
-        return bounded_digits(s, 4);
+        // Five pure digits where a name puts a number of its
+        // own (`invoice-12345.pdf`, `myapp:12345`): a build or
+        // an invoice number is ordinary at five, and the
+        // segment budget is what keeps a second such chunk, or
+        // one beside a word carrying digits, from riding on
+        // it. Six stays shaped, so `myapp:build-123456` and
+        // `FAKE-…-123456` refuse alike, and a five-digit stem
+        // glued to a word (`test12345.py`) is the price beside
+        // them, since letters and five digits are a short
+        // secret's own shape.
+        return bounded_digits(s, if structured { 5 } else { 4 });
     }
     // The runs of letters and digits, in order.
     let mut runs: Vec<(bool, &str)> = Vec::new();
@@ -8550,13 +9345,20 @@ fn plain_component(s: &str, structured: bool) -> bool {
         [(false, head), (true, digits), (false, tail)] => {
             // The tail stays lowercase, because code writes
             // `b64encode` and `a11y` that way while base64 with
-            // a digit in it (`U0VDUkVU`) doesn't.
-            s.len() <= 12
-                && digits.len() <= 3
-                && letters_ok(head, 8)
-                && tail.len() <= 8
-                && tail.bytes().all(|b| b.is_ascii_lowercase())
-                && (head.len() <= 2 || tail.len() <= 2)
+            // a digit in it (`U0VDUkVU`) doesn't. A year with
+            // its one-letter revision stands here too
+            // (`tzdata2024a`), where the calendar decides the
+            // digits the way it does anywhere else.
+            (year_digits(digits)
+                && letters_ok(head, 10)
+                && tail.len() == 1
+                && tail.bytes().all(|b| b.is_ascii_lowercase()))
+                || (s.len() <= 12
+                    && digits.len() <= 3
+                    && letters_ok(head, 8)
+                    && tail.len() <= 8
+                    && tail.bytes().all(|b| b.is_ascii_lowercase())
+                    && (head.len() <= 2 || tail.len() <= 2))
         }
         [(false, head), (true, first), (false, middle), (true, last)] => {
             s.len() <= 10
@@ -8578,6 +9380,7 @@ fn plain_component(s: &str, structured: bool) -> bool {
 fn plain_segments(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
+        && segment_budget(s)
         && s.split(['-', '_'])
             .all(|segment| plain_component(segment, true))
 }
@@ -8588,13 +9391,26 @@ fn plain_segments(s: &str) -> bool {
 /// `os.environ`) are one shape here, and a shaped stem or
 /// extension loses it.
 fn plain_dotted(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.split('.').count() <= 8 && s.split('.').all(plain_segments)
+    // The budget is asked of the whole name rather than left
+    // to its parts, since each part of `synth1234.secr5678`
+    // is plain where the pair isn't.
+    !s.is_empty()
+        && s.len() <= 64
+        && segment_budget(s)
+        && s.split('.').count() <= 8
+        && s.split('.').all(plain_segments)
 }
 
 /// A key or a name: dotted and segmented, with bracketed
 /// sub-keys where a parameter writes them (`nested[key]`,
 /// `key[0]`).
 fn plain_name(s: &str) -> bool {
+    // Brackets don't reset the count either, and this is also
+    // what keeps a chunked key from inventing the field a
+    // comma in front of it would otherwise introduce.
+    if !segment_budget(s) {
+        return false;
+    }
     let Some(open) = s.find('[') else {
         return plain_dotted(s);
     };
@@ -8662,6 +9478,346 @@ fn mixed_case_base64(s: &str) -> bool {
     clusters >= 2 || consonant_run || (clusters >= 1 && s.len() % 4 == 0 && s.len() <= 12)
 }
 
+/// Canonical spellings with an edge of their own, judged whole
+/// before the segment budget. Each one validates what makes it
+/// that thing — a port's range, a CVE's year, a calendar date
+/// with a real time behind it — rather than loosening the
+/// general shapes around it, because freeing `1000ms` or a
+/// timestamp by widening what a segment may carry would widen
+/// the very path a chunked value takes. A neighbour that fails
+/// the validation meets the ordinary shapes as before, so
+/// `p123456:80`, `CVE-2021-123456789` and a datetime beside a
+/// digit-bearing word stay shaped.
+///
+/// Only a timestamped file runs past the 64 bytes everything
+/// else carries, to 96, because a migration's name is the one
+/// canonical spelling that's legitimately long:
+/// `20240115123456_add_foreign_key_to_users_and_create_index_on_email.rb`
+/// is 68 bytes of words around a stamp. A port, a CVE, a C++
+/// package and a distribution version are short by construction
+/// now that the C++ tail counts its segments, so they take the
+/// ordinary bound rather than borrowing the migration's.
+fn canonical_atom(w: &str, lower: &str) -> bool {
+    (w.len() <= 64 && (port_flag(w) || cve_id(lower) || cxx_package(w) || distribution_version(w)))
+        || (w.len() <= 96 && timestamped_file(w))
+}
+
+fn digits_between(s: &str, least: usize, most: usize) -> bool {
+    (least..=most).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The glued port flag, which is how the command is usually
+/// typed: `-p8080:80`, `-p8080-8090:80-90`, `-p127.0.0.1:8080:80`,
+/// `nmap -p1-65535`, `mysql -P3306`. The dashes have already
+/// come off the atom's ends, and a `/tcp` behind it ended the
+/// atom, so what stands here starts at the letter. Every
+/// number has to be a port and every range has to run the way
+/// ranges do.
+fn port_flag(w: &str) -> bool {
+    let port = |s: &str| {
+        digits_between(s, 1, 5)
+            && (s.len() == 1 || !s.starts_with('0'))
+            && s.parse::<u32>().is_ok_and(|n| n <= 65535)
+    };
+    let range = |s: &str| match s.split_once('-') {
+        None => port(s),
+        Some((from, to)) => {
+            port(from)
+                && port(to)
+                && from.parse::<u32>().unwrap_or(0) <= to.parse::<u32>().unwrap_or(0)
+        }
+    };
+    let Some(rest) = w.strip_prefix(['p', 'P']) else {
+        return false;
+    };
+    let address = |s: &str| {
+        let octets: Vec<&str> = s.split('.').collect();
+        octets.len() == 4
+            && octets
+                .iter()
+                .all(|o| digits_between(o, 1, 3) && o.parse::<u32>().is_ok_and(|n| n <= 255))
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    match parts.as_slice() {
+        [only] => range(only),
+        // The atom test has already taken a trailing port off
+        // a dotted head by the time it asks, so
+        // `-p127.0.0.1:8080:80` arrives here one port shorter
+        // than it was typed.
+        [host, container] => (range(host) || address(host)) && range(container),
+        [address_part, host, container] => address(address_part) && range(host) && range(container),
+        _ => false,
+    }
+}
+
+/// A CVE identifier: `CVE-2021-44228`. The year is a calendar
+/// year and the number behind it is the four to eight digits
+/// the scheme assigns, so the five-digit identifiers most
+/// reports now cite run beside the four-digit ones that
+/// already did. `GHSA-…` isn't here, since alphanumeric
+/// chunks behind a prefix are a chunked value's own shape
+/// however canonical the prefix is, and the real mixed spelling
+/// (`GHSA-jfh8-c2jp-5v3q`) refuses for that reason. A shouting
+/// `GHSA-ABCD-1234-EFGH` still runs through the plain shapes,
+/// because words and one four-digit number are what they allow
+/// anywhere; that's a price, and no guide sentence should claim
+/// every `GHSA-` spelling refuses. The lowercased copy is sound
+/// here, since the prefix is one finite word and the rest is
+/// digits, so `CvE-2021-44228` is the most it can hide.
+fn cve_id(lower: &str) -> bool {
+    lower
+        .strip_prefix("cve-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(year, number)| {
+            year_digits(year) && digits_between(number, 4, 8) && number.bytes().any(|b| b != b'0')
+        })
+}
+
+/// A C++ package or standard: `g++-12`, `clang++-17`,
+/// `libstdc++6`, `libc++-17-dev`, `libc++abi-17-dev`,
+/// `gnu++17`. The `+` stands in no component, which is why
+/// these refused while `c++17` ran on length. What stands in
+/// front is a word and what follows is the short suffix a
+/// package name writes — an `abi`, a two-digit release, a
+/// `dev` — so a value can't ride on the marks: `x++synth1234`
+/// and `x++-synth1234` meet the ordinary shapes and refuse.
+/// The tail counts its segments as well as bounding each one,
+/// because bounding each alone let `g++-12-` carry six
+/// eight-letter words or fourteen two-digit numbers. Three
+/// cover a package (`g++-12-dev-multilib`, `libc++abi-17-dev`);
+/// a cross compiler whose target carries digits
+/// (`g++-12-aarch64-linux-gnu`) already refused and still does.
+fn cxx_package(w: &str) -> bool {
+    let Some((name, rest)) = w.split_once("++") else {
+        return false;
+    };
+    if name.len() > 12 || !identifier_letters(name) || rest.contains('+') {
+        return false;
+    }
+    let (head, tail) = match rest.split_once('-') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (rest, None),
+    };
+    let letters = head.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let digits = &head[letters..];
+    letters <= 4
+        && head[..letters].bytes().all(|b| b.is_ascii_lowercase())
+        && digits.len() <= 2
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && tail.is_none_or(|tail| {
+            !tail.is_empty()
+                && tail.split('-').count() <= 3
+                && tail.split('-').all(|segment| {
+                    digits_between(segment, 1, 2)
+                        || (segment.len() <= 8 && identifier_letters(segment))
+                })
+        })
+}
+
+/// A distribution's own version: `3.0.2-0ubuntu1.15`,
+/// `7.81.0-1ubuntu1.15`, an epoch in `1:2.34-3ubuntu1`, a
+/// letter in the upstream in `1.1.1f-1ubuntu2.22`, and the
+/// plainer `1.2.3-1.1` beside them. The revision has to open
+/// with its number and name a distribution it knows, which is
+/// what separates it from a version with a value behind the
+/// hyphen, while the upstream keeps the `~rc1` and `+dfsg`
+/// spellings Debian writes. The RPM and Alpine forms already
+/// ran through the plain shapes and still do.
+///
+/// The whole spelling arrives in the case the text wrote it,
+/// the way a version's tail does. Judging the lowercased copy
+/// read base64 as a word one reader over from where that was
+/// fixed, so `1.2+dXNlcjpwYXNz-1ubuntu1` travelled in a status
+/// and a comment while `1.2-dXNlcjpw` refused beside it. Only
+/// the distribution's own name matches a copy, since it's one
+/// of a finite list and a copy of it hides nothing but its own
+/// capitals. The extra takes the tail's bargain to eight bytes
+/// (`+dfsg`, `~rc1`, and `+abcd1234` with them, as `1.2-abcd1234`
+/// does); past that the version around it has already spent a
+/// share, which keeps a dated snapshot or beta
+/// (`+git20240115`, `~beta20240115`, `+really1.1`) and refuses
+/// the full structured chunk `+synth1234` that eight bytes
+/// alone wouldn't describe.
+fn distribution_version(w: &str) -> bool {
+    const DISTRIBUTIONS: &[&str] = &[
+        "ubuntu", "debian", "mint", "raspbian", "kali", "deb", "el", "fc", "rhel", "centos",
+        "fedora", "rocky", "alma", "amzn", "suse", "opensuse", "alpine", "arch", "gentoo",
+    ];
+    let rest = match w.split_once(':') {
+        Some((epoch, rest)) => {
+            if !digits_between(epoch, 1, 2) || rest.contains(':') {
+                return false;
+            }
+            rest
+        }
+        None => w,
+    };
+    let Some((upstream, revision)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    let (upstream, extra) = match upstream.find(['~', '+']) {
+        Some(at) => (&upstream[..at], Some(&upstream[at + 1..])),
+        None => (upstream, None),
+    };
+    let upstream_ok = {
+        let parts: Vec<&str> = upstream.split('.').collect();
+        (2..=5).contains(&parts.len())
+            && parts.iter().enumerate().all(|(at, part)| {
+                // `1.1.1f`: one letter, and only at the end.
+                let digits = part.strip_suffix(|c: char| c.is_ascii_alphabetic());
+                match digits {
+                    Some(digits) if at + 1 == parts.len() => digits_between(digits, 1, 4),
+                    _ => digits_between(part, 1, 4),
+                }
+            })
+    };
+    let revision_ok = {
+        let first = revision.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=3).contains(&first) {
+            false
+        } else {
+            let rest = &revision[first..];
+            let letters = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+            let rest = &rest[letters..];
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let rest = &rest[digits..];
+            (letters == 0
+                || DISTRIBUTIONS.contains(
+                    &revision[first..first + letters]
+                        .to_ascii_lowercase()
+                        .as_str(),
+                ))
+                && digits <= 3
+                && (rest.is_empty()
+                    || rest.strip_prefix('.').is_some_and(|dotted| {
+                        dotted.split('.').count() <= 3
+                            && dotted.split('.').all(|p| digits_between(p, 1, 3))
+                    }))
+        }
+    };
+    upstream_ok
+        && revision_ok
+        && extra.is_none_or(|extra| {
+            extra.len() <= 12
+                && plain_dotted(extra)
+                && (extra.len() <= 8 || segment_budget_with(extra, 1))
+        })
+}
+
+/// A file named for when it was made, and the migration name
+/// beside it: `20240115123456_create_users.rb`,
+/// `20240115_123456_create_users.rb`,
+/// `V20240115123456__create_users.sql`, `V42__create_users.sql`,
+/// `IMG_20240115_123456.jpg`, `Screenshot_20240115-123456.png`,
+/// `app-2024-01-15-123456.log`. The calendar test knew a date
+/// and not a date with a time behind it, and the time can't
+/// become a plain component of its own, since `123456` is a
+/// real time and also the tail of the shaped value every probe
+/// carries. So the datetime answers only whole, in a filename.
+/// Words and nothing else stand around the stamp in the stem,
+/// and the extension is an extension rather than a structured
+/// segment: plain, with at most two digits of its own
+/// (`mp4`, `bz2`, `7z`, `woff2`) or a name this reader knows
+/// (`h264`, `sha256`). Judging it as a plain component alone let
+/// `20240115123456_create.abcd1234` and its `IMG_…` and Flyway
+/// spellings carry a full four-digit chunk behind the last dot
+/// while `20240115123456_synth1234.rb` refused, which is the
+/// mismatch between this sentence and the shape that an audit
+/// found. An hour of 25, a date the calendar doesn't take in
+/// any of the three spellings, a date with no time where the
+/// shape wants one, or a digit-bearing word beside the stamp
+/// all meet the ordinary shapes again.
+fn timestamped_file(w: &str) -> bool {
+    let time = |t: &str| {
+        digits_between(t, 6, 6)
+            && t[..2].parse::<u32>().is_ok_and(|h| h <= 23)
+            && t[2..4].parse::<u32>().is_ok_and(|m| m <= 59)
+            && t[4..].parse::<u32>().is_ok_and(|s| s <= 60)
+    };
+    let datetime = |t: &str| t.len() == 14 && date_digits(&t[..8]) && time(&t[8..]);
+    if !w.is_ascii() {
+        return false;
+    }
+    let Some((mut stem, extension)) = w.rsplit_once('.') else {
+        return false;
+    };
+    if extension.len() > 8
+        || !extension.bytes().any(|b| b.is_ascii_alphabetic())
+        || !plain_component(extension, true)
+        || !(extension.bytes().filter(|b| b.is_ascii_digit()).count() <= 2
+            || known_digit_component(extension, &extension.to_ascii_lowercase()))
+    {
+        return false;
+    }
+    // A compressed archive carries two extensions.
+    if matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "gz" | "xz" | "bz2" | "zst"
+    ) {
+        if let Some((before, inner)) = stem.rsplit_once('.') {
+            if identifier_letters(inner) {
+                stem = before;
+            }
+        }
+    }
+    let words = |segments: &[&str]| {
+        segments
+            .iter()
+            .all(|s| s.is_empty() || identifier_letters(s))
+    };
+    // A Flyway migration whose version isn't a stamp.
+    if let Some((version, name)) = stem.split_once("__") {
+        let version = version.strip_prefix(['V', 'v']).unwrap_or("");
+        let parts: Vec<&str> = version.split(['.', '_']).collect();
+        if !version.is_empty()
+            && parts.len() <= 3
+            && parts.iter().all(|p| digits_between(p, 1, 4))
+            && words(&name.split(['-', '_']).collect::<Vec<_>>())
+        {
+            return true;
+        }
+    }
+    let segments: Vec<&str> = stem.split(['-', '_']).collect();
+    (0..segments.len()).any(|at| {
+        let segment = segments[at];
+        // `V20240115123456` and `IMG20240115123456` glue a word
+        // to the stamp; the word still has to be a word.
+        let glued = segment
+            .len()
+            .checked_sub(14)
+            .filter(|cut| *cut <= 8)
+            .is_some_and(|cut| {
+                (cut == 0 || identifier_letters(&segment[..cut])) && datetime(&segment[cut..])
+            });
+        let span = if glued {
+            1
+        } else if date_digits(segment)
+            && segment.len() == 8
+            && segments.get(at + 1).is_some_and(|t| time(t))
+        {
+            2
+        } else if year_digits(segment)
+            && segments
+                .get(at + 1)
+                .is_some_and(|m| digits_between(m, 2, 2))
+            && segments
+                .get(at + 2)
+                .is_some_and(|d| digits_between(d, 2, 2))
+            && calendar_date(
+                segment.parse().unwrap_or(0),
+                segments[at + 1].parse().unwrap_or(0),
+                segments[at + 2].parse().unwrap_or(0),
+            )
+            && segments.get(at + 3).is_some_and(|t| time(t))
+        {
+            4
+        } else {
+            return false;
+        };
+        words(&segments[..at]) && words(&segments[at + span..])
+    })
+}
+
 /// An atom ordinary command and version text writes, however
 /// shaped the general test finds a digit in it. A listed program
 /// is the clearest case — `python3` stood in [`PROGRAMS`] and
@@ -8689,7 +9845,11 @@ fn mixed_case_base64(s: &str) -> bool {
 /// shaped test itself, so a plain key shelters nothing shaped
 /// and a shaped key is sheltered by nothing plain.
 fn ordinary_atom(w: &str, lower: &str) -> bool {
-    if PROGRAMS.contains(&lower) || family_word(lower) || architecture_word(lower) {
+    if PROGRAMS.contains(&lower)
+        || (written_as_name(w) && family_word(lower))
+        || architecture_word(lower)
+        || canonical_atom(w, lower)
+    {
         return true;
     }
     // `key=value`, both sides: `--jobs=4`,
@@ -8700,14 +9860,45 @@ fn ordinary_atom(w: &str, lower: &str) -> bool {
     // a long `a=a=a=…` atom costs its length once, and only the
     // final value meets the shaped test.
     if w.contains('=') {
+        // A glued `ssh` option is the one key past the plain
+        // length: `-oStrictHostKeyChecking=no` loses its dash
+        // to the trim and leaves 22 letters, and
+        // `oPreferredAuthentications` leaves more, while the
+        // spaced flag always ran. The one-letter flag and the
+        // CamelCase name behind it bound the shape, and the
+        // value still meets the shaped test.
+        let glued_option = |key: &str| {
+            key.len() <= 34
+                && key.starts_with('o')
+                && key[1..]
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_uppercase())
+                && identifier_shape(&key[1..])
+        };
         let mut rest = w;
         while let Some((key, value)) = rest.split_once('=') {
-            if value.is_empty() || !(key.is_empty() || plain_name(key)) {
+            if value.is_empty() || !(key.is_empty() || plain_name(key) || glued_option(key)) {
                 return false;
             }
             rest = value;
         }
-        return !strong_shaped_atom(rest);
+        // The keys and the value are one atom for the budget,
+        // since `hunter123=hunter456=no` is two chunks however
+        // plain each key is alone. A canonical final value (a
+        // timestamped file a flag points at) answers whole
+        // instead, but it spends a share doing it: leaving the
+        // keys the full share let one structured chunk ride
+        // beside it (`synth1234=…_create_users.rb`), while a
+        // year-bearing or vouched key (`backup2024=IMG_….jpg`,
+        // `cve=CVE-2021-44228`) still fits. A canonical value
+        // that's plain enough for the whole atom's budget keeps
+        // that answer, since the charge is for leaving the
+        // budget rather than for being canonical.
+        let canonical_value = rest.len() <= 96 && canonical_atom(rest, &rest.to_ascii_lowercase());
+        return (segment_budget(w)
+            || (canonical_value && segment_budget_with(&w[..w.len() - rest.len()], 1)))
+            && !strong_shaped_atom(rest);
     }
     // An image or runtime tag, a host and its port, or a file and
     // its line: the name is a name and the tag is a release, a
@@ -8715,10 +9906,27 @@ fn ordinary_atom(w: &str, lower: &str) -> bool {
     // build metadata included. A colon with a shaped word on
     // either side of it isn't a tag.
     if let Some((name, tag)) = w.rsplit_once(':') {
+        // The name and the tag add up together, build metadata
+        // included: judging them apart is what let
+        // `myapp:1.2.3+synth1234-secr5678` travel one level
+        // down from the hyphenated spelling. A canonical tag
+        // (a distribution version an image carries) answers
+        // whole and spends a share, as a canonical assignment
+        // value does, so `synth1234:CVE-2021-12345678` and
+        // `hunter123.hunter4:CVE-…` refuse while
+        // `ubuntu2204:3.0.2-0ubuntu1.15`, `openssl3:3.0.2-…` and
+        // `backup2024:CVE-2021-44228` keep running. The single
+        // structured segment beside a plain tag is still the
+        // named bargain it was (`abcd1234:20`), because that
+        // atom meets the whole budget.
         return plain_name(name)
             && !tag.is_empty()
             && tag.len() <= 64
-            && tag.split('+').all(plain_dotted);
+            && ((canonical_atom(tag, &tag.to_ascii_lowercase()) && segment_budget_with(name, 1))
+                || (segment_budget(w) && tag.split('+').all(plain_dotted)));
+    }
+    if !segment_budget(w) {
+        return false;
     }
     if w.contains('.') {
         // A filename, a host or a code path, where something
@@ -8732,25 +9940,70 @@ fn ordinary_atom(w: &str, lower: &str) -> bool {
                 !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
             })
         });
-        if (tail.bytes().any(|b| b.is_ascii_alphabetic()) || hyphenated_release) && plain_dotted(w)
+        // A rotated log and a soname, where the numbers stand
+        // behind the last dots instead of a word: `server.log.1`,
+        // `nginx.access.log.1`, `libc.so.6`,
+        // `libpython3.12.so.1.0`, `app.log.20240115`,
+        // `file.txt.1`. Wanting something alphabetical behind
+        // the last dot refused every one of them while
+        // `ld-linux-x86-64.so.2` ran through the hyphenated
+        // branch by accident of its spelling. At most three
+        // numeric parts may close the name and a word has to
+        // stand in front of them, with every part still plain
+        // and the whole name still inside the segment budget,
+        // so `synth1234.secr5678.1` and `server.log.123456`
+        // refuse beside them.
+        let numeric_suffix = {
+            let parts: Vec<&str> = w.split('.').collect();
+            let numeric = parts
+                .iter()
+                .rev()
+                .take_while(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .count();
+            (1..=3).contains(&numeric)
+                && numeric < parts.len()
+                // The part in front is a word, not just a part
+                // with a letter in it: `abc-defghij1.2` is a
+                // long hyphenated word with a dotted number
+                // behind it, and freeing it here would have
+                // undone the line the glued-release test below
+                // draws.
+                && parts[parts.len() - numeric - 1]
+                    .split(['-', '_'])
+                    .all(identifier_letters)
+        };
+        if (tail.bytes().any(|b| b.is_ascii_alphabetic()) || hyphenated_release || numeric_suffix)
+            && plain_dotted(w)
         {
             return true;
         }
-        // A release glued to a short word or a listed program:
-        // `http1.1`, `tlsv1.3`, `python3.12`, `terraform1.5`.
-        // The head stays short and unhyphenated on purpose,
-        // because a long or hyphenated word with a dotted number
-        // behind it (`syntheticsecret1.2`, `abc-defghij1.2`,
-        // `elasticsearch8.11`) isn't a version flag anyone
-        // writes, and the last of those is the price.
+        // A release glued to a short word or a listed name:
+        // `http1.1`, `tlsv1.3`, `python3.12`, `terraform1.5`,
+        // and the longer names only the list can vouch for
+        // (`elasticsearch8.11`, `timescaledb2.14`,
+        // `cockroachdb23.2`), the ones carrying a digit
+        // themselves included (`neo4j5.15`, `log4j2.20`,
+        // `slf4j2.0`), since no letter-only head reaches those.
+        // An unlisted head stays short and unhyphenated on
+        // purpose, because a long or hyphenated word with a
+        // dotted number behind it (`syntheticsecret1.2`,
+        // `abc-defghij1.2`) isn't a version flag anyone writes,
+        // and a name nobody listed is the price.
+        let release = |tail: &str| {
+            tail.contains('.')
+                && tail.split('.').count() <= 4
+                && tail.split('.').all(|part| bounded_digits(part, 4))
+        };
         let split = w.find(|c: char| c.is_ascii_digit()).unwrap_or(w.len());
         let (head, tail) = w.split_at(split);
-        return !head.is_empty()
+        return (!head.is_empty()
             && identifier_letters(head)
             && (head.len() <= 10 || PROGRAMS.contains(&head.to_ascii_lowercase().as_str()))
-            && tail.contains('.')
-            && tail.split('.').count() <= 4
-            && tail.split('.').all(|part| bounded_digits(part, 4));
+            && release(tail))
+            || PROGRAMS
+                .iter()
+                .chain(RUNTIMES)
+                .any(|name| lower.strip_prefix(name).is_some_and(release));
     }
     if w.contains(['-', '_']) {
         // A family already answered above with its own segments;
@@ -10050,10 +11303,15 @@ fn concatenated_expression(s: &str) -> Option<&str> {
         let end = s
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(s.len());
+        // Mixed-case base64 isn't an identifier, however neatly
+        // it spells one: `token: expired +dXNlcjpwYXNz` travelled
+        // as code while the atom test beside it called the same
+        // word shaped in every other seat.
         (end > 0
             && s.bytes()
                 .next()
-                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_'))
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && !mixed_case_base64(&s[..end]))
         .then_some((&s[..end], &s[end..]))
     }
     let (first, mut rest) = ident(rest)?;
@@ -10278,125 +11536,311 @@ fn scheme_prose_word(word: &str) -> bool {
     )
 }
 
-/// What follows a scheme, with the prose nouns off: the rest of the
-/// text, and whether anything came off.
-fn scheme_rest(rest: &str) -> &str {
-    let mut rest = trim_spacing_start(rest);
-    loop {
+/// What follows a scheme, with the prose nouns off.
+///
+/// One strip walks a whole chain, so it records where the chain
+/// ended for every place it stood in it, the way the YAML strip
+/// does. That sharing is the whole fix rather than a bound on how
+/// many nouns may stand in front of a value: `token` is both a
+/// prose noun and the name the line reader, the header reader and
+/// the named scrubber each ask about, so every occurrence in a
+/// line of that word stripped every noun behind it, several times
+/// per ask, and a value behind any cap somebody chose would have
+/// stopped being the value its scheme carried. The strip is a
+/// function of the slice alone, and an answer is keyed by where
+/// the slice starts and where it ends in one shared text, so a
+/// chain cut at a line, the same chain read whole and a chain
+/// whose tail differs each keep their own answer. A slice that
+/// doesn't stand in the shared text isn't cached at all.
+fn scheme_rest_shared<'a>(rest: &'a str, shared: Option<SharedValues<'_>>) -> &'a str {
+    let mut work = 0;
+    let answer = scheme_rest_work(rest, shared, &mut work);
+    if let Some(shared) = shared {
+        shared.note(work);
+    }
+    answer
+}
+
+/// That strip, charging the spacing each step trims, the bare
+/// letters it reads at the front, and one step for an answer it
+/// borrowed, so a test can hold a prose chain to its length
+/// without a clock.
+fn scheme_rest_work<'a>(
+    mut rest: &'a str,
+    shared: Option<SharedValues<'_>>,
+    work: &mut usize,
+) -> &'a str {
+    let original = rest;
+    let bounds =
+        shared.and_then(|shared| shared.offset(rest).map(|at| (shared, at, at + rest.len())));
+    let mut visited = Vec::new();
+    let answer = loop {
+        // The place as the caller left it and the trimmed place
+        // below both get recorded, since callers stand in the
+        // spacing behind a scheme's name as readily as on a noun.
+        // A chain another ask already settled answers from either.
+        if let Some((shared, at, end)) = bounds {
+            let start = at + (original.len() - rest.len());
+            if let Some(result) = shared
+                .cache
+                .scheme_strips
+                .borrow()
+                .get(&(start, end))
+                .copied()
+            {
+                *work += 1;
+                break &original[result - at..];
+            }
+            visited.push(start);
+        }
+        let trimmed = trim_spacing_start(rest);
+        *work += rest.len() - trimmed.len() + 1;
+        rest = trimmed;
+        if let Some((shared, at, end)) = bounds {
+            let start = at + (original.len() - rest.len());
+            if let Some(result) = shared
+                .cache
+                .scheme_strips
+                .borrow()
+                .get(&(start, end))
+                .copied()
+            {
+                *work += 1;
+                break &original[result - at..];
+            }
+            visited.push(start);
+        }
         // The bare letters at the front decide this from their
         // own bytes. Searching the remainder for spacing instead
         // made a line with no spacing in it cost its square: every
         // scheme name in `token=expired;` repeated read the suffix
-        // behind it looking for a space that wasn't there, and the
-        // index counter couldn't see it because this reader stands
-        // outside the index. Only a bare noun comes off either
+        // behind it looking for a space that wasn't there, where no
+        // counter could see it at the time. Only a bare noun comes off either
         // way, since `$TOKEN` trims to the word `token` and
         // skipping the reference itself is what left a curl
         // snippet's URL standing as the value, so punctuation or
         // a digit behind the letters answers no exactly as the
         // search did.
         let word_end = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+        *work += word_end + 1;
         if word_end == 0
             || !rest[word_end..].chars().next().is_some_and(spacing_char)
             || !scheme_prose_word(&rest[..word_end])
         {
-            return rest;
+            break rest;
         }
-        rest = trim_spacing_start(&rest[word_end..]);
+        rest = &rest[word_end..];
+    };
+    if let Some((shared, at, end)) = bounds {
+        let result = at + (original.len() - answer.len());
+        let mut held = shared.cache.scheme_strips.borrow_mut();
+        for start in visited {
+            held.insert((start, end), result);
+        }
     }
+    answer
 }
 
-/// Whether the text behind a scheme name holds a credential: a
-/// material value, or the `name=value` pairs Digest, Hawk and
-/// Signature carry, `response=` included. A variable reference and
-/// a status word hold nothing, so `Bearer $TOKEN` in a curl snippet
-/// runs the way it should.
-fn scheme_value_credential(rest: &str) -> bool {
-    scheme_value_with(rest, false, None)
+/// What the `name=value` pairs from one place said together: how
+/// many stood there, where the reading stopped, whether any of
+/// them held something, and whether every one only described its
+/// scheme. That's everything either caller ever asked the pairs,
+/// so it's what one text shares instead of a list every suffix
+/// would clone.
+#[derive(Clone, Copy)]
+struct SchemePairs {
+    count: usize,
+    end: usize,
+    material: bool,
+    descriptive: bool,
 }
 
-/// The `name=value` pairs a scheme's value opens with, when it
-/// opens with one. A Digest, Hawk or Signature value is pairs
-/// from its first word; an `=` somewhere behind a reference is a
-/// curl snippet's query string, and reading the whole suffix for
-/// one at every scheme on a line was both the wrong answer and a
-/// square.
-fn scheme_pair_assignments(rest: &str) -> Vec<LineAssignment<'_>> {
-    scheme_pairs(rest).0
+/// Whether a scheme's value opens with a pair at all, which the
+/// first pair alone decides. Asking for every pair instead made a
+/// caller that only wanted that answer walk the pairs behind
+/// every scheme on a line.
+fn scheme_has_pair(rest: &str) -> bool {
+    let at = rest.len() - rest.trim_start_matches(['"', '\'', '`']).len();
+    scheme_pair_step(rest, at, &mut 0).is_some()
 }
 
-/// The pairs and the byte behind the last of them, read one pair
-/// at a time from the first word. The reading stops where the
-/// pairs do — at a bare word, a comment, or the next scheme — so
-/// a line of challenges costs its length rather than the square
-/// of it, and what stands behind the pairs answers as trailing
-/// text instead of lending the first scheme every later pair.
-fn scheme_pairs(rest: &str) -> (Vec<LineAssignment<'_>>, usize) {
-    let mut out = Vec::new();
-    let mut at = rest.len() - rest.trim_start_matches(['"', '\'', '`']).len();
-    loop {
-        let head = &rest[at..];
-        let key_end = head
+/// One pair at `at`, as its key, where its value starts, and where
+/// the next pair stands or the reading stops. The reading stops
+/// where the pairs do — at a bare word, a comment, or the next
+/// scheme — and what stands behind them answers as trailing text
+/// instead of lending the first scheme every later pair. The
+/// counter charges the bytes the step scans, the peek at a bare
+/// word behind the last pair included.
+fn scheme_pair_step<'a>(
+    rest: &'a str,
+    at: usize,
+    work: &mut usize,
+) -> Option<(&'a str, usize, Option<usize>, usize)> {
+    let head = &rest[at..];
+    let key_end = head
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .unwrap_or(head.len());
+    *work += key_end + 1;
+    if key_end == 0 {
+        return None;
+    }
+    let after_key = at + key_end;
+    let sep_at =
+        after_key + (rest[after_key..].len() - trim_spacing_start(&rest[after_key..]).len());
+    *work += sep_at - after_key + 1;
+    if !rest[sep_at..].starts_with('=') {
+        return None;
+    }
+    let value_at = sep_at + 1;
+    // The value, quoted whole or up to its separator, and then
+    // the separator itself when one stands there.
+    let value = trim_spacing_start(&rest[value_at..]);
+    let value_start = rest.len() - value.len();
+    let mut end = if let Some((_, len, _)) = quoted_run(value) {
+        value_start + len
+    } else {
+        value_start
+            + value
+                .find(|c: char| spacing_char(c) || matches!(c, ',' | ';' | '}' | ']' | ')'))
+                .unwrap_or(value.len())
+    };
+    let tail = trim_spacing_start(&rest[end..]);
+    let tail_at = rest.len() - tail.len();
+    *work += tail_at - value_at + 1;
+    if tail.starts_with([',', ';']) {
+        end = tail_at + 1;
+        let next = end + (rest[end..].len() - trim_spacing_start(&rest[end..]).len());
+        *work += next - tail_at;
+        // A comment behind the separator isn't another pair.
+        if comment_line(&rest[next..]) {
+            return Some((&rest[at..after_key], value_at, None, next));
+        }
+        return Some((&rest[at..after_key], value_at, Some(next), next));
+    }
+    // Space-separated pairs continue; anything else is the
+    // trailing text.
+    if tail_at > end && !tail.is_empty() && !comment_line(tail) {
+        // Peek: only a pair continues the reading, so a bare word
+        // ends it here with the trailing text intact.
+        let key_end = tail
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-            .unwrap_or(head.len());
-        if key_end == 0 {
-            break;
+            .unwrap_or(tail.len());
+        *work += key_end + 1;
+        if key_end > 0 && trim_spacing_start(&tail[key_end..]).starts_with('=') {
+            return Some((&rest[at..after_key], value_at, Some(tail_at), tail_at));
         }
-        let after_key = at + key_end;
-        let sep_at =
-            after_key + (rest[after_key..].len() - trim_spacing_start(&rest[after_key..]).len());
-        if !rest[sep_at..].starts_with('=') {
-            break;
-        }
-        let value_at = sep_at + 1;
-        out.push(LineAssignment {
-            key_start: at,
-            key: &rest[at..after_key],
-            sep_at,
-            value_at,
-            tight: sep_at == after_key,
-        });
-        // The value, quoted whole or up to its separator, and then
-        // the separator itself when one stands there.
-        let value = trim_spacing_start(&rest[value_at..]);
-        let value_start = rest.len() - value.len();
-        let mut end = if let Some((_, len, _)) = quoted_run(value) {
-            value_start + len
-        } else {
-            value_start
-                + value
-                    .find(|c: char| spacing_char(c) || matches!(c, ',' | ';' | '}' | ']' | ')'))
-                    .unwrap_or(value.len())
-        };
-        let tail = trim_spacing_start(&rest[end..]);
-        let tail_at = rest.len() - tail.len();
-        if tail.starts_with([',', ';']) {
-            end = tail_at + 1;
-            at = end + (rest[end..].len() - trim_spacing_start(&rest[end..]).len());
-            // A comment behind the separator isn't another pair.
-            if comment_line(&rest[at..]) {
-                return (out, at);
-            }
-            continue;
-        }
-        // Space-separated pairs continue; anything else is the
-        // trailing text.
-        if tail_at > end && !tail.is_empty() && !comment_line(tail) {
-            at = tail_at;
-            // Peek: only a pair continues the reading, which the
-            // loop's own key question decides, so a bare word ends
-            // it here with the trailing text intact.
-            let key_end = tail
-                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-                .unwrap_or(tail.len());
-            if key_end > 0 && trim_spacing_start(&tail[key_end..]).starts_with('=') {
-                continue;
-            }
-        }
-        return (out, end);
     }
-    (out, at)
+    Some((&rest[at..after_key], value_at, None, end))
 }
+
+/// The pairs a scheme's value opens with, shared by the text
+/// around them.
+///
+/// A Digest, Hawk or Signature value is pairs from its first word,
+/// and each pair's value can read as a scheme whose pairs are
+/// everything behind it, so `token=token` repeated made the first
+/// call walk the pairs, then the pairs behind the first, and so
+/// on. One reading walks the steps a cache hasn't settled and
+/// folds them from the end, recording what the pairs from every
+/// pair-start said together. Folding backwards matters twice: a
+/// pair's own value question finds the summary behind it already
+/// standing, and sixteen thousand pairs cost no stack. Nothing
+/// caps the reading, so a shaped pair at the very end still
+/// belongs to its scheme.
+///
+/// A summary is keyed by where its pair starts and where the
+/// slice ends in one shared text, as every other answer here is,
+/// because the end is part of the question. The material question
+/// behind one cache never changes — one cache belongs to one
+/// index, to the anchor reader's line, or to a single unshared
+/// scheme call — and the summary doesn't depend on the caller's
+/// strictness, since a pair's value always meets the same reader.
+fn scheme_pairs_shared(
+    rest: &str,
+    index: Option<&LineIndex<'_>>,
+    shared: Option<SharedValues<'_>>,
+) -> SchemePairs {
+    let first = rest.len() - rest.trim_start_matches(['"', '\'', '`']).len();
+    let bounds =
+        shared.and_then(|shared| shared.offset(rest).map(|at| (shared, at, at + rest.len())));
+    // The steps nobody has settled yet, until a summary the cache
+    // holds or the place the pairs stop.
+    let mut steps = Vec::new();
+    let mut at = first;
+    let mut tail = loop {
+        if let Some((shared, base, end)) = bounds {
+            if let Some(held) = shared
+                .cache
+                .scheme_pairs
+                .borrow()
+                .get(&(base + at, end))
+                .copied()
+            {
+                shared.note(1);
+                break SchemePairs {
+                    end: held.end - base,
+                    ..held
+                };
+            }
+        }
+        let mut work = 0;
+        let Some((key, value_at, next, end)) = scheme_pair_step(rest, at, &mut work) else {
+            if let Some((shared, _, _)) = bounds {
+                shared.note(work);
+            }
+            break SchemePairs {
+                count: 0,
+                end: at,
+                material: false,
+                descriptive: true,
+            };
+        };
+        if let Some((shared, _, _)) = bounds {
+            shared.note(work);
+        }
+        steps.push((at, key, value_at, end));
+        match next {
+            // A step that doesn't move would walk forever; the
+            // separator and the key say one always does, and this
+            // keeps that a fact of the code rather than of the
+            // reading.
+            Some(next) if next > at => at = next,
+            _ => {
+                break SchemePairs {
+                    count: 0,
+                    end,
+                    material: false,
+                    descriptive: true,
+                }
+            }
+        }
+    };
+    for (at, key, value_at, _) in steps.into_iter().rev() {
+        let descriptive = descriptive_pair(key);
+        let material = if descriptive {
+            descriptive_pair_shaped(key, &rest[value_at..])
+        } else {
+            value_material_shared(&rest[value_at..], Trailing::Scheme, index, shared)
+        };
+        tail = SchemePairs {
+            count: tail.count + 1,
+            end: tail.end,
+            material: material || tail.material,
+            descriptive: descriptive && tail.descriptive,
+        };
+        if let Some((shared, base, end)) = bounds {
+            shared.cache.scheme_pairs.borrow_mut().insert(
+                (base + at, end),
+                SchemePairs {
+                    end: base + tail.end,
+                    ..tail
+                },
+            );
+        }
+    }
+    tail
+}
+
 fn descriptive_pair(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
@@ -10468,8 +11912,12 @@ fn descriptive_pair_shaped(key: &str, rest: &str) -> bool {
     !ordinary && strong_shaped_word(value)
 }
 
-/// [`scheme_value_credential`], with the strict scans' trailing
-/// question when `strict` stands: a plain word spaced beside a
+/// Whether the text behind a scheme name holds a credential: a
+/// material value, or the `name=value` pairs Digest, Hawk and
+/// Signature carry, `response=` included. A variable reference and
+/// a status word hold nothing, so `Bearer $TOKEN` in a curl snippet
+/// runs the way it should. The strict scans' trailing question
+/// stands when `strict` does: a plain word spaced beside a
 /// redaction marker is material in a header or a request body,
 /// while a sentence about the marker keeps running in a field.
 fn scheme_value_with(rest: &str, strict: bool, index: Option<&LineIndex<'_>>) -> bool {
@@ -10482,6 +11930,30 @@ fn scheme_value_shared(
     index: Option<&LineIndex<'_>>,
     shared: Option<SharedValues<'_>>,
 ) -> bool {
+    // A caller with no index around it still shares within its
+    // own call, because a header's Digest value recurses through
+    // its pairs exactly as a line's does. The cache covers the
+    // value alone and the trailing questions keep meeting no
+    // index, so only the cost changes.
+    let (cache, work);
+    let shared = match shared {
+        Some(shared) => Some(shared),
+        None => {
+            cache = ValueCache::default();
+            work = std::cell::Cell::new(0);
+            Some(SharedValues {
+                text: rest,
+                cache: &cache,
+                work: &work,
+            })
+        }
+    };
+    // The nouns come off before the cache is asked, because
+    // what's behind them is the whole question: every noun in a
+    // chain in front of one long value used to read that value's
+    // pairs and word again, however cheaply the strip itself
+    // had answered.
+    let rest = scheme_rest_shared(rest, shared);
     let bounds =
         shared.and_then(|shared| shared.offset(rest).map(|at| (shared, at, at + rest.len())));
     if let Some((shared, at, end)) = bounds {
@@ -10520,7 +11992,6 @@ fn scheme_value_inner(
             trailing_material_with(t, Trailing::Scheme, index)
         }
     };
-    let rest = scheme_rest(rest);
     if rest.is_empty() {
         return false;
     }
@@ -10537,24 +12008,18 @@ fn scheme_value_inner(
     // anything else with something in it is the credential or the
     // nonce it answers, and a descriptive pair holding a shaped
     // value answers for that value too.
-    let (assignments, pairs_end) = scheme_pairs(rest);
-    if !assignments.is_empty() {
-        if assignments.iter().any(|a| {
-            if descriptive_pair(a.key) {
-                descriptive_pair_shaped(a.key, &rest[a.value_at..])
-            } else {
-                value_material_shared(&rest[a.value_at..], Trailing::Scheme, index, shared)
-            }
-        }) {
+    let pairs = scheme_pairs_shared(rest, index, shared);
+    if pairs.count > 0 {
+        if pairs.material {
             return true;
         }
-        if assignments.iter().all(|a| descriptive_pair(a.key)) {
+        if pairs.descriptive {
             // A challenge describing itself holds no credential,
             // though a shaped word standing bare beside its pairs
             // or in a comment after them still counts. The realm's
             // own value doesn't answer here, however it's spelled,
             // because the pairs themselves already answered.
-            return strong_shaped_with(&rest[pairs_end..], Trailing::Scheme, index);
+            return strong_shaped_with(&rest[pairs.end..], Trailing::Scheme, index);
         }
         if !contains_spacing_shared(rest, shared) {
             // One opaque run that happens to hold `=` padding.
@@ -10563,7 +12028,7 @@ fn scheme_value_inner(
         // Padding with words behind it is still one opaque value,
         // so it meets the word reading below rather than running
         // for having an `=` in it.
-        if assignments.len() > 1 {
+        if pairs.count > 1 {
             return false;
         }
     }
@@ -10983,7 +12448,7 @@ fn credential_value_with(
         s = &s[1..];
     }
     if let Some((inner, len, _)) = quoted_run(s) {
-        if nonmaterial_value(inner) {
+        if nonmaterial_value_shared(inner, index, shared) {
             return trailing_material_with(&s[len..], mode, index);
         }
         return true;
@@ -11240,7 +12705,10 @@ fn ordinary_prose_word(first: &str) -> bool {
         return false;
     }
     // A family first, because its own hyphens aren't prose joins.
-    if family_word(&w.to_ascii_lowercase()) {
+    // The written case answers beside the copy, since a family's
+    // short tail lowercases base64 into a word (`jwt
+    // sha256-dXNlcjpw tokens`).
+    if written_as_name(w) && family_word(&w.to_ascii_lowercase()) {
         return true;
     }
     // The punctuation prose joins words by, each part answering
@@ -11259,7 +12727,7 @@ fn ordinary_prose_part(w: &str) -> bool {
     }
     let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
     let lower = w.to_ascii_lowercase();
-    if family_word(&lower) {
+    if written_as_name(w) && family_word(&lower) {
         return true;
     }
     // A number or a release: `5`, `401`, `2.0`, `v2`, `v2.0`.
@@ -11301,7 +12769,8 @@ fn scheme_value_span<'a>(line: &'a str, at: usize, index: Option<&LineIndex<'_>>
     // A prose noun in the gap isn't the value, here as in the
     // reader itself: `Bearer token` with its value on the next
     // line still joins the two.
-    let start = at + (after.len() - scheme_rest(after).len());
+    let shared = index.map(|index| index.shared());
+    let start = at + (after.len() - scheme_rest_shared(after, shared).len());
     let mut end = line_end(start);
     loop {
         if end >= line.len() {
@@ -11309,7 +12778,7 @@ fn scheme_value_span<'a>(line: &'a str, at: usize, index: Option<&LineIndex<'_>>
         }
         let held = line[..end].trim_end_matches([' ', '\t']);
         let pairs =
-            held.ends_with(',') && !scheme_pair_assignments(scheme_rest(&line[at..end])).is_empty();
+            held.ends_with(',') && scheme_has_pair(scheme_rest_shared(&line[at..end], shared));
         if !held.ends_with('\\') && !pairs {
             break;
         }
@@ -11348,8 +12817,15 @@ fn scheme_value_span<'a>(line: &'a str, at: usize, index: Option<&LineIndex<'_>>
 /// the way the rest of that reading does, while a line of text
 /// ends a query at the spacing that ends its token, so a
 /// sentence behind a link isn't the link's query. A scheme's
-/// `://` opens a fresh target, which is what lets a list carry
-/// a fragment and a query in one token. Escapes have already
+/// `://` opens a fresh target only where no query is already
+/// open, which is what lets a list carry a fragment and a query
+/// in one token (`https://a.com#frag,https://b.com?x=Bearer+…`
+/// refuses for the second link's query) without letting three
+/// characters in a parameter value switch the `+` off for the
+/// rest of one: `user?x=://Bearer+…` holds no scheme at all,
+/// and the canonical nested link `user?next=https://e.com/
+/// Bearer+…` stands after the first `?` and before any `#`, so
+/// by the rule above it's the outer query whole. Escapes have already
 /// come off where a caller decodes, so `%2B` in a query answers
 /// as the `+` it decoded to; `?q=C%2B%2B` still runs, because
 /// no scheme stands beside it. Replacing one byte with one byte
@@ -11373,8 +12849,20 @@ fn query_plus_spaced(text: &str, one_value: bool) -> Option<String> {
             }
             continue;
         }
-        if c == ':' && text[at..].starts_with("://") {
-            seat = Seat::Path;
+        if c == ':' && seat != Seat::Query && text[at..].starts_with("://") {
+            // Only a scheme opens a fresh target. The run in
+            // front of the colon has to be one outright, so a
+            // bare `://` inside a fragment keeps the fragment's
+            // `+` the way a `?` inside one does.
+            let scheme = &text[..at];
+            let scheme = &scheme[scheme
+                .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
+                .map_or(0, |e| {
+                    e + text[e..].chars().next().map_or(1, char::len_utf8)
+                })..];
+            if valid_scheme(scheme) {
+                seat = Seat::Path;
+            }
             continue;
         }
         match c {
@@ -11397,9 +12885,13 @@ fn query_plus_spaced(text: &str, one_value: bool) -> Option<String> {
 fn scheme_line_with(line: &str, index: Option<&LineIndex<'_>>, one_value: bool) -> bool {
     // A query's `+` is spacing, and the index has to be the
     // spaced text's own: its atoms are the words the `+` joined.
+    // A name answers on the spaced reading too, since
+    // `user?password+FAKE-…` is the same query a scheme spills
+    // in, and no other caller ever sees that reading.
     if let Some(spaced) = query_plus_spaced(line, one_value) {
         let own = index.map(|_| LineIndex::new(&spaced));
-        return scheme_line_with(&spaced, own.as_ref(), one_value);
+        return scheme_line_with(&spaced, own.as_ref(), one_value)
+            || spaced_line_credential(&spaced, &[], own.as_ref());
     }
     let lower = line.to_ascii_lowercase();
     // A scheme's name inside a variable reference is the
@@ -11410,6 +12902,22 @@ fn scheme_line_with(line: &str, index: Option<&LineIndex<'_>>, one_value: bool) 
     // `?per_page=100` beside them, while the quoted curl spelling
     // ran only because its closing quote wasn't spacing.
     let mut spans: Option<Vec<(usize, usize)>> = None;
+    // What one value's head said, by the value itself, the scheme
+    // and the two spellings the prose question reads. Every noun
+    // in a chain leaves the same value behind it, so without this
+    // each one read a long value's first pair, first word and word
+    // count again, and the strip's sharing only moved the square
+    // from the nouns to the value behind them.
+    #[derive(Clone, Copy)]
+    struct Head {
+        paired: bool,
+        prose: bool,
+        first_shaped: bool,
+        behind_at: usize,
+        words: usize,
+    }
+    let mut heads: std::collections::HashMap<(usize, usize, &str, bool, bool), Head> =
+        std::collections::HashMap::new();
     for scheme in AUTH_SCHEMES {
         let mut search = 0;
         while let Some(rel) = lower[search..].find(scheme) {
@@ -11437,31 +12945,59 @@ fn scheme_line_with(line: &str, index: Option<&LineIndex<'_>>, one_value: bool) 
             if line[..at].ends_with('<') || line[..at].ends_with("</") {
                 continue;
             }
-            let value = scheme_rest(after);
+            let value = scheme_rest_shared(after, index.map(|index| index.shared()));
             if !scheme_value_with(after, false, index) {
                 continue;
             }
-            let paired = !scheme_pair_assignments(value).is_empty();
-            let first = value
-                .trim_start_matches(['"', '\'', '`'])
-                .split(spacing_char)
-                .next()
-                .unwrap_or("");
-            let prose = !after.starts_with('\t')
-                && scheme_prose(scheme, &line[at..at + scheme.len()], value);
-            // Prose's first word isn't the credential, however
-            // shaped a digit makes it look; what stands behind
-            // that word in the scheme's segment still answers.
-            let behind = if prose {
-                value[value.find(spacing_char).unwrap_or(value.len())..]
-                    .trim_start_matches(spacing_char)
-            } else {
-                value
-            };
+            let spelled = &line[at..at + scheme.len()];
+            let Head {
+                paired,
+                prose,
+                first_shaped,
+                behind_at,
+                words,
+            } = *heads
+                .entry((
+                    value.as_ptr() as usize,
+                    value.len(),
+                    scheme,
+                    spelled.chars().any(|c| c.is_uppercase()),
+                    after.starts_with('\t'),
+                ))
+                .or_insert_with(|| {
+                    let first = value
+                        .trim_start_matches(['"', '\'', '`'])
+                        .split(spacing_char)
+                        .next()
+                        .unwrap_or("");
+                    let prose = !after.starts_with('\t') && scheme_prose(scheme, spelled, value);
+                    // Prose's first word isn't the credential,
+                    // however shaped a digit makes it look; what
+                    // stands behind that word in the scheme's
+                    // segment still answers.
+                    let behind_at = if prose {
+                        let rest = &value[value.find(spacing_char).unwrap_or(value.len())..];
+                        value.len() - rest.trim_start_matches(spacing_char).len()
+                    } else {
+                        0
+                    };
+                    Head {
+                        paired: scheme_has_pair(value),
+                        prose,
+                        first_shaped: credential_shaped_word(
+                            first.trim_matches(['"', '\'', '`', ',', ';']),
+                        ),
+                        behind_at,
+                        words: value
+                            .split(spacing_char)
+                            .filter(|w| !w.is_empty())
+                            .take(2)
+                            .count(),
+                    }
+                });
             if paired
-                || (!prose
-                    && credential_shaped_word(first.trim_matches(['"', '\'', '`', ',', ';'])))
-                || strong_shaped_with(behind, Trailing::Scheme, index)
+                || (!prose && first_shaped)
+                || strong_shaped_with(&value[behind_at..], Trailing::Scheme, index)
             {
                 return true;
             }
@@ -11479,11 +13015,6 @@ fn scheme_line_with(line: &str, index: Option<&LineIndex<'_>>, one_value: bool) 
                 || prefix.ends_with([':', '=', ';', ',', '"', '\'', '`', '(', '[', '{', '|'])
                 || (from == 0 && prefix.chars().all(|c| !c.is_alphabetic()));
             // A lone value, or a header's value with words after it.
-            let words = value
-                .split(spacing_char)
-                .filter(|w| !w.is_empty())
-                .take(2)
-                .count();
             let prefix = if empty { "" } else { prefix };
             if prose {
                 continue;
@@ -11500,6 +13031,91 @@ fn scheme_line_with(line: &str, index: Option<&LineIndex<'_>>, one_value: bool) 
 /// Markdown table row, and a credential name beside a shaped value
 /// wherever they stand, which is the reading the scrubber always
 /// gave free text while the call itself ran.
+/// Whether the word at `index` opens a command's user pair
+/// (`-u`, `--user`, `--proxy-user`, `-U`, glued or spaced) with
+/// a material password, however spacing and quotes split it.
+/// The call's reader and the named scrubber ask this one
+/// question, because two copies are how they drifted apart.
+///
+/// Splitting words on the shared predicate is what orphaned the
+/// value in `curl -u user:<U+200B>FAKE-…`: the pair became the
+/// word `user:` with an empty password, and the value behind it
+/// belonged to nobody, in the fake and in the searched audit
+/// alike. An empty password claims the word that follows, a
+/// colon standing as its own word or at the head of the next
+/// one joins the same way, and a quoted flag or pair answers
+/// as the bare one does. What the claim doesn't take is the
+/// command's own next piece — an address or a flag — because
+/// `curl -u user: https://e.com/a` asks for a prompt rather
+/// than spelling a password, and a reference or a status word
+/// stays nonmaterial as before.
+fn command_pair_credential(words: &[&str], index: usize) -> bool {
+    fn bare(w: &str) -> &str {
+        w.trim_matches(['"', '\'', '`', ',', ';'])
+    }
+    let material = |pass: &str| {
+        let pass = bare(pass);
+        !pass.is_empty() && !nonmaterial_value(pass)
+    };
+    let claimed = |next: &str| {
+        let next = bare(next);
+        !next.contains("://")
+            && !next.starts_with("//")
+            && !(next.starts_with('-')
+                && next.len() > 1
+                && next[1..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || c == '-'))
+            && material(next)
+    };
+    let word = bare(words[index]);
+    let (first, following) = if matches!(word, "-u" | "--user" | "--proxy-user" | "-U") {
+        match words.get(index + 1) {
+            Some(w) => (*w, index + 2),
+            None => return false,
+        }
+    } else if let Some(rest) = word
+        .strip_prefix("--user=")
+        .or_else(|| word.strip_prefix("--proxy-user="))
+    {
+        (rest, index + 1)
+    } else if let Some(rest) = word
+        .strip_prefix("-u")
+        .or_else(|| word.strip_prefix("-U"))
+        .filter(|r| !r.is_empty() && !r.starts_with('-'))
+    {
+        (rest, index + 1)
+    } else {
+        return false;
+    };
+    // `--user=` with spacing behind the `=` leaves the pair
+    // whole in the next word.
+    let (first, following) = if bare(first).is_empty() {
+        match words.get(following) {
+            Some(w) => (*w, following + 1),
+            None => return false,
+        }
+    } else {
+        (first, following)
+    };
+    let first = bare(first);
+    match first.split_once(':') {
+        Some((_, pass)) if !bare(pass).is_empty() => material(pass),
+        Some(_) => words.get(following).is_some_and(|next| claimed(next)),
+        None => match words.get(following).map(|w| bare(w)) {
+            Some(next) if next.starts_with(':') => {
+                let pass = &next[1..];
+                if bare(pass).is_empty() {
+                    words.get(following + 1).is_some_and(|next| claimed(next))
+                } else {
+                    material(pass)
+                }
+            }
+            _ => false,
+        },
+    }
+}
+
 fn spaced_line_credential(
     line: &str,
     anchors: &[(String, bool)],
@@ -11570,25 +13186,9 @@ fn spaced_line_credential(
         if embedded_url_credential(line) {
             return true;
         }
-        for (index, (_, word)) in words.iter().enumerate() {
-            let pair = if matches!(*word, "-u" | "--user" | "--proxy-user" | "-U") {
-                words.get(index + 1).map(|(_, w)| *w)
-            } else if let Some(rest) = word
-                .strip_prefix("--user=")
-                .or_else(|| word.strip_prefix("--proxy-user="))
-            {
-                Some(rest)
-            } else {
-                word.strip_prefix("-u").filter(|r| r.contains(':'))
-            };
-            if pair.is_some_and(|pair| {
-                pair.split_once(':').is_some_and(|(_, pass)| {
-                    !pass.trim_matches(['"', '\'', '`', ',', ';']).is_empty()
-                        && !nonmaterial_value(pass.trim_matches(['"', '\'', '`', ',', ';']))
-                })
-            }) {
-                return true;
-            }
+        let placed: Vec<&str> = words.iter().map(|(_, w)| *w).collect();
+        if (0..placed.len()).any(|index| command_pair_credential(&placed, index)) {
+            return true;
         }
     }
     for (index, (word_at, word)) in words.iter().enumerate() {
@@ -11605,7 +13205,14 @@ fn spaced_line_credential(
             // field, not a shaped value for the reference.
             continue;
         }
-        let key = word.trim_matches(['*', '`', '"', '\'', ',', ';', '(', '[', '{', '<']);
+        // A name glued to a query's marks is still the name:
+        // `user?password+FAKE-…` arrives here spaced, with the
+        // name riding on the endpoint in front of it.
+        let key = word
+            .trim_matches(['*', '`', '"', '\'', ',', ';', '(', '[', '{', '<'])
+            .rsplit(['?', '&', '#'])
+            .next()
+            .unwrap_or("");
         if key.is_empty()
             || key.contains(['=', ':', '/'])
             || !key.bytes().all(|b| {
@@ -11791,7 +13398,11 @@ fn yaml_anchors_work(text: &str, work: &mut usize) -> Vec<(String, bool)> {
             *work += name.len() + 1;
             let value = trim_spacing_start(&rest[name.len()..]);
             let material = !value.is_empty()
-                && !nonmaterial_value(value.trim_end_matches([',', '}', ']']))
+                && !nonmaterial_value_shared(
+                    value.trim_end_matches([',', '}', ']']),
+                    None,
+                    Some(shared),
+                )
                 && value_material_shared(value, Trailing::Config, None, Some(shared));
             let under = value.is_empty()
                 && lines[index + 1..]
@@ -12371,6 +13982,7 @@ fn gql_value(text: &str, i: &mut usize, depth: usize) -> bool {
     match rest.bytes().next() {
         Some(b'$') => {
             *i += 1;
+            gql_skip(text, i, false);
             gql_name(text, i).is_some()
         }
         Some(b'"') => gql_string(text, i),
@@ -12554,9 +14166,9 @@ fn gql_selection_set(
 /// order mark aside: an operation or fragment, or a selection set
 /// that isn't JSON.
 fn looks_like_graphql(text: &str) -> bool {
-    let mut rest = text.trim().trim_start_matches('\u{feff}').trim_start();
+    let mut rest = trim_spacing_start(trim_spacing(text).trim_start_matches('\u{feff}'));
     while rest.starts_with('#') {
-        rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
+        rest = trim_spacing_start(rest.split_once('\n').map_or("", |(_, r)| r));
     }
     if rest.starts_with('{') {
         // A bare brace answers by GraphQL's grammar rather than by
@@ -12689,7 +14301,7 @@ fn graphql_feeding_default(text: &str) -> Option<usize> {
         }
     }
     fn value_material(text: &str, at: usize, end: usize) -> bool {
-        let value = text[at..end].trim();
+        let value = trim_spacing(&text[at..end]);
         if value.starts_with('"') {
             return graphql_string_at(value, 0).is_some_and(|(s, _)| !nonmaterial_value(&s));
         }
@@ -12753,6 +14365,7 @@ fn graphql_feeding_default(text: &str) -> Option<usize> {
                 }
                 Some(b'$') => {
                     at += 1;
+                    gql_skip(text, &mut at, false);
                     if let Some(variable) = gql_name(text, &mut at) {
                         out.push(variable.to_string());
                     }
@@ -12820,6 +14433,7 @@ fn graphql_feeding_default(text: &str) -> Option<usize> {
             Some(b'$') => {
                 let start = i;
                 i += 1;
+                gql_skip(text, &mut i, false);
                 let Some(name) = gql_name(text, &mut i).map(str::to_string) else {
                     continue;
                 };
@@ -12992,9 +14606,15 @@ fn graphql_credential(text: &str) -> bool {
                     i += 1;
                 }
                 let name = &text[start..i];
-                let variable = text[..start].trim_end().ends_with('$');
-                let after = text[i..].trim_start();
-                let Some(value) = after.strip_prefix(':').map(str::trim_start) else {
+                // The shared predicate on both sides of the name,
+                // as in every other reader: trimming with
+                // `str::trim_start` left an invisible mark before
+                // the colon standing, so `token<U+200B>: "…"` never
+                // met its separator in a document although the
+                // config spelling refused.
+                let variable = text[..start].trim_end_matches(spacing_char).ends_with('$');
+                let after = trim_spacing_start(&text[i..]);
+                let Some(value) = after.strip_prefix(':').map(trim_spacing_start) else {
                     continue;
                 };
                 if !(credential_key(name) || method_override_key(name)) {
@@ -13006,7 +14626,7 @@ fn graphql_credential(text: &str) -> bool {
                 let value = if variable {
                     let head = value.split([',', ')', '{']).next().unwrap_or("");
                     match head.split_once('=') {
-                        Some((_, default)) => default.trim(),
+                        Some((_, default)) => trim_spacing(default),
                         None => continue,
                     }
                 } else {
@@ -13018,7 +14638,7 @@ fn graphql_credential(text: &str) -> bool {
                     false
                 } else {
                     let word = value
-                        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | '}' | ']'))
+                        .split(|c: char| spacing_char(c) || matches!(c, ',' | ')' | '}' | ']'))
                         .next()
                         .unwrap_or("");
                     !word.is_empty()
@@ -13907,39 +15527,97 @@ fn scrub_tokens(text: &str) -> String {
         out.push_str(&text[cursor..start]);
         let mut end = start + words[at].1.len();
         // An unfinished authority keeps following words until
-        // its `@` arrives. Invisible spacing joins however many
-        // words it takes, since it stands inside a word in
-        // ordinary text; White_Space joins the word that carries
-        // the `@`, and a few plain words in front of it where a
-        // password colon under an authority marker says what
-        // they are. A dotted host, a port and a path are
-        // finished, so a link beside an email address keeps both.
-        // Bounded, so a long chain of invisible marks after a
-        // colon costs its length a fixed number of times rather
-        // than its square; no password carries sixteen words.
-        let mut joined = 0;
-        while at + 1 < words.len() && joined < 16 {
-            let Some(authority_password) = unfinished_userinfo(&text[start..end]) else {
+        // its `@` arrives. A password colon under an authority
+        // marker already says what the span is, whatever
+        // punctuation the password holds and however many words
+        // spacing split it into, so that span takes every word
+        // up to the `@` — or to the end of the text, where the
+        // token pass drops the userinfo outright rather than
+        // leaving half a password standing for want of a host.
+        // The bounds this replaced (four plain words, sixteen
+        // invisible joins) only decided how long a password had
+        // to be before the record kept it, and they aren't
+        // needed for cost either: the state below moves forwards
+        // word by word and reads each joined word once, so a
+        // chain costs its length rather than its square. An
+        // authority with no colon yet joins invisible spacing,
+        // which stands inside a word in ordinary text, and an
+        // undotted one joins a White_Space word that carries the
+        // `@`; a dotted host, a port and a path are finished, so
+        // a link beside an email address keeps both. Bare, with
+        // no marker to say what a shaped colon word is, invisible
+        // spacing and the `@` word join without a bound while
+        // plain White_Space words keep one. A colon with nothing
+        // behind it yet claims less, because `//TODO: fix the
+        // deployment` is a comment and `https://e.com: and
+        // details` is a typo: invisible spacing, the `@` word
+        // or a shaped word joins, and ordinary words don't.
+        let mut state = unfinished_userinfo(words[at].1);
+        let mut plain = 0;
+        while let Some(kind) = state {
+            let Some((next_at, next)) = words.get(at + 1).copied() else {
                 break;
             };
-            let (next_at, next) = words[at + 1];
             let separator = &text[end..next_at];
             let invisible = !separator.chars().any(char::is_whitespace);
             let carries_at = next.contains('@') || next.to_ascii_lowercase().contains("%40");
-            if !carries_at
-                && !invisible
-                && !(authority_password && joined < 4 && !next.contains(['/', '?', '#']))
-            {
+            // An undotted authority beside an address doesn't
+            // take its host with it: the White_Space word has to
+            // open with the `@` itself, since a piece in front
+            // of one answers in the `@` pass on its own.
+            let opens_at = next.starts_with('@')
+                || next.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("%40"));
+            let joins = match kind {
+                Unfinished::Password => true,
+                Unfinished::EmptyPassword => invisible || carries_at || strong_shaped_word(next),
+                Unfinished::Authority(dotted) => invisible || (opens_at && !dotted),
+                Unfinished::Bare => {
+                    invisible || carries_at || (plain < 4 && !next.contains(['/', '\\', '?', '#']))
+                }
+            };
+            if !joins {
                 break;
             }
             at += 1;
-            joined += 1;
             end = next_at + next.len();
             if carries_at {
                 break;
             }
+            state = match kind {
+                Unfinished::Authority(dotted) => authority_joined(dotted, next),
+                Unfinished::Bare => {
+                    if !invisible {
+                        plain += 1;
+                    }
+                    Some(Unfinished::Bare)
+                }
+                Unfinished::Password | Unfinished::EmptyPassword => Some(Unfinished::Password),
+            };
         }
-        let (clean, tail) = scrub_token(&text[start..end]);
+        let (clean, mut tail) = scrub_token(&text[start..end]);
+        // A mark at the end of a target-shaped word is prose
+        // punctuation only while ordinary words follow it. A
+        // shaped word right behind the spacing is the query's
+        // continuation, so `o/r? FAKE-…` loses it where
+        // `a/b? c d e` keeps its sentence.
+        if !tail && clean.ends_with(['?', '#']) {
+            let bytes = clean.as_bytes();
+            let target_shaped = clean.contains(['/', '\\', '@', ':'])
+                || clean.char_indices().any(|(i, c)| {
+                    c == '.'
+                        && i > 0
+                        && bytes[i - 1].is_ascii_alphanumeric()
+                        && bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphanumeric())
+                });
+            tail = target_shaped
+                && words
+                    .get(at + 1)
+                    .is_some_and(|(_, next)| strong_shaped_word(next));
+            if tail {
+                out.push_str(&clean[..clean.len() - 1]);
+                return out;
+            }
+        }
         out.push_str(&clean);
         if tail {
             // The query or fragment goes whole, and nothing in
@@ -13953,42 +15631,158 @@ fn scrub_tokens(text: &str) -> String {
     out
 }
 
-/// Whether a token opens userinfo whose `@` hasn't arrived, and
-/// whether an authority marker with a password colon under it
-/// is what says so. A path, a query, a port or a dotted host
-/// finishes an authority, and a colon with digits or a slash
-/// behind it is a time or a path rather than a password.
-fn unfinished_userinfo(token: &str) -> Option<bool> {
-    if let Some(marker) = token.rfind("//") {
-        let authority = &token[marker + 2..];
-        if authority.is_empty() || authority.contains(['/', '\\', '?', '#', '@']) {
+/// What a token opens whose `@` hasn't arrived: a password a
+/// colon under an authority marker has already claimed, an
+/// authority with no colon yet (and whether a dot has made it a
+/// host), or a bare shaped colon word with no marker beside it.
+#[derive(Clone, Copy)]
+enum Unfinished {
+    Password,
+    EmptyPassword,
+    Authority(bool),
+    Bare,
+}
+
+/// The end of a token's first authority marker — a run of at
+/// least two slashes or backslashes in any mix. The first run
+/// wins rather than the last, because a password may hold a
+/// run of its own behind the one that claimed it.
+fn authority_marker(token: &str) -> Option<usize> {
+    let mut run = 0;
+    for (at, c) in token.char_indices() {
+        if matches!(c, '/' | '\\') {
+            run += 1;
+            if run >= 2 {
+                let rest = &token[at + c.len_utf8()..];
+                return Some(
+                    at + c.len_utf8() + rest.len() - rest.trim_start_matches(['/', '\\']).len(),
+                );
+            }
+        } else {
+            run = 0;
+        }
+    }
+    None
+}
+
+/// Whether what stands behind an authority colon is a port: at
+/// most five digits, closed by the end of the word, by a path,
+/// query or fragment mark, by the sentence's own punctuation,
+/// or by a list separator with another link behind it.
+/// `localhost:8080/a` and `visit https://e.com:8080. It works`
+/// keep their records on this; the punctuation spelling claimed
+/// the rest of the record while the call ran, which is how the
+/// audit found it. Six digits aren't a port anyone writes, so
+/// `user:123456?x` claims its password, while five digits alone
+/// before a `?` stay the ambiguity a port can't be told from.
+fn port_like(password: &str) -> bool {
+    let digits = password.len()
+        - password
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .len();
+    if digits == 0 || digits > 5 {
+        return false;
+    }
+    let rest = &password[digits..];
+    rest.is_empty()
+        || rest.starts_with(['/', '\\', '?', '#'])
+        || rest.chars().all(|c| !c.is_alphanumeric())
+        || (rest.starts_with([',', ';']) && authority_marker(rest).is_some())
+}
+
+/// Where a token's claimed userinfo begins, when a password
+/// colon stands under its authority marker. The colon has to
+/// stand in the authority itself — before any path, query,
+/// fragment or `@` — and a bracketed host holds its colons
+/// inside the brackets, so `https://[::1]:8080/a` and a colon
+/// in a path claim nothing. What the password then holds
+/// doesn't matter, which is the whole point: `?`, `#`, `/` and
+/// `\` inside one used to finish the authority in this reader,
+/// so a refusal record tidied `https://user:FAKE-…?x` to the
+/// password itself for every spacing spelling there is.
+fn authority_password_start(token: &str) -> Option<usize> {
+    let marker = authority_marker(token)?;
+    let authority = &token[marker..];
+    if authority.starts_with('[') {
+        return None;
+    }
+    let (at, c) = authority
+        .char_indices()
+        .find(|(_, c)| matches!(c, ':' | '/' | '\\' | '?' | '#' | '@'))?;
+    // Nothing behind the colon claims nothing on its own: the
+    // join decides whether a password follows, and a comment
+    // or a typo standing alone keeps its record.
+    (c == ':' && !trim_spacing(&authority[at + 1..]).is_empty() && !port_like(&authority[at + 1..]))
+        .then_some(marker)
+}
+
+/// Whether a token opens userinfo whose `@` hasn't arrived. A
+/// path, a query or a fragment before any colon finishes an
+/// authority, as a port does; behind the password colon none of
+/// them does, whatever the password holds.
+fn unfinished_userinfo(token: &str) -> Option<Unfinished> {
+    if let Some(marker) = authority_marker(token) {
+        let authority = &token[marker..];
+        if authority.starts_with('[') {
             return None;
         }
-        return match authority.split_once(':') {
-            Some((_, password))
-                if !password.is_empty() && !password.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                Some(true)
+        return match authority
+            .char_indices()
+            .find(|(_, c)| matches!(c, ':' | '/' | '\\' | '?' | '#' | '@'))
+        {
+            None => Some(Unfinished::Authority(authority.contains('.'))),
+            Some((at, ':')) => {
+                let password = &authority[at + 1..];
+                (!port_like(password)
+                    && !password.contains('@')
+                    && !password.to_ascii_lowercase().contains("%40"))
+                .then_some(if password.is_empty() {
+                    Unfinished::EmptyPassword
+                } else {
+                    Unfinished::Password
+                })
             }
             Some(_) => None,
-            None => (!authority.contains('.')).then_some(false),
         };
     }
     // Bare, with no authority marker to say what it is, a plain
     // word behind a colon is prose (`note:hello
     // user@example.com` keeps both); a shaped one may be half a
-    // password, and a plain spaced password with no marker
-    // beside it is the price.
+    // password, punctuation inside it included, and a plain
+    // spaced password with no marker beside it is the price.
     let (head, rest) = token.rsplit_once(':')?;
+    // A time or a ratio with the sentence's mark behind it
+    // (`10:30?`, `3:2#`) is digits once that mark comes off.
+    let core = rest.trim_end_matches(['?', '#']);
     (!head.is_empty()
-        && !rest.is_empty()
+        && !core.is_empty()
         && !token.contains('@')
-        && !rest.contains(['/', '\\', '?', '#'])
-        && !rest.bytes().all(|b| b.is_ascii_digit())
+        && !token.to_ascii_lowercase().contains("%40")
+        && !core.bytes().all(|b| b.is_ascii_digit())
         && (rest.len() >= 12
             || rest.bytes().any(|b| b.is_ascii_digit())
             || rest.bytes().filter(|b| b.is_ascii_uppercase()).count() >= 2))
-        .then_some(false)
+        .then_some(Unfinished::Bare)
+}
+
+/// An authority with no colon yet, after invisible spacing
+/// joined one more word to it. Only the joined word is read, so
+/// a long chain of invisible marks costs its length: a colon in
+/// it claims the password from there, a path or query mark
+/// finishes the authority, and a dot makes a host of it.
+fn authority_joined(dotted: bool, word: &str) -> Option<Unfinished> {
+    match word
+        .char_indices()
+        .find(|(_, c)| matches!(c, ':' | '/' | '\\' | '?' | '#' | '@'))
+    {
+        None => Some(Unfinished::Authority(dotted || word.contains('.'))),
+        Some((at, ':')) => (!port_like(&word[at + 1..])).then_some(if word[at + 1..].is_empty() {
+            Unfinished::EmptyPassword
+        } else {
+            Unfinished::Password
+        }),
+        Some(_) => None,
+    }
 }
 
 /// One token scrubbed, and whether a target tail came off it,
@@ -14020,11 +15814,15 @@ fn scrub_token(token: &str) -> (String, bool) {
 }
 
 fn scrub_token_plain(token: &str) -> (String, bool) {
-    let mut out = token.to_string();
+    // Kept ranges copied once, rather than a drain per `@` that
+    // shifts everything behind it: the chunks between `@` marks
+    // don't overlap, so the pass costs the token's length.
+    let mut out = String::with_capacity(token.len());
+    let mut cursor = 0;
     let mut floor = 0;
-    while let Some(rel) = out[floor..].find('@') {
+    while let Some(rel) = token[floor..].find('@') {
         let at = floor + rel;
-        let chunk = &out[floor..at];
+        let chunk = &token[floor..at];
         // A mention, a jq filter or a path segment standing on its own:
         // nothing before the `@`, or a separator right before it with
         // no password colon anywhere in the chunk. A password ending
@@ -14038,8 +15836,20 @@ fn scrub_token_plain(token: &str) -> (String, bool) {
             floor = at + 1;
             continue;
         }
-        out.drain(start..=at);
-        floor = start;
+        out.push_str(&token[cursor..start]);
+        cursor = at + 1;
+        floor = at + 1;
+    }
+    out.push_str(&token[cursor..]);
+    // A claimed password with no `@` anywhere behind it goes
+    // outright, host and all, because the colon under the marker
+    // already said what the span is. This is what makes the join
+    // bounds above a question of record shape rather than of
+    // safety: however the words were split, the first token
+    // can't keep the password it opened.
+    if let Some(start) = authority_password_start(&out) {
+        out.truncate(start);
+        return (out, true);
     }
     let kept = truncate_target_tail(&out, false);
     (kept.to_string(), kept.len() < out.len())
@@ -14055,9 +15865,14 @@ fn scrub_token_plain(token: &str) -> (String, bool) {
 /// stay, and everything else is the userinfo.
 fn userinfo_start(chunk: &str) -> usize {
     let lower = chunk.to_ascii_lowercase();
+    // The first colon, remembered once: asking the whole prefix
+    // at every slash run made `//a` repeated cost its square.
+    let first_colon = chunk.find(':');
     let mut marker: Option<(usize, usize)> = None;
     let mut note = |start: usize, end: usize| {
-        if !chunk[..start].contains(':') && marker.is_none_or(|(seen, _)| start < seen) {
+        if first_colon.is_none_or(|colon| colon >= start)
+            && marker.is_none_or(|(seen, _)| start < seen)
+        {
             marker = Some((start, end));
         }
     };
@@ -14215,10 +16030,52 @@ fn truncate_target_tail(value: &str, schemeful: bool) -> &str {
     let last_equals = value.rfind('=');
     let bytes = value.as_bytes();
     let mut target_before = schemeful;
+    // A query with no `=` in it still claims its tail when the
+    // `+` spelling in it is a credential the call's own readers
+    // refuse — `user?token+FAKE-…`, `?oauth+flows+…` — because
+    // a bare endpoint with a `+`-spaced scheme has no slash,
+    // `@`, colon or dotted name for this pass to claim it by,
+    // and the scheme and named passes behind it don't read a
+    // `+` as spacing at all. Asking those readers, rather than
+    // claiming every `?`, is what keeps `really?basic+checks`
+    // and the rest of prose standing; the first unclaimed mark
+    // settles it for the whole value, since its tail holds
+    // whatever a later one does. A fragment standing alone
+    // answers the same question, because `user#token+FAKE-…`
+    // recorded whole where `user?x#token+FAKE-…` and
+    // `o/r#Bearer+FAKE-…` scrubbed, and a name in front of the
+    // value is the boundary a bare shaped word doesn't have.
+    // The call's `+` bargain doesn't move: a fragment's `+`
+    // still isn't spacing there, and only the record asks.
+    let mut query_asked = false;
     for (at, c) in value.char_indices() {
         if matches!(c, '?' | '#') {
+            // A mark at the very end of a word with no authority
+            // marker in it is the sentence's punctuation, not a
+            // query: `is v1.2? broken please fix it` recorded
+            // only `is v1.2`, and `time 10:30?`, `note:?`,
+            // `a/b?` and `ratio 3:2#` lost their sentences the
+            // same way. A real target's tail still goes whole,
+            // because a scheme or a marker stands in that word,
+            // and a scheme or name behind the spacing answers
+            // in the passes behind this one.
+            if at + c.len_utf8() == value.len() && !schemeful && authority_marker(value).is_none() {
+                continue;
+            }
             if target_before || last_equals.is_some_and(|equals| equals > at) {
                 return &value[..at];
+            }
+            if !query_asked {
+                query_asked = true;
+                let query = &value[at + 1..];
+                if query.contains('+') {
+                    let spaced = query.replace('+', " ");
+                    if scheme_line_with(&spaced, None, false)
+                        || spaced_line_credential(&spaced, &[], None)
+                    {
+                        return &value[..at];
+                    }
+                }
             }
             continue;
         }
@@ -14233,18 +16090,28 @@ fn truncate_target_tail(value: &str, schemeful: bool) -> &str {
 }
 
 fn drop_userinfo(value: &str) -> String {
-    let mut out = value.to_string();
+    // Kept ranges copied once, as in the token pass, and the
+    // slash behind each `@` is the one the scan just passed
+    // rather than a fresh search of the whole prefix.
+    let mut out = String::with_capacity(value.len());
+    let mut cursor = 0;
     let mut from = 0;
-    while let Some(rel) = out[from..].find('@') {
+    let mut slash: Option<usize> = None;
+    while let Some(rel) = value[from..].find(['@', '/', '\\']) {
         let at = from + rel;
-        let start = out[..at].rfind(['/', '\\']).map_or(0, |i| i + 1);
-        if start == at {
+        if value.as_bytes()[at] != b'@' {
+            slash = Some(at);
             from = at + 1;
-        } else {
-            out.drain(start..=at);
-            from = start;
+            continue;
         }
+        let start = slash.map_or(0, |i| i + 1).max(cursor);
+        if start < at {
+            out.push_str(&value[cursor..start]);
+            cursor = at + 1;
+        }
+        from = at + 1;
     }
+    out.push_str(&value[cursor..]);
     out
 }
 
@@ -14367,21 +16234,15 @@ fn scrub_bearer_values_plain(text: &str) -> String {
             // than its first line alone.
             let line_end = after_word + scheme_value_span(text, after_word, Some(&index)).len();
             let line = &text[start..line_end];
-            let assignments = scheme_pair_assignments(line);
-            if assignments.iter().any(|a| {
-                if descriptive_pair(a.key) {
-                    descriptive_pair_shaped(a.key, &line[a.value_at..])
-                } else {
-                    value_material_with(&line[a.value_at..], Trailing::Scheme, Some(&index))
-                }
-            }) {
+            let pairs = scheme_pairs_shared(line, Some(&index), Some(index.shared()));
+            if pairs.material {
                 out.push_str(&text[cursor..start]);
                 out.push_str("<redacted>");
                 cursor = line_end;
                 search = cursor;
                 continue;
             }
-            if !assignments.is_empty() && assignments.iter().all(|a| descriptive_pair(a.key)) {
+            if pairs.count > 0 && pairs.descriptive {
                 // A shaped word bare beside the pairs or in a
                 // comment after them loses the rest of the line,
                 // the same answer the call's reader gives, and a
@@ -14808,21 +16669,18 @@ fn scrub_named_credential_once(text: &str, full: bool, decode: bool) -> String {
             {
                 for (index, word) in words.iter().enumerate() {
                     let at = placed[index].0;
-                    if matches!(*word, "-u" | "--user" | "--proxy-user" | "-U")
-                        && words.get(index + 1).is_some_and(|pair| {
-                            pair.split_once(':').is_some_and(|(_, pass)| {
-                                !nonmaterial_value(pass.trim_matches(['"', '\'', '`', ',', ';']))
-                            })
-                        })
-                    {
-                        note(offset + at, offset + at + word.len(), b' ');
-                    }
-                    if (word.starts_with("--user=")
-                        || word.starts_with("--proxy-user=")
-                        || (word.starts_with("-u") && word.contains(':')))
-                        && word.contains(':')
-                    {
-                        note(offset + at, offset + at, b' ');
+                    // The call's own pair question, so an empty
+                    // password, a split colon and a quoted flag
+                    // cut here exactly where they refuse there. A
+                    // flag standing alone stays in the record; a
+                    // glued pair goes with its flag.
+                    if command_pair_credential(&words, index) {
+                        let bare = word.trim_matches(['"', '\'', '`', ',', ';']);
+                        if matches!(bare, "-u" | "--user" | "--proxy-user" | "-U") {
+                            note(offset + at, offset + at + word.len(), b' ');
+                        } else {
+                            note(offset + at, offset + at, b' ');
+                        }
                     }
                     if index == 0
                         && words.len() == 2
@@ -14900,9 +16758,17 @@ fn scrub_named_credential_once(text: &str, full: bool, decode: bool) -> String {
             return false;
         }
         let value = raw.trim_matches(['"', '\'', '`', ',', ';', ')', ']', '}', '.', '!', '?', '(']);
+        // A dash or an angle bracket in front of a shaped word is
+        // furniture, not a flag: `x password<U+200B>-FAKE-…` was
+        // refused by the call and kept whole here, because this
+        // test turned away every word a `-` opened. The atom test
+        // decides, so `token --help` and its kin stay prose.
+        if value.starts_with(['-', '<']) {
+            return strong_shaped_word(value.trim_start_matches(['-', '<']));
+        }
         !value.is_empty()
             && value.bytes().any(|b| b.is_ascii_alphanumeric())
-            && !value.starts_with(['-', '<', '=', ':'])
+            && !value.starts_with(['=', ':'])
             && variable_reference_len(value).is_none()
             && !nonmaterial_word(value)
             && !matches!(
@@ -19030,8 +20896,11 @@ mod tests {
         // the whole atom either way. A version stands clean whole
         // and shaped where a clip leaves only its tail; a shouting
         // name with one lowercase letter answers the other way
-        // round at whichever end the letter stands.
-        let version = format!("1{}-abcd1234", ".1".repeat(50));
+        // round at whichever end the letter stands. The version
+        // carries the longest head the bound allows; it used to
+        // carry fifty-one parts, which is exactly the head that
+        // bound now refuses.
+        let version = "24033.811.2738.2546-abcd1234".to_string();
         let text = format!("x {version} y");
         let index = LineIndex::new(&text);
         let at = 2;
@@ -19139,19 +21008,23 @@ mod tests {
     /// sweep's own square.
     ///
     /// The bound is generous on purpose. A credential-dense line
-    /// measures 44.73 units per byte for token fields and 47.19
+    /// measures 44.86 units per byte for token fields and 47.33
     /// for tight ones, almost all of it the bounded 512-byte
     /// prefix each field honestly charges, while the shapes that
     /// already held measure between 6.50 and 14.60 — a square at
     /// these sizes would measure in the hundreds, so
     /// 64 separates the two without pinning constants another
     /// reader may move. The counter sees the index build, its
-    /// queries and that prefix; it doesn't see the scheme,
-    /// spaced-name and value readers the line reading also runs,
-    /// so the release timings in the documents carry what those
-    /// cost, and the shapes below stand in this test partly so
-    /// the suite's own runtime holds the readers the counter
-    /// can't.
+    /// queries, that prefix and the shared passes asked through
+    /// the index, a scheme's prose-noun strips and pairs among them. It
+    /// doesn't see the scheme name search, the
+    /// spaced-name and value readers beyond those shared passes,
+    /// a strip asked about a slice no index holds, or any
+    /// scrubber pass, since each scrubber builds indexes of its
+    /// own that no test reads. The release timings in the
+    /// documents carry what those cost, and the shapes below
+    /// stand in this test partly so the suite's own runtime holds
+    /// the readers the counter can't.
     #[test]
     fn a_lines_index_costs_its_length() {
         fn line_work(line: &str) -> (bool, usize) {
@@ -22296,9 +24169,10 @@ mod tests {
         // Lines with no spacing in them, where three readers around
         // the index each searched the suffix behind every
         // assignment or every scheme name. The counter sees the
-        // index and its shared passes; the suite's own runtime
-        // holds the scheme and scrubber readings beside it, which
-        // is the same bargain the line-index test already states.
+        // index and its shared passes, prose-noun strips and pairs included;
+        // the suite's own runtime holds the scheme name search
+        // and the scrubber readings beside it, which is
+        // the same bargain the line-index test already states.
         for line in [
             "token=expired;".repeat(8_000) + "sha=abc",
             "aaaaa=".repeat(8_000) + "expired",
@@ -22332,6 +24206,552 @@ mod tests {
         assert_eq!(strip_credentials(&"a?".repeat(30_000)), "a?".repeat(30_000));
         assert_eq!(strip_credentials(&"a#".repeat(30_000)), "a#".repeat(30_000));
         assert_eq!(strip_credentials("e.com/x?y=1?z#w"), "e.com/x");
+    }
+
+    /// A chain of prose nouns costs its length, however many
+    /// callers ask about every noun in it.
+    ///
+    /// `token` is both a noun the strip takes off and the name
+    /// every scheme caller asks about, so a line of that word made
+    /// each occurrence strip every noun behind it: the line reader
+    /// asked for the span, the value and the scheme's answer, the
+    /// header reader asked again without a line to stop at, and
+    /// the named scrubber joined them when it learned the call's
+    /// span, which took a search query from flat to its square.
+    /// One strip records where its chain ended for every place it
+    /// stood, by offset and end, as the anchor strip does.
+    ///
+    /// The replay is the point, as it is for the containers. The
+    /// call's index meets the whole line reading, and a second
+    /// index asks the scrubber's questions about every `token` —
+    /// its span, whether a shaped word stands in that span, and
+    /// the scheme's answer for it — because the scrubber visits
+    /// every name however the first answered. Nothing here caps
+    /// the chain, so a shaped value behind thousands of nouns
+    /// still belongs to its scheme in the field, the header and
+    /// the record alike.
+    #[test]
+    fn a_chain_of_prose_nouns_costs_its_length() {
+        let fake = "FAKE-SYNTH-123456";
+        fn scrubber_replay(line: &str) -> (usize, usize) {
+            let index = LineIndex::new(line);
+            let mut asked = 0;
+            for (at, _) in line.to_ascii_lowercase().match_indices("token") {
+                asked += 1;
+                let span = scheme_value_span(line, at + "token".len(), Some(&index));
+                let _ = scheme_rest_shared(span, Some(index.shared()));
+                let shaped = strong_shaped_with(span, Trailing::Scheme, Some(&index));
+                let _ = shaped && scheme_value_with(span, false, Some(&index));
+                // The call beside the record asks the value
+                // question whether anything shaped stands there.
+                let _ = scheme_value_with(span, false, Some(&index));
+            }
+            (asked, index.work.get())
+        }
+        for (name, line) in [
+            ("nouns", "token ".repeat(8_000)),
+            (
+                "shaped at the end",
+                format!("{}{fake}", "token ".repeat(8_000)),
+            ),
+            (
+                "material in the middle",
+                format!(
+                    "{}hunter {}",
+                    "token ".repeat(4_000),
+                    "token ".repeat(4_000)
+                ),
+            ),
+            (
+                "two chains",
+                format!("{}x {}", "token ".repeat(4_000), "token ".repeat(4_000)),
+            ),
+            (
+                "a scheme in front",
+                format!("bearer {}", "token ".repeat(8_000)),
+            ),
+            (
+                "a scheme and a value",
+                format!("Bearer {}{fake}", "token ".repeat(8_000)),
+            ),
+            ("mixed nouns", "token auth header ".repeat(3_000)),
+            ("newlines", "token \n".repeat(8_000)),
+            ("zero-width spaces", "token\u{200b}".repeat(6_000)),
+            ("a comma at the end", format!("{},", "token ".repeat(8_000))),
+            (
+                "a folded digest",
+                format!("digest {}response={fake},\n x=1", "token ".repeat(4_000)),
+            ),
+            ("capitalised", "Token ".repeat(8_000)),
+            // One long value behind the chain, which every noun
+            // used to read again because the scheme's answer was
+            // keyed by where the noun stood rather than by the
+            // value the strip left.
+            (
+                "a long value",
+                format!("{}{}", "token ".repeat(4_000), "a".repeat(40_000)),
+            ),
+            ("tabs", "token\t".repeat(8_000)),
+        ] {
+            let index = LineIndex::new(&line);
+            let _ = scheme_line_with(&line, Some(&index), false);
+            let _ = scheme_line_with(&line, Some(&index), true);
+            let (asked, scrubbed) = scrubber_replay(&line);
+            assert!(asked > 1_000, "{name}: only {asked} nouns asked");
+            assert!(
+                index.work.get() <= line.len() * 32,
+                "{name}: {} bytes cost {} examined in the call",
+                line.len(),
+                index.work.get()
+            );
+            assert!(
+                scrubbed <= line.len() * 32,
+                "{name}: {} bytes cost {scrubbed} examined in the scrubber",
+                line.len()
+            );
+        }
+        // The production scrubber beside the counter, on the
+        // plain and the shaped chain, so its other passes stand
+        // in the suite too without every shape paying for them.
+        let _ = strip_credentials(&"token ".repeat(8_000));
+        assert!(!strip_credentials(&format!("{}{fake}", "token ".repeat(8_000))).contains(fake));
+        let _ = strip_credentials(&format!("{}{}", "token ".repeat(4_000), "a".repeat(40_000)));
+        // A cached answer is one slice's answer. The same start
+        // read to a shorter end, a chain nobody closed with
+        // spacing, tails that differ behind a shared prefix and
+        // a chain settled from its middle first each keep what
+        // their own text says, in either order.
+        for order in [0, 1] {
+            let text = format!("token token {fake} token token expired");
+            let index = LineIndex::new(&text);
+            let shared = Some(index.shared());
+            let asks = [
+                &text[..],
+                &text[..11],
+                &text[..12],
+                &text[6..],
+                &text[5..],
+                &text[30..],
+                &text[..29],
+            ];
+            let answers: Vec<&str> = if order == 0 {
+                asks.iter().map(|s| scheme_rest_shared(s, shared)).collect()
+            } else {
+                asks.iter()
+                    .rev()
+                    .map(|s| scheme_rest_shared(s, shared))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            };
+            assert_eq!(
+                answers,
+                vec![
+                    "FAKE-SYNTH-123456 token token expired",
+                    "token",
+                    "",
+                    "FAKE-SYNTH-123456 token token expired",
+                    "FAKE-SYNTH-123456 token token expired",
+                    "expired",
+                    "FAKE-SYNTH-123456",
+                ],
+                "order {order}"
+            );
+            // Every spacing kind joins the same chain, and a word
+            // that isn't a noun ends it where it stands.
+            for spacing in [" ", "\t", "\n", "\r\n", "\u{200b}", "\u{3164}", "\u{a0}"] {
+                let line = format!("token{spacing}auth{spacing}hunter");
+                let own = LineIndex::new(&line);
+                assert_eq!(
+                    scheme_rest_shared(&line, Some(own.shared())),
+                    "hunter",
+                    "{spacing:?}"
+                );
+                assert_eq!(
+                    scheme_rest_shared(&line[..line.len() - 6], Some(own.shared())),
+                    "",
+                    "cut {spacing:?}"
+                );
+            }
+        }
+        // Material at the centre, at the end and in a sibling
+        // chain refuses or scrubs exactly as the bare value does,
+        // while the clean neighbours keep their words.
+        let chain = "token ".repeat(200);
+        assert!(api_field_file_credential(format!("{chain}{fake}").as_bytes()).is_some());
+        assert!(api_field_file_credential(format!("Bearer {chain}{fake}").as_bytes()).is_some());
+        assert!(credential_header(&format!("Accept: {chain}{fake}")).is_some());
+        assert!(credential_header(&format!("Accept: Bearer {chain}{fake}")).is_some());
+        for text in [
+            format!("{chain}{fake}"),
+            format!("Bearer {chain}{fake}"),
+            format!("{chain}{fake} {chain}"),
+            format!("{chain}x {chain}{fake}"),
+            format!("digest {chain}response={fake},\n x=1"),
+        ] {
+            assert!(
+                !strip_credentials(&text).contains(fake),
+                "the record kept the value: {:.80}",
+                text
+            );
+            assert!(
+                api_field_file_credential(text.as_bytes()).is_some(),
+                "{:.80}",
+                text
+            );
+        }
+        assert_eq!(api_field_file_credential(chain.trim_end().as_bytes()), None);
+        assert_eq!(
+            credential_header(&format!("Accept: {}expired", "token ".repeat(20))),
+            None
+        );
+        assert_eq!(
+            strip_credentials("token token expired"),
+            "token token expired"
+        );
+    }
+
+    /// A chain of pairs costs its length, whoever asks about
+    /// every pair in it.
+    ///
+    /// Each pair's value can read as a scheme whose pairs are
+    /// everything behind it, so `token=token` repeated made the
+    /// first call walk the pairs, then the pairs behind the first,
+    /// and so on. One reading folds the steps from the end and
+    /// records what the pairs from every pair-start said together,
+    /// by offset and end. Nothing caps it, so a shaped pair at the
+    /// very end still belongs to its scheme, and folding backwards
+    /// means thousands of pairs cost no stack either.
+    #[test]
+    fn a_chain_of_pairs_costs_its_length() {
+        let fake = "FAKE-SYNTH-123456";
+        fn replay(line: &str) -> (usize, usize) {
+            let index = LineIndex::new(line);
+            let mut asked = 0;
+            for (at, _) in line.to_ascii_lowercase().match_indices("token") {
+                asked += 1;
+                let span = scheme_value_span(line, at + "token".len(), Some(&index));
+                let _ = scheme_value_with(span, false, Some(&index));
+                let _ = scheme_pairs_shared(
+                    scheme_rest_shared(span, Some(index.shared())),
+                    Some(&index),
+                    Some(index.shared()),
+                );
+            }
+            (asked, index.work.get())
+        }
+        for (name, line) in [
+            ("pairs", "token=token ".repeat(2_000)),
+            ("benign keys", "a=token ".repeat(2_000)),
+            ("semicolons", "token=token; ".repeat(2_000)),
+            ("commas", "token=token, ".repeat(2_000)),
+            ("quoted", "token=\"token token\" ".repeat(2_000)),
+            ("digest", format!("digest {}", "token=token ".repeat(2_000))),
+            (
+                "digest pairs",
+                format!(
+                    "digest {}",
+                    "username=\"u\", response=expired, ".repeat(2_000)
+                ),
+            ),
+            (
+                "descriptive",
+                format!("digest {}", "qop=auth, algorithm=SHA-256, ".repeat(2_000)),
+            ),
+            ("expired", "token=expired ".repeat(2_000)),
+            (
+                "shaped at the end",
+                format!("{}token={fake}", "token=token ".repeat(2_000)),
+            ),
+            (
+                "material in the middle",
+                format!(
+                    "{}token=hunter {}",
+                    "token=token ".repeat(4_000),
+                    "token=token ".repeat(4_000)
+                ),
+            ),
+            (
+                "nouns then pairs",
+                format!("{}{}", "token ".repeat(4_000), "token=token ".repeat(2_000)),
+            ),
+            (
+                "pairs then nouns",
+                format!("{}{}", "token=token ".repeat(4_000), "token ".repeat(2_000)),
+            ),
+            ("tight equals", "token=token=".repeat(2_000)),
+            ("tabs", "token=token\t".repeat(2_000)),
+            ("newlines", "token=token\n".repeat(2_000)),
+        ] {
+            let index = LineIndex::new(&line);
+            let _ = scheme_line_with(&line, Some(&index), false);
+            let _ = scheme_line_with(&line, Some(&index), true);
+            let (_, scrubbed) = replay(&line);
+            assert!(
+                index.work.get() <= line.len() * 32,
+                "{name}: {} bytes cost {} examined in the call",
+                line.len(),
+                index.work.get()
+            );
+            assert!(
+                scrubbed <= line.len() * 32,
+                "{name}: {} bytes cost {scrubbed} examined in the scrubber",
+                line.len()
+            );
+        }
+        // The production scrubber and header beside the counter,
+        // the header's unshared Digest included.
+        assert!(
+            !strip_credentials(&format!("{}token={fake}", "token=token ".repeat(2_000)))
+                .contains(fake)
+        );
+        assert!(
+            credential_header(&format!("Accept: Digest {}", "token=token ".repeat(2_000)))
+                .is_some()
+        );
+        // One summary is one slice's answer. A shorter end sharing
+        // a prefix, tails that differ, a comment behind a
+        // separator, a bare word, quoted pairs and a challenge
+        // describing itself each keep what their own text says, in
+        // either order.
+        for order in [0, 1] {
+            let text = format!("token=token token={fake} qop=auth");
+            let index = LineIndex::new(&text);
+            let shared = Some(index.shared());
+            let asks = [
+                &text[..],
+                &text[..11],
+                &text[12..],
+                &text[..12 + 6 + fake.len()],
+            ];
+            let read = |s: &&str| {
+                let pairs = scheme_pairs_shared(s, Some(&index), shared);
+                (pairs.count, pairs.end, pairs.material, pairs.descriptive)
+            };
+            let answers: Vec<_> = if order == 0 {
+                asks.iter().map(read).collect()
+            } else {
+                asks.iter()
+                    .rev()
+                    .map(read)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            };
+            assert_eq!(
+                answers,
+                vec![
+                    (3, text.len(), true, false),
+                    (1, 11, true, false),
+                    (2, text.len() - 12, true, false),
+                    (2, 12 + 6 + fake.len(), true, false),
+                ],
+                "order {order}"
+            );
+        }
+        for (text, count, material, descriptive) in [
+            ("qop=auth, algorithm=SHA-256", 2, false, true),
+            ("qop=auth, response=expired", 2, false, false),
+            ("username=\"u\", response=\"x y\"", 2, true, false),
+            // The value question reads what stands behind the
+            // pair too, so a bare word there is material.
+            ("token=expired bare", 1, true, false),
+            ("token=expired, // note", 1, false, false),
+            ("token=expired; token=expired", 2, false, false),
+            ("'token=expired token=expired", 2, true, false),
+            ("token = expired", 1, false, false),
+        ] {
+            let index = LineIndex::new(text);
+            let pairs = scheme_pairs_shared(text, Some(&index), Some(index.shared()));
+            assert_eq!(
+                (pairs.count, pairs.material, pairs.descriptive),
+                (count, material, descriptive),
+                "{text}"
+            );
+        }
+        // Material at the centre, at the end and in a sibling
+        // chain refuses or scrubs as the bare pair does, while a
+        // challenge and an expired chain keep their words.
+        let chain = "token=token ".repeat(200);
+        for text in [
+            format!("{chain}token={fake}"),
+            format!("{chain}token={fake} {chain}"),
+            format!("digest {chain}response={fake}"),
+            format!("digest qop=auth, {chain}qop={fake}"),
+            format!("{chain}x {chain}token={fake}"),
+        ] {
+            assert!(
+                api_field_file_credential(text.as_bytes()).is_some(),
+                "{:.80}",
+                text
+            );
+            assert!(
+                !strip_credentials(&text).contains(fake),
+                "record: {:.80}",
+                text
+            );
+        }
+        assert_eq!(
+            strip_credentials("Digest qop=auth, algorithm=SHA-256, realm=\"x\""),
+            "Digest qop=auth, algorithm=SHA-256, realm=\"x\""
+        );
+    }
+
+    /// A float is a number in either build, and the decimal edge
+    /// is `f64::MAX` itself.
+    ///
+    /// Another crate in the workspace turns on serde's arbitrary
+    /// precision, which hands every float over as a map holding
+    /// one private key. That map refused ordinary bodies as
+    /// stringified JSON without a bottom and overflowed the stack
+    /// on a float among GraphQL variables, where the per-package
+    /// build ran both. The reader takes the map back as the
+    /// number it spells, and the digits answer for the range, so
+    /// a document plain serde rejected for holding the maximum
+    /// parses and a syntax error behind that number still doesn't.
+    /// This package can't turn the other crate's features on, so
+    /// these assertions pin the shapes and the combined workspace
+    /// run proves the other build.
+    #[test]
+    fn a_float_is_a_number_and_the_digits_answer_for_the_edge() {
+        let max = std::str::from_utf8(F64_MAX_DIGITS).unwrap();
+        let sliver = format!("17976931348623157{}", "0".repeat(292));
+        let over = format!("17976931348623158{}", "0".repeat(292));
+        let Some(Json::Array(items)) =
+            Json::parse(b"[1.5,1e308,123456789012345678901234567890,123,-0.0,1E5]")
+        else {
+            panic!("numbers didn't parse as an array");
+        };
+        assert!(
+            items.iter().all(|item| matches!(item, Json::Number)),
+            "{items:?}"
+        );
+        let body = Json::parse(br#"{"x":1.5,"x":2.5,"s":"word"}"#).unwrap();
+        let mut strings = Vec::new();
+        body.strings(&mut strings);
+        assert_eq!(strings, vec!["word".to_string()]);
+        assert!(!json_credential(&Json::parse(br#"{"x":1.5}"#).unwrap()));
+        assert!(json_credential(&Json::parse(br#"{"token":1.5}"#).unwrap()));
+        assert!(json_credential(
+            &Json::parse(br#"{"token":123456789012345678901234567890}"#).unwrap()
+        ));
+        // The private key with anything but one in-range number
+        // whole stays the object somebody wrote.
+        for doc in [
+            r#"{"$serde_json::private::Number":"hunter"}"#,
+            r#"{"$serde_json::private::Number":"1e999"}"#,
+            r#"{"$serde_json::private::Number":"1.5","x":1}"#,
+            r#"{"$serde_json::private::Number":1.5}"#,
+        ] {
+            assert!(
+                matches!(Json::parse(doc.as_bytes()), Some(Json::Object(_))),
+                "{doc}"
+            );
+        }
+        assert!(matches!(
+            Json::parse(br#"{"$serde_json::private::Number":"1.5"}"#),
+            Some(Json::Number)
+        ));
+        // The maximum and the integer under it parse in a
+        // document, which plain serde's own range refused, while
+        // what's past it and every syntax error around it don't.
+        for doc in [
+            format!(r#"{{"a":{max}}}"#),
+            format!(r#"{{"a":{sliver}}}"#),
+            format!("[{max},1.5]"),
+            format!(r#"{{"a":{max},"b":"1e999"}}"#),
+        ] {
+            assert!(Json::parse(doc.as_bytes()).is_some(), "{doc:.80}");
+        }
+        for doc in [
+            format!(r#"{{"a":{over}}}"#),
+            format!(r#"{{"a":{max},}}"#),
+            format!(r#"{{"a":{max} "b":1}}"#),
+            format!("[{max},01]"),
+            format!("[{max},1.]"),
+            format!("[{max},1e]"),
+            format!("[{max},+1]"),
+            format!("[{max}] trailing"),
+            "[01]".into(),
+            "[1.]".into(),
+            "[1e]".into(),
+            "[-]".into(),
+        ] {
+            assert!(Json::parse(doc.as_bytes()).is_none(), "{doc:.80}");
+        }
+        // The token's own edge, in every spelling the walk meets:
+        // signs, underscores, leading zeros, a bare dot on either
+        // side, exponents that saturate, and a sticky digit
+        // thousands of places behind the maximum's last one.
+        let edge = format!("{}.{}e308", &max[..1], &max[1..]);
+        for (token, out) in [
+            (max.to_string(), false),
+            (format!("{max}.0"), false),
+            (format!("{max}."), false),
+            (format!("000{max}"), false),
+            (format!("+{max}"), false),
+            (format!("-{max}"), false),
+            (edge.clone(), false),
+            (format!("{}e308", &edge[..edge.len() - 4]), false),
+            (
+                format!("{}.{}{}e308", &max[..1], &max[1..], "0".repeat(5_000)),
+                false,
+            ),
+            (
+                format!("{}.{}{}1e308", &max[..1], &max[1..], "0".repeat(5_000)),
+                true,
+            ),
+            (format!("{max}.1"), true),
+            (over.clone(), true),
+            ("1.7976931348623157e308".into(), false),
+            ("1.7976931348623158e308".into(), true),
+            ("17976931348623157e292".into(), false),
+            ("179_769_313_486_231_58e292".into(), true),
+            (".17976931348623157e309".into(), false),
+            (".17976931348623158e309".into(), true),
+            ("0.5e309".into(), true),
+            ("5.e307".into(), false),
+            ("1e308".into(), false),
+            ("2e308".into(), true),
+            ("0e999".into(), false),
+            ("1e-999".into(), false),
+            (format!("1e{}", "9".repeat(1_000)), true),
+            (format!("1e-{}", "9".repeat(1_000)), false),
+            (format!("0e{}", "9".repeat(1_000)), false),
+            (format!("1{}", "0".repeat(10_000)), true),
+            (format!("0.{}1e9999", "0".repeat(10_000)), false),
+            (format!("9{}", "9".repeat(10_000)), true),
+        ] {
+            assert_eq!(
+                number_token(token.as_bytes(), 0).map(|(_, out)| out),
+                Some(out),
+                "{token:.80}"
+            );
+        }
+        // A long number on the edge costs its length in the walk,
+        // which charges the token's width; the comparison reads
+        // its digits a constant number of times and builds no
+        // copy of them.
+        for text in [
+            format!(
+                "[x, {}.{}{}1e308]",
+                &max[..1],
+                &max[1..],
+                "0".repeat(64_000)
+            ),
+            format!("[x, 1e{}]", "9".repeat(64_000)),
+            format!("[x, {}]", "9".repeat(64_000)),
+        ] {
+            let mut work = 0;
+            assert!(opening_container_number_work(text.as_bytes(), &mut work));
+            assert!(
+                work <= text.len() * 12,
+                "{} bytes cost {work} examined",
+                text.len()
+            );
+        }
     }
 
     /// Wide field text and curly quotes cost their length. The
@@ -22608,8 +25028,10 @@ mod tests {
     /// either direction.
     #[test]
     fn a_range_money_and_an_international_address_dont_hide_the_number() {
+        // The integer just under the maximum runs in a range and
+        // behind money, and the one just past it refuses there.
         let sliver = format!("17976931348623157{}", "0".repeat(292));
-        let below = format!("17976931348623156{}", "0".repeat(292));
+        let over = format!("17976931348623158{}", "0".repeat(292));
         let mut refuse = vec![
             "[x, 1..1e999]".to_string(),
             "[range 1..1e999]".into(),
@@ -22622,8 +25044,8 @@ mod tests {
             "[x, $$1e999]".into(),
             "[x, $-1e999]".into(),
             "[x, €1e999]".into(),
-            format!("[x, 1..{sliver}]"),
-            format!("[x, ${sliver}]"),
+            format!("[x, 1..{over}]"),
+            format!("[x, ${over}]"),
             "[x, 1_000e999]".into(),
             "[x, 1e999_000]".into(),
             format!("[x, 0b{}]", "1".repeat(1_100)),
@@ -22713,8 +25135,8 @@ mod tests {
             "[x, 1.2.3]".into(),
             "[x.1e999]".into(),
             "[x, $5]".into(),
-            format!("[x, 1..{below}]"),
-            format!("[x, ${below}]"),
+            format!("[x, 1..{sliver}]"),
+            format!("[x, ${sliver}]"),
             "[x, 1e999µs]".into(),
             "[x, 1e999ms]".into(),
             "[x, 1e999é]".into(),
@@ -23157,7 +25579,7 @@ mod tests {
             .filter_map(char::from_u32)
             .filter(|c| spacing_char(*c) && *c != '\0')
             .collect();
-        assert!(spacing.len() > 400, "{}", spacing.len());
+        assert_eq!(spacing.len(), 543, "{}", spacing.len());
         for u in spacing {
             let named = format!("token{u}{fake}\n");
             assert!(
@@ -23165,11 +25587,19 @@ mod tests {
                 "U+{:04X}",
                 u as u32
             );
+            // A password holding `?` with this spacing before
+            // the `@` is the authority case every spelling once
+            // leaked in, so it joins the sweep rather than
+            // standing as a handful of named points. The clone
+            // record stands in `cli.rs` and the scrubber here keeps no
+            // part of the value.
+            let authority = format!("https://user:{fake}?x{u}@github.com/o/r");
             for text in [
                 named.clone(),
                 format!("Bearer{u}{fake}"),
                 format!("https://github.com/o/r?x=Bearer{u}{fake}"),
                 format!("https://github.com/o/r?x=hello{u}{fake}"),
+                authority.clone(),
             ] {
                 let clean = strip_credentials(&text);
                 assert!(!clean.contains(fake), "U+{:04X}: {clean:?}", u as u32);
@@ -23275,7 +25705,10 @@ mod tests {
         }
         // A shaped or base64 value behind every lowercase scheme,
         // first word and trailing word alike, with the record
-        // clean beside the call.
+        // clean beside the call. The bracketed trailing seat
+        // joins them, because that's the seat all 24 schemes
+        // once carried the base64 through.
+        assert_eq!(AUTH_SCHEMES.len(), 24);
         for scheme in AUTH_SCHEMES {
             assert_eq!(
                 api_field_file_credential(format!("{scheme} tomorrow\n").as_bytes()),
@@ -23287,6 +25720,7 @@ mod tests {
                 format!("{scheme} {b64}\n"),
                 format!("{scheme} flows {fake}\n"),
                 format!("{scheme} flows {b64}\n"),
+                format!("{scheme} flows key[{b64}]\n"),
             ] {
                 assert!(
                     api_field_file_credential(doc.as_bytes()).is_some(),
@@ -23405,5 +25839,1067 @@ mod tests {
             format!("x: https://e.com/y?z=Bearer+{fake}\n").as_bytes()
         )
         .is_some());
+    }
+
+    /// A password colon says what the span is whatever punctuation
+    /// the password holds, a `://` never ends a query that's
+    /// already open, and a query with no `=` scrubs like one with.
+    ///
+    /// This test carries the target reader, the scrubber itself, a
+    /// field file and a header. The clone record, the api endpoint,
+    /// the inline field and the searched audit stand in `cli.rs`;
+    /// the authority `?` case at all 543 spacing spellings stands
+    /// in the sweep above, which derives them from the predicate.
+    #[test]
+    fn a_passwords_punctuation_and_an_open_query_answer_whole() {
+        let fake = "FAKE-SYNTH-123456";
+        let b64 = "dXNlcjpwYXNz";
+        let z = '\u{200b}';
+        let clean = |text: &str| {
+            let clean = strip_credentials(text);
+            assert!(
+                !clean.contains(fake) && !clean.contains(b64) && !clean.contains("SYNTH123456"),
+                "{text:?} -> {clean:?}"
+            );
+            clean
+        };
+        // The four marks that leaked, beside the punctuation that
+        // always refused clean, each with spacing before the `@`.
+        // No spacing at all is the control the review ran first.
+        for mid in [
+            "", "/x", "?x", "#x", "\\x", ",x", ";x", "(x", "'x", "=x", "|x", "&x", "//x", "?x=1",
+        ] {
+            for gap in [' ', z, '\u{00a0}', '\t', '\u{202a}'] {
+                let u = format!("https://user:{fake}{mid}{gap}@github.com/o/r");
+                clean(&u);
+            }
+        }
+        for mid in ["/x", "?x", "#x", "\\x"] {
+            let u = format!("https://user:{fake}{mid}@github.com/o/r");
+            clean(&u);
+        }
+        // Five plain words and seventeen invisible-separated
+        // pieces, where the old join stopped at four and sixteen,
+        // with the shorter spellings beside them. Then the marker
+        // spellings: marked, bare and `//`, a `%40` or `%20` or
+        // `%3F` standing where the `@`, the spacing or the `?`
+        // would, and a password with no `@` behind it at all.
+        let pieces = |word: &str| {
+            word.chars()
+                .map(String::from)
+                .collect::<Vec<_>>()
+                .join(&z.to_string())
+        };
+        for u in [
+            format!("https://user:{fake} a b c d e f@github.com/o/r"),
+            format!("https://user:{fake} a b c d f@github.com/o/r"),
+            format!("https://user:x a b c d e {fake} f@github.com/o/r"),
+            format!(
+                "https://user:{fake}{z}{}@github.com/o/r",
+                pieces("abcdefghijklmnopq")
+            ),
+            format!(
+                "https://user:{fake}{z}{}@github.com/o/r",
+                pieces("abcdefghijklmno")
+            ),
+            format!(
+                "https://user:x{z}{}{z}{fake}{z}q@github.com/o/r",
+                pieces("abcdefghijklmnopq")
+            ),
+            format!("https://user:{fake}{z}a{z}@github.com/o/r"),
+            format!("https://user.name{z}:{fake}@github.com/o/r"),
+            format!("https://user.name{z}:{fake}?x{z}@github.com/o/r"),
+            format!("https://user:{z}{fake}@github.com/o/r"),
+            format!("https://user:{z}{fake}?x{z}@github.com/o/r"),
+            format!("https://user{z}:{fake}@github.com/o/r"),
+            format!("https://user{z}:{fake}?x{z}@github.com/o/r"),
+            format!("user:{fake}/x{z}@github.com/o/r"),
+            format!("user:{fake}?x{z}@github.com/o/r"),
+            format!("user:{fake}#x{z}@github.com/o/r"),
+            format!("user:{fake}\\x{z}@github.com/o/r"),
+            format!("user:{fake}/x @github.com/o/r"),
+            format!("--repo=user:{fake}?x{z}@github.com/o/r"),
+            format!("//user:{fake}?x{z}@github.com/o/r"),
+            format!("//user:{fake}/x @github.com/o/r"),
+            format!("https://user:{fake}?{z}@github.com/o/r"),
+            format!("https://user:{fake}#{z}@github.com/o/r"),
+            format!("https://user:{fake} ?x@github.com/o/r"),
+            format!("https://user:{fake} /x@github.com/o/r"),
+            format!("https://user:{fake}{z}/x@github.com/o/r"),
+            format!("https://user:{fake}{z}?x@github.com/o/r"),
+            format!("https://user:{fake}%20@github.com/o/r"),
+            format!("https://user:{fake}?x%20@github.com/o/r"),
+            format!("https://user:{fake}/x%20@github.com/o/r"),
+            format!("https://user:{fake}%3Fx{z}@github.com/o/r"),
+            format!("https://user:{fake}%3Fx%20@github.com/o/r"),
+            format!("https://user:{fake}?x%40github.com/o/r"),
+            format!("https://user:{fake}?x{z}%40github.com/o/r"),
+            format!("https://user:{fake}{z}%40github.com/o/r"),
+            format!("https://user:{fake} ?x%40github.com/o/r"),
+            format!("https://user:{fake}?x=1"),
+            format!("https://user:{fake}#x"),
+            format!("https://user:{fake}/o/r"),
+            format!("https://user:{fake}"),
+            format!("https://user:{fake} @github.com/o/r"),
+            format!("https://user:{fake}?x=1 @github.com/o/r"),
+            format!("https://user:{fake}#x @github.com/o/r"),
+            format!("https://user:{fake}/x @github.com/o/r"),
+            format!("https:\\\\user:{fake}?x{z}@github.com/o/r"),
+            format!("https://user:123456{z}{fake}@github.com/o/r"),
+            format!("https://user:123456{z}789@github.com/o/r"),
+        ] {
+            clean(&u);
+        }
+        // The same password standing alone in a sentence, which is
+        // a scrubber case only: nothing makes it a target.
+        for text in [
+            format!("see https://user:{fake}?x and details"),
+            format!("see https://user:{fake} and details"),
+            format!("https://user:{fake}?x"),
+            format!("x https://user:{fake}/a y"),
+            format!("a https://user:{fake}#f b c"),
+        ] {
+            clean(&text);
+        }
+        // Ordinary links and prose keep every word, a dotted word
+        // or a colon in a sentence included. A port, an IPv6 host
+        // and a Windows path stand here; the scp-like target runs
+        // as a target below, while a record still drops its user,
+        // which is the price rather than an intact record.
+        for text in [
+            "see https://e.com/a and details",
+            "curl https://localhost:8080/health ok",
+            "curl http://127.0.0.1:8080/health",
+            "https://e.com:8443/a/b c",
+            "https://[::1]:8080/a b",
+            "https://e.com/a:b c",
+            "note:hello there",
+            "issue #123, C#, and what changed?",
+            "is v1.2? broken please fix it",
+            "time 10:30? really please check",
+            "note:? details follow here",
+            "a/b? c d e",
+            "v1.2 #123 fixed today",
+            "e.g. this? more words here",
+            "python3.12? yes it works",
+            "ratio 3:2# comment here",
+            "hello\u{200b}world again",
+            "family \u{1f468}\u{200d}\u{1f469} photo",
+            "really?basic+checks",
+            "what?really+yes please",
+            "C:\\Users\\name\\file.txt here",
+            "\\\\server\\share\\file here",
+            "file:///home/user/file.txt here",
+        ] {
+            assert_eq!(strip_credentials(text), text, "{text:?}");
+        }
+        assert_eq!(target_credential("git@github.com:o/r", "octocat"), None);
+        assert_eq!(
+            strip_credentials("git@github.com:o/r clone"),
+            "github.com:o/r clone"
+        );
+        // A shaped word behind the mark isn't prose punctuation,
+        // and a real target's tail still goes whole, sentence and
+        // all. Those two losses are what keeps the sentences above.
+        assert_eq!(clean(&format!("o/r? {fake}")), "o/r");
+        assert_eq!(clean(&format!("v1.2? {fake}")), "v1.2");
+        assert_eq!(
+            strip_credentials("see https://e.com/a?x=1 and details"),
+            "see https://e.com/a"
+        );
+        assert_eq!(
+            strip_credentials("see https://e.com/a#section and details"),
+            "see https://e.com/a"
+        );
+        // An open query stays open. A bare `://`, a nested link, a
+        // protocol-relative one and a list whose first link holds
+        // a fragment all keep the `+` a query's, as an endpoint
+        // and in the scrubber beside it.
+        for target in [
+            format!("user?x=://Bearer+{fake}"),
+            format!("user?x=1://Bearer+{fake}"),
+            format!("user?x=_://Bearer+{fake}"),
+            format!("user?x=a://Bearer+{fake}"),
+            format!("user?x=https://Bearer+{fake}"),
+            format!("user?next=https://e.com/Bearer+{fake}"),
+            format!("user?next=https://e.com?y=Bearer+{fake}"),
+            format!("user?next=//e.com/Bearer+{fake}"),
+            format!("user?next=https:/e.com/Bearer+{fake}"),
+            format!("user?x=a+b://Bearer+{fake}"),
+            format!("user?x=Bearer+{fake}://"),
+            format!("user?x=Bearer+{fake}"),
+            format!("user?x=Bearer%2B{fake}"),
+            format!("user?x=Bearer%252B{fake}"),
+            format!("user%3Fx=Bearer+{fake}"),
+            format!("user??x=Bearer+{fake}"),
+            format!("user?x=1;y=Bearer+{fake}"),
+            format!("user;x?y=Bearer+{fake}"),
+            format!("user?x=Digest+realm=\"r\",+response=\"{fake}\""),
+            format!("user?x=Bearer++{fake}"),
+            format!("user?x=Bearer+token+{fake}"),
+            format!("user?x=oauth+flows+{b64}"),
+            format!("user?token=expired+{fake}"),
+            format!("user?x=token+flows+{b64}"),
+            format!("user#frag,https://e.com?x=Bearer+{fake}"),
+            format!("https://a.com#frag,https://b.com?x=Bearer+{fake}"),
+            format!("https://a.com#frag;https://b.com?x=Bearer+{fake}"),
+            format!("user#x=https://e.com?y=Bearer+{fake}"),
+            // A query with no `=` for the scrubber to claim it by.
+            format!("user?Bearer+{fake}"),
+            format!("user?token+{fake}"),
+            format!("user?Digest+{fake}"),
+            format!("user?x+Bearer+{fake}"),
+            format!("x?Bearer+{fake}"),
+            format!("o/r?Bearer+{fake}"),
+            format!("user?Bearer+{b64}"),
+            format!("search?Bearer+{fake}"),
+            format!("user?oauth+flows+{b64}"),
+            format!("user?password+{fake}"),
+            format!("user?Bearer {fake}"),
+            format!("user?token {fake}"),
+            format!("user?Bearer%20{fake}"),
+        ] {
+            assert!(
+                target_credential(&target, "octocat").is_some(),
+                "{target:?}"
+            );
+            clean(&target);
+        }
+        // The seats nothing form-decodes keep their `+`: a path, a
+        // matrix parameter and a fragment, a `?` inside the
+        // fragment included. Ordinary queries run beside them.
+        for target in [
+            "user?x=oauth+2.0+flows".to_string(),
+            "user?x=oauth+flows".to_string(),
+            "user?x=C++".to_string(),
+            "user?x=1".to_string(),
+            format!("user/Bearer+{fake}"),
+            format!("user;x=Bearer+{fake}"),
+            format!("user#Bearer+{fake}"),
+            format!("user#frag?x=Bearer+{fake}"),
+            format!("user?x=1#frag+Bearer+{fake}"),
+        ] {
+            assert_eq!(target_credential(&target, "octocat"), None, "{target:?}");
+        }
+        // The field file and the header read a link's query the
+        // same way, while a field's own `q=` and a header carrying
+        // no query keep the bargain.
+        for doc in [
+            format!("x: https://e.com/y?z=Bearer+{fake}\n"),
+            format!("x: https://e.com/y?next=https://f.com/Bearer+{fake}\n"),
+            format!("x: user?x=://Bearer+{fake}\n"),
+            format!("what?Bearer+{fake}\n"),
+            format!("a#b https://e.com?x=Bearer+{fake}\n"),
+            format!("https://a.com#frag,https://b.com?x=Bearer+{fake}\n"),
+            format!("user?token+{fake}\n"),
+        ] {
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            clean(&doc);
+        }
+        for doc in [
+            "really?basic+checks\n".to_string(),
+            format!("q=Bearer+{fake}\n"),
+            format!("see https://e.com/a?x=1 Bearer+{fake}\n"),
+        ] {
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+        }
+        for header in [
+            format!("Accept: https://e.com/x?y=Bearer+{fake}"),
+            format!("Accept: https://e.com/x?next=https://f/Bearer+{fake}"),
+            format!("Accept: what?Bearer+{fake}"),
+            format!("Accept: user?x=://Bearer+{fake}"),
+            // A header value reads through its spacing, so this
+            // one refuses where the field file above runs.
+            format!("Accept: see https://e.com/a?x=1 Bearer+{fake}"),
+        ] {
+            assert!(credential_header(&header).is_some(), "{header:?}");
+        }
+        assert_eq!(credential_header(&format!("Accept: Bearer+{fake}")), None);
+        // A query with no `=` in the scrubber's own seats: quoted,
+        // parenthesised, and behind or before a comma.
+        for text in [
+            format!("a,user?Bearer+{fake}"),
+            format!("\"user?Bearer+{fake}\""),
+            format!("(user?Bearer+{fake})"),
+            format!("user?Bearer+{fake},next"),
+            format!("user?token+{fake}"),
+            format!("what?Bearer+{fake}"),
+            format!("user?oauth+flows+{b64}"),
+            format!("user?Digest+{fake}"),
+        ] {
+            clean(&text);
+        }
+        // A fragment standing alone answers the same question in
+        // the record, quoted, parenthesised and comma spellings
+        // included, while the call's `+` bargain above doesn't
+        // move and ordinary fragments keep their words.
+        for text in [
+            format!("user#token+{fake}"),
+            format!("user#Bearer+{fake}"),
+            "user#token+synth1234-secr5678-valu9012".to_string(),
+            format!("user#oauth+flows+{b64}"),
+            format!("user#password+{fake}"),
+            format!("\"user#token+{fake}\""),
+            format!("(user#token+{fake})"),
+            format!("a,user#token+{fake}"),
+            format!("user#token+{fake},next"),
+            format!("#token+{fake}"),
+        ] {
+            let cleaned = clean(&text);
+            assert!(!cleaned.contains("synth1234"), "{text:?} -> {cleaned:?}");
+        }
+        // A port closed by the sentence's punctuation is still a
+        // port, an empty colon is a comment or a typo, and an
+        // undotted authority doesn't take its host with it beside
+        // an address. These records stand exactly as spelled.
+        for text in [
+            "visit https://e.com:8080. It works fine today",
+            "visit https://e.com:8080, and then check",
+            "visit (https://e.com:8080) and then check",
+            "visit https://e.com:8080; then check",
+            "visit https://e.com:8080! It works",
+            "visit https://e.com:8080... maybe",
+            "visit [https://e.com:8080] today",
+            "visit \"https://e.com:8080\" today",
+            "visit https://e.com:8080' today",
+            "code //TODO: fix the broken deployment please",
+            "code //fix: the deployment today",
+            "https://e.com: and details here",
+            "https://a.com:8080,https://b.com/c today",
+            "https://e.com:99999/a today",
+            "user#basic+checks",
+            "issue #123, C#, and what changed?",
+        ] {
+            assert_eq!(strip_credentials(text), text, "{text:?}");
+        }
+        assert_eq!(
+            strip_credentials("https://undotted user@example.com today"),
+            "https://undotted example.com today"
+        );
+        // What a claimed password still takes: letters behind the
+        // digits, six digits, a shaped word behind an empty colon,
+        // and a userinfo form however large its digits are.
+        clean(&format!("https://user: {fake} x@github.com/o/r"));
+        assert_eq!(
+            strip_credentials("https://user:123456789@github.com/o/r"),
+            "https://github.com/o/r"
+        );
+        assert_eq!(
+            strip_credentials("https://user:123456?x @github.com/o/r"),
+            "https://github.com/o/r"
+        );
+        assert_eq!(strip_credentials("https://e.com:80x is broken"), "https://");
+        assert_eq!(
+            strip_credentials("https://e.com:123456789/a today"),
+            "https://"
+        );
+    }
+
+    /// GraphQL and the curl pair ask the shared spacing predicate,
+    /// the two readers that still trimmed and split on their own.
+    ///
+    /// This test carries a field file and the scrubber. The same
+    /// GraphQL spellings through `api graphql`, their running
+    /// controls, and the searched audit stand in `cli.rs`.
+    #[test]
+    fn graphql_and_curl_ask_the_shared_spacing() {
+        let fake = "FAKE-SYNTH-123456";
+        let z = '\u{200b}';
+        let refuse = |doc: &str| {
+            let doc = format!("{doc}\n");
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(!strip_credentials(&doc).contains(fake), "{doc:?}");
+        };
+        // Both sides of the name, the colon and the value, at a
+        // space, an invisible blank, a bidi mark, a control and
+        // the astral blank.
+        for gap in [
+            ' ',
+            z,
+            '\u{202a}',
+            '\u{00a0}',
+            '\t',
+            '\x01',
+            '\u{3164}',
+            '\u{13439}',
+        ] {
+            for doc in [
+                format!("query {{ x(token{gap}: \"{fake}\") {{ id }} }}"),
+                format!("query {{ x(token:{gap}\"{fake}\") {{ id }} }}"),
+                format!("query {{ x(token{gap}:{gap}\"{fake}\") {{ id }} }}"),
+            ] {
+                refuse(&doc);
+            }
+        }
+        // The guide's own example, a variable's definition and use,
+        // a number where a string would stand, and another name.
+        for doc in [
+            format!("query {{ x(token{z}: \"{fake}\") {{ id }} }}"),
+            format!("query {{ x(token\u{202a}: \"{fake}\") {{ id }} }}"),
+            format!("query {{ x(token: \"{fake}\") {{ id }} }}"),
+            format!("query($t{z}: String = \"{fake}\") {{ x(token: $t) {{ id }} }}"),
+            format!("query(${z}t: String = \"{fake}\") {{ x(token: $t) {{ id }} }}"),
+            format!("query($t: String = \"{fake}\") {{ x(token: ${z}t) {{ id }} }}"),
+            format!("query {{ x(token{z}: 123456) {{ id }} }}"),
+            format!("query {{ x(password{z}: \"{fake}\") {{ id }} }}"),
+        ] {
+            refuse(&doc);
+        }
+        // Splitting on the shared predicate left `user:` with an
+        // empty password and the value behind it belonging to
+        // nobody. Every flag spelling, a quoted flag, a colon the
+        // spacing split, and a dash or bracket in front of a
+        // shaped word answer here.
+        for doc in [
+            format!("curl -u user:{fake}"),
+            format!("curl -u user:{z}{fake}"),
+            format!("curl -u user: {fake}"),
+            format!("curl -u user{z}:{fake}"),
+            format!("curl -u user {z}:{fake}"),
+            format!("curl -u user:{z} {fake}"),
+            format!("curl --user user:{z}{fake}"),
+            format!("curl --user=user:{z}{fake}"),
+            format!("curl --user={z}user:{fake}"),
+            format!("curl -uuser:{z}{fake}"),
+            format!("curl --proxy-user user:{z}{fake}"),
+            format!("curl -U user:{z}{fake}"),
+            format!("wget -u user:{z}{fake}"),
+            format!("curl \"-u\" \"user:{fake}\""),
+            format!("curl '-u' 'user:{fake}'"),
+            format!("curl -u'user:{fake}'"),
+            format!("curl \"-u\" \"user:{z}{fake}\""),
+            format!("curl{z}-u user:{fake}"),
+            format!("curl -u{z}user:{fake}"),
+            format!("curl -u user:{z}hunter123"),
+            "curl -u user:hunter https://e.com/a".to_string(),
+            format!("x password{z}-{fake}"),
+            format!("x password -{fake}"),
+            format!("x password <{fake}"),
+            format!("x password{z}<{fake}"),
+            format!("x password {fake}"),
+        ] {
+            refuse(&doc);
+        }
+        // An empty password in front of a link, a flag or a
+        // reference is still the command somebody typed, and so
+        // is a status where a password would stand.
+        for doc in [
+            "curl -u user: https://e.com/a\n",
+            "curl -u user https://e.com/a\n",
+            "curl -u user: -H 'Accept: x' https://e.com/a\n",
+            "curl -u user:$TOKEN https://e.com/a\n",
+            "curl -u user: $TOKEN https://e.com/a\n",
+            "curl --socks5 host https://e.com/a\n",
+            "x password --help\n",
+            "curl -u user:expired https://e.com/a\n",
+        ] {
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+        }
+        // The records beside the running ones: the empty-password
+        // command stands whole, a reference loses the link behind
+        // it, and neither is claimed as the other.
+        assert_eq!(
+            strip_credentials("curl -u user: https://e.com/a"),
+            "curl -u user: https://e.com/a"
+        );
+        assert_eq!(
+            strip_credentials("curl -u user:$TOKEN https://e.com/a"),
+            "curl -u user:$TOKEN <redacted>"
+        );
+    }
+
+    /// Mixed-case base64 answers in the components the text
+    /// actually has, a version tail is judged, and nothing lets
+    /// segments add up without a bound.
+    ///
+    /// This test carries a field file, a header and the scrubber.
+    /// All 24 lowercase schemes in the bracketed trailing seat
+    /// stand in the sweep above, and the inline field, the header
+    /// route and the searched audit stand in `cli.rs`. The
+    /// canonical shapes the bound mustn't take, with a laundering
+    /// neighbour beside each group, are the next test.
+    #[test]
+    fn base64_components_and_the_segment_bound_answer() {
+        let fake = "FAKE-SYNTH-123456";
+        let b64 = "dXNlcjpwYXNz";
+        let refuse = |doc: &str| {
+            let doc = format!("{doc}\n");
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            let clean = strip_credentials(&doc);
+            assert!(
+                !clean.contains(fake) && !clean.contains(b64) && !clean.contains("synth1234"),
+                "{doc:?} -> {clean:?}"
+            );
+        };
+        let run = |doc: &str| {
+            let doc = format!("{doc}\n");
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+        };
+        let status = |atom: &str| format!("token: expired {atom}");
+        // Brackets, parens, braces, quotes, a tilde, `! * $ ^ %`,
+        // angle brackets and a plus on either side, beside the
+        // colon, equals, dot, hyphen and underscore that always
+        // answered. The shaped value keeps the same seats.
+        for pattern in [
+            "{B}",
+            "{B}:20",
+            "python:{B}",
+            "{B}=no",
+            "x={B}",
+            "{B}.json",
+            "x.{B}",
+            "{B}-x",
+            "x-{B}",
+            "{B}_x",
+            "key[{B}]",
+            "key[{B}]=no",
+            "({B})",
+            "x({B})",
+            "x~{B}",
+            "{B}~x",
+            "x!{B}",
+            "x*{B}",
+            "x${B}",
+            "x^{B}",
+            "{B}+",
+            "x+{B}",
+            "{B}+x",
+            "x:{B}+y",
+            "python:3.12+{B}",
+            "x[{B}]",
+            "[{B}]",
+            "{{B}}",
+            "x{{B}}",
+            "'{B}'",
+            "x'{B}'",
+            "{B}==",
+            "x={B}=",
+            "a={B}=no",
+            "a=b={B}",
+            "{B}:20:30",
+            "a:{B}:20",
+            "x%{B}",
+            "x<>{B}",
+            "key[[{B}]]=no",
+            "{F}:20",
+            "key[{F}]=no",
+            "x({F})",
+            "{F}.json",
+            "python:{F}",
+        ] {
+            refuse(&status(&pattern.replace("{B}", b64).replace("{F}", fake)));
+        }
+        // A comment, a status with a word in front, scheme prose
+        // and a listed program don't shelter it either. A leading
+        // plus is furniture now, where a code expression that
+        // builds its value still runs.
+        for doc in [
+            format!("token: expired # key[{b64}]=no"),
+            format!("token: expired # x({b64})"),
+            format!("token: expired # +{b64}"),
+            format!("token: expired note +{b64}"),
+            format!("oauth flows +{b64}"),
+            format!("token: $TOKEN python3 key[{b64}]=no"),
+            format!("token: expired +{b64}"),
+            format!("token: expired + {b64}"),
+            format!("'Bearer ' + {b64}"),
+        ] {
+            refuse(&doc);
+        }
+        run("x: 'Basic ' + base64.b64encode(creds)");
+        for header in [
+            format!("Accept: token: expired # key[{b64}]=no"),
+            format!("Accept: token: expired x~{b64}"),
+            "Accept: token: expired # synth1234-secr5678-valu9012".to_string(),
+        ] {
+            assert!(credential_header(&header).is_some(), "{header:?}");
+        }
+        // A mixed-case name isn't base64 for holding capitals, and
+        // an ordinary subscript or version keeps running.
+        for atom in "GitHubActions PostgreSQL MySQLClient key[0]=no nested[key]=no x(y) \
+                     (GitHubActions) x(PostgreSQL) key[GitHubActions]=no XMLHttpRequest \
+                     1.2-rc1 v1.2.3-alpha.1 1.0.0-beta.1 1.2-alpha 1.2-20240115 chart-1.2.3 \
+                     1.2-abcd1234"
+            .split_whitespace()
+        {
+            run(&status(atom));
+        }
+        // The tail behind `1.2-` is judged rather than measured,
+        // so a value that refuses bare doesn't travel as a version.
+        for atom in [
+            "1.2-abc12345".to_string(),
+            "1.2-dXNlcjpw".to_string(),
+            "v1.2-abc123".to_string(),
+            format!("1.2-{fake}"),
+            "abc12345".to_string(),
+            "1.2.3-abc12345".to_string(),
+        ] {
+            refuse(&status(&atom));
+        }
+        // Segmenting a value doesn't launder it in any seat the
+        // probe shipped: a status, a comment, scheme prose, a
+        // program, a comma field, dots, underscores, `.json`, a
+        // `python:` tag, build metadata, an assignment and a
+        // bracket, with the bare spelling as the control.
+        let v = "synth1234-secr5678-valu9012";
+        for doc in [
+            format!("token: expired {v}"),
+            format!("token: expired # {v}"),
+            format!("oauth 2.0 {v}"),
+            format!("basic flows {v}"),
+            format!("token: $TOKEN docker run {v}"),
+            format!("token: expired, {v}:20"),
+            "token: expired synth1234.secr5678.valu9012".to_string(),
+            "token: expired synth1234_secr5678_valu9012".to_string(),
+            format!("token: expired {v}.json"),
+            format!("token: expired python:{v}"),
+            format!("token: expired myapp:1.2.3+{v}"),
+            format!("token: expired 1.2.3+{v}"),
+            format!("token: expired x={v}"),
+            "token: expired key[synth1234-secr5678]=no".to_string(),
+            "token: expired synth1234secr5678valu9012".to_string(),
+        ] {
+            refuse(&doc);
+        }
+        // The bound across segments, however they're spelled or
+        // prefixed. A family prefix doesn't take it away, which
+        // the twenty-segment and twelve-segment spellings say.
+        for atom in "abcd1234-efgh5678-ijkl9012-mnop3456 abcd1234.efgh5678.ijkl9012.mnop3456 \
+                     abcd1234_efgh5678_ijkl9012_mnop3456 dead1234-beef5678-cafe9012-face3456 \
+                     Secret1234-Value5678-Other9012 sha256-synth1234-secr5678 \
+                     ubuntu2204-synth1234 x86_64-synth1234 python312-synth1234 hs256-synth1234 \
+                     utf8-synth1234 sha-256-abcd1234 test123-test456 hunter123-hunter456 \
+                     Abcd1234-Efgh5678 configuration1234-deployment5678 \
+                     secret2024-other2025-thing2026 synth20240115-secr20240115 \
+                     word1234-word5678-word9012-word3456 word-1234-5678-9012 \
+                     sha256-1234-5678-9012 synth1234-12345 word-12345-67890 ab12-cd34-ef56 \
+                     a1-b2-c3-d4-e5 hunter123=hunter456=no abcd1234:efgh5678 \
+                     abcd1234=efgh5678.py myapp:1.2.3+synth1234-secr5678 a123-b456 \
+                     key1234=value1234"
+            .split_whitespace()
+        {
+            refuse(&status(atom));
+        }
+        for atom in [
+            ["abcd1234"; 7].join("-"),
+            format!("sha256-{}", ["abcd1234"; 20].join("-")),
+            format!("utf8.{}", ["synth1234"; 12].join(".")),
+            format!("sha256-{}", ["synth1234"; 12].join("-")),
+            format!("sha256-{}", ["20240115"; 8].join("-")),
+        ] {
+            refuse(&status(&atom));
+        }
+        for doc in [
+            "jwt sha256-synth1234-secr5678 tokens",
+            "jwt hs256-synth1234 tokens",
+            "digest sha256-abcd1234-efgh5678 hashes",
+            "basic utf8-synth1234",
+            "oauth 2.0 sha256-synth1234",
+            "jwt synth1234-secr5678-valu9012 tokens",
+        ] {
+            refuse(doc);
+        }
+        // What the bound mustn't take. `node20-alpine319` and
+        // `python312-slim1` stand first because the review named
+        // them for the shipped table beside the fix.
+        for atom in "node20-alpine319 python312-slim1 test123.py test1234.py \
+                     migration0042.py 0042_add_users.py backup2024.tar \
+                     dump20240115_1230.sql app1-web2-db3 test1-test2-test3 build2024-1234 \
+                     release2024-1234 chacha20-poly1305 ECDHE-RSA-AES128-GCM-SHA256 \
+                     TLS_AES_256_GCM_SHA384 aws4-hmac-sha256 scram-sha-256 iso8859-1 sha3-256 \
+                     b64encode base64.b64encode ec2-54-123-45-67.compute-1.amazonaws.com \
+                     5.14.0-362.8.1.el9_3.x86_64 nginx-1.24.0-1.el9.ngx.x86_64.rpm \
+                     report_Q1_2024.xlsx IMG_1234.jpg chunk-123.js skylake-avx512 \
+                     v1.14.2-amd64 myapp:v1.14.2-amd64 debian:bookworm-20240130-slim \
+                     backup-2024-01-15.tar.gz x86_64 armv7l riscv64gc powerpc64le \
+                     x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc \
+                     wasm32-unknown-unknown armv7-unknown-linux-gnueabihf \
+                     riscv64gc-unknown-linux-gnu powerpc64le-unknown-linux-gnu \
+                     s390x-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-linux-android \
+                     ld-linux-x86-64.so.2"
+            .split_whitespace()
+        {
+            run(&status(atom));
+        }
+    }
+
+    /// The canonical shapes run, each group with the laundering
+    /// neighbour that refuses beside it, and the prices stay
+    /// where the decisions behind them put them.
+    ///
+    /// Every case here is a field file, in a status seat
+    /// (`token: expired …`), behind a reference and a listed
+    /// program (`token: $TOKEN …`), or as the scheme prose it's
+    /// written as. A field-file route, an inline field, a header
+    /// and a searched audit for the decisive shapes stand in
+    /// `cli.rs`; the wide tables don't claim those routes.
+    #[test]
+    fn canonical_shapes_run_beside_their_laundering_neighbours() {
+        let fake = "FAKE-SYNTH-123456";
+        let refuse = |doc: &str| {
+            let doc = format!("{doc}\n");
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(!strip_credentials(&doc).contains("synth1234"), "{doc:?}");
+        };
+        let run = |doc: &str| {
+            let doc = format!("{doc}\n");
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+        };
+        let run_atoms = |atoms: &str| {
+            for atom in atoms.split_whitespace() {
+                run(&format!("token: expired {atom}"));
+            }
+        };
+        let refuse_atoms = |atoms: &str| {
+            for atom in atoms.split_whitespace() {
+                refuse(&format!("token: expired {atom}"));
+            }
+        };
+        let program = |line: &str| run(&format!("token: $TOKEN {line}"));
+        // A rotated log and a soname, where a filename once needed
+        // something alphabetical behind its last dot.
+        run_atoms(
+            "server.log.1 server.log.2 app.log.1 nginx.access.log.1 libc.so.6 libssl.so.3 \
+             libssl3.so.3 libm.so.6 libpython3.12.so.1.0 file.txt.1 backup.sql.1 data.json.1 \
+             config.yml.1 dump.rdb.1 app.log.20240115 server.log.20240115 server.log.1234 \
+             app.1 file.1 x=server.log.1",
+        );
+        program("tail server.log.1");
+        program("ls libc.so.6");
+        refuse_atoms(
+            "synth1234.secr5678.1 server.log.123456 libc.so.123456 a.b.1.2.3.4 \
+             hunter123.hunter456.1 word.1234.5678.9012",
+        );
+        // A glued port flag, which is how the command is usually
+        // typed, an address in front of the ports included.
+        for line in [
+            "docker run -p8080:80 nginx",
+            "docker run -p8080:80/tcp nginx",
+            "docker run -p3000:3000 node:20-alpine",
+            "docker run -p8080-8090:80-90 nginx",
+            "docker run -p 8080:80 nginx",
+            "docker run --publish=8080:80 nginx",
+            "nmap -p1-65535 host",
+            "nmap -p8080 host",
+            "psql -p5432 -h db",
+            "mysql -P3306 -h db",
+            "ssh -p2222 host",
+            "kubectl port-forward svc/app 8080:80",
+            "curl 127.0.0.1:8080/health",
+            "docker run -p127.0.0.1:8080 nginx",
+        ] {
+            program(line);
+        }
+        for doc in [
+            "token: expired -p127.0.0.1:8080:80",
+            "token: expired -p127.0.0.1:8080",
+            "token: expired 127.0.0.1:8080",
+            "docker run -p127.0.0.1:8080:80 nginx",
+        ] {
+            run(doc);
+        }
+        refuse_atoms(
+            "-p123456:80 -p8080:123456 -p8090-8080:80 -p8080:80-synth1234 \
+             -p999.0.0.1:8080:80 -p65536 -p08080:80",
+        );
+        // Units, where a digit run past two once needed a
+        // one-letter unit behind it.
+        run_atoms(
+            "1000ms 2500ms 10000ms 30000ms 1024Mi 512MiB 512Mi 250ms 100Mbps 1000Mbps \
+             3000MHz 3600MHz 1024GB 500GB 128GB 2Gi 1000m 10000m 1080p 64bit \
+             timeout=10000ms --limits=memory=1024Mi 1.5Gi 2.5GHz",
+        );
+        program("kubectl set resources deploy/app --limits=memory=1024Mi");
+        refuse_atoms("1234567ms 1000xyz 1000abc 1000ms-synth1234 123456MiB-synth1234");
+        // A CVE and the five-digit numbers that run, beside the
+        // prices that don't: a GHSA id, a six-digit build and a
+        // five-digit filename among them.
+        run_atoms(
+            "CVE-2021-44228 CVE-2024-3094 CVE-2023-12345 CVE-1999-0001 myapp:12345 \
+             invoice-12345.pdf myapp-12345 chunk-12345.js db-backup-12345.sql",
+        );
+        program("grep CVE-2021-44228 app.log");
+        program("kubectl get pod myapp-12345");
+        refuse_atoms(
+            "CVE-2021-123456789 CVE-1234-44228 CVE-2021-44228-synth1234 \
+             GHSA-jfh8-c2jp-5v3q myapp:123456 myapp:build-123456 myapp:build123456 \
+             test12345.py script12345.py file12345.txt photo12345.jpg backup-123456.tar.gz \
+             order123456.json host12345 invoice-123456.pdf",
+        );
+        // C++ packages, where a plus once stood in no component.
+        for line in [
+            "apt install g++-12",
+            "apt install clang++-17",
+            "apt install libstdc++6",
+            "apt install libc++-17-dev",
+            "apt install libc++abi-17-dev",
+            "gcc -O2 -std=c++17 main.cpp",
+            "gcc -std=gnu++17 main.cpp",
+        ] {
+            program(line);
+        }
+        run_atoms("c++17 c++20 c++23 gnu++17 g++ libstdc++-dev");
+        refuse_atoms("x++synth1234 x++-synth1234 g++-123 libstdc++1234 synth1234++12");
+        // Distribution versions, an epoch and a timezone release
+        // included.
+        run_atoms(
+            "3.0.2-0ubuntu1.15 7.81.0-1ubuntu1.15 1:2.34-3ubuntu1 2.34-3ubuntu1 \
+             1.1.1f-1ubuntu2.22 tzdata2024a 1.2.3-1.1 1.2.3~rc1-1 1.2.3+dfsg-1 \
+             3.0.7-18.el9_2 python3-3.11.7-r0 2024a",
+        );
+        program("openssl 3.0.2-0ubuntu1.15");
+        program("curl 7.81.0-1ubuntu1.15");
+        refuse_atoms("3.0.2-1synth1234 3.0.2-0ubuntu1234 tzdata2024ab 9.9.9-9synth9.99");
+        // A timestamped file, a date with a time behind it. An
+        // impossible date or time isn't one.
+        run_atoms(
+            "20240115123456_create_users.rb 20240115_123456_create_users.rb \
+             V20240115123456__create_users.sql V42__create_users.sql IMG_20240115_123456.jpg \
+             Screenshot_20240115-123456.png VID_20240115_123045.mp4 app-2024-01-15-123456.log \
+             backup-20240115-123456.tar.gz x=IMG_20240115_123456.jpg 20240115123456.rb",
+        );
+        refuse_atoms(
+            "20240115253456_create_users.rb 20241315123456_create_users.rb \
+             IMG_20240115_123456-synth1234.jpg app-2024-13-15-123456.log \
+             V12345__create_users.sql IMG_20240115_999999.jpg synth1234-20240115123456.log \
+             myapp:20240115-123456",
+        );
+        // The image references the bound meets in pasted work,
+        // behind the program that runs them.
+        for image in "python:3.11-slim-bullseye python:3.12-alpine3.19 \
+                      python:3.12-windowsservercore-ltsc2022 node:20.11.0-alpine3.19 \
+                      node:lts-alpine node:20-bookworm-slim postgres:16-alpine \
+                      pgvector/pgvector:pg16 redis:7.2-alpine mongo:7.0.5-jammy \
+                      mysql:8.0.36-debian mariadb:11.3-jammy nginx:1.25.4-alpine-slim \
+                      nginx:stable-alpine3.19-slim ubuntu:22.04 ubuntu:jammy-20240111 \
+                      debian:bookworm-20240130-slim debian:12.5-slim alpine:3.19.1 \
+                      busybox:1.36.1-musl golang:1.22-alpine rust:1.77-slim-bookworm \
+                      ruby:3.3-slim php:8.3-fpm-alpine php:8.3-apache-bookworm \
+                      openjdk:17-jdk-slim eclipse-temurin:17-jre-alpine \
+                      maven:3.9-eclipse-temurin-17 gradle:8.7-jdk17-alpine \
+                      elasticsearch:8.11.0 bitnami/postgresql:16.2.0-debian-12-r12 \
+                      bitnami/kafka:3.7.0-debian-12-r2 confluentinc/cp-kafka:7.5.0 \
+                      registry.k8s.io/kubectl:v1.29.2 kindest/node:v1.29.2 \
+                      nvidia/cuda:12.3.2-cudnn9-devel-ubuntu22.04 \
+                      pytorch/pytorch:2.2.1-cuda12.1-cudnn8-runtime \
+                      tensorflow/tensorflow:2.16.1-gpu-jupyter ghcr.io/owner/repo:v1.2.3 \
+                      docker.io/library/python:3.12-slim gcr.io/distroless/static-debian12 \
+                      mcr.microsoft.com/dotnet/sdk:8.0 grafana/grafana:10.3.3-ubuntu \
+                      prometheuscommunity/postgres-exporter:v0.15.0 \
+                      cloudnative-pg/postgresql:16.2-23 opentelemetry-collector-contrib:0.96.0 \
+                      myapp:v1.2.3-rc.1 myapp:1.0.0-beta.1 myapp:1.2.3+build.5 \
+                      myapp:2024-01-15 myapp:20240115 myapp:42 myapp:latest \
+                      jenkins/jenkins:2.440.1-lts-jdk17 gitlab/gitlab-ce:16.8.1-ce.0 \
+                      sonatype/nexus3:3.68.1 myapp:v1.2.3-rc1 myapp:7.4.33-fpm-alpine3.16 \
+                      postgres:16.2-alpine3.19 python:3.12.4-slim-bookworm node:20-alpine"
+            .split_whitespace()
+        {
+            program(&format!("docker run {image}"));
+        }
+        // The prices that stay prices. One structured segment keeps
+        // the plain key's bargain and a shaped value behind a comma
+        // still runs, where the bare short secret, a hostname and a
+        // hash-shaped tag refuse beside a credential key.
+        run_atoms(
+            "hunter123:20 hunter123=no python:hunter123 abcd1234:20 hunter123.py thing123:20 \
+             secret1234-slim x=hunter123.py",
+        );
+        run(&format!("token: expired, x={fake}"));
+        refuse_atoms(
+            "abc123 hunter123 abcd1234 web123 host1030 myapp:abc1234 myapp:sha-abc1234 \
+             myapp:main-abc1234 python123456 syntheticsecret1.2 x=hunter123 password123:20",
+        );
+        // A family tail is judged like the bare tail, and the
+        // family digit bound no longer disagrees with the runtime
+        // one. The names the family exists for keep running.
+        refuse_atoms(
+            "sha256-abc1234 sha256-secret123 utf8-hunter123 hs256-secret2024 sha-256-abcd1234 \
+             sha12345 python12345 ubuntu12345",
+        );
+        run_atoms(
+            "ubuntu2204-hunter123 sha1234 iso88591 gb18030 ed25519 curve25519 sha256sum \
+             argon2id utf8mb4 windows1252 koi8r x509",
+        );
+        // The vocabulary the review found holes in, glued releases
+        // and dotted versions alike, with a long word carrying a
+        // dotted number refusing beside them.
+        for name in "kubernetes129 swift591 julia110 yarn122 ios172 ghc984 ocaml511 flutter319 \
+                     k3s129 sles155 openjdk170 kubectl129 ruby321 macos140 containerd177 \
+                     jenkins440 gradle870 maven390 tomcat101 keycloak240 vault115 consul117 \
+                     gitlab166 traefik210 envoy129 istio120 clickhouse238 cockroach232 groovy402 \
+                     clojure111 dart324 pnpm896 timescaledb214 log4j220 junit510 salt3006 kind220 \
+                     timescaledb2.14 cockroachdb23.2 neo4j5.15 log4j2.20 slf4j2.0 \
+                     elasticsearch8.11 python3.12 kubernetes1.29 postgresql16.2 terraform1.5 \
+                     http1.1 tlsv1.3 k3s1.29"
+            .split_whitespace()
+        {
+            run(&format!("token: expired on {name}"));
+        }
+        refuse_atoms("syntheticsecret1.2 abc-defghij1.2");
+        // Scheme prose, `jwt p256` and its kin included, with the
+        // shaped neighbours refusing in the same seat.
+        for doc in [
+            "jwt p256 tokens",
+            "jwt p384 tokens",
+            "jwt p521 tokens",
+            "jwt secp256r1 tokens",
+            "jwt prime256v1 tokens",
+            "basic cp1252",
+            "digest hmacsha256 hashes",
+            "digest chacha20poly1305 ciphers",
+            "basic dtls12",
+            "jwt hs256 tokens",
+            "jwt rs256 tokens",
+            "jwt es256k tokens",
+            "digest sha256 hashes",
+            "digest blake2b hashes",
+            "digest argon2id hashes",
+            "digest chacha20-poly1305 ciphers",
+            "basic utf16le",
+            "basic iso88591",
+            "basic gb18030",
+            "basic x509 certificates",
+            "kerberos krb5 tickets",
+            "ntlm ntlmv2 hashes",
+            "oauth 2.0 flows",
+            "jwt curve25519 tokens",
+            "jwt ed25519 tokens",
+            "jwt kyber768 tokens",
+            "jwt mlkem768 tokens",
+            "basic http2",
+            "basic snmpv3",
+            "basic smb3",
+            "basic nfs4",
+            "digest sha256withrsa signatures",
+            "digest crc32 hashes",
+        ] {
+            run(doc);
+        }
+        for doc in [
+            "jwt synth1234 tokens",
+            "jwt p1234 tokens",
+            "basic cp12345",
+            "digest hmacsynth1234 hashes",
+        ] {
+            refuse(doc);
+        }
+        // A glued ssh option isn't a glued key, and the neighbours
+        // a reviewer is likely to try next answer on both sides.
+        for line in [
+            "ssh -oStrictHostKeyChecking=no host",
+            "ssh -o StrictHostKeyChecking=no host",
+            "ssh -oPreferredAuthentications=publickey host",
+            "ssh -oConnectTimeout=10 host",
+        ] {
+            program(line);
+        }
+        refuse(&format!("token: expired oStrictHostKeyChecking={fake}"));
+        refuse_atoms(
+            "synth12-secr34-valu56 test1234-test1 synth1234=1000ms ubuntu2204-abcd1234 \
+             1.2-dXNlcjpwYXNz x\u{ab}dXNlcjpwYXNz\u{bb} caf\u{e9}[dXNlcjpwYXNz] \
+             a1-b2-c3-d4-e5-f6 word-123-456-789-012-345 http2-hunter123 base64-test123.py",
+        );
+        run_atoms(
+            "backup2024-v2 python3-test123.py node20-hunter123 key[synth1234]=no \
+             synth1-secr2-valu3-other4 x-12-34-56-78-90 sha256-1234-5678 -p0:80 \
+             cve-2021-44228 100000ms 123456ms 1.2.3-1 g++-12-dev my-app.log.1 backup2.log.1",
+        );
+        // A distribution extra is judged in the case the text
+        // wrote it, as a version tail is, and so is a family's
+        // tail and its segments: those were the two places a
+        // lowercased copy read base64 as a word. The other
+        // canonical shapes take base64 and a shaped word in every
+        // free position they allow here, because a copy is only
+        // sound where the rest is a finite name or digits.
+        refuse_atoms(
+            "1.2+dXNlcjpwYXNz-1ubuntu1 1.2+dXNlcjpw-1ubuntu1 1.2~dXNlcjpw-1ubuntu1 \
+             1.2+synth1234-1ubuntu1 1.2+synth1234-x-1ubuntu1 sha256-dXNlcjpw \
+             utf8-dXNlcjpw sha256.dXNlcjpw sha256dXNl12 x=sha256-dXNlcjpw \
+             dXNlcjpw-2021-44228 CVE-dXNlcjpw-44228 CVE-2021-dXNlcjpw CVE-2021-44228-dXNlcjpw \
+             CVE-synth1234-44228 CVE-2021-synth1234 dXNlcjpw++-12 g++dXNlcjpw g++-dXNlcjpw \
+             g++-12-dXNlcjpw g++-synth1234 dXNlcjpw_20240115123456.rb \
+             20240115123456_dXNlcjpw.rb 20240115123456_create.dXNlcjpw V42__synth1234.sql \
+             dXNlcjpwms 1000dXNlcjpw 1000ms-dXNlcjpw synth1234ms 1000synth1234 \
+             dXNlcjpw.log.1 server.dXNlcjpw.1 server.log.dXNlcjpw server.synth1234.1 \
+             -pdXNlcjpw:80 -p8080:dXNlcjpw -p127.0.0.1:dXNlcjpw:80 -p8080:synth1234",
+        );
+        for doc in [
+            "token: expired # 1.2+dXNlcjpw-1ubuntu1",
+            "token: expired # sha256-dXNlcjpw",
+            "basic 1.2+dXNlcjpw-1ubuntu1 flows",
+            // Scheme prose asks the written case beside the copy
+            // too, since it hands the family test a lowercased word.
+            "jwt sha256-dXNlcjpw tokens",
+            "basic utf8-dXNlcjpw",
+        ] {
+            refuse(doc);
+            assert!(!strip_credentials(doc).contains("dXNlcjpw"), "{doc:?}");
+        }
+        run_atoms(
+            "1.2+dfsg-1ubuntu1 1.2+really1.1-1 1.2+git20240115-1 2.0~beta20240115-1 \
+             1.2+20240115-1 1.2+DFSG-1ubuntu1 1.2+Dfsg-1Ubuntu1 1.1.1F-1ubuntu2 \
+             1.2+abcd1234-1ubuntu1 CvE-2021-44228 g++abcd12 IMG_20240115_123456.JPG \
+             1000Ms PostgreSQL16 OpenSSL3 iOS172 sha256-PostgreSQL sha256-abcdefgh",
+        );
+        // A version's head is bounded the way its tail is, and a
+        // dated atom is asked of the calendar. The heads that run
+        // are the longest ordinary ones: a Windows build, Office,
+        // a Teams head at exactly sixteen digits, a date with a
+        // build behind it and one vendor build number.
+        refuse_atoms(
+            "123456.789012-abcd1234 v123456.789012 12345.67890.12345.67890.12345-abcd1234 \
+             12345678T123456 20230229T123456Z 20240231T123456Z 20240115T253456Z \
+             2024-01-15T12:34:56+15:00 app-2024-02-31-123456.log",
+        );
+        refuse("token: expired # 123456.789012-abcd1234");
+        assert!(!strip_credentials("token: expired # 123456.789012-abcd1234").contains("abcd1234"));
+        run_atoms(
+            "1.2-abcd1234 1.2-12345678 20240115T123456Z 2024.01.15-rc1 20240115.1-rc1 \
+             1.0.20240115.1234-rc1 10.0.22631.2861-rc1 v10.0.22631.2861 \
+             16.0.17328.20184-rc1 120.0.6099.109-rc1 24033.811.2738.2546-rc1 \
+             19.3.0.0.0-rc1 1.2.3.4.5.6-rc1 2.0.0.12345-rc1 17.5.0.22583795-rc1 \
+             2024-01-15T12:34:56Z 2024-01-15T12:34:56.123456789Z \
+             2024-01-15T12:34:56+05:00 20240115T123456+0500 2024-01-15T12:34Z \
+             2024-01-15T23:59:60Z 20240229T123456Z 20240115Z 2024-01-15T12:34:56+14:00",
+        );
+        // A known name's digits add up under their own cap, a
+        // canonical shape spends a share beside its neighbour and
+        // a C++ tail counts its segments. A filename keeps its
+        // one structured segment, since `test1234.log.1` is the
+        // same spelling as `abcd1234.log.1`, and a migration keeps
+        // the length its name needs.
+        refuse_atoms(
+            "123456ms-234567ms-345678ms-456789ms python1234-node5678-ubuntu9012-ruby3456 \
+             sha256-123456ms-234567ms-345678ms 20240115123456_create.abcd1234 \
+             IMG_20240115_123456.abcd1234 V1234.5678.9012__create.abcd1234 \
+             synth1234:CVE-2021-12345678 hunter123.hunter4:CVE-2021-12345678 \
+             synth1234=CVE-2021-12345678 synth1234=20240115123456_create_users.rb \
+             g++-12-aaaaaaaa-bbbbbbbb-cccccccc-dddddddd-eeeeeeee-ffffffff \
+             g++-12-11-22-33-44-55-66-77-88-99-11-22-33-44 \
+             issuecomment-12345678901234567890",
+        );
+        run_atoms(
+            "ubuntu2204-hunter123 100000ms-200000ms 1000ms-2000ms-3000ms \
+             ubuntu2204-python312-node2011-ruby321 x25519-chacha20-poly1305-sha256 \
+             node20-alpine319 abcd1234.log.1 server.log.1-synth1234 backup2024.log.1 \
+             IMG_20240115_123456.mp4 IMG_20240115_123456.h264 backup-20240115-123456.7z \
+             20240115123456_create.sha256 backup2024:CVE-2021-44228 \
+             ubuntu2204:3.0.2-0ubuntu1.15 backup2024=IMG_20240115_123456.jpg \
+             cve=CVE-2021-44228 g++-12-dev-multilib \
+             20240115123456_add_foreign_key_to_users_and_create_index_on_email.rb \
+             GHSA-ABCD-1234-EFGH issuecomment-123456789012",
+        );
     }
 }

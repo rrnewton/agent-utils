@@ -1538,8 +1538,8 @@ integrating the shapes then exposed a line with no spacing, the endpoint colon
 shape, a container of addresses and an unclosed block, each now held by a
 shipped shape. The tests assert examined work rather than a clock and no
 measured constant: the sweep asserts sixteen times the length and measured 11.00
-units per byte at 80 KB in that release, remeasured to 11.02 in the guide and
-the code comment beside the test, 12.60 at 950 KB and 7.50, 7.90 and 8.30 for the long
+units per byte at 80 KB in that release, remeasured to 11.02 at the time, where the guide and the code comment beside the test now
+say 11.62 at 80 KB, since charging the trim moved the constant again, 12.60 at 950 KB and 7.50, 7.90 and 8.30 for the long
 atom at 10, 40 and 160 KB, where it measured 504.70 to 2,004.70 before, and 5.20
 is gone since boundary searches are charged. One line's index asserts 64, with
 credential-dense fields at 44.59, comment cuts at 34.46, blocks between fields
@@ -1652,8 +1652,8 @@ for one round: the name reader joins `query [12` for the same reason it joins
 value glued to it instead, and a digit colon the name reader joined answers the
 same way. The colon keeps its assignment, because `:mutation{y}` needs one to
 exist, so `[12:mutation]` still writes, a bracket closed before the colon names
-a nested component even where the component is digits — with `query [12]:1` in
-two stringified levels reading as a backslash port beside that, pre-existing,
+a nested component even where the component is digits — with `query [12]:1`, `query [x]:1` and `query[ 12]:1` stringified twice or more reading as
+a backslash port beside that, pre-existing,
 and admin fields seeing exactly the parameters they saw before only from the
 colon, since the spacing set grew in the same commit — and `query[12:30]` with
 no space, `query ]12:30` and `query [a]/12:30` keep writing as the prices they
@@ -1925,9 +1925,9 @@ whose units mostly don't fit — a mostly CJK document, sparse binary, zero unit
 included — still aren't read as wide text, with a CJK prefix staying words in
 front of a container. Unassigned points, visible blank symbols, lost Egyptian
 signs and phonetic combining marks stay outside the spacing set. Two pricing
-sentences also get their qualifiers rather than a code change: `query [12]:1` in
-two stringified levels reads as a backslash port, pre-existing and carrying no
-mutation cheaply, and admin fields saw exactly the parameters they saw before
+sentences also get their qualifiers rather than a code change: `query [12]:1`, `query [x]:1` and `query[ 12]:1` stringified twice or more read as a
+backslash port, since three levels read for the same reason two do, pre-existing and
+carrying no mutation cheaply, and admin fields saw exactly the parameters they saw before
 only from the colon, since the spacing set grew in the same commit.
 
 The three squares are closed rather than named, and sharing an answer is the fix
@@ -1946,9 +1946,10 @@ out with those. The work tests replay the shapes the way the callers meet them
 rather than calling a reader once per shape, and the counter charges the passes
 it actually makes where it used to charge a flat multiple of the length, which
 made the old test close to a tautology and left the callers' square outside it
-entirely. What the counter still doesn't see is worth saying beside that: the
-scheme and spaced-name line readers, and everything a whole call does before and
-after one line's index. No shipped test asserts a clock for the readers, and a
+entirely. What the counter still doesn't see is worth saying beside that: the rest of the scheme and
+spaced-name line readers, the value questions beside their trailing queries and shared
+passes, the anchor reader's own cache, wide decoding, the number walk's string cache, and
+anything a whole call does around one line's index. No shipped test asserts a clock for the readers, and a
 long bracketed name keeps its large constant.
 The replay exposed a square of its own beside those, since each assignment
 inside an excused container asks about a different length of the same closing
@@ -1964,8 +1965,8 @@ That red work test wasn't a join defect, since the perf slice failed it alone,
 at 8,604,346 examined against the integrated tree's 8,624,351, and cred and
 content hadn't moved slice ends, indexes or cache keys under it. The join
 audit's real findings were prose `?` and `#` marks quadratic in the scrubber,
-where one pass took 120 KB of `a?` from 7.37 s to 0.096 s with a shipped shape
-pinning it, glued releases the atom shapes had lost (`ubuntu2204`, `python312`
+where one pass took 120 KB of `a?` from 7.37 s to 0.096 s in the timed probe, with a
+shipped shape at half that size, `a?` and `a#` 30,000 times each, pinning it, glued releases the atom shapes had lost (`ubuntu2204`, `python312`
 and `kubectl129` run through a finite runtime family while `hunter123` and
 `python123456` refuse), and clippy never having run on the integrated tree,
 where it found three errors, two of them the perf slice's. This round's shapes
@@ -2020,7 +2021,7 @@ disabling the rescan still reddens the held-reader and stopped-reader tests, and
 a late scan wait that ignores the hook's bound reddens the held-reader test on
 the audit alone, which is what the banner used to carry.
 
-What's left is a list rather than a summary, because a summary is what let these
+What that census found is a list rather than a summary, at the census's own scope, because a summary is what let these
 go unnamed twice. The slow consumer still sleeps four seconds on purpose, since
 reading late is the behaviour and a late gh weakens its proof rather than
 reddening it. The cut-delivery stdout steps still write chunks a second apart,
@@ -2029,19 +2030,28 @@ can get all three steps in one read and lose the cut, where the unread-page
 steps now wait on a release file instead. The stopped reader's three-second hook
 waits and the late banner's two-second stderr bound are the behaviour under
 test, and no test has to arrive inside either any more, although a descheduled
-main thread can still drop the banner's words whole. The identity capture's
-interrupt has to land inside ten seconds, a production bound no setting moves,
-while the refresh capture is given an hour and the unknown-403 signal has 300
-seconds. The budget and credential sleeping halves have hour-long bounds and a
+main thread can still drop the banner's words whole. The identity capture's ten seconds are a production bound no setting moves, and they're a
+wall in front of nearly every paced test rather than one interrupt, since every paced cli
+call needs the fake's identity read to answer inside them; the interrupt test also has to
+land its Ctrl-C there, where its refresh capture is given an hour although the first paced
+call in most sandboxes still needs the refresh fake inside the default twenty seconds, and
+the unknown-403 signal has 300 seconds. The budget and credential sleeping halves have hour-long bounds and a
 deschedule only costs the call another identical sleep, the held caller keeps
 the lock 2.5 seconds after TERM in a spell a deschedule only lengthens, the
 zombie and reader-stopped polls are 300 seconds, the lease, capture and descendant
 children live 300 seconds unless killed, the lock, budget, credential and
 refresh bounds are an hour, and a bucket frozen a week ahead computes sleeps
-bounded by that hour rather than by the week, release files expire after ten minutes against
-300-second polls in front of them, and the late-signal wait reads
-`/proc/<pid>/wchan` for a sleep, so a kernel that answers `0` there would fail
-two tests loudly after 300 seconds rather than flake. The clock tests still
+bounded by that hour rather than by the week, most release files expire after ten minutes against 300-second polls in front of them
+while `FAKE_GH_LATE_GO` polls without a bound, a leak shape rather than a window a test
+can miss, and the late-signal wait reads
+`/proc/<pid>/wchan` for a sleep, so a kernel that answers `0` there would fail two tests loudly after 300 seconds rather
+than flake. Default bounds stand behind the chosen hours too: thirty seconds for the
+account lock and a credential wait and 900 seconds for an ordinary wait, so a process
+descheduled while holding the lock past thirty seconds fails a concurrent neighbour at 70
+and a cooldown assertion has to run its next call inside the 900-second floor, while the
+one-second credential bounds in the lock tests are safe by outcome, since the holder is
+indefinite and the first `flock` try always happens whatever the deadline says. The clock
+tests still
 sleep for real, 50 ms and 0.6 s, but they assert the deadline reached and a monotonic reading
 moved by at least the sleep, with no ceiling for the host to spend; a suspend
 during the sleep itself isn't exercised, since nothing here can suspend the
@@ -2072,25 +2082,38 @@ file and stdin, title, gist file and stdin, workflow JSON and field, recover),
 `[x, 0x1.8p1]` and `(* (* c *) *) [1]` run everywhere as the only ordinary
 neighbours there, and a second document behind a nested comment keeps the api 64
 and the prose 65 apart, so the table still shouldn't be read as covering every
-join the guide names. Shipped unit
-tests carry the spacing sweep of all 543 spellings that aren't NUL
-behind a name, a scheme and a target query, the
-atom and base64 seats and the query seats over field files, headers, targets and
-the scrubber itself, beside the nested comments, base literals, emoji
-authorities, astral spacing and wide decodings in the readers that own them.
-Shipped cli tests carry a target's query and its `+` on a clone, a homepage, a
-gist clone, issue and run URLs, `-R`, an api endpoint, `search/issues`, a header
-and a search query's audit, and the atoms and scheme prose on a field file, an
-inline field, `--input`, a header and a search audit; Title, gist, workflow and recover content rests on probes only for the
-scrubbers' word splitting and the atom shapes, beside astral spacing in wide
-text, wide credential reading beyond containers and shape (wide prose carrying a
-plain `token:` still runs), a query's `+` seats beyond the cli and unit seats
-named, and the route crosses of an HTML leftover or stray closer, a trigram
-host, a ZWJ or flag emoji sequence and the exact `f64` maximum in hex, whose
-readers the unit tests price. Search routes rest on probes beyond what the shipped table
+join the guide names. Shipped unit tests carry the spacing sweep of all 543 spellings that aren't NUL behind a
+name in a field file and the scrubber, behind a scheme in the scrubber, and in a target
+query in the scrubber and the target reader, with the same test's atom, base64 and query
+cases in the field, header, target and scrubber seats it names rather than each case in
+each seat, beside unit tests that carry different cases in different readers: the walk carries the
+nested blocks, hex floats, emoji hosts and Hangul blank, the shape reader nested blocks in
+both markers, a hex float and astral spacing, and both wide decoders astral spacing, one
+nested block and one hex float, with no emoji host or Hangul blank there. Dot and slash
+runs are charged in the walk alone beside those, unbalanced block chains and deep balanced
+blocks in the shape and comment readers, and one unbalanced block chain in the walk, where
+no deep balanced block stands.
+Shipped cli tests name their seats exactly rather than distributing behaviours over
+routes: only a clone gets both a literal space in its query and a `+`, a homepage, an
+issue URL and `-R` get the space alone, a gist clone, a run URL, an api endpoint,
+`search/issues` and a header carrying a link's query get the `+` alone, and a search audit
+gets a spaced query; ten shaped atom and base64 cases run as a field file, inline and in a
+search audit, `--input` gets one, a header gets two plus a strict `jwt hs256` that refuses
+there, and the eighteen ordinary and scheme-prose neighbours run as a field file only.
+Title, gist, workflow and recover content rests on probes only for the scrubbers' word
+splitting and the atom shapes, beside the cli route cross of astral spacing in wide text —
+the wide unit test itself ships in both widths and both endiannesses, marked and unmarked,
+over body and input sources — wide credential reading beyond containers and shape (wide
+prose carrying a plain `token:` still runs), a query's `+` seats beyond the cli and unit
+seats named, and the route crosses of an HTML leftover or stray closer, a trigram host, a
+ZWJ or flag emoji sequence and the exact `f64` maximum in hex, whose readers the unit
+tests price; that isn't a closing list, since the search seats, gist edit, release notes
+and editor named next rest on probes too. Search routes rest on probes beyond what the shipped table
 now holds, although that table is new: the error labels, an escaped named
-credential, a literal `\u0074oken:`, a bare comment, a value alone and a named
-control stand in `search issues`, an api search field and a field file, where
+credential, a literal `\u0074oken:`, a bare comment, a value alone and a named control stand in `search issues`, an api search
+field and a field file, with two ordinary tracebacks beside them more narrowly, an exit in
+the search and an exit plus a start as a field file, without the api search seat or a
+check that the fake held their text, where
 the other search commands, an api search endpoint or `--input`, a GraphQL search
 variable and the rest of the api routes still answer through probes. A gist
 edit, release notes, a secret or variable value, alias and extension positionals
@@ -2130,14 +2153,16 @@ guide, quickstart, embedded `--help`, gh-paced's changelog, the design doc and
 the issue, the references and their kin included in each of those this time,
 with the root changelog carrying a dense version and the planner's changelog its
 own corrections rather than the whole list. The help isn't a byte-for-byte copy
-of that list, and saying so matters more than the examples do: it names a
-trigram host without the chess king and black square beside it, lost signs and
-viramas without phonetic combining marks, and a fragment's `+` without the `?`
-inside one.
+of that list, and saying so matters more than the examples do: it names a trigram host without the chess king and black square beside it and without
+punctuation among the hosts that don't read as one, lost signs and viramas without
+phonetic combining marks, and a fragment's `+` without the `?` inside one.
 
-The issue stays open, because full validate and the farm aren't claimed here.
-Verification of the integrated tree was hermetic and fake-only, reran after the
-document and version edits rather than carried forward: recorder fakes with
+The issue stays open, because full validate and the farm aren't claimed here. Verification
+of the integrated tree was hermetic and fake-only, and its scope is worth stating exactly
+rather than letting one clause cover the whole paragraph: the test counts and document
+checks below were reran after the document and version edits, while the deschedule and
+mutant evidence at the end was relied on from the tests slice's logs and wasn't reran on
+the integrated tree. The runs used recorder fakes with
 synthetic values, a clean environment, a fake HOME, no gh on `PATH`, no gh
 configuration or credentials and no network, with Cargo locked and offline.
 Gh-paced passed 275 library, 138 cli, 9 conformance, 11 gh-team and 33
@@ -2185,6 +2210,229 @@ parameter, a colon assignment, an international or emoji protocol-relative host
 or a non-breaking space as a word break isn't something a fake can confirm, and
 the observations cover what the fake received, the exit, the cost, the timing
 and the audit record.
+
+Corrections from the CHANGES review of 0.14.0 sit in the paragraphs above rather than only
+in a later round. Those paragraphs first gave the identity capture's ten seconds to one
+interrupt rather than to nearly every paced test, didn't name the default lock, credential
+and ordinary waits behind the chosen hours, said release files expire after ten minutes
+although `FAKE_GH_LATE_GO` polls without a bound, compressed the counter's scope,
+distributed a query's space and `+` and an atom's shaped, base64 and scheme-prose cases
+over routes the tests only visit between them, and put astral spacing in wide text on
+probes although the wide unit test ships, with only the cli route cross there. The charged
+readers, pricing wording, shipped `a?` size, help qualifier and verification scope are
+corrected where they stand beside those.
+
+0.15.0 answers that review. A CHANGES review of 0.14.0 reran every exact case from that
+round and watched them answer, then found a password's punctuation, an open query, base64
+in brackets and a chunked value one character away, ordinary logs and invoices refused
+beside them, and a chain of prose nouns hiding a square the counter was honest about — it
+just wasn't charged. The decimal edge also depended on which crates the workspace build
+brought with it.
+
+A password colon under an authority marker says what the span is, whatever punctuation the
+password holds. `?`, `#`, `/` and `\` inside it no longer stop the join, so the span takes
+every following word up to the `@` or `%40` word, and to the end of the text when there's
+no `@` at all; five plain words and seventeen invisible pieces answer the same way,
+because no bound decides how long a marked password may be before the record keeps it. An
+authority with no colon yet joins invisible spacing without a bound, while a dotted host,
+a port closed by the end of its word, a path, query or fragment mark, sentence punctuation
+or a list separator, and a bare `//TODO:` comment keep their records, and an undotted host
+beside an address keeps its host. Bare, with no marker, a plain White_Space password still
+stops at four plain words, which is the bound that remains.
+
+A `://` doesn't end a query that's already open, and it only opens a fresh target where a
+valid scheme stands in front of it. The nested link therefore stays in the outer query, in
+an endpoint, a field and a header alike, while a list's second link still refuses for its
+own query and a fragment keeps its `+`. A query or a lone fragment with no `=` scrubs too,
+because the record asks the call's own readers about its spaced reading rather than
+claiming every mark: `user?token+FAKE-…` and `user#token+FAKE-…` scrub clean where
+`really?basic+checks` and `user#basic+checks` stand. A mark at the very end of a word with
+no authority marker in it is the sentence's punctuation beside that, so `is v1.2? broken
+please fix it` and `time 10:30? really please check` kept their sentences back, although a
+shaped word right behind that spacing is still a query's continuation and a real target's
+tail still goes whole.
+
+GraphQL and the curl pair ask the shared spacing predicate now, the two readers that still
+trimmed and split on their own. `token<U+200B>:` and `token<U+202A>:` answer in a document
+the way a config line does, defaults and the spacing behind a `$` included. One helper
+reads the curl pair for the call and the named scrubber both, so an empty password claims
+the following word — `--proxy-user`, `-U` and `wget` included, a quoted flag or pair as
+readily as the bare one — without taking the command's own next piece, a URL, a following
+flag, a reference or a status word. A dash or an angle bracket in front of a shaped word
+is furniture rather than a flag, which closes `x password<U+200B>-FAKE-…` while `x
+password --help` stays prose.
+
+Mixed-case base64 answers in the runs of its own alphabet the text actually has, so
+brackets, parens, braces, quotes, tildes, operators and wide letters are boundaries by
+construction rather than by list. A version tail, a distribution extra and a family tail
+all answer in the case the text wrote them, since judging a lowercased copy is what let
+`1.2-dXNlcjpw`, `1.2+dXNlcjpw-1ubuntu1` and `sha256-dXNlcjpw` travel as words. A version
+head is bounded beside its tail too, at two to five parts and sixteen digits in all, with
+one part allowed eight digits for a vendor build number, and a dated exemption asks a real
+calendar and clock.
+
+Nothing bounds how an atom's segments add up was the other half, and a budget across them
+answers it. The count takes alphanumeric runs, so a colon, an equals sign, a bracket or a
+`+` can't reset it, assignments and tags count their two sides together, and a name the
+reader knows costs one share while the digits those names carry add up to fourteen at
+most. A family beside a word carrying three or more unvouched digits doesn't fit at any
+share, and the family test takes the same 64 bytes and the same budget as every other
+path, scheme prose included. Chunking therefore doesn't launder a value any more, in a
+dotted, `.json`, tag, comment, scheme-prose or program seat, while `node20-alpine319` and
+`python312-slim1` keep room left over.
+
+Ordinary shapes came back by validating what makes them that thing, rather than by
+loosening the general shapes around them. A rotated log and a soname (`server.log.1`,
+`nginx.access.log.1`, `libc.so.6`, `app.log.20240115`), a glued port flag (`-p8080:80`,
+`-p8080:80/tcp`, `-p127.0.0.1:8080:80`), units behind at most six digits (`1000ms`,
+`1024Mi`, `100Mbps`, `3000MHz`), a CVE with a calendar year, C++ packages, distribution
+versions with their epochs and revisions, timestamped files that validate a real time, and
+five pure digits where a name puts a number of its own (`invoice-12345.pdf`,
+`myapp:12345`, `nmap -p1-65535`) all run. `ssh -oStrictHostKeyChecking=no` runs beside
+them, with its value still meeting the shaped test, and the vocabulary holes are filled,
+`elasticsearch8.11` and `timescaledb2.14` among them. A real header stays stricter than a
+field all the same, so `Accept: token expired server.log.1` refuses there.
+
+Six-digit build and invoice numbers still refuse, and so does a five-digit stem glued to a
+word (`myapp:build-123456`, `test12345.py`), because letters and five digits are a short
+secret's own shape. A chain of one- and two-digit numbers reads as a version or an address
+and travels, and four single-digit segments fit the same share. A mixed `GHSA-…`
+identifier refuses for the same reason a chunked value does, however canonical its prefix
+is, where a shouting `GHSA-ABCD-1234-EFGH` runs through the plain shapes, and an unlisted
+runtime or family name refuses too: those lists stay finite, and they stay incomplete. A
+value written as four quantities or four releases with four digits each doesn't fit the
+vouched share, and neither does an hour or a day in milliseconds, since seven digits
+aren't ordinary for ending in `ms`. One four-digit stem in a filename is ordinary wherever
+the filename puts it, rotated log and soname included, so `abcd1234.log.1` and
+`server.log.1-synth1234` travel for the same reason `test1234.py` does; a second chunk, a
+five-digit stem, or a chunk beside a canonical shape doesn't. Only a timestamped file
+keeps 96 bytes, because a long Rails name is words around a stamp, a C++ tail counts its
+segments, and `issuecomment-` is a fixed anchor whose number stops at sixteen digits.
+`1.2-abcd1234` still runs, since a four-digit prerelease stem is a plain name.
+
+Records have their own reaches, and they're worth naming exactly. A real target's query or
+fragment still costs the rest of its own text, and so does a word with content behind its
+mark — `what?x=1 and details` records `what` — where only a mark at the end of a word,
+with ordinary words behind it, kept its sentence back. An invalid port is a claimed
+password, so `https://e.com:abc and details` records `https://`, and six or more digits
+aren't a port anyone writes, where five digits before a `?` stay the ambiguity a reader
+can't resolve. Bare, with no marker, a plain White_Space password past four plain words
+still keeps its value, and a bare `user:FAKE-…` standing alone in a search does too, the
+way any bare token in free text does; an escaped named credential in free text stays in
+the searched audit beside them, in its stringified spellings as readily as the bare one.
+`curl -u user: please check the deployment today` refuses, because the following word is
+the password unless it's the command's own next piece, and spacing answering as a space
+does is the whole design. `cert` as an owner still takes
+`quay.io/jetstack/cert-manager-controller:v1.14.2-amd64`, and `curl --ciphers
+ECDHE-RSA-AES128-GCM-SHA256` still refuses where the cipher alone runs.
+
+The decimal edge is `f64::MAX` itself, the way hex already answered it, and the digits
+answer for it in either build. Plain serde's edge depended on the spelling — it rejected
+the maximum written out and the integer just under it while running the same values with
+an exponent — and the workspace build turns on arbitrary precision, which rejects nothing,
+so the per-package build and the build production ships disagreed. The maximum now runs
+however it's spelled, in a document, alone, in a loose container, behind a tail, in a
+range and inside a stringified level, and anything past it refuses, one sticky digit
+included, with syntax errors around the number still serde's to judge. A float is a number
+in either build beside that. Arbitrary precision handed every float over as a map, so an
+ordinary `{"x":1.5}` refused in the workspace build and a float among GraphQL variables
+overflowed the stack; the reader takes that map back only when its string is one in-range
+JSON number whole.
+
+Every JSON entry point judges numbers from their digits, so a config, state file,
+cooldown, rate-limit snapshot or audit line loads or refuses the same way in either build.
+Numbers of at least `1e308` lose their distinction there, which no legitimate value in
+those files needs, a known field still refuses them for standing outside its own range,
+and ordinary floats can still move by an ulp, which no comparison in those files rests on.
+Output order doesn't depend on the workspace either: status prints its classes in paced
+order — read, search, write, git_credential, the order production already printed — and
+every JSON document prints one key order, with the text and JSON outputs matching byte for
+byte between the builds.
+
+A chain of prose nouns isn't a square any more, and neither is a chain of pairs. `token`
+is both a noun the strip takes off and the name every scheme caller asks about, so each
+occurrence used to strip every noun behind it, several times per ask, and the named
+scrubber had joined that square when it learned the call's span. One strip records where
+its chain ended for every place it stood, by offset and end, as the anchor strip does; the
+value behind the nouns shares one scheme answer; and one reading folds a pairs chain from
+the end and records what the pairs from every pair-start said together. Nothing caps
+either chain, so a shaped value or pair at the very end still belongs to its scheme, and
+thousands of pairs cost no stack. In release, 16,000 `token` nouns took 18.9 s in a field
+file, 19.7 s in a header and 3.3 s in a search query, and they take 0.06, 0.09 and 0.09 s
+now, at host load about 33–42 on 316 threads; `token=token` repeated 16,000 times took
+10.3 s in a field file and takes 0.06 s, at load about 35–36. Neither side is hot-host
+evidence, and the exits didn't move in any row. The shipped tests replay fourteen noun
+shapes and sixteen pairs shapes through the call's index and a scrubber-style second
+index, both inside 32 units per byte, and each sharing mutant went red by orders of
+magnitude rather than by a margin. The counter sees the index build, its queries, each
+credential field's bounded prefix and the shared passes asked through the index, a
+scheme's prose-noun strips and pairs among them; it doesn't see the scheme name search,
+the spaced-name and value readers beyond those shared passes, a strip or a pairs reading
+asked about a slice no index holds, the anchor reader's own cache, wide decoding, the
+number walk's string cache, any scrubber pass, since each scrubber builds indexes of its
+own that no test reads, or anything a whole call does around one line's index. The
+line-index shapes that moved did so for that sharing: token fields at 44.86 units per byte
+where they were 44.73, tight tokens at 47.33 where they were 47.19, and Digest pairs at
+14.18 where they were 13.00.
+
+The shipped seats are narrower than the probes, and they say so in their own comments.
+Unit tests carry the scrubber for every authority spelling, with the authority `?` case at
+all 543 spacing spellings in the sweep, the target reader, a field file and a header for
+the open query, a field file and the scrubber for GraphQL and curl, and wide field-file
+tables for base64, the segment bound and each canonical group beside its laundering
+neighbours. The cli tests carry `repo clone` for every authority spelling and `search
+issues` for the standalone, ordinary and priced records; every endpoint spelling, the
+nested link also in a field file and a header, an inline field's own three cases, and
+GraphQL through `api graphql` with its invisible-blank, bidi and variable spellings also
+in a field file; and a field file for every atom shape they name, an inline field and a
+searched audit for the bracketed base64, the chunked value and a distribution extra, a
+header for those and the tilde and a huge version head, and a searched audit for the
+twenty-segment spelling and the comment seats. Those wide tables don't claim those routes,
+and the other 543-spelling positions — an authority slash, a curl pair, a fragment — stay
+probe evidence, as a searched audit for every atom or endpoint case does. A shipped test
+also can't turn another crate's features on from inside one package, so the combined
+workspace run stands in the verification list by name rather than leaving the number
+shapes to imply it. That isn't a closing list either, since the search seats, gist edit,
+release notes and editor named around it rest on probes too.
+
+Verification was hermetic and fake-only throughout: recorder fakes with synthetic values,
+a clean environment, a fake HOME, no gh on `PATH`, no gh configuration or credentials and
+no network, with Cargo locked and offline. On the integrated tree, gh-paced alone passed
+283 library, 141 cli, 9 conformance, 11 gh-team and 33 replay tests, and the full combined
+run — `cargo test -p gh-paced -p pr-landing-planner -p wrkviz`, not just the libraries —
+passed those same counts plus the planner's 71 library and 4 parser-table tests and
+wrkviz's 48, which is the run the number edge needs and the one that was red at the base.
+Dagrun's `sync::` filter passed 6 with 546 filtered out, nine Python files passed 243
+under a hostile ambient account, which still isn't the Python suite, the planner component passed its 157 over 10 files — a gate runs them where its selection
+selects the planner, and a path-selected gate that doesn't won't — and the graph contract
+passed 135. Formatting, clippy with
+denied warnings across the four packages and all targets, strict mypy on five Python
+files, and validate's and the component runner's self-tests were clean. The probes are the
+other half of it and they aren't shipped tests: 5,430 spacing checks over 543 spellings
+and ten positions with no misses, authority, query and reader probes at 149, 79 and 79
+cases, 635 atom cases and 289 more for the audit's defects, and a 649-entry ordinary
+corpus that read 585 ran and 64 refused in both builds, with five chunked scheme-prose
+lines flipping to refusing and nothing flipping the wrong way. An independent audit found
+five defects at the seams; four are fixed above, and the fifth is the escaped named
+credential the guide already names as a price. It also put credential material and
+ordinary shapes at the centre and end of noun and pairs chains in both orders, and no
+cached strip or pairs summary excused or invented a refusal. The counts ran at about 36 to 64 on 316 threads, the graph contract pushing load to the
+top of that range, where the slice timings ran nearer 32 to 50, so none of it is hot-host
+evidence, and the deschedule and
+mutant evidence for the redesigned timing windows still belongs to the previous round's
+paragraph rather than to this one. The standalone spot checks didn't run this round, so nothing here claims them. The
+document checks did, with 2e2e8053 as their base where a check takes one: the renderer
+refreshed 0 files, and editions, documented defaults, site, confidential names, issue
+numbers, issue parse, validate's self-test and rustfmt were clean, where client names was
+red only on a test hostname that's now fixed and tool versions only because the slice
+commits precede the bump. The name checks hadn't judged a landing message at writing time,
+because the round wasn't one commit yet, and integration reruns the whole list against the
+squashed commit, name checks included, rather than this paragraph claiming a rerun that
+hasn't happened. Full validate and the farm haven't run, and front-end acceptance stays
+inference: whether GitHub would decode a `+` in a nested query, honour
+JSON5 or wide bytes, or take a port nobody writes isn't something a fake can confirm.
+
+The issue stays open, because full validate and the farm aren't claimed here.
 
 ## Terms
 

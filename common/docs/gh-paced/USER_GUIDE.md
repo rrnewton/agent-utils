@@ -1269,15 +1269,17 @@ line answers for every assignment standing on it, wherever each one stands.
   and runs, 30 digits and `1e308` included, while `2e308`, four hundred
   nines, their negative and their `.0` spelling refuse beside `1e999`; an
   earlier version of this guide promised an integer however long, which the
-  code and its test never did. An integer's edge is the parser's range rather
-  than the mathematical one: `17976931348623156 * 10^292` runs,
-  `17976931348623157 * 10^292` and `f64::MAX` written out as an integer refuse.
+  code and its test never did. The decimal edge is `f64::MAX` itself, the way hex already answered it: `17976931348623156
+  * 10^292`, `17976931348623157 * 10^292` and `f64::MAX` written out as an integer all
+  run, and anything past the maximum refuses, one sticky digit included.
   An earlier version of this guide said nobody had changed that sliver, and a
   new reader had: it trusted Rust's `f64` parse where serde didn't read the
-  number, so the answer depended on the route into it. The reader matches
-  serde now, which makes the sliver route-independent — alone, in `{"a":…}`,
-  in `[x,…]`, behind a tail or a comment, behind a mismatched bracket and
-  bracketed inside a JSON string, it refuses the same way. A string's contents
+  number, so the answer depended on the route into it. Matching serde made it route-independent in one build, and the digits make it independent
+  of the build too, since plain serde's edge depended on the spelling while the
+  workspace's arbitrary precision rejects nothing. Alone, in `{"a":…}`, in `[x,…]`, behind
+  a tail or a comment, behind a mismatched bracket and bracketed inside a JSON string, the
+  maximum runs and what stands past it refuses, with syntax errors around the number still
+  serde's to judge. A string's contents
   aren't numbers on their own, so `{"body":"1e999"}` runs, but a string that
   opens as a container answers for the numbers in it the way a direct body
   does, so `{"body":"[1e999] is what it returned"}` refuses. A mark names the
@@ -1738,9 +1740,9 @@ line answers for every assignment standing on it, wherever each one stands.
   Nested assignments walk rather than recurse, so a long `a=a=a=…` atom costs
   its length once. The edges are shapes with edges, and they're worth naming:
   standing bare, `abc123` keeps refusing where `openssl3` runs, since a stem may
-  carry more digits where a filename or a tag puts one; a long or hyphenated
-  word with a dotted number behind it isn't a version flag, so
-  `elasticsearch8.11` pays for `syntheticsecret1.2` refusing; the families and
+  carry more digits where a filename or a tag puts one; a long or hyphenated word with a dotted number behind it isn't a version flag on its own,
+  although a known long or digit-bearing name reaches the glued-release test now, so
+  `elasticsearch8.11` runs beside `timescaledb2.14` where `syntheticsecret1.2` refuses; the families and
   architectures are finite sets on purpose, since letters and three digits in
   general are exactly what a short secret is, and what may follow a family stays
   short, so `sha123456`, `python123456` and `hunter123` don't ride along, since a
@@ -1944,6 +1946,103 @@ line answers for every assignment standing on it, wherever each one stands.
   however it opens, inline, in a file and inside a `--input` query string alike,
   with JSON or XML standing there read as itself.
 
+A password colon under an authority marker says what the span is, whatever punctuation the
+password holds. `?`, `#`, `/` and `\` inside it no longer stop the join, so the span takes
+every following word up to the `@` or `%40` word, and to the end of the text when there's
+no `@` at all; five plain words and seventeen invisible pieces answer the same way,
+because no bound decides how long a marked password may be before the record keeps it. An
+authority with no colon yet joins invisible spacing without a bound, while a dotted host,
+a port closed by the end of its word, a path, query or fragment mark, sentence punctuation
+or a list separator, and a bare `//TODO:` comment keep their records, and an undotted host
+beside an address keeps its host. Bare, with no marker, a plain White_Space password still
+stops at four plain words, which is the bound that remains.
+
+A `://` doesn't end a query that's already open, and it only opens a fresh target where a
+valid scheme stands in front of it. The nested link therefore stays in the outer query, in
+an endpoint, a field and a header alike, while a list's second link still refuses for its
+own query and a fragment keeps its `+`. A query or a lone fragment with no `=` scrubs too,
+because the record asks the call's own readers about its spaced reading rather than
+claiming every mark: `user?token+FAKE-…` and `user#token+FAKE-…` scrub clean where
+`really?basic+checks` and `user#basic+checks` stand. A mark at the very end of a word with
+no authority marker in it is the sentence's punctuation beside that, so `is v1.2? broken
+please fix it` and `time 10:30? really please check` kept their sentences back, although a
+shaped word right behind that spacing is still a query's continuation and a real target's
+tail still goes whole.
+
+GraphQL and the curl pair ask the shared spacing predicate now, the two readers that still
+trimmed and split on their own. `token<U+200B>:` and `token<U+202A>:` answer in a document
+the way a config line does, defaults and the spacing behind a `$` included. One helper
+reads the curl pair for the call and the named scrubber both, so an empty password claims
+the following word — `--proxy-user`, `-U` and `wget` included, a quoted flag or pair as
+readily as the bare one — without taking the command's own next piece, a URL, a following
+flag, a reference or a status word. A dash or an angle bracket in front of a shaped word
+is furniture rather than a flag, which closes `x password<U+200B>-FAKE-…` while `x
+password --help` stays prose.
+
+Mixed-case base64 answers in the runs of its own alphabet the text actually has, so
+brackets, parens, braces, quotes, tildes, operators and wide letters are boundaries by
+construction rather than by list. A version tail, a distribution extra and a family tail
+all answer in the case the text wrote them, since judging a lowercased copy is what let
+`1.2-dXNlcjpw`, `1.2+dXNlcjpw-1ubuntu1` and `sha256-dXNlcjpw` travel as words. A version
+head is bounded beside its tail too, at two to five parts and sixteen digits in all, with
+one part allowed eight digits for a vendor build number, and a dated exemption asks a real
+calendar and clock.
+
+Nothing bounds how an atom's segments add up was the other half, and a budget across them
+answers it. The count takes alphanumeric runs, so a colon, an equals sign, a bracket or a
+`+` can't reset it, assignments and tags count their two sides together, and a name the
+reader knows costs one share while the digits those names carry add up to fourteen at
+most. A family beside a word carrying three or more unvouched digits doesn't fit at any
+share, and the family test takes the same 64 bytes and the same budget as every other
+path, scheme prose included. Chunking therefore doesn't launder a value any more, in a
+dotted, `.json`, tag, comment, scheme-prose or program seat, while `node20-alpine319` and
+`python312-slim1` keep room left over.
+
+Ordinary shapes came back by validating what makes them that thing, rather than by
+loosening the general shapes around them. A rotated log and a soname (`server.log.1`,
+`nginx.access.log.1`, `libc.so.6`, `app.log.20240115`), a glued port flag (`-p8080:80`,
+`-p8080:80/tcp`, `-p127.0.0.1:8080:80`), units behind at most six digits (`1000ms`,
+`1024Mi`, `100Mbps`, `3000MHz`), a CVE with a calendar year, C++ packages, distribution
+versions with their epochs and revisions, timestamped files that validate a real time, and
+five pure digits where a name puts a number of its own (`invoice-12345.pdf`,
+`myapp:12345`, `nmap -p1-65535`) all run. `ssh -oStrictHostKeyChecking=no` runs beside
+them, with its value still meeting the shaped test, and the vocabulary holes are filled,
+`elasticsearch8.11` and `timescaledb2.14` among them. A real header stays stricter than a
+field all the same, so `Accept: token expired server.log.1` refuses there.
+
+Six-digit build and invoice numbers still refuse, and so does a five-digit stem glued to a
+word (`myapp:build-123456`, `test12345.py`), because letters and five digits are a short
+secret's own shape. A chain of one- and two-digit numbers reads as a version or an address
+and travels, and four single-digit segments fit the same share. A mixed `GHSA-…`
+identifier refuses for the same reason a chunked value does, however canonical its prefix
+is, where a shouting `GHSA-ABCD-1234-EFGH` runs through the plain shapes, and an unlisted
+runtime or family name refuses too: those lists stay finite, and they stay incomplete. A
+value written as four quantities or four releases with four digits each doesn't fit the
+vouched share, and neither does an hour or a day in milliseconds, since seven digits
+aren't ordinary for ending in `ms`. One four-digit stem in a filename is ordinary wherever
+the filename puts it, rotated log and soname included, so `abcd1234.log.1` and
+`server.log.1-synth1234` travel for the same reason `test1234.py` does; a second chunk, a
+five-digit stem, or a chunk beside a canonical shape doesn't. Only a timestamped file
+keeps 96 bytes, because a long Rails name is words around a stamp, a C++ tail counts its
+segments, and `issuecomment-` is a fixed anchor whose number stops at sixteen digits.
+`1.2-abcd1234` still runs, since a four-digit prerelease stem is a plain name.
+
+Records have their own reaches, and they're worth naming exactly. A real target's query or
+fragment still costs the rest of its own text, and so does a word with content behind its
+mark — `what?x=1 and details` records `what` — where only a mark at the end of a word,
+with ordinary words behind it, kept its sentence back. An invalid port is a claimed
+password, so `https://e.com:abc and details` records `https://`, and six or more digits
+aren't a port anyone writes, where five digits before a `?` stay the ambiguity a reader
+can't resolve. Bare, with no marker, a plain White_Space password past four plain words
+still keeps its value, and a bare `user:FAKE-…` standing alone in a search does too, the
+way any bare token in free text does; an escaped named credential in free text stays in
+the searched audit beside them, in its stringified spellings as readily as the bare one.
+`curl -u user: please check the deployment today` refuses, because the following word is
+the password unless it's the command's own next piece, and spacing answering as a space
+does is the whole design. `cert` as an owner still takes
+`quay.io/jetstack/cert-manager-controller:v1.14.2-amd64`, and `curl --ciphers
+ECDHE-RSA-AES128-GCM-SHA256` still refuses where the cipher alone runs.
+
 A sentence stays a sentence, and what's judged per assignment is narrower than
 it was. Plain words in front of a plain value with plain words behind it are
 notes, so `a token=example in prose` and `Token: the stored token has a shape`
@@ -1994,7 +2093,7 @@ front of a document, quoted and listed fences — answer through unit tests plus
 probes that crossed the routes, so the table shouldn't be read as covering every
 join this guide names, and the table gained none of them: what it gained in that
 round was the previous round's neighbours, whatever a condensed copy of these
-documents said at the time. This round's content joins stand in the table itself, and the exact cases are
+documents said at the time. 0.14.0's content joins stand in the table itself, and the exact cases are
 worth naming rather than letting "content" do the work. Five shapes refuse at 65
 on every one of the thirteen routes: a hex float (`[x, 0x1.8p9999]`), a nested
 block comment in both markers (`(* (* c *) *) [1e999]` and `/* /* c */ */
@@ -2007,32 +2106,63 @@ in front of a container — and a second document behind a nested comment, `[1] 
 five api routes (input from a file and from stdin, a field file, an inline field
 and a JSON body string) and the eight prose ones (a body file and body stdin, a
 title, a gist file and gist stdin, workflow JSON and a workflow field, and
-recover). The rest of this round didn't join it, and those shipped seats are
+recover). The rest of that round didn't join it, and those shipped seats are
 narrower than thirteen routes in a way worth stating rather than smoothing over.
-Shipped cli tests carry a target's query going whole and a query's `+` on a
-clone, a homepage, a gist clone, issue and run URLs, `-R`, an api endpoint,
-`search/issues`, a header and a search query's audit, and they carry both sides
-of an atom's punctuation, base64 and scheme prose through a field file, an
-inline field, `--input`, a header and a search query's audit. A shipped unit
-test sweeps all 543 spacing spellings that aren't NUL behind a name, a scheme
-and a target query, beside field files, headers, targets and the scrubber
-itself. The nested comments, hex floats, emoji hosts, Hangul blank and astral
-spacing stand in unit tests over the shape reader, the walk and both wide
-decoders beside the table, with the key shapes crossed over the routes in
-probes. What rests on probes, then, is everything the table's exact cases don't
-name: astral spacing in wide text and wide credential reading beyond containers
-and shape, since wide prose carrying a plain `token:` still runs; the scrubbers'
-word splitting and the atom shapes on title, gist, workflow and recover routes;
-a query's `+` seats beyond the cli and unit seats just named; and the route
-crosses of an HTML leftover or stray closer, a trigram host, an emoji sequence
-such as a ZWJ family or a flag, and the exact `f64` maximum in hex, whose
-readers the unit tests price. A reader shouldn't take the new cli tables wider
+Shipped cli tests carry those routes between them rather than each behaviour on each
+route, and the seats are worth naming exactly. A target's query going whole and a query's
+`+` meet only on a clone, which gets both a literal space and a `+`, a Digest query beside
+the space; a homepage, an issue URL and `-R` get the space alone, a gist clone, a run URL,
+an api endpoint, `search/issues` and a header carrying a link's query get the `+` alone,
+and a search query's audit gets a spaced query. The atom test is narrower still: ten
+shaped cases, both sides of an atom's punctuation and mixed-case base64 among them, run as
+a field file, as an inline field and in a search query's audit, `--input` gets exactly one
+of them, the comment spelling, a header gets two shaped cases beside a strict `jwt hs256
+tokens` that refuses there, and the eighteen ordinary and scheme-prose neighbours run as a field file only, so no
+running neighbour stands in `--input`, a header or a search audit, the header's strict
+`jwt hs256` refusing rather than running there. A shipped unit test sweeps all 543 spacing spellings that aren't NUL behind a name in a
+field file and the scrubber, behind a scheme in the scrubber, and in a target query in the
+scrubber and the target reader; the same test's header cases are the named ones beside
+that sweep rather than part of it. The unit tests beside the table carry different cases in different readers, too: the
+number walk carries the nested blocks, hex floats, emoji hosts and Hangul blank, the shape
+reader carries nested blocks in both markers, a hex float and astral spacing in a growing
+prefix, and both wide decoders carry astral spacing, one nested block and one hex float,
+with no emoji host or Hangul blank in the wide tests, while probes crossed the key shapes
+over the routes. Probes, rather than the table, carry the cli route cross of astral spacing in wide text —
+the wide unit test itself ships in both widths and both endiannesses, marked and unmarked,
+over body and input sources — beside wide credential reading beyond containers and shape,
+since wide prose carrying a plain `token:` still runs; the scrubbers' word splitting and
+the atom shapes on title, gist, workflow and recover routes; a query's `+` seats beyond
+the cli and unit seats just named; and the route crosses of an HTML leftover or stray
+closer, a trigram host, an emoji sequence such as a ZWJ family or a flag, and the exact
+`f64` maximum in hex, whose readers the unit tests price. That isn't a closing list
+either, since the gist edit, release notes and editor named next and the other search
+seats in the paragraph after them rest on probes too. A reader shouldn't take the new cli tables wider
 than the routes and cases they name. A gist edit, a release's notes,
 a secret or variable value, an alias's or extension's positional text and the
 editor route aren't in that cli route table either, so those joins rest on
 probes there; a gist edit refused at 65 for every case probed, clean containers
 included, so it isn't a route those joins can be read on at all without
 understanding what gh would do with the positional first.
+
+The shipped seats are narrower than the probes, and they say so in their own comments.
+Unit tests carry the scrubber for every authority spelling, with the authority `?` case at
+all 543 spacing spellings in the sweep, the target reader, a field file and a header for
+the open query, a field file and the scrubber for GraphQL and curl, and wide field-file
+tables for base64, the segment bound and each canonical group beside its laundering
+neighbours. The cli tests carry `repo clone` for every authority spelling and `search
+issues` for the standalone, ordinary and priced records; every endpoint spelling, the
+nested link also in a field file and a header, an inline field's own three cases, and
+GraphQL through `api graphql` with its invisible-blank, bidi and variable spellings also
+in a field file; and a field file for every atom shape they name, an inline field and a
+searched audit for the bracketed base64, the chunked value and a distribution extra, a
+header for those and the tilde and a huge version head, and a searched audit for the
+twenty-segment spelling and the comment seats. Those wide tables don't claim those routes,
+and the other 543-spelling positions — an authority slash, a curl pair, a fragment — stay
+probe evidence, as a searched audit for every atom or endpoint case does. A shipped test
+also can't turn another crate's features on from inside one package, so the combined
+workspace run stands in the verification list by name rather than leaving the number
+shapes to imply it. That isn't a closing list either, since the search seats, gist edit,
+release notes and editor named around it rest on probes too.
 
 Gh's own search commands never refuse a credential at all: the query travels,
 and what the audit keeps is the separate question the bare-comment limit
@@ -2057,9 +2187,10 @@ test named `ValueError:` or `TokenError:` at all. The table holds `KeyError:`,
 `ValueError:` and `Error:` travelling and staying in the searched audit,
 `TokenError:` and `AuthError:` travelling in the query scrubbed while they
 refuse as data, an escaped named credential and a literal `\u0074oken:` staying
-in the searched audit, a bare comment and the value alone, a named control that
-scrubs, and ordinary tracebacks beside them, with the fake holding the value
-wherever travel is the claim and neither api seat leaving it in a record. Named
+in the searched audit, a bare comment and the value alone, a named control that scrubs, with the fake holding the value wherever travel is the claim
+for those shaped cases and neither api seat leaving it in a record. Two ordinary
+tracebacks stand beside them more narrowly, an exit in the search and an exit plus a start
+as a field file, without the api search seat or a check that the fake held their text. Named
 keys and bearer spellings stood in the search cases before that table, which is
 all the older sentence could honestly have said. The other search commands, an
 api search endpoint or `--input`, a GraphQL search variable and the rest of the
@@ -2848,11 +2979,12 @@ and a word that itself carries `query` (`query[12:30]` with no space,
 (`query[ is:issue`) and every `=` neighbour (`query [x]=1`, `query .12=1`)
 didn't move. Neither did real keys or endpoints, where the text really is a name
 or a parameter list, and an ordinary colon can't supply the query a request was
-missing. A digit value in two stringified levels is the exception an earlier
-version of this paragraph smoothed over: digits that end at a slash or a
-backslash are a port rather than an assignment, and the escaped quote behind the
-`1` supplies that backslash, so `query [12]:1` and `query [x]:1` read at READ 1
-stringified twice where the same strings write on the other routes tried. That's
+missing. A digit value stringified twice or more is the exception an earlier version of this
+paragraph smoothed over, since three levels read for the same reason two do: digits that
+end at a slash or a backslash are a port rather than an assignment, and the escaped quote
+behind the `1` supplies that backslash, so `query [12]:1`, `query [x]:1` and `query[
+12]:1` read at READ 1 stringified twice or more where the same strings write on the other
+routes tried. That's
 pre-existing, and it carries no mutation cheaply, since `query [12]:mutation{y}`
 and `query [12]:x` write stringified the same way and `query [x]:1/mutation{y}`
 read before the bracketed time changed anything. Admin fields and
@@ -3321,14 +3453,14 @@ integrated tree's 8,624,351, so cred and content hadn't moved slice ends,
 indexes or cache keys under it, and the container cache had worked all along —
 the unshared question was each container's trim runs. The join audit did find
 real problems beside it. Prose question marks and hashes were quadratic in the
-scrubber, because the tail reader judged the whole segment at every mark, and
-one pass in `truncate_target_tail` took 120 KB of `a?` from 7.37 s to 0.096 s,
-with a shipped shape pinning prose marks beside a target's. The atom shapes had
+scrubber, because the tail reader judged the whole segment at every mark, and one pass in `truncate_target_tail` took 120 KB of `a?` from 7.37 s to 0.096 s in the
+timed probe, with a shipped shape at half that size — `a?` and `a#` 30,000 times each, 60
+KB apiece — pinning prose marks beside a target's. The atom shapes had
 also lost glued releases the old list ran, which a finite runtime family
 restores, so `ubuntu2204`, `python312` and `kubectl129` run while `hunter123`
 and `python123456` refuse. Clippy had never run on the integrated tree, either,
 where it found three errors, two of them the perf slice's.
-This round's shapes ran whole in release, the whole wrapper with the fake
+0.14.0's shapes ran whole in release, the whole wrapper with the fake
 included, at load 132 to 140 on 316 threads, three runs each and the fastest
 named: `token=` with `{token:` repeated took 0.031 s at 2,000 levels (16 KB),
 0.054 at 4,000, 0.098 at 8,000 and 0.199 at 16,000 (128 KB) as a field file,
@@ -3342,6 +3474,23 @@ of that container took 0.351 s at 176 KB, 16,000 nested nulls 0.065 and a
 size at these sizes, since the credential reader pays for the text first either
 way, and the search rows are the ones that show the scrubber.
 
+A chain of prose nouns isn't a square any more, and neither is a chain of pairs. `token`
+is both a noun the strip takes off and the name every scheme caller asks about, so each
+occurrence used to strip every noun behind it, several times per ask, and the named
+scrubber had joined that square when it learned the call's span. One strip records where
+its chain ended for every place it stood, by offset and end, as the anchor strip does; the
+value behind the nouns shares one scheme answer; and one reading folds a pairs chain from
+the end and records what the pairs from every pair-start said together. Nothing caps
+either chain, so a shaped value or pair at the very end still belongs to its scheme, and
+thousands of pairs cost no stack. In release, 16,000 `token` nouns took 18.9 s in a field
+file, 19.7 s in a header and 3.3 s in a search query, and they take 0.06, 0.09 and 0.09 s
+now, at host load about 33–42 on 316 threads; `token=token` repeated 16,000 times took
+10.3 s in a field file and takes 0.06 s, at load about 35–36. Neither side is hot-host
+evidence, and the exits didn't move in any row. The shipped tests replay fourteen noun
+shapes and sixteen pairs shapes through the call's index and a scrubber-style second
+index, both inside 32 units per byte, and each sharing mutant went red by orders of
+magnitude rather than by a margin.
+
 The shipped tests assert examined work rather than a clock for these readers,
 and the work tests replay the shapes the way the callers meet them now. That
 replay is the point the old test missed: it charged the empty reader a flat
@@ -3351,9 +3500,9 @@ it about the levels under that key. The shipped replay asks every credential
 assignment on the line both the strict and the config value question — excused,
 material-centre, mismatched, unclosed, quoted-key, equals-key, mixed-nesting and
 side-by-side containers, anchors in front of one included — and it asks the
-anchor reader for every anchor in chains of 16,000, with dot runs, slash runs,
-unbalanced block chains and deep balanced blocks charged in the walk, the shape
-reader and the comment reader alike. The counters charge the passes those
+anchor reader for every anchor in chains of 16,000, with dot and slash runs charged in the walk alone, unbalanced block chains and deep
+balanced blocks charged in the shape and comment readers, and one unbalanced block chain
+in the walk, where no deep balanced block stands. The counters charge the passes those
 readers actually make, a block scan's examined bytes and the bounded dot look
 included, rather than a fiat multiple a square can hide inside.
 The variable sweep asserts sixteen times the length, not six, and measures 11.62
@@ -3366,9 +3515,7 @@ six, 5.20 was a measurement rather than anything the suite pinned, and 5.20
 itself is gone, since the boundary searches are charged now. One line's index,
 build and queries together, asserts 64 times the length; the container replay
 asserts 32, the anchor chains 16, the walk's runs 12, and the block chains eight
-in each reader that charges them. The line-index shapes measure, on this tree, token fields at 44.73 units per
-byte (120 KB), tight tokens at 47.19 (56 KB), a late tight `=` at 37.32 (76 KB),
-Digest pairs at 13.00 (176 KB), comment cuts at 34.65 and block comment cuts at
+in each reader that charges them. The line-index shapes measure, on this tree, token fields at 44.86 units per byte (120 KB), tight tokens at 47.33 (56 KB), a late tight `=` at 37.32 (76 KB), Digest pairs at 14.18 (176 KB), comment cuts at 34.65 and block comment cuts at
 34.80 (84 KB each), blocks between fields at 22.49 (180 KB), tight semicolons at
 27.10 (288 KB), a comment chain before a key at 10.00 (96 KB), many addresses at
 7.79 (156 KB) and a long atom line at 14.60 (80 KB), with the shapes that
@@ -3393,12 +3540,13 @@ width, however many fixed passes that question makes over it, while a binary
 search or a list item counts per step or item. The counter covers the index
 build — atoms, words, boundaries, assignments with their variable sweep,
 comments, cuts, field cuts, the comment merge and the first tight assignment —
-plus its queries, each credential field's bounded 512-byte prefix, and the
-container and anchor passes the index shares where a value question asks them
-through it. It doesn't see the rest of the scheme and spaced-name line readers,
-the value questions beside their trailing queries and shared passes, the anchor
-reader's own per-line cache, wide decoding, the number walk's string cache, or
-anything a whole call does around one line's index. Four squares were hiding in
+plus its queries, each credential field's bounded 512-byte prefix, and the shared passes
+asked through the index, the container and anchor passes and a scheme's prose-noun strips
+and pairs among them. It doesn't see the scheme name search, the spaced-name and value
+readers beyond those shared passes, a strip or a pairs reading asked about a slice no
+index holds, the anchor reader's own per-line cache, wide decoding, the number walk's
+string cache, any scrubber pass, since each scrubber builds indexes of its own that no
+test reads, or anything a whole call does around one line's index. Four squares were hiding in
 that gap one round, a hang was hiding in it the next, and the callers' square
 behind that hang was hiding beside a counter that charged a flat multiple, which is the honest reason to name the gap rather than to lean on the numbers. Separate
 shipped work tests charge parts of it now — the empty nesting replayed through
@@ -3434,8 +3582,7 @@ late-signal loop waits for the reap and for gh-paced to stand in the loop that
 answers a late signal, the header block stands its reader in the pushback hook,
 the stopped reader and the stalled stderr synchronize on a blocked writer and a
 write in flight, and the lease child lives until the test kills it, with each
-one made to wait past its old expiry in a scratch copy. Three shorter windows
-stood beside them unnamed, and each one asks for an outcome now. A late signal
+one made to wait past its old expiry in a scratch copy. Four shorter windows in three places stood beside them unnamed, and each one asks for an outcome now. A late signal
 bounds its banner's stderr write to two seconds from when the runner returns, so
 a main thread descheduled past them drops the words whole while the signal, the
 rescan and the cooldown are all correct; the bound is the behaviour, needing the
@@ -3472,23 +3619,24 @@ rescan still reddened the held-reader and stopped-reader tests, and a late scan
 wait that ignores the hook's bound reddened the held-reader test on the audit
 alone, which is what the banner used to carry.
 
-What stays is a list, and no sentence here should be read as shorter than it is.
+What that census found is a list at its own scope, and no sentence here should be read as shorter than it is.
 The slow-consumer test still sleeps four seconds on purpose, since reading late
 is the behaviour and a late gh makes its proof weaker rather than red. The
 cut-delivery tests still write a 429 in three stdout steps a second apart,
 through a pipe whose reader is gone and through a terminal that closes after the
 first write; that's a real fixed window in the terminal half, because a test
 thread that reads two seconds late can get all three steps in one read and lose
-the cut, and nobody redesigned it. The identity capture's ten seconds are a
-production bound no setting moves, and the terminal-interrupt test still has to
-land its Ctrl-C inside them: a test thread descheduled past the bound finds the
-capture already timed out and its group gone, and the assertions say so rather
-than passing for another reason. Configuration took the neighbouring windows out
-of the host's hands where it could, since the refresh capture in that test is
-given an hour so its twenty seconds aren't a window at all, while the
-unknown-403 wait is the longest the configuration allows at 300 s, because the
-signal has to land inside it and thirty seconds was a window the test had chosen
-for itself. The stopped reader keeps its three-second hook waits, since a hook
+the cut, and nobody redesigned it. The identity capture's ten seconds are a production bound no setting moves, and they're a
+wall in front of nearly every paced test rather than one interrupt, since every paced cli
+call needs the fake's identity read to answer inside them; the terminal-interrupt test
+also has to land its Ctrl-C inside them, where a test thread descheduled past the bound
+finds the capture already timed out and its group gone, and the assertions say so rather
+than passing for another reason. Configuration took the neighbouring windows out of the
+host's hands where it could, since the refresh capture in that test is given an hour so
+its twenty seconds aren't a window there, although the first paced call in most sandboxes
+still needs the refresh fake inside the default twenty seconds, while the unknown-403 wait
+is the longest the configuration allows at 300 s, because the signal has to land inside it
+and thirty seconds was a window the test had chosen for itself. The stopped reader keeps its three-second hook waits, since a hook
 wait shorter than the two-second idle cutoff would never stop it, but the test
 no longer has to arrive inside them, because a blocked writer keeps the
 bookkeeping from starting until the lock is free. The held-reader half holds the
@@ -3507,12 +3655,18 @@ named because a wall is still a number somebody chose. Test polls run to 300 s
 throughout: a log line or a file's text, the reap, the late-signal loop, the
 pushback hook, a signal repeated until the call exits, the reader stopping, a
 cooldown record, a child exiting, a capture's group going away, a child becoming
-a zombie, and the runner's stale hang-up, descendant and drainer waits. The
-fake's release files expire after ten minutes against those 300 s polls, the
-lease child, a capture's fake and descendant and the runner's descendant each
-live 300 s unless the test kills them first, and the lock waits a test has to
-outlast, the budget and credential bounds behind a frozen bucket and the refresh
-capture above are an hour. A bucket frozen a week ahead is in that list in its
+a zombie, and the runner's stale hang-up, descendant and drainer waits. Most of the fake's release files expire after ten minutes against those 300 s polls, while
+`FAKE_GH_LATE_GO` polls without a bound, which is a leak shape rather than a window a test
+can miss; the lease child, a capture's fake and descendant and the runner's descendant
+each live 300 s unless the test kills them first, and the lock waits a test has to
+outlast, the budget and credential bounds behind a frozen bucket and the refresh capture
+above are an hour. Default bounds stand behind the chosen ones too, and this census should
+have named them beside the hours: thirty seconds for the account lock and for a credential
+wait, and 900 seconds for an ordinary wait, so a process descheduled while holding the
+lock past thirty seconds fails a concurrent neighbour at 70, and a cooldown assertion has
+to run its next call inside the 900-second floor. The one-second credential bounds in the
+lock tests are safe by outcome beside those, since the holder is indefinite and the first
+`flock` try always happens whatever the deadline says. A bucket frozen a week ahead is in that list in its
 own way, since the identical sleeps it computes are bounded by the hour the test
 chose rather than by the week. One dependency is worth naming beside the walls:
 the late-signal wait reads `/proc/<pid>/wchan` for a sleep, so a kernel that
@@ -4415,6 +4569,29 @@ gh reads, and an overridden issue body file stays overridden. An alias's
 arguments aren't alternates either, since an alias may hand every one of them to
 a body.
 
+The decimal edge is `f64::MAX` itself, the way hex already answered it, and the digits
+answer for it in either build. Plain serde's edge depended on the spelling — it rejected
+the maximum written out and the integer just under it while running the same values with
+an exponent — and the workspace build turns on arbitrary precision, which rejects nothing,
+so the per-package build and the build production ships disagreed. The maximum now runs
+however it's spelled, in a document, alone, in a loose container, behind a tail, in a
+range and inside a stringified level, and anything past it refuses, one sticky digit
+included, with syntax errors around the number still serde's to judge. A float is a number
+in either build beside that. Arbitrary precision handed every float over as a map, so an
+ordinary `{"x":1.5}` refused in the workspace build and a float among GraphQL variables
+overflowed the stack; the reader takes that map back only when its string is one in-range
+JSON number whole.
+
+Every JSON entry point judges numbers from their digits, so a config, state file,
+cooldown, rate-limit snapshot or audit line loads or refuses the same way in either build.
+Numbers of at least `1e308` lose their distinction there, which no legitimate value in
+those files needs, a known field still refuses them for standing outside its own range,
+and ordinary floats can still move by an ulp, which no comparison in those files rests on.
+Output order doesn't depend on the workspace either: status prints its classes in paced
+order — read, search, write, git_credential, the order production already printed — and
+every JSON document prints one key order, with the text and JSON outputs matching byte for
+byte between the builds.
+
 A JSON-shaped source answers wherever it stands, not only on `--input`, because a field
 file or a body file can carry the same escaped string, and the reader is the
 duplicate-aware one, since an escaped first `body` beside a small second one is still
@@ -4450,7 +4627,7 @@ real `//` or block comment beside a value still runs. Two dots are a range or an
 ellipsis rather than a fraction, and a dollar sign is money, so `[x, 1..1e999]`,
 `[...1e999]`, `..1e999`, `a..1e999`, `1..-1e999` and `[costs $1e999]` (`$$`,
 `$-` and `$.5e999` included) refuse where `x.1e999`, `v1..v2` and `1.2.3` run,
-and the integer sliver answers behind both. Hex, binary, octal and
+and the digits answer for the edge behind both. Hex, binary, octal and
 underscore-separated literals answer beside decimal, through one number scan the
 shape reader and the walk share, because two scans are how a hex float was a
 number in one reader and punctuation in the other. A fraction and a binary
@@ -4504,13 +4681,14 @@ underscore, slashes past the second, a bracketed IPv6 host, a path, query or
 fragment, and a bare intranet host standing as a list's item (`//intranet,`). An
 emoji sequence stays whole inside one, since a zero-width joiner, a variation
 selector, a keycap and a subdivision flag's tag characters are spacing
-everywhere else and wrong inside `👩‍💻.com`, so flags, skin tones, keycaps and a
-joined profession read as authorities, a bare `//😀,` included, and an address
-already running doesn't end at one. The pictographic class is the pictographic
+everywhere else and wrong inside `👩‍💻.com`, so flags, skin tones, digit keycaps and a joined profession read as authorities, a bare
+`//😀,` included, and an address already running doesn't end at one; a `#️⃣` or `*️⃣` host
+comments instead, since the `#` ends the authority and `*` isn't a host character, and no
+resolver would take either host. The pictographic class is the pictographic
 blocks rather than the Emoji property point by point, which is cheaper than
-carrying a table that goes stale, so a trigram or a chess king in one of those
-blocks reads as a host where it stands as one; currency and mathematics
-(`//€.com`, `//∑.com`), a plain arrow and punctuation don't, and a symbol with
+carrying a table that goes stale, so a trigram, a chess king or a black square in one of those blocks reads as a host where
+it stands as one; currency and mathematics (`//€.com`, `//∑.com`), a plain arrow and
+punctuation don't, and a symbol with
 words behind it still comments, because the authority test decides rather than
 the class alone. A run of slashes is
 one marker or one path however long it is, so `[a///b, 1e999]` doesn't hide the
@@ -4543,8 +4721,7 @@ walk, and neither are `;`, `%`, `--`, `<!-- -->` or `(* *)`, so `[1 # 1e999]`
 refuses in every one of those spellings while `[x, // 1e999` with `1]` on the
 next line runs, and a number between a nested block's first closer and its
 matching one stays inside the comment (`[x, /* /* c */ 1e999 */, 1]`). A mismatched bracket doesn't end the walk before the number
-either: `[{] 1e999]`, `[(] 1e999]` and `[x,<integer sliver>]` refuse on every
-write route, and an out-of-range number in a sentence behind a mismatched
+either: `[{] 1e999]`, `[(] 1e999]` and a number past `f64::MAX` behind a mismatched bracket refuse on every write route, where the maximum itself runs there, and an out-of-range number in a sentence behind a mismatched
 opening container refuses because nobody can name where that container ends,
 while the same sentence behind a clean close runs. A plain container closing
 into prose has its strings inspected, so `["[1e999]"] tail` refuses. A loose
@@ -5130,15 +5307,14 @@ everything would have left the test passing with its proof quietly changed. The
 windows that review named are redesigned: the header reader stands in the
 pushback hook, a blocked writer holds the stopped reader's bookkeeping, the
 stalled stderr waits for a write in flight rather than a token, and the library
-lease child lives (`sleep 300`) until the test kills it. The three shorter
-windows a later census found — the late banner's two seconds, the credential and
-budget refills at one and ten seconds, and the clock's half second — ask for
-outcomes now too, the audit's pushback record naming the scanner's own cooldown
-in the banner's place, and the classes section lists every window and wall that
-remains rather than closing the list here. Widening each redesigned wait past
-its old expiry in a scratch copy passed, and a mutant that disables the rescan
-still turns the stopped-reader and unread-page tests red, while the header block
-passes as it should. Repetitions aren't hot-host
+lease child lives (`sleep 300`) until the test kills it. The four shorter windows in three places that a later census found — the late banner's two
+seconds, the credential and budget refills at one and ten seconds, and the clock's half
+second — ask for outcomes now too, the audit's pushback record naming the scanner's own
+cooldown in the banner's place, and the classes section carries that census of the windows
+and walls it found, without this paragraph closing the list here. Widening each redesigned
+wait past its old expiry in a scratch copy passed, and a mutant that disables the rescan
+still turns the held-reader and stopped-reader tests red, while the header block passes as
+it should. Repetitions aren't hot-host
 evidence beside that. State recovery has no integration observer with a lease
 standing, which is worth
 saying rather than implying the audit covered every seat.
@@ -5149,9 +5325,7 @@ Each audit line records the UTC and US Eastern time, host, PID, event
 class, cost, command, a redacted argument summary, exit status, seconds waited,
 and a short detail. A pushback's detail names the reason and the cooldown the
 scanner itself called for (`; cooldown 172800 s`), a cooldown with no end
-needing no length, since a late signal may drop the banner's words whole and the
-state files alone can't always say whose scan set the pause.
-and a short detail. In the argument summary, inline bodies are replaced by
+needing no length, since a late signal may drop the banner's words whole and the state files alone can't always say whose scan set the pause. In the argument summary, inline bodies are replaced by
 `<N bytes>`, header values are redacted, and a `gh api` endpoint loses its host,
 user name and password, query string and fragment (a query string can carry an
 `access_token`). One of gh's ordinary aliases is recorded as its expansion,
@@ -5176,20 +5350,17 @@ over-approximately in every field, the recorded command included, rather than
 only in the argument summary. Userinfo goes first, one token at a time in the
 shared spacing, because splitting on delimiters first was the leak: commas,
 semicolons, parentheses and apostrophes are valid URL sub-delimiters, and `?`,
-`#`, `/` and `\` inside a password did the same work. An authority whose `@`
-stands behind spacing stays one token, invisible marks inside a password
-included and a few plain words in front of it where a password colon under an
-authority marker says what they are, while a dotted host, a port and a path are
-finished, so a link beside an email address keeps both. That joining is bounded,
-since no password carries sixteen words, and a plain spaced password with no
-marker beside it — `note:hello user@example.com` keeps both — is the price. A
+`#`, `/` and `\` inside a password did the same work. An authority whose `@` stands behind spacing stays one token however many words the
+password takes, invisible marks and its own `?`, `#`, `/` or `\` included, while a dotted
+host, a port with its sentence punctuation and a path are finished, so a link beside an
+email address keeps both. A marked password isn't bounded at all, since no bound should decide how long one may be
+before the record keeps it. Bare, with no marker, four plain White_Space words are the
+bound that remains, and a plain spaced password there — `note:hello user@example.com`
+keeps both — is the price. A
 target's query or fragment then goes whole with the rest of its own text, an
 auth scheme loses the value after it, and a named credential — answered by the
 shared key grammar and key reader after percent escapes come off, with `:`, `=`
-or an arrow allowed behind spaces and a closing quote — loses everything from
-its value onward, since its value may hold spaces.
-loses
-everything from its value onward, since its value may hold spaces. The schemes
+or an arrow allowed behind spaces and a closing quote — loses everything from its value onward, since its value may hold spaces. The schemes
 are the call's whole named list, stated once in the identity section, rather
 than Bearer and Basic alone, so Negotiate, NTLM, `mutual FAKE-…` and a Digest
 with its pairs in any parameter order don't land in the log for being spellings
@@ -5205,10 +5376,9 @@ did the same, and `token<U+200B>FAKE-…`, `machine h login u password<U+200B>�
 `ENV token<U+200B>…` and `curl<U+200B>-u user:…` stayed in a searched audit in
 full where their space and tab spellings scrubbed clean. Any spacing introduces
 a named value now rather than a space or tab alone, a query or fragment takes
-the rest of its own text with it, and a shipped unit test sweeps every spacing
-spelling the predicate knows behind a name, a scheme and a target query,
-scrubbing the output again included. `Bearer%20…` goes with them.
-`Bearer%20…` goes with them. An
+the rest of its own text with it, and a shipped unit test sweeps the 543 spacing spellings that aren't NUL behind a name, a
+scheme and a target query, scrubbing the output again included, since NUL can't reach
+those readers in an argument or these texts. `Bearer%20…` goes with them. An
 opaque scheme loses the word after it, a prose noun in between included in the
 looking rather than the losing, while a paired scheme loses the rest of its span:
 the scrubber sees the same boundary the call does, where the gap's spacing may
@@ -5333,7 +5503,10 @@ after `--` is gh's own argument list, so gh's `--json` hasn't moved and a
 classification of `pr view 1 --json state` stays text until classify itself is
 asked for JSON.
 
-The reports keep the shapes callers already read. One account's status is the
+Status prints its classes in paced order and every JSON document prints one key order,
+whichever crates the workspace build brought with it, because typed structs take their
+order from the declaration rather than from a feature another crate turned on. The reports
+keep the shapes callers already read. One account's status is the
 same object, `--all` the same array, and a classification the same eight keys,
 with a refusal the report names staying in the report at status 0. A failure
 prints one document instead, with the words still on standard error:
@@ -5515,9 +5688,9 @@ and none of it is fixed by configuration.
   commands, an api search endpoint or `--input`, a GraphQL search variable and
   the rest of the api routes rest on probes, as a gist edit, release notes, a
   secret or variable value, an alias's or extension's positional text and the
-  editor route do for the route joins, and title, gist, workflow and recover
-  content does for this round's readers, whose cli tables name the routes they
-  carry. Only a target carries the strict scans' bound — every
+  editor route do for the route joins, and title, gist, workflow and recover content does only for the scrubbers' word splitting
+  and the atom shapes, since the table ships 0.14.0's content cases on exactly those
+  routes and its cli tables name the routes they carry. Only a target carries the strict scans' bound — every
   place read as one, an api endpoint and the clone, homepage, gist and
   `search/issues` targets among them, where a header, a clone branch and a
   positional don't. The scans trim a target value's opening spacing and then
@@ -5549,11 +5722,13 @@ and none of it is fixed by configuration.
   behind it refuses where the bare spelling runs. A nested block holds what
   stands between its first closer and its matching one, so a C comment with a
   field behind its first closer and a stray closer behind the field refuses
-  beside a token; a bare `abc123`, a long or hyphenated word with a dotted
-  number behind it (`elasticsearch8.11`) and a family with too much behind its
-  number (`sha123456`) stay shaped, since the families and architectures are
-  finite sets; and a query or fragment costs the rest of its own argument in the
-  record, which is the visible price of taking it whole. Command substitution refuses
+  beside a token; a bare `abc123` and a family with too much behind its number (`sha123456`) stay shaped,
+  since the families and architectures are finite and incomplete sets, while
+  `elasticsearch8.11` runs as a known name; a real target's query or fragment still costs
+  the rest of its own text, where a mark at the end of a word kept ordinary sentences
+  back. Six-digit build numbers, a mixed `GHSA-…` identifier, an invalid port and
+  `cert-manager-controller` refuse beside those, and the prices section above names their
+  exact reaches rather than this bullet closing them. Command substitution refuses
   expressly, `${TOKEN#prefix}`, `${TOKEN:0:4}` and `${TOKEN:-$OTHER}` aren't
   accepted references, and clean flow without a reference, a reference in an
   array or a complex expression and one under a credential-named container keep
@@ -5597,9 +5772,9 @@ and none of it is fixed by configuration.
   comments don't nest, so a leftover closer there is prose that shelters the
   number, a stray or mismatched closer and a block with no closer at all pay in
   their own ways, an underscore opening a token or standing just behind a dot
-  (`_1e999`, `1._5e999`) isn't a number, and a trigram in a pictographic block
-  reads as a host where it stands as one, where currency, mathematics and a
-  plain arrow don't. A run split across two strings or joined with a `+` isn't
+  (`_1e999`, `1._5e999`) isn't a number, and a trigram, a chess king or a black square in a pictographic block reads as a host
+  where it stands as one, where currency, mathematics, a plain arrow and punctuation
+  don't, and a digit keycap reads as an authority where a `#️⃣` or `*️⃣` host comments. A run split across two strings or joined with a `+` isn't
   one run. Marked wide text decodes
   whole and meets the same questions as UTF-8, CJK prefix included, although a
   marked wide nested-null field file refuses at 64 where its UTF-8 spelling runs.
@@ -5796,10 +5971,9 @@ A slash name stands
   value; `query[12:30]` with no space, `query ]12:30` and `query [a]/12:30` still
   write, `query [12:30]=1` reads, and admin fields and the override check didn't
   move from the colon, although the spacing that joined the definition in the
-  same rounds separates their parameters in the new spellings too. A digit value
-  in two stringified levels reads as a backslash port, so `query [12]:1` reads
-  there where it writes on the other routes tried, and it carries no mutation
-  cheaply. The prices beside them are exact rather than implied. An assignment whose
+  same rounds separates their parameters in the new spellings too. A digit value stringified twice or more reads as a backslash port, so `query [12]:1`,
+  `query [x]:1` and `query[ 12]:1` read there where they write on the other routes tried,
+  and they carry no mutation cheaply. The prices beside them are exact rather than implied. An assignment whose
   segment holds no ASCII letters or digits answers through its glued value, so
   `!!!=mutation{y}` writes where `a=1 !!!=mutation{y}` and `count -=mutation`
   read at cost 1, and `{"!!!":1}`, `{"":1}` and `{"é":1}` in the variables stay
@@ -5830,15 +6004,12 @@ A slash name stands
   rather than being fast in every shape. The shipped tests assert bounds of
   sixteen, 32, 64, twelve and eight times the length in their several readers,
   not a measured constant — 11.62 and 13.20 units per byte for the closed
-  `${x:?` body, 7.80, 8.20 and 8.60 for one long atom, and the line-index shapes between 6.50 and 14.60 where they already held, token fields at 44.73 and
-  tight tokens at 47.19 where they're dense, the container replay at 9.99 to 22.24 against 32
-  and the anchor chains at 2.00 to 4.54 against 16, with every shape and size named in the
-  classes section — and the line-index counter covers the index build, its queries
-  and each credential field's bounded prefix, with the container and anchor
-  passes the index shares, not the rest of the scheme and spaced-name line
-  readers, the value questions beside their trailing queries and shared passes,
-  the anchor reader's own cache, wide decoding, the number walk's string cache
-  or a whole call. Separate
+  `${x:?` body, 7.80, 8.20 and 8.60 for one long atom, and the line-index shapes between 6.50 and 14.60 where they already held, token fields at 44.86 and tight tokens at 47.33 where they're dense, Digest pairs at 14.18 beside them, the container replay at 9.99 to 22.24 against 32
+  and the anchor chains at 2.00 to 4.54 against 16, with the classes section naming the shapes behind those ranges, and their sizes for the shapes it measures one by one — and the line-index counter covers the index build, its queries
+  and each credential field's bounded prefix, with the shared passes asked through the index, a scheme's prose-noun strips and pairs
+  among them, not the scheme name search, the spaced-name and value readers beyond those
+  shared passes, a strip asked about a slice no index holds, the anchor reader's own
+  cache, wide decoding, the number walk's string cache, any scrubber pass or a whole call. Separate
   work tests charge parts of that gap now. Four squares were hiding in it one round
   and a 1,266-byte nested-null hang the next — 180 levels not finishing in 20
   seconds, 200 in 60 and 4,000 in 180 — with the callers' container square, the
@@ -5847,11 +6018,13 @@ A slash name stands
   section carry the shapes they name — nested nulls, pure brackets, wide text and
   curly quotes among them, and a long bracketed name at about 380 ms for 8,000
   brackets — rather than a whole call, and none of them is hot-host evidence. No
-  shipped test asserts a clock for the readers.   The classes section lists every real-time shape and generous wall that
-  remains, and this bullet doesn't shorten it: the slow consumer's four seconds,
-  the cut-delivery stdout steps a second apart in their terminal half, the
-  identity capture's ten seconds that no setting moves, the unknown-403 signal's
-  300 s and the hour-long refresh capture, the stopped reader's three-second
+  shipped test asserts a clock for the readers.   The classes section lists the real-time shapes and generous walls that census found, and
+  this bullet repeats them at the same scope rather than shortening the list into a
+  promise: the slow consumer's four seconds,
+  the cut-delivery stdout steps a second apart in their terminal half, the identity capture's ten seconds that no setting moves and that stand in front of nearly
+  every paced test, the default twenty seconds the first paced call in most sandboxes
+  gives the refresh fake, the unknown-403 signal's 300 s and the hour-long refresh capture
+  in the interrupt test, the stopped reader's three-second
   hook waits, the late banner's two-second stderr bound, the held reader's 2.5 s
   lock hold, a watch's two-second deadline and five-second kill grace, a late
   helper's half-second lines, production's five- and one-second polls, and the
@@ -5860,11 +6033,14 @@ A slash name stands
   late-signal loop, the pushback hook, a repeated signal, the reader stopping, a
   cooldown record, a child exiting or becoming a zombie, a capture's group going
   away, and the runner's stale hang-up, descendant and drainer waits),
-  ten-minute release files, lease, capture and descendant children living 300 s
-  unless killed, hour-long lock, budget, credential and refresh bounds, a bucket
-  frozen a week ahead, and the `/proc/<pid>/wchan` and `fd` dependencies. A
-  summary here is what let windows go unnamed twice, which is why the list
-  stands whole in both places. An ordinary call that reaches its snapshot classifies
+  release files that mostly expire after ten minutes, with `FAKE_GH_LATE_GO` polling without
+  a bound, lease, capture and descendant children living 300 s unless killed, hour-long
+  lock, budget, credential and refresh bounds beside the defaults behind them — thirty
+  seconds for the account lock and a credential wait and 900 seconds for an ordinary wait,
+  the one-second credential bounds in the lock tests safe by outcome — a bucket frozen a
+  week ahead, and the `/proc/<pid>/wchan` and `fd` dependencies. This bullet repeats the
+  census items at that census's own scope rather than closing them, since a summary that
+  claimed wholeness is what let windows go unnamed before. An ordinary call that reaches its snapshot classifies
   twice, a local or early-refused one once, a `git-credential` argument makes
   those four and three, and a call refused before the wrapper exists — a bad
   account or host, nesting, a non-UTF-8 variable, an unresolved real gh, an

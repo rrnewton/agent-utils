@@ -410,7 +410,7 @@ fn load_state_file(paths: &Paths, now: f64, recovery: &dyn Fn(f64) -> State) -> 
             return quarantine(paths, now, recovery, &format!("cannot read: {e}"), None);
         }
     };
-    match serde_json::from_slice::<State>(&text) {
+    match crate::identity::parse_json::<State>(&text) {
         Ok(state) if state.version == STATE_VERSION => Loaded {
             state,
             warning: None,
@@ -436,7 +436,7 @@ fn load_state_file(paths: &Paths, now: f64, recovery: &dyn Fn(f64) -> State) -> 
 /// The cooldown record, if there is one. Any failure other than "no such file" is an error.
 fn read_cooldown(paths: &Paths) -> Result<Option<Cooldown>, String> {
     match std::fs::read(paths.cooldown()) {
-        Ok(text) => serde_json::from_slice::<Cooldown>(&text)
+        Ok(text) => crate::identity::parse_json::<Cooldown>(&text)
             .map(Some)
             .map_err(|e| format!("cannot parse: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -516,7 +516,7 @@ pub fn load_readonly(paths: &Paths) -> Result<State, String> {
             ))
         }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-        Ok(text) => match serde_json::from_slice::<State>(&text) {
+        Ok(text) => match crate::identity::parse_json::<State>(&text) {
             Ok(state) if state.version == STATE_VERSION => state,
             Ok(state) => {
                 return Err(format!(

@@ -35,8 +35,8 @@ pub const MAX_SNAPSHOT_AGE: f64 = 3600.0;
 
 /// Parse the JSON body of `GET /rate_limit`.
 pub fn parse(body: &[u8], fetched_at: f64) -> Result<Snapshot, String> {
-    let value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("rate_limit output is not JSON: {e}"))?;
+    let value: serde_json::Value = crate::identity::parse_json(body)
+        .map_err(|e| format!("rate_limit output is not JSON: {e}"))?;
     let resources = value
         .get("resources")
         .and_then(|r| r.as_object())
@@ -163,5 +163,21 @@ mod tests {
             0.0
         )
         .is_err());
+        // A number past the maximum refuses the snapshot wherever
+        // it stands, and one at the maximum in a field nobody reads
+        // doesn't, in either build. A huge limit isn't a `u64`, so
+        // that resource simply doesn't stand.
+        let core = r#""core":{"limit":5000,"remaining":900,"reset":600}"#;
+        assert!(parse(
+            format!(r#"{{"resources":{{{core}}},"future":1e999}}"#).as_bytes(),
+            0.0
+        )
+        .is_err());
+        assert!(parse(
+            format!(r#"{{"resources":{{{core}}},"future":1.7976931348623157e308}}"#).as_bytes(),
+            0.0
+        )
+        .is_ok());
+        assert!(parse(br#"{"resources":{"core":{"limit":1000000000000000000000000000000,"remaining":1,"reset":1}}}"#, 0.0).is_err());
     }
 }

@@ -289,8 +289,34 @@ pub fn tail(path: &Path, n: usize) -> Vec<serde_json::Value> {
     let start = lines.len().saturating_sub(n);
     lines[start..]
         .iter()
-        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter_map(|l| crate::identity::parse_json(l.as_bytes()).ok())
+        .map(ordered)
         .collect()
+}
+
+/// One audit record with its keys sorted and its numbers as
+/// `f64`s or integers, because a parsed `Value` keeps file order
+/// and exact big integers only where another crate in the
+/// workspace turned serde's features on. Status shouldn't print
+/// the same record two ways by build.
+fn ordered(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(pairs) => Value::Object(
+            pairs
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_iter()
+                .map(|(k, v)| (k, ordered(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(ordered).collect()),
+        Value::Number(n) if n.as_u64().is_none() && n.as_i64().is_none() => n
+            .as_f64()
+            .and_then(serde_json::Number::from_f64)
+            .map_or(Value::Null, Value::Number),
+        other => other,
+    }
 }
 
 #[cfg(test)]

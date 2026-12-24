@@ -210,7 +210,7 @@ impl Config {
         if let Some(path) = file {
             match std::fs::read_to_string(path) {
                 Ok(text) => {
-                    let parsed: FileConfig = serde_json::from_str(&text)
+                    let parsed: FileConfig = crate::identity::parse_json(text.as_bytes())
                         .map_err(|e| format!("config file {}: {e}", path.display()))?;
                     parsed.apply(&mut config, &mut warnings)?;
                 }
@@ -798,6 +798,63 @@ mod tests {
         assert!(
             Config::load(None, false, &env_of(&[("GH_PACED_ALLOW_ADMIN_API", "yes")])).is_err()
         );
+    }
+
+    /// The digits judge a config file's numbers, wherever they
+    /// stand, because serde's range depends on features another
+    /// crate in the workspace may have turned on. An unknown key
+    /// holding `1e999` or `f64::MAX` written out used to load in
+    /// the workspace build and refuse alone. One package can't
+    /// turn another crate's features on, so the combined workspace
+    /// run stays the check for the other build.
+    #[test]
+    fn a_configs_numbers_answer_the_same_in_either_build() {
+        let dir = std::env::temp_dir().join(format!("gh-paced-numbers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.json");
+        let env = env_of(&[]);
+        let load = |json: &str| {
+            std::fs::write(&path, json).unwrap();
+            Config::load(Some(&path), true, &env)
+        };
+        let max = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+        // In range under a key this version doesn't know: ignored
+        // with its warning, the maximum included.
+        for json in [
+            format!(r#"{{"future": {max}}}"#),
+            format!(r#"{{"future": -{max}}}"#),
+            r#"{"future": 1.5}"#.into(),
+            r#"{"future": "1e999"}"#.into(),
+            r#"{"future": [1e308, 123456789012345678901234567890]}"#.into(),
+        ] {
+            let (_, warnings) = load(&json).unwrap_or_else(|e| panic!("{json:.60}: {e}"));
+            assert_eq!(warnings.len(), 1, "{json:.60}");
+        }
+        // Past the maximum, the same error wherever it stands.
+        for json in [
+            r#"{"future": 1e999}"#.to_string(),
+            format!(r#"{{"future": {}}}"#, "1".to_string() + &"0".repeat(400)),
+            format!(r#"{{"future": {}9}}"#, &max[..max.len() - 1]),
+            r#"{"max_wait_secs": 1e999}"#.into(),
+            r#"{"future": [1, 1e999]}"#.into(),
+        ] {
+            let why = load(&json).unwrap_err();
+            assert!(
+                why.contains("number out of range at line 1 column"),
+                "{why}"
+            );
+        }
+        // A known field at the maximum refuses for its own range,
+        // not for serde's, and an ordinary float still loads.
+        let why = load(&format!(r#"{{"max_wait_secs": {max}}}"#)).unwrap_err();
+        assert!(
+            why.contains("max_wait_secs must be a finite number"),
+            "{why}"
+        );
+        assert!(load(r#"{"paginate_cost": 1000000000000000000000000000000}"#).is_err());
+        let (c, _) = load(r#"{"max_wait_secs": 1.5}"#).unwrap();
+        assert_eq!(c.max_wait_secs, 1.5);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

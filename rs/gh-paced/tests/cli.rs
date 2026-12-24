@@ -2854,7 +2854,11 @@ fn a_late_signal_keeps_the_wait_from_a_header_block_already_read() {
 /// `Retry-After: 60`, so 900 s), waits for the lock while gh writes a second page (a 429 with a
 /// two-day `Retry-After`) and exits. TERM arrives, the test lets the lock go, and the cooldown
 /// is the two days. Before round 12 the reader stopped without reading the second page, and
-/// the cooldown was 900 s.
+/// the cooldown was 900 s. This unheld half no longer proves the cooldown on its own: dropping
+/// the lock immediately after TERM lets the reader finish its hook and read the second page
+/// ordinarily, before the main thread's 20 ms poll notices the signal and abandons delivery, so
+/// it passed under the `take_ready` mutant. It can't flake red, and the held caller below is the
+/// one that proves the two days now.
 #[test]
 fn a_late_signal_scans_output_gh_wrote_but_gh_paced_had_not_read() {
     assert_late_signal_scans_the_unread_page("late-unread", 0);
@@ -10741,6 +10745,682 @@ fn atoms_base64_and_scheme_prose_answer_on_api_routes() {
         assert_eq!(route_starts(&sb), 1, "{content:?}");
         assert!(
             what_the_fake_held(&sb).contains(content.trim()),
+            "{content:?} never reached gh: {:?}",
+            what_the_fake_held(&sb)
+        );
+    }
+}
+
+/// One call in a fresh sandbox, for the three tests below. A field
+/// file is the `api -X POST repos/o/r/issues -F data=@file` route
+/// the probes used, and an inline field is `api user -f data=…`.
+fn credential_route(args: Vec<String>) -> (Sandbox, Output) {
+    let sb = Sandbox::new("credential-route", ROOMY);
+    let shown: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let files_seen = sb.path("files.out");
+    let o = sb.run(
+        &shown,
+        &[("FAKE_GH_FILES_FILE", files_seen.to_str().unwrap())],
+    );
+    (sb, o)
+}
+
+fn credential_field_file(content: &str) -> (Sandbox, Output) {
+    let sb = Sandbox::new("credential-field", ROOMY);
+    let file = sb.path("content.txt");
+    std::fs::write(&file, format!("{content}\n")).unwrap();
+    let files_seen = sb.path("files.out");
+    let arg = format!("data=@{}", file.display());
+    let o = sb.run(
+        &["api", "-X", "POST", "repos/o/r/issues", "-F", &arg],
+        &[("FAKE_GH_FILES_FILE", files_seen.to_str().unwrap())],
+    );
+    (sb, o)
+}
+
+fn assert_refused_clean(sb: &Sandbox, o: &Output, needles: &[&str], label: &str) {
+    assert_eq!(o.status.code(), Some(64), "{label:?}: {}", stderr(o));
+    assert_eq!(route_starts(sb), 0, "{label:?} reached gh");
+    for needle in needles {
+        assert!(
+            !audit_text(sb).contains(needle),
+            "{label:?} audit held {needle:?}"
+        );
+        assert!(
+            !stderr(o).contains(needle),
+            "{label:?} stderr held {needle:?}"
+        );
+    }
+}
+
+fn assert_ran(sb: &Sandbox, o: &Output, label: &str) {
+    assert_eq!(o.status.code(), Some(0), "{label:?}: {}", stderr(o));
+    assert_eq!(route_starts(sb), 1, "{label:?}");
+}
+
+/// A searched query reaches gh as it was typed, so what its audit
+/// keeps is the whole question.
+fn assert_search_clean(query: &str, needles: &[&str]) {
+    let (sb, o) = credential_route(vec!["search".into(), "issues".into(), query.into()]);
+    assert_ran(&sb, &o, query);
+    for needle in needles {
+        assert!(
+            !audit_text(&sb).contains(needle),
+            "{query:?} searched audit"
+        );
+    }
+}
+
+/// A password holding `?`, `#`, `/` or `\` with spacing before the
+/// `@` reaches neither the clone's refusal record nor a searched
+/// audit, and ordinary prose keeps its sentence beside it.
+///
+/// This test carries `repo clone` for every spelling below and
+/// `search issues` for the standalone, ordinary and priced
+/// records named here. The scrubber's side of the same spellings,
+/// and the authority `?` case at all 543 spacing spellings, stand
+/// in the unit tests.
+#[test]
+fn a_passwords_punctuation_reaches_no_clone_or_search_record() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    let z = '\u{200b}';
+    let clone = |u: &str| {
+        let (sb, o) = credential_route(vec!["repo".into(), "clone".into(), u.into()]);
+        assert_refused_clean(&sb, &o, &[FAKE, "SYNTH123456"], u);
+    };
+    // The four marks that leaked, beside the punctuation that
+    // always refused clean, each with spacing before the `@`.
+    // No spacing at all is the control the review ran first.
+    for mid in [
+        "", "/x", "?x", "#x", "\\x", ",x", ";x", "(x", "'x", "=x", "|x", "&x", "//x", "?x=1",
+    ] {
+        for gap in [' ', z, '\u{00a0}', '\t', '\u{202a}'] {
+            clone(&format!("https://user:{FAKE}{mid}{gap}@github.com/o/r"));
+        }
+    }
+    for mid in ["/x", "?x", "#x", "\\x"] {
+        clone(&format!("https://user:{FAKE}{mid}@github.com/o/r"));
+    }
+    // Five plain words and seventeen invisible-separated pieces,
+    // with the shorter spellings beside them. Then the marker
+    // spellings: marked, bare and `//`, a `%40`, `%20` or `%3F`
+    // where the `@`, the spacing or the `?` would stand, and a
+    // password with no `@` behind it.
+    let pieces = |word: &str| {
+        word.chars()
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .join(&z.to_string())
+    };
+    for u in [
+        format!("https://user:{FAKE} a b c d e f@github.com/o/r"),
+        format!("https://user:{FAKE} a b c d f@github.com/o/r"),
+        format!("https://user:x a b c d e {FAKE} f@github.com/o/r"),
+        format!(
+            "https://user:{FAKE}{z}{}@github.com/o/r",
+            pieces("abcdefghijklmnopq")
+        ),
+        format!(
+            "https://user:{FAKE}{z}{}@github.com/o/r",
+            pieces("abcdefghijklmno")
+        ),
+        format!(
+            "https://user:x{z}{}{z}{FAKE}{z}q@github.com/o/r",
+            pieces("abcdefghijklmnopq")
+        ),
+        format!("https://user:{FAKE}{z}a{z}@github.com/o/r"),
+        format!("https://user.name{z}:{FAKE}@github.com/o/r"),
+        format!("https://user.name{z}:{FAKE}?x{z}@github.com/o/r"),
+        format!("https://user:{z}{FAKE}@github.com/o/r"),
+        format!("https://user:{z}{FAKE}?x{z}@github.com/o/r"),
+        format!("https://user{z}:{FAKE}@github.com/o/r"),
+        format!("https://user{z}:{FAKE}?x{z}@github.com/o/r"),
+        format!("user:{FAKE}/x{z}@github.com/o/r"),
+        format!("user:{FAKE}?x{z}@github.com/o/r"),
+        format!("user:{FAKE}#x{z}@github.com/o/r"),
+        format!("user:{FAKE}\\x{z}@github.com/o/r"),
+        format!("user:{FAKE}/x @github.com/o/r"),
+        format!("--repo=user:{FAKE}?x{z}@github.com/o/r"),
+        format!("//user:{FAKE}?x{z}@github.com/o/r"),
+        format!("//user:{FAKE}/x @github.com/o/r"),
+        format!("https://user:{FAKE}?{z}@github.com/o/r"),
+        format!("https://user:{FAKE}#{z}@github.com/o/r"),
+        format!("https://user:{FAKE} ?x@github.com/o/r"),
+        format!("https://user:{FAKE} /x@github.com/o/r"),
+        format!("https://user:{FAKE}{z}/x@github.com/o/r"),
+        format!("https://user:{FAKE}{z}?x@github.com/o/r"),
+        format!("https://user:{FAKE}%20@github.com/o/r"),
+        format!("https://user:{FAKE}?x%20@github.com/o/r"),
+        format!("https://user:{FAKE}/x%20@github.com/o/r"),
+        format!("https://user:{FAKE}%3Fx{z}@github.com/o/r"),
+        format!("https://user:{FAKE}%3Fx%20@github.com/o/r"),
+        format!("https://user:{FAKE}?x%40github.com/o/r"),
+        format!("https://user:{FAKE}?x{z}%40github.com/o/r"),
+        format!("https://user:{FAKE}{z}%40github.com/o/r"),
+        format!("https://user:{FAKE} ?x%40github.com/o/r"),
+        format!("https://user:{FAKE}?x=1"),
+        format!("https://user:{FAKE}#x"),
+        format!("https://user:{FAKE}/o/r"),
+        format!("https://user:{FAKE}"),
+        format!("https://user:{FAKE} @github.com/o/r"),
+        format!("https://user:{FAKE}?x=1 @github.com/o/r"),
+        format!("https://user:{FAKE}#x @github.com/o/r"),
+        format!("https://user:{FAKE}/x @github.com/o/r"),
+        format!("https:\\\\user:{FAKE}?x{z}@github.com/o/r"),
+        format!("https://user:123456{z}{FAKE}@github.com/o/r"),
+        format!("https://user:123456{z}789@github.com/o/r"),
+    ] {
+        clone(&u);
+    }
+    // The scp-like target runs whole as a clone. Its searched
+    // record drops the user, which the unit test names as the
+    // price rather than claiming the record intact.
+    let (sb, o) = credential_route(vec![
+        "repo".into(),
+        "clone".into(),
+        "git@github.com:o/r".into(),
+    ]);
+    assert_ran(&sb, &o, "git@github.com:o/r");
+    assert!(what_the_fake_held(&sb).contains("git@github.com:o/r"));
+    // A standalone password in a searched sentence, with no `@`
+    // anywhere to cut at.
+    for query in [
+        format!("see https://user:{FAKE}?x and details"),
+        format!("see https://user:{FAKE} and details"),
+        format!("https://user:{FAKE}?x"),
+        format!("x https://user:{FAKE}/a y"),
+        format!("a https://user:{FAKE}#f b c"),
+    ] {
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), query.clone()]);
+        assert_ran(&sb, &o, &query);
+        assert!(
+            what_the_fake_held(&sb).contains(FAKE),
+            "{query:?} never reached gh"
+        );
+        assert!(!audit_text(&sb).contains(FAKE), "{query:?} searched audit");
+    }
+    // Ordinary links, a port, an IPv6 host and the prose sentences
+    // a dotted word or a colon once turned into targets. Each
+    // record holds the query whole.
+    for query in [
+        "see https://e.com/a and details",
+        "curl https://localhost:8080/health ok",
+        "curl http://127.0.0.1:8080/health",
+        "https://e.com:8443/a/b c",
+        "https://[::1]:8080/a b",
+        "https://e.com/a:b c",
+        "note:hello there",
+        "issue #123, C#, and what changed?",
+        "is v1.2? broken please fix it",
+        "time 10:30? really please check",
+        "note:? details follow here",
+        "a/b? c d e",
+        "v1.2 #123 fixed today",
+        "e.g. this? more words here",
+        "python3.12? yes it works",
+        "ratio 3:2# comment here",
+        "really?basic+checks",
+        "what?really+yes please",
+        "file:///home/user/file.txt here",
+        // A port closed by the sentence's punctuation, an empty
+        // colon that's a comment, a list of links, and an
+        // ordinary fragment.
+        "visit https://e.com:8080. It works fine today",
+        "visit https://e.com:8080, and then check",
+        "visit (https://e.com:8080) and then check",
+        "visit https://e.com:8080; then check",
+        "code //TODO: fix the broken deployment please",
+        "https://e.com: and details here",
+        "https://a.com:8080,https://b.com/c today",
+        "user#basic+checks",
+    ] {
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), query.into()]);
+        assert_ran(&sb, &o, query);
+        assert!(
+            audit_text(&sb).contains(query),
+            "{query:?} record: {}",
+            audit_text(&sb)
+        );
+    }
+    // A shaped word behind the mark isn't prose punctuation, and
+    // a real target's tail goes whole, sentence and all.
+    let (sb, o) = credential_route(vec![
+        "search".into(),
+        "issues".into(),
+        format!("o/r? {FAKE}"),
+    ]);
+    assert_ran(&sb, &o, "o/r? shaped");
+    assert!(audit_text(&sb).contains("o/r") && !audit_text(&sb).contains(FAKE));
+    // A fragment standing alone, with no slash, dot or equals
+    // sign to claim it by, and an undotted authority beside an
+    // address keeping its host.
+    for query in [
+        format!("user#token+{FAKE}"),
+        format!("user#Bearer+{FAKE}"),
+        "user#token+synth1234-secr5678-valu9012".to_string(),
+        format!("(user#token+{FAKE})"),
+        format!("user#token+{FAKE},next"),
+    ] {
+        assert_search_clean(&query, &[FAKE, "synth1234"]);
+    }
+    let (sb, o) = credential_route(vec![
+        "search".into(),
+        "issues".into(),
+        "https://undotted user@example.com today".into(),
+    ]);
+    assert_ran(&sb, &o, "undotted beside address");
+    assert!(
+        audit_text(&sb).contains("https://undotted example.com today"),
+        "{}",
+        audit_text(&sb)
+    );
+    for query in [
+        "see https://e.com/a?x=1 and details",
+        "see https://e.com/a#section and details",
+    ] {
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), query.into()]);
+        assert_ran(&sb, &o, query);
+        assert!(audit_text(&sb).contains("see https://e.com/a"), "{query:?}");
+        assert!(
+            !audit_text(&sb).contains("details"),
+            "{query:?} tail stayed"
+        );
+    }
+}
+
+/// A `://` never ends a query that's already open, a query with no
+/// `=` scrubs like one with, and GraphQL and the curl pair ask the
+/// shared spacing predicate.
+///
+/// The endpoint spellings below all travel as `api <endpoint>`,
+/// the nested link also stands in a field file and a header, and
+/// the inline field carries its own three cases. GraphQL travels
+/// through `api graphql -f query=…` with the invisible-blank,
+/// bidi and variable spellings also in a field file; the wide
+/// spacing tables for both readers stand in the unit tests.
+#[test]
+fn an_open_query_and_the_shared_spacing_answer_on_api_routes() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    const B64: &str = "dXNlcjpwYXNz";
+    let z = '\u{200b}';
+    let endpoint = |v: &str| credential_route(vec!["api".into(), v.into()]);
+    for v in [
+        format!("user?x=://Bearer+{FAKE}"),
+        format!("user?x=1://Bearer+{FAKE}"),
+        format!("user?x=_://Bearer+{FAKE}"),
+        format!("user?x=a://Bearer+{FAKE}"),
+        format!("user?x=https://Bearer+{FAKE}"),
+        format!("user?next=https://e.com/Bearer+{FAKE}"),
+        format!("user?next=https://e.com?y=Bearer+{FAKE}"),
+        format!("user?next=//e.com/Bearer+{FAKE}"),
+        format!("user?next=https:/e.com/Bearer+{FAKE}"),
+        format!("user?x=a+b://Bearer+{FAKE}"),
+        format!("user?x=Bearer+{FAKE}://"),
+        format!("user?x=Bearer+{FAKE}"),
+        format!("user?x=Bearer%2B{FAKE}"),
+        format!("user?x=Bearer%252B{FAKE}"),
+        format!("user%3Fx=Bearer+{FAKE}"),
+        format!("user??x=Bearer+{FAKE}"),
+        format!("user?x=1;y=Bearer+{FAKE}"),
+        format!("user;x?y=Bearer+{FAKE}"),
+        format!("user?x=Digest+realm=\"r\",+response=\"{FAKE}\""),
+        format!("user?x=Bearer++{FAKE}"),
+        format!("user?x=Bearer+token+{FAKE}"),
+        format!("user?x=oauth+flows+{B64}"),
+        format!("user?token=expired+{FAKE}"),
+        format!("user?x=token+flows+{B64}"),
+        format!("user#frag,https://e.com?x=Bearer+{FAKE}"),
+        format!("https://a.com#frag,https://b.com?x=Bearer+{FAKE}"),
+        format!("https://a.com#frag;https://b.com?x=Bearer+{FAKE}"),
+        format!("user#x=https://e.com?y=Bearer+{FAKE}"),
+        // A query with no `=` for the scrubber to claim it by.
+        format!("user?Bearer+{FAKE}"),
+        format!("user?token+{FAKE}"),
+        format!("user?Digest+{FAKE}"),
+        format!("user?x+Bearer+{FAKE}"),
+        format!("x?Bearer+{FAKE}"),
+        format!("o/r?Bearer+{FAKE}"),
+        format!("user?Bearer+{B64}"),
+        format!("search?Bearer+{FAKE}"),
+        format!("user?oauth+flows+{B64}"),
+        format!("user?password+{FAKE}"),
+        format!("user?Bearer {FAKE}"),
+        format!("user?token {FAKE}"),
+        format!("user?Bearer%20{FAKE}"),
+    ] {
+        let (sb, o) = endpoint(&v);
+        assert_refused_clean(&sb, &o, &[FAKE, B64], &v);
+    }
+    // A path, a matrix parameter and a fragment — a `?` inside
+    // the fragment included — keep their `+`, and ordinary
+    // queries run beside them. A path or matrix record may keep
+    // the value, which is the named bargain, so this half asks
+    // only that the call ran.
+    for v in [
+        "user?x=oauth+2.0+flows".to_string(),
+        "user?x=oauth+flows".to_string(),
+        "user?x=C++".to_string(),
+        "user?x=1".to_string(),
+        format!("user/Bearer+{FAKE}"),
+        format!("user;x=Bearer+{FAKE}"),
+        format!("user#Bearer+{FAKE}"),
+        format!("user#frag?x=Bearer+{FAKE}"),
+        format!("user?x=1#frag+Bearer+{FAKE}"),
+    ] {
+        let (sb, o) = endpoint(&v);
+        assert_ran(&sb, &o, &v);
+    }
+    // The field file and the header read a link's query the same
+    // way. A field's own `q=` keeps the bargain in both field
+    // seats, and a header carrying no query keeps it too.
+    for content in [
+        format!("x: https://e.com/y?z=Bearer+{FAKE}"),
+        format!("x: https://e.com/y?next=https://f.com/Bearer+{FAKE}"),
+        format!("x: user?x=://Bearer+{FAKE}"),
+        format!("what?Bearer+{FAKE}"),
+        format!("a#b https://e.com?x=Bearer+{FAKE}"),
+        format!("https://a.com#frag,https://b.com?x=Bearer+{FAKE}"),
+        format!("user?token+{FAKE}"),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_refused_clean(&sb, &o, &[FAKE], &content);
+    }
+    for content in [
+        "really?basic+checks".to_string(),
+        format!("q=Bearer+{FAKE}"),
+        format!("see https://e.com/a?x=1 Bearer+{FAKE}"),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_ran(&sb, &o, &content);
+    }
+    for header in [
+        format!("Accept: https://e.com/x?y=Bearer+{FAKE}"),
+        format!("Accept: https://e.com/x?next=https://f/Bearer+{FAKE}"),
+        format!("Accept: what?Bearer+{FAKE}"),
+        format!("Accept: user?x=://Bearer+{FAKE}"),
+        // A header value reads through its spacing, so this one
+        // refuses where the field file above runs.
+        format!("Accept: see https://e.com/a?x=1 Bearer+{FAKE}"),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            header.clone(),
+        ]);
+        assert_refused_clean(&sb, &o, &[FAKE], &header);
+    }
+    let (sb, o) = credential_route(vec![
+        "api".into(),
+        "user".into(),
+        "-H".into(),
+        format!("Accept: Bearer+{FAKE}"),
+    ]);
+    assert_ran(&sb, &o, "Accept: Bearer+…");
+    for (field, want) in [
+        (format!("q=Bearer+{FAKE}"), 0),
+        ("q=C%2B%2B+templates".to_string(), 0),
+        (format!("data=user?x=://Bearer+{FAKE}"), 64),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-f".into(),
+            field.clone(),
+        ]);
+        assert_eq!(o.status.code(), Some(want), "{field:?}: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), usize::from(want == 0), "{field:?}");
+    }
+    // The searched audit for a query with no `=`: quoted,
+    // parenthesised, behind or before a comma, and a shaped word
+    // behind prose punctuation.
+    for query in [
+        format!("a,user?Bearer+{FAKE}"),
+        format!("\"user?Bearer+{FAKE}\""),
+        format!("(user?Bearer+{FAKE})"),
+        format!("user?Bearer+{FAKE},next"),
+        format!("user?token+{FAKE}"),
+        format!("what?Bearer+{FAKE}"),
+        format!("user?oauth+flows+{B64}"),
+        format!("user?Digest+{FAKE}"),
+        format!("o/r? {FAKE}"),
+        format!("v1.2? {FAKE}"),
+    ] {
+        assert_search_clean(&query, &[FAKE, B64]);
+    }
+    // GraphQL through its own route, the guide's example and a
+    // variable's definition and use included, with the ordinary
+    // queries running beside them.
+    let graphql = [
+        format!("query {{ x(token{z}: \"{FAKE}\") {{ id }} }}"),
+        format!("query {{ x(token\u{202a}: \"{FAKE}\") {{ id }} }}"),
+        format!("query {{ x(token: \"{FAKE}\") {{ id }} }}"),
+        format!("query($t{z}: String = \"{FAKE}\") {{ x(token: $t) {{ id }} }}"),
+        format!("query(${z}t: String = \"{FAKE}\") {{ x(token: $t) {{ id }} }}"),
+        format!("query($t: String = \"{FAKE}\") {{ x(token: ${z}t) {{ id }} }}"),
+        format!("query {{ x(token{z}: 123456) {{ id }} }}"),
+        format!("query {{ x(password{z}: \"{FAKE}\") {{ id }} }}"),
+    ];
+    for query in &graphql {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+        ]);
+        assert_refused_clean(&sb, &o, &[FAKE], query);
+    }
+    // The after-colon spelling joins the first, guide and variable
+    // cases in a field file.
+    for content in [
+        graphql[0].clone(),
+        graphql[1].clone(),
+        graphql[3].clone(),
+        format!("query {{ x(token:{z}\"{FAKE}\") {{ id }} }}"),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_refused_clean(&sb, &o, &[FAKE], &content);
+    }
+    for query in [
+        "query { viewer { id login } }".to_string(),
+        "query { x(token: $token) { id } }".to_string(),
+        "query { token: viewer { id } }".to_string(),
+        format!("query {{ x(token{z}: $token) {{ id }} }}"),
+        "query($t: String) { x(token: $t) { id } }".to_string(),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+        ]);
+        assert_ran(&sb, &o, &query);
+    }
+    // The curl pair in a field file: the spacing that split the
+    // colon, the other flags, a quoted flag, and a dash in front
+    // of a shaped word, whose searched audit stands beside it.
+    for content in [
+        format!("curl -u user:{z}{FAKE}"),
+        format!("curl -u user: {FAKE}"),
+        format!("curl -u user{z}:{FAKE}"),
+        format!("curl -u user {z}:{FAKE}"),
+        format!("curl --proxy-user user:{z}{FAKE}"),
+        format!("curl -U user:{z}{FAKE}"),
+        format!("wget -u user:{z}{FAKE}"),
+        format!("curl \"-u\" \"user:{FAKE}\""),
+        format!("curl \"-u\" \"user:{z}{FAKE}\""),
+        format!("x password{z}-{FAKE}"),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_refused_clean(&sb, &o, &[FAKE], &content);
+        assert_search_clean(&content, &[FAKE]);
+    }
+    let (sb, o) = credential_field_file("curl -u user: https://e.com/a");
+    assert_ran(&sb, &o, "curl -u user: https://e.com/a");
+    assert!(what_the_fake_held(&sb).contains("curl -u user: https://e.com/a"));
+}
+
+/// Base64 in its components, the bound across segments and the
+/// canonical shapes, on the routes a field takes.
+///
+/// This test carries a field file for every shape below, an inline
+/// field and a searched audit for the bracketed base64, the
+/// chunked value and a distribution extra, a header for those
+/// and the tilde and a huge version head, and a searched audit
+/// for the twenty-segment spelling, the comment seats of the
+/// extra and the head, and a timestamp's chunked extension. The wide
+/// tables — every punctuation mark, every segment seat, each
+/// canonical group with its neighbours, the images and the
+/// vocabulary — stand in the unit tests and don't claim these
+/// routes.
+#[test]
+fn base64_the_segment_bound_and_canonical_shapes_answer_on_api_routes() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    const B64: &str = "dXNlcjpwYXNz";
+    let v = "synth1234-secr5678-valu9012";
+    let refused = [
+        format!("token: expired key[{B64}]=no"),
+        format!("token: expired # key[{B64}]=no"),
+        format!("token: expired x({B64})"),
+        format!("token: expired x~{B64}"),
+        format!("token: expired {{{B64}}}"),
+        format!("token: expired +{B64}"),
+        format!("'Bearer ' + {B64}"),
+        format!("token: $TOKEN python3 key[{B64}]=no"),
+        "token: expired 1.2-abc12345".to_string(),
+        "token: expired 1.2-dXNlcjpw".to_string(),
+        format!("token: expired {v}"),
+        format!("token: expired # {v}"),
+        format!("oauth 2.0 {v}"),
+        format!("token: $TOKEN docker run {v}"),
+        "token: expired synth1234.secr5678.valu9012".to_string(),
+        "token: expired synth1234_secr5678_valu9012".to_string(),
+        format!("token: expired {v}.json"),
+        format!("token: expired python:{v}"),
+        format!("token: expired sha256-{}", ["abcd1234"; 20].join("-")),
+        format!("token: expired utf8.{}", ["synth1234"; 12].join(".")),
+        format!("token: expired {}", ["abcd1234"; 7].join("-")),
+        "token: expired ubuntu2204-synth1234".to_string(),
+        "token: expired x86_64-synth1234".to_string(),
+        "token: expired sha256-abc1234".to_string(),
+        "token: expired utf8-hunter123".to_string(),
+        "token: expired test12345.py".to_string(),
+        "token: expired myapp:build-123456".to_string(),
+        "token: expired GHSA-jfh8-c2jp-5v3q".to_string(),
+        "token: expired abc123".to_string(),
+        "token: expired myapp:abc1234".to_string(),
+        "token: expired synth1234.secr5678.1".to_string(),
+        "token: expired -p8080:80-synth1234".to_string(),
+        "token: expired 1000ms-synth1234".to_string(),
+        format!("token: expired 1.2+{B64}-1ubuntu1"),
+        "token: expired # 1.2+dXNlcjpw-1ubuntu1".to_string(),
+        "token: expired 1.2~dXNlcjpw-1ubuntu1".to_string(),
+        "token: expired 1.2+synth1234-1ubuntu1".to_string(),
+        "token: expired sha256-dXNlcjpw".to_string(),
+        "token: expired # 123456.789012-abcd1234".to_string(),
+        "token: expired 12345678T123456".to_string(),
+        "token: expired 123456ms-234567ms-345678ms-456789ms".to_string(),
+        "token: expired python1234-node5678-ubuntu9012-ruby3456".to_string(),
+        "token: expired 20240115123456_create.abcd1234".to_string(),
+        "token: expired synth1234:CVE-2021-12345678".to_string(),
+        "token: expired synth1234=20240115123456_create_users.rb".to_string(),
+        "token: expired g++-12-aaaaaaaa-bbbbbbbb-cccccccc-dddddddd-eeeeeeee-ffffffff".to_string(),
+    ];
+    for content in &refused {
+        let (sb, o) = credential_field_file(content);
+        assert_refused_clean(
+            &sb,
+            &o,
+            &[FAKE, B64, "dXNlcjpw", "synth1234", "abcd1234"],
+            content,
+        );
+    }
+    for content in [
+        format!("token: expired key[{B64}]=no"),
+        format!("token: expired {v}"),
+        "token: expired 1.2+dXNlcjpw-1ubuntu1".to_string(),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-f".into(),
+            format!("data={content}"),
+        ]);
+        assert_refused_clean(&sb, &o, &[B64, "dXNlcjpw", "synth1234"], &content);
+        assert_search_clean(&content, &[B64, "dXNlcjpw", "synth1234"]);
+    }
+    assert_search_clean(&refused[18], &["abcd1234"]);
+    for content in [
+        "token: expired # 1.2+dXNlcjpw-1ubuntu1",
+        "token: expired # 123456.789012-abcd1234",
+        "token: expired # 20240115123456_create.abcd1234",
+    ] {
+        assert_search_clean(content, &["dXNlcjpw", "abcd1234"]);
+    }
+    for header in [
+        format!("Accept: token: expired # key[{B64}]=no"),
+        format!("Accept: token: expired x~{B64}"),
+        format!("Accept: token: expired # {v}"),
+        "Accept: token: expired # 1.2+dXNlcjpw-1ubuntu1".to_string(),
+        "Accept: token: expired # 123456.789012-abcd1234".to_string(),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            header.clone(),
+        ]);
+        assert_refused_clean(&sb, &o, &[B64, "dXNlcjpw", "synth1234"], &header);
+    }
+    // The shapes the bound mustn't take, reaching gh whole. The
+    // single structured segment and the code expression run here
+    // beside the canonical groups they were confused with.
+    for content in [
+        "token: expired GitHubActions",
+        "token: expired key[0]=no",
+        "token: expired 1.2-rc1",
+        "x: 'Basic ' + base64.b64encode(creds)",
+        "token: expired node20-alpine319",
+        "token: expired python312-slim1",
+        "token: $TOKEN tail server.log.1",
+        "token: $TOKEN ls libc.so.6",
+        "token: $TOKEN docker run -p127.0.0.1:8080 nginx",
+        "token: expired -p127.0.0.1:8080:80",
+        "token: $TOKEN docker run -p8080:80 nginx",
+        "token: expired 1000ms",
+        "token: expired 1024Mi",
+        "token: $TOKEN grep CVE-2021-44228 app.log",
+        "token: expired myapp:12345",
+        "token: $TOKEN apt install g++-12",
+        "token: $TOKEN apt install libstdc++6",
+        "token: $TOKEN openssl 3.0.2-0ubuntu1.15",
+        "token: expired 1:2.34-3ubuntu1",
+        "token: expired IMG_20240115_123456.jpg",
+        "token: expired 20240115123456_create_users.rb",
+        "token: expired hunter123:20",
+        "token: expired hunter123=no",
+        "token: expired python:hunter123",
+        "token: expired abcd1234:20",
+        "jwt p256 tokens",
+        "digest hmacsha256 hashes",
+        "token: expired on kubernetes129",
+        "token: expired on timescaledb2.14",
+        "token: $TOKEN docker run python:3.12-windowsservercore-ltsc2022",
+        "token: $TOKEN ssh -oStrictHostKeyChecking=no host",
+        "token: expired 1.2+dfsg-1ubuntu1",
+        "token: expired 1.2+git20240115-1",
+        "token: expired 1.2-abcd1234",
+        "token: expired 20240115T123456Z",
+        "token: expired 10.0.22631.2861-rc1",
+        "token: expired 2024-01-15T12:34:56+05:00",
+        "token: expired ubuntu2204-python312-node2011-ruby321",
+        "token: expired backup2024:CVE-2021-44228",
+        "token: expired 20240115123456_add_foreign_key_to_users_and_create_index_on_email.rb",
+    ] {
+        let (sb, o) = credential_field_file(content);
+        assert_ran(&sb, &o, content);
+        assert!(
+            what_the_fake_held(&sb).contains(content),
             "{content:?} never reached gh: {:?}",
             what_the_fake_held(&sb)
         );
