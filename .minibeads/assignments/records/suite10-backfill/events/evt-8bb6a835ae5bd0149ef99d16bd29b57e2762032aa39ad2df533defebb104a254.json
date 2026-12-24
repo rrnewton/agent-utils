@@ -1,0 +1,27 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-8bb6a835ae5bd0149ef99d16bd29b57e2762032aa39ad2df533defebb104a254",
+  "op_id": "op-backfill-abandon",
+  "op_fingerprint": "90bb966f858fa3b018b94299bf75df3a9ab41d38f27ce37023378ecdbc170dfa",
+  "assignment_id": "suite10-backfill",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 114,
+  "causal_predecessors": [
+    "evt-ca0a8c17192f8532db3686cd157d38517f8685ca7c3ee624b09eab949320e6e9"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T00:25:57.043704814Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "abandoned",
+    "payload": {
+      "reason": "Worker session ended; coordinator verified and committed its code"
+    }
+  },
+  "hash": "511ea3d10c8ec9f673a39d46e98e81236ccc77ff07a94922d349e74705165f91"
+}
