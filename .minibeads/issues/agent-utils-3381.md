@@ -3083,6 +3083,328 @@ continuation in a field or `--input` line still travel, and this paragraph doesn
 otherwise. The farm stays held until a successor delta review of this tree, nobody ran a
 real gh, and the full gate, farm and any landing wait for that review.
 
+Corrections from the CHANGES review of 0.17.0 sit here rather than only in a later round,
+because the sentences above weren't true when they were written. Java's bracketed zone
+didn't run in any seat that can refuse, alone, behind a link, with a fraction or with an
+offset, because the furniture trim took the closing bracket off before the branch written
+for that spelling looked for one, the slash inside the zone cut the core in half beside it,
+and no shipped test carried it. The instant reader brought two defects nobody could price:
+it sliced a fixed 96-byte window with no boundary check, so an ordinary accented or emoji
+line in a field file or an `--input` body panicked before any record was written, and it
+judged everything behind each candidate before the candidate itself, so a 40 KB dotted token
+took 31.741 s in a field file although the shaped question charges those suffixes whole and
+a shipped shape against the 64-times bound would have caught it at once — that charged shape
+was missing, which is the scope gap rather than an excuse. Percent-encoded context didn't
+answer whole either. An encoded colon (`a%3Ab user:FAKE-…`, `%3A` alone) ran with the value
+in records while an encoded slash refused, furniture in front of a host hid it where
+furniture behind one didn't, `localhost` needed a port before it counted as the host it is,
+a backslash-continued command in a field was one shell command the reader split anyway, and
+small seat holes stood unnamed beside those: `=user:FAKE-…` in a header alone, `-b.com
+user:FAKE-…` in a clone and a gist, `https://e.com/a : FAKE-…` keeping the value in refusal
+records, and `user@FAKE-…` in a list running with clean records. One slash between two words
+was named only in the verification paragraph, with `and/or` as its example, where a guide
+and help reader couldn't find `o/r` at all. The evidence had a gap of the same kind. The
+logged combined and alone runs predated the final edits, one library log showed 295 passed
+with an over-refusal the author reverted before committing, and the client-name failure
+named examples that weren't in the tree any more, so the commit's counts weren't all
+exact-tree evidence when they were written; the reviewer closed part of it by rerunning the
+exact tree's library suite at 296 and its CLI suite at 142 in release, the focused tests
+beside them, while the neighbours, formatting, clippy and document checks remained the
+author's pre-revert logs. 0.18.0 changes those readers, names the standing over-refusals an
+ordinary audit confirmed, and logs one run of the tree it actually commits.
+
+0.18.0 answers that review, and the audits beside it found as much as the review did. A
+CHANGES review of 0.17.0 kept the four-word line and settled the blockers before it, but the
+new instant reader panicked on ordinary accented text and took half a minute over a 40 KB
+dotted token, an encoded colon still leaked, and Java's bracketed zone refused everywhere
+the documents said it ran. Independent audits of the fix then found two clean squares it
+didn't cover, a pin behind an item shielding it in the record, escapes that counted as
+context but not inside the item, and a set of standing over-refusals nobody had named. The
+fixes and the joins beside them are below rather than priced where they could be closed, and
+what stays stays in words. The farm stays held until a successor delta review says
+otherwise, and nobody in this round ran a real gh.
+
+An accented line isn't a panic, a dotted suffix isn't a hang, and Java's bracketed zone runs
+where these documents say it does. The instant reader extends its 96-byte window to the end
+of a character that starts inside it, the way the 1,024-byte bound already reads one, so `x:
+üü…` in a field file or an `--input` body stops taking the pacer down before it writes any
+record; the other fixed-byte slices in the crate were audited beside it and were already
+guarded by an ASCII prefix, a digit or ASCII check, a byte slice, `get`, or a boundary walk
+of their own, so that window was the only reachable one. The same reader judges a candidate
+before anything behind it and answers the shaped question about a suffix once per trimmed
+range, since hundreds of candidates nobody had judged each re-read the same long suffix, and
+a valid clock in front of a run of parens would have kept much of the constant through the
+reordering alone. Through the release binary the 40 KB dotted token went from 31.741 s to
+about 0.06 s in a field file, with the bang and timestamp spellings beside it, and the
+dotted, clock and paren shapes now stand in the charged table against the 64-times bound,
+where the counter would have caught them at once. Java's zone needed three seams closed
+rather than one: the furniture trim took the closing bracket off before the branch looked
+for it, the slash inside the zone cut the core in half, and a labelled value lost its
+bracket to a trailing trim, so `2024-01-01T10:30:00[America/New_York]` now runs alone,
+behind a link, with a fraction or an offset, labelled, quoted, chained and closing a
+sentence. The name answers to the tzdb's shape rather than to a list — a known continent,
+legacy `US/` and kin included, in front of at most two capitalised components, the `Etc/`
+offsets, an offset zone, a lone country or short abbreviation, and the digit-bearing
+singletons that really exist — so `America/Argentina/Buenos_Aires`,
+`America/Port-au-Prince`, `EST5EDT` and `Factory` run while `[America/FAKE-…]` and a name
+with digits in it meet the ordinary shapes again. The spellings Java prints run beside them:
+a dated instant with no seconds, a meridian offset zone such as `[GMT+01:00]`, and the
+seconds a historical offset carries, `1880-01-01T10:30:00-00:25:21[Europe/Dublin]` among
+them, since a dashed date's year is the calendar's alone where a compact date keeps the
+bound a digit run needs. A comma fraction isn't Java's own spelling, but the dated grammar
+already read it whole, so a list and a glued colon answer the way the instant alone does.
+One offset reader serves the clock, the dated atom and the bracketed zone, and it doesn't
+call `10:30:45+99` a clock whole; an offset past fourteen hours isn't one either, so a
+`+15:00` or `+14:30` instant refuses in a list although Java itself allows eighteen, and an
+impossible date, an unclosed bracket and shaped material inside the brackets, behind the
+close or behind its separator refuse with them.
+
+An escape is context in any spelling, and furniture doesn't hide a host. The spaced reader
+used to decode a word and ask whether the result held a list mark, which is how `a%3Ab
+user:FAKE-…` travelled beside an `a%2Fb` that refused, with the api refusal keeping the
+value in its own record; it reads the spelling now, so any percent escape counts whatever
+byte or nesting it carries, beside `%u`, `\u` and `\x`, an HTML character reference named or
+numeric, and the short escapes, `a\nb` and `a\"b` included, while a percent sign doing a
+percent's ordinary work (`100%`, `50%off`, `%TOKEN%`) and a regex's `\d` stay prose. A word
+also answers for the pieces its furniture and list marks cut it into and for a host behind a
+colon in one of them, so `(b.com)`, `[b.com]`, `"b.com"`, `<b.com>`, `**[::1]**` and
+`[link](example.com)` refuse the way `b.com)` already did, where `(docs)`, `[1]` and `(o/r)`
+cut into pieces that are still prose. `localhost` is the one single label that's a bare
+host, in any case and with a trailing dot, a port or a path behind it, because no reader
+tells `myhost` from a plain word without refusing prose. Non-percent escapes don't stop at
+context either. One decoded reading answers wherever percent did, so a colon or a sign
+inside the item — `user\u003aFAKE-…`, `user\x3a…`, `user&#58;…`, `user&colon;…`, a fullwidth
+colon or sign, `token\u003d…` — refuses or scrubs the way `token%3D…` always did, nested
+however the families mix. Only structure decodes in it, so a letter stays in its escape and
+a literal `\u0074oken:` and a raw fullwidth key keep their prices, while ordinary entities
+in a field's prose meet the same readers the punctuation would have met, which is what keeps
+a docs sentence with `&amp;`, `&mdash;`, `&#39;` and `%20` running. Compatibility marks
+answer for the punctuation they spell whole, so a fullwidth `＆` isn't a list somebody has to
+remember beside `，` and `；`.
+
+The joins beside those contexts answer on the same terms, in the call and in the record
+alike. A backslash-continued command is one shell command in every seat: the reader joins a
+group holding a command it knows, tight where the writer left it tight, a fold right at the
+colon included (`curl https://e.com/a user:\` with the value on the next line refuses clean
+in a header, a homepage, an api endpoint, a clone, a gist, `--input`, stdin, a field and a
+searched record), where a plain newline after a command, a blank line, and folds that aren't
+one command we know — `gh` and `echo` among them, beside a Windows path, LaTeX and a
+Markdown hard break — don't join, and an ordinary fold keeps its backslash and newline in
+the record exactly as written. A header keeps the mark its value opens with, so `Accept:
+=user:FAKE-…` and `==user:…` refuse where every other seat already did. An unnamed colon
+claims the shaped word right behind it whether it stands alone beside a context
+(`https://e.com/a : FAKE-…`) or glued to one (`(b.com): FAKE-…`, `[localhost]: …`, `a%3Ab:
+…`, `b.com:8080: …`, Java's zone and its comma fraction), because the glued colon asks the
+spaced colon's context question now rather than a narrower target test, and a host joined to
+its item by the colon itself (`b.com:user:FAKE-…`, `example.com:3cda9943ff3f` standing
+alone) answers from the word's own pieces. A shaped host behind a sign in a list refuses in
+every separator, empty and doubled signs included — `https://e.com/a,user@FAKE-…`,
+`,git@FAKE-…`, `https://e.com/a,@@FAKE-…`, `b.com @FAKE-…` — and an empty sign is claimed by
+a link, a host, a pin or an instant behind it as readily as by one in front, since a tight
+list says the same thing in either order; ordinary addresses, numbered hosts
+(`buildhost030`, `server2024`), profile paths and mentions in a list keep running, because
+an empty sign needs machinery beside it rather than another mention. A target command's
+parser also answers for what it consumed: a shorthand it doesn't give that meaning, a git
+branch, an upstream name, a template token a boolean letter stood in front of, the api
+parser's method and bundled token, and a clone's directory and its `--` spelling all meet
+the reading a target gets, so `-b.com user:FAKE-…`, `-https://e.com/a user:FAKE-…` on the
+api line and `repo clone -- -localhost user:FAKE-…` don't run in one seat alone. Text keeps
+its exemption by meaning — a long name wherever it stands, and a shorthand only where this
+command gives it the text — so an edit's body, a view's template spelled as itself and a
+label name don't become targets. The record had its own half of most of these, and it merges
+the raw join with the decoded one now, holds the shaped word behind a trailing sign, and
+drops what an item claims beside a redacted dash-headed argument, so a spaced escaped colon
+(`b.com %3A FAKE-…`, `%253A` included), `localhost @ FAKE-…`, `[fe80::1] @ FAKE-…`, a spaced
+query, fragment or sign, and a cross-argument item a marker hid no longer keep the value in
+the very refusal that refused it.
+
+A pinned revision runs where people quote one, because the shaped-host claim took every
+`@<hex>` pin with it at first. Hex is shaped on its own and a slash, a comma or a scheme
+gave the sign its context, so `- uses:
+actions/checkout@3cda9943ff3f9f715822b9cf94aa877dd32034b5 # v4`, a package manager's
+`git+https://github.com/o/r.git@3cda9943ff3f`, requirements lines and an email regex all
+refused in prose, and a search record emptied the pin entirely. One shared predicate now
+answers for the call and the record alike. A revision is lowercase hex and nothing else,
+which is what git writes; a path names the thing being pinned — `actions/checkout@…`,
+`o/r@…`, or the path of a URL where the sign isn't in the authority at all — so seven hex
+are enough there, a single plain name takes twelve, since a name at a host is the shape
+itself, and the ceiling is a SHA-256 revision whole at 64. Only a literal single sign spells
+a pin, every path segment has to be plain, and a colon in front of the name ends the
+question, because `user:plain@3cda9943ff3f` is a password however hex its host is; capitals,
+six hex, more than 64, nine or eleven behind one name, a doubled or encoded sign, shaped
+material in front of the sign, and shaped material a colon claims behind a pin all keep
+refusing. A regular expression's character class built from ranges
+(`[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}`) runs beside the pins, where a bracket of lone
+digits doesn't, since a class spells its digits as `0-9`. An instant answers for its own
+colons in the gaps as well as in the bare item, so a bracketed zone or a second clock in
+front of a pin is ordinary tight and spaced, the pin stays in the record where a claimed
+item in front of it leaves, and a second shaped item behind the pin takes the suffix whole
+instead. The prices stand where they stood. Twelve hex behind a single plain name is a pin
+as far as any reader can tell, so `,user@3cda9943ff3f` travels in a header, raw input and a
+field, and shaped material with no colon behind a pin alone keeps the standing no-colon
+price a tag already carried, although a zone in front of that pin claims the bare word
+behind it. `Pin actions/checkout@3cda9943ff3f in CI.` still refuses the field seats, not for
+the pin but because `pin` is a credential name in front of a shaped word, and a port's colon
+(`git+https://github.com:443/o/r.git@…`), an scp-like `git@github.com:o/r@…` and a tight
+`uses:actions/checkout@…` still claim what stands behind them.
+
+The four-word line stands as the bargain it is, and its prices are stated at the scope the
+audits observed rather than the scope the examples suggested. Four plain words between a
+context and an item claim it in either order, five travel with the value in a searched
+record, and separator words don't extend the bound. One slash between two words travels
+beside them, `o/r user:FAKE-…` and `docs/x user:FAKE-…` everywhere and not only `and/or
+user:FAKE-…`, because no reader tells `o/r` from `and/or` without refusing ordinary prose in
+non-prose seats too; the guide and the help carry that sentence with `o/r` as its example
+now, where it once lived only in a verification paragraph. On the refusing side, a shaped
+labelled item (`commit:3cda9943ff3f`, `id:abc1234567`) within four plain words of any escape
+spelling (`hello%20world`, `a%3Ab`, `\u0061`, `&#65;`, a short escape), a named entity as
+ordinary text (`fish &amp; chips commit:3cda9943ff3f`, `&copy; 2024 commit:…`), furniture
+around a host, `localhost`, an instant, or any dotted filename (`report.pdf
+commit:3cda9943ff3f` and `demo.txt commit:…` exactly as `libQt5Core.so.5 commit:…` does)
+refuses in raw `--input`, a header and a homepage, and a search record drops the item. That
+price lands only outside prose: a field, a body, an inline field and a JSON string,
+`{"data": …}` included, keep the prose distinction, so docs sentences with `%20` URLs,
+entities, markdown links, `(example.com)` and `` `localhost` `` all ran, and in practice a
+custom header and the search record are where a caller meets it, since raw `--input`
+markdown isn't valid GitHub JSON and a homepage doesn't take spaces. A digest price is
+broader than two algorithms beside those, because `Content-Digest` and `Repr-Digest` refuse
+with one algorithm and any structured-field byte sequence does too, where old `Digest:` and
+`Content-MD5` run. Prose in a JSON body string and a query continuation in `--input` keep
+travelling on the field's distinction applied consistently, a command inside the same JSON
+string refusing clean and the tight spelling refusing everywhere. An instant is spaced
+context now in its own right, so a zone beside `user:FAKE-…` refuses and a zone beside
+`commit:3cda9943ff3f` pays the labelled sha's price, while a spaced sign beside one keeps
+its decided shape: targets refuse it with clean records and a header and raw input run it,
+exactly as `b.com @ FAKE-…` always did. The residues are exact. Lookalike colons `˸`, `∶`
+and `ː` travel in every position tried, with the value in target and search records, where
+fullwidth and small forms refuse clean, since only compatibility punctuation folds and a
+ratio sign keeps its identity. `docs,@FAKE-…` runs in a header, input and a field with clean
+records and refuses in targets, `o/r,@FAKE-…` runs everywhere, `ctx = FAKE-…` and `b.com :
+one FAKE-…` travel, a bare `user@FAKE-…` or `git@FAKE-…` with no list or context beside it
+keeps its bare price in the call although the record loses the shaped host, and a bare item
+in furniture and a shaped word with no colon haven't moved. A name in front of its colon
+keeps its own assignment, so `https://e.com/a sha: FAKE-…` runs in a homepage, a header and
+raw input, and the value stays in a searched record and in the foreign-host refusal a clone,
+api endpoint or gist already earned for the link, since `sha: abc123456` in canonical
+spacing is a log line and a link in front of it doesn't change what it is. The call still
+doesn't join arguments either: a context in one argument and an item in the next run,
+usually with a clean record, and the records that remain needled there are mostly a bare
+shaped word in its own argument.
+
+An ordinary audit also confirmed standing over-refusals this round didn't fix, and they're
+named here rather than left for a reviewer to rediscover. The exact keys `assignees` and
+`client_payload` refuse with any value in `--input`, stdin and a field file, as fields and
+even fenced in a body, so `{"assignees": ["alice"]}` and a real dispatch payload don't go
+through, where singular `assignee`, `inputs[version]`, `reviewers` and `issue create
+--assignee alice` run. Two ISO timestamps in an api query
+(`repos/o/r/commits?since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z`) refuse plain and
+percent-encoded, where either bound alone runs. Digest-pinned images refuse in Kubernetes
+and compose YAML fenced or not (`image: ghcr.io/o/r@sha256:…`, `ubuntu@sha256:…`, `The
+digest sha256:… matches.`, `- uses: docker://alpine:3.19`), every `Access-Control-Allow-*`
+header refuses by name, `Access-Control-Allow-Origin: *` included, and a raw TOML inline
+table refuses as a file (`x = { a = 1, b = 2 }` and a real `Cargo.toml` alike) although the
+same text fenced or in a sentence runs. Curl placeholders and env examples (`Bearer
+<YOUR-TOKEN>`, `YOUR_TOKEN_HERE`, `-u user:xxxxxxxx`, `-u ${USER}:${TOKEN}`) refuse where
+`Bearer $TOKEN` and `<redacted>` run, and ordinary URLs standing alone refuse with them,
+`https://en.wikipedia.org/wiki/Special:Search?search=hello%20world` as a homepage and in a
+field among them, where the same link in a sentence runs, which doesn't help a homepage.
+None of these is this round's doing — base and successor answer identically where the audit
+compared them — and no sentence in this round claims any of them fixed. A search always runs
+and passes its query intact to gh beside them, but its record scrubs ordinary text: email
+local parts, whole query strings, `assignees alice` and long arguments truncated, where
+ordinary search syntax stays intact.
+
+The audits found two clean squares beside the dotted token, and a dense constant behind
+them, so this round doesn't claim the timing clean on one shape. Repeated ordinary clocks
+colon-joined in one token made the bare item re-judge the whole rest of the token at every
+clock — 40 KB took 14.006 s as a homepage, 12.580 s in raw input and 19.337 s at just 20 KB
+as an api endpoint, about 3.7 times per doubling, with field files paying the full scan
+before the size refusal fired — and a bare run of signs squared in positional argv seats, 80
+KB of `@` taking about 3.31 s as a homepage and 19.582 s in api, because the record trimmed
+the run at every sign and charged nothing for it. A suffix index built once per piece
+answers the colon cuts from run sums, bracket jumps and assignment segments, with a short
+core still meeting the predicate itself and percent pieces decoded beside the raw copy, and
+a shipped differential checks it against that predicate at every colon cut of a corpus built
+to reach its branches, since a speedup that moves an answer in the leaking direction isn't
+one. The host behind a run of signs is settled once and the stretch it travelled is charged.
+The final timing run then found dense `:@` runs linear with seconds of constant that hadn't
+been there before — 40 KB took about 11 to 12 s as a homepage and 18 to 19 s in api —
+because each sign re-judged every slice within 96 bytes in both directions; the instants,
+addresses, ports and labelled UUIDs in a word build once per word now, lazily, from pieces
+that can open one, `ip_or_clock` rejects signs, missing digits and excess colons in one
+pass, and the counter charges the bounded windows the span build reads, which it didn't see
+at all before. On the release binary a 40 KB clock chain costs at most about 0.20 s outside
+api and 0.75 to 0.83 s in it, 80 KB of `@` at most about 0.20 s anywhere, dense `:@` at 40
+KB runs in about 0.02 to 0.11 s by seat with `@:`, `a:@` and the escaped spellings beside
+it, and the original dotted token, escaped chains and long pin, zone, escape and
+continuation lists are linear, at loads well under the host's 316 threads and with no
+hot-host claim. The charged table grew with each shape rather than after it: the dotted
+suffix, clock and paren shapes, clock, IPv6, fraction, bang and datetime chains with a comma
+in front, behind and escaped, spaced and escaped sign runs, the api seat itself, and dense
+colons and signs in embedded, header and record readings, all against 64 times the length.
+Its scope still has an edge worth stating. An escaped-comma clock chain in a field file
+timed linear in the audits and isn't a shape in the 64-times table, and api keeps a linear
+constant of its own — about 1.2 s at 40 KB on an IPv6-zone list and roughly 1 to 2.5 s at 80
+KB on ordinary dense shapes — because the guard's endpoint and the classifier's winning
+endpoint can differ, so no single duplicate scan was safe to drop and the endpoint still
+meets more than one reading by design. Three scans that were genuinely the same question are
+gone beside that, which is why the api rows roughly halved. The two adversarial XML shapes
+above are unchanged in a field file, 3.620 s and 1.264 s at n=1600 with the same exits and
+intermediate sizes confirming the square, and the api seat makes the first one much worse:
+23.076 s at 56 KB, already 1.475 s at 14 KB, on a call that runs, with the second at 2.526 s
+there. Those were the only ratios above five in the final timing run, and they're named
+rather than capped for the reason the XML paragraph gives.
+
+The shipped seats grew again where the review and the audits found them missing, and they
+still say so in their own comments. Unit tables carry Java's zone in every seat that can
+refuse, alone, behind a link, labelled, quoted, in JSON and XML, chained and closing a
+sentence, the tzdb shapes and the grammar itself, historical offsets, no seconds, meridian
+zones and a comma fraction, controls for an impossible date, an unclosed bracket and an
+offset no zone has, and a multibyte character astride the 96-byte window in every alignment
+in a field and an input alike. Beside those stand every ASCII percent escape, furniture
+around every core that was context bare, `localhost` and the dots IDNA spells, continued
+commands whichever command opened them with ordinary folds beside them, a header's own mark,
+spaced and glued empty colons, a shaped host and an empty sign in a list in either order,
+escapes inside the item for the colon, the sign and the separator, short escapes, mentions
+and instants with no item beside them, pins in the seats people quote them in with a control
+for every line the pin draws, a pin behind a zone or a second clock, a claimed item in front
+of a pin keeping the record clean, and the standing prices whole. The cli tests carry the
+routes: a clone, a homepage, a header, `--input`, a gist, the api endpoint, a field and a
+search for spaced context and a dash-headed target, for an escaped or glued mark with a
+bundled api flag and a clone's git flags among them, and for a pin beside an instant or an
+item, the api command field and the search record included. The charged shapes and the
+suffix differential stand in the charged-test paragraphs rather than here. Those tables
+still don't claim the routes they don't carry. The full spacing and escape crosses, the
+ordinary audit's standing over-refusals, a searched audit for every pin or zone case and the
+timing rows themselves stay probe evidence, and that isn't a closing list, since the search
+seats, gist edit, release notes and editor named around it rest on probes too.
+
+Verification ran hermetically in an empty environment with a fake HOME and a PATH that holds
+no gh, and this time the logged run is the tree that got committed rather than one a few
+edits behind it, since the same script ran again after the commit and printed the same
+counts. The combined Rust suite passed gh-paced beside its neighbours: 303 library tests,
+145 cli tests, 9, 11 and 33 in its other test binaries, and 71, 4 and 48 beside them, with
+dagrun's 6 focused synchronization tests in the same run. The graph suite passed 135 tests,
+the planner's Python suite 157, and the nine Python suites 243. Formatting passed, clippy
+passed with warnings denied across the four packages' targets, and strict mypy reported no
+issues in 21 source files across five paths. The validate self-check and the document checks
+passed too — the renderer's check, editions, documented defaults, the site, issue parsing,
+confidential and client names, issue numbers and tool versions, the last of those once the
+round stood as one commit with its bump. Host load ran about 31 to 47 on 316 threads while
+those suites ran, so none of it is hot-host evidence. Independent audits drove the real
+release binary through recorder fakes beside the suites, in two waves, because the first
+wave's fixes had joins of their own: 26,461 leak and join cases, 3,311 ordinary cases run
+against the base as well, about 5,700 timing rows and 108,180 non-ASCII cases in the first
+wave, and then a final rerun of the 10,050-case sweep and the review's 1,172 probes beside
+every earlier batch and 1,820 targeted cases for the second wave's joins. That final rerun
+left the sweep identical to the merged binary before it in all 10,050 cases, took the
+targeted credential leaks from 36 to none, and found no panic anywhere, which is why the
+remaining prices above are stated as exactly as they are — five plain words, one slash, a
+named assignment's record, lookalike colons, the standing over-refusals, the two XML shapes
+and an api seat that reads its endpoint several times all still cost what the paragraphs say
+they cost. The farm stays held until a successor delta review of this tree, nobody ran a
+real gh, and the full gate, farm and any landing wait for that review.
+
 The issue stays open, because full validate and the farm aren't claimed here.
 
 ## Terms

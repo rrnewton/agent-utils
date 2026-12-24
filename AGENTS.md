@@ -174,28 +174,50 @@ reads lines and its spaced item stays prose until a command stands on its own li
 endpoint scrubs before it's cleaned. An instant, address or UUID answers as an anchored
 subspan (a JSON log, an Atom feed, a label, a sentence period), a zone is bounded in a list
 and an authority alike, and a two-algorithm `Content-Digest`, a labelled sha beside a link
-and a shaped word alone stay prices where `and/or` prose runs. Spacing ends a fragment in
-one value while an open query still reads through it there, the field and `--input`
-continuation and unspaced pipe, ampersand and other punctuation priced exactly in the guide.
-A port in a `,;|&` list and `,docs` behind one run where shaped material or a sign behind
-the separator refuses, an IPvFuture address refuses because its grammar would take
-`[v1.user:FAKE-…]`, and base64 refuses beside a credential where a bare comment runs.
-Chunking doesn't launder a value across an atom's segments, and the canonical groups meet
-each other, so `server.log.1`, `libstdc++.so.6`, `libQt5Core.so.5`, `1.0-1~exp1`,
-`access.log.2024-01-15` in a real sentence, a cross compiler and Debian and semver spellings
-run for the shapes they validate, with their controls refusing, where a real header stays
-stricter than a field and `k3d5.6`, `scrypt16384` and `app.9f3a.js` stay prices and the
-lists stay finite. The decimal edge is `f64::MAX` itself in either build, and a file's
-numbers don't stop at range: an exact zero, the private-number map and float rounding answer
-the same way in both builds, numbers of at least `1e308` keep their distinction, and status
-prints one order with a shipped test holding the whole report. Clean pairs in a header,
-nested XML and many addresses in one token aren't squares — `at_sign` makes one pass, the
-scan collects signs, boundaries and closers once and reuses its openings, brackets,
-shaped-behind, white-gap, scp and bare-item work answer from lists built once, and datetime
-assignments skip their suffix — with a separate authority counter and shipped production
-shapes, distant context included, beside the line-index counter's scope. The two adversarial
-XML shapes keep their exact generators and numbers in the guide rather than a cap, and those
-two are the XML shapes, not a claim about every reader.
+and a shaped word alone stay prices where `o/r` and `and/or` prose runs, one slash between
+two words travelling in either spelling. Spacing ends a fragment in one value while an open
+query still reads through it there, the field and `--input` continuation and unspaced pipe,
+ampersand and other punctuation priced exactly in the guide. A port in a `,;|&` list and
+`,docs` behind one run where shaped material or a sign behind the separator refuses, an
+IPvFuture address refuses because its grammar would take `[v1.user:FAKE-…]`, and base64
+refuses beside a credential where a bare comment runs. Chunking doesn't launder a value
+across an atom's segments, and the canonical groups meet each other, so `server.log.1`,
+`libstdc++.so.6`, `libQt5Core.so.5`, `1.0-1~exp1`, `access.log.2024-01-15` in a real
+sentence, a cross compiler and Debian and semver spellings run for the shapes they validate,
+with their controls refusing, where a real header stays stricter than a field and `k3d5.6`,
+`scrypt16384` and `app.9f3a.js` stay prices and the lists stay finite. The decimal edge is
+`f64::MAX` itself in either build, and a file's numbers don't stop at range: an exact zero,
+the private-number map and float rounding answer the same way in both builds, numbers of at
+least `1e308` keep their distinction, and status prints one order with a shipped test
+holding the whole report. Clean pairs in a header, nested XML and many addresses in one
+token aren't squares — `at_sign` makes one pass, the scan collects signs, boundaries and
+closers once and reuses its openings, brackets, shaped-behind, white-gap, scp and bare-item
+work answer from lists built once, and datetime assignments skip their suffix — with a
+separate authority counter and shipped production shapes, distant context included, beside
+the line-index counter's scope. The two adversarial XML shapes keep their exact generators
+and numbers in the guide rather than a cap, and those two are the XML shapes, not a claim
+about every reader. An accented line isn't a panic — the instant window extends to the end
+of a character that starts inside it, the only reachable fixed-byte slice — and Java's
+bracketed zone runs with the tzdb's shape, historical offset seconds, no seconds and
+`[GMT+01:00]`, where an offset past fourteen hours refuses in a list. Any escape spelling is
+context and answers inside the item, furniture doesn't hide a host, `localhost` is a bare
+host, a header keeps its opening `=`, spaced and glued empty colons and a shaped or empty
+sign in a list claim in either order, dash-consumed values meet the target reading where
+text keeps its exemption by meaning, and a backslash-continued known command answers whole
+in every seat, a fold at the colon included, where a plain newline and ordinary folds don't
+join; refusal records for those spellings are clean. `@<hex>` pins run in prose (lowercase
+hex, seven behind a path, twelve behind one name, 64 at most, a literal single sign, regex
+classes beside them), with `,user@3cda9943ff3f`, the `Pin …` credential name, ports,
+scp-like and tight `uses:` priced in the guide. The labelled-sha price covers any escape,
+`fish &amp; chips` and `report.pdf` outside prose only, an instant is spaced context, and
+lookalike colons, `docs,@FAKE-…`, `ctx = FAKE-…`, a named `sha:` record, five words,
+cross-argument items and a bare `user@FAKE-…` stay residues, beside standing over-refusals
+nobody fixed: `assignees`/`client_payload`, two api-query timestamps, digest images, CORS
+names, raw TOML, curl placeholders and standalone URLs. Clock chains, sign runs and dense
+`:@` aren't squares or seconds of constant — a suffix index with a shipped differential,
+spans built once per word, charged shapes for each — where api keeps a linear constant, an
+escaped-comma clock chain isn't in the 64-times table, and the first XML shape takes 23.076
+s at 56 KB in api.
 The guide names that stay
 list at fuller length, and this file carries the ones an agent reading only it needs.
 Don't put a secret in any of those places and expect the pacer to have stopped

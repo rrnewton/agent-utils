@@ -11817,3 +11817,689 @@ fn every_authority_and_host_spelling_answers_on_routes() {
         assert_ran(&sb, &o, &content);
     }
 }
+
+/// Spaced context on its routes, and a dash-headed target in a clone
+/// and a gist.
+///
+/// The readers stand in the unit test beside this one; what only a
+/// call can say is that the clone, homepage, header, `--input`, gist
+/// and api endpoint answer the same way, that the api refusal no
+/// longer keeps an encoded colon's item in its own record, and that
+/// `-b.com` doesn't become a body for standing on a command that
+/// doesn't have one. Text a command really takes, a search, and a
+/// command with no judged place keep theirs.
+#[test]
+fn spaced_context_and_a_dash_headed_target_answer_on_routes() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    for text in [
+        format!("a%3Ab user:{FAKE}"),
+        format!("custom%3Ab.com user:{FAKE}"),
+        format!("%3A user:{FAKE}"),
+        format!("a%253Ab user:{FAKE}"),
+        format!("hello%20world user:{FAKE}"),
+        format!("(b.com) user:{FAKE}"),
+        format!("[b.com] user:{FAKE}"),
+        format!("\"b.com\" user:{FAKE}"),
+        format!("<b.com> user:{FAKE}"),
+        format!("**b.com** user:{FAKE}"),
+        format!("**[::1]** user:{FAKE}"),
+        format!("[link](b.com) user:{FAKE}"),
+        format!("(repos/o/r) user:{FAKE}"),
+        format!("localhost user:{FAKE}"),
+        format!("LOCALHOST user:{FAKE}"),
+        format!("localhost/x user:{FAKE}"),
+        format!("127.0.0.1 user:{FAKE}"),
+        format!("-b.com user:{FAKE}"),
+        format!(".b.com user:{FAKE}"),
+        format!("b.com- user:{FAKE}"),
+        format!("-localhost user:{FAKE}"),
+        format!("user:{FAKE} (b.com)"),
+        format!("a%3Ab a b c d user:{FAKE}"),
+    ] {
+        for args in [
+            vec!["repo".into(), "clone".into(), text.clone()],
+            vec![
+                "repo".into(),
+                "edit".into(),
+                "o/r".into(),
+                "--homepage".into(),
+                text.clone(),
+            ],
+            vec![
+                "api".into(),
+                "user".into(),
+                "-H".into(),
+                format!("Accept: {text}"),
+            ],
+            vec!["gist".into(), "view".into(), text.clone()],
+            vec!["api".into(), text.clone()],
+        ] {
+            // `-b` on the api line is its exact parser's unknown
+            // flag, and `-localhost` its `-l`; the refusal is
+            // still the seat's answer and its record is clean.
+            let (sb, o) = credential_route(args);
+            assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &text);
+        }
+        let (sb, o) = run_body_route("input-file", &text);
+        assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &text);
+        assert_search_clean(&text, &[FAKE]);
+        // A field file still reads prose until a command stands
+        // on its line.
+        let (sb, o) = credential_field_file(&text);
+        assert_ran(&sb, &o, &text);
+    }
+    for content in [
+        format!("curl a%3Ab user:{FAKE}"),
+        format!("curl (b.com) user:{FAKE}"),
+        format!("curl localhost user:{FAKE}"),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_refused_clean(&sb, &o, &[FAKE], &content);
+    }
+    // What a target command's parser consumed: a shorthand it
+    // doesn't give that meaning, its real upstream name and
+    // filename, a git branch and the directory beside a clone.
+    for args in [
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "-b".into(),
+            format!("b.com user:{FAKE}"),
+        ],
+        vec!["repo".into(), "clone".into(), format!("-u.com user:{FAKE}")],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "-u".into(),
+            format!("b.com user:{FAKE}"),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "-q".into(),
+            format!("b.com user:{FAKE}"),
+        ],
+        vec![
+            "gist".into(),
+            "view".into(),
+            "-f".into(),
+            format!("b.com user:{FAKE}"),
+            "abc".into(),
+        ],
+        vec!["pr".into(), "view".into(), format!("-b.com user:{FAKE}")],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "o/r".into(),
+            "--".into(),
+            "--branch".into(),
+            format!("b.com user:{FAKE}"),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "o/r".into(),
+            format!("b.com user:{FAKE}"),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "--".into(),
+            format!("-b.com user:{FAKE}"),
+        ],
+    ] {
+        let label = args.join(" ");
+        let (sb, o) = credential_route(args);
+        assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &label);
+    }
+    // Real targets and the text a command really takes.
+    for args in [
+        vec!["repo".into(), "clone".into(), "o/r".into()],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "https://github.com/o/r".into(),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "git@github.com:o/r.git".into(),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "o/r".into(),
+            "--".into(),
+            "--branch".into(),
+            "foo".into(),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "o/r".into(),
+            "--".into(),
+            "-b".into(),
+            "foo".into(),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "-u".into(),
+            "up".into(),
+            "o/r".into(),
+        ],
+        vec![
+            "gist".into(),
+            "view".into(),
+            "-f".into(),
+            "file.txt".into(),
+            "abc".into(),
+        ],
+        vec![
+            "issue".into(),
+            "edit".into(),
+            "1".into(),
+            "-R".into(),
+            "o/r".into(),
+            "-b".into(),
+            "b.com commit:3cda9943ff3f passed".into(),
+        ],
+        vec![
+            "issue".into(),
+            "edit".into(),
+            "1".into(),
+            "-R".into(),
+            "o/r".into(),
+            "-t".into(),
+            "(b.com) commit:3cda9943ff3f".into(),
+        ],
+        vec![
+            "pr".into(),
+            "view".into(),
+            "1".into(),
+            "-t".into(),
+            "b.com commit:3cda9943ff3f".into(),
+        ],
+        vec![
+            "pr".into(),
+            "view".into(),
+            "1".into(),
+            "-q".into(),
+            "b.com commit:3cda9943ff3f".into(),
+        ],
+        vec![
+            "issue".into(),
+            "create".into(),
+            "-R".into(),
+            "o/r".into(),
+            "--title".into(),
+            "(b.com) commit:3cda9943ff3f passed".into(),
+            "--body".into(),
+            "x".into(),
+        ],
+        vec!["pr".into(), "list".into(), "-bL1000".into()],
+    ] {
+        let label = args.join(" ");
+        let (sb, o) = credential_route(args);
+        assert_ran(&sb, &o, &label);
+    }
+    // The bound and the prose prices, on a route and in a record.
+    for text in [
+        format!("(b.com) a b c d e user:{FAKE}"),
+        format!("o/r user:{FAKE}"),
+        format!("(docs) user:{FAKE}"),
+        format!("myhost user:{FAKE}"),
+        "and/or commit:3cda9943ff3f passed".to_string(),
+        "Results, commit:3cda9943ff3f passed".to_string(),
+        "100% commit:3cda9943ff3f passed".to_string(),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_ran(&sb, &o, &text);
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), text.clone()]);
+        assert_ran(&sb, &o, &text);
+        if text.contains(FAKE) {
+            assert!(audit_text(&sb).contains(FAKE), "{text:?} price moved");
+        }
+    }
+}
+
+/// An escaped or glued mark on its routes, and the two
+/// dash-headed spellings the exact parsers swallowed.
+///
+/// The readers stand in the unit test beside this one; what
+/// only a call can say is that a clone, a homepage, a header,
+/// `--input`, a gist and the api endpoint answer the same
+/// way, that a target's refusal for a spaced sign or escaped
+/// colon no longer keeps the value in its own record, and that
+/// `-https://…` on the api line and `-localhost …` behind a
+/// clone's `--` aren't a template and an upstream name for
+/// standing where a boolean letter comes first. A template
+/// spelled as itself, real git flags, mentions and field
+/// prose keep theirs.
+#[test]
+fn an_escaped_or_glued_mark_answers_on_routes() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    for text in [
+        format!("b.com %3A {FAKE}"),
+        format!("b.com user %253A {FAKE}"),
+        format!("b.com user\\u003a{FAKE}"),
+        format!("b.com user&#58;{FAKE}"),
+        format!("b.com user：{FAKE}"),
+        format!("(b.com): {FAKE}"),
+        format!("localhost: {FAKE}"),
+        format!("2024-01-01T10:30:00[America/New_York]: {FAKE}"),
+        format!("b.com:user:{FAKE}"),
+        format!("b.com＆user:{FAKE}"),
+        format!("https://e.com/a,@{FAKE}"),
+        format!("https://e.com/a,@@{FAKE}"),
+        format!("b.com @{FAKE}"),
+        format!("a\\nb user:{FAKE}"),
+        format!("a\\\"b user:{FAKE}"),
+    ] {
+        for args in [
+            vec!["repo".into(), "clone".into(), text.clone()],
+            vec![
+                "repo".into(),
+                "edit".into(),
+                "o/r".into(),
+                "--homepage".into(),
+                text.clone(),
+            ],
+            vec![
+                "api".into(),
+                "user".into(),
+                "-H".into(),
+                format!("Accept: {text}"),
+            ],
+            vec!["gist".into(), "view".into(), text.clone()],
+            vec!["api".into(), text.clone()],
+        ] {
+            let (sb, o) = credential_route(args);
+            assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &text);
+        }
+        let (sb, o) = run_body_route("input-file", &text);
+        assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &text);
+        assert_search_clean(&text, &[FAKE]);
+    }
+    // A spaced sign: the targets refuse the userinfo they see
+    // and the record goes whole, while a header keeps running
+    // it the way it runs a spaced query.
+    for text in [
+        format!("localhost @ {FAKE}"),
+        format!("b.com@ {FAKE}"),
+        format!("(b.com)@ {FAKE}"),
+        format!("[fe80::1] @ {FAKE}"),
+    ] {
+        for args in [
+            vec!["repo".into(), "clone".into(), text.clone()],
+            vec![
+                "repo".into(),
+                "edit".into(),
+                "o/r".into(),
+                "--homepage".into(),
+                text.clone(),
+            ],
+            vec!["gist".into(), "view".into(), text.clone()],
+            vec!["api".into(), text.clone()],
+        ] {
+            let (sb, o) = credential_route(args);
+            assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &text);
+        }
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_ran(&sb, &o, &text);
+        assert_search_clean(&text, &[FAKE]);
+    }
+    // A field still reads prose until a command stands on its
+    // line, and a tight list claims without one. The continued
+    // command and the plain newline keep their distinction in
+    // the escaped spelling too.
+    for content in [
+        format!("curl b.com user\\u003a{FAKE}"),
+        format!("curl https://e.com/a,\\\nuser\\u003a{FAKE}"),
+        format!("https://e.com/a,user\\u003a{FAKE}"),
+        format!("https://e.com/a,@{FAKE}"),
+        format!("docs token\\u003d{FAKE}"),
+        format!("docs token&#61;{FAKE}"),
+        format!("curl (b.com): {FAKE}"),
+        format!("curl a\\nb user:{FAKE}"),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_refused_clean(&sb, &o, &[FAKE], &content);
+    }
+    for content in [
+        format!("b.com user\\u003a{FAKE}"),
+        format!("(b.com): {FAKE}"),
+        format!("curl https://e.com/a,\nuser:{FAKE}"),
+        "The docs at https://e.com/a%20b explain &amp; and &mdash; and &#39;quotes&#39; for readers.".to_string(),
+        "The mirror example.com:3cda9943ff3f is live and the docs explain it.".to_string(),
+        "Thanks @alice2024 and @bob123456 for the review!".to_string(),
+        "a\\nb commit:3cda9943ff3f".to_string(),
+        format!("{{\"data\":\"https://e.com/a, docs user&#58;{FAKE}\"}}"),
+        "{\"body\":\"she said \\u0022hi\\u0022 today\"}".to_string(),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_ran(&sb, &o, &content);
+    }
+    // The dash-headed spellings, the api values nobody judged,
+    // and an item beside a context a record marker hid. The
+    // call still doesn't join arguments; the clone's refusal
+    // for the line it can see is where the record is asked.
+    for args in [
+        vec!["api".into(), format!("-https://e.com/a user:{FAKE}")],
+        vec!["api".into(), format!("-https:e.com user:{FAKE}")],
+        vec!["api".into(), format!("-ihttps://e.com/a user:{FAKE}")],
+        vec![
+            "api".into(),
+            "--method".into(),
+            format!("https://e.com/a user:{FAKE}"),
+            "user".into(),
+        ],
+        vec![
+            "api".into(),
+            "user".into(),
+            "--cache".into(),
+            format!("https://e.com/a user:{FAKE}"),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "o/r".into(),
+            "--".into(),
+            format!("-localhost user:{FAKE}"),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "--".into(),
+            format!("-localhost user:{FAKE}"),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "-b.com".into(),
+            format!("user:{FAKE}"),
+        ],
+        vec![
+            "gist".into(),
+            "view".into(),
+            "-b.com".into(),
+            format!("user:{FAKE}"),
+        ],
+    ] {
+        let label = args.join(" ");
+        let (sb, o) = credential_route(args);
+        assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &label);
+    }
+    // Text a command really takes reaches gh, and its record
+    // is clean where a glued colon now claims.
+    let (sb, o) = credential_route(vec![
+        "issue".into(),
+        "create".into(),
+        "-R".into(),
+        "o/r".into(),
+        "--label".into(),
+        format!("-(b.com): {FAKE}"),
+        "--title".into(),
+        "t".into(),
+    ]);
+    assert_ran(&sb, &o, "label");
+    assert!(!audit_text(&sb).contains(FAKE), "the label record");
+    for args in [
+        vec![
+            "api".into(),
+            "user".into(),
+            "-t".into(),
+            "{{.login}}".into(),
+        ],
+        vec!["api".into(), "user".into(), "-it{{.login}}".into()],
+        vec!["api".into(), "user".into(), "-q".into(), ".login".into()],
+        vec![
+            "api".into(),
+            "user".into(),
+            "--template".into(),
+            format!("b.com user:{FAKE}"),
+        ],
+        vec!["api".into(), "user".into(), "--cache".into(), "1h".into()],
+        vec!["api".into(), "-X".into(), "GET".into(), "user".into()],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "o/r".into(),
+            "--".into(),
+            "-o".into(),
+            "upstream".into(),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "o/r".into(),
+            "--".into(),
+            "-bdependabot/npm_and_yarn/lodash-4.17.21".into(),
+        ],
+        vec![
+            "repo".into(),
+            "clone".into(),
+            "o/r".into(),
+            "--".into(),
+            "-j4".into(),
+        ],
+        vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            "Accept: Thanks @alice2024 and @bob123456 for the review!".into(),
+        ],
+        vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            "Accept: @alice2024,@bob123456,@carol".into(),
+        ],
+        vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: docs user@{FAKE}"),
+        ],
+        vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: b.com a b c d e user:{FAKE}"),
+        ],
+    ] {
+        let label = args.join(" ");
+        let (sb, o) = credential_route(args);
+        assert_ran(&sb, &o, &label);
+    }
+}
+
+/// A pin beside an instant or an item, on the routes a call
+/// actually takes.
+///
+/// The unit test carries the readers; what only a call can say
+/// is that the clone, homepage, header, input, gist and api
+/// seats agree, that a search record keeps the pin without
+/// keeping the item in front of it, and that the api command
+/// field doesn't keep what its argv cleaned. A bracketed zone
+/// standing where a clone target belongs still names another
+/// host, which isn't the credential guard's answer, so the
+/// ordinary zone spellings run in the seats that read text and
+/// the clock chain carries the clone.
+#[test]
+fn a_pin_beside_an_instant_or_an_item_answers_on_routes() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    let sha = "3cda9943ff3f";
+    let pin = format!("actions/checkout@{sha}");
+    let zone = "2024-01-01T10:30:00[America/New_York]";
+    let regex = r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}";
+    let core = |text: &str| {
+        for args in [
+            vec!["repo".into(), "clone".into(), text.to_string()],
+            vec![
+                "repo".into(),
+                "edit".into(),
+                "o/r".into(),
+                "--homepage".into(),
+                text.to_string(),
+            ],
+            vec![
+                "api".into(),
+                "user".into(),
+                "-H".into(),
+                format!("Accept: {text}"),
+            ],
+            vec!["gist".into(), "view".into(), text.to_string()],
+            vec!["api".into(), text.to_string()],
+        ] {
+            let (sb, o) = credential_route(args);
+            assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], text);
+            if text.contains(&pin) && !text.starts_with("Accept") {
+                // The header record is redacted whole; every
+                // other seat keeps the pin it was given.
+                let audit = audit_text(&sb);
+                assert!(
+                    audit.contains(&pin) || audit.contains("<redacted>"),
+                    "{text:?} lost the pin: {audit}"
+                );
+            }
+        }
+        for route in ["input-file", "input-stdin"] {
+            let (sb, o) = run_body_route(route, text);
+            assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], text);
+        }
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), text.to_string()]);
+        assert_ran(&sb, &o, text);
+        assert!(!audit_text(&sb).contains(FAKE), "{text:?} searched audit");
+        if text.contains(&pin) {
+            assert!(
+                audit_text(&sb).contains(&pin),
+                "{text:?} search lost the pin"
+            );
+        }
+    };
+    for text in [
+        format!("user:{FAKE},{pin}"),
+        format!("user:{FAKE} {pin}"),
+        format!("user:{FAKE};{pin}"),
+        format!("user\\u003a{FAKE},{pin}"),
+        format!("{zone},{pin},user\\u003a{FAKE}"),
+        format!("user:{FAKE},o/r@{sha}"),
+        format!("user:{FAKE},ubuntu@{sha}"),
+        format!("user:{FAKE},{regex}"),
+        format!("2024-01-01T10:30:00,123456[UTC]: {FAKE}"),
+        format!("2024-01-01T10:30:00,123456Z: {FAKE}"),
+        format!("10:30:00,123456: {FAKE}"),
+        format!("@{FAKE},b.com"),
+        format!("@{FAKE},{pin}"),
+        format!("@{FAKE},{zone}"),
+        format!("@{FAKE},https://e.com/a"),
+        format!("curl https://e.com/a user:\\\n{FAKE}"),
+        format!("curl https://e.com/a: \\\n{FAKE}"),
+        format!("curl {zone}: \\\n{FAKE}"),
+        format!("curl https://e.com/a user\\u003a\\\n{FAKE}"),
+        format!("{zone}: {FAKE}"),
+        format!("{zone} user:{FAKE}"),
+    ] {
+        core(&text);
+    }
+    // The item in its own argument, where the call doesn't
+    // join arguments and the whole-line record still has to
+    // clean it, and the api command field beside its argv.
+    let (sb, o) = credential_route(vec![
+        "repo".into(),
+        "clone".into(),
+        format!("user:{FAKE}"),
+        pin.clone(),
+    ]);
+    assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], "clone item then pin");
+    assert!(audit_text(&sb).contains(&pin), "the clone lost the pin");
+    let endpoint = format!("{zone},{pin},user\\u003a{FAKE}");
+    let (sb, o) = credential_route(vec!["api".into(), endpoint.clone()]);
+    assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &endpoint);
+    assert!(
+        audit_text(&sb).contains(&format!("api GET {zone},{pin},")),
+        "the api command field: {}",
+        audit_text(&sb)
+    );
+    // Ordinary pins behind zones and clock chains, mentions
+    // and ordinary folds. The field seats read prose, so a
+    // spaced item beside a pin still runs there while the
+    // tight list and the command refuse.
+    for text in [
+        format!("{zone} {pin}"),
+        format!("{zone},{pin}"),
+        format!("10:30:45,11:00:00,{pin}"),
+        format!("10:30:45.123456Z,{pin}"),
+        format!("2024-01-01T10:30:00,123456Z,{pin}"),
+        format!("curl {zone} \\\n{pin}"),
+        "@alice2024,@bob123456".to_string(),
+        "Thanks @alice2024 and @bob123456 for the review!".to_string(),
+    ] {
+        for args in [
+            vec![
+                "repo".into(),
+                "edit".into(),
+                "o/r".into(),
+                "--homepage".into(),
+                text.clone(),
+            ],
+            vec![
+                "api".into(),
+                "user".into(),
+                "-H".into(),
+                format!("Accept: {text}"),
+            ],
+            vec!["search".into(), "issues".into(), text.clone()],
+        ] {
+            let (sb, o) = credential_route(args);
+            // A mention standing where a homepage belongs is
+            // userinfo to that seat, so only the text seats
+            // carry the mention spellings.
+            if text.contains("@alice") && audit_text(&sb).contains("--homepage") {
+                continue;
+            }
+            assert_ran(&sb, &o, &text);
+            if text.contains(&pin) && !audit_text(&sb).contains("<redacted>") {
+                assert!(audit_text(&sb).contains(&pin), "{text:?} lost the pin");
+            }
+        }
+        for route in ["input-file", "input-stdin", "field-file", "field-inline"] {
+            let (sb, o) = run_body_route(route, &text);
+            assert_ran(&sb, &o, &text);
+        }
+    }
+    let (sb, o) = credential_route(vec![
+        "repo".into(),
+        "clone".into(),
+        format!("10:30:45,11:00:00,{pin}"),
+    ]);
+    assert_ran(&sb, &o, "clock chain clone");
+    for content in [
+        format!("curl https://e.com/a user:\\\n{FAKE}"),
+        format!("@{FAKE},b.com"),
+        format!("https://e.com/a,@{FAKE}"),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_refused_clean(&sb, &o, &[FAKE], &content);
+    }
+    for content in [
+        format!("curl https://e.com/a,\nuser:{FAKE}"),
+        format!("see https://e.com/a,\\\nuser:{FAKE}"),
+        format!("docs,@{FAKE}"),
+        "curl https://e.com/a \\\n--output out.json".to_string(),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_ran(&sb, &o, &content);
+    }
+}

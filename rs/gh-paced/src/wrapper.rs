@@ -867,6 +867,20 @@ impl Wrapper<'_> {
                 )
             })
         };
+        // The reading for a place that names no target on a call
+        // that does — a flag value, a clone's branch or
+        // directory: a password, a named parameter or a spaced
+        // item counts, a bare user name doesn't.
+        let embedded = |what: &str, value: &str| -> Option<String> {
+            identity::embedded_credential(value).map(|held| {
+                format!(
+                    "{what} carries {held}, and gh-paced only runs a call with the stored \
+                     login it proved for {account} on {}; drop the credential and let the \
+                     configured login answer",
+                    self.github_host
+                )
+            })
+        };
         let url = |what: &str, value: &str| -> Option<String> {
             held(what, value)
                 .or_else(|| scheme(what, value))
@@ -1014,6 +1028,18 @@ impl Wrapper<'_> {
                      the hostname as its value and the target can't be proved; spell the call \
                      with gh's documented api flags"
                 ));
+            }
+            // A value this parser consumed answers too, where
+            // its meaning isn't text and no reader below judges
+            // it. The exact api parser dropped a method, a cache
+            // duration and a bundled token's attached template
+            // on the floor, so `-https://e.com/a user:FAKE-…`
+            // ran in the api seat alone while a clone, a gist
+            // and a header refused the same text.
+            for (what, value) in &a.judged {
+                if let Some(why) = embedded(what, value) {
+                    return Some(why);
+                }
             }
             for header in &a.headers {
                 if let Some(name) = identity::credential_header(header) {
@@ -1348,7 +1374,7 @@ impl Wrapper<'_> {
             let why = if identity::url_bearing(&value) {
                 repository(&what, &value)
             } else {
-                shaped_held(&what, &value)
+                embedded(&what, &value)
             };
             if why.is_some() {
                 return why;
@@ -1467,6 +1493,29 @@ impl Wrapper<'_> {
                 _ => vec![(0, Pos::Url)],
             }
         };
+        // A value the parser consumed answers too, where this
+        // command has a target to judge at all. The broad arity
+        // table lets a shorthand take its token on a command
+        // that doesn't give it that meaning, which the priced
+        // scan and the record need, and nothing then judged
+        // what it took: `-b.com user:FAKE-…` and `-localhost
+        // user:FAKE-…` ran in a clone and a gist while every
+        // other seat refused the same text, and a real upstream
+        // name or filename carrying a spaced item ran beside
+        // them. Text keeps its exemption by meaning, a long
+        // name wherever it stands and a shorthand only where
+        // this command gives it the text, so an edit's body, a
+        // view's template and a label name don't become targets
+        // for standing on a command that has one. A command
+        // with no judged place keeps the shaped reading its
+        // positionals get, flags included.
+        if !judged.is_empty() {
+            for (flag, value) in &parsed.values {
+                if let Some(why) = embedded(&format!("the value of `{flag}`"), value) {
+                    return Some(why);
+                }
+            }
+        }
         let check = |arg: &str, kind: Pos| -> Option<String> {
             match kind {
                 Pos::Url => url("a positional URL", arg),
@@ -1567,9 +1616,17 @@ impl Wrapper<'_> {
         };
         for (at, arg) in parsed.positionals.iter().enumerate() {
             if judged.iter().any(|(seen, _)| *seen == at)
-                || exempt.contains(&at)
                 || (c.command == "issue artifact create" && at >= 1)
             {
+                continue;
+            }
+            if exempt.contains(&at) {
+                // A path or a name isn't a host, and it still
+                // answers for a credential standing in it, the
+                // way the branch beside a clone does.
+                if let Some(why) = embedded("a positional path or name", arg) {
+                    return Some(why);
+                }
                 continue;
             }
             if let Some(why) = both(arg) {

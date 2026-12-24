@@ -484,7 +484,7 @@ fn effective(all: Vec<BodySource>) -> Vec<BodySource> {
 /// flag's last occurrence is the one gh reads, and an overridden
 /// issue body file stays overridden.
 pub fn body_sources(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Vec<BodySource> {
-    let all = scan(c, rest, stdin_is_tty).sources;
+    let all = scan(c, rest, stdin_is_tty, false).sources;
     if crate::classify::is_unknown_command(c) {
         all
     } else {
@@ -506,7 +506,7 @@ pub fn body_sources(c: &Classification, rest: &[String], stdin_is_tty: bool) -> 
 /// Every file gh may read while running this command, including overridden occurrences (gh
 /// reads some of those too). These are the files the wrapper snapshots.
 pub fn file_sources(c: &Classification, rest: &[String]) -> Vec<BodySource> {
-    scan(c, rest, true)
+    scan(c, rest, true, false)
         .sources
         .into_iter()
         .filter(|s| matches!(s.kind, SourceKind::File(_)))
@@ -536,7 +536,7 @@ pub fn redact(c: &Classification, rest: &[String]) -> Vec<String> {
         return redact_unknown(rest);
     }
     let mut out: Vec<String> = rest.to_vec();
-    for (idx, replacement) in scan(c, rest, true).redactions {
+    for (idx, replacement) in scan(c, rest, true, true).redactions {
         if let Some(slot) = out.get_mut(idx) {
             *slot = replacement;
         }
@@ -551,6 +551,47 @@ pub fn redact(c: &Classification, rest: &[String]) -> Vec<String> {
         if let Some(start) = parsed.gitflags_start {
             for (n, shown) in redact_gitflags(&rest[start..]).into_iter().enumerate() {
                 out[start + n] = shown;
+            }
+        }
+    }
+    // A marker can hide the context that claims an item in a
+    // neighbouring argument. The broad body scan reads
+    // `-b.com` on a clone as a body and records `-b<4 bytes>`,
+    // so the whole-line scrubber behind this pass no longer
+    // sees the host, and `repo clone -b.com user:FAKE-…` kept
+    // the separate bare item in the very refusal that had just
+    // refused the line. The call doesn't join arguments — a
+    // context in one and an item in the next keep their price
+    // there — but the record asks the original words around a
+    // redacted dash-headed argument, in a bounded window, and
+    // drops what an item claims in the arguments beside it.
+    for i in 0..rest.len() {
+        if out[i] == rest[i] || !rest[i].starts_with('-') || rest[i].len() > 256 {
+            continue;
+        }
+        let window: Vec<usize> = (i.saturating_sub(6)..(i + 7).min(rest.len()))
+            .filter(|j| rest[*j].len() <= 1024)
+            .collect();
+        let mut joined = String::new();
+        let mut spans = Vec::new();
+        for j in &window {
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            spans.push((joined.len(), joined.len() + rest[*j].len()));
+            joined.push_str(&rest[*j]);
+        }
+        if joined.len() > 8192 {
+            continue;
+        }
+        for (from, to) in crate::identity::bare_item_ranges(&joined) {
+            for (j, (start, end)) in window.iter().zip(&spans) {
+                if *j == i || out[*j] != rest[*j] || to <= *start || from >= *end {
+                    continue;
+                }
+                out[*j] = rest[*j][..from.saturating_sub(*start).min(rest[*j].len())]
+                    .trim_end()
+                    .to_string();
             }
         }
     }
@@ -800,7 +841,11 @@ fn scan_short_takes_value(c: &Classification, is_api: bool, ch: char) -> bool {
     }
 }
 
-fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
+/// `redactions` says whether the caller will show the line. The
+/// source and prompt readers discard the redactions, and building
+/// them anyway normalised a long api endpoint — two credential
+/// scrubs and all — for a list nobody read.
+fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool, redactions: bool) -> Scan {
     let table = table_for(c);
     let is_api = std::ptr::eq(table, &API);
     let generic = std::ptr::eq(table, &GENERIC);
@@ -825,7 +870,9 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
             if is_api {
                 // The first positional is the endpoint; gh api takes no other.
                 if positionals == 0 {
-                    red.push((idx, normalize_endpoint(t)));
+                    if redactions {
+                        red.push((idx, normalize_endpoint(t)));
+                    }
                 } else {
                     red.push((idx, "<arg>".to_string()));
                 }
@@ -1160,6 +1207,18 @@ pub(crate) struct TargetArgs {
     pub(crate) hostname_spans: Vec<(usize, usize, String)>,
     /// Where a clone's git flags begin in the parsed slice.
     pub(crate) gitflags_start: Option<usize>,
+    /// The other values this parser consumed, flag beside value,
+    /// where the flag's meaning isn't text. A shorthand standing
+    /// on a command that doesn't give it that meaning still
+    /// takes its token here, for the priced scan's reasons, and
+    /// nothing judged what it took: `-b.com user:FAKE-…` ran in
+    /// a clone and a gist, because the broad arity table reads
+    /// `-b` as a body somewhere and the target parser let it
+    /// swallow the dash-headed target whole. An attached
+    /// shorthand therefore stands here twice, as its value and
+    /// as the token itself, since `-localhost` is a host with
+    /// furniture on it exactly as readily as an `-l` value.
+    pub(crate) values: Vec<(String, String)>,
 }
 
 /// Whether gh hands what stands after `--` on this command to
@@ -1469,6 +1528,14 @@ fn read_gitflags(gitflags: &[String]) -> GitFlags {
                 i += 1;
             }
             if let Some((flag, Some(value))) = short_value {
+                // Both readings of an attached shorthand, the way
+                // the target parser already takes one: a boolean
+                // letter in front of the value letter makes
+                // `-localhost user:FAKE-…` an upstream named
+                // `calhost user:FAKE-…` in git's reading and a
+                // dash-headed host in the caller's, and judging
+                // only the value is how a clone's `--` ran it.
+                values.push((flag.clone(), t.to_string()));
                 values.push((flag, value));
             }
             continue;
@@ -2481,6 +2548,69 @@ pub(crate) fn is_slice_flag(flag: &str) -> bool {
     )
 }
 
+/// Whether a long flag's name means text wherever it stands:
+/// a body, a title or a description, a search query, a label,
+/// project, milestone or topic name, and a Go template or a
+/// jq query. The name is unambiguous in the way a target
+/// flag's name is, so its value stays text on a command gh
+/// doesn't give it to today exactly as `--url` is judged
+/// there; everything else this parser consumes is a name, a
+/// path, a ref or a number, where a spaced item has no
+/// ordinary reading.
+fn text_long(name: &str) -> bool {
+    matches!(
+        name,
+        "body"
+            | "title"
+            | "notes"
+            | "description"
+            | "desc"
+            | "comment"
+            | "subject"
+            | "text"
+            | "template"
+            | "jq"
+            | "search"
+            | "query"
+            | "label"
+            | "add-label"
+            | "remove-label"
+            | "project"
+            | "add-project"
+            | "remove-project"
+            | "milestone"
+            | "topic"
+            | "add-topic"
+            | "remove-topic"
+            | "display-name"
+            | "squash-merge-commit-message"
+    )
+}
+
+/// [`text_long`] for a shorthand, which stays scoped because a
+/// letter means several things: `-b` is a body on an edit, a
+/// branch on a checkout and nothing at all on a clone. The
+/// command's own table says which letters carry its text, the
+/// priced inventory adds a view's template and its jq query.
+/// The generic table says nothing here, since it gives every other write a body
+/// on purpose and a clone isn't one.
+fn text_short(c: &Classification, ch: char) -> bool {
+    let table = table_for(c);
+    if !std::ptr::eq(table, &GENERIC) {
+        if let Some((_, long)) = table.short.iter().find(|(letter, _)| *letter == ch) {
+            if table
+                .long
+                .iter()
+                .any(|(name, kind)| name == long && *kind == Kind::Text)
+            {
+                return true;
+            }
+        }
+    }
+    (matches!(ch, 'q' | 't') && priced_short_values(c).is_some_and(|letters| letters.contains(ch)))
+        || (ch == 'm' && matches!(c.command.as_str(), "issue edit" | "pr edit"))
+}
+
 /// A modelled command's arguments read the way pflag reads the flags
 /// named above, for the identity check.
 ///
@@ -2516,6 +2646,7 @@ pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
         unknown_flag: None,
         hostname_spans: Vec::new(),
         gitflags_start: None,
+        values: Vec::new(),
     };
     let mut i = 0;
     while i < rest.len() {
@@ -2572,6 +2703,8 @@ pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
                         out.repos.push((flag, value));
                     } else if let Some(flag) = NAMED_TARGET_FLAGS.iter().find(|n| **n == name) {
                         out.named.push((flag, value));
+                    } else if !text_long(name) {
+                        out.values.push((format!("--{name}"), value));
                     }
                 }
             }
@@ -2638,8 +2771,15 @@ pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
                         }
                     } else if let (Some(flag), Some(value)) = (named_flag, value.clone()) {
                         out.named.push((flag, value));
-                    } else if let (Some(flag), Some(value)) = (repo_flag, value) {
+                    } else if let (Some(flag), Some(value)) = (repo_flag, value.clone()) {
                         out.repos.push((flag, value));
+                    } else if let Some(value) = value.filter(|_| !text_short(c, *ch)) {
+                        // Both readings of an attached shorthand,
+                        // as `values` explains.
+                        if !attached.is_empty() {
+                            out.values.push((format!("-{ch}"), t.to_string()));
+                        }
+                        out.values.push((format!("-{ch}"), value));
                     }
                     break;
                 }
@@ -2676,7 +2816,7 @@ pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
 /// counts when it is on or has a value gh cannot parse; a flag that exempts a form from the
 /// prompt rule counts only when it is definitely on.
 pub fn uninspectable(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Option<String> {
-    let s = scan(c, rest, stdin_is_tty);
+    let s = scan(c, rest, stdin_is_tty, false);
     // None: absent. Some(v): the last occurrence of any of these spellings.
     let value_of = |spellings: &[&str]| -> Option<Option<bool>> {
         s.flags

@@ -2968,6 +2968,19 @@ pub struct ApiArgs {
     pub previews: Vec<String>,
     /// First flag the parser did not recognise.
     pub unknown: Option<String>,
+    /// Consumed values no other reader judges, beside what a
+    /// refusal may call each one: a method, a cache duration
+    /// and a boolean's inline value, which name no text, and a
+    /// bundled shorthand token whole where a boolean letter
+    /// stands in front of an attached value. That token is the
+    /// dash-headed target `-https://e.com/a user:FAKE-…` exactly
+    /// as readily as it is help beside a template, and dropping
+    /// it into the template is how the api seat alone ran what
+    /// every other seat refused. A template or a jq query
+    /// spelled as itself stays text, attached first letter
+    /// included, and fields, headers, hostnames, previews and
+    /// inputs keep the readers that already judge them.
+    pub(crate) judged: Vec<(String, String)>,
 }
 
 impl ApiArgs {
@@ -3100,6 +3113,10 @@ pub fn parse_api(rest: &[String]) -> ApiArgs {
                     a.hostname_spans
                         .push((at, i.min(rest.len()), value.clone()));
                 }
+                if matches!(name, "method" | "cache") {
+                    a.judged
+                        .push((format!("the value of `--{name}`"), value.clone()));
+                }
                 api_store(&mut a, name, value);
             } else if API_BOOL_LONG.contains(&name) {
                 // pflag: `--flag` is true and `--flag=VALUE` is VALUE. A value gh cannot
@@ -3109,6 +3126,10 @@ pub fn parse_api(rest: &[String]) -> ApiArgs {
                 let on = inline
                     .as_deref()
                     .is_none_or(|v| crate::guard::parse_go_bool(v) != Some(false));
+                if let Some(value) = &inline {
+                    a.judged
+                        .push((format!("the value of `--{name}`"), value.clone()));
+                }
                 match name {
                     "paginate" => a.paginate |= on,
                     "slurp" => a.slurp |= on,
@@ -3134,6 +3155,14 @@ pub fn parse_api(rest: &[String]) -> ApiArgs {
                     } else {
                         attached.strip_prefix('=').unwrap_or(&attached).to_string()
                     };
+                    if c == 'X' {
+                        a.judged
+                            .push(("the value of `-X`".to_string(), value.clone()));
+                    }
+                    if j > 0 && !attached.is_empty() {
+                        a.judged
+                            .push(("a bundled api flag".to_string(), t.to_string()));
+                    }
                     api_store(&mut a, &c.to_string(), value);
                     break;
                 } else if API_BOOL_SHORT.contains(&c) {
@@ -3146,6 +3175,10 @@ pub fn parse_api(rest: &[String]) -> ApiArgs {
                         .is_none_or(|v| crate::guard::parse_go_bool(v) != Some(false));
                     if c == 'i' {
                         a.include = on;
+                    }
+                    if let Some(value) = &inline {
+                        a.judged
+                            .push((format!("the value of `-{c}`"), value.clone()));
                     }
                     if inline.is_some() {
                         break;
