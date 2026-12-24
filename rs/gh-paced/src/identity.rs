@@ -39379,5 +39379,4 @@ mod tests {
             authority_work()
         );
     }
-
 }
