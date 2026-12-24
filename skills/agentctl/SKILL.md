@@ -101,10 +101,17 @@ Use the installed command as the authority:
   an older queue left behind are judged as one prompt at the claim and in recovery, a resend,
   proof, expiry and delivery. A pending copy beside a processed record settles without typing,
   one beside a claim or a decisive filing holds just that item while other ordinary work may
-  pass, and a safe ordinary archive alone doesn't bar a fresh copy; there's no multiple-phase
-  resend limit in either edition, and proven non-arrival heals a held pending copy into the
-  one prompt it requeues. Copies that disagree on the prompt itself — a `send_kind` both carry
+  pass, and a safe ordinary archive alone doesn't bar a fresh copy. The drain names the first
+  duplicate hold among the prompts it selected even where a refusing pane or a limit stopped
+  it first, a copy arriving during readiness can't bypass the attempt bound, and expiry won't
+  call a clear copy carrying any typing evidence untyped; there's no multiple-phase
+  resend or receipt limit in either edition, though the queue crate's single-phase
+  `message_artifact` lookup still errors there and agent-teams still asks it, and proven
+  non-arrival heals a held pending copy into the
+  one prompt it requeues. Copies in a judged set that disagree on the prompt itself — a
+  `send_kind` both carry
   or an `id` naming another prompt included — refuse by name with nothing written or moved,
+  while a lone misnamed pending item types under its document's own id,
   and recovery judges them before rewriting a claim, so don't hand-delete one to make a drain
   pass. Read the hold or the error instead: it names the paths and says whether to wait,
   resend under the same id, cancel in Rust, or inspect the copies. A failed
@@ -121,7 +128,8 @@ Use the installed command as the authority:
   names. A cancel reason truncates at 2,400 bytes. A standing
   switch or replace journal fences restart, bare revive, restore, `revive --all`, the recovery
   ladder's restart and automatic candidate abandonment, all by name and before anything
-  changes; only the journal's owner may finish a pending revive under it, an explicit
+  changes; only the journal's owner may finish a pending revive under it, the revive its
+  own handoff started and a crash interrupted included, an explicit
   `--abandon-candidate` still ends an unproven attempt before the relaunch refuses, and
   promote refuses pinned bytes while naming the owed handoff. Inspect the pane and rerun that switch with `--orientation-inspected` or that replace with
   `--brief-inspected`, which covers the pair and closes settled filings only, since a pending,

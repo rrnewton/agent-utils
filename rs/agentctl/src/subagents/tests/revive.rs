@@ -4106,7 +4106,11 @@ fn an_archived_interactive_lane_with_its_own_journal_finishes_through_it() {
 
     // A stranger reserving the name still wins, and this route's
     // fence is an error rather than a blocked row, dry run
-    // included. Neither run touches the archive.
+    // included. The shared named refusal replacing the strict
+    // fence's generic words has to name the rerun instead, since
+    // some of its routes meet it after an explicit abandonment and
+    // couldn't promise nothing changed there. The byte check
+    // below is what proves neither run touches this archive.
     let stranger = stranger_planned_replace(&fixture, "worker", "New work");
     for dry_run in [true, false] {
         let error = manager
@@ -4114,7 +4118,11 @@ fn an_archived_interactive_lane_with_its_own_journal_finishes_through_it() {
             .unwrap_err()
             .to_string();
         assert!(error.contains("interrupted replace"), "{error}");
-        assert!(error.contains("nothing was changed"), "{error}");
+        assert!(
+            error.contains("rerun `agentctl replace worker` with the same brief"),
+            "{error}"
+        );
+        assert!(error.contains("instead of a bare revive"), "{error}");
         assert_eq!(fs::read(archived.join("agent.json")).unwrap(), stopped);
         assert!(manager.record_absent("worker").unwrap());
     }

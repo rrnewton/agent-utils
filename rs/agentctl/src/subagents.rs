@@ -12682,8 +12682,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// files, and treating the older file as a stranger would
     /// refuse the very rerun every fence names, leaving a hand
     /// deletion as the only way back. The copy still has to agree
-    /// with the owned document on everything but the phase and
-    /// `brief_owed`, so a second operation for the lane refuses.
+    /// with the owned document on everything but the phase,
+    /// `brief_owed` and the departure account, so a second
+    /// operation for the lane refuses.
     /// Only a rename rerun owns a rename journal; every other route
     /// passes `None`.
     ///

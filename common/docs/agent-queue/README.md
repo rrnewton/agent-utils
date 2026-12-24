@@ -36,9 +36,14 @@ with its own reason, and the reach verdict keeps the answer that bars the
 most. Copies that disagree on the prompt itself — its identifier, text,
 original text, delivery order, raw-slash provenance, or a `send_kind` both
 carry — refuse by name with nothing written or moved, as an unreadable
-duplicate and a copy naming a different id than its file do. A kind only
+duplicate and a copy naming a different id than its file do, whenever a
+caller asks those copies readers for a named identifier. A kind only
 one copy carries wins over an absent or `null` one, `typed_as` isn't
-identity, and a missing `id` leaves the file name in charge.
+identity, and a missing `id` leaves the file name in charge. A drain
+claim isn't that reading, though: `judge_pending_claim` asks about other
+copies by presence first and answers `Alone` for a lone item, so a lone
+misnamed pending item keeps the drainer's established path and types
+under its document's own id in agentctl's editions.
 
 `judge_pending_claim` is the piece a drainer calls before typing, with the
 delivery lock held. A processed record with no claim in flight settles the
@@ -71,10 +76,14 @@ copy proving the hold is what the move takes away, and only a tombstone the
 state check calls spent goes with it. A lone torn filing stays forensic
 material, a lone delivery moves without a reread, and withdrawal judges and
 removes every pending copy. The single-phase lookup hasn't changed its
-contract, though: `message_state` and `settled_message_state` still error
-on an identifier in several ordinary phases, so a caller that has to answer
+contract, though, and no wider claim covers it: `message_artifact`, and
+`message_state`, `settled_message_state` and `settled_message` over it,
+still error with no paths
+on an identifier in several ordinary phases, or on a document whose id
+isn't its file name. A caller that has to answer
 duplicates — agentctl's resend and receipt do — reads the copies itself
-rather than asking there. The crate is at 0.2.0 for this stack, and that
+rather than asking there, while agent-teams still asks the lookup and
+still meets that limit. The crate is at 0.2.0 for this stack, and that
 unlanded minor carries the claim judgement too rather than earning another
 bump: `QueueItem` grew public delivery-order fields, cancel, recovery and
 withdrawal changed behaviour, and this machinery is new public API. It's an
@@ -136,7 +145,13 @@ on a character boundary on the tombstone, the release stamp and the set-aside
 detail alike; the longest reason a caller can validly build is 2,238 bytes,
 so the bound cuts only an operator's unbounded note. The attempt bound and
 the arrival recheck aren't the crate's, since they need a pane, so the
-consuming program's guide states which filings may requeue.
+consuming program's guide states which filings may requeue. That bound
+does have to follow the claim, though: a drainer that reloads and merges
+copies after a readiness wait re-derives the count from the merged
+document and judges it again, as agentctl's editions do, or a copy
+arriving during the wait could type work whose attempts are spent. The
+closing duplicate-hold rescan is the drainer's too, over the paths it
+selected, since only it knows what that drain was asked to take.
 
 The queue item, cancellation tombstone and quarantine sidecar formats are
 defined once by the types in `src/schema.rs`; the JSON Schemas generated

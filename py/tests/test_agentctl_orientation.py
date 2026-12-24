@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -2762,6 +2763,221 @@ def test_expiry_never_relabels_a_duplicate_and_canonicalizes_two_lanes(
     assert len(_copies(plain, "teach-1")) == 2
     with pytest.raises(AgentDeliveryError, match="only the Rust edition"):
         delivery._judge_pending_copies(str(plain), "teach-1")
+
+
+def test_expiry_keeps_a_clear_copy_carrying_any_typing_evidence(tmp_path: Path) -> None:
+    # The clear-copy path sent an aged duplicate through a four-field
+    # test that missed most of the stamps Rust reads, so a pending copy
+    # beside a safe archive ended "never typed" on the strength of the
+    # archive alone. That cancelled detail is what tells a sender a
+    # fresh send is safe, so every stamp has to bar it on its own.
+    evidence: tuple[tuple[str, object], ...] = (
+        ("possibly_submitted", True), ("typing_began", True),
+        ("paste_started_at", 2.0), ("paste_written_at", 2.0),
+        ("key_sent_at", 2.0), ("prompt_written_at", 2.0),
+        ("stranded_at", 2.0), ("second_enter_at", 2.0),
+        ("typed_as", "the teaching"), ("paste_label", "[Pasted text]"),
+    )
+    cases: tuple[tuple[str, dict[str, object]], ...] = (
+        *((key, {key: value}) for key, value in evidence),
+        ("flag-and-paste", {"possibly_submitted": True, "paste_written_at": 2.0}),
+        ("own-deadline", {"possibly_submitted": True, "not_after": 1000}),
+        ("lone-flag", {"possibly_submitted": True}),
+        ("clean", {}))
+    for label, fields in cases:
+        queue = tmp_path / label
+        _queue_doc(queue, "inbox", "teach-1", "the teaching", queued_at=0.0, **fields)
+        if label != "lone-flag":
+            _queue_doc(queue, _ACKED, "teach-1", "the teaching", queued_at=0.0,
+                       delivery_error="blocked: nothing was typed",
+                       reached_target="proven_not", reached_pane="no")
+        expired = delivery.expire_pending(str(queue), 60.0, 100000.0)
+        if label == "clean":
+            assert expired == ["teach-1"], label
+            assert not (queue / "inbox/teach-1.json").exists()
+        else:
+            assert expired == [], label
+            assert (queue / "inbox/teach-1.json").exists(), label
+            assert not (queue / "cancelled/teach-1.json").exists(), label
+
+
+def test_the_attempt_bound_is_judged_again_on_the_reloaded_item(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The lock drops during readiness, so a copy can merge a spent
+    # attempt count in while the pane frees. Rust typed that prompt;
+    # this edition left it pending and still read delivered. Both now
+    # answer as the same document standing at its own turn would.
+    def racing(label: str, edit: Callable[[Path], None], *, barrier: bool = False,
+               **options: object) -> tuple[FakeManagedClient, Path, delivery.QueueResult]:
+        manager, fake, queue = _worker(tmp_path, monkeypatch, label)
+        extra: dict[str, object] = {"delivery_order": _BARRIER} if barrier else {}
+        _queue_doc(queue, "inbox", "teach-1", "the teaching",
+                   queued_at=time.time() - 120, **extra)
+        _queue_doc(queue, "inbox", "later-1", "later work")
+        landed: list[bool] = []
+
+        def landing_read(*_args: object, **_kwargs: object) -> str:
+            if not landed:
+                landed.append(True)
+                edit(queue)
+            return _WORKING
+
+        fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+        monkeypatch.setattr(fake, "read", landing_read)
+        return fake, queue, manager.drain("worker", ready_timeout=30.0, **options)
+
+    def spent(queue: Path, attempts: object = 99, *, archive: bool = False) -> None:
+        _edit(queue / "inbox/teach-1.json", delivery_attempts=attempts,
+              tui_delivery_attempts=attempts)
+        if archive:
+            _queue_doc(queue, _ACKED, "teach-1", "the teaching",
+                       delivery_error="blocked: nothing was typed",
+                       reached_target="proven_not", reached_pane="no")
+
+    # At the queue's own bound the prompt files possibly submitted,
+    # safe archive and all, and the work behind it goes on.
+    fake, queue, result = racing("race-attempts", lambda q: spent(q, archive=True))
+    assert fake.submitted == ["later work"], result
+    assert result.quarantined == ("teach-1",) and result.delivered == ("later-1",), result
+    assert result.outcome == "possibly_submitted" and result.blocked is None, result
+    assert _copies(queue, "teach-1") == [queue / "failed/teach-1.json"]
+    filed = json.loads((queue / "failed/teach-1.json").read_text())
+    assert filed["delivery_error"] == (
+        "out_of_attempts: message teach-1 reached the maximum delivery-attempt "
+        "count (99 >= 3); it will not be retried"), filed
+    assert filed["possibly_submitted"] is True and filed["delivery_attempts"] == 99
+
+    # A caller's smaller budget keeps it pending and stops the drain,
+    # with the blocked reason saying so rather than reading delivered.
+    fake, queue, result = racing("race-budget", lambda q: spent(q, 2), max_attempts=2)
+    assert fake.submitted == [], result
+    assert result.pending == ("later-1", "teach-1"), result
+    assert result.outcome == "pending", result
+    assert result.blocked == (
+        "message teach-1 reached the maximum delivery-attempt count (2 >= 2); "
+        "retained pending"), result
+    standing = json.loads((queue / "inbox/teach-1.json").read_text())
+    assert standing["delivery_state"] == "pending"
+    assert standing["delivery_error"] == result.blocked
+
+    # Behind a barrier the work doesn't go on: the filing ranks beside
+    # the pending barriers, exactly as one filed at its turn does.
+    fake, queue, result = racing("race-barrier", spent, barrier=True)
+    assert fake.submitted == [], result
+    assert _copies(queue, "teach-1") == [queue / "failed/teach-1.json"]
+    assert result.pending == ("later-1",) and result.outcome == "pending", result
+    assert "held by delivery order: later-1 waits for barrier prompt teach-1" in str(
+        result.blocked), result
+
+    # A count that isn't a count quarantines the raw bytes, as at the
+    # turn; re-deriving it can't leave the prompt pending in silence.
+    fake, queue, result = racing("race-invalid", lambda q: spent(q, "many"))
+    assert fake.submitted == ["later work"], result
+    assert result.quarantined == ("teach-1",), result
+    assert _copies(queue, "teach-1") == [queue / "failed/teach-1.json"]
+    sidecar = json.loads((queue / "failed/teach-1.json.error").read_text())
+    assert sidecar["outcome"] == "invalid_message", sidecar
+    assert "invalid nonnegative integer delivery_attempts" in sidecar["error"]
+
+
+def test_a_drain_names_a_duplicate_hold_it_never_reached(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Rust rescans the selected paths when a limit, a deadline or a
+    # refusing pane stops it early. This edition named only a hold the
+    # loop visited, so an ordinary blocked pane hid the filing behind
+    # the first prompt from the watcher reading the blocked reason.
+    def hold(queue: Path, identifier: str, queued_at: float) -> None:
+        _queue_doc(queue, "inbox", identifier, f"work {identifier}", queued_at=queued_at)
+        _queue_doc(queue, "failed", identifier, f"work {identifier}", queued_at=queued_at,
+                   possibly_submitted=True, paste_written_at=2.0,
+                   delivery_error="it may have been submitted",
+                   reached_target="unproven", reached_pane="yes")
+
+    for label in ("refusing", "deadline", "attempt-limit"):
+        manager, fake, queue = _worker(tmp_path, monkeypatch, f"unreached-{label}")
+        now = time.time()
+        _queue_doc(queue, "inbox", "aaa-1", "first work", queued_at=now - 3600,
+                   **({"delivery_attempts": 2} if label == "attempt-limit" else {}))
+        hold(queue, "teach-1", now - 60)
+        if label == "refusing":
+            _pane(fake, monkeypatch, "blocked", _DIALOG)
+            result = manager.drain("worker", ready_timeout=0)
+            assert str(result.blocked).startswith("pane w1:p1 is blocked"), result
+        elif label == "deadline":
+            # The pane would get the full readiness wait, but the
+            # drain's own deadline has already passed.
+            _pane(fake, monkeypatch, "working", "unrecognized terminal layout\n")
+            result = manager.drain("worker", ready_timeout=30.0, deadline=0.0)
+            assert str(result.blocked).startswith(
+                "pane w1:p1 did not become idle/done within 0s"), result
+        else:
+            result = manager.drain("worker", max_attempts=2)
+            assert str(result.blocked).startswith(
+                "message aaa-1 reached the maximum delivery-attempt count (2 >= 2); "
+                "retained pending"), result
+        assert fake.submitted == [], (label, result)
+        assert result.pending == ("aaa-1", "teach-1") and result.outcome == "pending", result
+        # The reason that stopped the drain keeps its place, and the
+        # hold stands behind it in the shared words.
+        assert str(result.blocked).endswith(
+            f"; held by duplicate queue copies: teach-1 also stands filed failed "
+            f"({queue / 'failed/teach-1.json'}), so this drain won't type its "
+            "pending copy; resend under the same id to recheck arrival, or "
+            "cancel it with the Rust edition's cancel verb"), (label, result)
+
+    # The rescan only reads. A torn set, a processed record and a
+    # retirement ahead of the hold neither hide it nor move a byte,
+    # and the first hold in delivery order is the one named.
+    manager, fake, queue = _worker(tmp_path, monkeypatch, "unreached-readonly")
+    now = time.time()
+    _queue_doc(queue, "inbox", "aaa-1", "first work", queued_at=now - 3600)
+    _queue_doc(queue, "inbox", "torn-1", "torn work", queued_at=now - 3000)
+    (queue / _ACKED).mkdir(mode=0o700, parents=True, exist_ok=True)
+    (queue / _ACKED / "torn-1.json").write_text("{torn", encoding="utf-8")
+    _queue_doc(queue, "inbox", "done-1", "typed already", queued_at=now - 2400)
+    _queue_doc(queue, "processed", "done-1", "typed already",
+               queued_at=now - 2400, confirmed_at=now - 2300)
+    hold(queue, "gone-1", now - 1800)
+    _queue_doc(queue, "cancelled", "gone-1", "work gone-1", queued_at=now - 1800,
+               cancel_reason="cancelled", cancel_detail="not wanted",
+               cancelled_at=now - 1700)
+    hold(queue, "zzz-1", now - 1200)
+    hold(queue, "bbb-1", now - 600)
+    before = {path: path.read_bytes() for path in queue.glob("*/*.json")}
+    _pane(fake, monkeypatch, "blocked", _DIALOG)
+    result = manager.drain("worker", ready_timeout=0, pending_expiry=None)
+    assert fake.submitted == [], result
+    blocked = str(result.blocked)
+    assert "held by duplicate queue copies: zzz-1 also stands filed failed" in blocked, result
+    assert "bbb-1 also stands" not in blocked, result
+    # Only the prompt the pane refused was written back; everything
+    # the rescan looked at keeps its bytes and its lane.
+    after = {path: path.read_bytes() for path in queue.glob("*/*.json")}
+    assert set(after) == set(before)
+    assert all(after[path] == data for path, data in before.items()
+               if path.name != "aaa-1.json")
+
+    # A barrier the pane refused leaves both clauses unreached, and
+    # they keep the order Rust gives them: the filing, then the gate.
+    manager, fake, queue = _worker(tmp_path, monkeypatch, "unreached-gate")
+    _queue_doc(queue, "inbox", "aaa-1", "the teaching",
+               queued_at=time.time() - 3600, delivery_order=_BARRIER)
+    hold(queue, "teach-1", time.time() - 60)
+    _pane(fake, monkeypatch, "blocked", _DIALOG)
+    result = manager.drain("worker", ready_timeout=0)
+    blocked = str(result.blocked)
+    assert blocked.index("held by duplicate queue copies: teach-1") < blocked.index(
+        "held by delivery order: teach-1 waits for barrier prompt aaa-1"), result
+
+    # Work this drain wasn't asked to take stays out of its answer,
+    # as the gate rescan already has it: a start that stops after its
+    # brief doesn't report the teaching behind the brief.
+    manager, fake, queue = _worker(tmp_path, monkeypatch, "unreached-stop-after")
+    _queue_doc(queue, "inbox", "aaa-1", "first work", queued_at=time.time() - 3600)
+    hold(queue, "teach-1", time.time() - 60)
+    result = manager.drain("worker", stop_after="aaa-1")
+    assert fake.submitted == ["first work"], result
+    assert result.pending == ("teach-1",) and result.blocked is None, result
 
 
 def test_a_resend_reads_every_copy_in_the_shared_precedence(tmp_path: Path) -> None:

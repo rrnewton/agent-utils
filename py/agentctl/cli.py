@@ -390,7 +390,7 @@ def _delivery(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--working-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",
         help="interactive only: wait for evidence that input was accepted (default: 30 seconds)")
     parser.add_argument("--max-attempts", type=_bounded_uint, default=3, metavar="COUNT",
-        help="interactive only: delivery attempt limit; a pane drain files any prompt whose attempts reach a call bound of at least 3, ordinary prompts included, and work behind an ordinary filing goes on while a filed barrier keeps holding its queue; a smaller per-call budget keeps the prompt pending and stops that drain, and uncertain input is never replayed automatically (default: 3)")
+        help="interactive only: delivery attempt limit; a pane drain files any prompt whose attempts reach a call bound of at least 3, ordinary prompts included, and work behind an ordinary filing goes on while a filed barrier keeps holding its queue; a smaller per-call budget keeps the prompt pending and stops that drain, with the result saying pending rather than delivered; the count is judged again on the document reloaded after readiness, so a copy arriving during the wait can't bypass it, and uncertain input is never replayed automatically (default: 3)")
     parser.add_argument("--deliver-while-working", action="store_true",
         help="interactive only: also type into a Claude Code pane that is working, native or behind a root slot "
              "relay, and let Claude Code queue the prompt behind its turn (default: off, which waits for idle or "
@@ -763,9 +763,14 @@ def parser() -> argparse.ArgumentParser:
         "Every copy of an identifier is judged at its claim, and again after a readiness wait, so a "
         "pending copy of typed or filed work never types again: a processed record settles the set, "
         "a tombstone or a cancelled copy retires it, and a claim in flight or a decisive filing "
-        "holds just that item while other ordinary work may pass, with the result naming the "
-        "duplicate hold. A safe ordinary archive alone doesn't bar a fresh copy, copies that "
-        "disagree on the prompt itself refuse by name with nothing written or moved, and recovery "
+        "holds just that item while other ordinary work may pass, with the result naming the first "
+        "duplicate hold among the prompts it selected, even where a refusing pane, a deadline or "
+        "a limit stopped it before that prompt's turn; the rescan only reads, and work this drain "
+        "wasn't asked to take stays out of its answer. The attempt count is judged again after "
+        "readiness, and expiry won't call a clear copy carrying any typing evidence untyped. "
+        "A safe ordinary archive alone doesn't bar a fresh copy, copies in a judged set that "
+        "disagree on the prompt itself refuse by name with nothing written or moved, a lone "
+        "misnamed pending item typing under its document's own id instead, and recovery "
         "judges a claim's copies on its original bytes before rewriting it. This edition still "
         "won't drain inbox.v2/ at all, a copy landing there before the claim included, so merging "
         "two pending lanes is the Rust edition's job. "
@@ -798,7 +803,9 @@ def parser() -> argparse.ArgumentParser:
         "in a resend's order — a claim in flight, a processed record, a decisive filing, a "
         "cancelled copy, then pending — except that dated archives alone still answer failed and "
         "acknowledged here, a safe archive beside pending reads pending, and an unsafe one reads "
-        "failed; there's no multiple-phase limit in either edition. The filings answer merged "
+        "failed; there's no multiple-phase limit in either edition's resend or receipt, though "
+        "the queue crate's single-phase message_artifact lookup still errors there and "
+        "agent-teams still asks it. The filings answer merged "
         "first, copies that disagree on the prompt itself or name a different id than their file "
         "error by name, a pending copy beside a decisive filing won't type on its own, since the "
         "claim holds it, and an attempt-bound "
@@ -858,7 +865,7 @@ def parser() -> argparse.ArgumentParser:
         "replaying its launch spec (launch_spec in status: what ran, written at start and read from the pinned process at "
         "adopt and anchor) with one explicit resume. A record without a spec is rebuilt from its launch policy and profile; "
         "an adopted record needs a spec, and its old pane is left open. "
-        "Preserves the old quarantine in its archive; queued prompts are carried into the new generation and delivered once it is ready. A lane that holds recorded reports, carries coordination fields, or stands departing is the Rust edition's to revive, so this edition refuses it by name (a dry run reports it blocked) rather than reviving a stale edge; a deliberate-unowned marker alone revives here.",
+        "Preserves the old quarantine in its archive; queued prompts are carried into the new generation and delivered once it is ready. A lane that holds recorded reports, carries coordination fields, or stands departing is the Rust edition's to revive, so this edition refuses it by name (a dry run reports it blocked) rather than reviving a stale edge; a deliberate-unowned marker alone revives here. A standing switch or replace journal fences this revive too, a pending revive beside it included, because only that journal's Rust rerun may finish it — the revive its own handoff started and a crash interrupted included — and this edition's pending-pair words give no exact rerun, so run the Rust plan for that command.",
         "agentctl revive reviewer\n  agentctl revive --all --dry-run")
     revive.add_argument("name", nargs="?", metavar="NAME", help="registered session name; required unless --all is used")
     revive.add_argument("--all", action="store_true", help="consider every registered name; continue past blocked records")

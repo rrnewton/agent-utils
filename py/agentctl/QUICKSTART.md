@@ -83,15 +83,23 @@ while keeping their terminals available for direct inspection.
    refuses it by name. Duplicate copies an older queue left behind are
    judged as one prompt at the claim as well as in recovery, a resend,
    proof and delivery, so a pending copy of typed or filed work won't
-   type again: the drain holds that item and names the hold, while a
-   safe ordinary archive alone doesn't bar a fresh copy. Copies that
+   type again: the drain holds that item and names the hold among the
+   prompts it selected, even where a refusing pane stopped it before
+   that prompt's turn, while a
+   safe ordinary archive alone doesn't bar a fresh copy. A copy arriving
+   during the readiness wait can't bypass the attempt bound either, and
+   expiry won't call a clear copy carrying typing evidence untyped.
+   Copies that
    disagree on the prompt itself refuse by name with nothing written
-   or moved, and recovery judges them before it rewrites a claim.
+   or moved, and recovery judges them before it rewrites a claim. A lone
+   misnamed pending item isn't a judged set, though, so it types under
+   its document's own id where a receipt for that id errors.
    A lane with a standing
    switch or replace journal won't start a new plan this way, live or dead:
    the plan is blocked and names the rerun that finishes its handoff, with
    the inspected escape for a teaching or brief an operator already
-   answered, and that rerun is what brings a dead lane back. One
+   answered, and that rerun is what brings a dead lane back, the revive
+   its own handoff started and a crash interrupted included. One
    fence is plainer than that, though: where a pending revive stands
    beside a restart journal, the edition without those verbs gives no
    exact rerun, inspected escape or handoff note, so `agentctl

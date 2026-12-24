@@ -2082,6 +2082,187 @@ fn two_pending_lanes_merge_once_and_a_duplicate_candidate_ends_a_batch() {
 }
 
 #[test]
+fn a_copy_arriving_during_readiness_doesnt_bypass_the_attempt_bound() {
+    // The bound was checked before the lock dropped and never again,
+    // so a second lane merging a spent count in during the wait typed
+    // a prompt whose earlier attempts may already have typed it. The
+    // same document standing at its turn files possibly submitted,
+    // and Python answers the racing shape in these same words.
+    type Arrival = Box<dyn FnOnce(&Path) + Send>;
+    struct ArrivingRuntime {
+        root: PathBuf,
+        millis: AtomicU64,
+        act: Mutex<Option<Arrival>>,
+    }
+    impl AgentRuntime for ArrivingRuntime {
+        fn monotonic(&self) -> Duration {
+            Duration::from_millis(self.millis.load(AtomicOrdering::SeqCst))
+        }
+        fn sleep(&self, duration: Duration) {
+            if let Some(act) = self.act.lock().unwrap().take() {
+                act(&self.root);
+            }
+            self.millis.fetch_add(
+                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+                AtomicOrdering::SeqCst,
+            );
+            std::thread::yield_now();
+        }
+    }
+    fn racing(
+        label: &str,
+        order: Option<Value>,
+        max_attempts: u64,
+        act: impl FnOnce(&Path) + Send + 'static,
+    ) -> (TestDirectory, FakeAgent, QueueResult) {
+        let directory = TestDirectory::new(&format!("dup-race-attempts-{label}"));
+        let root = directory.path();
+        prepare(root).unwrap();
+        plant_copy(
+            root,
+            "inbox",
+            "teach",
+            copy_document("the orientation", order),
+        );
+        put(root, "later", 9.0, "later work", None);
+        let pane = format!("w1:p-dup-race-{label}");
+        // Working for the first looks, so the wait sleeps without the
+        // queue lock, then idle for good.
+        let fake = FakeAgent::with_pane(
+            &["working"; 12]
+                .iter()
+                .copied()
+                .chain(["idle"])
+                .collect::<Vec<_>>(),
+            &pane,
+        );
+        let runtime = ArrivingRuntime {
+            root: root.to_owned(),
+            millis: AtomicU64::new(0),
+            act: Mutex::new(Some(Box::new(act))),
+        };
+        let result = drain_with_runtime(
+            &fake,
+            &target_for(&pane),
+            root,
+            DrainOptions {
+                ready_timeout: Duration::from_secs(30),
+                idle_only: true,
+                max_attempts,
+                ..DrainOptions::default()
+            },
+            &runtime,
+        )
+        .unwrap();
+        (directory, fake, result)
+    }
+    fn second_lane(attempts: u64, order: Option<Value>) -> impl FnOnce(&Path) {
+        move |root: &Path| {
+            let mut v2 = copy_document("the orientation", order);
+            v2["delivery_attempts"] = json!(attempts);
+            v2["tui_delivery_attempts"] = json!(attempts);
+            plant_copy(root, "inbox.v2", "teach", v2);
+        }
+    }
+
+    // At the queue's own bound the merged prompt files, and the work
+    // behind an ordinary filing goes on in the same drain.
+    let (directory, fake, result) =
+        racing("spent", None, DEFAULT_MAX_ATTEMPTS, second_lane(99, None));
+    let root = directory.path();
+    assert_eq!(fake.runs(), ["later work"], "{result:?}");
+    assert_eq!(result.quarantined, ["teach"], "{result:?}");
+    assert_eq!(result.delivered, ["later"], "{result:?}");
+    assert_eq!(result.outcome, QueueOutcome::PossiblySubmitted);
+    assert!(result.blocked.is_none(), "{result:?}");
+    assert_eq!(lanes_holding(root, "teach"), ["failed"]);
+    let filed = load_message(&root.join("failed/teach.json")).unwrap();
+    assert_eq!(
+        filed["delivery_error"],
+        "out_of_attempts: message teach reached the maximum delivery-attempt \
+         count (99 >= 3); it will not be retried",
+        "{filed:?}"
+    );
+    assert_eq!(filed["possibly_submitted"], true);
+    assert_eq!(filed["delivery_attempts"], 99);
+
+    // A caller's smaller budget keeps it pending at its canonical
+    // copy and stops the drain, rather than typing or reading done.
+    let (directory, fake, result) = racing("budget", None, 2, second_lane(2, None));
+    let root = directory.path();
+    assert!(fake.runs().is_empty(), "{result:?}");
+    assert_eq!(result.outcome, QueueOutcome::Pending);
+    assert_eq!(result.blocked_id.as_deref(), Some("teach"));
+    assert_eq!(
+        result.blocked.as_deref(),
+        Some(
+            "message teach reached the maximum delivery-attempt count (2 >= 2); \
+             retained pending"
+        ),
+        "{result:?}"
+    );
+    assert_eq!(lanes_holding(root, "teach"), ["inbox.v2"]);
+    let standing = load_message(&root.join("inbox.v2/teach.json")).unwrap();
+    assert_eq!(standing["delivery_state"], "pending");
+    assert_eq!(standing["delivery_error"], json!(result.blocked));
+
+    // A barrier filed this way keeps holding the queue behind it.
+    let (directory, fake, result) = racing(
+        "barrier",
+        barrier(0),
+        DEFAULT_MAX_ATTEMPTS,
+        second_lane(99, barrier(0)),
+    );
+    assert!(fake.runs().is_empty(), "{result:?}");
+    assert_eq!(lanes_holding(directory.path(), "teach"), ["failed"]);
+    assert_eq!(result.pending, ["later"], "{result:?}");
+    assert_eq!(result.outcome, QueueOutcome::Pending);
+    assert!(
+        result.blocked.as_deref().is_some_and(
+            |why| why.contains("held by delivery order: later waits for barrier prompt teach")
+        ),
+        "{result:?}"
+    );
+
+    // Retirement still wins over the bound, as at the turn: a merged
+    // copy whose own deadline passed goes aside untyped, not filed
+    // as though its attempts had run out.
+    let (directory, fake, result) = racing("expired", None, DEFAULT_MAX_ATTEMPTS, |root| {
+        let mut v2 = copy_document("the orientation", None);
+        v2["delivery_attempts"] = json!(99);
+        v2["not_after"] = json!(1000_u64);
+        plant_copy(root, "inbox.v2", "teach", v2);
+    });
+    assert_eq!(fake.runs(), ["later work"], "{result:?}");
+    assert_eq!(result.cancelled, ["teach"], "{result:?}");
+    assert!(result.quarantined.is_empty(), "{result:?}");
+    assert_eq!(lanes_holding(directory.path(), "teach"), ["cancelled"]);
+
+    // A count that isn't a count quarantines the raw bytes. The merge
+    // keeps a valid count beside an invalid one, so this shape edits
+    // the lone copy the way a hand edit during the wait would.
+    let (directory, fake, result) = racing("invalid", None, DEFAULT_MAX_ATTEMPTS, |root| {
+        let mut document = copy_document("the orientation", None);
+        document["delivery_attempts"] = json!("many");
+        plant_copy(root, "inbox", "teach", document);
+    });
+    let root = directory.path();
+    assert_eq!(fake.runs(), ["later work"], "{result:?}");
+    assert_eq!(result.quarantined, ["teach"], "{result:?}");
+    assert_eq!(lanes_holding(root, "teach"), ["failed"]);
+    let sidecar: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("failed/teach.json.error")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["outcome"], "invalid_message", "{sidecar}");
+    assert!(
+        sidecar["error"]
+            .as_str()
+            .is_some_and(|why| why.contains("invalid nonnegative integer delivery_attempts")),
+        "{sidecar}"
+    );
+}
+
+#[test]
 fn expiry_never_mislabels_an_aged_duplicate() {
     // Aged and already delivered: expiry settles it and the drain
     // counts it, rather than ending it as untyped work.

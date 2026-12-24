@@ -1309,6 +1309,55 @@ def _queue_duplicates(harness: Harness, report: Report) -> None:
         for lock in locks:
             os.close(lock)
 
+    # A drain that stops before the held prompt's turn still names
+    # it. Python named only a hold its loop visited, so the smaller
+    # attempt budget below hid the filing behind the first prompt
+    # while Rust's rescan reported it; `_pair` compares the whole
+    # blocked reason, clause order included.
+    case = fresh("unreached-hold")
+    for root in roots(case):
+        plant(root, "inbox", "aaa-1", "first work", queued_at=now - 3600,
+              delivery_attempts=2, tui_delivery_attempts=2)
+        plant(root, "inbox")
+        plant(root, "failed", extra=unsafe())
+    outcomes = _pair(harness, report, case,
+                     "primary/orientation/duplicates-unreached-hold-drain",
+                     ("drain", "worker", "--max-attempts", "2", *_COMMON), 75)
+    report.require(
+        "primary/orientation/duplicates-unreached-hold",
+        all(_submitted(root) == [] and lanes(root) == ["failed", "inbox"]
+            for root in roots(case))
+        and all(str(document(outcome).get("blocked")) == (
+            "message aaa-1 reached the maximum delivery-attempt count (2 >= 2); "
+            "retained pending; held by duplicate queue copies: teach-1 also stands "
+            "filed failed (<ROOT>/registry/agents/worker/queue/failed/teach-1.json), "
+            "so this drain won't type its pending copy; resend under the same id to "
+            "recheck arrival, or cancel it with the Rust edition's cancel verb")
+            for outcome in outcomes),
+        f"a drain stopped early didn't name the hold behind it: {outcomes!r}")
+
+    # Expiry reads the one typing-evidence list in both editions. An
+    # aged clear copy carrying the flag and a paste write beside a
+    # safe archive isn't "never typed", so the pending bound leaves
+    # it for the claim rather than cancelling it untyped.
+    case = fresh("aged-typed")
+    for root in roots(case):
+        plant(root, "inbox", queued_at=now - 7 * 3600,
+              possibly_submitted=True, paste_written_at=2.0)
+        plant(root, archive, queued_at=now - 7 * 3600,
+              delivery_error="blocked: nothing was typed",
+              reached_target="proven_not", reached_pane="no")
+    outcomes = _pair(harness, report, case,
+                     "primary/orientation/duplicates-aged-typed-drain",
+                     ("drain", "worker", *_COMMON))
+    report.require(
+        "primary/orientation/duplicates-aged-typed",
+        all(_submitted(root) == ["the teaching"] and lanes(root) == ["processed"]
+            for root in roots(case))
+        and all(document(outcome).get("outcome") == "delivered"
+                and not document(outcome).get("cancelled") for outcome in outcomes),
+        f"expiry relabelled typed pending work as never typed: {outcomes!r}")
+
     # Copies that aren't one prompt refuse by name with the same exit
     # and the same words in both editions, and every copy keeps its
     # bytes whole. `send_kind` is identity here on purpose: a teaching

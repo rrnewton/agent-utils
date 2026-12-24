@@ -1703,7 +1703,24 @@ fresh tab rather than failing the switch's reuse promise about a
 launch that already happened. That's what makes a dead lane with an older build's replace journal
 reachable at all: the journal fenced bare revive, restart and restore,
 and the one verb that could touch it used to drain a dead pane and
-keep the journal. A handoff-phase journal never takes the exit path,
+keep the journal. The claim recognises the revive that handoff itself
+started, too, so a crash inside that revive doesn't wedge the lane
+between a replace that sends you to a bare revive and a bare revive
+that sends you back here. The proof is exact. The original relaunch
+stands beside the marker its saved target carries, naming the
+generation the document names, while a handoff revive is proved by
+the journal itself standing in `handoff` at that revive's old token,
+since only a saved target and a minted token put it there. The marker
+can't be part of that second proof, because success clears it before
+unlinking the journal and a crash in that window leaves no marker at
+all. A bare revive before any target was saved stays a stranger's, and
+so does one whose handoff journal doesn't stand at its old token. The
+revive's own rules still decide the candidate, though, so a crash at
+`launching`, where nobody can prove that candidate alive or dead,
+needs the explicit `--abandon-candidate` above before the rerun starts
+its revive afresh. A severing handoff prepares nobody in any of these
+shapes, because its departure was already settled when the new token
+minted. A handoff-phase journal never takes the exit path,
 whatever the marker says. Moving the journal writes the handoff copy
 under the new token first and unlinks the old copy after, because the
 other order could lose the journal whole, so a crash or a failed
@@ -1711,7 +1728,11 @@ unlink between them leaves a duplicate. The rerun reads the exact-token
 handoff first. The claim, the revive the rerun drives and the handoff
 rename all own that copy beside the current journal, because the move
 copied the document whole and a crash copy agrees with it on
-everything but the phase and `brief_owed`; treating the older file as
+everything but the phase, `brief_owed` and the departure account.
+Those last two aren't identity, since a handoff records or clears one
+and a re-prepared departure patches the other into the current copy
+alone, and judging either would turn the operation's own copy into a
+stranger. Treating the older file as
 a stranger would refuse the very rerun every fence names. Naming the
 lane isn't enough, so a second operation for it still refuses, and
 success removes only copies of the operation it finished — the
@@ -1750,8 +1771,12 @@ an undelivered teaching and leaving the barrier as the fence. A carry
 that fails propagates its error with the journal standing in both
 editions, a Python command finishing a Rust journal included.
 Before a rerun writes internal work, it judges what's already standing.
-Only an exact pending, in-flight or processed copy counts as done, beside
-one an operator cancelled or released; a failed, expired, wrong-lane or
+Only a pending, in-flight or processed copy matching the text, the
+delivery order and the lane counts as done, beside
+one an operator cancelled or released; the standing copy's own
+`send_kind` isn't checked against the item's, so an absent kind, or
+one another producer stamped, stays as it stands. A failed, expired,
+wrong-lane or
 mismatched copy errors before any write, so a rerun leaves no half pair
 and carries nothing. Both editions judge a non-replace fresh pair that
 way, a standing failed teaching included, with the journal still standing
@@ -6314,7 +6339,15 @@ one prompt; a kind only one copy carries wins over an absent or
 and `typed_as` isn't identity, since a batch legitimately changes
 what one typing carried. A copy whose own `id` names a different
 prompt than its file name refuses too, while a missing `id` stays
-allowed and the file name wins. Those refusals name the field or
+allowed and the file name wins. That refusal needs a set to judge,
+though, and it's worth saying plainly because the lone case doesn't
+meet it. A lone misnamed pending item, with no other copy or tombstone
+beside it, keeps its established drain path in both editions and types
+under the document's own id, since the claim asks about duplicates by
+presence first and a lone item's bytes are the record. The readers
+that answer a named id ask differently: a resend and a receipt read
+the copies for that id and error on the mismatch by name. Those
+refusals name the field or
 the copy and every path that matters, with nothing written or
 moved, so inspect the copies and remove the one that isn't this
 prompt. An unreadable duplicate beside a readable one refuses the
@@ -6325,7 +6358,9 @@ The claim is where that judgement has to happen, because proof and
 recovery alone came too late to stop a pending duplicate typing. A
 pane drain in either edition judges the whole set at the item's own
 turn, before set-asides, the gate, pacing or the attempt bound, and
-again on the reloaded item after a readiness wait; the wrapper
+again on the reloaded item after a readiness wait, attempt count
+included, since a copy that arrived while the lock was dropped can
+have spent that count; the wrapper
 judges duplicates in its scan and again under the lock at claim
 time, batches included. The order is one order everywhere. A
 processed record with no claim in flight settles the set against
@@ -6335,8 +6370,18 @@ the Rust cancel the escape beside a filing, although in Rust a raw
 slash command typing may already have reached still files possibly
 submitted rather than reading as untyped. A claim in
 flight, or a decisive filing, holds just that item, and the drain
-result names the first duplicate hold still pending as blocked
-instead of claiming the queue delivered around it. Other work may
+result names the first duplicate hold still pending among the prompts
+it selected as blocked
+instead of claiming the queue delivered around it. Both editions
+rescan those selected paths when a limit, a deadline or a refusing
+pane stops the drain before the held prompt's turn, so an ordinary
+blocked pane can't hide the filing behind the first prompt from a
+watcher reading the blocked reason. The reason that stopped the drain
+keeps its place, the hold stands behind it and ahead of the delivery
+gate, and the rescan only reads, so a torn set behind the refusal
+neither errors that drain nor hides the holds behind it. Work the
+drain wasn't asked to take stays out of its answer, a Python start's
+`stop_after` included. Other work may
 pass an ordinary hold, while the barrier gate below still holds
 behind a holding barrier. The hold says what to do: wait for the
 claim and drain again, or resend under the same id to recheck
@@ -6362,11 +6407,16 @@ refuses by name instead, since writers can't put those on an order.
 Python still won't drain `inbox.v2/` at all, and a copy that lands
 there between its lane check and the claim refuses the same way. A
 batch candidate with any other copy or a tombstone ends the batch,
-because its own turn is where the set gets judged. Expiry judges
+batch, because its own turn is where the set gets judged. Expiry judges
 duplicates too, once per identifier: an aged copy of typed or filed
 work isn't relabelled expired, a processed record settles it for
 the drain to count delivered, and only a clear canonical copy faces
-the bound.
+the bound. Clear doesn't mean untyped by itself, either. Both editions
+read the one typing-evidence list — the `possibly_submitted` flag
+alone, `typing_began`, and every paste, key, prompt-written, stranded,
+second-Enter, `typed_as` and paste-label stamp — so a clear copy beside
+a safe archive that carries any of it stays pending for the claim,
+rather than ending "never typed" on the archive's word alone.
 
 Recovery, delivery and proof all use that settlement, and recovery
 judges the copies before it rewrites anything. That order is the
@@ -6377,9 +6427,11 @@ as stranded. A torn or disagreeing set now refuses with the
 in-flight bytes identical, and an unreadable claim beside other
 copies refuses by name for the same reason, while a lone torn claim
 keeps its raw quarantine. A processed copy settles the claim
-against itself rather than filing beside it, so recovery alone no
-longer leaves a processed barrier holding and that prompt counts as
-neither recovered nor quarantined. Otherwise an ambiguous,
+against itself rather than filing beside it, so recovery no
+longer leaves that claim's processed barrier holding and that prompt
+counts as neither recovered nor quarantined. Recovery by itself still
+leaves a processed barrier with no claim standing, though; the drain
+and wrapper scans below are what settle that shape. Otherwise an ambiguous,
 untracked, ordinary or stranded claim consolidates with `failed/`
 and every dated archive instead of refusing its destination on
 every drain, a cancelled barrier included, whose tombstone and
@@ -6451,8 +6503,16 @@ gone. Deriving `failed/` from the identifier alone used to duplicate an
 acknowledged barrier, and carrying one filing path then fixed a lone
 archive without fixing copies that already existed: a resend could still
 leave an archive holding beside a processed record and a receipt saying
-delivered. There's no multiple-phase limit left in either edition,
-either. Rust used to refuse any two ordinary phases with no paths and
+delivered. There's no multiple-phase limit left in either edition's
+resend or receipt, either, and that scope matters. The queue crate's
+single-phase lookup (`message_artifact`, and `message_state` and
+`settled_message` over it) keeps its own contract and still errors
+with no paths when an identifier stands in several ordinary phases, or
+when its document's id isn't its file name. Callers that have to answer
+duplicates read the copies themselves instead of asking there, which
+is why agent-teams, whose queue work asks that lookup, still meets the
+limit. Rust's resend used to refuse any two ordinary phases with no
+paths and
 no remedy, while Python took whichever phase sorted first, so a
 pending copy could outrank the filing beside it. A resend now reads
 every copy and answers in one order: a claim in flight, a processed
@@ -6636,7 +6696,15 @@ attempts reached it, ordering items and, now in Python too, ordinary
 prompts included. Filing ordinary work lets the work behind it continue,
 while a filed barrier goes on holding its queue. A smaller per-call budget
 doesn't file anything: the prompt stays pending and that drain stops,
-leaving the next ordinary drain to judge it. The claim judgement above
+leaving the next ordinary drain to judge it, with the result saying
+pending and naming the count rather than reading delivered. Both
+editions ask twice through one shared judgement, at the item's turn
+and again on the document the reload merged after readiness, so a
+copy arriving during the unlocked wait with a spent count gets the
+answer that same document standing at its turn would have got. A
+retirement or a passed `not_after` still wins over the bound, a spent
+prompt never starts a batch, and a count that isn't a count quarantines
+the raw bytes. The claim judgement above
 runs first either way, so a copy a processed record settles or a
 decisive filing holds isn't filed again at the bound. Two more `settings.json` keys
 bound the states that still wait for an ending, and transcript proof
@@ -6681,7 +6749,10 @@ delivered rather than failed:
   carries no deadline in its receipt rather than this one. Duplicates
   don't change that bound: expiry judges each identifier once, an aged
   copy of typed or filed work isn't relabelled expired, and only a
-  clear canonical copy can end this way.
+  clear canonical copy can end this way, lone prompts included in the
+  typing test. Any typing evidence at all bars that pane expiry, the item's own
+  `not_after` included, because the cancelled detail is exactly what
+  tells a sender a fresh send is safe.
 - `queue_stale_seconds` (default 600): a prompt still pending this long is a
   watch finding, and its registered sender is told once that it is still
   pending, not typed, and why its last attempt stopped.

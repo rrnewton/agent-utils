@@ -118,9 +118,15 @@ any other copy, with at most 2,400 bytes of reason kept. Copies an older queue l
 are judged as one prompt at the claim and in recovery, a resend, proof, expiry and delivery:
 a processed record settles a pending duplicate without typing it, a claim or a decisive
 filing holds just that item, and a safe ordinary archive alone doesn't bar a fresh copy.
-There's no multiple-phase resend limit in either edition, and proven non-arrival heals a
-held pending copy into the one prompt it requeues. Copies that disagree on the prompt itself
-refuse by name with nothing written or moved, recovery judging them before it rewrites a
+The drain names that hold among the prompts it selected even where a refusing pane stopped
+it first, a copy arriving during readiness can't bypass the attempt bound, and expiry won't
+call a clear copy carrying typing evidence untyped. There's no multiple-phase resend or
+receipt limit in either edition, though the queue crate's single-phase `message_artifact`
+lookup still errors there and agent-teams still asks it, and proven non-arrival heals a
+held pending copy into the one prompt it requeues. Copies in a judged set that disagree on
+the prompt itself
+refuse by name with nothing written or moved, a lone misnamed pending item typing under its
+document's own id instead, recovery judging them before it rewrites a
 claim, so don't hand-delete one to make a drain pass — the hold or error names the paths and
 the remedy. An attempt-bound
 filing never requeues, and its receipt says proof can only reclassify it, so don't promise a
@@ -132,7 +138,8 @@ can still read unstamped held work as ordinary, so trust the receipt it names. A
 switch or replace journal fences every new plan for the lane, so a plain restart, a bare revive,
 restore, `revive --all`, the recovery ladder's restart and automatic candidate abandonment
 refuse it by name instead of destroying or walking past the owed handoff; only the journal's
-owner may finish a pending revive under it, an explicit `--abandon-candidate` still ends an
+owner may finish a pending revive under it, the revive its own handoff started and a crash
+interrupted included, an explicit `--abandon-candidate` still ends an
 unproven attempt before the relaunch refuses, promote refuses pinned bytes while naming the
 rerun, and a crash during the journal move leaves a copy of that same operation the rerun owns
 and closes whole. Inspect the pane and

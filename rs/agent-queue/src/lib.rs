@@ -58,9 +58,12 @@
 //! keeps the answer that bars the most. Copies that disagree on the prompt itself — its
 //! identifier, text, original text, delivery order, raw-slash provenance or a `send_kind`
 //! both carry — refuse by name with nothing written or moved, as an unreadable duplicate and
-//! a copy naming a different id than its file do; a kind only one copy carries wins over an
+//! a copy naming a different id than its file do, whenever a caller asks those readers for a
+//! named identifier; a kind only one copy carries wins over an
 //! absent or `null` one, and a lone torn filing stays forensic material while a lone delivery
-//! moves without a reread. Recovery judges every copy on the claim's original bytes before
+//! moves without a reread. [`queue::judge_pending_claim`] asks about other copies by presence
+//! first and answers `Alone` for a lone item, so a lone misnamed pending item keeps its
+//! drainer's established path instead of meeting that refusal. Recovery judges every copy on the claim's original bytes before
 //! any rewrite ([`queue::judged_inflight_copies`]), settles a claim a processed record
 //! answers, and otherwise consolidates through [`queue::transition_into_failed`]; a confirmed
 //! delivery removes the stale copies through [`queue::transition_into_processed`] and refuses
@@ -72,8 +75,11 @@
 //! ([`queue::failed_filings_decisive`]) holds just that prompt, and clear pending copies merge
 //! into their canonical lane without filing stamps, so a duplicate of work that's already
 //! typed never types again while a safe ordinary archive alone doesn't bar a fresh copy. The
-//! single-phase lookup keeps its own contract: [`queue::message_state`] still errors on
-//! several ordinary phases, so a caller answering duplicates reads the copies itself. The delivery move stamps the work a settled barrier held before it deletes the tombstone or
+//! single-phase lookup keeps its own contract, and no wider claim covers it:
+//! [`queue::message_artifact`], and [`queue::message_state`] and [`queue::settled_message`]
+//! over it, still error with no paths on
+//! several ordinary phases or a document whose id isn't its file name, so a caller answering
+//! duplicates reads the copies itself while one asking the lookup still meets that limit. The delivery move stamps the work a settled barrier held before it deletes the tombstone or
 //! cancelled copy proving that hold, then consumes only a tombstone
 //! [`queue::tombstone_state`] calls spent. Withdrawal judges and deletes every pending copy,
 //! so its identifier may be queued again: the queue is not a permanent record of every

@@ -5,8 +5,8 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
-0.51.1 through 0.51.5 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.5 are one unlanded stack over 0.50.9, so nobody
+0.51.1 through 0.51.6 are breaking patches, which doesn't contradict that
+rule. 0.51.0 through 0.51.6 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
@@ -15,6 +15,112 @@ commit below it. Once 0.51 lands, a breaking change needs a new minor
 again.
 
 ## [Unreleased]
+
+## [0.51.6] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. A switch or
+  replace rerun finishes the revive its own handoff started where a
+  crash interrupted it, where the claim and a bare revive used to send
+  an operator back and forth with no verb that could finish either
+  journal. Python expiry keeps a clear copy carrying any typing
+  evidence pending, where it could cancel one as never typed. A copy
+  arriving during the readiness wait meets the attempt bound on the
+  merged document in both editions, where Rust typed a spent prompt
+  and Python could leave one pending under a result reading delivered.
+  Python's blocked reason also gains the first duplicate hold among the
+  prompts its drain selected, even where that drain stopped before the
+  held prompt's turn. The internal `agent-queue` crate stays at its
+  unlanded 0.2.0, because no crate code or constraint moved here, so
+  agent-teams needs no new patch either.
+
+- The handoff owns the revive it started (owner 358 review). The rerun
+  had learnt to revive a lane that died after its handoff journal was
+  kept, but the claim's revive ownership didn't follow it: it still
+  asked the journal's document to name the revive's old token, which
+  only the original relaunch does, since a handoff journal names the
+  original generation while it stands under the live one. Every crash
+  shape wedged the same way, crash copy in `exited` or not. Ownership
+  got wider by one proved shape rather than looser. The original
+  relaunch still needs the marker its saved target carries, so a bare
+  revive before any target save stays a stranger's, while the handoff
+  journal standing in `handoff` at the revive's old token proves the
+  later revive this operation's, because only a saved target and a
+  minted token put it there. The marker can't join that second proof,
+  since success clears it before unlinking the journal and a crash in
+  that window leaves none, and a handoff standing anywhere else proves
+  nothing about that revive. Two shapes behind the fence came with it.
+  A severing handoff prepares nobody in any shape now, because its
+  departure settled when the new token minted and preparing one on the
+  crashed rerun would move reports the run that didn't crash never
+  moved. Copy agreement also leaves the departure account out of
+  identity beside the phase and `brief_owed`, since a re-prepared
+  departure patches its nonce into the current journal alone and a
+  crash copy can't follow that patch. The revive's own rules still
+  decide the candidate, so a crash at `launching` reaches the
+  unproven-candidate answer and needs the explicit
+  `--abandon-candidate` before the rerun starts afresh, instead of the
+  stranger refusal that hid it.
+
+- Expiry reads the one typing-evidence list in Python (owner 358
+  review). Python judged the duplicate set correctly, then asked
+  whether the clear copy was ever typed with a four-field test that
+  missed `possibly_submitted`, `typing_began` and most of the paste and
+  key stamps Rust reads. An aged pending copy beside a safe archive
+  therefore ended "never typed" on the archive's word alone, and that
+  cancelled detail is exactly what tells a sender a fresh send is
+  safe. `_ever_typed` is `_typing_may_have_reached` now, flag included,
+  so any typing evidence bars the pane expiry, the item's own
+  `not_after` and a lone prompt included, while a clean clear copy
+  still expires.
+
+- The attempt bound follows the reload (owner 358 review). Rust checked
+  the count before it dropped the lock and never again, so an
+  `inbox.v2/` copy merging a spent count in during readiness typed a
+  prompt whose earlier attempts may already have typed it. Python
+  rechecked, but it broke with the item pending and the outcome still
+  reading delivered. Both editions now share one judgement between the
+  turn and the reloaded document, in the same words. At the queue's own
+  bound the merged prompt files possibly submitted, safe archive and
+  all, ordinary work behind it going on where a filed barrier keeps
+  holding; under a caller's smaller budget it stays pending at its
+  canonical copy and that drain stops saying so. A retirement or a
+  passed `not_after` still wins over the bound, a spent prompt never
+  starts a batch, and a count that isn't a count quarantines the raw
+  bytes rather than leaving the prompt pending in silence.
+
+- Python names a duplicate hold it never reached (owner 358 review).
+  Rust rescanned the selected paths when a limit, a deadline or a
+  refusing pane stopped it early, where Python named only a hold its
+  loop visited, so an ordinary blocked pane hid the filing behind the
+  first prompt from a watcher reading the blocked reason. The closing
+  rescan now asks the selected paths in delivery order and only reads:
+  a torn set, a processed record and a retirement ahead of the hold
+  neither hide it nor move a byte, the stopping reason keeps its place,
+  and the hold stands ahead of the delivery gate, as Rust orders the
+  clauses. Work the drain wasn't asked to take stays out of its answer,
+  a start's `stop_after` included, since the teaching behind a brief
+  wasn't that drain's to report. The cross differential compares the
+  whole blocked reason and the aged typed copy in both editions.
+
+- The guide stops claiming two things the code doesn't do, and no code
+  changed for either. A lone misnamed pending item isn't a judged set,
+  so both editions keep its established drain path and type it under
+  its document's own id, where a resend and a receipt reading the
+  copies for a named id error on the mismatch; the refusal the guide
+  promised needs another copy or a tombstone beside it. There's no
+  multiple-phase limit in either edition's resend or receipt, either,
+  and that scope is now stated, because the queue crate's single-phase
+  `message_artifact` lookup, with `message_state` and `settled_message`
+  over it, still errors with no paths on several ordinary phases and
+  agent-teams still asks it. The same honesty reaches the neighbouring
+  sentences: a standing internal copy's `send_kind` isn't checked and
+  stays as it stands, and recovery by itself still leaves a processed
+  barrier with no claim for the drain scans to settle. The guide,
+  matrix, quickstart, skills, queue docs and CLI help in both editions
+  carry all of it, with the 0.51.5 entry corrected below where its
+  sentences weren't true of that commit.
 
 ## [0.51.5] - 2026-12-24
 
@@ -151,6 +257,17 @@ again.
   inspected escape or note. The matrix, quickstart, skills, queue docs
   and CLI help in both editions say the same, with the 0.51.4 entry
   corrected where its settlement sentences weren't true of that commit.
+  (Four claims here weren't whole, and 0.51.6 closes them: a handoff
+  revive that crashed wedged between the claim and a bare revive,
+  Python expiry still relabelled a clear copy carrying most typing
+  evidence as never typed, a copy arriving during readiness bypassed
+  Rust's attempt bound while Python could read delivered over a spent
+  prompt, and Python didn't name a duplicate hold its drain never
+  reached. Two more sentences read stronger than the code and still do,
+  now stated at their real scope: a lone misnamed pending item types
+  under its document's own id, and the crate's single-phase
+  `message_artifact` lookup keeps its multiple-phase error outside the
+  resend and the receipt.)
 
 ## [0.51.4] - 2026-12-24
 

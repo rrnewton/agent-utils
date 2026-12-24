@@ -6697,6 +6697,371 @@ fn a_journal_copy_that_wont_go_leaves_the_handoff_reachable() {
     assert!(!journal.exists() && !old.exists(), "{result}");
 }
 
+/// The token the replace started under, before its first revive
+/// minted the live one and the handoff move copied the journal
+/// under that live token.
+const HANDOFF_ORIGINAL_TOKEN: &str = "1798000000000000000-1111111";
+
+/// A handoff as a real replace leaves it, rather than the tidier
+/// shape a journal written straight under the live record makes:
+/// the journal stands at the live token's path while the document
+/// still names the original token and its record, the severing
+/// departure that first relaunch settled rides in the document,
+/// and the live record carries the marker unless success already
+/// cleared it. The token gap is the whole point, since a revive
+/// the handoff rerun starts carries the live token as its old
+/// token and can't be matched against the document's.
+fn realistic_handoff(marker: bool) -> (Fixture, AgentRecord, PathBuf) {
+    let fixture = finished_muse("mu-worker");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let brief = composed_brief("mu-worker", "New work");
+    let journal = standing_replace_journal(
+        &fixture,
+        &record,
+        "handoff",
+        "11111111-1111-4111-8111-111111111111",
+        &brief,
+        "New work",
+        "brief-1",
+    );
+    let mut document = agent::read_private_json(&journal).unwrap();
+    document["token"] = json!(HANDOFF_ORIGINAL_TOKEN);
+    document["old_record"]["token"] = json!(HANDOFF_ORIGINAL_TOKEN);
+    document["started_at"] = json!(1.0);
+    document["replace"]["departure"] = json!({
+        "nonce": "1798000000000000001-1111111",
+        "old_token": HANDOFF_ORIGINAL_TOKEN,
+        "moved": [], "warnings": [], "unreadable": [],
+    });
+    agent::atomic_json(&journal, &document).unwrap();
+    if marker {
+        let mut record = fixture.manager().load("mu-worker").unwrap();
+        record.extra.insert(
+            "harness_switch".into(),
+            json!({"from": "muse", "from_session": null,
+                   "session": "11111111-1111-4111-8111-111111111111",
+                   "profile": null, "sever_bindings": true}),
+        );
+        fixture.manager().save_as_owner(&record).unwrap();
+    }
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    queue_item(
+        &queue,
+        "processed",
+        "brief-1",
+        json!({"id": "brief-1", "text": brief, "queued_at": 1.0,
+               "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    );
+    let record = fixture.manager().load("mu-worker").unwrap();
+    (fixture, record, journal)
+}
+
+/// Kill the taught lane and crash the revive its handoff rerun
+/// starts, at one of the revive's own checkpoints.
+fn crash_handoff_revive(fixture: &Fixture, record: &AgentRecord, point: &'static str) {
+    kill_lane(fixture, record);
+    forget_typed(fixture);
+    super::super::revive::fail_once(point);
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("injected interruption"), "{point}: {error}");
+    assert!(
+        fixture
+            .root
+            .join("registry/.revives")
+            .join(format!("{}.json", record.token))
+            .exists(),
+        "{point}: the crash left no revive journal under the live token"
+    );
+}
+
+/// The rerun every fence names finishes that revive and the
+/// handoff together, and leaves no journal, marker or departure
+/// standing behind it.
+fn finish_crashed_handoff(fixture: &Fixture, record: &AgentRecord, label: &str) -> Value {
+    // A bare revive still isn't the way back, which is what made
+    // the claim's refusal a wedge rather than a detour.
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted replace"), "{label}: {error}");
+    let result = match fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+    {
+        Ok(result) => result,
+        Err(error) if error.to_string().contains("refusing another launch") => {
+            // A crash at `launching` recorded no pane, so nobody can
+            // prove that candidate alive or dead and no automatic
+            // relaunch follows it, this operation's included. The
+            // rerun reaching the revive at all is what earns the
+            // operator that answer instead of the stranger refusal;
+            // the explicit abandon then launches nothing, the
+            // minting round after it fences the replace again, and
+            // the rerun it names starts the revive afresh.
+            let error = error.to_string();
+            assert!(error.contains("--abandon-candidate"), "{label}: {error}");
+            let error = fixture
+                .manager()
+                .revive_with("mu-worker", false, None, TIMEOUT, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("candidate was abandoned") && error.contains("interrupted replace"),
+                "{label}: {error}"
+            );
+            fixture
+                .manager()
+                .replace("mu-worker", &replace_options("New work"))
+                .unwrap_or_else(|error| {
+                    panic!("{label}: the rerun after the abandon refused: {error}")
+                })
+        }
+        Err(error) => panic!("{label}: the handoff rerun refused: {error}"),
+    };
+    assert!(
+        result.get("departure").is_none(),
+        "{label}: the rerun prepared a departure a handoff had already settled: {result}"
+    );
+    // The processed brief doesn't carry into the new queue, so the
+    // handoff queues it again and the fake can't prove Muse
+    // read-back (see `typed`): it quarantines as possibly
+    // submitted, the journal keeps the brief it still owes in the
+    // current copy alone, and an inspected rerun is the designed
+    // remedy. That rerun is also what has to sweep a crash copy
+    // the `brief_owed` patch left behind.
+    let notes = result["notes"].to_string();
+    assert!(notes.contains("--brief-inspected"), "{label}: {result}");
+    let mut options = replace_options("New work");
+    options.brief_inspected = true;
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_or_else(|error| panic!("{label}: the inspected rerun refused: {error}"));
+    assert_eq!(result["notes"], json!([]), "{label}: {result}");
+    assert!(
+        result.get("departure").is_none(),
+        "{label}: the rerun prepared a departure a handoff had already settled: {result}"
+    );
+    assert_eq!(
+        fs::read_dir(fixture.root.join("registry/.restarts"))
+            .map(|entries| entries.count())
+            .unwrap_or_default(),
+        0,
+        "{label}: a restart journal stands: {result}"
+    );
+    assert!(
+        !fixture
+            .root
+            .join("registry/.revives")
+            .join(format!("{}.json", record.token))
+            .exists(),
+        "{label}: the revive journal stands: {result}"
+    );
+    assert!(
+        crate::subagents::coordination::read_departures(&fixture.root.join("registry"))
+            .markers
+            .is_empty(),
+        "{label}: a departure marker stands: {result}"
+    );
+    let live = fixture.manager().load("mu-worker").unwrap();
+    assert_ne!(live.token, record.token, "{label}: {result}");
+    assert!(
+        !live.extra.contains_key("harness_switch"),
+        "{label}: {live:?}"
+    );
+    assert_nothing_typed(fixture, &["/exit"]);
+    result
+}
+
+#[test]
+fn a_handoff_rerun_finishes_the_revive_its_own_crash_left() {
+    // The rerun learnt to revive a lane that died after its
+    // handoff journal was kept, but the claim's revive ownership
+    // didn't follow it: it still asked the journal's document to
+    // name the revive's old token, which only the original
+    // relaunch does. The replace then refused its own revive
+    // journal as a stranger's while a bare revive refused the
+    // replace journal, so each refusal's own instruction led
+    // straight back to the other one, at every crash point, with
+    // the journal move's crash copy standing or not.
+    for point in ["launching", "launched", "ready", "archived", "published"] {
+        for duplicate in [true, false] {
+            let label = format!("{point} duplicate={duplicate}");
+            let (fixture, record, journal) = realistic_handoff(true);
+            let old =
+                duplicate.then(|| crash_duplicate(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN));
+            crash_handoff_revive(&fixture, &record, point);
+            assert!(journal.exists(), "{label}");
+            assert_eq!(
+                old.as_ref().map(|path| path.exists()),
+                duplicate.then_some(true),
+                "{label}"
+            );
+            finish_crashed_handoff(&fixture, &record, &label);
+        }
+    }
+}
+
+#[test]
+fn a_switch_handoff_finishes_the_revive_its_own_crash_left() {
+    // The same claim serves the switch, whose handoff a real
+    // switch wrote here rather than a fixture planting it: the
+    // journal stands under the token its revive minted, naming the
+    // generation before it, beside the copy a crash during the
+    // move could have left under that earlier token. Nothing severs
+    // on this half, so no departure stands anywhere in it.
+    let (fixture, after, journal) = owed_switch();
+    let original = agent::read_private_json(&journal).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(original, after.token);
+    let old = crash_duplicate(&fixture, &journal, &original);
+    kill_lane(&fixture, &after);
+    super::super::revive::fail_once("ready");
+    let error = switch_rerun(&fixture, &after.token, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("injected interruption"), "{error}");
+    let error = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    let result = switch_rerun(&fixture, &after.token, true).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists() && !old.exists(), "{result}");
+    let live = fixture.manager().load("worker").unwrap();
+    assert_ne!(live.token, after.token, "{result}");
+    assert!(!live.extra.contains_key("harness_switch"), "{live:?}");
+}
+
+#[test]
+fn a_reprepared_departure_doesnt_unprove_the_crash_copy() {
+    // A resume round re-prepares and patches the new nonce into
+    // the current journal alone, exactly as a later handoff
+    // records `brief_owed` there alone. A copy the journal move
+    // left can't follow that patch, so judging the departure as
+    // part of the operation's identity turned the copy into a
+    // stranger in the middle of the round that owned it, and
+    // every later rerun met the same patched shape at its claim.
+    let (fixture, record, journal) = realistic_handoff(true);
+    let old = crash_duplicate(&fixture, &journal, HANDOFF_ORIGINAL_TOKEN);
+    crash_handoff_revive(&fixture, &record, "ready");
+    let mut document = agent::read_private_json(&journal).unwrap();
+    document["replace"]["departure"] = json!({
+        "nonce": "1798000000000000002-1111111",
+        "old_token": record.token,
+        "moved": [{"nonce": "1798000000000000002-1111111", "reports": []}],
+        "warnings": [], "unreadable": [],
+    });
+    agent::atomic_json(&journal, &document).unwrap();
+    assert!(old.exists());
+    finish_crashed_handoff(&fixture, &record, "ready with a reprepared departure");
+}
+
+#[test]
+fn a_cleared_marker_handoff_still_finishes_its_crashed_revive() {
+    // Success clears the marker before unlinking the journal, so
+    // a crash in that window leaves a handoff beside no marker at
+    // all, and the rerun already takes its facts from the journal
+    // there. If the lane then dies and the rerun's revive crashes,
+    // asking for the marker again would rebuild the same wedge in
+    // the one window that can't produce it: the handoff phase at
+    // the revive's old token is itself the proof that a target
+    // was saved and a token minted.
+    let (fixture, record, journal) = realistic_handoff(false);
+    assert!(!record.extra.contains_key("harness_switch"));
+    crash_handoff_revive(&fixture, &record, "ready");
+    assert!(journal.exists());
+    finish_crashed_handoff(&fixture, &record, "ready beside a cleared marker");
+}
+
+#[test]
+fn a_revive_the_handoff_didnt_start_stays_a_strangers() {
+    // Ownership got wider by one proved shape, not looser. A bare
+    // revive that crashed before any target was saved stands
+    // beside an `exited` journal naming its token, with no marker
+    // to say the replace ever saved a target over it, and a
+    // handoff journal that doesn't stand at the revive's old
+    // token proves nothing about that revive either. Both claims
+    // refuse, and neither refusal touches a journal.
+    let fixture = finished_muse("mu-worker");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    kill_lane(&fixture, &record);
+    forget_typed(&fixture);
+    super::super::revive::fail_once("ready");
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("injected interruption"), "{error}");
+    let brief = composed_brief("mu-worker", "New work");
+    let journal = standing_replace_journal(
+        &fixture,
+        &record,
+        "exited",
+        "11111111-1111-4111-8111-111111111111",
+        &brief,
+        "New work",
+        "brief-1",
+    );
+    let revive = fixture
+        .root
+        .join("registry/.revives")
+        .join(format!("{}.json", record.token));
+    let before = (fs::read(&journal).unwrap(), fs::read(&revive).unwrap());
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("pending revive journal"),
+        "a bare revive before the target save was adopted: {error}"
+    );
+    assert_eq!(
+        (fs::read(&journal).unwrap(), fs::read(&revive).unwrap()),
+        before
+    );
+
+    // The same crash under a real handoff, with that journal then
+    // standing somewhere other than the revive's old token: the
+    // phase alone isn't the proof, the path is.
+    let (fixture, record, journal) = realistic_handoff(true);
+    crash_handoff_revive(&fixture, &record, "ready");
+    let moved = fixture
+        .root
+        .join("registry/.restarts/1798000000000000003-1111111.json");
+    fs::rename(&journal, &moved).unwrap();
+    let revive = fixture
+        .root
+        .join("registry/.revives")
+        .join(format!("{}.json", record.token));
+    let before = (fs::read(&moved).unwrap(), fs::read(&revive).unwrap());
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("pending revive journal"),
+        "a handoff away from the revive's token was adopted: {error}"
+    );
+    assert_eq!(
+        (fs::read(&moved).unwrap(), fs::read(&revive).unwrap()),
+        before
+    );
+}
+
 #[test]
 fn the_recovery_ladder_refuses_a_switch_journal_before_ending_anything() {
     // An unattended watcher calls the ladder, which is when

@@ -4274,6 +4274,61 @@ class _PendingJudgment:
     document: dict[str, object] | None = None
 
 
+def _duplicate_hold_detail(
+    root: str, message_id: str, copies: list[_StandingItem],
+) -> str | None:
+    """Why a claim or a decisive filing holds these copies, when one does.
+
+    The judgment's own order, with nothing written: a processed
+    record with no claim in flight settles the set and a retirement
+    is the escape beside a filing, so neither answers as a hold
+    here, whatever else stands beside it. The claim and the drain's
+    closing rescan share this reading, and Rust's
+    ``classify_pending_claim`` gives the same answer in these words.
+    """
+    inflight = next((copy for copy in copies if copy.phase == "inflight"), None)
+    if any(copy.phase == "delivered" for copy in copies) and inflight is None:
+        return None
+    if (os.path.lexists(os.path.join(root, "cancel", f"{message_id}.json"))
+            or any(copy.phase == "cancelled" for copy in copies)):
+        return None
+    if inflight is not None:
+        return (f"held by duplicate queue copies: {message_id} also stands in flight "
+                f"({inflight.path}), so this drain won't type its pending copy; wait "
+                "for that claim to settle, then drain again")
+    filings = [copy for copy in copies if copy.phase == "failed"]
+    if _decisive_filing(message_id, filings):
+        return (f"held by duplicate queue copies: {message_id} also stands filed "
+                f"failed ({', '.join(copy.path for copy in filings)}), so this drain "
+                "won't type its pending copy; resend under the same id to recheck "
+                "arrival, or cancel it with the Rust edition's cancel verb")
+    return None
+
+
+def _pending_duplicate_hold(
+    root: str, message_id: str, max_artifact_bytes: int | None = None,
+) -> str | None:
+    """The duplicate hold on a pending prompt, reading without writing.
+
+    Rust's ``pending_duplicate_hold``, for the rescan that names a
+    hold the drain never reached: a set the claim would settle,
+    retire or refuse by name isn't a hold, because that claim still
+    has work to do there, and a torn copy answers ``None`` rather
+    than hiding the holds behind it or erroring a drain that never
+    visited it.
+    """
+    try:
+        if not _has_duplicate_copies(root, message_id):
+            return None
+        copies = _queue_copies_for(root, message_id, max_artifact_bytes)
+        _merge_queue_copies(message_id, copies)
+    except (AgentDeliveryError, OSError):
+        return None
+    if not any(copy.phase == "pending" for copy in copies):
+        return None
+    return _duplicate_hold_detail(root, message_id, copies)
+
+
 def _judge_pending_copies(
     root: str, message_id: str, max_artifact_bytes: int | None = None, *,
     canonicalize: bool = False,
@@ -4309,18 +4364,9 @@ def _judge_pending_copies(
             or any(copy.phase == "cancelled" for copy in copies)):
         return _PendingJudgment("retired", path=pending[0].path,
                                 document=pending[0].document)
-    if inflight is not None:
-        return _PendingJudgment("held", (
-            f"held by duplicate queue copies: {message_id} also stands in flight "
-            f"({inflight.path}), so this drain won't type its pending copy; wait "
-            "for that claim to settle, then drain again"))
-    filings = [copy for copy in copies if copy.phase == "failed"]
-    if _decisive_filing(message_id, filings):
-        return _PendingJudgment("held", (
-            f"held by duplicate queue copies: {message_id} also stands filed "
-            f"failed ({', '.join(copy.path for copy in filings)}), so this drain "
-            "won't type its pending copy; resend under the same id to recheck "
-            "arrival, or cancel it with the Rust edition's cancel verb"))
+    held = _duplicate_hold_detail(root, message_id, copies)
+    if held is not None:
+        return _PendingJudgment("held", held)
     if len(pending) == 1:
         return _PendingJudgment("clear", path=pending[0].path,
                                 document=pending[0].document)
@@ -5878,7 +5924,14 @@ def _file_blocked(
 
 
 def _ever_typed(document: dict[str, object]) -> bool:
-    return any(field in document for field in ("stranded_at", "typed_as", "paste_started_at", "paste_label"))
+    """Whether typing may ever have reached this pending item, as in Rust.
+
+    The one typing-evidence reading, flag included, because the
+    pending bound's detail promises the prompt was never typed and a
+    narrower list here made that promise about copies carrying a
+    paste write, a sent key or the ``possibly_submitted`` flag alone.
+    """
+    return _typing_may_have_reached(document)
 
 
 def expire_pending(
@@ -6561,6 +6614,61 @@ def _count_reclassified(
             delivered.append(identifier)
 
 
+def _attempt_bound(
+    root: str, path: str, failed: str, document: dict[str, object],
+    identifier: str, attempts: int, max_attempts: int, *,
+    max_artifact_bytes: int | None,
+) -> tuple[str, str | None]:
+    """Judge the attempt count for a pending prompt, delivery lock held.
+
+    A drain asks twice — at the item's turn, and again on the
+    document the reload judgment left after the readiness wait, when
+    a copy that arrived while the lock was dropped can have spent
+    the count — and both asks have to give the same answer, so they
+    share this one reading. Rust's ``attempt_bound`` is the same
+    judgment in the same words. Returns ``clear``, ``filed``,
+    ``cancelled``, or ``blocked`` with the words the drain result
+    carries, so a spent prompt can never end pending under a result
+    that reads delivered.
+    """
+    if attempts < max_attempts:
+        return "clear", None
+    # A retirement that landed while this item was read wins over the
+    # bound: filing it, or writing pending here, would
+    # resurrect it (#2022).
+    if _retired(root, os.path.basename(path)):
+        if os.path.exists(path):
+            _set_aside_retired(root, path, document,
+                               max_artifact_bytes=max_artifact_bytes)
+        return "cancelled", None
+    # At the queue's own bound the prompt is filed, in both editions,
+    # and the prompts behind an ordinary one go on. Behind a barrier
+    # they don't: the gate ranks the filing beside the pending
+    # barriers, so the queue stays held until an operator requeues or
+    # cancels the teaching. Under a caller's smaller budget it stays
+    # pending and this drain stops, as before.
+    if max_attempts >= DEFAULT_MAX_ATTEMPTS:
+        _file_out_of_attempts(
+            path, failed, document,
+            f"out_of_attempts: message {identifier} reached the maximum "
+            f"delivery-attempt count ({attempts} >= {max_attempts}); "
+            "it will not be retried",
+            max_artifact_bytes=max_artifact_bytes)
+        return "filed", None
+    blocked = _bounded_error(
+        f"message {identifier} reached the maximum delivery-attempt count "
+        f"({attempts} >= {max_attempts}); retained pending",
+        max_artifact_bytes,
+    )
+    if (document.get("delivery_state") != "pending"
+            or document.get("delivery_error") != blocked):
+        document["delivery_state"] = "pending"
+        document["delivery_error"] = blocked
+        document["delivery_blocked_at"] = time.time()
+        _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+    return "blocked", blocked
+
+
 def drain(
     client: HerdrClient,
     target: Target,
@@ -6889,34 +6997,17 @@ def _drain(
                                    budget=pacing_budget, state_dir=pacing_state_dir,
                                    recipient=pacing_recipient):
                     continue
-            if attempts >= max_attempts:
-                # At the queue's own bound the prompt is filed, in both
-                # editions, and the prompts behind an ordinary one go on.
-                # Behind a barrier they don't: the gate ranks the filing
-                # beside the pending barriers, so the queue stays held
-                # until an operator requeues or cancels the teaching.
-                # Under a caller's smaller budget it stays pending and this
-                # drain stops, as before.
-                if max_attempts >= DEFAULT_MAX_ATTEMPTS:
-                    _file_out_of_attempts(
-                        path, failed, document,
-                        f"out_of_attempts: message {identifier} reached the maximum "
-                        f"delivery-attempt count ({attempts} >= {max_attempts}); "
-                        "it will not be retried",
-                        max_artifact_bytes=max_artifact_bytes)
-                    quarantined.append(identifier)
-                    continue
-                blocked = _bounded_error(
-                    f"message {identifier} reached the maximum delivery-attempt count "
-                    f"({attempts} >= {max_attempts}); retained pending",
-                    max_artifact_bytes,
-                )
-                if (document.get("delivery_state") != "pending"
-                        or document.get("delivery_error") != blocked):
-                    document["delivery_state"] = "pending"
-                    document["delivery_error"] = blocked
-                    document["delivery_blocked_at"] = time.time()
-                    _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+            bound, detail = _attempt_bound(
+                root, path, failed, document, identifier, attempts, max_attempts,
+                max_artifact_bytes=max_artifact_bytes)
+            if bound == "filed":
+                quarantined.append(identifier)
+                continue
+            if bound == "cancelled":
+                cancelled.append(identifier)
+                continue
+            if bound == "blocked":
+                blocked = detail
                 break
             while attempts < max_attempts:
                 # Readiness is entirely pre-injection. Keep the artifact in inbox while the pane
@@ -7106,7 +7197,6 @@ def _drain(
                     break
                 try:
                     document = _load(path, max_artifact_bytes=max_artifact_bytes)
-                    attempts = _delivery_attempts(document, path)
                 except AgentDeliveryError:
                     break
                 # The copies again on the reloaded item, before the
@@ -7133,7 +7223,21 @@ def _drain(
                         break
                     if judgment.document is not None:
                         document = judgment.document
-                        attempts = _delivery_attempts(document, path)
+                # The count comes from that same document, as at the
+                # turn: a filing or an edit that landed during the
+                # wait may have spent it, and the bound below can't
+                # judge a number this drain read before the wait. A
+                # count that isn't a count quarantines the raw bytes.
+                try:
+                    attempts = _delivery_attempts(document, path)
+                except AgentDeliveryError as exc:
+                    quarantined.append(
+                        _quarantine_raw(
+                            path, failed, outcome="invalid_message", error=str(exc),
+                            max_artifact_bytes=max_artifact_bytes,
+                        )
+                    )
+                    break
                 # The decisive delivery-order check, under the retaken
                 # lock and on the reloaded document. The lock dropped
                 # during the readiness wait, so a barrier may have
@@ -7151,7 +7255,21 @@ def _drain(
                                         max_artifact_bytes=max_artifact_bytes)
                     quarantined.append(identifier)
                     break
-                if attempts >= max_attempts:
+                # The attempt bound again, on the reloaded count: a
+                # copy that arrived during the wait gets the answer
+                # the same document standing at its turn would have
+                # got, rather than staying pending under a result
+                # that reads delivered.
+                bound, detail = _attempt_bound(
+                    root, path, failed, document, identifier, attempts,
+                    max_attempts, max_artifact_bytes=max_artifact_bytes)
+                if bound != "clear":
+                    if bound == "filed":
+                        quarantined.append(identifier)
+                    elif bound == "cancelled":
+                        cancelled.append(identifier)
+                    else:
+                        blocked = detail
                     break
                 # Rendered once before the barrier below, so a failure in it leaves the prompt
                 # pending, and again right before typing, after the durable writes, so the delay
@@ -7475,12 +7593,32 @@ def _drain(
     # blocked, and ahead of the gate below, as the Rust edition
     # orders the clauses: ordinary work passing it hasn't delivered
     # the queue, and claiming delivered with that copy pending would
-    # hide the one prompt an operator has to answer.
-    if held_duplicate is not None and held_duplicate[0] in pending:
+    # hide the one prompt an operator has to answer. A limit, a
+    # deadline or a refusing pane can stop this drain before the held
+    # prompt's turn, so the selected paths are asked once more, as
+    # Rust asks them and as the gate rescan below already does --
+    # up to ``stop_after``, when one bounded it, because the work
+    # behind a start's brief wasn't this drain's to report. The
+    # rescan only reads, so a torn set behind the refusal neither
+    # errors this drain nor hides the holds behind it.
+    duplicate = (held_duplicate if held_duplicate is not None
+                 and held_duplicate[0] in pending else None)
+    if duplicate is None:
+        for path in pending_paths:
+            identifier = os.path.basename(path)[:-5]
+            if identifier in pending:
+                detail = _pending_duplicate_hold(
+                    root, identifier, max_artifact_bytes)
+                if detail is not None:
+                    duplicate = (identifier, detail)
+                    break
+            if identifier == stop_after:
+                break
+    if duplicate is not None:
         if blocked is None:
-            blocked = held_duplicate[1]
+            blocked = duplicate[1]
         elif "held by duplicate queue copies" not in blocked:
-            blocked = f"{blocked}; {held_duplicate[1]}"
+            blocked = f"{blocked}; {duplicate[1]}"
     # Name the gate too. A drain the pane refused at the barrier
     # never visited the prompts behind it, so the standing queue is
     # asked once more about the prompts this drain meant to take --

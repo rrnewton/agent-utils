@@ -3168,6 +3168,88 @@ fn count_reclassified(
     }
 }
 
+/// What the attempt bound did with a pending prompt.
+enum AttemptBound {
+    /// The count is under the bound, so the prompt may type.
+    Clear,
+    /// The queue's own bound filed it possibly submitted.
+    Filed,
+    /// A retirement won over the bound, under this identifier.
+    Cancelled(String),
+    /// A caller's smaller budget kept it pending, in these words.
+    Blocked(String),
+}
+
+/// Judge `attempts` against `max_attempts` for the pending prompt at
+/// `path`, with the delivery lock held. A drain asks twice — at the
+/// item's turn, and again on the document the reload judgment merged
+/// after the readiness wait, when a copy that arrived while the lock
+/// was dropped can have spent the count — and both asks have to give
+/// the same answer, so they share this one reading. Python's
+/// `_attempt_bound` is the same judgment in the same words.
+fn attempt_bound(
+    root: &Path,
+    directories: &QueueDirectories,
+    path: &Path,
+    identifier: &str,
+    document: &Map<String, Value>,
+    attempts: u64,
+    max_attempts: u64,
+) -> AgentResult<AttemptBound> {
+    if attempts < max_attempts {
+        return Ok(AttemptBound::Clear);
+    }
+    // A retirement that landed while this item was read (a hand move
+    // writes no tombstone) wins over the bound: filing it, or writing
+    // pending here, would resurrect it (#2022). A merged copy whose own
+    // deadline passed goes aside the same way.
+    if let Some((reason, detail)) = set_aside_reason(
+        directories,
+        &message_id_from_path(path)?,
+        document,
+        now_millis(),
+    ) {
+        return Ok(AttemptBound::Cancelled(if path.exists() {
+            set_aside(root, directories, path, document.clone(), reason, &detail)?
+        } else {
+            identifier.to_owned()
+        }));
+    }
+    // At the queue's own attempt bound the prompt is filed, its earlier
+    // attempts possibly submitted, and the prompts behind an ordinary
+    // one go on (#2804). Behind a barrier they don't: the gate ranks the
+    // filing in `failed/` beside the pending barriers, in both
+    // editions, so the queue stays held until an operator requeues or
+    // cancels the teaching. Under a caller's smaller per-call budget (a
+    // single-prompt drain's re-probe limit) it stays pending and the
+    // drain stops, as before: the next ordinary drain owns it.
+    if max_attempts >= DEFAULT_MAX_ATTEMPTS {
+        let detail = format!(
+            "{}: message {identifier} reached the maximum delivery-attempt count \
+             ({attempts} >= {max_attempts}); it will not be retried",
+            agent_queue::text::OUT_OF_ATTEMPTS_KIND,
+        );
+        file_undelivered(
+            directories,
+            path,
+            document.clone(),
+            &detail,
+            "possibly_submitted",
+        )?;
+        return Ok(AttemptBound::Filed);
+    }
+    let detail = format!(
+        "message {identifier} reached the maximum delivery-attempt count \
+         ({attempts} >= {max_attempts}); retained pending",
+    );
+    let mut document = document.clone();
+    document.insert("delivery_state".to_owned(), json!("pending"));
+    document.insert("delivery_error".to_owned(), json!(detail));
+    document.insert("delivery_blocked_at".to_owned(), json!(unix_seconds()));
+    atomic_json(path, &Value::Object(document))?;
+    Ok(AttemptBound::Blocked(detail))
+}
+
 /// Serialize and drain a FIFO with production timing.
 pub fn drain<A: AgentApi + ?Sized>(
     client: &A,
@@ -3696,7 +3778,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     continue 'message;
                 }
             }
-            let attempts = match delivery_attempts(&document, &path) {
+            let mut attempts = match delivery_attempts(&document, &path) {
                 Ok(attempts) => attempts,
                 Err(error) => {
                     let identifier = quarantine_raw(
@@ -3783,57 +3865,30 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     continue 'message;
                 }
             }
-            if attempts >= options.max_attempts {
-                // A retirement that landed while this item was read (a hand
-                // move writes no tombstone) wins over the blocked write-back:
-                // writing pending here would resurrect it (#2022).
-                if let Some((reason, detail)) =
-                    set_aside_reason(&directories, &filename_id, &document, now_millis())
-                {
-                    if path.exists() {
-                        cancelled.push(set_aside(
-                            root,
-                            &directories,
-                            &path,
-                            document,
-                            reason,
-                            &detail,
-                        )?);
-                    } else {
-                        cancelled.push(identifier.clone());
-                    }
-                    continue 'message;
-                }
-                // At the queue's own attempt bound the prompt is filed, its earlier attempts
-                // possibly submitted, and the prompts behind an ordinary one go on (#2804).
-                // Behind a barrier they don't: the gate ranks the filing in `failed/`
-                // beside the pending barriers, in both editions, so the queue stays held
-                // until an operator requeues or cancels the teaching. Under a caller's
-                // smaller per-call budget (a single-prompt drain's re-probe limit) it stays
-                // pending and the drain stops, as before: the next ordinary drain owns it.
-                if options.max_attempts >= DEFAULT_MAX_ATTEMPTS {
-                    let detail = format!(
-                        "{}: message {identifier} reached the maximum delivery-attempt count \
-                         ({attempts} >= {}); it will not be retried",
-                        agent_queue::text::OUT_OF_ATTEMPTS_KIND,
-                        options.max_attempts
-                    );
-                    file_undelivered(&directories, &path, document, &detail, "possibly_submitted")?;
+            match attempt_bound(
+                root,
+                &directories,
+                &path,
+                &identifier,
+                &document,
+                attempts,
+                options.max_attempts,
+            )? {
+                AttemptBound::Clear => {}
+                AttemptBound::Filed => {
                     quarantined.push(identifier.clone());
                     continue 'message;
                 }
-                let detail = format!(
-                "message {identifier} reached the maximum delivery-attempt count ({attempts} >= {}); retained pending",
-                options.max_attempts
-            );
-                document.insert("delivery_state".to_owned(), json!("pending"));
-                document.insert("delivery_error".to_owned(), json!(detail));
-                document.insert("delivery_blocked_at".to_owned(), json!(unix_seconds()));
-                atomic_json(&path, &Value::Object(document))?;
-                blocked = Some(detail);
-                blocked_id = Some(identifier.clone());
-                // Not passed over: the prompts behind it keep their order behind it.
-                break 'message;
+                AttemptBound::Cancelled(cancelled_id) => {
+                    cancelled.push(cancelled_id);
+                    continue 'message;
+                }
+                AttemptBound::Blocked(detail) => {
+                    blocked = Some(detail);
+                    blocked_id = Some(identifier.clone());
+                    // Not passed over: the prompts behind it keep their order behind it.
+                    break 'message;
+                }
             }
             // A pane that has not drawn a paste agentctl typed is not taking terminal input, and
             // that paste is still on its way: a new prompt pasted now would land behind or on top
@@ -4170,6 +4225,24 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     continue 'message;
                 }
             }
+            // The count comes from that same document, as at the
+            // turn: the judgment above may have merged a second lane
+            // whose attempts are already spent, and the bound below
+            // can't judge a number this drain read before the wait.
+            // A count that isn't a count quarantines the raw bytes.
+            attempts = match delivery_attempts(&document, &path) {
+                Ok(attempts) => attempts,
+                Err(error) => {
+                    let identifier = quarantine_raw(
+                        &path,
+                        &directories.failed,
+                        "invalid_message",
+                        &error.to_string(),
+                    )?;
+                    quarantined.push(identifier);
+                    continue 'message;
+                }
+            };
             // The reloaded document is what would be claimed, so the raw
             // slash gate runs on it too (#2838): an edit made during the
             // readiness wait is filed, never typed on the earlier look.
@@ -4211,6 +4284,36 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     file_undelivered(&directories, &path, document, &detail, "invalid_message")?;
                     quarantined.push(identifier.clone());
                     continue 'message;
+                }
+            }
+
+            // The attempt bound again, on the merged count: a copy
+            // that arrived during the wait gets the answer the same
+            // document standing at its turn would have got, and a
+            // spent prompt never starts a batch either.
+            match attempt_bound(
+                root,
+                &directories,
+                &path,
+                &identifier,
+                &document,
+                attempts,
+                options.max_attempts,
+            )? {
+                AttemptBound::Clear => {}
+                AttemptBound::Filed => {
+                    quarantined.push(identifier.clone());
+                    continue 'message;
+                }
+                AttemptBound::Cancelled(cancelled_id) => {
+                    cancelled.push(cancelled_id);
+                    continue 'message;
+                }
+                AttemptBound::Blocked(detail) => {
+                    blocked = Some(detail);
+                    blocked_id = Some(identifier.clone());
+                    // Not passed over: the prompts behind it keep their order behind it.
+                    break 'message;
                 }
             }
 

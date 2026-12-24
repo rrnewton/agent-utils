@@ -6831,7 +6831,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// claim exempts exactly these copies beside the journal it
     /// owns, which is what makes the rerun reachable at all, and
     /// both sides judge a copy the same way: the owned document
-    /// whole, but for the phase and `brief_owed`. Naming the lane
+    /// whole, but for the phase, `brief_owed` and the departure
+    /// account a reprepare patches into the current copy alone.
+    /// Naming the lane
     /// isn't enough on either side, so a second operation that
     /// appeared during the handoff keeps its journal and fences
     /// the lane in its own words rather than going in this sweep.
@@ -9327,16 +9329,37 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             // Revive ownership, rediscovered by canonical name: the
             // entry looked the requested name up, so an alias missed
-            // it. This operation's own revive journal stands beside
-            // its journal and its saved target; a bare revive before
-            // any target save is a stranger's.
+            // it. This operation can leave a revive journal in two
+            // places, and each has its own proof. The original
+            // relaunch revives the generation the journal's document
+            // names, beside the marker its saved target carries, so
+            // a bare revive before any target save stays a
+            // stranger's. A handoff rerun that revives a lane which
+            // died since revives the live generation instead, and
+            // the document still names the original: what proves
+            // that revive this operation's is the journal itself,
+            // standing in `handoff` at that revive's old token,
+            // since only a saved target and a minted token put it
+            // there. The marker can't be part of the second proof,
+            // because success clears it before unlinking the journal
+            // and a crash in that window leaves a handoff beside no
+            // marker at all, which the rerun already reads its facts
+            // from. Asking only the first proof wedged the lane for
+            // good, with this claim sending the operator to a bare
+            // revive that the journal fences straight back here.
             let standing_revive = journals(&self.registry)?
                 .into_iter()
                 .find(|journal| journal.name == name);
             let own_revive = match (&prior, &standing_revive) {
                 (Some(doc), Some(journal))
-                    if doc["token"].as_str() == Some(journal.old_token.as_str())
-                        && record.extra.contains_key("harness_switch") =>
+                    if (doc["token"].as_str() == Some(journal.old_token.as_str())
+                        && record.extra.contains_key("harness_switch"))
+                        || (doc["phase"] == "handoff"
+                            && journal_path
+                                == self
+                                    .registry
+                                    .join(".restarts")
+                                    .join(format!("{}.json", journal.old_token))) =>
                 {
                     Some(name)
                 }
@@ -10069,20 +10092,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         // The reruns need opposite answers rather than one sentence. A
-        // handoff journal with no revive journal beside it stands
-        // after the new token minted, so its rerun clears the old
-        // token's markers or finds them gone and prepares nobody,
-        // whether the lane still runs or died since. A pending revive
-        // journal keeps its departure instead: its phase is certain
-        // only under the revive's locks, so the loop decides resume
-        // there, and clearing the marker here would let a delegate
-        // report land under the old generation before the loop ever
-        // checked the nonce. Here the attempt is restored from the
-        // journal, or prepared when a crash fell before any marker
-        // stood.
+        // handoff journal stands after the new token minted, so its
+        // rerun clears the old token's markers or finds them gone and
+        // prepares nobody, whether the lane still runs, died since,
+        // or died and then crashed inside the revive this rerun
+        // itself started: that revive ran plain, with the departure
+        // already settled, and preparing one now would move the new
+        // lane's reports on the rerun where the run that didn't crash
+        // moved none, then re-prepare under the resume round and patch
+        // a fresh nonce into this journal alone. A pending revive from
+        // an earlier phase keeps its departure instead: its phase is
+        // certain only under the revive's locks, so the loop decides
+        // resume there, and clearing the marker here would let a
+        // delegate report land under the old generation before the
+        // loop ever checked the nonce. There the attempt is restored
+        // from the journal, or prepared when a crash fell before any
+        // marker stood.
         let revive_departure = if !severing {
             None
-        } else if handoff_pending && !revive_pending {
+        } else if handoff_pending {
             // The whole token set the new generation replaced, from
             // the journal's own old record where it stands: a severed
             // candidate kept no former tokens to read them from, and

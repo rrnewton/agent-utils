@@ -3805,14 +3805,21 @@ pub(super) struct RestartJournalPin {
 /// Whether two restart journals are copies of one switch or
 /// replace. The move under the token a revive minted copies the
 /// document whole and changes only the phase, then unlinks the
-/// old file, and a later handoff records or clears `brief_owed`
-/// in the current copy alone. A crash between the copy and the
-/// unlink therefore leaves documents that agree on everything
-/// else: the lane, the old token and record, the fresh session,
-/// the target, the brief, the departure and when the operation
-/// started. A second operation for the same lane can't agree on
-/// all of that, so it stays a stranger however it names itself.
-/// Ordinary restarts make no such copy and never qualify.
+/// old file. Two later facts land in the current copy alone, so
+/// a copy can't follow either of them: a handoff records or
+/// clears `brief_owed`, and a resume round that re-prepares a
+/// severing departure patches its fresh nonce and moved reports
+/// in as `departure`. Neither says which operation this is, and
+/// judging either as identity would turn the operation's own
+/// copy into a stranger in the middle of the round that owns it,
+/// with every later rerun meeting the same patched shape at its
+/// claim. A crash between the copy and the unlink therefore
+/// leaves documents that agree on everything else: the lane, the
+/// old token and record, the fresh session, the target, the brief
+/// and when the operation started. A second operation for the
+/// same lane can't agree on all of that, so it stays a stranger
+/// however it names itself. Ordinary restarts make no such copy
+/// and never qualify.
 pub(super) fn same_switch_operation(a: &Value, b: &Value) -> bool {
     fn normalized(document: &Value) -> Option<Value> {
         if !document.get("harness_switch").is_some_and(Value::is_object) {
@@ -3823,6 +3830,7 @@ pub(super) fn same_switch_operation(a: &Value, b: &Value) -> bool {
             document.remove("phase");
             if let Some(replace) = document.get_mut("replace").and_then(Value::as_object_mut) {
                 replace.remove("brief_owed");
+                replace.remove("departure");
             }
         }
         Some(document)
@@ -3893,8 +3901,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     // journal move and the old unlink would block it just as
     // surely. A second operation reserving either name still
     // stands in the set and still wins, because a copy has to
-    // agree with the owned document on everything but the phase
-    // and `brief_owed`.
+    // agree with the owned document on everything but the phase,
+    // `brief_owed` and the departure account.
     pub(super) fn pending_journal_names_beside(
         &self,
         own_restart: Option<&Path>,

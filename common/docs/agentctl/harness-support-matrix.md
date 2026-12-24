@@ -208,7 +208,13 @@ exact original in `raw_text` (else `text`).
   it with an `out_of_attempts:` error, Python's ordinary prompts included,
   and ordinary work behind that filing continues where a filed barrier
   keeps holding. A smaller per-call budget keeps the prompt pending and
-  stops that drain instead. Watch tells the
+  stops that drain instead, with the result saying pending rather than
+  delivered. Both editions judge the count again on the document the
+  reload merged after readiness, through the same judgement as at the
+  turn, so a copy arriving during the unlocked wait with a spent count
+  files, stays pending under a smaller budget, or goes aside where a
+  retirement or a passed `not_after` wins; it never types or starts a
+  batch, and no harness cell diverges here. Watch tells the
   sender and the coordinator once each (`report_undelivered` in
   `rs/agentctl/src/agent_watch.rs`), and names the prompt a drain stops at
   by id, age and reason.
@@ -874,17 +880,28 @@ a proven non-arrival and the latest release stands with its own
 reason, while copies that disagree on the identifier, the text, the
 original text, the delivery order, raw-slash provenance or a
 `send_kind` both carry refuse by name with nothing written or moved,
-as an unreadable duplicate and a copy naming a different id than its
-file do; a kind only one copy carries wins over an absent or `null`
-one, and a missing `id` leaves the file name in charge. The claim
+as an unreadable duplicate and a copy in a judged set naming a
+different id than its file do; a kind only one copy carries wins over
+an absent or `null`
+one, and a missing `id` leaves the file name in charge. A lone misnamed
+pending item, with no other copy or tombstone beside it, isn't such a
+set: both editions keep its established drain path and type it under
+the document's own id, where a resend and a receipt reading the copies
+for a named id error on the mismatch. The claim
 judges the set before typing in every column that drains — a pane
-drain at the item's turn and again after readiness, the wrapper in
+drain at the item's turn and again after readiness, attempt count
+included, the wrapper in
 its scan and again under the lock, batches included. A processed
 record with no claim in flight settles the set, a tombstone or a
 cancelled copy retires it, and a claim in flight or a decisive filing
 holds just that item, with the pane drain's result naming the first
-duplicate hold still pending rather than claiming the queue delivered
-around it. Decisive means any copy in `failed/`, any barrier filing
+duplicate hold still pending among the prompts it selected rather than
+claiming the queue delivered
+around it. Both editions rescan those selected paths read-only when a
+limit, a deadline or a refusing pane stops the drain first, keeping
+the stopping reason first and the hold ahead of the gate; work the
+drain wasn't asked to take, a Python start's `stop_after` included,
+stays out of its answer. Decisive means any copy in `failed/`, any barrier filing
 released or not, or an ordinary archive that's unsafe; a safe
 ordinary archive alone doesn't bar a fresh pending copy, which types
 without importing filing stamps while the delivery consolidates the
@@ -912,9 +929,16 @@ refuses a delivery, while the proof scan skips that live claim; a
 lone torn filing stays forensic and a lone delivery moves without a
 reread. Withdrawal takes every pending copy, and expiry judges
 duplicates once per identifier rather than relabelling typed or filed
-work expired.
+work expired. Both editions read the one typing-evidence list there,
+the `possibly_submitted` flag alone included, so a clear copy beside a
+safe archive carrying any typing stamp stays pending instead of ending
+"never typed".
 There's no requeue verb, and there's no multiple-phase limit in a
-resend either: both editions read every copy and answer a claim in
+resend or a receipt either. The queue crate's single-phase lookup
+(`message_artifact`, and `message_state` and `settled_message` over it)
+still errors with no paths on several ordinary phases, so agent-teams,
+which asks that lookup, still meets it; a caller answering duplicates
+reads the copies itself. In a resend, both editions read every copy and answer a claim in
 flight, a processed record, a decisive filing, a cancelled copy and
 only then pending, where Rust used to refuse several phases outright
 and Python took whichever sorted first. Ordinary archives alone stay
@@ -1721,12 +1745,19 @@ it only reports records without a profile (owner rule 257).
   pending, held or in-flight teaching keeps the journal either way, as does
   a notice that couldn't be queued or any other owed work. The rerun also
   revives a lane that died after its journal was kept, under ordinary
-  revive rules, and a handoff-phase journal never takes the exit path,
+  revive rules, and the claim owns the revive that handoff itself
+  started where a crash interrupted it: the journal standing in
+  `handoff` at that revive's old token is the proof, marker or no
+  marker, while a bare revive before any target was saved stays a
+  stranger's and an unproven `launching` candidate still needs the
+  explicit `--abandon-candidate` first. A handoff-phase journal never
+  takes the exit path,
   whatever the marker says. A crash during the journal move can leave a
   duplicate, since the handoff copy lands before the old unlink on
   purpose. The claim, the rerun's revive and the handoff rename own a
-  copy that agrees with the current journal on everything but the phase
-  and `brief_owed`, while a second operation for the lane still refuses;
+  copy that agrees with the current journal on everything but the phase,
+  `brief_owed` and the departure account, while a second operation for
+  the lane still refuses;
   success removes only copies of the operation it finished, duplicates
   first, then the marker, then its own journal, and a copy that won't go
   leaves the reachable handoff standing. A malformed journal fails
@@ -2385,7 +2416,13 @@ together, legacy pair included. A pending, held or in-flight item keeps the
 journal either way, because a drain can still land it, and other owed work
 keeps it too. The rerun revives a lane that died after its journal was kept,
 under ordinary revive rules, which is what makes a dead legacy replace
-reachable, and a handoff-phase journal never takes the exit path, with
+reachable, and it finishes the revive its own handoff started where a
+crash interrupted that revive. The handoff journal standing at the
+revive's old token proves that revive this operation's, even beside a
+crash copy, a re-prepared departure or a marker success already cleared;
+a bare revive before the target save stays a stranger's, a severing
+handoff prepares nobody, and an unproven candidate still needs the
+explicit abandonment. A handoff-phase journal never takes the exit path, with
 the rerun owning a crash copy of its own operation beside the current
 journal — the move copies the document whole before unlinking the old
 file — and success removing only that operation's copies, duplicates
@@ -2397,8 +2434,10 @@ relaunch is done, since that journal stands under the old token and the
 next restart's stale sweep would take it regardless; the note names an
 undelivered teaching and the barrier stays the fence. Paused lanes queue
 restore and restart notices internally behind the barrier. Before a
-rerun writes, only an exact pending, in-flight or
-processed copy counts as done beside an operator-cancelled or released one;
+rerun writes, only a pending, in-flight or
+processed copy matching the text, the delivery order and the lane
+counts as done beside an operator-cancelled or released one, its own
+`send_kind` unchecked and left standing;
 failed, expired, wrong-lane and mismatched copies error with no half pair
 and nothing carried, a non-replace fresh pair judged that way in both
 editions, while a replace brief keeps its phase for the switch journal and
