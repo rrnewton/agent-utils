@@ -859,6 +859,25 @@ pub struct SummariesConfig {
     /// and returns the lookup's diagnostics (`#2232`). Default off; set it only on
     /// a local test server that `vibe-talk wtf-replay` drives.
     pub wtf_probe: bool,
+    /// Channels that get one unattended daily Discuss summary, by id or `*`
+    /// name pattern against the id and configured label (`#3233
+    /// vibe-talk-glossary-calibration`). Empty, the default, means the daily
+    /// job spends nothing at all. Naming a channel is the operator's explicit
+    /// decision to spend at most four summary chunks plus a merge per channel per 24 hours,
+    /// plus the bounded glossary lookups below.
+    pub daily_channels: Vec<String>,
+    /// The most messages one daily summary reads from its channel's cache.
+    /// The context builder caps the body text again, so this bounds both the
+    /// cache walk and what one model call can carry.
+    pub daily_max_messages: usize,
+    /// The most unknown terms one daily run tries to define for one channel.
+    /// Zero keeps the summary and skips the glossary cycle.
+    pub daily_glossary_terms: usize,
+    /// Whether terms the deeper search couldn't define may be put to the
+    /// channel's coding agent in one batched question per channel per day.
+    /// Off by default and separate from `daily_channels` on purpose: this one
+    /// posts unattended in the bot's name, and only to a writable channel.
+    pub daily_ask_coding_agent: bool,
     /// A direct Messages API summariser, when `[summaries.llm]` is present. `#233 llm-summarizer`.
     ///
     /// When present it is THE summariser, and it is also the one that names threads; see
@@ -886,6 +905,10 @@ impl Default for SummariesConfig {
             catchup_unknown_terms_log: false,
             wtf_lookup_log: true,
             wtf_probe: false,
+            daily_channels: Vec::new(),
+            daily_max_messages: DEFAULT_DAILY_MAX_MESSAGES,
+            daily_glossary_terms: DEFAULT_DAILY_GLOSSARY_TERMS,
+            daily_ask_coding_agent: false,
             llm: None,
         }
     }
@@ -1248,6 +1271,18 @@ impl LlmConfig {
 /// How many of a channel's newest messages one Discuss read covers when `[summaries]` names
 /// no `catchup_window_messages`. `catchup-side-agent`.
 pub const DEFAULT_CATCHUP_WINDOW_MESSAGES: usize = 150;
+
+/// The most messages one daily summary reads when `[summaries]` names no
+/// `daily_max_messages`. A busy day can pass it, and the saved window then
+/// says it was truncated rather than pretending it covered the whole day.
+pub const DEFAULT_DAILY_MAX_MESSAGES: usize = 500;
+/// The hardest bound on `daily_max_messages`: the recap walk's own ceiling.
+pub const MAX_DAILY_MESSAGES: usize = 2_000;
+/// Unknown terms one daily run tries to define per channel, by default.
+pub const DEFAULT_DAILY_GLOSSARY_TERMS: usize = 3;
+/// The hardest bound on `daily_glossary_terms`, so one noisy day can't turn
+/// the glossary cycle into the expensive part of the job.
+pub const MAX_DAILY_GLOSSARY_TERMS: usize = 10;
 
 /// The most warm-up reference one Discuss read carries when `[summaries]` names no
 /// `catchup_warmup_max_chars`: about 1,500 tokens of READMEs and glossary — small
@@ -2384,6 +2419,10 @@ struct FileSummaries {
     catchup_unknown_terms_log: Option<bool>,
     wtf_lookup_log: Option<bool>,
     wtf_probe: Option<bool>,
+    daily_channels: Option<Vec<String>>,
+    daily_max_messages: Option<usize>,
+    daily_glossary_terms: Option<usize>,
+    daily_ask_coding_agent: Option<bool>,
     llm: Option<FileLlm>,
 }
 
@@ -3823,6 +3862,21 @@ fn summaries_config(
             .unwrap_or(defaults.catchup_unknown_terms_log),
         wtf_lookup_log: file.wtf_lookup_log.unwrap_or(defaults.wtf_lookup_log),
         wtf_probe: file.wtf_probe.unwrap_or(defaults.wtf_probe),
+        daily_channels: file
+            .daily_channels
+            .unwrap_or_default()
+            .into_iter()
+            .map(|channel| channel.trim().to_owned())
+            .collect(),
+        daily_max_messages: file
+            .daily_max_messages
+            .unwrap_or(defaults.daily_max_messages),
+        daily_glossary_terms: file
+            .daily_glossary_terms
+            .unwrap_or(defaults.daily_glossary_terms),
+        daily_ask_coding_agent: file
+            .daily_ask_coding_agent
+            .unwrap_or(defaults.daily_ask_coding_agent),
         llm,
     };
     for (index, rule) in summaries.catchup_glossaries.iter().enumerate() {
@@ -3839,6 +3893,44 @@ fn summaries_config(
         return Err(ConfigError::Invalid {
             field: "summaries.catchup_window_messages".to_owned(),
             detail: "must be at least 1, or a Discuss read covers no messages at all".to_owned(),
+        });
+    }
+    if summaries
+        .daily_channels
+        .iter()
+        .any(|channel| channel.is_empty())
+    {
+        return Err(ConfigError::Invalid {
+            field: "summaries.daily_channels".to_owned(),
+            detail: "every entry must name a channel id or a * name pattern".to_owned(),
+        });
+    }
+    if summaries.daily_max_messages == 0 || summaries.daily_max_messages > MAX_DAILY_MESSAGES {
+        return Err(ConfigError::Invalid {
+            field: "summaries.daily_max_messages".to_owned(),
+            detail: format!(
+                "must be from 1 to {MAX_DAILY_MESSAGES} messages for one daily summary, not {}",
+                summaries.daily_max_messages
+            ),
+        });
+    }
+    if summaries.daily_glossary_terms > MAX_DAILY_GLOSSARY_TERMS {
+        return Err(ConfigError::Invalid {
+            field: "summaries.daily_glossary_terms".to_owned(),
+            detail: format!(
+                "must be at most {MAX_DAILY_GLOSSARY_TERMS} terms per channel per day, not {}",
+                summaries.daily_glossary_terms
+            ),
+        });
+    }
+    if summaries.daily_ask_coding_agent
+        && (summaries.daily_channels.is_empty() || summaries.daily_glossary_terms == 0)
+    {
+        return Err(ConfigError::Invalid {
+            field: "summaries.daily_ask_coding_agent".to_owned(),
+            detail: "needs named daily channels and a non-zero daily_glossary_terms, or the \
+                     switch would look live while no daily run could ever ask anything"
+                .to_owned(),
         });
     }
     if summaries.thread_naming_interval_seconds > MAX_THREAD_NAMING_INTERVAL_SECONDS {

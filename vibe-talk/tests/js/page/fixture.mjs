@@ -5182,13 +5182,14 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       // `page.glossaryTerms` (`page.glossaryTermsStatus` other than 200 fails the read, and
       // `page.glossaryTermsHold`, a promise, holds it), and one WTF? lookup, answered by
       // `page.glossaryLookup`. The server's shapes; tests/glossary_lookup.rs holds the real routes.
-      if (String(path) === "/api/v1/glossary/terms") {
+      if (String(path).startsWith("/api/v1/glossary/terms")) {
         page.glossaryTermReads += 1;
         if (page.glossaryTermsHold) await page.glossaryTermsHold;
         if (page.glossaryTermsStatus !== 200) {
           return json(page.glossaryTermsStatus, { error: "unavailable", detail: "the glossary could not be read" });
         }
-        return json(200, { terms: page.glossaryTerms });
+        const held = new URL(String(path), "https://fixture.invalid").searchParams.get("channel");
+        return json(200, { terms: page.glossaryTermsByChannel?.[held] ?? page.glossaryTerms });
       }
       if (/^\/api\/v1\/channels\/[^/]+\/glossary\/lookup$/.test(String(path)) && (options && options.method) === "POST") {
         const body = JSON.parse(options.body);

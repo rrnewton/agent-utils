@@ -33,10 +33,11 @@ pub const MAX_DEFINITION_CHARS: usize = 240;
 
 /// Whether learned (dynamic) entries may join the Discuss warm-up.
 ///
-/// Off by the owner's rule for the first slice: learned entries are
-/// popover-only (stored, shown in the popover and as glossary links) and
-/// the warm-up stays reviewed-only. Flipping this one constant is the
-/// whole enable change once the owner approves it.
+/// Off by default: learned entries are popover-only (stored, shown in the
+/// popover and as glossary links) and the warm-up stays reviewed-only.
+/// Naming daily summary channels opens the warm-up to relevant learned
+/// entries too (`#3233`), because that cycle exists so later summaries know
+/// the terms; this constant would open it without the daily job.
 pub const DYNAMIC_IN_WARMUP: bool = false;
 
 /// Where a definition's evidence lives.
@@ -94,6 +95,11 @@ pub struct DynamicEntry {
     /// Only the exact case links (`vibe-talk-glossary-case-sensitive`).
     #[serde(default)]
     pub case_sensitive: bool,
+    /// The channel this definition was learned for. `None` is a legacy row:
+    /// it still answers a popover, but it doesn't enter any warm-up, because
+    /// a slug from one project mustn't gloss the same words in another.
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 /// Normalize a term to its identity: trimmed, whitespace-collapsed, case-folded.
@@ -131,25 +137,39 @@ pub fn parse_rows(text: &str) -> Vec<DynamicEntry> {
         .collect()
 }
 
-/// The live entries in `rows`: the latest row per `norm` wins, tombstones
-/// remove, order is first-learned order.
+/// The live entries in `rows`: the latest row per channel and `norm` wins,
+/// tombstones remove, order is first-learned order.
 #[must_use]
 pub fn live_entries(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
-    let mut order: Vec<String> = Vec::new();
-    let mut latest: std::collections::HashMap<String, DynamicEntry> =
+    let mut order: Vec<(Option<String>, String)> = Vec::new();
+    let mut latest: std::collections::HashMap<(Option<String>, String), DynamicEntry> =
         std::collections::HashMap::new();
     for row in rows {
-        if !latest.contains_key(&row.norm) {
-            order.push(row.norm.clone());
+        let key = (row.channel.clone(), row.norm.clone());
+        if !latest.contains_key(&key) {
+            order.push(key.clone());
         }
-        latest.insert(row.norm.clone(), row.clone());
+        latest.insert(key, row.clone());
     }
     order
         .iter()
-        .filter_map(|norm| latest.get(norm))
+        .filter_map(|key| latest.get(key))
         .filter(|row| !row.deleted && !row.definition.trim().is_empty())
         .cloned()
         .collect()
+}
+
+/// Entries for one channel, scoped rows ahead of legacy ones.
+#[must_use]
+pub fn for_channel(entries: Vec<DynamicEntry>, channel: Option<&str>) -> Vec<DynamicEntry> {
+    let mut held: Vec<_> = entries
+        .into_iter()
+        .filter(|row| {
+            channel.is_none_or(|held| row.channel.as_deref().is_none_or(|scope| scope == held))
+        })
+        .collect();
+    held.sort_by_key(|row| row.channel.is_none());
+    held
 }
 
 /// Load the live dynamic entries for `state_dir` (empty when no file exists).
@@ -237,6 +257,7 @@ mod tests {
             created: "2026-11-23T00:00:00Z".to_owned(),
             deleted: false,
             case_sensitive: false,
+            channel: None,
         }
     }
 
@@ -278,6 +299,17 @@ mod tests {
         let row = entry("Family A test fix", "the fix for the family.");
         let text = format!("{}\nnot json\n", row_line(&row));
         assert_eq!(parse_rows(&text), vec![row]);
+    }
+
+    #[test]
+    fn a_scoped_definition_wins_over_a_legacy_one() {
+        let mut scoped = entry("moonbase", "this channel's job");
+        scoped.channel = Some("c1".to_owned());
+        let mut other = entry("moonbase", "another channel's job");
+        other.channel = Some("c2".to_owned());
+        let held = for_channel(vec![entry("moonbase", "legacy"), scoped, other], Some("c1"));
+        assert_eq!(held[0].definition, "this channel's job");
+        assert_eq!(held.len(), 2);
     }
 }
 

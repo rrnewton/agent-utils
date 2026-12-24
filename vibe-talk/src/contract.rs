@@ -2463,6 +2463,11 @@ pub struct DiscussSummary {
     pub covered_ids: Vec<MessageId>,
     /// The cited subset of `covered_ids`, first-citation order.
     pub cited_ids: Vec<MessageId>,
+    /// Exact citation addresses the server shaped into `text`. Update trusts
+    /// these recorded addresses when it re-renders merged sections; it never
+    /// parses addresses back out of model prose. Absent in legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_addresses: Option<Vec<String>>,
     /// The latest incremental Update's cited ids (`#1388` landing 2): the page
     /// draws their bullets/sections green until read or the next Update.
     /// Absent in records saved before the field existed.

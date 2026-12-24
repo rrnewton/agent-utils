@@ -36,7 +36,10 @@ export const CANNED_PROMPTS: readonly CannedPrompt[] = [
     // confident, wrong summaries, which is a failure this project has already paid for once. So
     // this asks for what the digest genuinely provides. The full argument, with code anchors, is
     // in ai_docs/UNREAD_STATUS_20260819.md; building the capability is a separate feature.
-    text: "Summarize the recent messages from the coding agent in this channel.",
+    text:
+      "Summarize the recent messages from the coding agent in this channel. Explain what " +
+      "changed for the product first, then keep disk, build, test, deploy, or other ops " +
+      "churn separate, and don't make that churn sound like product progress.",
     said: "Asked for a summary of the recent messages in the channel.",
   },
   {
@@ -50,8 +53,9 @@ export const CANNED_PROMPTS: readonly CannedPrompt[] = [
     // report on itself.
     text:
       "Tell the coding agent to summarize what it has accomplished since last interacting with " +
-      "the user, not assuming the user has read any updates in the intervening time, and list " +
-      "out any blockers or items that are waiting on the human user.",
+      "the user, not assuming the user has read any updates in the intervening time. It " +
+      "should explain product changes first, keep ops and infrastructure churn in its own " +
+      "part, and list out any blockers or items that are waiting on the human user.",
     said: "Asked the coding agent for progress and blockers.",
   },
 ];

@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 
 import {
-  CHANNEL, CSS, SCRIPT, assertMarkupContains, brokenModule, focusName, focused, press, quotePage, rowWithId, test,
+  CHANNEL, CSS, OTHER_CHANNEL, SCRIPT, readChannel, serveByChannel, message, assertMarkupContains, brokenModule, focusName, focused, press, quotePage, rowWithId, test,
   untilDeepLink, wordsIn,
 } from "./fixture.mjs";
 
@@ -82,6 +82,12 @@ async function pressWtf(page, words = "about the runner") {
 /** A known term in a message, as the linker draws one, and a tap on it (the fixture's DOM has no tree walker). */
 async function tapDefinedTerm(page, term = "deploy") {
   const row = rowWithId(page, "1000000000000000002");
+  // The term list is read on the first selection, as on a page; the button stands after it,
+  // as the linker (no tree walker here) would have left it.
+  await page.selectText(wordsIn(rowWithId(page, "1000000000000000001")), null, "the first");
+  await page.settle();
+  await page.clearSelection();
+  await page.settle();
   const button = page.document.createElement("button");
   button.className = "glossary-term";
   button.textContent = term;
@@ -90,11 +96,6 @@ async function tapDefinedTerm(page, term = "deploy") {
   button.closest = (selector) => (selector === ".glossary-term" ? button : null);
   const popover = page.el("glossary-popover");
   popover.contains = (node) => { for (let at = node; at; at = at.parentNode) if (at === popover) return true; return false; };
-  // The term list is read on the first selection, as on a page.
-  await page.selectText(wordsIn(rowWithId(page, "1000000000000000001")), null, "the first");
-  await page.settle();
-  await page.clearSelection();
-  await page.settle();
   await page.documentEvent("click", tap(button));
   await page.settle();
   return button;
@@ -490,4 +491,66 @@ test("`#3211`: candidate is editable, failure offers Ask the coding agent", asyn
   await page.settle();
   assert.match(page.el("glossary-popover-body").textContent, /Couldn't define/);
   assert.equal(page.el("glossary-popover-ask").hidden, false);
+});
+
+test("`#3233`: glossary terms stay in their channel, and a same-channel refetch keeps the button", async () => {
+  const page = await glossaryPage(PHONE, { arrange: (p) => {
+    p.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+    p.glossaryTermsByChannel = {
+      [CHANNEL.id]: TERMS,
+      // "deploy" is in both lists, with different meanings: only the channel check unlinks it.
+      [OTHER_CHANNEL.id]: [
+        { term: "deploy", definition: "The other channel's deployment.", origin: "dynamic", source: null },
+        { term: "moonbase", definition: "The other channel's job.", origin: "dynamic", source: null },
+      ],
+    };
+  } });
+  serveByChannel(page, {
+    [CHANNEL.id]: page.messages,
+    [OTHER_CHANNEL.id]: [message({ id: "3100000000000000002", channel_id: OTHER_CHANNEL.id, content: "deploy and moonbase" })],
+  });
+  const insert = (rowId, term) => {
+    const b = page.document.createElement("button");
+    b.className = "glossary-term"; b.textContent = term; b.setAttribute("data-glossary-term", term);
+    wordsIn(rowWithId(page, rowId)).append(b);
+    b.closest = (sel) => (sel === ".glossary-term" ? b : null);
+    return b;
+  };
+  const select = async (rowId, words) => { await page.selectText(wordsIn(rowWithId(page, rowId)), null, words); await page.settle(); await page.clearSelection(); await page.settle(); };
+
+  // First channel: terms load on selection, then the buttons stand as the linker left them.
+  await select("1000000000000000001", "the first");
+  assert.equal(page.glossaryTermReads, 1);
+  const deploy = insert("1000000000000000002", "deploy");
+  const runner = insert("1000000000000000002", "runner");
+  await page.documentEvent("click", tap(deploy)); await page.settle();
+  assert.equal(page.el("glossary-popover-term").textContent, "deploy");
+  assert.match(page.el("glossary-popover-body").textContent, /test fleet/);
+
+  // Same-channel refetch through the glossary panel, with runner dropped server-side.
+  page.glossaryTermsByChannel[CHANNEL.id] = TERMS.filter((t) => t.term !== "runner");
+  await openGlossary(page);
+  assert.equal(page.glossaryTermReads, 2, "the panel did not refetch");
+  assert.ok(deploy.parentNode, "a same-channel refetch replaced the standing button");
+  assert.equal(runner.parentNode, null, "a dropped term stayed linked");
+  await page.el("glossary-panel-close").click(); await page.settle();
+  assert.equal(page.el("glossary-popover").hidden, true);
+
+  // Switch: buttons standing in the log when the new channel's terms arrive must go,
+  // deploy included even though the new list has its own deploy.
+  await readChannel(page, OTHER_CHANNEL.id);
+  const staleDeploy = insert("3100000000000000002", "deploy");
+  const staleZephyr = insert("3100000000000000002", "Zephyr cache");
+  await page.documentEvent("click", tap(staleZephyr)); await page.settle();
+  assert.equal(page.el("glossary-popover").hidden, true, "a click before the new terms arrived opened the old channel's term");
+  await select("3100000000000000002", "moonbase");
+  assert.equal(page.glossaryTermReads, 3, "the switch did not fetch the other channel's terms");
+  assert.equal(staleDeploy.parentNode, null, "the first channel's deploy stayed linked after the switch");
+  assert.equal(staleZephyr.parentNode, null, "a term the other channel lacks stayed linked");
+  await page.documentEvent("click", tap(staleZephyr)); await page.settle();
+  assert.equal(page.el("glossary-popover").hidden, true, "a stale click opened the first channel's term");
+  const moon = insert("3100000000000000002", "moonbase");
+  await page.documentEvent("click", tap(moon)); await page.settle();
+  assert.equal(page.el("glossary-popover-term").textContent, "moonbase");
+  assert.match(page.el("glossary-popover-body").textContent, /other channel's job/);
 });

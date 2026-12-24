@@ -1028,6 +1028,7 @@ async fn main() -> anyhow::Result<()> {
         added_channels: Arc::new(std::sync::RwLock::new(Vec::new())),
         hidden_channels: Arc::new(std::sync::RwLock::new(std::collections::BTreeSet::new())),
         channel_registration_lock: Arc::new(tokio::sync::Mutex::new(())),
+        discuss_record_locks: Arc::default(),
         voice_health_budget: Arc::new(vibe_talk::voice_health::LogBudget::new()),
         voice_end_budget: Arc::new(vibe_talk::voice_health::LogBudget::new()),
         scroll_trace_budget: Arc::new(vibe_talk::voice_health::LogBudget::new()),
@@ -1352,6 +1353,19 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     tokio::spawn(vibe_talk::service_health::run(state.clone()));
+    // `#3233 vibe-talk-glossary-calibration`. Daily Discuss summaries exist
+    // only where `[summaries] daily_channels` names a channel; the wording is
+    // [`vibe_talk::http::daily`]'s own, and it's where the warning lives when a
+    // named channel's attempt fails.
+    if !state.config.summaries.daily_channels.is_empty() {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if state.startup_probe.ready().await {
+                state.message_cache.first_checks(FIRST_CHECKS_WAIT).await;
+                vibe_talk::http::daily::run_forever(state).await;
+            }
+        });
+    }
     // `#1998 vibe-talk-github-helper-health-fallback`: check the documents
     // GitHub login helper at startup, then on a heartbeat. A check drops
     // the token it obtains; only the standing is kept, for `/healthz`, and

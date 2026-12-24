@@ -91,6 +91,8 @@ export interface CatchupAnswer {
   /** Terms the answer said it did not understand (`#1351`), drawn collapsed. */
   unknown_terms: string[];
   stamp: CatchupStamp | null;
+  /** `#3233`: an unattended daily summary over 24 hours, read or not. */
+  daily?: boolean;
 }
 
 /** Where a catch-up is aimed: the parent channel always, and a thread where one is open. */
@@ -558,6 +560,7 @@ function asSavedAnswer(value: unknown): { answer: CatchupAnswer; created_ms: num
       text: typeof record.text === "string" ? record.text : "",
       text_html: typeof record.text_html === "string" ? record.text_html : "",
       unknown_terms: stringsOf(record.unknown_terms),
+      daily: record.view === "daily",
       stamp: rawStamp === null ? null : {
         context_ms: numberOrNull(rawStamp.context_ms) ?? 0,
         model_ms: numberOrNull(rawStamp.model_ms) ?? 0,
@@ -1632,7 +1635,11 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       strikeIndex.replace(group, root as never, {
         fresh: new Set(fresh),
         // The timeline strikes earlier summaries only, never a follow-up turn.
-        within: group === "timeline" ? (el) => hasWord(el, "discuss-old-body") : undefined,
+        // A daily summary covers its day read or not (#3233), so read state
+        // doesn't strike its prose or citations either.
+        within: group === "timeline"
+          ? (el) => hasWord(el, "discuss-old-body") && !hasWord(el, "discuss-daily")
+          : undefined,
       });
       strikeIndex.strikeGroup(group, strikeFacts());
     } catch {
@@ -1714,6 +1721,14 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       : (answer.window?.unread_count ?? 0);
     const read = answer.window?.read_count ?? 0;
     const noise = answer.window?.noise_hidden ?? 0;
+    if (answer.daily === true) {
+      const count = answer.window?.count ?? 0;
+      const parts = [`Daily summary · ${count} messages over 24 hours`];
+      if (answer.window?.truncated === true) parts.push("older messages outside the bound");
+      line.textContent = parts.join(" · ");
+      line.hidden = count === 0;
+      return;
+    }
     const parts: string[] = [];
     if (unread > 0) parts.push(`${unread} unread summarised`);
     else if ((answer.window?.count ?? 0) > 0) parts.push(`Summarising ${answer.window?.count} messages, none unread`);
@@ -1839,7 +1854,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     // `#1388` landing 1: the strike stands from this draw (a plain draw has
     // no citation links to map, so nothing is struck there). `#2265`: the
     // answer's bullets join the strike index, replacing the last draw's.
-    indexStrikes("answer", box, answer.fresh_ids);
+    indexStrikes("answer", answer.daily === true ? null : box, answer.fresh_ids);
     drawSearchHits();
   }
 
@@ -1971,7 +1986,13 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       else fresh.removeAttribute("aria-disabled");
     }
     const update = maybe("discuss-update") as HTMLButtonElement | null;
-    if (update !== null) update.disabled = pending;
+    if (update !== null) {
+      const daily = shape.summary?.daily === true;
+      update.disabled = pending || daily;
+      update.title = daily
+        ? "A daily summary covers its stated day; use New summary for what arrived since"
+        : "Summarize only what is new and merge it in";
+    }
   }
 
   /**
@@ -2123,10 +2144,12 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         const first = links.at(0)?.label.split(" · ")[0] ?? "";
         const last = links.at(-1)?.label.split(" · ")[0] ?? "";
         const range = first !== "" && last !== "" ? (first === last ? ` · covers ${first}` : ` · covers ${first}–${last}`) : "";
-        label.textContent = `Earlier summary · ${entry.created_ms > 0 ? summaryTimeLabel(entry.created_ms, nowMs()) : "—"} · ${count} unread${range}`;
+        label.textContent = entry.answer.daily === true
+          ? `Daily summary · ${entry.created_ms > 0 ? summaryTimeLabel(entry.created_ms, nowMs()) : "—"} · ${entry.answer.window?.count ?? 0} messages over 24 hours`
+          : `Earlier summary · ${entry.created_ms > 0 ? summaryTimeLabel(entry.created_ms, nowMs()) : "—"} · ${count} unread${range}`;
         summary.appendChild(label);
         const body = document.createElement("div");
-        body.className = "discuss-old-body";
+        body.className = entry.answer.daily === true ? "discuss-old-body discuss-daily" : "discuss-old-body";
         if (entry.answer.text_html !== "") {
           insertSanitizedHtml(body, entry.answer.text_html);
           foldSectionsByHeading(body as never, (tag) => document.createElement(tag) as never);
@@ -2475,7 +2498,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
   function drawFooter(answer: CatchupAnswer, scope: DiscussScope): void {
     const covered = answer.unread_ids.length;
     const footer = deps.byId("discuss-footer");
-    footer.hidden = covered === 0;
+    footer.hidden = covered === 0 || answer.daily === true;
     // `#2133`: the processed list is a collapsible suffix of the summary
     // itself, just before Terms — shown only where the record keeps links.
     // A host without the section keeps the old footer-only drawing.

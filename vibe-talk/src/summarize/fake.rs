@@ -42,6 +42,7 @@ struct State {
     names_threads: bool,
     threads: Vec<String>,
     prompts: Vec<(String, String)>,
+    prompt_answers: Vec<String>,
     discuss_script: Vec<super::discuss::ModelStep>,
     discuss_steps: usize,
 }
@@ -108,6 +109,13 @@ impl FakeSummarizer {
     #[must_use]
     pub fn prompt_calls(&self) -> Vec<(String, String)> {
         self.lock().prompts.clone()
+    }
+
+    /// Answer successive prompt calls with `answers`, in order, before the
+    /// fixed answer or numbered reply. A daily run asks for a summary, then
+    /// glossary definitions, and one fixed reply can't tell those apart.
+    pub fn answer_prompts_with(&self, answers: Vec<String>) {
+        self.lock().prompt_answers = answers;
     }
 
     /// Script the Discuss tool loop's model steps, in order. `#1356 discuss-readonly-tools`.
@@ -178,6 +186,9 @@ impl Summarizer for FakeSummarizer {
             return Err(SummaryError::Transport(why));
         }
         state.prompts.push((system.to_owned(), prompt.to_owned()));
+        if !state.prompt_answers.is_empty() {
+            return Ok(state.prompt_answers.remove(0));
+        }
         if let Some(reply) = &state.answer {
             // Whole, as the shipped backends return a prompt answer: no flattening, no cap.
             return Ok(reply.clone());
