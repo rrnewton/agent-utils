@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - ui
 created_at: 2026-12-24T05:30:00+00:00
-updated_at: 2026-12-24T06:34:23+00:00
+updated_at: 2026-12-24T07:51:07+00:00
 ---
 
 # Description
@@ -30,7 +30,7 @@ selector cuts the last letter of "lead team" rather than eliding it.
 # Notes
 
 The probe measured every clip in its own frame at 8b20378e, and vibe-talk
-0.22.5 carries the fixes after three cold reviews — the first found the
+0.22.6 carries the fixes after three cold reviews and a farm run — the first found the
 opening cut trading the photographed clips for the same clips one size
 over, and the second found the boundaries the new sweeps stepped over. What's still owed
 is the farm run that redraws the stills, so this stays open until somebody
@@ -126,8 +126,22 @@ is transparent at rather than asking only that a gradient exists. Unit tests
 sweep every pixel of cap through the allocation itself and exercise both
 observers, Latest's own geometry included.
 
-The farm run this needs is the Discuss stills for scenes 74 and 76 on the
-matrix profiles in both themes, scene 10 on the iPhones in both themes, the
-Discuss split browser test with its sweeps, and the page build and unit
-suites the touched files belong to. Nothing here has been farmed, gated or
-deployed.
+The farm then found what the sweeps hadn't asked: the timeline gone from
+scene 140's roomy panel and from the split walk's 420px cap, where the base
+showed it in both. The panes' real floors fit those panels comfortably —
+about 197px of floors in roughly 260px of room in scene 140, draft note
+included — and the Latest pair's two-line reservation alone pushed the total
+past them, because the manager treated that reservation as a floor. Where
+every floor fits, every pane stands now and flex shares what's left as it
+did before the manager existed; the reservation only breaks ties under
+scarcity, where it still keeps the pair's two lines while composing. The
+containment case names the desk composer's sticky rule beside its phone
+twin too, since both stick inside the panel's own scroller.
+
+Scenes 74 and 76 passed all eight frames in that farm, and scene 10 drew a
+real ellipsis on both iPhone profiles in Chromium. The status-detail timeout
+and the Android search click reproduced identically on the base control, so
+neither belongs to this change, but scenes 142–146 and the rest of 89 still
+haven't drawn on this tip. The next farm owes the split browser test, the
+140–146 stills, the voice_page shard that carries the containment case, and
+the page build; nothing has been gated or deployed.

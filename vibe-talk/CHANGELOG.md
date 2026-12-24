@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.22.6 — 2026-12-24
+
+The timeline stands again in the roomy Discuss panels the base always showed it in. The farm found the room manager evicting it from scene 140's panel and the split walk's 420px cap, because the Latest pair's two-line reservation counted as a floor of its own: the panes' real floors fit both panels comfortably, and the reservation alone pushed the total past them. Where every floor fits, every pane now stands and flex shares what's left exactly as it did before the manager existed, with the reservation only breaking ties under scarcity, where it still keeps the pair's two lines while composing. The containment case also names the desk composer's sticky rule beside its phone twin, since both stick inside the panel's own scroller and escape nothing. Scenes 74 and 76 passed every frame in that farm; the status-detail and Android search reds reproduced on the base control, and 142–146 still haven't drawn on this tip. (#3433 clipped-stills)
+
 ## 0.22.5 — 2026-12-24
 
 A Discuss panel that relaxes settles back into the layout its cap calls for. The solo height a pane took in an overflowing panel didn't clear until a second pane fit beside it, so a panel squeezed to 192px and then relaxed a little went on scrolling at a cap whose layout should fit; the mark stands only while the panel overflows around that pane now. The split browser test walks its floating caps back up besides down, checking the middle cap where the solo pane fits normally and nothing fits beside it, and the half sheet, full sheet and docked column ascend through their heights the same way. (#3433 clipped-stills)

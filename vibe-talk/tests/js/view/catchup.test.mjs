@@ -3725,6 +3725,13 @@ test("split: no pane lands between gone and its header at any cap, and Latest ke
   assert.deepEqual(panesThatFit(103, phone), ["latest"]);
   assert.deepEqual(panesThatFit(57.1, phone), ["latest"]);
   assert.deepEqual(panesThatFit(225, phone), ["latest", "summary", "timeline"]);
+  // Where every floor fits, a reservation evicts nobody: scene 140's roomy panel and the
+  // split walk's 420px cap both hold the timeline beside a Latest pair standing a little
+  // under its two reserved lines, which is where the base had always shown it.
+  assert.deepEqual(panesThatFit(260, [
+    { id: "latest", floor: 33, want: 104 }, { id: "summary", floor: 76 }, { id: "timeline", floor: 88 },
+  ]), ["latest", "summary", "timeline"], "Latest's reservation evicted a timeline whose floor fit");
+  assert.deepEqual(panesThatFit(210, desk), ["latest", "summary", "timeline"]);
   // An open search comes first, and a pane holding the focus is asked for first by the
   // manager, which is the same call with that pane at the head of the list.
   assert.deepEqual(panesThatFit(70, [{ id: "search", floor: 48 }, ...phone]), ["search"]);

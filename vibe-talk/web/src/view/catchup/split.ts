@@ -109,12 +109,18 @@ export interface PaneRoom {
  * The panes that fit `available` pixels, in the order they were asked for. A pane stands
  * whole or not at all, which flex shrink can't say at any floor: a floor of nothing passes
  * through every sliced height as a panel's cap falls, and real floors together overflow a
- * short panel under its sticky composer. The first pane always stands, even where the fixed
+ * short panel under its sticky composer. Where every floor fits, every pane stands and
+ * flex shares what's left, exactly as it did before this manager existed — a reservation
+ * is only a tie-breaker under scarcity, and treating Latest's two lines as a floor of
+ * their own evicted the timeline from roomy panels where it had always stood beside a
+ * Latest pair standing a little under those two lines (`#3433 clipped-stills`, the farm's scene 140).
+ * The first pane always stands, even where the fixed
  * rows alone overflow the panel, because that panel scrolls it whole between its sticky
  * head and composer and a panel with no pane at all would have lost the summary for nothing.
  * A pixel of tolerance keeps a pane that fits to within rounding.
  */
 export function panesThatFit(available: number, panes: readonly PaneRoom[]): string[] {
+  if (panes.reduce((sum, pane) => sum + pane.floor, 0) <= available + 1) return panes.map((pane) => pane.id);
   const standing: string[] = [];
   let room = available;
   for (const pane of panes) {

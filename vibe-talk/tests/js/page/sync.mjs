@@ -2696,7 +2696,12 @@ test("THE SCROLLER IS SIZED BY ITS CELL ALONE, so a change beside it does not la
   // `#discuss-panel .discuss-compose` sticks just above the ask bar inside
   // #discuss-panel's own scroller (the panel stands outside #scroll-area),
   // so it escapes nothing here either. Exactly that selector, nothing broader.
-  const withoutComposer = withoutLabelsFilter.replace(/#discuss-panel \.discuss-compose\s*\{[^}]*position:\s*sticky[^}]*\}/, " ");
+  const withoutPhoneComposer = withoutLabelsFilter.replace(/#discuss-panel \.discuss-compose\s*\{[^}]*position:\s*sticky[^}]*\}/, " ");
+  // Its desk twin (`#3433 clipped-stills`): `#discuss-panel > .discuss-compose` sticks to
+  // the foot of that same panel scroller at every desk height, because the channel
+  // composer's lift can squeeze a floating panel to 192px in a tall window. Outside
+  // #scroll-area for exactly the phone rule's reason. Exactly that selector.
+  const withoutComposer = withoutPhoneComposer.replace(/#discuss-panel > \.discuss-compose\s*\{[^}]*position:\s*sticky[^}]*\}/, " ");
   // The thread picker's exception (`#2071 vibe-talk-thread-picker-grid-toggle`):
   // `.thread-picker-group` sticks inside `.thread-picker-threads`, the picker's
   // own `overflow-y: auto` pane; the popup hangs off the document root, outside

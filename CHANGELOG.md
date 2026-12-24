@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-20 (Dec 20-26)
 
 **vibe-talk**
+- vibe-talk 0.22.6: a Latest reservation no longer evicts a Discuss timeline whose floor fits, so scene 140's roomy panel and the split walk's 420px cap show it again, and the containment case names the desk composer's sticky rule (#3433 clipped-stills).
 - vibe-talk 0.22.5: a solo Discuss pane's readable height clears as soon as its panel fits it normally, and every cap and height sweep walks back up besides down (#3433 clipped-stills).
 - vibe-talk 0.22.4: the solo pane in an overflowing Discuss panel stands at a readable height instead of its floor, observer refreshes defer a frame so Chromium can't report a resize loop, floors are counted by their computed sizing with multi-pane fit asserted, and a drag, a reopened search and a lit reading block all keep their pane (#3433 clipped-stills).
 - vibe-talk 0.22.3: the split measures a Discuss panel's real cap and fixed rows and keeps the panes whose floors fit, so no pane lands between gone and its header at any cap, the keyboard-up half sheet fits with nothing under its composer, Latest keeps two lines while composing and one where the channel composer holds the keyboard, and the split browser test sweeps the caps instead of trusting the photographed frames; the stills and a real iPhone are still owed (#3433 clipped-stills).
