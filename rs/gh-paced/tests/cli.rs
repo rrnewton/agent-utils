@@ -12823,3 +12823,139 @@ fn an_unseparated_tail_and_the_documented_seats_answer_on_routes() {
     assert_eq!(o.status.code(), Some(64), "homepage: {}", stderr(&o));
     assert_eq!(route_starts(&sb), 0, "homepage reached gh");
 }
+
+/// Wide letters astride the colon window, and pin and class
+/// tails behind a zone, on real routes.
+///
+/// An ordinary query ending in `café` panicked at 101 in a
+/// header, an input and a search alike, because the shared
+/// colon search sliced the text at byte 96 of its window;
+/// the letters here stand astride that window itself, in
+/// every width and behind a zone, a labelled UUID and a
+/// valid instant, with a field file as the control that ran
+/// all along. The charged table in the unit tests carries
+/// the pin and class work; what a call adds is that the
+/// tails the review timed finish and run, the separated
+/// spelling beside them, and shaped material behind pins
+/// or classes still refuses with a clean record.
+#[test]
+fn wide_letters_and_pin_tails_answer_on_routes() {
+    let zone = "b.com 2024-01-01T10:30:00[UTC]?x";
+    let runs = |text: &str, label: &str| {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_ran(&sb, &o, &format!("{label} header"));
+        let (sb, o) = run_body_route("input-file", text);
+        assert_ran(&sb, &o, &format!("{label} input"));
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), text.to_string()]);
+        assert_ran(&sb, &o, &format!("{label} search"));
+    };
+    for (name, head) in [
+        ("zone", zone.to_string()),
+        (
+            "uuid",
+            "b.com x:550e8400-e29b-41d4-a716-446655440000?x".to_string(),
+        ),
+        ("instant", format!("{zone}?a=2024-01-01T10:30:00Z")),
+    ] {
+        for (width, wide) in [(2, 'é'), (3, 'あ'), (4, '\u{20000}')] {
+            runs(
+                &format!("{head}?a=1{}?q=caf{wide}", "?b=2".repeat(22)),
+                &format!("{width}-byte letter behind a {name}"),
+            );
+        }
+    }
+    // A field file ran the café text all along, so it's the
+    // control rather than the regression.
+    let cafe = format!("{zone}?a=1{}?q=café", "?b=2".repeat(22));
+    let (sb, o) = run_body_route("field-file", &cafe);
+    assert_ran(&sb, &o, "café field file");
+    // The long plain run the review probed refuses for its
+    // length where a name stands, which is a refusal and
+    // not a crash; a search still runs it.
+    let long_run = format!("{zone}?a={}é", "y".repeat(95));
+    let (sb, o) = credential_route(vec![
+        "api".into(),
+        "user".into(),
+        "-H".into(),
+        format!("Accept: {long_run}"),
+    ]);
+    assert_eq!(o.status.code(), Some(64), "long run header: {}", stderr(&o));
+    assert_eq!(route_starts(&sb), 0, "long run header reached gh");
+    let (sb, o) = credential_route(vec!["search".into(), "issues".into(), long_run]);
+    assert_ran(&sb, &o, "long run search");
+
+    let pins = format!("{zone}{}", "?o/r@3cda9943ff3f".repeat(800));
+    for (text, label) in [
+        (pins.clone(), "pin tail"),
+        (
+            format!("{zone}{}", "&o/r@3cda9943ff3f".repeat(800)),
+            "separated pins",
+        ),
+        (
+            format!("{zone}{}", "?a=o/r@3cda9943ff3f".repeat(800)),
+            "labelled pin tail",
+        ),
+        (
+            format!(
+                "b.com x:550e8400-e29b-41d4-a716-446655440000?x{}",
+                "?o/r@3cda9943ff3f".repeat(800)
+            ),
+            "uuid pin tail",
+        ),
+        (
+            format!("{zone}{}", "?x@[a-z0-9.-]+?o/r@3cda9943ff3f".repeat(400)),
+            "classes and pins",
+        ),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_ran(&sb, &o, &format!("{label} header"));
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), text]);
+        assert_ran(&sb, &o, &format!("{label} search"));
+    }
+    // The input tails stay inside the content guard's run
+    // limit, the way the query tail's input spelling does.
+    for mark in ["?o/r@3cda9943ff3f", "&o/r@3cda9943ff3f", "?x@[a-z0-9.-]+"] {
+        let (sb, o) = run_body_route("input-file", &format!("{zone}{}", mark.repeat(50)));
+        assert_ran(&sb, &o, &format!("tail input {mark}"));
+    }
+    for (tail, short, label) in [
+        (pins.clone(), "?o/r@3cda9943ff3f".repeat(50), "pins"),
+        (
+            format!("{zone}{}", "?x@[a-z0-9.-]+".repeat(800)),
+            "?x@[a-z0-9.-]+".repeat(50),
+            "classes",
+        ),
+    ] {
+        let shaped = format!("{tail}?b=abc123456");
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {shaped}"),
+        ]);
+        assert_refused_clean(
+            &sb,
+            &o,
+            &["abc123456"],
+            &format!("shaped behind {label}, header"),
+        );
+        let (sb, o) = run_body_route("input-file", &format!("{zone}{short}?b=abc123456"));
+        assert_refused_clean(
+            &sb,
+            &o,
+            &["abc123456"],
+            &format!("shaped behind {label}, input"),
+        );
+        assert_search_clean(&shaped, &["abc123456"]);
+    }
+}

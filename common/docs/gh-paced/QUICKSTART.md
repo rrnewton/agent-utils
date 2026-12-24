@@ -1209,10 +1209,12 @@ of a character that starts inside it, the way the 1,024-byte bound already reads
 üü…` in a field file or an `--input` body stops taking the pacer down before it writes any
 record; the other fixed-byte slices in the crate were audited beside it and were already
 guarded by an ASCII prefix, a digit or ASCII check, a byte slice, `get`, or a boundary walk
-of their own, so that window was the only reachable one. The same reader judges a candidate
-before anything behind it and answers the shaped question about a suffix once per trimmed
-range, since hundreds of candidates nobody had judged each re-read the same long suffix, and
-a valid clock in front of a run of parens would have kept much of the constant through the
+of their own, so that window was the only reachable one then; a colon search a later round
+shared across signs sliced its own 96-byte window the same way until it learned to read the
+bytes, which the tail paragraphs below name. The same reader judges a candidate before
+anything behind it and answers the shaped question about a suffix once per trimmed range,
+since hundreds of candidates nobody had judged each re-read the same long suffix, and a
+valid clock in front of a run of parens would have kept much of the constant through the
 reordering alone. Through the release binary the 40 KB dotted token went from 31.741 s to
 about 0.06 s in a field file, with the bang and timestamp spellings beside it, and the
 dotted, clock and paren shapes now stand in the charged table against the 64-times bound,
@@ -1492,6 +1494,29 @@ and the unseparated tail stands in the same charged table as the separated chain
 header, an embedded reading, an input and the record, with a real instant and shaped
 material at the end of it. Material at the end of a long tail still refuses with a clean
 record; nothing caps the tail.
+
+An ordinary query ending in `café` isn't a panic, and a pin or class tail behind a zone
+costs its length. The colon search reads the bytes now rather than slicing the text, since a
+colon can't stand inside a multibyte character, which keeps the shared search and its
+charging as they were and leaves the instant window — the one that extends to the end of a
+character starting inside it — as the only fixed-byte text slice a character can stand
+astride. The pin loop answers from the item rather than from the segment in front of each
+pin: the atoms a mark finished and the joined-base64 windows build once with their suffix
+answers beside them, only the atom a cut clips meets the predicate itself, and the one
+window a cut can invent starts at the cut and stands whole in a bounded stretch. A character
+class needed the same treatment beside the pins, which a class tail that runs doesn't show,
+because the first class there explains the rest of the expression and the loop stops; shaped
+classes with shaped material or valid pins behind them each re-read everything outside their
+brackets. The first included character behind every position answers from a list built once,
+so an outside costs the characters it holds rather than the item behind the class, and a
+shaped outside leaves its last shaped atom — or a joined window where no atom was shaped —
+for the classes behind it, since a character in one class's outside stands in every later
+one too until the loop passes it. What can change is only what stands in front of that
+witness, where a later class sits inside brackets an earlier one skipped, so a mark the loop
+hasn't passed settles most classes outright, the atom's suffix index answers a cut into the
+atom itself, and a witness the loop passed sends the query back to a scan of its own
+outside. Material behind pins or classes still refuses with a clean record, and nothing caps
+the tail.
 
 An open query isn't ended by a nested link, and a list's second link refuses for its own
 query in every host spelling the target grammar reads. The query reader takes the same
@@ -2493,23 +2518,25 @@ at all before. On the release binary a 40 KB clock chain costs at most about 0.2
 api and 0.75 to 0.83 s in it, 80 KB of `@` at most about 0.20 s anywhere, dense `:@` at 40
 KB runs in about 0.02 to 0.11 s by seat with `@:`, `a:@` and the escaped spellings beside
 it, and the original dotted token, escaped chains and long pin, zone, escape and
-continuation lists are linear, at loads well under the host's 316 threads and with no
-hot-host claim. The charged table grew with each shape rather than after it: the dotted
-suffix, clock and paren shapes, clock, IPv6, fraction, bang and datetime chains with a comma
-in front, behind and escaped, spaced and escaped sign runs, the api seat itself, and dense
-colons and signs in embedded, header and record readings, all against 64 times the length.
-Its scope still has an edge worth stating. An escaped-comma clock chain in a field file
-timed linear in the audits and isn't a shape in the 64-times table, and api keeps a linear
-constant of its own — about 1.2 s at 40 KB on an IPv6-zone list and roughly 1 to 2.5 s at 80
-KB on ordinary dense shapes — because the guard's endpoint and the classifier's winning
-endpoint can differ, so no single duplicate scan was safe to drop and the endpoint still
-meets more than one reading by design. Three scans that were genuinely the same question are
-gone beside that, which is why the api rows roughly halved. The two adversarial XML shapes
-above are unchanged in a field file, 3.620 s and 1.264 s at n=1600 with the same exits and
-intermediate sizes confirming the square, and the api seat makes the first one much worse:
-23.076 s at 56 KB, already 1.475 s at 14 KB, on a call that runs, with the second at 2.526 s
-there. Those were the only ratios above five in the final timing run, and they're named
-rather than capped for the reason the XML paragraph gives.
+continuation lists a separator cuts are linear — an unseparated pin tail behind a zone was a
+square until the pin loop shared the item's atoms, which the tail paragraphs name — at loads
+well under the host's 316 threads and with no hot-host claim. The charged table grew with
+each shape rather than after it: the dotted suffix, clock and paren shapes, clock, IPv6,
+fraction, bang and datetime chains with a comma in front, behind and escaped, spaced and
+escaped sign runs, the api seat itself, and dense colons and signs in embedded, header and
+record readings, all against 64 times the length. Its scope still has an edge worth stating.
+An escaped-comma clock chain in a field file timed linear in the audits and isn't a shape in
+the 64-times table, and api keeps a linear constant of its own — about 1.2 s at 40 KB on an
+IPv6-zone list and roughly 1 to 2.5 s at 80 KB on ordinary dense shapes — because the
+guard's endpoint and the classifier's winning endpoint can differ, so no single duplicate
+scan was safe to drop and the endpoint still meets more than one reading by design. Three
+scans that were genuinely the same question are gone beside that, which is why the api rows
+roughly halved. The two adversarial XML shapes above are unchanged in a field file, 3.620 s
+and 1.264 s at n=1600 with the same exits and intermediate sizes confirming the square, and
+the api seat makes the first one much worse: 23.076 s at 56 KB, already 1.475 s at 14 KB, on
+a call that runs, with the second at 2.526 s there. Those were the only ratios above five in
+the final timing run, and they're named rather than capped for the reason the XML paragraph
+gives.
 
 No shipped test asserts a clock for the readers. The windows a review named are
 redesigned rather than named, and so are the four shorter windows in three places that a later census found beside them, which is why no sentence here closes the list. The 100 ms

@@ -16947,6 +16947,448 @@ impl<'a> ShapedPrefix<'a> {
     }
 }
 
+/// [`shaped_in_text`] about every suffix of one list item,
+/// answered from the item's atoms and joined-base64 windows
+/// built once.
+///
+/// The pin loop below the labelled signs asked the predicate
+/// about the whole remaining segment before it explained each
+/// pin, so a valid unseparated pin tail behind a zone — one
+/// item, because `?` isn't a separator — cost its square
+/// although every pin in it ran and the `&` spelling stayed
+/// flat, since every item there is short. That loop predates
+/// the labelled-instant sharing, which is how a charged table
+/// with a query tail and no pin tail shipped a claim about
+/// unseparated tails in general. What the suffixes share is
+/// simpler than what the prefixes shared. An atom a mark
+/// finished doesn't move when the suffix starts in front of
+/// it, so the atoms answer once with a suffix sum beside
+/// them, and only the atom the cut clips meets
+/// [`strong_shaped_atom`] itself — each atom at most once in
+/// the pin loop, because the next cut stands behind a sign
+/// that ends it. A joined window starting behind the cut is
+/// the item's own window, since the character in front of its
+/// run still stands there, so the window starts answer by
+/// search. The one window a cut can invent starts at the cut
+/// itself, by clipping a run that started earlier, and a
+/// bounded stretch settles it: a window spans 39 bytes at
+/// most in one spelling and 24 in the other, so 128 bytes
+/// hold it whole with its padding, and a run or a padding
+/// run the stretch clips at its far end was already too long
+/// to change the answer. The build charges its passes, and a
+/// query charges the clipped atom and the stretch it
+/// actually read.
+struct ShapedItem<'a> {
+    item: &'a str,
+    /// (start, end, whether this atom or a later one is
+    /// shaped), in the order the marks cut them.
+    atoms: Vec<(usize, usize, bool)>,
+    joined: Vec<usize>,
+}
+
+fn atom_mark(c: char) -> bool {
+    matches!(c, ',' | ';' | '|' | '&' | '?' | '/' | '@' | '\\' | '#')
+}
+
+impl<'a> ShapedItem<'a> {
+    fn new(item: &'a str) -> Self {
+        charge_authority(item.len());
+        let mut atoms = Vec::new();
+        let mut start = 0;
+        for (at, b) in item.bytes().enumerate() {
+            if matches!(
+                b,
+                b',' | b';' | b'|' | b'&' | b'?' | b'/' | b'@' | b'\\' | b'#'
+            ) {
+                atoms.push((start, at, strong_shaped_atom(&item[start..at])));
+                start = at + 1;
+            }
+        }
+        atoms.push((start, item.len(), strong_shaped_atom(&item[start..])));
+        let mut shaped = false;
+        for atom in atoms.iter_mut().rev() {
+            shaped = shaped || atom.2;
+            atom.2 = shaped;
+        }
+        charge_authority(item.len());
+        let joined = base64_joined_windows(item).1;
+        Self {
+            item,
+            atoms,
+            joined,
+        }
+    }
+
+    /// [`shaped_in_text`] about `item[from..]`. The item holds
+    /// no spacing, so the predicate is one shaped word there.
+    fn shaped(&self, from: usize) -> bool {
+        if from >= self.item.len() {
+            return false;
+        }
+        let rest = |at: usize| self.atoms.get(at).is_some_and(|atom| atom.2);
+        let atoms_shaped = if self.item[from..].starts_with(atom_mark) {
+            rest(self.atoms.partition_point(|(start, ..)| *start <= from))
+        } else {
+            let at = self.atoms.partition_point(|(start, ..)| *start <= from) - 1;
+            let (_, end, _) = self.atoms[at];
+            charge_authority(end - from);
+            strong_shaped_atom(&self.item[from..end]) || rest(at + 1)
+        };
+        if atoms_shaped
+            || self
+                .joined
+                .get(self.joined.partition_point(|start| *start < from))
+                .is_some()
+        {
+            return true;
+        }
+        // Only a cut inside a run can invent a window the item
+        // didn't have, and that window starts at the cut.
+        let bytes = self.item.as_bytes();
+        if from == 0
+            || !bytes[from].is_ascii_alphanumeric()
+            || !bytes[from - 1].is_ascii_alphanumeric()
+        {
+            return false;
+        }
+        let mut end = (from + 128).min(self.item.len());
+        while end < self.item.len() && !self.item.is_char_boundary(end) {
+            end += 1;
+        }
+        charge_authority(end - from);
+        base64_joined_windows(&self.item[from..end]).1.contains(&0)
+    }
+}
+
+/// What kept a character class's outside shaped the last time
+/// a class in the item asked: a shaped atom, or a joined
+/// window where no atom was shaped.
+enum OutsideWitness {
+    Atom {
+        /// (where the character stands in the item, where it
+        /// stands in `text`), one per character of the atom.
+        chars: Vec<(usize, usize)>,
+        text: String,
+        /// The mark in front of the atom in the outside that
+        /// found it, where one stood there.
+        mark_before: Option<usize>,
+        /// The atom's suffix index, settled on first asking
+        /// where the atom is long and carries no percent
+        /// escape the index can't read.
+        index: Option<Box<AtomSuffixes>>,
+    },
+    Joined {
+        start: usize,
+        before: Option<usize>,
+    },
+}
+
+/// Whether anything shaped stands outside the brackets
+/// behind each character class in one list item, answered in
+/// order without re-reading that outside at every class.
+///
+/// Building the outside and asking the predicate about it per
+/// class was the pin square again with a cheaper pass in
+/// front of it: shaped classes with shaped material at the
+/// end of an unseparated tail, or valid pins between the
+/// classes, each re-read everything behind them, which a
+/// class tail that runs doesn't show, because the first
+/// class there explains the rest of the expression and the
+/// loop stops. Two things settle it. The first included
+/// character at or behind every position answers from a list
+/// built once — a bracket span jumps whole, however many of
+/// them stand in the tail — so an outside costs the
+/// characters it actually holds rather than the item behind
+/// the class. And a shaped outside leaves a witness the
+/// later classes can keep: the last shaped atom in it, or a
+/// joined window where no atom was shaped. A character in
+/// one class's outside stands in every later class's outside
+/// too, once the loop hasn't passed it, with the same
+/// character behind it, since the depth at that character
+/// is nothing in either reading. What can change is only
+/// what stands in front of the witness, where a later class
+/// sits inside brackets an earlier one skipped. A mark the
+/// loop hasn't passed still ends the atom there, so most
+/// classes answer from the witness outright; where the loop
+/// cut into the atom itself, the atom's suffix index answers
+/// the clipped atom, and where new characters joined the
+/// atom in front, those characters are the stretch between
+/// the class and the witness, which is what the query reads.
+/// A witness the loop passed, or one the new characters
+/// talked out of being shaped, sends the query back to a
+/// scan of its own outside, and that scan leaves the next
+/// witness behind it.
+struct ClassOutside<'a> {
+    item: &'a str,
+    /// The first character an outside starting at each byte
+    /// position includes, where one stands there.
+    first: Vec<Option<usize>>,
+    witness: Option<OutsideWitness>,
+}
+
+impl<'a> ClassOutside<'a> {
+    fn new(item: &'a str) -> Self {
+        charge_authority(item.len());
+        // Each bracket's span, the way the depth walk read it:
+        // a closer matches the opener in front of it that
+        // nothing closed yet, a closer with no opener is its
+        // own, and an opener nothing closes takes the rest.
+        let mut span_end = vec![item.len(); item.len() + 1];
+        let mut opens = Vec::new();
+        for (at, c) in item.char_indices() {
+            match c {
+                '[' => opens.push(at),
+                ']' => {
+                    if let Some(open) = opens.pop() {
+                        span_end[open] = at + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut first = vec![None; item.len() + 1];
+        for (at, c) in item.char_indices().rev() {
+            first[at] = match c {
+                '[' => first[span_end[at]],
+                ']' => first[at + 1],
+                _ => Some(at),
+            };
+        }
+        Self {
+            item,
+            first,
+            witness: None,
+        }
+    }
+
+    /// The characters of the outside starting at `from` that
+    /// stand in front of `until`, or all of them where
+    /// `until` is the item's end or past it.
+    fn outside(&self, from: usize, until: usize) -> Vec<(usize, char)> {
+        let mut chars = Vec::new();
+        let mut at = self.first[from];
+        while let Some(pos) = at.filter(|pos| *pos < until) {
+            let c = self.item[pos..].chars().next().unwrap();
+            chars.push((pos, c));
+            at = self.first[pos + c.len_utf8()];
+        }
+        charge_authority(chars.iter().map(|(_, c)| c.len_utf8()).sum::<usize>() + 1);
+        chars
+    }
+
+    /// Whether the kept witness still says the outside
+    /// starting at `from` is shaped.
+    fn witness_holds(&mut self, from: usize) -> bool {
+        let Some(witness) = self.witness.take() else {
+            return false;
+        };
+        let held = self.witness_answers(witness, from);
+        match held {
+            Some(witness) => {
+                self.witness = Some(witness);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn witness_answers(&self, witness: OutsideWitness, from: usize) -> Option<OutsideWitness> {
+        match witness {
+            OutsideWitness::Joined { start, before } => {
+                if from > start {
+                    return None;
+                }
+                if before.is_some_and(|pos| pos >= from) {
+                    return Some(OutsideWitness::Joined { start, before });
+                }
+                // Only an alphanumeric character joining the
+                // window's run in front can take the window
+                // away; anything else leaves the run starting
+                // where it started.
+                match self.outside(from, start).last() {
+                    None => Some(OutsideWitness::Joined {
+                        start,
+                        before: None,
+                    }),
+                    Some(&(pos, c)) if !c.is_ascii_alphanumeric() => Some(OutsideWitness::Joined {
+                        start,
+                        before: Some(pos),
+                    }),
+                    Some(_) => None,
+                }
+            }
+            OutsideWitness::Atom {
+                chars,
+                text,
+                mark_before,
+                mut index,
+            } => {
+                let (first, _) = *chars.first().unwrap();
+                let (last, _) = *chars.last().unwrap();
+                if from > last {
+                    return None;
+                }
+                if from <= first {
+                    if mark_before.is_some_and(|pos| pos >= from) {
+                        return Some(OutsideWitness::Atom {
+                            chars,
+                            text,
+                            mark_before,
+                            index,
+                        });
+                    }
+                    let prefix = self.outside(from, first);
+                    if let Some(&(pos, _)) = prefix.iter().rev().find(|(_, c)| atom_mark(*c)) {
+                        return Some(OutsideWitness::Atom {
+                            chars,
+                            text,
+                            mark_before: Some(pos),
+                            index,
+                        });
+                    }
+                    if prefix.is_empty() {
+                        return Some(OutsideWitness::Atom {
+                            chars,
+                            text,
+                            mark_before: None,
+                            index,
+                        });
+                    }
+                    // New characters joined the atom in front,
+                    // so the atom the outside holds is theirs
+                    // and the old one together.
+                    return Self::atom_witness(prefix, &chars, &text, 0);
+                }
+                // The loop cut into the atom itself. What
+                // stands in front of the clipped atom in this
+                // outside is the stretch between the class and
+                // the atom's first remaining character, and a
+                // mark in it ends the question the usual way.
+                let at = chars.partition_point(|(pos, _)| *pos < from);
+                let (start, offset) = chars[at];
+                let prefix = self.outside(from, start);
+                let joined = match prefix.iter().rposition(|(_, c)| atom_mark(*c)) {
+                    Some(mark) => &prefix[mark + 1..],
+                    None => &prefix[..],
+                };
+                if !joined.is_empty() {
+                    return Self::atom_witness(joined.to_vec(), &chars, &text, at);
+                }
+                let suffix = &text[offset..];
+                let shaped = if suffix.len() > 96 && !text.contains('%') {
+                    index
+                        .get_or_insert_with(|| Box::new(AtomSuffixes::new(text.clone())))
+                        .shaped_from(offset)
+                } else {
+                    charge_authority(suffix.len());
+                    strong_shaped_atom(suffix)
+                };
+                shaped.then_some(OutsideWitness::Atom {
+                    chars,
+                    text,
+                    mark_before,
+                    index,
+                })
+            }
+        }
+    }
+
+    /// The witness for an atom new characters joined in front
+    /// of `chars[at..]`, where that atom is shaped.
+    fn atom_witness(
+        prefix: Vec<(usize, char)>,
+        chars: &[(usize, usize)],
+        text: &str,
+        at: usize,
+    ) -> Option<OutsideWitness> {
+        let offset = chars.get(at).map_or(text.len(), |(_, offset)| *offset);
+        let mut joined: String = prefix.iter().map(|(_, c)| c).collect();
+        let head = joined.len();
+        joined.push_str(&text[offset..]);
+        charge_authority(joined.len());
+        if !strong_shaped_atom(&joined) {
+            return None;
+        }
+        let mut held = Vec::with_capacity(prefix.len() + chars.len() - at);
+        let mut upto = 0;
+        for (pos, c) in prefix {
+            held.push((pos, upto));
+            upto += c.len_utf8();
+        }
+        held.extend(
+            chars[at..]
+                .iter()
+                .map(|(pos, was)| (*pos, head + was - offset)),
+        );
+        Some(OutsideWitness::Atom {
+            chars: held,
+            text: joined,
+            mark_before: None,
+            index: None,
+        })
+    }
+
+    /// Whether anything shaped stands outside the brackets
+    /// in `item[from..]`, which is [`shaped_in_text`] about
+    /// the outside the depth walk built there.
+    fn shaped(&mut self, from: usize) -> bool {
+        if self.witness_holds(from) {
+            return true;
+        }
+        let chars = self.outside(from, self.item.len());
+        let mut text = String::new();
+        let mut offsets = Vec::with_capacity(chars.len());
+        for (_, c) in &chars {
+            offsets.push(text.len());
+            text.push(*c);
+        }
+        // The last shaped atom is the witness, because it's
+        // the one the loop passes last. The atoms don't
+        // overlap, so judging them from the end costs the
+        // outside once however many of them answer no.
+        let mut end = chars.len();
+        while end > 0 {
+            let mut start = end;
+            while start > 0 && !atom_mark(chars[start - 1].1) {
+                start -= 1;
+            }
+            // `start..end` is an atom where the character in
+            // front of it is a mark or nothing stands there;
+            // walk the mark itself off before the next round.
+            let atom = &text[offsets.get(start).copied().unwrap_or(text.len())
+                ..offsets.get(end).copied().unwrap_or(text.len())];
+            if start < end && strong_shaped_atom(atom) {
+                self.witness = Some(OutsideWitness::Atom {
+                    chars: chars[start..end]
+                        .iter()
+                        .zip(&offsets[start..end])
+                        .map(|((pos, _), offset)| (*pos, offset - offsets[start]))
+                        .collect(),
+                    text: atom.to_string(),
+                    mark_before: start.checked_sub(1).map(|mark| chars[mark].0),
+                    index: None,
+                });
+                return true;
+            }
+            end = start.saturating_sub(1);
+            if start == 0 {
+                break;
+            }
+        }
+        charge_authority(text.len());
+        let Some(&start) = base64_joined_windows(&text).1.last() else {
+            self.witness = None;
+            return false;
+        };
+        let at = offsets.partition_point(|offset| *offset < start);
+        self.witness = Some(OutsideWitness::Joined {
+            start: chars[at].0,
+            before: at.checked_sub(1).map(|before| chars[before].0),
+        });
+        true
+    }
+}
+
 /// Where shaped material stands in `text` that no instant
 /// standing at an item's head and no
 /// pinned revision or character class explains, when any does.
@@ -17083,7 +17525,22 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
             }
             if colon_at.is_none() && colon_to < limit {
                 let from = colon_to.max(value_at);
-                colon_at = text[from..limit].find(':').map(|at| from + at);
+                // The bytes, not the text: byte 96 of the window
+                // can stand inside an ordinary accented letter
+                // (`?q=café` at the end of a query), and
+                // slicing the text there panicked in a header,
+                // an input and a search alike, which is the cut
+                // `ordinary_at` already knew about a few
+                // functions up. A colon can't stand inside a
+                // multibyte character, so searching the bytes
+                // keeps the shared search and its charging as
+                // they were, and the instant window stays the
+                // only fixed-byte text slice a character can
+                // stand astride.
+                colon_at = text.as_bytes()[from..limit]
+                    .iter()
+                    .position(|b| *b == b':')
+                    .map(|at| from + at);
                 colon_to = colon_at.map_or(limit, |colon| colon + 1);
                 charge_authority(colon_to - from);
             }
@@ -17113,15 +17570,22 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
             cursor = end.max(cursor + first.len_utf8());
             continue;
         }
-        if shaped_in_text(item) && !regex_class(item) {
+        let shaped_item = ShapedItem::new(item);
+        if shaped_item.shaped(0) && !regex_class(item) {
             // Each pinned revision or class in the item explains
             // its own span, left to right; a shaped host that
             // isn't either one, and shaped material with no sign
-            // to explain it, claim where they stand.
+            // to explain it, claim where they stand. Whether
+            // anything shaped remains answers from the item's
+            // atoms and windows built once, and a class's
+            // outside keeps its witness for the classes behind
+            // it, so a pin or class tail costs its length the
+            // way the query tail in front of it does.
+            let mut outside: Option<ClassOutside<'_>> = None;
             let mut from = 0;
             'item: loop {
                 let segment = &item[from..];
-                if !shaped_in_text(segment) {
+                if !shaped_item.shaped(from) {
                     break 'item;
                 }
                 let mut explained = None;
@@ -17152,18 +17616,10 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
                         // stands outside its brackets, which is
                         // what the email pattern's tail is; a
                         // shaped word glued behind it isn't.
-                        let tail = &segment[upto..];
-                        let mut outside = String::new();
-                        let mut depth = 0usize;
-                        for c in tail.chars() {
-                            match c {
-                                '[' => depth += 1,
-                                ']' => depth = depth.saturating_sub(1),
-                                _ if depth == 0 => outside.push(c),
-                                _ => {}
-                            }
-                        }
-                        if !shaped_in_text(&outside) {
+                        if !outside
+                            .get_or_insert_with(|| ClassOutside::new(item))
+                            .shaped(from + upto)
+                        {
                             upto = segment.len();
                         }
                     }
@@ -39127,7 +39583,14 @@ mod tests {
         // question is actually asked, signs no boundary
         // separates, shaped keys, and valid instants joined
         // the unseparated way, where the item's own end is the
-        // search that used to repeat.
+        // search that used to repeat. Pins and character
+        // classes stand beside the query tail for the same
+        // reason one round later: the loop below the signs
+        // asked about the whole remaining segment per pin, and
+        // a class re-read everything outside its brackets, so
+        // a valid pin tail and classes with shaped material
+        // or pins behind them were squares a query tail in
+        // this table couldn't say anything about.
         let zone = "b.com 2024-01-01T10:30:00[UTC]?x";
         let chains: Vec<(&str, String, bool)> = vec![
             (
@@ -39202,6 +39665,59 @@ mod tests {
             (
                 "failed beside valid",
                 format!("{zone}{}", "?a=1?b=2024-01-01T10:30:00Z".repeat(300)),
+                false,
+            ),
+            (
+                "zone pin tail",
+                format!("{zone}{}", "?o/r@3cda9943ff3f".repeat(600)),
+                false,
+            ),
+            (
+                "zone separated pins",
+                format!("{zone}{}", "&o/r@3cda9943ff3f".repeat(600)),
+                false,
+            ),
+            (
+                "zone labelled pin tail",
+                format!("{zone}{}", "?a=o/r@3cda9943ff3f".repeat(600)),
+                false,
+            ),
+            (
+                "zone pin tail, signs behind",
+                format!("{zone}{}", "?o/r@3cda9943ff3f=1".repeat(600)),
+                false,
+            ),
+            (
+                "uuid pin tail",
+                format!(
+                    "b.com x:550e8400-e29b-41d4-a716-446655440000?x{}",
+                    "?o/r@3cda9943ff3f".repeat(600)
+                ),
+                false,
+            ),
+            (
+                "zone pin tail, shaped last",
+                format!("{zone}{}?b=abc123456", "?o/r@3cda9943ff3f".repeat(600)),
+                true,
+            ),
+            (
+                "zone class tail",
+                format!("{zone}{}", "?x@[a-z0-9.-]+".repeat(600)),
+                false,
+            ),
+            (
+                "zone class tail, shaped last",
+                format!("{zone}{}?b=abc123456", "?x@[a-z0-9.-]+".repeat(600)),
+                true,
+            ),
+            (
+                "zone classes and pins",
+                format!("{zone}{}", "?x@[a-z0-9.-]+?o/r@3cda9943ff3f".repeat(400)),
+                false,
+            ),
+            (
+                "zone bracketed classes and pins",
+                format!("{zone}{}", "[?x@[a-z0-9.-]+?o/r@3cda9943ff3f]".repeat(400)),
                 false,
             ),
         ];
@@ -39377,6 +39893,203 @@ mod tests {
             "{} bytes cost {} examined across every prefix",
             long.len(),
             authority_work()
+        );
+    }
+    /// A wide letter astride the colon window isn't a panic.
+    ///
+    /// The shared colon search sliced the text at byte 96 of
+    /// its window with no boundary check, so an ordinary query
+    /// ending in `café` took the pacer down once a plain key
+    /// stood the right distance in front of it. The shipped
+    /// differential put wide letters at the joined stretch's
+    /// cut, and that cut was never the one at risk: these put
+    /// two-, three- and four-byte letters astride the colon
+    /// window itself, with the limit one byte inside the
+    /// letter whatever its width, behind a bracketed zone, a
+    /// labelled UUID and a valid instant — the last of those
+    /// matters because the search persists across items, so a
+    /// fix that only repaired the first search in a text
+    /// wouldn't pass it. Short items fill the window where a
+    /// call should run, and the long plain run the review
+    /// probed stands beside them refusing for its length,
+    /// which is the price it always paid rather than a crash.
+    #[test]
+    fn wide_letters_astride_the_colon_window_dont_panic() {
+        let zone = "b.com 2024-01-01T10:30:00[UTC]?x";
+        for (name, head) in [
+            ("zone", zone.to_string()),
+            (
+                "uuid",
+                "b.com x:550e8400-e29b-41d4-a716-446655440000?x".to_string(),
+            ),
+            ("instant", format!("{zone}?a=2024-01-01T10:30:00Z")),
+        ] {
+            for wide in ['é', 'あ', '\u{20000}'] {
+                let text = format!("{head}?a=1{}?q=caf{wide}", "?b=2".repeat(22));
+                assert!(!embedded_url_credential(&text), "{name} {wide} embedded");
+                assert!(
+                    credential_header(&format!("Accept: {text}")).is_none(),
+                    "{name} {wide} header"
+                );
+                assert!(
+                    api_input_credential(text.as_bytes()).is_none(),
+                    "{name} {wide} input"
+                );
+                assert!(
+                    api_field_file_credential(text.as_bytes()).is_none(),
+                    "{name} {wide} field"
+                );
+            }
+        }
+        // The review's own shapes, long run and all.
+        for text in [
+            format!("{zone}?a=1{}?q=café", "?b=2".repeat(22)),
+            format!("{zone}?a={}é", "y".repeat(95)),
+            format!("{zone}?a=2024-01-01T10:30:00Z?b={}é", "y".repeat(95)),
+        ] {
+            let _ = embedded_url_credential(&text);
+            let _ = credential_header(&format!("Accept: {text}"));
+            let _ = api_input_credential(text.as_bytes());
+            let _ = strip_credentials(&text);
+        }
+        assert!(embedded_url_credential(&format!(
+            "{zone}?a={}é",
+            "y".repeat(95)
+        )));
+    }
+
+    /// The item index and the class outside answer like the
+    /// predicate itself, at every position of every item here.
+    ///
+    /// A speedup that moves an answer isn't one, and the
+    /// pieces are where sharing could move one: pins and
+    /// shaped classes beside stray and nested brackets,
+    /// joined windows a cut clips or invents, wide letters,
+    /// percent escapes, long atoms the loop cuts into, and
+    /// shaped material inside brackets a class's outside
+    /// shouldn't see. The outside asks in growing order, the
+    /// way the loop asks it, because the witness it keeps is
+    /// exactly the state a fresh reading per query wouldn't
+    /// test; the naive depth walk beside it is the reading
+    /// the class loop used to build per class.
+    #[test]
+    fn shaped_item_and_class_outside_answer_like_the_predicate() {
+        let pieces: Vec<String> = [
+            "?x",
+            "?o/r@3cda9943ff3f",
+            "?x@[a-z0-9.-]+",
+            "[",
+            "]",
+            "[[",
+            "]]",
+            "?b=abc123456",
+            "aaaa",
+            "café",
+            "dXNlcj/wYXNz",
+            "?a=1",
+            "@plain",
+            ":1",
+            "=1",
+            "%41%41",
+            "abc123",
+            "/docs",
+            "#frag",
+            "\\x",
+            "2024-01-01T10:30:00[UTC]",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "Ab1/Cd2/Ef3",
+            "yyyyyyyyyyyyyyyyyyyy",
+            "?q=café",
+            "*",
+            "+",
+            "..",
+            "v1.2.3",
+            "SHA256",
+            "a=b=c=d=e=f=g=h=i=j=k=l=m=n=o=p=q=r=s=t=u=v=w=x=y=z=1",
+        ]
+        .iter()
+        .map(|piece| piece.to_string())
+        .chain([
+            format!("{}abc123456", "a".repeat(110)),
+            "%41".repeat(40),
+            "A".repeat(110),
+        ])
+        .collect();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut pick = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        let mut items = Vec::new();
+        for _ in 0..500 {
+            let mut item = String::new();
+            for _ in 0..1 + pick(10) {
+                item.push_str(&pieces[pick(pieces.len())]);
+            }
+            items.push(item);
+        }
+        // The arrangements by name, where a generated item
+        // might only reach them by luck: a long atom classes in
+        // brackets cut into, shaped and joined material behind
+        // classes and pins, and brackets nobody closed.
+        items.extend([
+            format!("{}abc123456", "a".repeat(200)),
+            format!(
+                "[?x@[a-z0-9.-]+]{}[?x@[a-z0-9.-]+]{}abc123456",
+                "a".repeat(80),
+                "a".repeat(80)
+            ),
+            format!("{}?b=abc123456", "?x@[a-z0-9.-]+".repeat(20)),
+            format!("{}?dXNlcj/wYXNz", "?o/r@3cda9943ff3f".repeat(20)),
+            format!("{}dXNlcj/wYXNz", "?x@[a-z0-9.-]+".repeat(10)),
+            format!("[{}]abc123456", "?x@[a-z0-9.-]+".repeat(10)),
+            format!("{}{}", "[".repeat(30), "?x@[a-z0-9.-]+".repeat(10)),
+            format!("{}[abc123456]", "?x@[a-z0-9.-]+".repeat(10)),
+        ]);
+        let naive = |item: &str, from: usize| {
+            let mut outside = String::new();
+            let mut depth = 0usize;
+            for c in item[from..].chars() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth = depth.saturating_sub(1),
+                    _ if depth == 0 => outside.push(c),
+                    _ => {}
+                }
+            }
+            shaped_in_text(&outside)
+        };
+        let (mut asked, mut shaped, mut clean) = (0usize, 0usize, 0usize);
+        for item in &items {
+            let index = ShapedItem::new(item);
+            let mut outside = ClassOutside::new(item);
+            let positions: Vec<usize> = item
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain([item.len()])
+                .collect();
+            for from in positions {
+                asked += 1;
+                assert_eq!(
+                    index.shaped(from),
+                    shaped_in_text(&item[from..]),
+                    "item {item:?} from {from}"
+                );
+                let want = naive(item, from);
+                if want {
+                    shaped += 1;
+                } else {
+                    clean += 1;
+                }
+                assert_eq!(outside.shaped(from), want, "outside {item:?} from {from}");
+            }
+        }
+        assert!(asked > 30_000, "only {asked} positions asked");
+        assert!(
+            shaped > 5_000 && clean > 5_000,
+            "{shaped} shaped, {clean} clean"
         );
     }
 }

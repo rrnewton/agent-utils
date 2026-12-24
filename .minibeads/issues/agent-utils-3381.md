@@ -3652,6 +3652,89 @@ of that is hot-host evidence. The farm stays hard-held until a successor delta r
 this tree, nobody ran a real gh, and full validate, the gate and any landing wait for that
 review.
 
+Corrections from the CHANGES review of 0.19.1 sit here rather than only in a later round,
+because the shared colon search brought the accented panic back and the pin loop directly
+below the signs still made an unseparated tail a square. The labelled-instant square itself
+was genuinely gone — the reviewer's own differential against the old loop couldn't move an
+answer on 23,758 spans, and the placeholder and Wikipedia seats were exact — but no exotic
+text was needed for the panic: an ordinary query ending in `café` took the pacer down at 101
+in a header, an input and a search once a plain key stood the right distance in front of it,
+for two-, three- and four-byte letters behind a bracketed zone or a labelled UUID and after
+a valid instant alike, where a field file ran the same text. The search sliced the text at
+byte 96 of its window with no boundary check, which is exactly the cut the instant reader
+already knew about, and the documents calling that window the only reachable fixed-byte
+slice weren't true any more. The pins were the same shape as the blocker the round answered,
+a few lines below it: each pin in `?o/r@3cda9943ff3f` repeated behind a zone is valid and
+the call runs, but the loop asked whether the whole remaining segment was shaped before it
+explained each one, so the review timed 12.2 s at 109 KB and charged 1,603 times the item's
+length at 54 KB, against four times for the `&` control. That loop wasn't introduced by
+0.19.1, but the round's documents claimed the general thing about unseparated tails and its
+charged table didn't carry a pin tail, so the claim needed the pin question to share what it
+learns. 0.19.2 searches the bytes for its colon, shares the pin and class questions the way
+the signs already share theirs, and charges the tails that found it.
+
+0.19.2 answers that review, and it's one small round in the same function again. The shared
+prefix reading, the document seats and everything from the rounds before don't need
+reopening; what stayed was a panic on ordinary accented text and a pin tail the general
+claim hadn't earned. It's a patch because no refusal that answered moves in either
+direction, and saying that plainly needs the other half beside it: a call that panicked at
+101 now gets the answer it should have had, so the café query runs and a long plain run
+refuses for its length the way it always did where a name stands. The farm stays hard-held
+until a successor delta review says otherwise, and nobody in this round ran a real gh.
+
+An ordinary query ending in `café` isn't a panic, and a pin or class tail behind a zone
+costs its length. The colon search reads the bytes now rather than slicing the text, since a
+colon can't stand inside a multibyte character, which keeps the shared search and its
+charging as they were and leaves the instant window — the one that extends to the end of a
+character starting inside it — as the only fixed-byte text slice a character can stand
+astride. The pin loop answers from the item rather than from the segment in front of each
+pin: the atoms a mark finished and the joined-base64 windows build once with their suffix
+answers beside them, only the atom a cut clips meets the predicate itself, and the one
+window a cut can invent starts at the cut and stands whole in a bounded stretch. A character
+class needed the same treatment beside the pins, which a class tail that runs doesn't show,
+because the first class there explains the rest of the expression and the loop stops; shaped
+classes with shaped material or valid pins behind them each re-read everything outside their
+brackets. The first included character behind every position answers from a list built once,
+so an outside costs the characters it holds rather than the item behind the class, and a
+shaped outside leaves its last shaped atom — or a joined window where no atom was shaped —
+for the classes behind it, since a character in one class's outside stands in every later
+one too until the loop passes it. What can change is only what stands in front of that
+witness, where a later class sits inside brackets an earlier one skipped, so a mark the loop
+hasn't passed settles most classes outright, the atom's suffix index answers a cut into the
+atom itself, and a witness the loop passed sends the query back to a scan of its own
+outside. Material behind pins or classes still refuses with a clean record, and nothing caps
+the tail.
+
+The shipped seats carry the shapes rather than a probe of them. The charged table that held
+the query tail now holds the pin tail beside it — the separated control, a labelled pin at
+every sign, signs behind the pins, a labelled UUID in front, and shaped material at the end
+— with shaped classes, classes and pins together, bracketed classes and pins, and shaped
+material behind classes in the same table, through an embedded reading, a header, an input
+and the record, with each seat's answer asserted beside its work. A differential asks the
+predicate itself at every position of hundreds of generated items, pins and classes beside
+stray and nested brackets, joined windows a cut clips or invents, wide letters, percent
+escapes and long atoms the loop cuts into included, and it asks the class outside in growing
+order against the naive depth walk, because the witness that reading keeps is exactly the
+state a fresh reading per query wouldn't test. Wide letters stand astride the colon window
+itself rather than only at the joined cut: two-, three- and four-byte letters with the limit
+one byte inside the letter, behind a bracketed zone, a labelled UUID and a valid instant,
+since the search persists across items and a fix that only repaired the first search in a
+text wouldn't pass the last of those. The cli test takes the café query and those letters on
+a header, an input and a search with a field file as the control, and then the tails the
+review timed, with shaped material behind pins and classes refusing clean in the header and
+the input and staying out of the searched record.
+
+Verification ran hermetically in one pass with a fake HOME and a PATH that holds no gh,
+Cargo locked and offline, and the logged run is the committed tree's own, since the same
+script ran again after the commit. The combined Rust suite passed 308 library and 148 cli
+tests for gh-paced beside its neighbours and dagrun's focused synchronization tests, the
+graph suite 135, the planner's Python suite 157, and the nine Python suites 243; formatting,
+clippy with warnings denied, strict mypy, the validate self-check and the document checks,
+tool versions included, all passed. Load stayed well under the host's 316 threads, so none
+of that is hot-host evidence. The farm stays hard-held until a successor delta review of
+this tree, nobody ran a real gh, and full validate, the gate and any landing wait for that
+review.
+
 The issue stays open, because full validate and the farm aren't claimed here.
 
 ## Terms

@@ -199,7 +199,9 @@ separate authority counter and shipped production shapes, distant context includ
 the line-index counter's scope. The two adversarial XML shapes keep their exact generators
 and numbers in the guide rather than a cap, and those two are the XML shapes, not a claim
 about every reader. An accented line isn't a panic — the instant window extends to the end
-of a character that starts inside it, the only reachable fixed-byte slice — and Java's
+of a character that starts inside it, and the shared colon search reads the bytes rather
+than slicing the text at byte 96, where an ordinary `café` query used to take the pacer
+down — and Java's
 bracketed zone runs with the tzdb's shape, historical offset seconds, no seconds and
 `[GMT+01:00]`, where an offset past fourteen hours refuses in a list. Any escape spelling is
 context and answers inside the item, furniture doesn't hide a host, `localhost` is a bare
@@ -233,10 +235,12 @@ their documented places, with nested tokens, `client_secret`, an impossible seco
 `&sha=abc123456` and a search range still refusing, because `assignees` was a missing
 plural, the payload is a container boundary whose contents still answer, and a labelled
 instant validates in the full text.
-An unseparated query tail behind a zone or a labelled UUID isn't a square either: the
-signs in one item share its finished atoms, a bounded joined-window stretch, one colon
-search and the item's own end, a shipped differential holds that reading to the predicate
-itself, and the tail stands in the same charged table as the separated chain that hid it.
+An unseparated tail behind a zone or a labelled UUID isn't a square either: the signs in
+one item share its finished atoms, a bounded joined-window stretch, one colon search and
+the item's own end, the pin loop below them answers from the item's atoms and windows built
+once while a character class's outside keeps its witness for the classes behind it, shipped
+differentials hold those readings to the predicate itself, and the query, pin and class
+tails stand in the same charged table as the separated chain that hid them.
 The guide names that stay
 list at fuller length, and this file carries the ones an agent reading only it needs.
 Don't put a secret in any of those places and expect the pacer to have stopped
