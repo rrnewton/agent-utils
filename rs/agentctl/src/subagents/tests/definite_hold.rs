@@ -160,13 +160,24 @@ fn a_journal_held_barrier_and_an_archived_hold_keep_honest_wording() {
     );
     // Ordinary work the barrier holds is exempt too: the journal
     // hold used to promise it the pending bound anyway, beside the
-    // null deadline the queue reader had already given it.
+    // null deadline the queue reader had already given it. The
+    // journal comes first in the reason, since an unsure generation
+    // is the larger fact, and the order stands beside it rather
+    // than being erased by it.
     let (ordinary, _) = fixture.manager().receipt("worker", "old-1").unwrap();
     assert_eq!(ordinary["deadline"], Value::Null, "{ordinary}");
     assert_eq!(
+        ordinary["reason"],
+        "rename of 'worker' to 'reviewer' is incomplete; rerun \
+         `agentctl rename worker reviewer`; held by delivery order: old-1 waits for \
+         barrier prompt teach-1 (sequence 0)",
+        "{ordinary}"
+    );
+    assert_eq!(
         ordinary["resend"],
         "no: it is held untyped until that completes, and the pending bound won't \
-         set it aside; a drain then delivers it under its delivery order",
+         set it aside; a drain then types it when its delivery order allows; the \
+         reason names what has to change first",
         "{ordinary}"
     );
 
@@ -331,4 +342,363 @@ fn an_archived_receipt_offers_no_cancel_recheck_or_deadline() {
         "yes, if still wanted, to a live agent: the recipient was archived \
          and this copy was set aside untyped"
     );
+    // The reason gets archived words too, not only the resend: the
+    // gate string for work behind the failed barrier used to offer
+    // the cancel verb and a same-id recheck against an agent that
+    // no longer exists. The in-flight barrier outranks the failed
+    // one, so it goes first.
+    fs::remove_file(queue.join("inflight/barrier-1.json")).unwrap();
+    let (held, _) = fixture.manager().receipt("worker", "plain-1").unwrap();
+    assert_eq!(held["state"], "held", "{held}");
+    assert_eq!(held["deadline"], Value::Null, "{held}");
+    assert_eq!(
+        held["reason"],
+        "held by delivery order: plain-1 waits for barrier prompt teach-1 \
+         (sequence 0), which is filed failed and held the queue when the \
+         recipient was archived",
+        "{held}"
+    );
+    // A malformed order ranks ahead of every valid barrier, and no
+    // drain is coming to file this one invalid either.
+    put(
+        "inbox",
+        "bad-1",
+        json!({"delivery_order": {"kind": "barrier"}}),
+    );
+    let (bad, _) = fixture.manager().receipt("worker", "bad-1").unwrap();
+    assert_eq!(bad["state"], "held", "{bad}");
+    assert_eq!(
+        bad["reason"],
+        "held by delivery order: bad-1 carries a malformed delivery_order \
+         (delivery_order barrier must carry exactly kind and sequence), and no \
+         live drain will file it invalid or type what it holds",
+        "{bad}"
+    );
+    let (behind, _) = fixture.manager().receipt("worker", "plain-1").unwrap();
+    assert_eq!(
+        behind["reason"],
+        "held by delivery order: plain-1 waits for prompt bad-1, whose \
+         delivery_order is malformed",
+        "{behind}"
+    );
+}
+
+#[test]
+fn cancelling_a_failed_barrier_beside_an_incomplete_rename() {
+    // The crash cut falls after the record was rewritten under the
+    // new name inside the old directory, so the ordinary reader
+    // can't load it by either name. Cancel is still the escape the
+    // receipt promises for a failed barrier: it reads the record
+    // the way finishing the rename does, under a lifecycle lock it
+    // only tries, since that directory is still going to move.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let queue = fixture.manager().queue("worker").unwrap();
+    agent_queue::queue::prepare(&queue).unwrap();
+    agent::atomic_json(
+        &queue.join("inbox/old-1.json"),
+        &json!({"id": "old-1", "text": "carried work",
+                "queued_at": 1_700_000_000.0, "delivery_attempts": 0}),
+    )
+    .unwrap();
+    agent::atomic_json(
+        &queue.join("failed/teach-1.json"),
+        &json!({"id": "teach-1", "text": "the teaching",
+                "queued_at": 1_700_000_000.0, "delivery_attempts": 3,
+                "delivery_error": "out_of_attempts: the pane never took it",
+                "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    )
+    .unwrap();
+    FAIL_RENAME_DIRECTORY_MOVE.with(|fail_once| fail_once.set(true));
+    fixture
+        .manager()
+        .rename("worker", "reviewer")
+        .expect_err("injected crash");
+    // A rename that's actually running defers the cancel by name,
+    // and the advice points at the cancel rather than the rename.
+    let manager = fixture.manager();
+    {
+        let _lifecycle = manager.lock("worker").unwrap();
+        let error = manager
+            .cancel_message("worker", "teach-1", "the operator set it aside")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("rerun this cancel"), "{error}");
+    }
+    let cancelled = manager
+        .cancel_message("worker", "teach-1", "the operator set it aside")
+        .unwrap_or_else(|error| panic!("the named escape refused: {error}"));
+    assert_eq!(cancelled["outcome"], "set_aside", "{cancelled}");
+    assert_eq!(cancelled["name"], "worker", "{cancelled}");
+    fixture.manager().rename("worker", "reviewer").unwrap();
+    let moved = fixture.root.join("registry/agents/reviewer/queue");
+    let filing = agent::read_private_json(&moved.join("failed/teach-1.json")).unwrap();
+    assert!(
+        filing["delivery_order_released_at"].is_number(),
+        "the stamp didn't move with the queue: {filing}"
+    );
+    let delivered = fixture.manager().drain("reviewer", quick()).unwrap();
+    assert_eq!(delivered.delivered, ["old-1"], "{delivered:?}");
+}
+
+#[test]
+fn a_journal_hold_keeps_the_orders_escape_and_reaches_in_flight_work() {
+    // The journal used to win by erasure: work behind a failed
+    // barrier lost the barrier, the cancel and the recheck from its
+    // reason, and gained a promise that a drain would deliver it
+    // once the rename finished. In-flight work kept a plain "a
+    // drain is typing it now" with no journal anywhere. The Python
+    // edition pins these same words.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let queue = fixture.manager().queue("worker").unwrap();
+    agent_queue::queue::prepare(&queue).unwrap();
+    let put = |lane: &str, id: &str, extra: Value| {
+        fs::create_dir_all(queue.join(lane)).unwrap();
+        let mut document = json!({
+            "id": id, "text": "work", "queued_at": 1_700_000_000.0,
+            "delivery_attempts": 0,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        agent::atomic_json(&queue.join(lane).join(format!("{id}.json")), &document).unwrap();
+    };
+    put("inbox", "old-1", json!({}));
+    put(
+        "failed",
+        "teach-1",
+        json!({"delivery_order": {"kind": "barrier", "sequence": 0},
+               "delivery_error": "possibly submitted", "reached_target": "unproven"}),
+    );
+    // A live pane queue keeps its words byte for byte, since the
+    // cross differential compares this receipt whole.
+    let (live, _) = fixture.manager().receipt("worker", "old-1").unwrap();
+    assert_eq!(
+        live["reason"],
+        "held by delivery order: old-1 waits for barrier prompt teach-1 \
+         (sequence 0), which is filed failed and keeps holding the queue until \
+         an operator answers it; the Rust cancel verb always releases it, and a \
+         same-id resend rechecks arrival",
+        "{live}"
+    );
+    FAIL_RENAME_DIRECTORY_MOVE.with(|fail_once| fail_once.set(true));
+    fixture
+        .manager()
+        .rename("worker", "reviewer")
+        .expect_err("injected crash");
+    let journal = "rename of 'worker' to 'reviewer' is incomplete; rerun \
+                   `agentctl rename worker reviewer`";
+    // The name the directory hasn't reached yet can't answer from
+    // an archive or call the queue unknown while the journal stands.
+    let error = fixture
+        .manager()
+        .receipt("reviewer", "old-1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("cannot receipt prompt old-1 for reviewer")
+            && error.contains("is incomplete"),
+        "{error}"
+    );
+    let (held, _) = fixture.manager().receipt("worker", "old-1").unwrap();
+    assert_eq!(held["state"], "held", "{held}");
+    assert_eq!(held["deadline"], Value::Null, "{held}");
+    assert_eq!(
+        held["reason"],
+        format!(
+            "{journal}; held by delivery order: old-1 waits for barrier prompt \
+             teach-1 (sequence 0), which is filed failed and keeps holding the \
+             queue until an operator answers it; the Rust cancel verb always \
+             releases it and works beside the journal, though an operation \
+             that's actually running may defer it, and a same-id resend rechecks \
+             arrival only once the journal completes"
+        ),
+        "{held}"
+    );
+    assert_eq!(
+        held["resend"],
+        "no: it is held untyped until that completes, and the pending bound won't \
+         set it aside; its delivery order still holds it, and it needs an operator \
+         before a drain can type it; the reason names what's in the way",
+        "{held}"
+    );
+    // The failed barrier itself: the cancel is real beside the
+    // journal, while a same-id resend still loads first and refuses.
+    let (failed, code) = fixture.manager().receipt("worker", "teach-1").unwrap();
+    assert_eq!(code, agent::RECEIPT_FAILED, "{failed}");
+    assert_eq!(
+        failed["reason"],
+        format!("{journal}; possibly submitted"),
+        "{failed}"
+    );
+    assert_eq!(
+        failed["resend"],
+        "not yet: whether it reached the target pane is unproven; once the journal \
+         completes, send it again under this same id, which rechecks arrival \
+         before requeueing, never under a new id; this barrier keeps holding its \
+         queue until an operator answers it; the Rust cancel verb always releases \
+         it and works beside the journal, though an operation that's actually \
+         running may defer it, and a same-id resend rechecks arrival only once the \
+         journal completes",
+        "{failed}"
+    );
+    // And the cancel those sentences promise is the one that works.
+    let cancelled = fixture
+        .manager()
+        .cancel_message("worker", "teach-1", "the operator set it aside")
+        .unwrap();
+    assert_eq!(cancelled["outcome"], "set_aside", "{cancelled}");
+
+    // A malformed head: no drain delivers it under its order, ever.
+    put(
+        "inbox",
+        "bad-1",
+        json!({"delivery_order": {"kind": "barrier"}}),
+    );
+    let (bad, _) = fixture.manager().receipt("worker", "bad-1").unwrap();
+    assert_eq!(
+        bad["resend"],
+        "no: it is held untyped until that completes, and the pending bound won't \
+         set it aside; the next drain after that files its malformed \
+         delivery_order invalid rather than typing it, and the filing keeps \
+         holding the queue until an operator cancels it",
+        "{bad}"
+    );
+    let (behind, _) = fixture.manager().receipt("worker", "old-1").unwrap();
+    assert_eq!(
+        behind["reason"],
+        format!(
+            "{journal}; held by delivery order: old-1 waits for prompt bad-1, whose \
+             delivery_order is malformed"
+        ),
+        "{behind}"
+    );
+    assert_eq!(behind["resend"], held["resend"], "{behind}");
+
+    // In flight isn't held untyped: it's claimed and may have typed.
+    put("inflight", "typing-1", json!({}));
+    put(
+        "inflight",
+        "barrier-1",
+        json!({"delivery_order": {"kind": "barrier", "sequence": 1}}),
+    );
+    for id in ["typing-1", "barrier-1"] {
+        let (receipt, code) = fixture.manager().receipt("worker", id).unwrap();
+        assert_eq!(code, agent::RECEIPT_IN_TRANSIT, "{receipt}");
+        assert_eq!(receipt["state"], "inflight", "{receipt}");
+        assert_eq!(receipt["reason"], journal, "{receipt}");
+        assert_eq!(
+            receipt["resend"],
+            "no: it's already in flight, so it may have typed, and no new drain \
+             starts until that completes; the rerun or the drain after it settles \
+             this copy, so read the receipt again then",
+            "{receipt}"
+        );
+    }
+}
+
+#[test]
+fn the_watchers_probe_carries_the_pending_bound_exemptions() {
+    // Owner 358: the notice wording is only as honest as the probe
+    // behind it, so the real queue is read here rather than a fake
+    // one. A malformed order is still an ordering item, as expiry
+    // judges the key itself, and only a number is a held stamp.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let queue = fixture.manager().queue("worker").unwrap();
+    agent_queue::queue::prepare(&queue).unwrap();
+    let put = |lane: &str, id: &str, extra: Value| {
+        fs::create_dir_all(queue.join(lane)).unwrap();
+        let mut document = json!({
+            "id": id, "text": "work", "queued_at": 1_700_000_000.0,
+            "delivery_attempts": 0, "sender_agent": "bystander",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        agent::atomic_json(&queue.join(lane).join(format!("{id}.json")), &document).unwrap();
+    };
+    put(
+        "inbox",
+        "teach-1",
+        json!({"delivery_order": {"kind": "barrier", "sequence": 0}}),
+    );
+    put(
+        "inbox",
+        "bad-1",
+        json!({"delivery_order": {"kind": "barrier", "sequence": "0"}}),
+    );
+    put(
+        "inbox.v2",
+        "old-1",
+        json!({"delivery_order_held_at": 1_700_000_100.0,
+               "not_after": 1_800_000_000_000u64}),
+    );
+    put(
+        "inbox",
+        "forged-1",
+        json!({"delivery_order_held_at": "1700000100"}),
+    );
+    put("inbox", "plain-1", json!({}));
+    let expected = [
+        ("teach-1", true, false),
+        ("bad-1", true, false),
+        ("old-1", false, true),
+        ("forged-1", false, false),
+        ("plain-1", false, false),
+    ];
+
+    let registry = fixture.root.join("registry");
+    let mut probe = crate::agent_watch::ManagedProbe::new(
+        &fixture.client,
+        &fixture.client,
+        &registry,
+        "coordinator",
+    );
+    let states = probe.sender_states().expect("queues read");
+    for (id, ordering, held) in expected {
+        let found = states
+            .iter()
+            .find(|state| state.id == id)
+            .unwrap_or_else(|| panic!("{id} is listed: {states:?}"));
+        assert_eq!(found.sender, "bystander", "{id}");
+        assert!(
+            matches!(found.kind, SenderStateKind::Pending(_)),
+            "{id}: {:?}",
+            found.kind
+        );
+        assert_eq!(
+            (found.ordering, found.delivery_order_held),
+            (ordering, held),
+            "{id}"
+        );
+    }
+
+    // A journal hold changes the kind rather than the exemptions
+    // beside it, so the same bools reach the held notice.
+    FAIL_RENAME_DIRECTORY_MOVE.with(|fail_once| fail_once.set(true));
+    fixture
+        .manager()
+        .rename("worker", "reviewer")
+        .expect_err("injected crash");
+    let states = probe
+        .sender_states()
+        .expect("queues read under the journal");
+    for (id, ordering, held) in expected {
+        let found = states
+            .iter()
+            .find(|state| state.id == id)
+            .unwrap_or_else(|| panic!("{id} is listed under the journal: {states:?}"));
+        assert!(
+            matches!(&found.kind, SenderStateKind::Held(reason) if reason.contains("incomplete")),
+            "{id}: {:?}",
+            found.kind
+        );
+        assert_eq!(
+            (found.ordering, found.delivery_order_held),
+            (ordering, held),
+            "{id}"
+        );
+    }
 }

@@ -9581,7 +9581,7 @@ fn a_revive_after_a_block_drops_the_reboot_hold_when_it_rebinds() {
 /// One pending pane revive journal for `name`, private as the journal
 /// scan requires. No launch this build makes writes one beside a
 /// headless record, which is exactly why it has to block.
-fn pane_journal(fixture: &Fixture, name: &str) {
+pub(super) fn pane_journal(fixture: &Fixture, name: &str) {
     use std::os::unix::fs::PermissionsExt as _;
     let directory = fixture.root.join("registry/.revives");
     fs::create_dir_all(&directory).unwrap();
@@ -10579,6 +10579,481 @@ fn queue_copies(queue: &Path, id: &str) -> Vec<PathBuf> {
         .unwrap_or_default();
     copies.sort();
     copies
+}
+
+/// Cancel `ids` in the old queue while a drain holds its delivery
+/// lock, so the tombstone is all the cancel can write. That's the
+/// shape a carry actually meets: an uncontended cancel settles the
+/// item itself and consumes its own tombstone.
+fn cancel_old_contended(fixture: &Fixture, ids: &[&str]) {
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    let held = agent_queue::queue::lock_delivery(
+        &queue,
+        agent_queue::queue::directory_identity(&queue).unwrap(),
+        &agent_queue::fsio::Blocking,
+    )
+    .unwrap();
+    for id in ids {
+        agent_queue::queue::cancel(&queue, id, "the operator set it aside").unwrap();
+        assert!(
+            queue.join(format!("cancel/{id}.json")).exists(),
+            "{id} took no tombstone"
+        );
+    }
+    drop(held);
+}
+
+#[test]
+fn a_carry_leaves_a_spent_tombstone_behind_and_keeps_the_waiting_ones() {
+    // The carry set a tombstoned prompt aside cancelled, and an
+    // inflight one failed, and then copied every tombstone over
+    // anyway. No drain had an item left to clear that tombstone
+    // with, so the Python edition refused the new queue's sends and
+    // drains for good.
+    let (fixture, _old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    queue_old_prompt(&fixture, "hold-1", "hold the release");
+    let old_queue = fixture.root.join("registry/agents/worker/queue");
+    let inflight = old_queue.join("inflight");
+    agent::create_private_directory(&inflight, "test queue lane", true, false).unwrap();
+    agent::atomic_json(
+        &inflight.join("fly-1.json"),
+        &json!({"id": "fly-1", "text": "maybe typed", "queued_at": 100.0}),
+    )
+    .unwrap();
+    cancel_old_contended(&fixture, &["hold-1", "fly-1"]);
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    assert_eq!(*fixture.client.runs.lock().unwrap(), ["queued prompt m-1"]);
+    assert_eq!(
+        queue_copies(&queue, "hold-1"),
+        [queue.join("cancelled/hold-1.json")],
+        "{result}"
+    );
+    assert_eq!(
+        queue_copies(&queue, "fly-1"),
+        [queue.join("failed/fly-1.json")],
+        "{result}"
+    );
+
+    // A fresh carry supersedes the old teaching, tombstone and all:
+    // the cancelled copy is the whole of what comes over.
+    let (fixture, _old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    queue_old_acknowledged(
+        &fixture,
+        "old-teach",
+        "the old conversation's teaching",
+        Some(json!({"kind": "barrier", "sequence": 0})),
+    );
+    cancel_old_contended(&fixture, &["old-teach"]);
+    fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [orientation_text(), "queued prompt m-1".to_owned()],
+        "{result}"
+    );
+    assert_eq!(
+        queue_copies(&queue, "old-teach"),
+        [queue.join("cancelled/old-teach.json")],
+        "{result}"
+    );
+
+    // The waiting ones still come over, and the barrier's proves it
+    // by what the drain could do: the tombstone is the operator's
+    // only release record, so the revive's drain settles it onto
+    // the filing and types the work behind it, where dropping the
+    // tombstone would have left that work held for good. An unknown
+    // id keeps its tombstone too, since a later arrival is set
+    // aside by it.
+    let (fixture, _old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    queue_old_acknowledged(
+        &fixture,
+        "teach-1",
+        "the teaching",
+        Some(json!({"kind": "barrier", "sequence": 0})),
+    );
+    cancel_old_contended(&fixture, &["teach-1", "future-1"]);
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        ["queued prompt m-1"],
+        "{result}"
+    );
+    let filing = agent::read_private_json(&queue.join(format!("{ACKED}/teach-1.json"))).unwrap();
+    assert!(
+        filing["delivery_order_released_at"].is_number(),
+        "the release never reached the filing: {filing}"
+    );
+    assert_eq!(
+        queue_copies(&queue, "future-1"),
+        [queue.join("cancel/future-1.json")],
+        "{result}"
+    );
+}
+
+/// The teaching a crash left pending in the new queue, filed failed
+/// in `lane` as a drain at the attempt bound would leave it.
+fn file_queued_teaching_failed(queue: &Path, lane: &str) -> String {
+    let name = fs::read_dir(queue.join("inbox"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.starts_with("orientation-"))
+        .expect("the teaching queued before the crash");
+    let mut document = agent::read_private_json(&queue.join("inbox").join(&name)).unwrap();
+    document["delivery_attempts"] = json!(3);
+    document["delivery_error"] = json!("out_of_attempts: the pane never took it");
+    agent::create_private_directory(&queue.join(lane), "test queue lane", true, false).unwrap();
+    agent::atomic_json(&queue.join(lane).join(&name), &document).unwrap();
+    fs::remove_file(queue.join("inbox").join(&name)).unwrap();
+    name.trim_end_matches(".json").to_owned()
+}
+
+/// The fresh teaching's identifier, from the session the journal
+/// chose, for a crash that fell before anything queued it.
+fn journal_teaching_id(fixture: &Fixture, old: &AgentRecord) -> String {
+    use sha2::Digest;
+    let journal: Value =
+        serde_json::from_slice(&fs::read(journal_path(fixture, old)).unwrap()).unwrap();
+    let session = journal["fresh"]["session"]
+        .as_str()
+        .expect("a fresh journal");
+    format!(
+        "orientation-{}",
+        &format!("{:x}", sha2::Sha256::digest(session.as_bytes()))[..16]
+    )
+}
+
+fn plant_failed_teaching(queue: &Path, id: &str) {
+    agent::create_private_directory(&queue.join("failed"), "test queue lane", true, false).unwrap();
+    agent::atomic_json(
+        &queue.join(format!("failed/{id}.json")),
+        &json!({
+            "id": id, "text": orientation_text(),
+            "queued_at": agent_queue::queue::unix_seconds() - 60.0,
+            "delivery_attempts": 3,
+            "delivery_error": "out_of_attempts: the pane never took it",
+            "delivery_order": {"kind": "barrier", "sequence": 0},
+        }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn cancelling_a_failed_teaching_inside_its_revive_journal_lets_the_rerun_finish() {
+    // The circle this closes: finishing the journal errors on the
+    // failed teaching and names cancel as the escape, but cancel
+    // loaded the record first, and load refuses the pending revive
+    // by naming the rerun that just errored. A dated archive is the
+    // same filing, since acknowledging it released nothing.
+    for lane in ["failed", ACKED] {
+        let (fixture, old) = recoverable("claude", false);
+        queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+        fixture
+            .manager()
+            .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+            .unwrap();
+        super::super::revive::fail_once("orientation-queued");
+        assert!(fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .is_err());
+        let queue = fixture.root.join("registry/agents/worker/queue");
+        let id = file_queued_teaching_failed(&queue, lane);
+        let error = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cancel it with the Rust edition's cancel verb"),
+            "{lane}: {error}"
+        );
+        assert!(journal_path(&fixture, &old).exists(), "{lane}");
+        let cancelled = fixture
+            .manager()
+            .cancel_message("worker", &id, "the operator set it aside")
+            .unwrap_or_else(|error| panic!("{lane}: the named escape refused: {error}"));
+        assert_eq!(cancelled["outcome"], "set_aside", "{lane}: {cancelled}");
+        let result = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(result["orientation"]["state"], "failed", "{lane}: {result}");
+        assert_eq!(
+            *fixture.client.runs.lock().unwrap(),
+            ["queued prompt m-1"],
+            "{lane}: the carried work types once the operator answered the teaching"
+        );
+        assert!(!journal_path(&fixture, &old).exists(), "{lane}");
+        let filing =
+            agent::read_private_json(&queue.join(lane).join(format!("{id}.json"))).unwrap();
+        assert!(
+            filing["delivery_order_released_at"].is_number(),
+            "{lane}: {filing}"
+        );
+    }
+}
+
+#[test]
+fn a_published_revive_cancels_while_its_rerun_holds_the_lifecycle_lock() {
+    // Publication is the token, not the phase: this checkpoint sits
+    // between the directory move and the phase write, so the journal
+    // still says `ready` with the candidate live. That directory
+    // can't move again, so cancel needs no lifecycle lock even while
+    // a rerun holds it, and the delivery lock alone serialises the
+    // queue — free, it stamps the filing; held, it tombstones it.
+    for contended in [false, true] {
+        let (fixture, old) = recoverable("claude", false);
+        queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+        fixture
+            .manager()
+            .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+            .unwrap();
+        super::super::revive::fail_once("published");
+        assert!(fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .is_err());
+        let journal: Value =
+            serde_json::from_slice(&fs::read(journal_path(&fixture, &old)).unwrap()).unwrap();
+        assert_eq!(journal["phase"], "ready", "{journal}");
+        let queue = fixture.root.join("registry/agents/worker/queue");
+        let id = journal_teaching_id(&fixture, &old);
+        plant_failed_teaching(&queue, &id);
+        let manager = fixture.manager();
+        let _lifecycle = manager.lock("worker").unwrap();
+        let delivery = contended.then(|| {
+            agent_queue::queue::lock_delivery(
+                &queue,
+                agent_queue::queue::directory_identity(&queue).unwrap(),
+                &agent_queue::fsio::Blocking,
+            )
+            .unwrap()
+        });
+        let cancelled = manager
+            .cancel_message("worker", &id, "the operator set it aside")
+            .unwrap_or_else(|error| panic!("contended={contended}: {error}"));
+        assert_eq!(
+            cancelled["outcome"],
+            if contended { "pending" } else { "set_aside" },
+            "contended={contended}: {cancelled}"
+        );
+        drop(delivery);
+        drop(_lifecycle);
+        let result = fixture
+            .manager()
+            .revive("worker", false, Some(&old.token), TIMEOUT)
+            .unwrap();
+        assert_eq!(
+            *fixture.client.runs.lock().unwrap(),
+            ["queued prompt m-1"],
+            "contended={contended}: {result}"
+        );
+        assert!(!journal_path(&fixture, &old).exists());
+    }
+}
+
+#[test]
+fn cancel_before_publication_defers_to_a_running_revive_and_then_works() {
+    // Before publication the old directory is still going to move,
+    // and the queue primitive creates directories recursively, so a
+    // cancel that resolved the path first could tombstone a stray
+    // queue and call it success. It takes the lifecycle lock without
+    // waiting instead: a revive that's actually running defers it by
+    // name, and a crashed one doesn't block the escape at all.
+    let (fixture, old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    queue_old_acknowledged(
+        &fixture,
+        "teach-1",
+        "the teaching",
+        Some(json!({ "kind": "barrier", "sequence": 0 })),
+    );
+    super::super::revive::fail_once("ready");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    let manager = fixture.manager();
+    {
+        let _lifecycle = manager.lock("worker").unwrap();
+        let error = manager
+            .cancel_message("worker", "teach-1", "the operator set it aside")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("rerun this cancel"), "{error}");
+        assert!(
+            !queue.join("cancel/teach-1.json").exists(),
+            "a deferred cancel wrote a tombstone anyway"
+        );
+    }
+    let cancelled = manager
+        .cancel_message("worker", "teach-1", "the operator set it aside")
+        .unwrap();
+    assert_eq!(cancelled["outcome"], "set_aside", "{cancelled}");
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        ["queued prompt m-1"],
+        "{result}"
+    );
+    let filing = agent::read_private_json(&queue.join(format!("{ACKED}/teach-1.json"))).unwrap();
+    assert!(
+        filing["delivery_order_released_at"].is_number(),
+        "the stamp didn't carry: {filing}"
+    );
+}
+
+#[test]
+fn cancel_between_archive_and_publication_creates_nothing() {
+    // The old generation is archived and the candidate isn't live
+    // yet, so there's no queue to cancel in. The refusal names that
+    // state rather than an unknown agent, and it mustn't recreate
+    // the directory the revive is about to publish into.
+    let (fixture, old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    super::super::revive::fail_once("archived");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    assert!(!fixture.root.join("registry/agents/worker").exists());
+    let error = fixture
+        .manager()
+        .cancel_message("worker", "m-1", "the operator set it aside")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mid-publication"), "{error}");
+    assert!(!fixture.root.join("registry/agents/worker").exists());
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+}
+
+#[test]
+fn a_receipt_between_archive_and_publication_names_the_journal() {
+    // The missing directory used to short-circuit to the archive
+    // before any journal check, so work the rerun was about to carry
+    // forward answered "yes, if still wanted: the recipient was
+    // archived and this copy was never typed by a live drain" — an
+    // invitation to duplicate it. A held document would invent the
+    // prompt's existence instead, since the queue isn't under this
+    // name, so the receipt refuses and names the rerun.
+    let (fixture, old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    super::super::revive::fail_once("archived");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    assert!(!fixture.root.join("registry/agents/worker").exists());
+    for id in ["m-1", "nope-1"] {
+        let error = fixture
+            .manager()
+            .receipt("worker", id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("cannot receipt prompt {id} for worker"))
+                && error.contains("revive of 'worker' is incomplete")
+                && error.contains("an archived copy can't answer for it"),
+            "{error}"
+        );
+    }
+    // The rerun is what makes the archive the wrong answer: it
+    // carries the queue forward, and the receipt answers live then.
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    let (receipt, _) = fixture.manager().receipt("worker", "m-1").unwrap();
+    assert_ne!(receipt["archived"], true, "{receipt}");
+    assert!(
+        matches!(
+            receipt["state"].as_str(),
+            Some("pending" | "held" | "delivered" | "inflight")
+        ),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn a_tombstone_for_not_yet_carried_work_survives_the_carry() {
+    // Gap 4's sweep meets this cancel from the other side. The work
+    // still stands only in the archive, so a contended cancel in the
+    // new queue can write nothing but its tombstone and answers
+    // unknown. The carry then copies the prompt in beside that
+    // tombstone, which makes it live before the closing sweep reads
+    // it, and the revive's drain sets the prompt aside instead of
+    // typing work the operator already withdrew.
+    let (fixture, old) = recoverable("claude", false);
+    queue_old_prompt(&fixture, "m-1", "queued prompt m-1");
+    fixture
+        .manager()
+        .mark_fresh_revive("worker", "the operator asked for a fresh revive")
+        .unwrap();
+    super::super::revive::fail_once("orientation-queued");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .is_err());
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    assert!(
+        queue_copies(&queue, "m-1").is_empty(),
+        "nothing carried yet"
+    );
+    let held = agent_queue::queue::lock_delivery(
+        &queue,
+        agent_queue::queue::directory_identity(&queue).unwrap(),
+        &agent_queue::fsio::Blocking,
+    )
+    .unwrap();
+    let cancelled = fixture
+        .manager()
+        .cancel_message("worker", "m-1", "the operator set it aside")
+        .unwrap();
+    assert_eq!(cancelled["outcome"], "unknown", "{cancelled}");
+    assert!(queue.join("cancel/m-1.json").exists());
+    drop(held);
+    let result = fixture
+        .manager()
+        .revive("worker", false, Some(&old.token), TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        *fixture.client.runs.lock().unwrap(),
+        [orientation_text()],
+        "the withdrawn work typed anyway: {result}"
+    );
+    assert_eq!(
+        queue_copies(&queue, "m-1"),
+        [queue.join("cancelled/m-1.json")],
+        "{result}"
+    );
 }
 
 #[test]

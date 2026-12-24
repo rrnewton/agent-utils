@@ -9574,6 +9574,25 @@ class ManagedAgents:
         """
         name = self._resolve_alias(name)
         directory = self._directory(name)
+        # The journal check comes first, because both journals live
+        # at the registry level and outlive the directory. Between a
+        # revive's archive and its publication the rerun is about to
+        # carry that archived queue forward, so archived words would
+        # invite a duplicate, and a rename's missing name could
+        # answer from an older archive that reused it. A held
+        # document isn't the honest alternative either: the queue
+        # isn't under this name, so it would invent the prompt.
+        try:
+            self._refuse_pending_rename(name)
+            hold = None
+        except AgentDeliveryError as error:
+            hold = str(error)
+        if not directory.exists() and hold is not None:
+            raise AgentDeliveryError(
+                f"cannot receipt prompt {message_id} for {name}: {hold}; its "
+                "directory isn't live while that journal stands, so an archived "
+                "copy can't answer for it; complete the rerun, then read the "
+                "receipt again")
         if directory.exists():
             # Read-only, and readable while an incomplete rename or
             # revive holds the agent: the record is read without the
@@ -9582,11 +9601,6 @@ class ManagedAgents:
             # the queue. The scan loader accepts every record class,
             # so the refusal below can name the adapter instead of
             # the loader refusing it first.
-            try:
-                self._refuse_pending_rename(name)
-                hold = None
-            except AgentDeliveryError as error:
-                hold = str(error)
             record: AgentRecord | None
             try:
                 agent._validate_private_directory(str(self.registry), "agent registry")
@@ -9598,54 +9612,96 @@ class ManagedAgents:
                 record = None
             if record is not None and (refusal := self._receipt_refusal(record)) is not None:
                 raise refusal
-            document, code = agent.receipt_document(
+            document, code, needs = agent._receipt_document(
                 str(directory / "queue"), message_id,
                 pending_expiry_seconds=self._pending_expiry(),
+                context="journal" if hold is not None else "pane",
             )
             document["agent"] = record.name if record is not None else name
             # A queued prompt of an agent whose generation is unsure
             # is held, not typed until the rename or revive completes.
-            # A journal hold wins over a delivery-order hold too,
-            # because the generation itself is the larger fact, and
-            # the resend sentence is the Rust edition's whole.
-            order_held = document.get("state") == "held"
-            if hold is not None and document.get("state") in ("pending", "held"):
-                document["state"] = "held"
-                document["reason"] = hold
-                # An ordering item, and ordinary work an order holds,
-                # are exempt from the pending bound on purpose, so the
-                # ordinary sentence would promise an ending they
-                # deliberately don't have. The order stays in the queue
-                # document the receipt names, and a deadline that
-                # survives here is a valid not_after.
-                ordered = order_held
-                held = False
-                record_path = document.get("record")
-                if isinstance(record_path, str):
-                    try:
-                        item = agent._load(record_path)
-                        ordered = ordered or agent.DELIVERY_ORDER in item
-                        held = agent._delivery_order_held(item)
-                    except Exception:
-                        pass
-                document["resend"] = (
-                    "no: it is held untyped until that completes; the pending "
-                    "bound won't set it aside, though its own not_after may, and a "
-                    "drain then delivers it under its delivery order"
-                    if ordered and isinstance(document.get("deadline"), (int, float))
-                    else "no: it is held untyped until that completes, and the "
-                    "pending bound won't set it aside; a drain then delivers it "
-                    "under its delivery order"
-                    if ordered
-                    else "no: it is held untyped until that completes; the pending "
-                    "bound won't set it aside, though its own not_after may, and a "
-                    "drain then delivers it"
-                    if held and isinstance(document.get("deadline"), (int, float))
-                    else "no: it is held untyped until that completes, and the "
-                    "pending bound won't set it aside; a drain then delivers it"
-                    if held
-                    else "no: it is held untyped until that completes, then "
-                    "delivered, or set aside at the pending bound and told")
+            # The journal comes first in the reason, since an unsure
+            # generation is the larger fact, and the order stands
+            # beside it: winning by erasure lost the failed barrier
+            # and its cancel, and left a promise that a drain would
+            # deliver work nothing could type. In-flight and failed
+            # copies name the journal too, without pretending they are
+            # held untyped, and the sentences are the Rust edition's
+            # whole.
+            if hold is not None:
+                state = document.get("state")
+                # The queue reader's own reason survives where it
+                # recorded one: a gate, or a filing's error. A
+                # gate-free pending item's delivery_error yields, as
+                # it did.
+                beside = (document.get("reason")
+                          if state in ("pending", "held", "inflight", "failed")
+                          and not (state in ("pending", "held") and needs is None)
+                          else None)
+                if state in ("pending", "held", "inflight", "failed"):
+                    document["reason"] = (
+                        f"{hold}; {beside}" if isinstance(beside, str) else hold)
+                if state in ("pending", "held"):
+                    document["state"] = "held"
+                    # An ordering item, and ordinary work an order
+                    # holds or has held, are exempt from the pending
+                    # bound on purpose, so the ordinary sentence would
+                    # promise an ending they deliberately don't have.
+                    # A deadline that survives here is a valid
+                    # not_after, and what follows the journal depends
+                    # on what the order still needs: the Rust cancel
+                    # in the reason works beside the journal, though
+                    # an operation that's actually running may defer
+                    # it, while typing and any same-id recheck wait.
+                    ordered = needs is not None
+                    held = False
+                    record_path = document.get("record")
+                    if isinstance(record_path, str):
+                        try:
+                            item = agent._load(record_path)
+                            ordered = ordered or agent.DELIVERY_ORDER in item
+                            held = agent._delivery_order_held(item)
+                        except Exception:
+                            pass
+
+                    def exempt(ending: str) -> str:
+                        if isinstance(document.get("deadline"), (int, float)):
+                            return ("no: it is held untyped until that completes; "
+                                    "the pending bound won't set it aside, though "
+                                    f"its own not_after may, and {ending}")
+                        return ("no: it is held untyped until that completes, and "
+                                f"the pending bound won't set it aside; {ending}")
+
+                    document["resend"] = (
+                        exempt({
+                            None: "a drain then delivers it under its delivery order",
+                            "waits": ("a drain then types it when its delivery "
+                                      "order allows; the reason names what has to "
+                                      "change first"),
+                            "operator": ("its delivery order still holds it, and "
+                                         "it needs an operator before a drain can "
+                                         "type it; the reason names what's in the "
+                                         "way"),
+                            "malformed": ("the next drain after that files its "
+                                          "malformed delivery_order invalid rather "
+                                          "than typing it, and the filing keeps "
+                                          "holding the queue until an operator "
+                                          "cancels it"),
+                        }[needs]) if ordered
+                        else exempt("a drain then delivers it") if held
+                        else ("no: it is held untyped until that completes, then "
+                              "delivered, or set aside at the pending bound and told"))
+                elif state == "inflight":
+                    # Claimed and possibly typed, so no new drain
+                    # starting is all this can claim: typing runs
+                    # unlocked beside the claim, and what settles the
+                    # copy depends on the operation — recovery after a
+                    # rename, the carry's quarantine in a revive.
+                    document["resend"] = (
+                        "no: it's already in flight, so it may have typed, and no "
+                        "new drain starts until that completes; the rerun or the "
+                        "drain after it settles this copy, so read the receipt "
+                        "again then")
             if record is not None:
                 if document.get("recipient_agent") is None:
                     document["recipient_agent"] = record.name
@@ -9686,7 +9742,7 @@ class ManagedAgents:
             raise refusal
         document, code = agent.receipt_document(
             str(directory / "queue"), message_id,
-            pending_expiry_seconds=self._pending_expiry(),
+            pending_expiry_seconds=self._pending_expiry(), context="archived",
         )
         document["agent"] = record.name
         document["archived"] = True
@@ -9697,9 +9753,10 @@ class ManagedAgents:
         if document.get("pane") is None and record.pane_id:
             document["pane"] = record.pane_id
             document["pane_source"] = "archived agent record"
-        # A held copy keeps its reason, which names the order it
-        # waited on, but not the live promise that a drain types it
-        # once that settles: nothing settles an archived queue. The
+        # A held copy keeps the order it waited on, in archived
+        # words the reader rendered for this context, since the
+        # gate's own string offered a cancel and a recheck against
+        # an agent that no longer exists. The
         # same goes for every other live promise the queue reader
         # made -- a drain typing an in-flight copy now, a cancel or
         # a same-id recheck against an agent that no longer exists,

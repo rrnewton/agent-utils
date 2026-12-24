@@ -24,8 +24,17 @@ second paste: an item found there afterwards is quarantined, not replayed.
 
 Prompts can also expire, be cancelled, or supersede an older copy. An item in
 the second pending directory, `inbox.v2/`, may carry `not_after`; a tombstone
-in `cancel/`, written without any lock, asks every drainer not to type an
-item. An item with a `supersede_key` replaces every still-pending item with
+in `cancel/`, written without waiting for any lock, asks every drainer not
+to type an item. A tombstone waits while a live copy stands pending or in
+flight, while a barrier filing stands in `failed/` or a dated
+archive, its released stamp notwithstanding, or while no directory holds its identifier yet; it's
+spent once only processed, cancelled or ordinary failed copies stand, since
+nothing there can type and nothing holds a gate. Setting an item aside
+consumes a spent tombstone whatever the reason, drains sweep the spent ones
+an older writer left standing, and a queue carry copies a tombstone only
+when the new queue still gives it work or when neither queue has seen its
+identifier. That split is what keeps a spent tombstone from refusing a queue
+to a drainer that can't settle one, while a waiting one still does. An item with a `supersede_key` replaces every still-pending item with
 the same key when it is enqueued (under the delivery lock), so only the
 newest copy of a periodic notice is typed. A drainer checks expiry and
 tombstones after it moves an item to `inflight/` and before it types, and

@@ -126,8 +126,8 @@ teaching and the brief together. Only settled filings close that way, since a pe
 can still land, and the rerun revives a lane that died meanwhile. Python refuses the journal and a
 fresh-revive mark it didn't journal, naming the Rust command that works, so don't hand-edit either
 one away. Read `agentctl adv delivery receipt NAME ID` before you conclude a lane is
-merely backlogged: it says `held` and names the order, for a headless wrapper lane as well as a
-pane. Don't roll a bridge, watcher or wrapper back over a registry that still holds ordering
+merely backlogged: it says `held` and names the journal and the order where both apply, with each queue's own escape, for a headless wrapper lane as well as a
+pane; beside an incomplete revive or rename journal the Rust cancel works, so cancel the failed barrier and rerun, while a receipt for a name that isn't live under such a journal errors rather than answering from an archive. Don't roll a bridge, watcher or wrapper back over a registry that still holds ordering
 items, either. Drain the queues to completion, or stop the drainers and accept explicitly that
 an older one will type the backlog untaught; cancelling the ordering items first isn't a safe
 shortcut.

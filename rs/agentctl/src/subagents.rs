@@ -12299,6 +12299,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         agent::validate_private_directory(&self.registry, "agent registry", false)?;
         self.refuse_pending_rename_with_stop_advice(&[agent_name], recovery)?;
         let record = self.read_record(agent_name)?;
+        self.check_loaded_record(requested, &record)?;
+        Ok(record)
+    }
+
+    /// The checks every loaded record owes its caller, however the
+    /// record was read. Cancel reads past an incomplete revive or
+    /// rename, since it's the escape those journals name, but it
+    /// doesn't read past these.
+    fn check_loaded_record(&self, requested: &str, record: &AgentRecord) -> Result<()> {
         // The bound reader's token, judged on the name it asked for: a
         // rename alias to the same generation passes, and a replacement
         // under that name refuses before anything is read or typed.
@@ -12317,8 +12326,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 )));
             }
         }
-        self.require_record_backend(&record)?;
-        Ok(record)
+        self.require_record_backend(record)
     }
 
     /// Refuse to drive an interactive record through the wrong terminal
@@ -14908,12 +14916,34 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         } else {
             journal.new.as_str()
         };
+        let record = self.rename_journal_record(journal, current)?;
+        let queue_locks = self.queue_locks(current)?;
+        let pane_lock = self.pane_lock(&journal.pane_id)?;
+        self.complete_rename(
+            journal,
+            current,
+            record,
+            recovered,
+            None,
+            bridge_states,
+            queue_locks,
+            pane_lock,
+        )
+    }
+
+    /// The record standing in `current` under a rename journal,
+    /// refusing anything the journal didn't create. The renamed
+    /// content is published inside the old directory before that
+    /// directory moves, so the ordinary reader can't load it by
+    /// either name; cancel reads it exactly as finishing the rename
+    /// does.
+    fn rename_journal_record(&self, journal: &RenameJournal, current: &str) -> Result<AgentRecord> {
         let directory = self.directory(current)?;
         agent::validate_private_directory(&directory, "agent directory", false)?;
         let path = directory.join("agent.json");
         let raw = agent::read_private_json(&path)?;
         let raw_name = raw.get("name").and_then(Value::as_str).unwrap_or_default();
-        let allowed: &[&str] = if old_exists {
+        let allowed: &[&str] = if current == journal.old {
             &[journal.old.as_str(), journal.new.as_str()]
         } else {
             &[journal.new.as_str()]
@@ -14933,18 +14963,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             ))
         })?;
         record.validate_loaded(&path, raw_name)?;
-        let queue_locks = self.queue_locks(current)?;
-        let pane_lock = self.pane_lock(&journal.pane_id)?;
-        self.complete_rename(
-            journal,
-            current,
-            record,
-            recovered,
-            None,
-            bridge_states,
-            queue_locks,
-            pane_lock,
-        )
+        Ok(record)
     }
 
     /// Run the remaining rename steps; every step checks its own state first.
@@ -23609,9 +23628,9 @@ its drain would also type, so it was not queued",
         // unknown name. Only queue-owning records go on: cloud keeps
         // its specific refusal, and a turn runner or unknown adapter
         // keeps `supported`'s, rather than a tombstone in a queue it
-        // does not drain. No lifecycle, pause or takeover gate: a dead
-        // wrapper is exactly when queued work may need withdrawing.
-        let record = self.load(agent_name)?;
+        // does not drain. No pause or takeover gate: a dead wrapper
+        // is exactly when queued work may need withdrawing.
+        let (name, record, queue, _held) = self.load_for_cancel(agent_name)?;
         if record.is_cloud() {
             return Err(fail(
                 "agentcloud agents journal prompts at once; there is no queue to cancel in",
@@ -23620,13 +23639,172 @@ its drain would also type, so it was not queued",
         if !record.is_headless() {
             record.supported()?;
         }
-        let outcome = agent::cancel(&self.queue(&record.name)?, message_id, reason)?;
+        let outcome = agent::cancel(&queue, message_id, reason)?;
         Ok(json!({
-            "name": record.name,
+            "name": name,
             "message_id": message_id,
             "reason": reason,
             "outcome": outcome,
         }))
+    }
+
+    /// The record and queue a cancel may write in, beside an
+    /// incomplete revive or rename as readily as without one.
+    ///
+    /// Those journals name cancel as their own escape — finishing a
+    /// revive errors on a teaching filed failed in the queue it just
+    /// published, and a receipt promises the cancel verb always
+    /// releases a failed barrier — so loading through a refusal
+    /// that answers "rerun the revive" made the escape circular.
+    /// Receipt already reads the record directly for the same
+    /// reason. Cancel keeps every other load check, though, and it
+    /// writes, so where the directory stands decides the locking.
+    ///
+    /// A published candidate can't move again: finishing sees it
+    /// published and only cleans up, stop refuses the journal, and
+    /// rename refuses it first. Cancel takes no lock there, even
+    /// while a rerun holds the lifecycle one, because the queue
+    /// primitive's delivery try-lock already serialises the queue —
+    /// free, it stamps the filing between steps; held by the carry,
+    /// it tombstones it, and the next rerun counts the barrier
+    /// released. Publication is the token rather than the phase,
+    /// since a crash between the directory move and the phase write
+    /// leaves `ready` with the candidate live. A rename whose
+    /// directory has already moved is stable the same way.
+    ///
+    /// Every other journal state can still move the directory, and
+    /// the queue primitive creates directories recursively, so a
+    /// bare bypass could tombstone a stray queue and call it
+    /// success. Cancel tries the lifecycle locks without waiting
+    /// instead, which keeps it waiting for nothing: an operation
+    /// that's actually running defers it by name, and a crashed one
+    /// doesn't block the escape at all. Between archive and
+    /// publication there's no live queue to cancel in, so that state
+    /// refuses by name and creates nothing. The guard comes back
+    /// with the queue, since the caller has to hold it through the
+    /// write.
+    fn load_for_cancel(
+        &self,
+        requested: &str,
+    ) -> Result<(String, AgentRecord, PathBuf, Option<HeldLocks>)> {
+        let effective = match self.resolve_alias(requested)? {
+            Some((resolved, alias)) => {
+                self.note_alias(requested, &alias);
+                resolved
+            }
+            None => requested.to_owned(),
+        };
+        self.directory(&effective)?;
+        agent::validate_private_directory(&self.registry, "agent registry", false)?;
+        // Both journal sets parse whole, as in load: an invalid
+        // journal refuses rather than being read past, since cancel
+        // can't tell which generation the queue belongs to.
+        let journals =
+            |manager: &Self| -> Result<(Option<RenameJournal>, Option<revive::Journal>)> {
+                Ok((
+                    manager
+                        .rename_journals()?
+                        .into_iter()
+                        .find(|journal| journal.names(&[&effective])),
+                    revive::journals(&manager.registry)?
+                        .into_iter()
+                        .find(|journal| journal.name == effective),
+                ))
+            };
+        let (rename, revive) = journals(self)?;
+        if rename.is_none() && revive.is_none() {
+            let record = self.load(requested)?;
+            let queue = self.queue(&record.name)?;
+            return Ok((record.name.clone(), record, queue, None));
+        }
+        // A rename journal knows where its directory went, whichever
+        // of its names the operator asked by. Both directories or
+        // neither leaves the requested one, which the record read
+        // below then judges.
+        let location = |rename: &Option<RenameJournal>| -> Result<String> {
+            let Some(journal) = rename else {
+                return Ok(effective.clone());
+            };
+            let old = fs::symlink_metadata(self.directory(&journal.old)?).is_ok();
+            let new = fs::symlink_metadata(self.directory(&journal.new)?).is_ok();
+            Ok(match (old, new) {
+                (true, false) => journal.old.clone(),
+                (false, true) => journal.new.clone(),
+                _ => effective.clone(),
+            })
+        };
+        let standing = location(&rename)?;
+        let first = self.read_record(&standing).ok();
+        let stable = match (&rename, &revive, &first) {
+            (None, Some(journal), Some(record)) => record.token == journal.new_token,
+            (Some(journal), None, Some(record)) => {
+                standing == journal.new && record.token == journal.token
+            }
+            _ => false,
+        };
+        let (record, standing, held) = if stable {
+            (
+                first.expect("a stable journal read its record"),
+                standing,
+                None,
+            )
+        } else {
+            let held = self
+                .try_record_locks(&effective, "cancel")
+                .map_err(|error| {
+                    if error.to_string().contains("cancel deferred:") {
+                        fail(format!(
+                            "an incomplete revive or rename holds {effective:?} and its \
+                         lifecycle lock is busy now, so its queue may be moving; \
+                         nothing was cancelled — rerun this cancel once that command ends"
+                        ))
+                    } else {
+                        error
+                    }
+                })?;
+            // The state may have settled while the lock was free for
+            // the taking, so the journals and the record are read
+            // again under it. A journal that went meanwhile is fine.
+            let (rename, revive) = journals(self)?;
+            let standing = location(&rename)?;
+            let record = match self.read_record(&standing) {
+                Ok(record) => record,
+                Err(original) => match rename
+                    .as_ref()
+                    .and_then(|journal| self.rename_journal_record(journal, &standing).ok())
+                {
+                    Some(record) => record,
+                    None if revive.is_some() => {
+                        return Err(fail(format!(
+                            "no readable live record stands beside the incomplete revive \
+                             of {effective:?} — it's mid-publication, or this build can't \
+                             read the record ({original}); rerun `agentctl revive \
+                             {effective}` to publish it, then rerun this cancel"
+                        )))
+                    }
+                    None => match rename {
+                        Some(journal) => {
+                            return Err(fail(format!(
+                                "no readable live record stands beside the incomplete \
+                                 rename of {:?} to {:?} ({original}); rerun `agentctl \
+                                 rename {} {}`, then rerun this cancel",
+                                journal.old, journal.new, journal.old, journal.new
+                            )))
+                        }
+                        // Both journals settled under the lock, so the
+                        // record's own error is the whole story.
+                        None => return Err(original),
+                    },
+                },
+            };
+            (record, standing, Some(held))
+        };
+        self.check_loaded_record(requested, &record)?;
+        // The queue follows the directory that stands, not the
+        // record's name: a mid-rename record already says the new
+        // name while its queue still stands under the old one.
+        let queue = self.directory(&standing)?.join("queue");
+        Ok((effective, record, queue, held))
     }
 
     /// Reconcile one caller-selected durable delivery identifier by exact path lookup.
@@ -23820,7 +23998,24 @@ its drain would also type, so it was not queued",
         // record is read without the load's refusal, which is what the hold reports. A record
         // the rename left mid-rewrite is not needed to read the queue.
         let live_directory = self.directory(&effective)?;
+        // The journal check comes first, because both journals live
+        // at the registry level and outlive the directory. Between a
+        // revive's archive and its publication the rerun is about to
+        // carry that archived queue forward, so archived words would
+        // invite a duplicate, and a rename's missing name could
+        // answer from an older archive that reused it. A held
+        // document isn't the honest alternative either: the queue
+        // isn't under this name, so it would invent the prompt.
+        let hold = self.generation_hold(&effective);
         if !live_directory.exists() {
+            if let Some(hold) = &hold {
+                return Err(fail(format!(
+                    "cannot receipt prompt {message_id} for {effective}: {hold}; its \
+                     directory isn't live while that journal stands, so an archived \
+                     copy can't answer for it; complete the rerun, then read the \
+                     receipt again"
+                )));
+            }
             // A stopped agent's prompts still have definite states (#2874): its archive
             // record and queue answer the receipt, where an unknown-agent refusal would
             // leave the sender with nothing.
@@ -23828,7 +24023,6 @@ its drain would also type, so it was not queued",
                 return Ok(receipt);
             }
         }
-        let hold = self.generation_hold(&effective);
         let record = match self.read_record(&effective) {
             Ok(record) => Some(record),
             Err(_) if hold.is_some() => None,
@@ -23861,7 +24055,8 @@ its drain would also type, so it was not queued",
             {
                 // The wrapper honours `not_after` alone, so the pane
                 // pending bound mustn't ride in on the shared reader.
-                let (mut document, code) = agent::receipt_without_pending_bound(queue, message_id)?;
+                let (mut document, code, gate) =
+                    agent::receipt_for(queue, message_id, agent::ReceiptContext::Headless)?;
                 match document["state"].as_str() {
                     Some("held") => {
                         document["resend"] = json!(
@@ -23907,11 +24102,11 @@ its drain would also type, so it was not queued",
                     }
                     _ => {}
                 }
-                Some((document, code))
+                Some((document, code, gate))
             }
             _ => None,
         };
-        let (mut document, code) = if let Some(in_transit) = headless_in_transit {
+        let (mut document, code, gate) = if let Some(in_transit) = headless_in_transit {
             in_transit
         } else if let Some(record) = record
             .as_ref()
@@ -23987,64 +24182,159 @@ its drain would also type, so it was not queued",
             (
                 json!({"message_id": message_id, "state": name, "resend": resend}),
                 code,
+                None,
             )
         } else {
-            agent::receipt(&self.queue(&effective)?, message_id)?
+            agent::receipt_for(
+                &self.queue(&effective)?,
+                message_id,
+                if hold.is_some() {
+                    agent::ReceiptContext::Journal
+                } else {
+                    agent::ReceiptContext::Pane
+                },
+            )?
         };
         document["agent"] = json!(record
             .as_ref()
             .map_or(effective.as_str(), |record| record.name.as_str()));
         // A queued prompt of an agent whose generation is unsure is held: not typed until the
-        // rename or revive completes (#2874 MUST d).
-        // A journal hold wins over a delivery-order hold too: the
-        // generation itself is unsure, which is the larger fact.
-        let order_held = document["state"].as_str() == Some("held");
-        if let (Some(reason), Some("pending" | "held")) = (&hold, document["state"].as_str()) {
-            document["state"] = json!("held");
-            document["reason"] = json!(reason);
-            // An ordering item, and ordinary work an order holds, are
-            // exempt from the pending bound on purpose, so the ordinary
-            // sentence would promise an ending they deliberately don't
-            // have. A deadline that survives here is a valid not_after.
-            document["resend"] = json!(
-                if order_held || receipt_delivery_order(&document).is_some() {
-                    let writer_bound = document["deadline"].is_number();
-                    if writer_bound {
-                        "no: it is held untyped until that completes; the pending bound \
-                     won't set it aside, though its own not_after may, and a drain \
-                     then delivers it under its delivery order"
-                    } else {
-                        "no: it is held untyped until that completes, and the pending \
-                     bound won't set it aside; a drain then delivers it under its \
-                     delivery order"
-                    }
-                } else if headless_queue.is_some() {
-                    // The wrapper never enforces the pane pending
-                    // bound, so a journal hold over its queue can't
-                    // promise that ending either. A deadline here is
-                    // the item's own valid not_after.
-                    if document["deadline"].is_number() {
-                        "no: it is held untyped until that completes, then the wrapper \
-                     delivers it; the wrapper doesn't enforce the pane pending \
-                     bound, though its own not_after may set it aside"
-                    } else {
-                        "no: it is held untyped until that completes, then the wrapper \
-                     delivers it; the wrapper doesn't enforce the pane pending bound"
-                    }
-                } else if receipt_delivery_held(&document) {
-                    if document["deadline"].is_number() {
-                        "no: it is held untyped until that completes; the pending bound \
-                     won't set it aside, though its own not_after may, and a drain \
-                     then delivers it"
-                    } else {
-                        "no: it is held untyped until that completes, and the pending \
-                     bound won't set it aside; a drain then delivers it"
-                    }
-                } else {
-                    "no: it is held untyped until that completes, then delivered, or set \
-                 aside at the pending bound and told"
+        // rename or revive completes (#2874 MUST d). The journal comes
+        // first in the reason, since an unsure generation is the larger
+        // fact, and the order stands beside it: winning by erasure lost
+        // the failed barrier and its cancel, and left a promise that a
+        // drain would deliver work nothing could type. In-flight and
+        // failed copies name the journal too, without pretending they
+        // are held untyped.
+        if let Some(journal) = &hold {
+            let state = document["state"].as_str().map(str::to_owned);
+            // The queue reader's own reason survives where it recorded
+            // one: a gate, an in-flight wedge, or a filing's error. A
+            // gate-free pending item's delivery_error yields, as it did.
+            let beside = match state.as_deref() {
+                Some("pending" | "held") if gate.is_none() => None,
+                Some("pending" | "held" | "inflight" | "failed") => {
+                    document["reason"].as_str().map(str::to_owned)
                 }
-            );
+                _ => None,
+            };
+            if matches!(
+                state.as_deref(),
+                Some("pending" | "held" | "inflight" | "failed")
+            ) {
+                document["reason"] = json!(match beside {
+                    Some(beside) => format!("{journal}; {beside}"),
+                    None => journal.clone(),
+                });
+            }
+            match state.as_deref() {
+                Some("pending" | "held") => {
+                    document["state"] = json!("held");
+                    // An ordering item, and ordinary work an order holds
+                    // or has held, are exempt from the pending bound on
+                    // purpose, so the ordinary sentence would promise an
+                    // ending they deliberately don't have. A deadline that
+                    // survives here is a valid not_after, and what follows
+                    // the journal depends on what the order still needs:
+                    // the cancel in the reason works beside the journal,
+                    // though an operation that's actually running may
+                    // defer it, while typing and any same-id recheck wait.
+                    let exempt = |ending: &str| {
+                        if document["deadline"].is_number() {
+                            format!(
+                                "no: it is held untyped until that completes; the \
+                                 pending bound won't set it aside, though its own \
+                                 not_after may, and {ending}"
+                            )
+                        } else {
+                            format!(
+                                "no: it is held untyped until that completes, and the \
+                                 pending bound won't set it aside; {ending}"
+                            )
+                        }
+                    };
+                    let wrapper = headless_queue.is_some();
+                    document["resend"] = json!(if gate.is_some()
+                        || receipt_delivery_order(&document).is_some()
+                    {
+                        exempt(match (gate, wrapper) {
+                            (None, false) => "a drain then delivers it under its delivery order",
+                            (None, true) => "the wrapper then delivers it under its delivery order",
+                            (Some(agent::GateKind::Waits), false) => {
+                                "a drain then types it when its delivery order \
+                                     allows; the reason names what has to change first"
+                            }
+                            (Some(agent::GateKind::Waits), true) => {
+                                "the wrapper then delivers it when its delivery \
+                                     order allows; the reason names what has to change \
+                                     first"
+                            }
+                            (Some(agent::GateKind::NeedsOperator), false) => {
+                                "its delivery order still holds it, and it needs an \
+                                     operator before a drain can type it; the reason \
+                                     names what's in the way"
+                            }
+                            (Some(agent::GateKind::NeedsOperator), true) => {
+                                "its delivery order still holds it, and it needs an \
+                                     operator before the wrapper can deliver it; the \
+                                     reason names what's in the way"
+                            }
+                            (Some(agent::GateKind::Malformed), false) => {
+                                "the next drain after that files its malformed \
+                                     delivery_order invalid rather than typing it, and \
+                                     the filing keeps holding the queue until an \
+                                     operator cancels it"
+                            }
+                            (Some(agent::GateKind::Malformed), true) => {
+                                "the wrapper's next scan after that files its \
+                                     malformed delivery_order invalid rather than \
+                                     delivering it, and the filing keeps holding the \
+                                     queue until an operator cancels it"
+                            }
+                        })
+                    } else if wrapper {
+                        // The wrapper never enforces the pane pending
+                        // bound, so a journal hold over its queue can't
+                        // promise that ending either.
+                        if document["deadline"].is_number() {
+                            "no: it is held untyped until that completes, then the \
+                                 wrapper delivers it; the wrapper doesn't enforce \
+                                 the pane pending bound, though its own not_after may \
+                                 set it aside"
+                                .to_owned()
+                        } else {
+                            "no: it is held untyped until that completes, then the \
+                                 wrapper delivers it; the wrapper doesn't enforce \
+                                 the pane pending bound"
+                                .to_owned()
+                        }
+                    } else if receipt_delivery_held(&document) {
+                        exempt("a drain then delivers it")
+                    } else {
+                        "no: it is held untyped until that completes, then delivered, \
+                             or set aside at the pending bound and told"
+                            .to_owned()
+                    });
+                }
+                Some("inflight") => {
+                    // Claimed and possibly typed, so no new drain starting
+                    // is all this can claim: typing runs unlocked beside
+                    // the claim, and what settles the copy depends on the
+                    // operation — recovery after a rename, the carry's
+                    // quarantine in a revive. The wrapper never checks
+                    // these journals, so its sentence doesn't fence it.
+                    document["resend"] = json!(if headless_queue.is_some() {
+                        "no: it is in flight with the wrapper, and the journal the \
+                         reason names still has to complete; read the receipt again \
+                         after it does"
+                    } else {
+                        "no: it's already in flight, so it may have typed, and no new \
+                         drain starts until that completes; the rerun or the drain \
+                         after it settles this copy, so read the receipt again then"
+                    });
+                }
+                _ => {}
+            }
         }
         if document["pane"].is_null() {
             if let Some(pane) = record.as_ref().and_then(|record| record.pane_id.as_ref()) {
@@ -24098,7 +24388,11 @@ its drain would also type, so it was not queued",
         let Some((_, directory, record)) = candidates.into_iter().next() else {
             return Ok(None);
         };
-        let (mut document, code) = agent::receipt(&directory.join("queue"), message_id)?;
+        let (mut document, code, _) = agent::receipt_for(
+            &directory.join("queue"),
+            message_id,
+            agent::ReceiptContext::Archived,
+        )?;
         document["agent"] = json!(record.name);
         document["archived"] = json!(true);
         if document["recipient_agent"].is_null() {
@@ -24115,9 +24409,10 @@ its drain would also type, so it was not queued",
         }
         // A prompt still pending in an archived queue was set aside by the archive sweep
         // or strands there: either way no drain will type it, and the receipt says so.
-        // A held one keeps its reason, which names the order it waited
-        // on, but not the live promise that a drain types it once that
-        // settles: nothing settles an archived queue. The same goes for
+        // A held one keeps the order it waited on, in archived words
+        // the reader rendered for this context, since the gate's own
+        // string offered a cancel and a recheck against an agent that
+        // no longer exists. The same goes for
         // every other live promise the queue reader made — a drain
         // typing an in-flight copy now, a cancel or a same-id recheck
         // against an agent that no longer exists, and a deadline no

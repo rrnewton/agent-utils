@@ -1216,6 +1216,32 @@ fn held_work_keeps_its_exemption_after_the_barrier_settles() {
     let pending = receipt(root, "older").unwrap().0;
     assert_eq!(pending["state"], "pending", "{pending}");
     assert!(pending["deadline"].is_null(), "{pending}");
+    // Claiming it doesn't bring the bound back: the claim keeps the
+    // stamp, expiry honours it, and the receipt used to be the only
+    // reader that forgot. A writer's own not_after still shows.
+    fs::rename(
+        root.join("inbox/older.json"),
+        root.join("inflight/older.json"),
+    )
+    .unwrap();
+    let claimed = receipt(root, "older").unwrap().0;
+    assert_eq!(claimed["state"], "inflight", "{claimed}");
+    assert!(claimed["deadline"].is_null(), "{claimed}");
+    let mut bounded = load_message(&root.join("inflight/older.json")).unwrap();
+    bounded.insert("not_after".to_owned(), json!(1_800_000_000_000u64));
+    atomic_json(&root.join("inflight/older.json"), &Value::Object(bounded)).unwrap();
+    assert_eq!(
+        receipt(root, "older").unwrap().0["deadline"],
+        1_800_000_000.0
+    );
+    fs::rename(
+        root.join("inflight/older.json"),
+        root.join("inbox/older.json"),
+    )
+    .unwrap();
+    let mut unbound = load_message(&root.join("inbox/older.json")).unwrap();
+    unbound.remove("not_after");
+    atomic_json(&root.join("inbox/older.json"), &Value::Object(unbound)).unwrap();
     assert_eq!(
         drain(&fake, "w1:p-order-held-cancel", root, expiring()).delivered,
         ["older"]

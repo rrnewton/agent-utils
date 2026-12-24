@@ -1752,7 +1752,7 @@ pub(super) struct Journal {
     schema: String,
     pub(super) name: String,
     old_token: String,
-    new_token: String,
+    pub(super) new_token: String,
     phase: String,
     started_at: f64,
     old_directory_device: u64,
@@ -13225,7 +13225,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// brief and its barrier sequence: it's the one delivery-order
     /// item a fresh carry mustn't supersede, and a copy an older
     /// build queued as an ordinary prompt takes its barrier as it
-    /// carries, pending and failed alike.
+    /// carries, pending and failed alike. A tombstone comes over
+    /// only when the new queue still gives it work, or when neither
+    /// queue has seen its identifier: the carry itself settles most
+    /// of what a tombstone named, and copying it anyway left a
+    /// spent tombstone no drain could clear.
     fn carry_over_queue(
         &self,
         agent_name: &str,
@@ -13584,9 +13588,33 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 carry.carried.push(row(&document, id, "processed"));
             }
         }
-        // Tombstones for ids not yet arrived keep their force in the new queue.
+        // A tombstone comes over only when the new queue still
+        // gives it work — a live copy it stops, or a barrier filing
+        // whose release it records — or when neither queue has seen
+        // its identifier, since a tombstone for an id not yet
+        // arrived keeps its force here. Judging the new queue alone
+        // would resurrect the rest as unknown ones: a processed
+        // item doesn't carry, and neither does an ordinary
+        // acknowledged failure. Everything else the loops above
+        // have already settled, and copying its tombstone beside
+        // the cancelled or failed copy they just made left an
+        // orphan no drain had an item to clear it with.
         if let Ok(paths) = agent_queue::queue::json_paths(&old.cancel) {
             for path in paths {
+                let Ok(id) = agent_queue::queue::message_id_from_path(&path) else {
+                    continue;
+                };
+                use agent_queue::queue::TombstoneState;
+                let keeps_its_force = match agent_queue::queue::tombstone_state(&new, &id) {
+                    TombstoneState::Live | TombstoneState::FailedBarrier => true,
+                    TombstoneState::Unknown => {
+                        agent_queue::queue::tombstone_state(&old, &id) == TombstoneState::Unknown
+                    }
+                    TombstoneState::Spent => false,
+                };
+                if !keeps_its_force {
+                    continue;
+                }
                 let target = new
                     .cancel
                     .join(path.file_name().expect("listed path has filename"));
@@ -13596,6 +13624,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
             }
         }
+        // An older build's carry may already have poisoned this
+        // queue, and declining to copy wouldn't remove what's
+        // standing. The delivery lock still stands, so the rerun
+        // heals it here.
+        agent_queue::queue::sweep_spent_tombstones(&new)?;
         Ok(carry)
     }
 

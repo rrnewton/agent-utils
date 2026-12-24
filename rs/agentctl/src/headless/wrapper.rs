@@ -1894,6 +1894,10 @@ impl Wrapper {
             // a pane drain does.
             let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
             queue::settle_cancelled_failed_barriers(&self.directories)?;
+            // The dead this scan set aside, and an orphan an older
+            // revive left, can both leave a tombstone with no work
+            // in the queue. Only a spent one goes.
+            queue::sweep_spent_tombstones(&self.directories)?;
         }
         let inflight: Vec<(String, Map<String, Value>)> =
             queue::json_paths(&self.directories.inflight)?

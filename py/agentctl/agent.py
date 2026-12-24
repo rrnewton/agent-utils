@@ -339,10 +339,48 @@ def _delivery_order_document(order: DeliveryOrder, identifier: str) -> dict[str,
 class _OrderGate:
     """What a drain may do with one pending prompt: type it, hold it
     with the reason named, or file it because its own order is
-    malformed and its turn has come."""
+    malformed and its turn has come.
+
+    A held gate keeps the reason's core and the escape beside it
+    apart, since which escape a receipt may promise depends on the
+    queue it reads. A pane queue has the cancel and the same-id
+    recheck; beside a rename or revive journal the cancel still
+    works while a resend loads first and refuses; and nothing
+    settles an archived queue, so it gets no live escape. The Rust
+    edition's wrapper queue is the fourth context, which this
+    edition refuses by name instead. A malformed head needs no
+    suffix, but the work behind it still needs an operator, since
+    the head files invalid and keeps holding.
+    """
 
     kind: str  # "eligible", "held" or "malformed"
     detail: str = ""
+    escape: str = ""  # "", "failed" or "malformed_head"
+
+    @property
+    def needs(self) -> str:
+        """What the prompt needs: "waits", "operator" or "malformed"."""
+        if self.kind == "malformed":
+            return "malformed"
+        return "operator" if self.escape else "waits"
+
+    def render(self, context: str = "pane") -> str:
+        """The held reason in ``context``'s words."""
+        if self.escape != "failed":
+            return self.detail
+        return self.detail + {
+            "pane": (", which is filed failed and keeps holding the queue until an "
+                     "operator answers it; the Rust cancel verb always releases it, "
+                     "and a same-id resend rechecks arrival"),
+            "journal": (", which is filed failed and keeps holding the queue until "
+                        "an operator answers it; the Rust cancel verb always "
+                        "releases it and works beside the journal, though an "
+                        "operation that's actually running may defer it, and a "
+                        "same-id resend rechecks arrival only once the journal "
+                        "completes"),
+            "archived": (", which is filed failed and held the queue when the "
+                         "recipient was archived"),
+        }[context]
 
 
 @dataclass
@@ -623,26 +661,25 @@ def _delivery_order_gate(
             identifier, os.path.join(root, "inbox", f"{identifier}.json"), document, "pending"))
     standing.extend(_holding_failed_barriers(root, max_artifact_bytes))
 
-    def what(item: _StandingItem) -> str:
+    def hold(item: _StandingItem) -> _OrderGate:
         order, _problem = _parsed_delivery_order(item.document, item.id)
+        malformed = not isinstance(order, DeliveryBarrier)
         text = (f"barrier prompt {item.id} (sequence {order.sequence})"
                 if isinstance(order, DeliveryBarrier)
                 else f"prompt {item.id}, whose delivery_order is malformed")
-        if item.phase == "failed":
-            text += (", which is filed failed and keeps holding the queue until an "
-                     "operator answers it; the Rust cancel verb always releases it, "
-                     "and a same-id resend rechecks arrival")
-        return text
+        escape = ("failed" if item.phase == "failed"
+                  else "malformed_head" if malformed else "")
+        return _OrderGate("held", _order_hold(identifier, text), escape)
 
     inflight = _barriers_in_order(standing, ("inflight",))
     if inflight:
-        return _OrderGate("held", _order_hold(identifier, what(inflight[0])))
+        return hold(inflight[0])
     heads = _barriers_in_order(standing, ("pending", "failed"))
     if heads:
         # The phase counts beside the id: a hand-made duplicate could put
         # the same id pending and failed, and only the pending head may type.
         if heads[0].id != identifier or heads[0].phase != "pending":
-            return _OrderGate("held", _order_hold(identifier, what(heads[0])))
+            return hold(heads[0])
         _order, problem = _parsed_delivery_order(document, identifier)
         return _OrderGate("malformed", problem) if problem is not None else _OrderGate("eligible")
     order, _problem = _parsed_delivery_order(document, identifier)
@@ -654,22 +691,27 @@ def _delivery_order_gate(
 
 def _delivery_order_hold(
     root: str, identifier: str, document: dict[str, object],
-    max_artifact_bytes: int | None = None,
-) -> str | None:
-    """The gate detail for a pending prompt, when one holds it.
+    max_artifact_bytes: int | None = None, context: str = "pane",
+) -> tuple[str, str] | None:
+    """The gate detail for a pending prompt, in ``context``'s words,
+    with what the prompt needs beside it.
 
     A malformed head answers with its own invalidity, since the next
     drain files it rather than typing it and a receipt must not
-    promise otherwise.
+    promise otherwise. No drain is coming for an archived one, so
+    that context doesn't promise the filing either.
     """
     gate = _delivery_order_gate(root, identifier, document, max_artifact_bytes)
     if gate.kind == "held":
-        return gate.detail
+        return gate.render(context), gate.needs
     if gate.kind == "malformed":
-        return (f"held by delivery order: {identifier} carries a malformed "
-                f"delivery_order ({gate.detail}), so the next drain files it invalid, "
-                "and it keeps holding the queue until an operator cancels it with "
-                "the Rust edition's cancel verb")
+        core = (f"held by delivery order: {identifier} carries a malformed "
+                f"delivery_order ({gate.detail})")
+        return (core + (", and no live drain will file it invalid or type what "
+                        "it holds" if context == "archived" else
+                        ", so the next drain files it invalid, and it keeps "
+                        "holding the queue until an operator cancels it with "
+                        "the Rust edition's cancel verb"), gate.needs)
     return None
 
 
@@ -2343,6 +2385,9 @@ def _supersede_pending(
             path, os.path.join(cancelled, os.path.basename(path)),
             max_artifact_bytes=max_artifact_bytes,
         )
+        # A tombstone for the replaced prompt may have no work left
+        # now; a live duplicate or a barrier filing keeps it.
+        _consume_spent_tombstone(root, os.path.basename(path))
         superseded.append(identifier)
     return superseded
 
@@ -2360,7 +2405,7 @@ def _enqueue(
     deadline_end: float | None = None,
     recipient_agent: str | None = None, recipient_token: str | None = None,
     sender_agent: str | None = None, delivery_order: DeliveryOrder | None = None,
-    no_derived_sender: bool = False,
+    no_derived_sender: bool = False, internal: bool = False,
 ) -> str:
     identifier, superseded = _enqueue_outcome(
         root, text, message_id=message_id, serialize=serialize,
@@ -2369,7 +2414,7 @@ def _enqueue(
         deadline_end=deadline_end,
         recipient_agent=recipient_agent, recipient_token=recipient_token,
         sender_agent=sender_agent, delivery_order=delivery_order,
-        no_derived_sender=no_derived_sender,
+        no_derived_sender=no_derived_sender, internal=internal,
     )
     if superseded_out is not None:
         superseded_out.extend(superseded)
@@ -2388,7 +2433,7 @@ def _enqueue_outcome(
     deadline_end: float | None = None,
     recipient_agent: str | None = None, recipient_token: str | None = None,
     sender_agent: str | None = None, delivery_order: DeliveryOrder | None = None,
-    no_derived_sender: bool = False,
+    no_derived_sender: bool = False, internal: bool = False,
 ) -> tuple[str, list[str]]:
     # The one choke point every queue document this module writes
     # passes: the kind is validated before anything is created.
@@ -2409,7 +2454,15 @@ def _enqueue_outcome(
         raise AgentDeliveryError(
             "a delivery_order item stays in inbox/: it cannot also carry not_after, "
             "a supersede key or raw slash provenance")
-    _refuse_queue_lanes(root)
+    if not internal:
+        # Agentctl's own journal work queues beside a waiting
+        # tombstone or a proved slash command, as the Rust edition
+        # queues it: writing the notice a contended cancel's
+        # tombstone stands beside types nothing, and this edition's
+        # drain still refuses the queue afterwards. Refusing the
+        # enqueue instead left the revive journal standing on the
+        # very escape its error had named.
+        _refuse_queue_lanes(root)
     inbox, inflight, processed, failed = _prepare(root)
     identifier = f"{time.time_ns():020d}-{os.getpid()}" if message_id is None else message_id
     if _MESSAGE_ID.fullmatch(identifier) is None:
@@ -2637,7 +2690,7 @@ def queue_internal_items(
                          recipient_agent=recipient_agent, recipient_token=recipient_token,
                          sender_agent=item.sender_agent,
                          delivery_order=item.delivery_order,
-                         no_derived_sender=item.no_derived_sender)
+                         no_derived_sender=item.no_derived_sender, internal=True)
             except AgentDeliveryError as error:
                 raise AgentDeliveryError(
                     f"queueing {item.id} failed: {error}; "
@@ -3471,6 +3524,82 @@ def _validate_existing_binding(
 QUEUE_LANES = ("inbox.v2", "cancel", "cancelled")
 
 
+def _tombstone_state(root: str, basename: str) -> str:
+    """What work one tombstone still has in ``root``, mirroring the queue crate.
+
+    The order is the safety argument. A live copy in either inbox
+    or ``inflight/`` is what the tombstone stops, so it outranks
+    everything; a readable barrier filing in ``failed/`` or a dated
+    archive comes next, since the tombstone may be the operator's
+    only release record and a cancelled copy beside the filing
+    doesn't change that. Only settled copies mean the tombstone is
+    spent — nothing there can type, and no gate ranks a filing it
+    can't read — while an identifier no directory holds yet is
+    still waiting, because an item that arrives later is set aside
+    by it too. No artifact bound applies here, since whether a
+    tombstone has work left shouldn't change with the bound one
+    caller happened to bring.
+    """
+    def present(directory: str) -> bool:
+        return os.path.lexists(os.path.join(directory, basename))
+
+    if any(present(os.path.join(root, lane))
+           for lane in ("inbox", "inbox.v2", "inflight")):
+        return "live"
+    failed = _failed_directories(root)
+    for directory in failed:
+        try:
+            document = _load(os.path.join(directory, basename))
+        except (AgentDeliveryError, OSError):
+            continue
+        if _barrier_rank(document, basename[:-5]) is not None:
+            return "failed_barrier"
+    if (present(os.path.join(root, "processed"))
+            or present(os.path.join(root, "cancelled"))
+            or any(present(directory) for directory in failed)):
+        return "spent"
+    return "unknown"
+
+
+def _consume_spent_tombstone(root: str, basename: str) -> bool:
+    """Remove one tombstone, but only once nothing still needs it.
+
+    A path that just settled one copy can't tell that from the copy
+    alone: a live duplicate in another lane, or a barrier filing
+    whose release hasn't settled, keeps the tombstone waiting. The
+    caller holds the delivery lock.
+    """
+    if _tombstone_state(root, basename) != "spent":
+        return False
+    tombstone = os.path.join(root, "cancel", basename)
+    try:
+        os.unlink(tombstone)
+    except OSError:
+        return False
+    _fsync_dir(os.path.dirname(tombstone))
+    return True
+
+
+def _sweep_spent_tombstones(root: str) -> list[str]:
+    """Remove the tombstones with no work left in ``root``.
+
+    An older revive copied tombstones beside the cancelled and
+    failed copies it had just made, and expiry or a supersede could
+    leave the same shape, with no drain holding an item to clear
+    any of them with. The caller holds the delivery lock; a cancel
+    that couldn't take that lock can still write a tombstone while
+    this runs, but the sweep only removes one whose settled copy
+    already stands, and that copy blocks every same-id enqueue
+    from recreating the live item afterward.
+    """
+    try:
+        names = sorted(os.listdir(os.path.join(root, "cancel")))
+    except OSError:
+        return []
+    return [name[:-5] for name in names if name.endswith(".json")
+            and _consume_spent_tombstone(root, name)]
+
+
 def queue_lane_refusal(root: str) -> str | None:
     """Why this edition must not drain, deliver, or enqueue in ``root``, or None.
 
@@ -3479,7 +3608,11 @@ def queue_lane_refusal(root: str) -> str | None:
     that carries ``not_after`` or ``raw_slash`` holds prompts this edition would type
     without honouring their expiry, tombstone or sender proof. Prompts already set aside
     in ``cancelled/`` need nothing from this edition, so they alone do not block it;
-    ``_enqueue`` still refuses their identifiers.
+    ``_enqueue`` still refuses their identifiers. A spent tombstone doesn't
+    block it either, since only settled copies stand beside one and the
+    next drain removes it under the delivery lock. This check stays
+    read-only, because an unserialized enqueue shouldn't wait behind a
+    drain to learn that a tombstone has no work left.
     """
     for lane in ("inbox.v2", "cancel"):
         try:
@@ -3488,6 +3621,9 @@ def queue_lane_refusal(root: str) -> str | None:
             continue
         except OSError as error:
             return f"queue {root} has a {lane}/ this edition cannot read ({error})"
+        if lane == "cancel":
+            waiting = [name for name in waiting
+                       if _tombstone_state(root, name) != "spent"]
         if waiting:
             return f"queue {root} has {len(waiting)} item(s) in {lane}/"
     inbox = os.path.join(root, "inbox")
@@ -3584,17 +3720,12 @@ def _set_aside_retired(root: str, source: str, document: dict[str, object], *,
         _fsync_dir(os.path.dirname(source))
     else:
         _transition(source, destination, max_artifact_bytes=max_artifact_bytes)
-    # The tombstone has done its work, as in Rust (#2640): the item it
-    # named can never be typed now, and leaving it would make every
-    # later Python send or drain refuse the queue, with no item left
-    # for a Rust drain to set aside and clear it.
-    tombstone = os.path.join(root, "cancel", os.path.basename(source))
-    try:
-        os.unlink(tombstone)
-    except FileNotFoundError:
-        pass
-    else:
-        _fsync_dir(os.path.dirname(tombstone))
+    # The tombstone's work may be done now, as in Rust (#2640): the
+    # item it named can never be typed, and leaving a spent one
+    # would leave no item for a Rust drain to clear it with. Only a
+    # spent one goes, since a live duplicate in another lane, or a
+    # barrier filing whose release hasn't settled, still needs it.
+    _consume_spent_tombstone(root, os.path.basename(source))
 
 
 def _failure_document(
@@ -4347,9 +4478,16 @@ def _delivery_proof_kind(document: dict[str, object]) -> str | None:
 
 def _failed_resend(
     root: str, message_id: str, advice: str, max_artifact_bytes: int | None,
+    context: str = "pane",
 ) -> str:
     if any(barrier.id == message_id
            for barrier in _holding_failed_barriers(root, max_artifact_bytes)):
+        if context == "journal":
+            return (f"{advice}; this barrier keeps holding its queue until an "
+                    "operator answers it; the Rust cancel verb always releases it "
+                    "and works beside the journal, though an operation that's "
+                    "actually running may defer it, and a same-id resend rechecks "
+                    "arrival only once the journal completes")
         return (f"{advice}; this barrier keeps holding its queue until an operator "
                 "answers it; the Rust cancel verb always releases it, and a same-id "
                 "resend rechecks arrival")
@@ -4358,14 +4496,30 @@ def _failed_resend(
 
 def receipt_document(
     root: str, message_id: str, *, pending_expiry_seconds: float = DEFAULT_PENDING_EXPIRY_SECONDS,
-    max_artifact_bytes: int | None = None,
+    max_artifact_bytes: int | None = None, context: str = "pane",
 ) -> tuple[dict[str, object], int]:
     """Where ``message_id`` ended in the queue at ``root``, as one definite state (#2874).
 
     Answers the shared receipt document and exit statuses, for
     ``agentctl adv delivery receipt NAME ID`` and for
-    ``agentctl status NAME --message ID``.
+    ``agentctl status NAME --message ID``. ``context`` is which queue
+    this is — ``pane``, ``journal`` or ``archived`` — since the escape
+    the words may promise depends on it.
     """
+    document, code, _needs = _receipt_document(
+        root, message_id, pending_expiry_seconds=pending_expiry_seconds,
+        max_artifact_bytes=max_artifact_bytes, context=context)
+    return document, code
+
+
+def _receipt_document(
+    root: str, message_id: str, *, pending_expiry_seconds: float = DEFAULT_PENDING_EXPIRY_SECONDS,
+    max_artifact_bytes: int | None = None, context: str = "pane",
+) -> tuple[dict[str, object], int, str | None]:
+    """``receipt_document``, with what a delivery order holding the
+    prompt needs beside it. The classification stays out of the JSON:
+    the managed receipt spends it on its journal sentence and drops it,
+    rather than re-reading a queue that may have moved."""
     found = _phase_paths(root, message_id)
     acknowledged = False
     if not found and os.path.isdir(root):
@@ -4382,7 +4536,7 @@ def receipt_document(
                 "message_id": message_id, "state": "unknown",
                 "resend": "unknown: this queue holds no prompt with this id",
             },
-            RECEIPT_UNKNOWN,
+            RECEIPT_UNKNOWN, None,
         )
     state, path = found[0]
     document = _load(path, max_artifact_bytes=max_artifact_bytes)
@@ -4408,9 +4562,11 @@ def receipt_document(
     if state == "pending":
         # A gated prompt is held, not pending: the next drain won't
         # type it until its barrier or dependency settles, and the
-        # receipt names which. The managed receipt still lets a
-        # journal hold win over this one.
-        gate = _delivery_order_hold(root, message_id, document, max_artifact_bytes)
+        # receipt names which, in words this queue can keep. The
+        # managed receipt puts a journal in front of this one.
+        found_gate = _delivery_order_hold(
+            root, message_id, document, max_artifact_bytes, context)
+        gate, needs = found_gate if found_gate is not None else (None, None)
         receipt.update({
             "state": "held" if gate is not None else "pending",
             "reason": gate if gate is not None else document.get("delivery_error"),
@@ -4430,18 +4586,21 @@ def receipt_document(
                        "change first" if gate is not None
                        else "no: it is still queued and the next drain types it"),
         })
-        return receipt, RECEIPT_IN_TRANSIT
+        return receipt, RECEIPT_IN_TRANSIT, needs
     if state == "inflight":
         receipt.update({
             "state": "inflight", "queued_at": queued_at,
-            # An ordering item's exemption doesn't end when a drain
-            # claims it, so an in-flight barrier carries no bound
-            # the pending one wouldn't have promised it either.
+            # An exemption doesn't end when a drain claims the
+            # prompt, so an in-flight barrier and stamped ordinary
+            # work carry no bound the pending copy wouldn't have
+            # promised either. The claim keeps the stamp and expiry
+            # honours it; this reader was the only one that forgot.
             "deadline": (not_after / 1000.0 if not_after is not None else None)
-            if DELIVERY_ORDER in document else deadline,
+            if DELIVERY_ORDER in document or _delivery_order_held(document)
+            else deadline,
             "resend": "no: a drain is typing it now",
         })
-        return receipt, RECEIPT_IN_TRANSIT
+        return receipt, RECEIPT_IN_TRANSIT, None
     if state == "delivered":
         # What proved it, and how strongly (#3160): only
         # harness_transcript says the harness's own record names the
@@ -4470,19 +4629,38 @@ def receipt_document(
                 "under a new id"
             ),
         })
-        return receipt, 0
+        return receipt, 0, None
     if state == "failed":
         verdict = reached_target_of(document)
         answers = {REACHED_PROVEN: "yes", REACHED_PROVEN_NOT: "no", REACHED_UNPROVEN: "unproven"}
+        # Beside a journal a same-id resend still loads first and
+        # refuses, so the recheck waits for the rerun even where the
+        # Rust cancel doesn't. An archived copy gets its own words
+        # from the managed receipt, which is why only the journal
+        # differs here.
+        journal = context == "journal"
         resends = {
             REACHED_PROVEN: "no: it reached the target pane, so sending it again would duplicate it",
-            REACHED_PROVEN_NOT: "yes: it never reached the target pane; send it again under this same id",
+            REACHED_PROVEN_NOT: (
+                "yes, once the journal completes: it never reached the target "
+                "pane; send it again under this same id" if journal else
+                "yes: it never reached the target pane; send it again under this same id"),
             REACHED_UNPROVEN: (
+                "not yet: whether it reached the target pane is unproven; once the "
+                "journal completes, send it again under this same id, which "
+                "rechecks arrival before requeueing, never under a new id"
+                if journal else
                 "not yet: whether it reached the target pane is unproven; send it again "
                 "under this same id, which rechecks arrival before requeueing, never under "
                 "a new id"
             ),
         }
+        bare = (
+            "not yet: this filing records no reach verdict; once the journal "
+            "completes, send it again under this same id, which rechecks "
+            "arrival before requeueing, never under a new id" if journal else
+            "not yet: this filing records no reach verdict; send it again under this "
+            "same id, which rechecks arrival before requeueing, never under a new id")
         receipt.update({
             "state": "failed", "acknowledged": acknowledged,
             "reason": document.get("delivery_error"),
@@ -4491,12 +4669,10 @@ def receipt_document(
             "reached_target": verdict,
             "reached_other": document.get("reached_other"),
             "reached_pane_evidence": document.get("reached_pane_evidence"),
-            "resend": _failed_resend(root, message_id, resends.get(verdict or "", (
-                "not yet: this filing records no reach verdict; send it again under this "
-                "same id, which rechecks arrival before requeueing, never under a new id"
-            )), max_artifact_bytes),
+            "resend": _failed_resend(root, message_id, resends.get(verdict or "", bare),
+                                     max_artifact_bytes, context),
         })
-        return receipt, RECEIPT_FAILED
+        return receipt, RECEIPT_FAILED, None
     receipt.update({
         "state": "cancelled", "reason": document.get("cancel_reason"),
         "detail": document.get("cancel_detail"),
@@ -4506,7 +4682,7 @@ def receipt_document(
             else "only if still wanted: it was set aside untyped"
         ),
     })
-    return receipt, RECEIPT_SET_ASIDE
+    return receipt, RECEIPT_SET_ASIDE, None
 
 
 def requeue_failed_id(
@@ -4941,6 +5117,10 @@ def expire_pending(
             document["cancelled_at"] = now_seconds
             _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
             _transition(path, os.path.join(cancelled, name), max_artifact_bytes=max_artifact_bytes)
+            # Expiry used to leave a tombstone standing beside the
+            # cancelled copy it had just made; a live duplicate or a
+            # barrier filing still keeps it.
+            _consume_spent_tombstone(root, name)
             expired.append(name[:-5])
     return expired
 
@@ -5727,6 +5907,12 @@ def _drain(
             # target or screen that cannot be read leaves filings as they
             # stand and never aborts the drain.
             pass
+        # Recovery, expiry and reclassification above can each settle
+        # the last copy a tombstone named, and an older revive could
+        # leave one standing beside a settled copy outright. The
+        # spent ones go here, under the delivery lock. A waiting one
+        # stays for the drain that honours it.
+        _sweep_spent_tombstones(root)
         # This edition has no owner-first order, batching or priority
         # drain, so the delivery orders apply straight after queue
         # order. Selection only saves waits; the gate below decides
@@ -5774,7 +5960,7 @@ def _drain(
                 root, os.path.basename(path)[:-5], document, max_artifact_bytes)
             if gate.kind == "held":
                 if held_order is None:
-                    held_order = (identifier, gate.detail)
+                    held_order = (identifier, gate.render())
                 continue
             if gate.kind == "malformed":
                 _file_invalid_order(path, failed, document, gate.detail,
@@ -6022,7 +6208,7 @@ def _drain(
                     root, os.path.basename(path)[:-5], document, max_artifact_bytes)
                 if gate.kind == "held":
                     if held_order is None:
-                        held_order = (identifier, gate.detail)
+                        held_order = (identifier, gate.render())
                     break
                 if gate.kind == "malformed":
                     _file_invalid_order(path, failed, document, gate.detail,
@@ -6376,7 +6562,7 @@ def _drain(
                 if standing is not None:
                     found = _delivery_order_gate(root, identifier, standing, max_artifact_bytes)
                     if found.kind == "held":
-                        held = (identifier, found.detail)
+                        held = (identifier, found.render())
                         break
             if identifier == stop_after:
                 break

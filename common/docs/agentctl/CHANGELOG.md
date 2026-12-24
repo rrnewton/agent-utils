@@ -7,6 +7,150 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.51.3] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. A receipt for a
+  name whose directory isn't live while a rename or revive journal
+  stands is an error naming the journal and its rerun (exit 75, with
+  an error document rather than a receipt under `--json`), where it
+  used to answer with a JSON document from an archived copy that
+  couldn't speak for the queue the rerun is about to carry forward.
+  The Rust cancel works beside an incomplete revive or rename
+  journal wherever a readable live record stands, where it used to
+  refuse the load outright, though a busy lifecycle lock defers it
+  and the archive-to-publication window refuses it by name. Python
+  queues and drains beside a spent tombstone it used to refuse for
+  good, and agentctl's own internal work queues there beside a
+  waiting one too, with the drain still refusing afterwards.
+  Receipt and watcher documents change their wording and their
+  deadlines where they invented an ending: a journal and a delivery
+  order stand together in the reason, the gate's escape is the
+  queue's own (pane, journal, headless or archived), work a barrier
+  has held keeps no deadline in flight any more than pending, and
+  the watcher's sender notices stop promising the pending bound for
+  ordering items and stamped work. The 0.51.2 entry below now says
+  only what that commit carried, with this one's fixes named where
+  they touch it.
+
+- A revive beside a cancelled prompt no longer wedges the new queue
+  (owner 358 review). The carry set that prompt aside in the new
+  generation and then copied its tombstone over anyway, leaving
+  nothing a drain could clear it with, so Python refused every send
+  and every drain into that queue, the revive's own drain included.
+  Both editions now judge a tombstone in four states: live, while a
+  pending or in-flight copy stands; failed-barrier, while a readable
+  barrier filing stands in `failed/` or a dated archive, released
+  stamp notwithstanding, since only a Rust drain or wrapper scan
+  settles that release; spent, when only processed, cancelled or ordinary failed
+  copies stand; and unknown, when no directory holds the identifier
+  yet, so a later arrival still gets set aside. The carry copies a
+  tombstone only when the new queue still gives it work, or when
+  neither queue has seen its identifier, and a sweep under the new
+  queue's delivery lock closes the carry, so a spent orphan an older
+  build left standing heals on the rerun; an unknown one survives,
+  because nothing in the new queue can tell it from a tombstone for
+  work that hasn't arrived. Python's lane refusal counts only the
+  tombstones that aren't spent and stays read-only, so a spent one
+  doesn't block a send, and the next drain that reaches the sweep
+  removes it; Rust sweeps in the pane drain and the wrapper scan as
+  well. Setting an item aside consumes the tombstone only once it's
+  spent — expiry, a supersede and retirement in both editions, the
+  archived sweep in Rust — which is what stops one copy's ending
+  from taking a tombstone another copy still needs. Python still
+  doesn't settle a failed-barrier tombstone, since nothing there
+  writes a release stamp; a Rust drain or wrapper scan records the
+  held work's exemption from the tombstone's own time, stamps every
+  failed copy,
+  and removes the tombstone once no live copy needs it.
+
+- The Rust cancel is the escape the journals name, so it reads the
+  record beside them (owner 358 review). Loading refused an
+  incomplete revive or rename outright, which made a teaching filed
+  failed in the queue a revive had just published uncancellable —
+  exactly the state the rerun's error told the operator to cancel
+  and rerun. A published revive, where the readable record already
+  carries the journal's new token whatever the phase says, and a
+  rename whose directory already stands under the new name take no
+  lifecycle lock at all, so a running rerun can't defer them; only
+  the delivery lock is still tried without waiting, as it always
+  was. Every other state only tries the lifecycle and identity
+  locks and re-reads the journals and the record under them, both
+  journals together included, so a crashed revive before publication
+  or a rename before its move cancels normally. A busy lock defers
+  the cancel by name — an operation that's running, a higher-ranked
+  waiter or a layout move alike — and the printed fix is to rerun
+  the cancel once that command ends. Between archive and publication
+  there's no readable live record to cancel in, so the verb refuses
+  that state by name and recreates no agent directory, queue or
+  tombstone; rerun the revive first. The journal sets parse whole,
+  so an invalid journal anywhere in the registry refuses outright.
+  A switch or replace journal alone never fenced the cancel and
+  still doesn't, since the verb consults only `.revives` and
+  `.renames`; those matter where a revive or a rename stands beside
+  them. Python's half is narrower: agentctl's own internal items —
+  a journal's teaching and brief, a paused restart's notice — queue
+  without the lane refusal, waiting tombstone included, because
+  refusing them left a revive journal standing on the escape its own
+  error had named. A caller's send still refuses, and the drain
+  refuses afterwards either way.
+
+- A receipt names the journal and the order together, and its escape
+  belongs to the queue it's reading (owner 358 review). The journal
+  used to win outright, so work an operator still had to answer read
+  as work a drain would deliver once the journal completed. The
+  reason now puts the journal first with the gate beside it, escape
+  included, and the resend ending follows what the order still
+  needs: a drain delivers it under its order, types it when the
+  order allows, needs an operator first, or files its own malformed
+  order invalid rather than typing it, a numeric `not_after` still
+  allowed to end it. The gate's escape renders by context. A live
+  pane keeps its old wording byte for byte; beside a journal the
+  cancel works, though a busy lock may defer it, and a same-id
+  recheck waits for the rerun, since a resend still loads first and
+  refuses; a headless queue keeps the cancel, which needs no live
+  wrapper, drops the recheck it never had, and names the wrapper's
+  next scan as what files a malformed head; and an archived copy
+  offers no cancel, no recheck and no coming drain anywhere in the
+  document, the held reason included. A pane filing under a journal
+  defers its recheck until the journal completes, proven
+  non-arrival included, while a settled headless copy keeps its
+  plain transcript and cancel wording beside the journal reason,
+  since it bypasses the queue reader. In-flight work stays in
+  flight under a journal, because it's claimed and may have typed:
+  a pane copy names the journal alone, since the reader sets no
+  in-flight order reason, and a wrapper copy may keep its barrier
+  reason while claiming less, because the wrapper never checks these
+  journals. Work carrying the held stamp keeps a null deadline in
+  flight as well as pending, where claiming it used to bring the
+  pane bound back, and a valid `not_after` still shows as the one
+  deadline it has. A name whose directory isn't live answers from
+  an archive only when no rename or revive journal stands; a
+  switch, replace or restart journal alone isn't consulted there.
+
+- The watcher's sender notices stop promising an ending the pending
+  bound won't deliver (owner 358 review). A stale or journal-held
+  line for an ordering item, malformed order included, or for work
+  carrying `delivery_order_held_at` now says the bound won't set it
+  aside, though its own `not_after` may where it carries one, and
+  names the receipt for anything holding it or needing an operator,
+  since the notice itself doesn't run the gate. Ordinary work keeps
+  its old endings word for word, and a notice holding both kinds
+  judges them line by line rather than letting one ending speak for
+  the batch. One limit stays, and the code says so where it lives:
+  the watcher reads the documents alone, so held work no pass has
+  stamped yet — a pass that couldn't drain, a contended delivery
+  lock, an old item carried in mid-pass, or a barrier that settled
+  under a build that wrote no stamp — still reads as ordinary work
+  in the notice and can be promised the bound. The receipt is
+  narrower, because it runs the gate: only the pre-stamp settled
+  case reads ordinary there, and only until expiry rescues it from
+  when the latest barrier settled. Expiry itself never applies the
+  bound to any of these, so the notice can overpromise an ending
+  without the prompt ever being lost. Python has no watcher, so this
+  is the Rust edition's alone.
+
 ## [0.51.2] - 2026-12-24
 
 ### Fixed
@@ -128,7 +272,16 @@ the change that earns it, with every version copy (manifests, runtime constants,
   longer exists, only the reach verdict the filing recorded, with a
   cancelled copy saying it was set aside untyped. The Rust receipt also
   sorts dated archives the way Python does, so a duplicated id answers
-  from the same copy in both editions.
+  from the same copy in both editions. (Two of those sentences weren't
+  true of this commit, and 0.51.3 makes them true. The archived copy
+  dropped the live promises beside its held reason, but the reason
+  itself still offered the Rust cancel and a same-id recheck for a
+  failed head, and a coming drain to file a malformed one invalid,
+  against an agent that no longer existed; and the null deadline was
+  a pending one only, because claiming work a barrier had held
+  brought the pane bound back in flight. A journal also still won
+  outright over the delivery order here, and a headless gate reason
+  offered the recheck no headless lane has.)
 
 - The docs catch up with what the code already did, and the 0.51.1
   entry below now says only what that commit carried, with this one's

@@ -187,7 +187,15 @@
 //! `reason`, `cancelled_at`) is written without any lock ([`queue::cancel`]) and applies to an
 //! item in either pending directory, including one that arrives later; when no drain holds the
 //! queue, `cancel` also sets a waiting item aside at once, under the delivery lock, which every
-//! drainer respects. Setting an item aside consumes its tombstone. After a drainer moves an
+//! drainer respects. A tombstone waits while a live copy stands pending or inflight, while a
+//! barrier filing in `failed/` or a dated archive still needs its release settled, or while no
+//! directory holds its identifier yet; it's spent once nothing live stands and no barrier filing does either — a released barrier filing still counts there, until a drain settles its tombstone — since nothing
+//! there can type and nothing holds a gate ([`queue::tombstone_state`]). Setting an item aside
+//! consumes a spent tombstone whatever the reason, and drains sweep the spent ones an older
+//! writer left standing ([`queue::sweep_spent_tombstones`]), because a drainer that doesn't
+//! honour tombstones would otherwise refuse that queue for good. A queue carry copies a
+//! tombstone only when the new queue still gives it work, or when neither queue has seen its
+//! identifier. After a drainer moves an
 //! item to `inflight/`, and before it types, it checks the tombstone and `not_after` once more
 //! ([`queue::set_aside_reason`]); an item that fails either check goes to `cancelled/` untyped,
 //! with `delivery_state: cancelled`, `cancel_reason` (`cancelled` or `expired`), `cancel_detail`

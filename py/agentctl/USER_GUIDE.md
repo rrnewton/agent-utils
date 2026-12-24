@@ -1569,7 +1569,18 @@ failed stays failed. The revive's result lists them under `queued_carried`,
 `queued_archived_undelivered`. Archived barriers come over too, in their
 dated `failed-archive-*/` directory and with the replace brief where one
 stands there, so acknowledging a failure and then reviving can't drop a
-hold or requeue a brief somebody already judged.
+hold or requeue a brief somebody already judged. A cancellation
+tombstone comes over only when the new queue still gives it work — a
+pending or in-flight copy, or a barrier filing whose release hasn't
+settled — or when neither queue has seen its identifier yet, so a
+later arrival still gets set aside. Copying every tombstone used to
+leave one standing beside the cancelled copy the carry had just made,
+with nothing a drain could clear it with, and Python then refused
+every send and every drain into the new queue. A sweep under the new
+queue's delivery lock closes the carry, so a spent tombstone an older
+build left standing heals on the rerun; one whose identifier no
+directory holds survives, because nothing in the new queue can tell
+it from a tombstone for work that hasn't arrived.
 
 A fresh conversation doesn't inherit the old one's order. The carry
 supersedes old ordering items in every phase it would otherwise copy —
@@ -1680,7 +1691,13 @@ one an operator cancelled or released; a failed, expired, wrong-lane or
 mismatched copy errors before any write, so a rerun leaves no half pair
 and carries nothing. Both editions judge a non-replace fresh pair that
 way, a standing failed teaching included, with the journal still standing
-on the error. A replace brief keeps its phase instead, for the switch
+on the error. That error's escape works where it names it: the Rust
+cancel reads the record beside an incomplete revive or rename journal
+(see "Expiring, cancelled and superseded prompts" below), so cancel
+the failed barrier and rerun, and the cancelled or released copy then
+counts as done. A busy lifecycle lock defers that cancel instead, and
+the printed fix is to rerun the cancel itself once the other command
+ends. A replace brief keeps its phase instead, for the switch
 journal to judge, and a fresh replace whose brief id is already taken
 refuses.
 
@@ -6087,8 +6104,9 @@ composer. A key is 1–255 bytes with no control characters, compared byte for
 byte; one key per request, lane or check (for example
 `status-request:lane:abc123`). It composes with `--ttl` and conflicts with
 `--urgent`. The Python edition honours the key within the classic `inbox/`
-it writes, and it won't drain, send or queue at all once a queue holds
-`inbox.v2/` work; the Rust edition routes keyed prompts to `inbox.v2/` like
+it writes, and it won't drain, send or queue a caller's work at all
+once a queue holds `inbox.v2/` work, agentctl's own internal items apart,
+as below; the Rust edition routes keyed prompts to `inbox.v2/` like
 `--ttl`, and its enqueue supersedes keyed prompts pending in either inbox.
 Agentcloud sends refuse both flags, as they journal at once. Writers can't
 put `not_after` on an ordering item (see "Delivery order" below): enqueue
@@ -6098,9 +6116,11 @@ refuses it too.
 `agentctl adv delivery cancel NAME ID` is the Rust edition's verb alone.
 Python has neither cancel nor the failed acknowledgement below, though it
 honours a release stamp or a cancelled copy another drainer left, and it
-refuses a queue with a tombstone still waiting. The verb writes the
+refuses a queue with a tombstone still waiting — one that's spent
+blocks nothing, as below. The verb writes the
 tombstone without waiting for any lock, so it works while a drain waits for
-a busy agent, and it reports `outcome` `set_aside`, `pending`, `unknown`
+a busy agent, and an incomplete revive or rename journal doesn't fence
+it either, which takes the cases below. It reports `outcome` `set_aside`, `pending`, `unknown`
 (no such prompt yet; one that arrives later is set aside too), `inflight`
 (a drain has taken it and may be typing it), `too_late`, or
 `already_cancelled`. An ordinary pending prompt with the lock free moves to
@@ -6135,6 +6155,50 @@ types each prompt, after moving it to `inflight/`, a drain checks for a
 tombstone and for a passed `not_after`, and moves such an ordinary prompt to
 `cancelled/` instead; a `send` whose prompt was set aside fails with that
 reason. Drained results list set-aside prompts under `cancelled`.
+
+A tombstone waits only while it still has work. Both editions judge
+one live, while a pending or in-flight copy stands; failed-barrier,
+while a readable barrier filing stands in `failed/` or a dated
+archive, its released stamp notwithstanding, since only a Rust drain
+or wrapper scan settles that release; spent, when only processed,
+cancelled or ordinary failed copies stand; and unknown, when no
+directory holds the identifier yet. A spent tombstone refuses
+nothing: Python's lane check counts only the ones that aren't spent
+and stays read-only, so a queue-only send leaves it standing, and the
+next drain that reaches the sweep removes it under the delivery lock,
+the wrapper scan included. Setting an item aside likewise consumes
+the tombstone only once it's spent — expiry, a supersede and
+retirement in both editions, the archived sweep in Rust — so one
+copy's ending can't take a tombstone another copy still needs.
+Python still doesn't settle a failed-barrier tombstone, because
+nothing there writes a release stamp; that queue needs a Rust drain,
+which records the held work's exemption from the tombstone's own
+time, stamps every failed copy, and removes the tombstone once no
+live copy needs it.
+
+An incomplete revive or rename journal is no reason to refuse the
+cancel, because the cancel is the escape those journals name for a
+teaching filed failed in the queue a revive just published: cancel
+it, then rerun, and the rerun finishes without it. A published
+revive — the readable record already carries the journal's new
+token, whatever the phase says — and a rename whose directory
+already stands under the new name take no lifecycle lock at all, so
+a running rerun can't defer them; the delivery lock is still only
+tried, as above. Every other state, both journals together included,
+only tries the lifecycle and identity locks and re-reads the
+journals and the record under them, so a crashed revive before
+publication or a rename before its move cancels normally. A busy
+lock defers the cancel by name instead, an operation that's running,
+a higher-ranked waiter or a layout move alike, and nothing was
+cancelled: rerun this cancel once that command ends. Between archive
+and publication there's no readable live record to cancel in, so the
+verb refuses that state by name and recreates no agent directory,
+queue or tombstone; rerun the revive first. The journal sets parse
+whole, so an invalid journal anywhere in the registry refuses
+outright. A switch or replace journal alone never fenced the cancel
+and still doesn't, since the verb consults only the revive and
+rename sets; they matter here where a revive or a rename stands
+beside them.
 
 Acknowledging a failure is a different thing from releasing one.
 `agentctl adv delivery failed ack` (Rust edition) is tidying only: it moves
@@ -6250,13 +6314,22 @@ deadline rather than an invented one, since writers can't set one),
 inflight,
 failed (with `reached_pane`: `yes`, `no`, or `unproven`) or cancelled.
 A stopped agent's prompts answer from its newest archived generation,
-held copies included: the reason still names the order the copy waited
-on, and the resend advice says no live drain will settle it. Nothing
-else live survives into that receipt either, because nothing could act
-on it — an archived copy carries no deadline, an in-flight one doesn't
-claim a drain is typing it now, and a filed barrier offers neither a
-cancel nor a same-id recheck against an agent that no longer exists,
-only the reach verdict the filing recorded. The
+held copies included, unless a rename or revive journal still stands
+for the name. Between a revive's archive and its publication the
+rerun is about to carry that very queue forward, so an archived copy
+can't answer for it: both editions error instead, naming the journal
+and its rerun (exit 75, an error document rather than a receipt under
+`--json`), and `status NAME --message ID` takes the same path. A
+switch, replace or restart journal alone isn't consulted there. Where
+the archive does answer, the reason still names the order the copy
+waited on, and the resend advice says no live drain will settle it.
+Nothing live survives into that receipt, the held reason included,
+because nothing could act on it — an archived copy carries no
+deadline, an in-flight one doesn't claim a drain is typing it now, a
+malformed head isn't promised a drain to file it invalid, and a filed
+barrier offers neither a cancel nor a same-id recheck against an
+agent that no longer exists, only the reach verdict the filing
+recorded. The
 editions don't read the same lanes, and a refusal says which one can.
 Rust reads interactive queues, headless wrapper queues — a teaching
 waiting on its slash, and everything behind an in-flight barrier, read
@@ -6321,15 +6394,55 @@ delivered rather than failed:
 
 A queued prompt is HELD, never typed, while its recipient's generation is
 unsure: an incomplete rename or revive journal reserves the agent's name, and
-every load refuses until it completes. The receipt says `held` and why, and the
-watcher tells each registered sender at once, by name. A rename whose token
-matches carries the queue under the new name, and the old name reaches the same
-agent while its alias lives. A delivery order holds a prompt the same way,
-and where both apply the journal wins in the receipt, because an unsure
-generation is the larger fact; the resend advice still knows an ordering
-item from ordinary work, so it won't promise the pending bound will end a
-teaching, or the ordinary work that teaching holds, when the bound
-deliberately exempts both.
+an ordinary load refuses until it completes. The receipt and the Rust
+cancel read past it, for the reasons given here and above. The receipt
+says `held` and why, and the watcher tells each registered sender at
+once, by name. A rename whose token matches carries the queue under
+the new name, and the old name reaches the same agent while its alias
+lives. A delivery order holds a prompt the same way, and where both
+apply the receipt names both: the journal comes first, because an
+unsure generation is the larger fact, with the gate beside it, escape
+included, so work an operator still has to answer doesn't read as
+work a drain will deliver once the journal completes. The resend
+ending follows what the order still needs — a drain delivers it under
+its order, types it when the order allows, needs an operator first, or
+files its own malformed order invalid rather than typing it — and a
+valid `not_after` may still end it, where the pending bound never
+will.
+
+That escape belongs to the queue the receipt is reading. A live pane
+keeps the cancel and the same-id recheck in their old words. Beside a
+journal the cancel works, though a busy lifecycle lock may defer it,
+while a same-id recheck waits for the rerun, since a resend still
+loads first and refuses; a pane filing under a journal defers its
+recheck the same way, proven non-arrival included. A headless queue
+keeps the cancel, which needs no live wrapper, but there's no headless
+same-id recheck to offer, and the wrapper's next scan is what files a
+malformed head invalid. A settled headless copy bypasses the queue
+reader, so it gains the journal as its reason while its resend keeps
+the plain transcript and cancel wording, with no deferral caveat.
+In-flight work stays in flight under a journal either way, since it's
+claimed and may have typed: a pane copy names the journal alone,
+because the reader sets no in-flight order reason, while a wrapper
+copy may keep its barrier reason and claims less, because the wrapper
+never checks these journals.
+
+The watcher's sender notices make the same distinction where the
+document lets them. A stale or journal-held line for an ordering
+item, malformed order included, or for work carrying the held stamp
+says the pending bound won't set it aside, though its own `not_after`
+may where it carries one, and it names the receipt for anything
+holding it or needing an operator, since the notice doesn't run the
+gate. Ordinary work keeps its old endings, and a notice holding both
+kinds judges them line by line. One limit stays: the watcher reads
+the documents alone, so held work no pass has stamped yet — a pass
+that couldn't drain, a contended delivery lock, an old item carried
+in mid-pass, or a barrier that settled under a build that wrote no
+stamp — still reads as ordinary work in the notice and can be
+promised the bound. The receipt runs the gate, so only the pre-stamp
+settled case reads ordinary there, and only until expiry rescues it.
+Expiry never applies the bound to any of these, so a notice can
+overpromise an ending without the prompt ever being lost.
 
 ### Delivery order
 
@@ -6378,9 +6491,10 @@ Ordering items get exemptions, and each one exists so a lane can't lose
 its teaching to a bound meant for ordinary work. The pending bound never
 sets one aside, and it doesn't set aside ordinary work a barrier holds or
 has held either: `delivery_order_held_at`, recorded before anything can
-settle the barrier, is what survives the release, and a pending receipt keeps
-agreeing with it afterwards instead of inventing a deadline the drain
-won't enforce. Blocked passes never file one, because a pane's permanent block
+settle the barrier, is what survives the release, and the receipt keeps
+agreeing with it afterwards, in flight any more than pending, instead
+of inventing a deadline the drain won't enforce. A valid `not_after`
+shows as the one deadline stamped work has, in either state. Blocked passes never file one, because a pane's permanent block
 isn't evidence the teaching should end. Burst pacing passes one without
 spending budget, and one never joins a batch, because a teaching
 combined into a backlog isn't first any more. Their receipts carry no
@@ -6466,7 +6580,12 @@ was stamped to keep, or file a teaching after blocked passes, which is
 worse than typing it late. Cancelling the ordering items first isn't
 equally safe, either: it lets the older drainer type the backlog untaught,
 an older cancel can't release a failed barrier at all, and an older revive
-may carry the old ordering over or teach the lane again. An older binary
+may carry the old ordering over or teach the lane again. An older revive
+may also copy a tombstone beside work it has just settled, which a
+current build judges spent and sweeps, though one whose identifier no
+directory holds still refuses Python, since nothing can tell it from a
+tombstone for work that hasn't arrived; an older cancel beside an
+incomplete journal refuses the load outright, too. An older binary
 likewise can't finish a turnover once the oriented prompt stands, although
 it leaves the bytes intact for a current one. So drain a registry's queues
 to completion before you point an older bridge, watcher or wrapper at it,
@@ -6479,11 +6598,19 @@ watcher included) is current, a `pending` cancel of an `inbox/` prompt may still
 be typed by an older drainer, and `inbox.v2/` prompts wait for a current one.
 A Rust drainer that knows `inbox.v2/` but does not know `--raw-slash` preserves
 and ignores the additive `raw_slash` key and types the command under its old
-semantics, without the answer-row proof, so keep drainers current. The Python edition refuses to drain, send, or queue
-into a queue with prompts in `inbox.v2/`, a waiting tombstone in `cancel/`, or
-an `inbox/` prompt that carries `not_after` or `raw_slash`, and says to use the Rust edition;
-prompts already in `cancelled/` do not block it, and their identifiers are
-never queued again. `agentctl capabilities`
+semantics, without the answer-row proof, so keep drainers current. The
+Python edition refuses to drain, send, or queue a caller's work into a
+queue with prompts in `inbox.v2/`, a tombstone in `cancel/` that isn't
+spent, or an `inbox/` prompt that carries `not_after` or `raw_slash`,
+and says to use the Rust edition. agentctl's own internal items are
+the one queueing exception: a journal's teaching and brief, or a
+paused restart's notice, queue without that check, waiting tombstone
+included, because refusing them left a revive journal standing on the
+escape its own error had named. The drain still refuses afterwards,
+so that work waits, held and named, rather than never existing. A
+spent tombstone blocks none of this, and prompts already in
+`cancelled/` do not block it either; their identifiers are never
+queued again. `agentctl capabilities`
 lists the directories a binary understands under `queue.lanes`.
 
 ## Boxing an agent to a wrkslots slot

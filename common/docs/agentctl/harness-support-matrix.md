@@ -284,9 +284,16 @@ lost.
   returned on that proof either, so a batch fails closed.
 
 `held` means two things in every column that holds a queue, and the
-receipt says which: an unsure generation (an incomplete rename or
-revive journal, which wins), or a delivery order (owner 358; the user
-guide's "Delivery order" owns the format). An in-flight barrier holds
+receipt says which, or both: an unsure generation (an incomplete rename
+or revive journal) and a delivery order (owner 358; the user guide's
+"Delivery order" owns the format). Where both apply, the journal comes
+first in the reason with the gate beside it, escape included, and the
+resend ending follows what the order still needs rather than promising
+a drain will deliver work an operator has to answer. In-flight work
+stays in flight under a journal, because it's claimed and may have
+typed: a pane copy names the journal alone, while a wrapper copy may
+keep its barrier reason and claims less, because the wrapper never
+checks these journals. An in-flight barrier holds
 everything; otherwise pending and failed barriers rank together, so a
 pending sequence 0 goes before a failed sequence 1 and nothing types
 when the failed barrier is the head. A headless queue takes the queue
@@ -310,18 +317,35 @@ drain, or a blocked pane after the teaching lands can't expire work whose
 receipt promised no deadline. Work queued after the release keeps its
 ordinary bound, and a barrier that settled under a build that wrote no
 stamp still keeps the work it held, because expiry reads when the latest
-barrier settled and stamps it then. A pending receipt nulls that bound
-afterwards, and a journal hold over stamped work won't promise it either. A malformed order keeps
+barrier settled and stamps it then. The receipt nulls that bound
+afterwards, in flight any more than pending, apart from a valid
+`not_after`, and a journal hold over stamped work won't promise it
+either. The watcher's sender notices judge a mixed batch line by line
+and don't promise the bound for ordering items or stamped work, naming
+the receipt for the gate detail; held work no pass has stamped yet can
+still read as ordinary in a notice, though, where the receipt runs the
+gate and only the pre-stamp settled case does, and expiry never applies
+the bound to any of it. A malformed order keeps
 holding after its invalid filing, from pending, in flight, failed and the
 archives in a pane queue and a wrapper queue both; the Rust cancel is the
 practical escape, since a requeue files it invalid again. A priority
 drain's closure brings the pending barriers and the whole pending
 dependency chain, a failed head isn't in it, and the claim gate holds
 everything it brought, while a failed ordinary slash releases the teaching
-behind it and a failed barrier holds regardless. An archived copy keeps
-its reason and drops every live promise beside it, in both editions: no
-deadline, no drain typing it now, and no cancel or same-id recheck
-against an agent that no longer exists.
+behind it and a failed barrier holds regardless. The gate's escape is
+the queue's own: a live pane keeps the cancel and the recheck in their
+old words, beside a journal the cancel works (a busy lifecycle lock may
+defer it) while a pane recheck waits for the rerun, and a headless queue
+keeps the cancel without the recheck it never had, naming the wrapper's
+next scan as what files a malformed head. A settled headless copy keeps
+its plain wording beside the journal reason, since it bypasses the queue
+reader. An archived copy keeps its reason and drops every live promise
+in the whole document, that reason included, in both editions: no
+deadline, no drain typing it now or filing a malformed head, and no
+cancel or same-id recheck against an agent that no longer exists. A name
+whose directory isn't live while a rename or revive journal stands gets
+no archived document at all; both editions error and name the journal
+and its rerun, since the rerun is about to carry that queue forward.
 
 The recipient document is narrower than "every command". The shared
 printer names `agent`, `pane`, `recipient` and the `receipt` command
@@ -785,7 +809,14 @@ cancelled it) produces no `tail` line. It sits in the queue's
 only.** `agentctl adv delivery cancel` is Rust's verb alone; Python has
 neither cancel nor the failed acknowledgement, though it honours a release
 stamp or a cancelled copy and refuses a queue with a tombstone still
-waiting. Interactive
+waiting, though a spent one — only processed, cancelled or ordinary
+failed copies left standing — blocks nothing there, and the next drain
+that reaches the sweep removes it. Python doesn't settle a
+failed-barrier tombstone, either, and agentctl's own internal items
+queue there beside a waiting one while the drain still refuses. A revive
+carry copies a tombstone only when the new queue still gives it work or
+neither queue has seen its identifier, so it no longer manufactures the
+spent one that used to wedge every Python send and drain. Interactive
 agents of every harness and headless agents use the same queue
 message ID and tombstone (`cancel_message` in
 `rs/agentctl/src/subagents.rs`, `cancel` in
@@ -833,7 +864,14 @@ same-id failed recheck or requeue path at all, which leaves the Rust cancel
 as its guaranteed escape, and quarantine isn't an ending there either:
 recovery changes an in-flight barrier to failed and the queue stays held
 until a cancel or a valid release, a pending sequence 0 still going before
-a failed sequence 1.
+a failed sequence 1. An incomplete revive or rename journal doesn't
+fence the verb in any column: a published revive and a moved rename take
+no lifecycle lock, every other state only tries the locks and re-reads
+under them, a busy lock defers the cancel with the cancel's own rerun as
+the fix, and between archive and publication there's no readable live
+record, so the verb refuses by name and recreates no directory, queue or
+tombstone. An invalid journal anywhere in the registry refuses outright,
+and a switch or replace journal alone fences no cancel.
 
 ### Approvals relay to chat
 

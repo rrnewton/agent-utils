@@ -2382,7 +2382,10 @@ def _carry_over_queue(
     as an ordinary prompt takes its barrier as it carries. A cancel
     tombstone sets an ordering item aside here too, not only a
     writer's ``not_after``: both are explicit words the drain would
-    honour as well.
+    honour as well. A tombstone itself comes over only when the
+    new queue still gives it work, or when neither queue has seen
+    its identifier, since the carry settles most of what one named
+    and a spent tombstone is one no drain could clear.
     """
     new_queue = manager._directory(name) / "queue"
     with _delivery_lock(new_queue):
@@ -2573,8 +2576,26 @@ def _carry_over_queue_locked(
         if document is not None and _standing_item(new_queue, brief[0]) is None:
             move(path, new_queue / "processed", document)
             carried.append(row(document, brief[0], "processed"))
+    # A tombstone comes over only when the new queue still gives
+    # it work — a live copy it stops, or a barrier filing whose
+    # release it records — or when neither queue has seen its
+    # identifier, since a tombstone for an id not yet arrived keeps
+    # its force here. Judging the new queue alone would resurrect
+    # the rest as unknown ones: a processed item doesn't carry,
+    # and neither does an ordinary acknowledged failure. The loops
+    # above have already settled everything else, and copying its
+    # tombstone beside the cancelled or failed copy they just made
+    # left an orphan this edition refused the queue for, for good.
     for path in paths("cancel"):
-        move(path, new_queue / "cancel")
+        state = agent._tombstone_state(str(new_queue), path.name)
+        if state in ("live", "failed_barrier") or (
+                state == "unknown"
+                and agent._tombstone_state(str(old_queue), path.name) == "unknown"):
+            move(path, new_queue / "cancel")
+    # An older build's carry may already have poisoned this queue,
+    # and declining to copy wouldn't remove what's standing. The
+    # delivery lock still stands, so the rerun heals it here.
+    agent._sweep_spent_tombstones(str(new_queue))
     return {"carried": carried, "archived": archived, "uncertain": uncertain}
 
 

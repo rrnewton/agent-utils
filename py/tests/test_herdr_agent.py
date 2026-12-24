@@ -1322,6 +1322,114 @@ def test_prompts_set_aside_by_the_rust_edition_neither_block_nor_return(tmp_path
     assert fake.runs == ["an ordinary prompt"]
 
 
+def _write_tombstone(root: Path, identifier: str) -> None:
+    (root / "cancel").mkdir(mode=0o700, exist_ok=True)
+    (root / "cancel" / f"{identifier}.json").write_text(
+        json.dumps({"id": identifier, "reason": "lifted", "cancelled_at": 1.0}),
+        encoding="utf-8")
+
+
+def _write_queue_doc(root: Path, lane: str, identifier: str, **fields: object) -> None:
+    (root / lane).mkdir(mode=0o700, parents=True, exist_ok=True)
+    (root / lane / f"{identifier}.json").write_text(
+        json.dumps({"id": identifier, "text": f"the {identifier} prompt",
+                    "queued_at": 1.0, **fields}), encoding="utf-8")
+
+
+def test_a_spent_tombstone_neither_blocks_nor_survives_a_drain(tmp_path: Path) -> None:
+    # An older revive copied tombstones beside the cancelled and
+    # failed copies it had just made, and no drain had an item left
+    # to clear them with: this edition refused such a queue for
+    # good. A tombstone whose only copies are settled has no work
+    # left, so an enqueue doesn't wait for a drain to remove it,
+    # and the drain that does run removes it under the lock.
+    root = tmp_path / "queue"
+    enqueue(str(root), "an ordinary prompt", message_id="first")
+    _write_queue_doc(root, "cancelled", "gone", delivery_state="cancelled",
+                     cancel_reason="cancelled", cancelled_at=1.0)
+    _write_queue_doc(root, "failed", "failed-1", delivery_attempts=3,
+                     delivery_error="it didn't land")
+    _write_queue_doc(root, "processed", "done-1")
+    _write_queue_doc(root, "failed-archive-2026-12-16", "old-1",
+                     delivery_attempts=3, delivery_error="it didn't land")
+    for identifier in ("gone", "failed-1", "done-1", "old-1"):
+        _write_tombstone(root, identifier)
+    enqueue(str(root), "later work", message_id="later")
+    assert sorted(p.name for p in (root / "cancel").glob("*.json")) == [
+        "done-1.json", "failed-1.json", "gone.json", "old-1.json"]
+    fake = FakeAgentHerdr(["idle"])
+    drain(client(fake), target(), str(root))
+    assert fake.runs == ["an ordinary prompt", "later work"]
+    assert not list((root / "cancel").glob("*.json"))
+
+
+@pytest.mark.parametrize("shape", [
+    "pending", "inflight", "failed-barrier", "acked-barrier",
+    "barrier-beside-cancelled", "unknown"])
+def test_a_tombstone_that_still_has_work_keeps_refusing(
+    tmp_path: Path, shape: str,
+) -> None:
+    # The other half of the predicate. A live copy is what the
+    # tombstone stops, a failed barrier's tombstone is the
+    # operator's only release record until a Rust drain settles it
+    # (a cancelled copy beside the filing doesn't change that), and
+    # an unknown id's sets a later arrival aside too.
+    root = tmp_path / "queue"
+    enqueue(str(root), "an ordinary prompt", message_id="first")
+    barrier = {"kind": "barrier", "sequence": 0}
+    if shape == "pending":
+        enqueue(str(root), "hold the release", message_id="hold-1")
+    elif shape == "inflight":
+        enqueue(str(root), "maybe typed", message_id="hold-1")
+        os.replace(root / "inbox/hold-1.json", root / "inflight/hold-1.json")
+    elif shape in ("failed-barrier", "barrier-beside-cancelled"):
+        _write_queue_doc(root, "failed", "hold-1", delivery_attempts=3,
+                         delivery_error="the paste may have been submitted",
+                         delivery_order=barrier)
+        if shape == "barrier-beside-cancelled":
+            _write_queue_doc(root, "cancelled", "hold-1",
+                             delivery_state="cancelled",
+                             cancel_reason="cancelled", cancelled_at=1.0)
+    elif shape == "acked-barrier":
+        _write_queue_doc(root, "failed-archive-2026-12-16", "hold-1",
+                         delivery_attempts=3,
+                         delivery_error="the paste may have been submitted",
+                         delivery_order=barrier)
+    _write_tombstone(root, "hold-1")
+    fake = FakeAgentHerdr(["idle"])
+    for operation in (
+        lambda: drain(client(fake), target(), str(root)),
+        lambda: enqueue(str(root), "another prompt"),
+    ):
+        with pytest.raises(AgentDeliveryError, match="only the Rust edition of agentctl honours"):
+            operation()
+    assert fake.runs == []
+    assert (root / "cancel/hold-1.json").exists()
+
+
+def test_expiry_consumes_only_a_spent_tombstone(tmp_path: Path) -> None:
+    # Expiry set a tombstoned prompt aside expired and left the
+    # tombstone standing beside its cancelled copy. Consuming it
+    # blindly would be its own bug, though: a live duplicate in
+    # another lane is exactly what the tombstone still stops.
+    import time
+
+    root = tmp_path / "queue"
+    enqueue(str(root), "ancient work", message_id="old-1")
+    enqueue(str(root), "duplicated work", message_id="dup-1")
+    for identifier in ("old-1", "dup-1"):
+        path = root / "inbox" / f"{identifier}.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["queued_at"] = time.time() - 3600
+        path.write_text(json.dumps(document), encoding="utf-8")
+        _write_tombstone(root, identifier)
+    _write_queue_doc(root, "inflight", "dup-1")
+    expired = agent_api.expire_pending(str(root), 60.0, time.time())
+    assert sorted(expired) == ["dup-1", "old-1"]
+    assert not (root / "cancel/old-1.json").exists()
+    assert (root / "cancel/dup-1.json").exists()
+
+
 @pytest.mark.parametrize("identifier", ["../escape", "/absolute", ".hidden", "bad/name", ""])
 def test_enqueue_rejects_unsafe_message_ids(tmp_path: object, identifier: str) -> None:
     with pytest.raises(AgentDeliveryError, match="message id"):

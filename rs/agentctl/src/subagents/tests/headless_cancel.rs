@@ -290,6 +290,22 @@ fn headless_cancel_refuses_cloud_turn_runner_and_unknown_names() {
         "{error}"
     );
     assert!(!queue.exists(), "a cloud refusal creates no queue");
+    // Beside a stray revive journal the refusal keeps its shape:
+    // reading past the journal mustn't invent a queue for a record
+    // that doesn't own one.
+    super::revive::pane_journal(&fixture, "worker");
+    let error = manager
+        .cancel_message("worker", "queued-1", "typed by mistake")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("agentcloud agents journal prompts at once"),
+        "{error}"
+    );
+    assert!(
+        !queue.exists(),
+        "a cloud refusal beside a journal creates no queue"
+    );
     // The record loads first, so an unknown name creates nothing.
     let error = manager
         .cancel_message("missing", "queued-1", "typed by mistake")
@@ -323,6 +339,40 @@ fn headless_cancel_refuses_cloud_turn_runner_and_unknown_names() {
         "{error}"
     );
     assert!(!queue.exists(), "a turn-runner refusal creates no queue");
+    super::revive::pane_journal(&fixture, "worker");
+    let error = manager
+        .cancel_message("worker", "queued-1", "typed by mistake")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("this agentctl does not drive turn runners"),
+        "{error}"
+    );
+    assert!(
+        !queue.exists(),
+        "a turn-runner refusal beside a journal creates no queue"
+    );
+
+    // An invalid journal refuses outright rather than being read
+    // past: cancel can't tell which generation the queue belongs
+    // to, and guessing is how a tombstone lands in a stray queue.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let manager = fixture.manager();
+    let queue = without_queue(&manager, "worker");
+    let directory = fixture.root.join("registry/.revives");
+    agent::create_private_directory(&directory, "test journals", false, false).unwrap();
+    agent::atomic_json(
+        &directory.join("oldtoken.json"),
+        &json!({"schema": "agentctl-revive/v1", "name": "worker"}),
+    )
+    .unwrap();
+    let error = manager
+        .cancel_message("worker", "queued-1", "typed by mistake")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("invalid revive journal"), "{error}");
+    assert!(!queue.exists(), "an invalid journal creates no queue");
 }
 
 #[test]
@@ -443,9 +493,12 @@ fn a_journal_hold_over_a_headless_queue_promises_no_pane_bound() {
             token: record.token.clone(),
             old: "lead".to_owned(),
             new: "chief".to_owned(),
-            adapter: record.adapter.clone(),
-            pane_id: String::new(),
-            tab_id: String::new(),
+            // A pane journal a conversion left standing, valid as the
+            // journal scan reads it: the wrapper's own adapter and an
+            // empty pane would read as an invalid journal instead.
+            adapter: "herdr".to_owned(),
+            pane_id: "w1:p1".to_owned(),
+            tab_id: "w1:t1".to_owned(),
             terminal_id: None,
             workspace_id: None,
             journal_id: "0".repeat(32),
@@ -467,6 +520,52 @@ fn a_journal_hold_over_a_headless_queue_promises_no_pane_bound() {
         "no: it is held untyped until that completes, then the wrapper \
          delivers it; the wrapper doesn't enforce the pane pending bound",
         "{receipt}"
+    );
+    // An in-flight barrier keeps its own wedge sentence, with the
+    // journal in front of it, and ordered work hears about the
+    // wrapper rather than a drain that never reads this queue.
+    agent::atomic_json(
+        &queue.join("inflight/barrier-1.json"),
+        &json!({"id": "barrier-1", "text": "fresh teaching",
+                "queued_at": 1_700_000_000.0, "delivery_attempts": 0,
+                "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    )
+    .unwrap();
+    let journal = "rename of 'lead' to 'chief' is incomplete; rerun \
+                   `agentctl rename lead chief`";
+    let (inflight, _) = manager.receipt("lead", "barrier-1").unwrap();
+    assert_eq!(inflight["state"], "inflight", "{inflight}");
+    assert_eq!(
+        inflight["reason"],
+        format!(
+            "{journal}; in flight: barrier prompt barrier-1 (sequence 0) holds \
+             everything pending until it settles; if the wrapper couldn't prove \
+             it, wrapper-start recovery quarantines it, and the filing keeps \
+             holding the queue until an operator cancels it"
+        ),
+        "{inflight}"
+    );
+    assert_eq!(
+        inflight["resend"],
+        "no: it is in flight with the wrapper, and the journal the reason names \
+         still has to complete; read the receipt again after it does",
+        "{inflight}"
+    );
+    let (held, _) = manager.receipt("lead", "plain-1").unwrap();
+    assert_eq!(
+        held["reason"],
+        format!(
+            "{journal}; held by delivery order: plain-1 waits for barrier prompt \
+             barrier-1 (sequence 0)"
+        ),
+        "{held}"
+    );
+    assert_eq!(
+        held["resend"],
+        "no: it is held untyped until that completes, and the pending bound won't \
+         set it aside; the wrapper then delivers it when its delivery order \
+         allows; the reason names what has to change first",
+        "{held}"
     );
 }
 
@@ -533,11 +632,15 @@ fn a_headless_failed_barrier_receipt_names_the_hold_and_the_cancel() {
         );
         let (held, _) = manager.receipt("lead", "old-1").unwrap();
         assert_eq!(held["state"], "held", "{label}: {held}");
-        assert!(
-            held["reason"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("teach-1"),
+        // The whole reason, because the shared gate string used to
+        // carry a pane queue's same-id recheck into a wrapper queue
+        // that hasn't got one.
+        assert_eq!(
+            held["reason"],
+            "held by delivery order: old-1 waits for barrier prompt teach-1 \
+             (sequence 0), which is filed failed and keeps holding the queue \
+             until an operator answers it; the Rust cancel verb always \
+             releases it, and there's no headless same-id recheck",
             "{label}: {held}"
         );
     };
@@ -568,4 +671,74 @@ fn a_headless_failed_barrier_receipt_names_the_hold_and_the_cancel() {
     );
     let (free, _) = manager.receipt("lead", "old-1").unwrap();
     assert_eq!(free["state"], "pending", "{free}");
+    // A malformed head names the actor that actually files it: the
+    // wrapper's scan, since no pane drain ever reads this queue.
+    agent::atomic_json(
+        &queue.join("inbox/bad-1.json"),
+        &json!({"id": "bad-1", "text": "damaged teaching",
+                "queued_at": agent_queue::queue::unix_seconds() - 10.0,
+                "delivery_attempts": 0,
+                "delivery_order": {"kind": "barrier"}}),
+    )
+    .unwrap();
+    let (bad, _) = manager.receipt("lead", "bad-1").unwrap();
+    assert_eq!(bad["state"], "held", "{bad}");
+    assert_eq!(
+        bad["reason"],
+        "held by delivery order: bad-1 carries a malformed delivery_order \
+         (delivery_order barrier must carry exactly kind and sequence), so the \
+         wrapper's next scan files it invalid, and it keeps holding the queue \
+         until an operator cancels it with the Rust edition's cancel verb",
+        "{bad}"
+    );
+}
+
+#[test]
+fn a_stray_pane_journal_doesnt_block_a_headless_cancel() {
+    // No launch writes a pane journal beside a wrapper, and a
+    // headless revive relaunches in place, but the receipt promises
+    // this cancel either way — there's no same-id recheck for a
+    // wrapper queue, so cancel is the only escape there is. The
+    // wrapper doesn't hold the lifecycle lock, so the try succeeds.
+    let fixture = Fixture::new();
+    let manager = headless_agent(&fixture);
+    let queue = manager.queue("lead").unwrap();
+    agent::atomic_json(
+        &queue.join("inbox/old-1.json"),
+        &json!({"id": "old-1", "text": "carried work",
+                "queued_at": agent_queue::queue::unix_seconds() - 10.0,
+                "delivery_attempts": 0}),
+    )
+    .unwrap();
+    agent::create_private_directory(&queue.join("failed"), "test queue", true, false).unwrap();
+    agent::atomic_json(
+        &queue.join("failed/teach-1.json"),
+        &json!({"id": "teach-1", "text": "the teaching",
+                "queued_at": agent_queue::queue::unix_seconds() - 3600.0,
+                "delivery_attempts": 3,
+                "delivery_error": "the wrapper couldn't prove it",
+                "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    )
+    .unwrap();
+    super::revive::pane_journal(&fixture, "lead");
+    let (receipt, _) = manager.receipt("lead", "teach-1").unwrap();
+    assert!(
+        receipt["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cancels it with the Rust edition's cancel verb"),
+        "{receipt}"
+    );
+    let cancelled = manager
+        .cancel_message("lead", "teach-1", "the operator set it aside")
+        .unwrap_or_else(|error| panic!("the named escape refused: {error}"));
+    assert_eq!(cancelled["outcome"], "set_aside", "{cancelled}");
+    let (receipt, _) = manager.receipt("lead", "teach-1").unwrap();
+    assert!(
+        !receipt["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("keeps holding"),
+        "{receipt}"
+    );
 }

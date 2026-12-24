@@ -545,6 +545,112 @@ pub fn settle_cancelled_failed_barriers(directories: &QueueDirectories) -> Resul
     Ok(settled)
 }
 
+/// What work a tombstone still has in one queue, judged against
+/// every copy of its identifier. The checks run in the order the
+/// variants stand, and the order is the safety argument: a live
+/// copy outranks everything, and a barrier filing outranks the
+/// settled copies beside it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TombstoneState {
+    /// A copy stands pending or inflight, in either inbox or past
+    /// the barrier. The tombstone is what stops that copy, so it
+    /// stays until a drain settles the copy itself.
+    Live,
+    /// A readable barrier filing stands in `failed/` or a dated
+    /// archive, a malformed order included. The tombstone may be
+    /// the operator's only release record, and a cancelled copy
+    /// beside the filing doesn't change that:
+    /// [`settle_cancelled_failed_barriers`] still has to stamp the
+    /// release and the work the barrier held.
+    FailedBarrier,
+    /// Only settled copies stand — cancelled, processed, or an
+    /// ordinary or unreadable failure. Nothing there can type and
+    /// nothing holds a gate, since no gate ranks a filing it can't
+    /// read, so the tombstone has done its work.
+    Spent,
+    /// No directory holds the identifier yet. The tombstone waits,
+    /// because an item that arrives later is set aside by it too.
+    Unknown,
+}
+
+/// Classify the tombstone for `message_id` against this queue, as
+/// [`TombstoneState`] describes. Presence decides everything but
+/// the barrier filing, which is the one copy whose document says
+/// what it is; an unreadable pending item is still something a
+/// drain quarantines at its own turn.
+#[must_use]
+pub fn tombstone_state(directories: &QueueDirectories, message_id: &str) -> TombstoneState {
+    let filename = format!("{message_id}.json");
+    let present = |directory: &Path| fs::symlink_metadata(directory.join(&filename)).is_ok();
+    if [
+        &directories.inbox,
+        &directories.inbox_v2,
+        &directories.inflight,
+    ]
+    .into_iter()
+    .any(|lane| present(lane))
+    {
+        return TombstoneState::Live;
+    }
+    if !failed_barrier_copies_for(directories, message_id).is_empty() {
+        return TombstoneState::FailedBarrier;
+    }
+    if present(&directories.processed)
+        || present(&directories.cancelled)
+        || failed_directories(directories)
+            .iter()
+            .any(|directory| present(directory))
+    {
+        return TombstoneState::Spent;
+    }
+    TombstoneState::Unknown
+}
+
+/// Remove the tombstones that have no work left in this queue, and
+/// return their identifiers. An older revive copied tombstones
+/// beside the cancelled and failed copies it had just made, expiry
+/// and a supersede could leave the same shape, and no drain had an
+/// item left to clear any of them with, so a drainer that doesn't
+/// honour tombstones refused such a queue for good.
+///
+/// The caller holds the delivery lock. A cancel that couldn't take
+/// that lock can still write a tombstone while this runs, but the
+/// sweep only removes one whose settled copy already stands, and
+/// that copy blocks every same-identifier enqueue from recreating
+/// the live item afterward. Waiting tombstones stay exactly as
+/// they are.
+pub fn sweep_spent_tombstones(directories: &QueueDirectories) -> Result<Vec<String>> {
+    let mut swept = Vec::new();
+    for path in json_paths(&directories.cancel).unwrap_or_default() {
+        let Ok(id) = message_id_from_path(&path) else {
+            continue;
+        };
+        if tombstone_state(directories, &id) == TombstoneState::Spent
+            && fs::remove_file(&path).is_ok()
+        {
+            swept.push(id);
+        }
+    }
+    if !swept.is_empty() {
+        sync_directory(&directories.cancel)?;
+    }
+    Ok(swept)
+}
+
+/// Consume one tombstone, but only once nothing in the queue still
+/// needs it. A path that just settled one copy can't tell that from
+/// the copy alone: a live duplicate in another lane, or a barrier
+/// filing whose release hasn't settled, keeps the tombstone
+/// waiting. The caller holds the delivery lock.
+fn consume_spent_tombstone(directories: &QueueDirectories, message_id: &str) -> Result<()> {
+    if tombstone_state(directories, message_id) == TombstoneState::Spent
+        && fs::remove_file(directories.cancel.join(format!("{message_id}.json"))).is_ok()
+    {
+        sync_directory(&directories.cancel)?;
+    }
+    Ok(())
+}
+
 /// [`delivery_order`] for a whole document a writer just built, which the
 /// enqueue validates before anything reaches a lane.
 fn document_delivery_order(document: &Value) -> Option<std::result::Result<DeliveryOrder, String>> {
@@ -1894,8 +2000,10 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
             // it would otherwise keep holding, so it moves onto the filing
             // instead of just being consumed.
             settle_cancelled_failed_barriers(directories)?;
-            if fs::remove_file(directories.cancel.join(filename)).is_ok() {
-                sync_directory(&directories.cancel)?;
+            // Whatever the settle left standing may still be waiting
+            // on a live duplicate, so only a spent tombstone goes.
+            if let Ok(id) = message_id_from_path(&path) {
+                consume_spent_tombstone(directories, &id)?;
             }
         }
         recovered.push(message_id_from_path(&path)?);
@@ -2269,11 +2377,13 @@ pub fn set_aside(
     }
     remove_claim_lock(directories, filename);
     let identifier = message_id_from_path(path)?;
-    // The tombstone has done its work: the item it named can never be typed now.
-    let tombstone = directories.cancel.join(format!("{identifier}.json"));
-    if reason == "cancelled" && fs::remove_file(&tombstone).is_ok() {
-        sync_directory(&directories.cancel)?;
-    }
+    // The tombstone's work may be done now, whatever reason set
+    // this copy aside: expiry, a supersede and the archived sweep
+    // used to leave it standing beside the cancelled copy they'd
+    // just made. Only a spent one goes, since a live duplicate in
+    // another lane, or a barrier filing whose release hasn't
+    // settled, still needs it.
+    consume_spent_tombstone(directories, &identifier)?;
     Ok(identifier)
 }
 
@@ -4106,5 +4216,148 @@ mod tests {
         assert!(holding_failed_barriers(&directories).is_empty());
         let older = load_message(&directories.inbox.join("older.json")).unwrap();
         assert!(older[DELIVERY_ORDER_HELD_AT].is_number(), "{older:?}");
+    }
+
+    #[test]
+    fn a_spent_tombstone_sweeps_and_a_waiting_one_stays() {
+        // The table both the carry and every drain lean on. Asserting
+        // the exact swept list is what keeps a future simplification
+        // from widening it: a failed barrier's tombstone is the
+        // operator's only release record, a cancelled copy beside
+        // the filing included, and an unknown id's sets a later
+        // arrival aside too.
+        let queue = TestQueue::new();
+        let root = &queue.0;
+        let directories = prepare(root).unwrap();
+        for lane in [
+            &directories.inbox_v2,
+            &directories.cancel,
+            &directories.cancelled,
+        ] {
+            prepare_lane(root, lane).unwrap();
+        }
+        let acked = root.join("failed-archive-2026-12-16");
+        prepare_lane(root, &acked).unwrap();
+        let put = |lane: &Path, id: &str, document: &Value| {
+            atomic_json(&lane.join(format!("{id}.json")), document).unwrap();
+        };
+        let plain = |id: &str| plain_item(id, "work");
+        put(
+            &directories.cancelled,
+            "spent-cancelled",
+            &plain("spent-cancelled"),
+        );
+        put(&directories.failed, "spent-failed", &plain("spent-failed"));
+        put(
+            &directories.processed,
+            "spent-processed",
+            &plain("spent-processed"),
+        );
+        put(&acked, "spent-acked", &plain("spent-acked"));
+        // No gate ranks a filing it can't read, so it holds nothing.
+        fs::write(directories.failed.join("spent-unreadable.json"), "not json").unwrap();
+        put(&directories.inbox, "live-pending", &plain("live-pending"));
+        put(&directories.inbox_v2, "live-v2", &plain("live-v2"));
+        put(
+            &directories.inflight,
+            "live-inflight",
+            &plain("live-inflight"),
+        );
+        put(
+            &directories.cancelled,
+            "live-duplicate",
+            &plain("live-duplicate"),
+        );
+        put(
+            &directories.inbox,
+            "live-duplicate",
+            &plain("live-duplicate"),
+        );
+        put(&directories.failed, "barrier", &barrier_item("barrier"));
+        put(&acked, "barrier-acked", &barrier_item("barrier-acked"));
+        put(
+            &directories.failed,
+            "barrier-cancelled",
+            &barrier_item("barrier-cancelled"),
+        );
+        put(
+            &directories.cancelled,
+            "barrier-cancelled",
+            &plain("barrier-cancelled"),
+        );
+        let mut malformed = plain("barrier-malformed");
+        malformed[DELIVERY_ORDER] = json!({"kind": "barrier", "sequence": "0"});
+        put(&directories.failed, "barrier-malformed", &malformed);
+        let ids = [
+            "spent-cancelled",
+            "spent-failed",
+            "spent-processed",
+            "spent-acked",
+            "spent-unreadable",
+            "live-pending",
+            "live-v2",
+            "live-inflight",
+            "live-duplicate",
+            "barrier",
+            "barrier-acked",
+            "barrier-cancelled",
+            "barrier-malformed",
+            "future-1",
+        ];
+        for id in ids {
+            put(
+                &directories.cancel,
+                id,
+                &json!({"id": id, "reason": "lifted", "cancelled_at": 1.0}),
+            );
+        }
+        let state = |id: &str| tombstone_state(&directories, id);
+        assert_eq!(state("live-duplicate"), TombstoneState::Live);
+        assert_eq!(state("barrier-cancelled"), TombstoneState::FailedBarrier);
+        assert_eq!(state("spent-unreadable"), TombstoneState::Spent);
+        assert_eq!(state("future-1"), TombstoneState::Unknown);
+        let mut swept = sweep_spent_tombstones(&directories).unwrap();
+        swept.sort();
+        assert_eq!(
+            swept,
+            [
+                "spent-acked",
+                "spent-cancelled",
+                "spent-failed",
+                "spent-processed",
+                "spent-unreadable"
+            ]
+        );
+        for id in ids {
+            assert_eq!(
+                directories.cancel.join(format!("{id}.json")).exists(),
+                !id.starts_with("spent-"),
+                "{id}"
+            );
+        }
+
+        // Setting one copy aside consumes the tombstone only once
+        // nothing needs it, whatever the reason: expiry used to
+        // leave a spent one standing, and blind consumption would
+        // take the one a live duplicate still needs.
+        let queue = TestQueue::new();
+        let directories = prepare(&queue.0).unwrap();
+        prepare_lane(&queue.0, &directories.cancel).unwrap();
+        for id in ["expired-1", "dup-1"] {
+            atomic_json(&directories.inbox.join(format!("{id}.json")), &plain(id)).unwrap();
+            atomic_json(
+                &directories.cancel.join(format!("{id}.json")),
+                &json!({"id": id, "reason": "lifted", "cancelled_at": 1.0}),
+            )
+            .unwrap();
+        }
+        atomic_json(&directories.inflight.join("dup-1.json"), &plain("dup-1")).unwrap();
+        for id in ["expired-1", "dup-1"] {
+            let path = directories.inbox.join(format!("{id}.json"));
+            let document = load_message(&path).unwrap();
+            set_aside(&queue.0, &directories, &path, document, "expired", "old").unwrap();
+        }
+        assert!(!directories.cancel.join("expired-1.json").exists());
+        assert!(directories.cancel.join("dup-1.json").exists());
     }
 }

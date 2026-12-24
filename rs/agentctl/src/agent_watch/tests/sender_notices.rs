@@ -253,6 +253,8 @@ fn item(id: &str, queued_at: f64, kind: SenderStateKind) -> SenderState {
         sender: "cl-sender".to_owned(),
         excerpt: "please review".to_owned(),
         queued_at,
+        ordering: false,
+        delivery_order_held: false,
         kind,
     }
 }
@@ -309,6 +311,136 @@ fn a_held_prompt_tells_its_sender_by_name_at_once() {
     assert!(
         text.contains("rename of 'cl-target' to 'cl-new' is incomplete"),
         "{text}"
+    );
+}
+
+fn notice_line<'a>(text: &'a str, id: &str) -> &'a str {
+    text.lines()
+        .find(|line| line.starts_with(&format!("- {id} to ")))
+        .unwrap_or_else(|| panic!("no line for {id}: {text}"))
+}
+
+#[test]
+fn a_mixed_sender_notice_judges_the_pending_bound_line_by_line() {
+    // Owner 358: one batched notice can carry a teaching, work a
+    // barrier held and ordinary work from the same sender, and only
+    // the last of those ends at the pending bound. Each line is
+    // judged on its own, because the ordinary line's bound sentence
+    // would satisfy any whole-text check.
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let pending = |id: &str| item(id, 1_000.0, SenderStateKind::Pending(None));
+    let mut probe = state_probe(vec![
+        SenderState {
+            ordering: true,
+            // A hand edit could stamp an ordering item too; the
+            // order is the larger fact, as the receipt judges it.
+            delivery_order_held: true,
+            ..pending("teach-1")
+        },
+        SenderState {
+            delivery_order_held: true,
+            ..pending("old-1")
+        },
+        pending("plain-1"),
+    ]);
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 1_700.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    let text = &notifier.sent[0].1;
+    let teach = notice_line(text, "teach-1");
+    assert!(
+        teach.contains(
+            "The pending bound won't set it aside, though its own not_after may where \
+             it carries one; a drain types it under its delivery order when that order \
+             allows, and its receipt names anything holding it or needing an operator."
+        ),
+        "{teach}"
+    );
+    assert!(!teach.contains("sets it aside untyped at"), "{teach}");
+    let old = notice_line(text, "old-1");
+    assert!(
+        old.contains(
+            "The pending bound won't set it aside, though its own not_after may where \
+             it carries one; a drain delivers it when the queue ahead of it settles, \
+             and its receipt names anything holding it or needing an operator."
+        ),
+        "{old}"
+    );
+    assert!(!old.contains("under its delivery order"), "{old}");
+    assert!(!old.contains("sets it aside untyped at"), "{old}");
+    let plain = notice_line(text, "plain-1");
+    assert!(
+        plain.contains(
+            "The watcher types it when cl-target is ready, or sets it aside untyped at \
+             the registry's pending bound and tells you."
+        ),
+        "{plain}"
+    );
+    for line in [teach, old, plain] {
+        assert!(line.contains("Do not resend"), "{line}");
+    }
+}
+
+#[test]
+fn a_journal_held_mixed_notice_promises_no_bound_to_exempt_work() {
+    // The journal hold doesn't erase the order beside it: the
+    // receipt names both, and the sender notice mustn't bring the
+    // pending bound back for work the bound deliberately exempts.
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let held = |id: &str| {
+        item(
+            id,
+            1_000.0,
+            SenderStateKind::Held("rename of 'cl-target' to 'cl-new' is incomplete".to_owned()),
+        )
+    };
+    let mut probe = state_probe(vec![
+        SenderState {
+            ordering: true,
+            ..held("teach-1")
+        },
+        SenderState {
+            delivery_order_held: true,
+            ..held("old-1")
+        },
+        held("plain-1"),
+    ]);
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 1_010.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    let text = &notifier.sent[0].1;
+    let teach = notice_line(text, "teach-1");
+    assert!(
+        teach.contains(
+            "The pending bound won't set it aside, though its own not_after may where \
+             it carries one; once that completes, a drain types it under its delivery \
+             order when that order allows, and its receipt names anything holding it \
+             or needing an operator."
+        ),
+        "{teach}"
+    );
+    assert!(!teach.contains("set aside untyped at"), "{teach}");
+    let old = notice_line(text, "old-1");
+    assert!(
+        old.contains(
+            "The pending bound won't set it aside, though its own not_after may where \
+             it carries one; once that completes, a drain delivers it when the queue \
+             ahead of it settles, and its receipt names anything holding it or needing \
+             an operator."
+        ),
+        "{old}"
+    );
+    assert!(!old.contains("under its delivery order"), "{old}");
+    assert!(!old.contains("set aside untyped at"), "{old}");
+    let plain = notice_line(text, "plain-1");
+    assert!(
+        plain.contains(
+            "It is delivered once that completes, or set aside untyped at the \
+             registry's pending bound and told."
+        ),
+        "{plain}"
     );
 }
 

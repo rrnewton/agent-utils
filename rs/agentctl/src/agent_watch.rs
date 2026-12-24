@@ -1821,7 +1821,9 @@ const DELIVERY_NOTICES_FILE: &str = "delivery-notices.json";
 
 /// One prompt a registered sender is told about by [`report_sender_states`] (#2874): still
 /// pending past the stale threshold, held untyped because its recipient's generation is unsure,
-/// or set aside untyped at the registry's pending bound.
+/// or set aside untyped at the registry's pending bound. The two exemption flags travel with it,
+/// because an ordering item and work a barrier held never end at that bound and their lines
+/// mustn't promise it.
 #[derive(Clone, Debug)]
 pub struct SenderState {
     /// The agent whose queue holds it.
@@ -1836,6 +1838,13 @@ pub struct SenderState {
     pub excerpt: String,
     /// When it was queued, in Unix seconds.
     pub queued_at: f64,
+    /// It carries `delivery_order`, malformed included, as expiry
+    /// judges the key itself rather than a shape it can parse.
+    pub ordering: bool,
+    /// A drainer recorded a barrier holding it, in a numeric
+    /// `delivery_order_held_at` stamp, which exempts it from the
+    /// pending bound for good.
+    pub delivery_order_held: bool,
     /// What it is now.
     pub kind: SenderStateKind,
 }
@@ -2040,10 +2049,10 @@ pub trait Probe {
     fn undelivered_filings(&mut self) -> Option<Vec<UndeliveredFiling>> {
         None
     }
-    /// Every interactive agent's pending prompts (with any generation hold on the agent) and
-    /// the prompts set aside untyped at the registry's pending bound, for the sender notices of
-    /// #2874; `None` when the queues could not be read, so no notice state is pruned on a
-    /// guess. The default reads none.
+    /// Every interactive agent's pending prompts (with any generation hold on the agent, and
+    /// each item's pending-bound exemptions) and the prompts set aside untyped at the registry's
+    /// pending bound, for the sender notices of #2874; `None` when the queues could not be read,
+    /// so no notice state is pruned on a guess. The default reads none.
     fn sender_states(&mut self) -> Option<Vec<SenderState>> {
         None
     }
@@ -9805,16 +9814,73 @@ fn sender_state_key(kind: &SenderStateKind) -> &'static str {
     }
 }
 
+/// How a queued prompt's sender line says it ends. The pending
+/// bound never ends an ordering item or work a barrier held, so
+/// their lines say so instead of promising an ending the drain
+/// deliberately won't give them, in the receipt's own words where
+/// they fit. The watcher doesn't run the gate, because a pass that
+/// drains first has already stamped what a standing barrier holds,
+/// so the exempt lines point at the receipt for what still holds
+/// the prompt or needs an operator rather than guessing whether it
+/// waits, needs a cancel, or will file invalid. An item's own
+/// `not_after` still ends it where it carries one, and that expiry
+/// earns no notice of its own, so the caveat has to live here. The
+/// ordinary sentences are unchanged. The named limit: work a gate
+/// holds without a stamp — a pass that couldn't drain, a contended
+/// delivery lock, an item that arrived mid-pass, or a barrier that
+/// settled under a build that wrote no stamp — still reads
+/// ordinary here (a receipt runs the gate, so only that last
+/// case reads ordinary there), and work
+/// typing may already have reached keeps the imperfect opening
+/// it had before delivery order existed.
+fn queued_sender_ending(
+    agent: &str,
+    ordering: bool,
+    delivery_order_held: bool,
+    journal_held: bool,
+) -> String {
+    let then = if journal_held {
+        "once that completes, "
+    } else {
+        ""
+    };
+    if ordering {
+        // The order wins where a hand edit also stamped the item,
+        // as the receipt judges it.
+        format!(
+            "The pending bound won't set it aside, though its own not_after may where it \
+             carries one; {then}a drain types it under its delivery order when that order \
+             allows, and its receipt names anything holding it or needing an operator."
+        )
+    } else if delivery_order_held {
+        format!(
+            "The pending bound won't set it aside, though its own not_after may where it \
+             carries one; {then}a drain delivers it when the queue ahead of it settles, \
+             and its receipt names anything holding it or needing an operator."
+        )
+    } else if journal_held {
+        "It is delivered once that completes, or set aside untyped at the registry's pending \
+         bound and told."
+            .to_owned()
+    } else {
+        format!(
+            "The watcher types it when {agent} is ready, or sets it aside untyped at the \
+             registry's pending bound and tells you."
+        )
+    }
+}
+
 /// Tell each registered sender, once per prompt, where its prompts stand when they did not end
 /// delivered and no filing notice covers them (#2874 agentctl-send-pending-no-recipient): still
 /// pending past the stale threshold, held untyped because the recipient's generation is unsure
 /// (an incomplete rename or revive), or set aside untyped at the registry's pending bound. Each
 /// line names the recipient, the message and what the sender should do: never resend a pending
-/// or held prompt (a later drain types it, or the bound sets it aside and says so), and resend
-/// an expired one, which was never typed. One notice per sender per pass lists every new line;
-/// a line counts as told once that notice is queued, and its record lasts while the prompt
-/// stays in that state. Expiries from before the watcher's first notice pass are left alone.
-/// Returns one row per prompt considered, for the pass report.
+/// or held prompt, whose ending [`queued_sender_ending`] judges line by line so a mixed notice
+/// doesn't promise the bound to a teaching beside ordinary work, and resend an expired one,
+/// which was never typed. One notice per sender per pass lists every new line; a line counts as
+/// told once that notice is queued, and its record lasts while the prompt stays in that state.
+/// Expiries from before the watcher's first notice pass are left alone. Returns one row per
+/// prompt considered, for the pass report.
 fn report_sender_states(
     probe: &mut dyn Probe,
     notifier: &mut dyn Notifier,
@@ -9855,6 +9921,8 @@ fn report_sender_states(
             sender,
             excerpt,
             queued_at,
+            ordering,
+            delivery_order_held,
             kind,
         } = item;
         if sender == agent || !registered.contains(sender.as_str()) {
@@ -9867,22 +9935,21 @@ fn report_sender_states(
             }
             SenderStateKind::Pending(reason) => format!(
                 "{id} to {agent} (\"{excerpt}\") is still pending after {waited} min and was not \
-                 typed{}. The watcher types it when {agent} is ready, or sets it aside untyped \
-                 at the registry's pending bound and tells you. Do not resend: `agentctl receipt \
-                 {agent} {id}` shows it.",
+                 typed{}. {} Do not resend: `agentctl receipt {agent} {id}` shows it.",
                 reason
                     .as_deref()
                     .map(|reason| format!(
                         " (last attempt: {})",
                         reason.chars().take(200).collect::<String>()
                     ))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                queued_sender_ending(agent, *ordering, *delivery_order_held, false)
             ),
             SenderStateKind::Held(reason) => format!(
-                "{id} to {agent} (\"{excerpt}\") is HELD and was not typed: {}. It is delivered \
-                 once that completes, or set aside untyped at the registry's pending bound and \
-                 told. Do not resend: `agentctl receipt {agent} {id}` shows it.",
-                reason.chars().take(300).collect::<String>()
+                "{id} to {agent} (\"{excerpt}\") is HELD and was not typed: {}. {} Do not \
+                 resend: `agentctl receipt {agent} {id}` shows it.",
+                reason.chars().take(300).collect::<String>(),
+                queued_sender_ending(agent, *ordering, *delivery_order_held, true)
             ),
             SenderStateKind::Expired(..) => format!(
                 "{id} to {agent} (\"{excerpt}\") was set aside untyped after {waited} min at \
@@ -11883,6 +11950,8 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                         .get("queued_at")
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0),
+                    ordering: document.contains_key(agent_queue::queue::DELIVERY_ORDER),
+                    delivery_order_held: agent_queue::queue::delivery_order_held(&document),
                     kind,
                 });
             };
@@ -11959,6 +12028,8 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                         .get("queued_at")
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0),
+                    ordering: document.contains_key(agent_queue::queue::DELIVERY_ORDER),
+                    delivery_order_held: agent_queue::queue::delivery_order_held(&document),
                     kind,
                 });
             };

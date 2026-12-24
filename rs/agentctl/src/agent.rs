@@ -3478,6 +3478,14 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         quarantined.retain(|id| !reclassified.contains(id));
         delivered.extend(reclassified.iter().cloned());
     }
+    // Recovery, expiry and reclassification above can each settle the
+    // last copy a tombstone named, and an older revive could leave
+    // one standing beside a settled copy outright. Removing the
+    // spent ones here, under the delivery lock, is what stops the
+    // other edition refusing this queue for a cancellation that's
+    // already done its work; a live copy, a barrier filing and an
+    // unknown id all keep theirs.
+    agent_queue::queue::sweep_spent_tombstones(&directories)?;
     let mut typed = 0_usize;
     let mut blocked = None;
     // The prompt the drain stopped at, when one did (#2804): watch names it.
@@ -3667,7 +3675,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             match delivery_order_gate(&directories, &filename_id, &document) {
                 OrderGate::Eligible => {}
                 OrderGate::Held(detail) => {
-                    held_order.get_or_insert((identifier.clone(), detail));
+                    held_order
+                        .get_or_insert((identifier.clone(), detail.render(ReceiptContext::Pane)));
                     continue 'message;
                 }
                 OrderGate::Malformed(why) => {
@@ -4065,7 +4074,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             match delivery_order_gate(&directories, &filename_id, &document) {
                 OrderGate::Eligible => {}
                 OrderGate::Held(detail) => {
-                    held_order.get_or_insert((identifier.clone(), detail));
+                    held_order
+                        .get_or_insert((identifier.clone(), detail.render(ReceiptContext::Pane)));
                     continue 'message;
                 }
                 OrderGate::Malformed(why) => {
@@ -5392,7 +5402,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     }
                     let document = load_message(path).ok()?;
                     match delivery_order_gate(&directories, &id, &document) {
-                        OrderGate::Held(detail) => Some((id, detail)),
+                        OrderGate::Held(detail) => Some((id, detail.render(ReceiptContext::Pane))),
                         _ => None,
                     }
                 })
@@ -7537,25 +7547,23 @@ pub const RECEIPT_UNKNOWN: i32 = 1;
 /// document and its exit status ([`RECEIPT_IN_TRANSIT`], [`RECEIPT_FAILED`],
 /// [`RECEIPT_SET_ASIDE`], [`RECEIPT_UNKNOWN`], or 0 for delivered).
 pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
-    receipt_bounded(root, message_id, true)
+    let (document, code, _) = receipt_for(root, message_id, ReceiptContext::Pane)?;
+    Ok((document, code))
 }
 
-/// [`receipt`] for a queue no pane drain expires: the headless
-/// wrapper honours an item's own `not_after`, but it doesn't enforce
-/// the registry's pending bound, so an ordinary pending item there
-/// has no deadline to promise beyond a valid `not_after`.
-pub(crate) fn receipt_without_pending_bound(
+/// [`receipt`] for the queue `context` names, with what a delivery
+/// order holding the prompt needs beside the document. The wrapper
+/// honours an item's own `not_after` but doesn't enforce the registry's
+/// pending bound, so ordinary headless work has no deadline to promise
+/// beyond a valid `not_after`; the other contexts share the pane
+/// reader and differ only in the escape their words may promise. The
+/// classification stays out of the JSON: the managed receipt spends it
+/// on its journal sentence and drops it.
+pub(crate) fn receipt_for(
     root: &Path,
     message_id: &str,
-) -> AgentResult<(Value, i32)> {
-    receipt_bounded(root, message_id, false)
-}
-
-fn receipt_bounded(
-    root: &Path,
-    message_id: &str,
-    pending_bound: bool,
-) -> AgentResult<(Value, i32)> {
+    context: ReceiptContext,
+) -> AgentResult<(Value, i32, Option<GateKind>)> {
     agent_queue::queue::validate_message_id(message_id)?;
     let filename = format!("{message_id}.json");
     let directories = QueueDirectories::new(root);
@@ -7601,6 +7609,7 @@ fn receipt_bounded(
                 "resend": "unknown: this queue holds no prompt with this id",
             }),
             RECEIPT_UNKNOWN,
+            None,
         ));
     };
     let document = load_message(&path)?;
@@ -7627,7 +7636,7 @@ fn receipt_bounded(
         .and_then(Value::as_u64)
         .map(|millis| millis as f64 / 1000.0);
     let deadline = writer_bound.or_else(|| {
-        if !pending_bound {
+        if context == ReceiptContext::Headless {
             return None;
         }
         let queued_at = document.get("queued_at").and_then(Value::as_f64)?;
@@ -7638,13 +7647,16 @@ fn receipt_bounded(
             .unwrap_or(crate::profiles::DEFAULT_PENDING_EXPIRY);
         Some(queued_at + bound.as_secs_f64())
     });
+    let mut gate_kind = None;
     let code = match state {
         QueueMessageState::Pending => {
             // A gated prompt is held, not pending: the next drain won't
             // type it until its barrier or dependency settles, and the
-            // receipt names which. The managed receipt still lets a
-            // journal hold win over this one.
-            let gate = delivery_order_hold(root, message_id, &document);
+            // receipt names which, in words this queue can keep. The
+            // managed receipt puts a journal in front of this one.
+            let gate = delivery_order_hold_for(root, message_id, &document, context);
+            gate_kind = gate.as_ref().map(|(_, kind)| *kind);
+            let gate = gate.map(|(detail, _)| detail);
             receipt["state"] = json!(if gate.is_some() { "held" } else { "pending" });
             receipt["reason"] = json!(gate.clone().or_else(|| text_field("delivery_error")));
             receipt["blocked_reason"] = json!(text_field("blocked_reason"));
@@ -7678,16 +7690,19 @@ fn receipt_bounded(
         QueueMessageState::Inflight => {
             receipt["state"] = json!("inflight");
             receipt["queued_at"] = document.get("queued_at").cloned().unwrap_or(Value::Null);
-            // An ordering item's exemption doesn't end when a drain
-            // claims it, so an in-flight barrier carries no bound
-            // the pending one wouldn't have promised it either.
-            receipt["deadline"] = json!(
-                if document.contains_key(agent_queue::queue::DELIVERY_ORDER) {
+            // An exemption doesn't end when a drain claims the prompt,
+            // so an in-flight barrier and stamped ordinary work carry
+            // no bound the pending copy wouldn't have promised either.
+            // The claim keeps the stamp and expiry honours it; this
+            // reader was the only one that forgot.
+            receipt["deadline"] =
+                json!(if document.contains_key(agent_queue::queue::DELIVERY_ORDER)
+                    || agent_queue::queue::delivery_order_held(&document)
+                {
                     writer_bound
                 } else {
                     deadline
-                }
-            );
+                });
             receipt["resend"] = json!("no: a drain is typing it now");
             RECEIPT_IN_TRANSIT
         }
@@ -7745,24 +7760,52 @@ fn receipt_bounded(
             let holding = agent_queue::queue::holding_failed_barriers(&directories)
                 .iter()
                 .any(|barrier| barrier.id == message_id);
+            // Beside a journal a same-id resend still loads first and
+            // refuses, so the recheck waits for the rerun even where
+            // the cancel below doesn't. Settled headless phases and
+            // archived copies get their own words from the managed
+            // receipt, which is why only the journal differs here.
+            let journal = context == ReceiptContext::Journal;
             let advice = match verdict {
                 Some(agent_queue::queue::ReachedTarget::Proven) => {
                     "no: it reached the target pane, so sending it again would duplicate it"
                 }
+                Some(agent_queue::queue::ReachedTarget::ProvenNot) if journal => {
+                    "yes, once the journal completes: it never reached the target \
+                     pane; send it again under this same id"
+                }
                 Some(agent_queue::queue::ReachedTarget::ProvenNot) => {
                     "yes: it never reached the target pane; send it again under this same id"
+                }
+                Some(agent_queue::queue::ReachedTarget::Unproven) if journal => {
+                    "not yet: whether it reached the target pane is unproven; once the \
+                     journal completes, send it again under this same id, which \
+                     rechecks arrival before requeueing, never under a new id"
                 }
                 Some(agent_queue::queue::ReachedTarget::Unproven) => {
                     "not yet: whether it reached the target pane is unproven; send it again \
                      under this same id, which rechecks arrival before requeueing, never under \
                      a new id"
                 }
+                None if journal => {
+                    "not yet: this filing records no reach verdict; once the journal \
+                     completes, send it again under this same id, which rechecks \
+                     arrival before requeueing, never under a new id"
+                }
                 None => {
                     "not yet: this filing records no reach verdict; send it again under this \
                      same id, which rechecks arrival before requeueing, never under a new id"
                 }
             };
-            receipt["resend"] = json!(if holding {
+            receipt["resend"] = json!(if holding && journal {
+                format!(
+                    "{advice}; this barrier keeps holding its queue until an operator \
+                     answers it; the Rust cancel verb always releases it and works \
+                     beside the journal, though an operation that's actually running \
+                     may defer it, and a same-id resend rechecks arrival only once \
+                     the journal completes"
+                )
+            } else if holding {
                 format!(
                     "{advice}; this barrier keeps holding its queue until an operator \
                      answers it; the Rust cancel verb always releases it, and a \
@@ -7787,7 +7830,7 @@ fn receipt_bounded(
             RECEIPT_SET_ASIDE
         }
     };
-    Ok((receipt, code))
+    Ok((receipt, code, gate_kind))
 }
 
 /// The identifiers of the prompts in the queue's inbox: those the next drain types, in queue
@@ -10896,8 +10939,89 @@ pub(crate) fn owner_prompt(identifier: &str, document: &Map<String, Value>) -> b
 /// own order is malformed and its turn has come.
 enum OrderGate {
     Eligible,
-    Held(String),
+    Held(GateHold),
     Malformed(String),
+}
+
+/// Which queue a receipt reads, since the escape a gate reason may
+/// promise depends on it. A pane queue has the cancel and the
+/// same-id recheck; beside a rename or revive journal the cancel
+/// still works while a resend loads first and refuses; a wrapper
+/// queue has no recheck at all; and nothing settles an archived
+/// queue, so it gets no live escape.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ReceiptContext {
+    Pane,
+    Journal,
+    Headless,
+    Archived,
+}
+
+/// What a held prompt needs before it can go: time, an operator, or
+/// a filing, since its own order is the malformed one. The managed
+/// receipt picks its journal sentence from this rather than
+/// re-reading a queue that may have moved.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum GateKind {
+    Waits,
+    NeedsOperator,
+    Malformed,
+}
+
+/// The escape, if any, a gate reason carries beside its core.
+#[derive(Clone, Copy, PartialEq)]
+enum HoldEscape {
+    None,
+    FailedBarrier,
+    /// A malformed head this prompt stands behind. The reason names
+    /// it and needs no suffix, but the work behind it still needs an
+    /// operator: the head files invalid and keeps holding.
+    MalformedHead,
+}
+
+/// One gate hold: the reason's core, which every context shares,
+/// and the escape each context words for itself.
+struct GateHold {
+    core: String,
+    escape: HoldEscape,
+}
+
+impl GateHold {
+    fn kind(&self) -> GateKind {
+        match self.escape {
+            HoldEscape::None => GateKind::Waits,
+            HoldEscape::FailedBarrier | HoldEscape::MalformedHead => GateKind::NeedsOperator,
+        }
+    }
+
+    fn render(&self, context: ReceiptContext) -> String {
+        match self.escape {
+            HoldEscape::None | HoldEscape::MalformedHead => self.core.clone(),
+            HoldEscape::FailedBarrier => format!(
+                "{}{}",
+                self.core,
+                match context {
+                    ReceiptContext::Pane =>
+                        ", which is filed failed and keeps holding the queue until an \
+                         operator answers it; the Rust cancel verb always releases \
+                         it, and a same-id resend rechecks arrival",
+                    ReceiptContext::Journal =>
+                        ", which is filed failed and keeps holding the queue until an \
+                         operator answers it; the Rust cancel verb always releases \
+                         it and works beside the journal, though an operation \
+                         that's actually running may defer it, and a same-id resend \
+                         rechecks arrival only once the journal completes",
+                    ReceiptContext::Headless =>
+                        ", which is filed failed and keeps holding the queue until an \
+                         operator answers it; the Rust cancel verb always releases \
+                         it, and there's no headless same-id recheck",
+                    ReceiptContext::Archived =>
+                        ", which is filed failed and held the queue when the \
+                         recipient was archived",
+                }
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -11029,22 +11153,33 @@ fn order_hold(identifier: &str, what: &str) -> String {
     format!("held by delivery order: {identifier} waits for {what}")
 }
 
-fn barrier_what(item: &StandingItem) -> String {
-    let what = match agent_queue::queue::delivery_order_for(&item.document, &item.id) {
-        Some(Ok(agent_queue::queue::DeliveryOrder::Barrier { sequence })) => {
-            format!("barrier prompt {} (sequence {sequence})", item.id)
-        }
-        _ => format!("prompt {}, whose delivery_order is malformed", item.id),
+fn barrier_what(item: &StandingItem) -> (String, HoldEscape) {
+    let (what, malformed) = match agent_queue::queue::delivery_order_for(&item.document, &item.id) {
+        Some(Ok(agent_queue::queue::DeliveryOrder::Barrier { sequence })) => (
+            format!("barrier prompt {} (sequence {sequence})", item.id),
+            false,
+        ),
+        _ => (
+            format!("prompt {}, whose delivery_order is malformed", item.id),
+            true,
+        ),
     };
-    if item.phase == StandingPhase::Failed {
-        format!(
-            "{what}, which is filed failed and keeps holding the queue until an operator \
-             answers it; the Rust cancel verb always releases it, and a same-id \
-             resend rechecks arrival"
-        )
+    let escape = if item.phase == StandingPhase::Failed {
+        HoldEscape::FailedBarrier
+    } else if malformed {
+        HoldEscape::MalformedHead
     } else {
-        what
-    }
+        HoldEscape::None
+    };
+    (what, escape)
+}
+
+fn barrier_hold(identifier: &str, head: &StandingItem) -> OrderGate {
+    let (what, escape) = barrier_what(head);
+    OrderGate::Held(GateHold {
+        core: order_hold(identifier, &what),
+        escape,
+    })
 }
 
 /// Whether the pending prompt `identifier`, whose document is `document`,
@@ -11096,7 +11231,7 @@ fn delivery_order_gate(
             }),
     );
     if let Some(head) = barriers_in_order(&standing, &[StandingPhase::Inflight]).first() {
-        return OrderGate::Held(order_hold(identifier, &barrier_what(head)));
+        return barrier_hold(identifier, head);
     }
     if let Some(head) =
         barriers_in_order(&standing, &[StandingPhase::Pending, StandingPhase::Failed])
@@ -11106,7 +11241,7 @@ fn delivery_order_gate(
         // The phase counts beside the id: a hand-made duplicate could put
         // the same id pending and failed, and only the pending head may type.
         if head.id != identifier || head.phase != StandingPhase::Pending {
-            return OrderGate::Held(order_hold(identifier, &barrier_what(head)));
+            return barrier_hold(identifier, head);
         }
         return match agent_queue::queue::delivery_order_for(document, identifier) {
             Some(Err(why)) => OrderGate::Malformed(why),
@@ -11120,27 +11255,63 @@ fn delivery_order_gate(
             .iter()
             .any(|item| item.id == id && item.phase != StandingPhase::Failed)
         {
-            return OrderGate::Held(order_hold(identifier, &format!("prompt {id}")));
+            return OrderGate::Held(GateHold {
+                core: order_hold(identifier, &format!("prompt {id}")),
+                escape: HoldEscape::None,
+            });
         }
     }
     OrderGate::Eligible
 }
 
-/// The gate detail for a pending prompt, when one holds it. A malformed
-/// head answers with its own invalidity, since the next drain files it
-/// rather than typing it and a receipt must not promise otherwise.
+/// The gate detail for a pending prompt in a pane queue, when one holds
+/// it. A malformed head answers with its own invalidity, since the next
+/// drain files it rather than typing it and a receipt must not promise
+/// otherwise. The wrapper's claim check only asks whether a hold
+/// stands, so it takes this form too and never surfaces the words.
 pub(crate) fn delivery_order_hold(
     root: &Path,
     identifier: &str,
     document: &Map<String, Value>,
 ) -> Option<String> {
+    delivery_order_hold_for(root, identifier, document, ReceiptContext::Pane)
+        .map(|(detail, _)| detail)
+}
+
+/// [`delivery_order_hold`] in `context`'s words, with what the prompt
+/// needs beside it. Only the escape changes by context: who files a
+/// malformed head, and whether a cancel or a same-id recheck can run
+/// at all.
+fn delivery_order_hold_for(
+    root: &Path,
+    identifier: &str,
+    document: &Map<String, Value>,
+    context: ReceiptContext,
+) -> Option<(String, GateKind)> {
     match delivery_order_gate(&QueueDirectories::new(root), identifier, document) {
         OrderGate::Eligible => None,
-        OrderGate::Held(detail) => Some(detail),
-        OrderGate::Malformed(why) => Some(format!(
-            "held by delivery order: {identifier} carries a malformed delivery_order \
-             ({why}), so the next drain files it invalid, and it keeps holding the queue \
-             until an operator cancels it with the Rust edition's cancel verb"
+        OrderGate::Held(hold) => Some((hold.render(context), hold.kind())),
+        OrderGate::Malformed(why) => Some((
+            match context {
+                ReceiptContext::Pane | ReceiptContext::Journal => format!(
+                    "held by delivery order: {identifier} carries a malformed \
+                     delivery_order ({why}), so the next drain files it invalid, and \
+                     it keeps holding the queue until an operator cancels it with \
+                     the Rust edition's cancel verb"
+                ),
+                ReceiptContext::Headless => format!(
+                    "held by delivery order: {identifier} carries a malformed \
+                     delivery_order ({why}), so the wrapper's next scan files it \
+                     invalid, and it keeps holding the queue until an operator \
+                     cancels it with the Rust edition's cancel verb"
+                ),
+                ReceiptContext::Archived => format!(
+                    "held by delivery order: {identifier} carries a malformed \
+                     delivery_order ({why}), and no live drain will file it invalid \
+                     or type what it holds"
+                ),
+            },
+            GateKind::Malformed,
         )),
     }
 }
