@@ -1,0 +1,41 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-94530bbfe399e763f9b147487d42ab49c6c8a393fefcecb10346afc0442db929",
+  "op_id": "op-amend-check",
+  "op_fingerprint": "ecd98d8019d9cba9085e478d16ba9e492ddfef4743c7f4d141a0e7458913d0cc",
+  "assignment_id": "suite10-amend",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 259,
+  "causal_predecessors": [
+    "evt-e039f1c4d8e6b3ee15a7b55bf556b63145fdd9dee9687c4d6d7a306ba67ed146"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-amend-worker",
+    "agent_generation_digest": "sha256:amend-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T13:05:47.871055979Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "ext/minibeads/src/assignments/README.md",
+        "ext/minibeads/src/assignments/fold.rs",
+        "ext/minibeads/src/assignments/mod.rs",
+        "ext/minibeads/src/assignments/store.rs",
+        "ext/minibeads/src/assignments/tests.rs",
+        "ext/minibeads/src/main.rs",
+        "ext/minibeads/tests/assignment_cli.rs"
+      ],
+      "violations": [],
+      "byte_total": 1232998,
+      "passed": true,
+      "source_violations": [],
+      "build_violations": [],
+      "judged_set": "105875a9304eebb7eca07d5182febf6f4586aaea62da22923088632a09e1977e"
+    }
+  },
+  "hash": "8055779605d3a6d211eb050a752d6ebea34c79c68106a348086d02c2df811e49"
+}

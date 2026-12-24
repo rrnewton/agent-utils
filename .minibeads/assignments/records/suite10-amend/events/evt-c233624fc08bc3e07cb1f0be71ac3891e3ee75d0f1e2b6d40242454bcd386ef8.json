@@ -1,0 +1,49 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-c233624fc08bc3e07cb1f0be71ac3891e3ee75d0f1e2b6d40242454bcd386ef8",
+  "op_id": "op-amend-create",
+  "op_fingerprint": "c385c56d8d149a2543528fb4677f15de5820890d9141989dd2f12f36276134c8",
+  "assignment_id": "suite10-amend",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 256,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T12:51:06.754009267Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Coordinator verb to amend writable set",
+        "parent": "suite10-round4",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "amend-verb"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "ext/minibeads/src",
+            "ext/minibeads/tests"
+          ]
+        },
+        "allocations": [
+          "amend-scratch"
+        ],
+        "dependencies": []
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "a617d56f68dc2697a57ddf4e4ef4d354af8c7b17d14b6e1662a9e1d1973a9a82"
+}
