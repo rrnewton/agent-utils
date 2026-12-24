@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.22.0 — 2026-12-23
+
+Settings can hide a channel as well as remove it, and the two couldn't be more different underneath. Removing takes a channel off the server's list, so neither search nor the command line can find it. Hiding is a synced setting about the picker alone: the channel leaves the bar picker's list on every device, and everything else keeps seeing it. While any channels are hidden, the picker ends with a Hidden entry that opens them as a submenu, where you pick one to read it; the channel you're reading is never lost at either level. The fold of channels taken off the list is called Removed channels now, since "hidden" belongs to the picker. (#3418 hide-channel)
+
 ## 0.21.2 — 2026-12-23
 
 Changing channel in Documents no longer waits out a batch of document events: the new channel paints, and the updates that arrived while it loaded follow in one re-read. A Fetch run that counted or finished in another view also leaves the filter chips the room its button really needs when you come back. (#3417 docs-channel-filter)

@@ -3934,7 +3934,7 @@ replies too. That is a possible future path, not something any bridge here does 
   choice that cannot be saved), with a line saying how many are in each mode and how many channels'
   services cannot clear unread at all. **Save** puts the chosen mode on each of those channels, one
   write per channel through the same per-channel setting, and says how many it reached and which
-  refused. Mark read now is a push for one channel, so it is not offered there; Rename and Remove
+  refused. Mark read now is a push for one channel, so it is not offered there; Rename, Hide and Remove
   name one channel and step aside too, while Add a channel and Browse channels stay. With several
   chat services (`#355 provider-grouped-channels`) it is the chosen service's channels only, named
   **All Slack channels** for example, offered on the same terms within that service, so a Save never
@@ -4638,7 +4638,7 @@ it was: a purge never turns the cache on, and never turns it off. Its `purged` l
 |---|---|
 | The owner turns the cache off; the configuration says `enabled = false`; the sidecar says off at startup; the table has been absent for seven days | Every cache file this server made |
 | Erase in Settings (`DELETE /api/v1/message-cache`); the storage purge | The open file, replaced by a fresh one while the cache is on. The purge also erases every other cache file this server made |
-| A channel taken off the list: removed or hidden in Settings, or deleted from the configuration | That channel's messages, and the store's summaries of it |
+| A channel taken off the list: removed in Settings (`#3418 hide-channel`: hiding one from the picker erases nothing), or deleted from the configuration | That channel's messages, and the store's summaries of it |
 | At every start, and whenever the list changes: anything not on the list (a channel no longer listed, a hidden one, one under a provider key that no longer exists) | Those channels' messages, and the store's summaries of every channel no longer listed under any provider |
 | A provider refuses a read of a channel or a thread (a 403 or 404; from Slack, only `channel_not_found`, `not_in_channel` or `thread_not_found`, never a 403 or 404 that carries no Slack code, which something in front of Slack answered; from a Discord-protocol provider, only one whose body is its own JSON error, never an HTML page or a line of text, which something in front of it answered), and the server's own read, ten minutes later, is refused the same way | That channel and the store's summaries of it; or that thread's messages and the store's summaries of them |
 | A provider refuses the credential for 24 hours, or Slack answers `account_inactive` or `token_revoked`; a provider's account is no longer the one the file's messages were read as | Everything held from that provider |
@@ -8610,24 +8610,41 @@ then undo itself. A hide is a row in the store, and it lasts. The file still say
 exist; the store records which of them you took off your list. Without a store the hide is refused
 with `storage_not_configured`, rather than held in memory until the next restart.
 
-**Hidden means gone everywhere, not just unlisted.** A hidden channel leaves `GET /api/v1/channels`,
+**Removed means gone everywhere, not just unlisted.** A channel taken off the list leaves `GET /api/v1/channels`,
 client-config's `channels`, the inbox, the live poller, diagnostics, and everything the voice agent
 is told. Every channel-scoped route answers `unknown_channel` for it, exactly as for a channel the
 file never named, so nothing reads it, posts there, or streams it. All of that follows from one
 place: `AppState::channel` and `AppState::all_channels` subtract the hidden set, and every consumer
 already goes through them.
 
-**Getting it back.** Settings lists them under **Hidden channels**, a fold at the foot of the
+**Hide is the quieter verb beside it** (`#3418 hide-channel`). The owner: "if I remove it, I
+assume it will be completely removed from the server and for example agents using the vibe talk
+CLI will no longer be able to find messages from that previous work channel that is now
+deprecated. Whereas if I simply hide it, it will stop polluting my channel picker in the app but
+will still be available to search." So hiding writes no channel state at all. It's a synced
+setting about the picker (`vibe-talk.voice.picker-hidden-channels`, `#457 settings-server-side`),
+carried to open pages on the settings stream, which leaves the server's list, its cache, search,
+the voice agent and the CLI exactly as they were. While any channels are hidden, the bar's picker
+ends with **Hidden (n) ›**; choosing that chooses no channel, and the picker redraws as a submenu
+— **‹ Channels** and the hidden ones, each level grouped by service on its own — and opens again.
+The channel being read is never lost at either level, a search hit or a link into a hidden channel
+moves the picker to its level, Alt+arrows skip what's hidden, and Settings' own picker still lists
+every channel, because that's where **Show in picker** puts one back. Removing a channel clears
+its hide choice, so putting it back later doesn't keep it out of the picker.
+
+**Getting a removed channel back.** Settings lists them under **Removed channels**, a fold at the foot of the
 Channels section headed with how many there are (`#401 hidden-channels-fold`), each with
-**Show again** (`DELETE /api/v1/channels/{id}/hidden`). Adding it again also works, by its id or
-from Browse channels, where a hidden channel is offered like any channel not on the list. Either
+**Put back** (`DELETE /api/v1/channels/{id}/hidden`). Adding it again also works, by its id or
+from Browse channels, where a removed channel is offered like any channel not on the list. Either
 way the file's label and write policy apply, not the ones typed when adding it. Adding from Browse
 still asks the bridge to resolve the link, as every add does, but nothing is ever unregistered
-upstream for a configured channel, and hiding one touches nothing upstream at all. client-config
+upstream for a configured channel, and removing one touches nothing upstream at all. client-config
 sends the hidden list only to a write-scope caller, because only that scope can show one again.
 
-**With every channel hidden** the list is simply empty. The page says so and points at Settings,
-where *Add a channel* and the hidden list are. The server answers every listing with an empty one.
+**With every channel removed** the list is simply empty, and the server answers every listing with an
+empty one. The page says so and points at Settings, where *Add a channel* and the removed list are.
+Every channel hidden from the picker is different: the server's list hasn't changed at all, the
+submenu is then the only list the picker carries, and the channel being read stays being read.
 
 **Only the owner edits the list.** Both routes take the write token, and there is no MCP tool for
 either, for the `#39 channel-alias` reason: the list is the owner's. `tests/hidden_channels.rs`
@@ -9574,7 +9591,7 @@ the groups sit as rows inside a handful of sections, and each section is the car
 |---|---|
 | **Voice agent** | Sending (ask before the agent sends — first, where it is looked for), Instructions, Resuming, Arriving messages during a call, Reading full messages in channel view, Canned prompts, Microphone, and the provider's console link |
 | **Messages** | Your own messages, Mark-read automatically, Combining messages, Rich headers, Recently dismissed |
-| **Channels** | the per-channel box: rename, remove, add, browse, clear unread upstream — for one channel, or for all of them (`#349 channel-settings-all`) — and Who is who for the channel chosen (`#402 who-is-who-channel-box`); with several chat services, a Service picker first (`#355 provider-grouped-channels`); under the box, the hidden channels, folded (`#401 hidden-channels-fold`) |
+| **Channels** | the per-channel box: rename, hide from the picker, remove, add, browse, clear unread upstream — for one channel, or for all of them (`#349 channel-settings-all`) — and Who is who for the channel chosen (`#402 who-is-who-channel-box`); with several chat services, a Service picker first (`#355 provider-grouped-channels`); under the box, the removed channels, folded (`#401 hidden-channels-fold`) |
 | **Screen and keys** | Text size, Reading width, Control bar, Opening links, Message loading, Typing, Keyboard |
 | **Storage and connection** | Stored conversations, Saved messages on this server (the message cache's switch, its Erase and what it holds; shown only to the write token, and only when client-config carries `message_cache` — `#208 persistent-cache`), Token, Connection status |
 
@@ -9677,7 +9694,7 @@ into every channel it speaks in, and choices made while it was under Messages ar
 the list of hidden channels "should stay at the bottom of that pane and be collapsed by default", as
 it sat in the middle of the box and redrew around him as he switched channels. It is now the last
 group of the Channels section, after the box: a fold like every other on Settings (folded on each
-load, kept as left while the page is open, opened by Expand all), headed **Hidden channels (3)** with
+load, kept as left while the page is open, opened by Expand all), headed **Removed channels (3)** since `#3418 hide-channel` took "hidden" for the picker, with
 how many it holds, and gone while there are none. Nothing in it depends on the box's channel, so a
 picker change neither redraws nor opens it. `make channel-box-browser` checks both in real Chromium at
 1280x800 and 393x852: the fold is the last thing drawn in the section, opening it moves nothing above
@@ -9692,7 +9709,7 @@ whether a channel is added by link (and browsed) or by id, and whether unread ca
 The channel picker lists only that service's channels; **Add a channel** sends that service's key
 with the link or the id, and the form asks for whichever the service takes, with "Let this app post
 here" for an id; **Browse channels** is offered only where the service registers and lists channels,
-and asks the server for that service's channels alone; the hidden channels are that service's. A
+and asks the server for that service's channels alone; the removed channels are that service's. A
 service with no channel on the list says how to add one. A channel whose provider the server no
 longer describes (an added channel whose bridge is gone) is reached under a last **Not connected**
 entry, shown only while there is one, where it can be renamed and nothing can be added. Another

@@ -6879,6 +6879,11 @@ const TUNING_BANDS = {
     "how many documents' starred/hidden state is kept in the one synced value (`#1265). Under " +
     "a hundred a busy list forgets stars the reader made; past a few thousand the value nears " +
     "the synced settings' size limit and stops syncing"],
+  PICKER_HIDDEN_KEPT: [100, 2000,
+    "how many channels hidden from the picker are kept in the one synced value (`#3418 " +
+    "hide-channel), the most recently hidden. Under a hundred a long channel list forgets hides " +
+    "the owner made and they return to the picker unasked; past a couple of thousand ids the " +
+    "value nears the synced settings' 64 KiB limit (MAX_VALUE_BYTES) and stops syncing"],
   MIN_MSG_SCALE: [50, 100,
     "the smallest message text the reader may choose. Much under eighty per cent and the words " +
     "stop being readable at arm's length on a phone, which is the device this view is for"],

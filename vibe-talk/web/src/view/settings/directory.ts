@@ -82,6 +82,10 @@ export interface ChannelDirectoryDependencies {
   now(): number;
   setTimeout(run: () => void, ms: number): ReturnType<typeof setTimeout>;
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
+  /** `#3418 hide-channel`. Which channels are hidden from the bar's picker, and the choice. */
+  pickerHidden: { set(id: string, on: boolean): void };
+  /** Redraw the bar's picker, where a hide choice changed after a list was adopted. */
+  fillReadingSelect(): void;
 }
 
 /** The browser's named commands. */
@@ -497,6 +501,15 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     const fresh = channelDirectory.entries.find((one) => one.source === entry.source);
     const said = deps.lookup("channel-directory-add-state");
     if (fresh && fresh.channel_id && deps.known(String(fresh.channel_id))) {
+      // `#3418`: Put back, the add form and a browsed add the server answered all clear a
+      // stale hide, and this end has to as well, because Help promises Browse does the same
+      // thing Put back does. The stale id is reachable in one sync window — one device hides,
+      // another removes before the hide lands, so its clear is a no-op and the hide arrives
+      // after the removal — and without this the line below calls the channel in the picker
+      // while it stands under Hidden. The list was adopted before the fresh row named the
+      // channel, so the picker draws again.
+      deps.pickerHidden.set(String(fresh.channel_id), false);
+      deps.fillReadingSelect();
       channelDirectory.refused.delete(entry.source);
       const lost = addOutcomeUnknown(failure);
       if (lost) channelDirectory.addedHere.add(entry.source);
@@ -567,6 +580,10 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       return;
     }
     channelDirectory.adding.delete(entry.source);
+    // `#3418`: a browsed add does what Put back does, as Help says, so it clears a hide that
+    // landed after another device removed the channel. Before the list is adopted, and
+    // whoever is looking by now, because the channel is back on the server's list either way.
+    if (payload.channel && payload.channel.id) deps.pickerHidden.set(String(payload.channel.id), false);
     // The server's list is the truth whoever is looking; the rest is this list's, if it still is.
     deps.adoptChannelList(payload);
     if (resets !== channelDirectory.resets) return render();

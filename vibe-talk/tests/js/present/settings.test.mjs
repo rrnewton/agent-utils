@@ -299,7 +299,7 @@ test("`#355 provider-grouped-channels`, `#374 registered-writable-follows-policy
   assert.equal(addChannelForm(false, false, "Discord").placeholder, "17 to 20 digits");
   assert.equal(emptyServiceWords(false, false, "Slack"), "No Slack channels on your list yet. Add one.");
   assert.equal(emptyServiceWords(true, false, "Slack"), "No Slack channels on your list yet. Add one, or browse.");
-  assert.equal(emptyServiceWords(true, true, "Slack"), "No Slack channels on your list yet. Add one, browse, or show a hidden one again below.");
+  assert.equal(emptyServiceWords(true, true, "Slack"), "No Slack channels on your list yet. Add one, browse, or put a removed one back below.");
   assert.equal(allChannelsFacts(3, "Slack"), "All 3 Slack channels on your list.");
   assert.equal(allChannelsFacts(3, null), "All 3 channels on your list.");
   assert.match(writeSourceWords({ write_source: "provider_policy", writable: true }, "Slack"), /^Posting follows Slack's policy/);

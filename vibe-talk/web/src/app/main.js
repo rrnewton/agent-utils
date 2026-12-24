@@ -19,7 +19,7 @@ import {createGathering,
   searchSubject,} from "../core/search/index.ts";
 import {speechHoldFrom} from "../core/speech/index.ts";
 import {CHANNEL_READ_TIMEOUT_MS, createConnectivity, createServerFacts, isSlowFailure, readableFailure} from "../core/api/index.ts";
-import {channelPostsOnce, allReachesThread, createChannelDirectory, createChannelStore, createCopyOrder, createIdentities, createProviderFacts, createThreadPresence, createUnpackReads, exactReplyCount, heldNow, newerPage, refreshFailed, threadOf, timeOf, upsertThreadSummary} from "../core/channels/index.ts";
+import {channelPostsOnce, allReachesThread, createChannelDirectory, createChannelStore, createPickerHidden, PICKER_HIDDEN_KEY, createCopyOrder, createIdentities, createProviderFacts, createThreadPresence, createUnpackReads, exactReplyCount, heldNow, newerPage, refreshFailed, threadOf, timeOf, upsertThreadSummary} from "../core/channels/index.ts";
 import {createReadLedger} from "../core/annotations/index.ts";
 import {REOPENED_VIEWS, UI_STATE_CHARS, UI_STATE_KEY, UI_STATE_VERSION, createBackStack, createDeepLinks, createLayoutChoice, createLinkJumps, createNavigation, createUiState, createViewPlaces, createVisits, deepLinkQuery, visitKey} from "../core/navigation/index.ts";
 import {DISCORD_POLL_MS,
@@ -1961,6 +1961,12 @@ const providerFacts = createProviderFacts();
  * (`createChannelDirectory`, `#624 voice-page-modularity`), with why each is kept.
  */
 const channelDirectory = createChannelDirectory();
+/**
+ * Which channels the owner hid from the bar's picker (`#3418 hide-channel`): a synced setting
+ * about the picker alone, never the server's channel list, so search and the command line keep
+ * seeing them. Web/src/core/channels/pickerhidden.ts says why it lives there.
+ */
+const pickerHidden = createPickerHidden(() => deviceStorage());
 
 
 /** Naming and grouping channels: web/src/view/shell's now (`createChannelDirectoryView`, `#624`). */
@@ -1975,8 +1981,10 @@ const directoryView = createChannelDirectoryView({
   learnProviderAccounts: (providers) => whoIsWho.learnProviderAccounts(providers),
   boxes: () => channelSettings,
   pickerFilled: () => documentsView.syncChannelPicker(screens.view()),
+  pickerHidden,
+  afterThisTask: (act) => { setTimeout(act, 0); },
 });
-const { NO_CHANNEL_TO_READ, UNDESCRIBED_SERVICE, channelName, chatServiceName, learnProviders, providerOfChannel, serviceLabel, channelGroups, channelsGrouped, channelsInPickerOrder, applyChannelProvider, pickerName, knownChannel, storedActiveChannel, rememberActiveChannel, fillChannelSelect, adoptChannelList } = directoryView;
+const { NO_CHANNEL_TO_READ, UNDESCRIBED_SERVICE, channelName, chatServiceName, learnProviders, providerOfChannel, serviceLabel, channelGroups, channelsGrouped, channelsInPickerOrder, applyChannelProvider, pickerName, knownChannel, storedActiveChannel, rememberActiveChannel, fillChannelSelect, choosePickerLevel, resetPickerLevel, notePickerKey, notePickerPointer, adoptChannelList } = directoryView;
 /**
  * Whether the selected channel holds any thread at all, from its last history page (or yes while a thread is
  * open): one owner in web/src/core/channels/threadpresence.ts (`#624 voice-page-modularity`).
@@ -9730,6 +9738,7 @@ const channelSettings = mountChannelSettings({
   fillReadingSelect: () => fillChannelSelect("discord-channel"),
   restateChannelSeam: () => restateChannelSeam(),
   setStatus: (text) => setStatus(text),
+  pickerHidden,
 });
 
 
@@ -9757,6 +9766,8 @@ const channelDirectoryBox = mountChannelDirectory({
   now: () => Date.now(),
   setTimeout: (run, ms) => setTimeout(run, ms),
   clearTimeout: (timer) => clearTimeout(timer),
+  pickerHidden,
+  fillReadingSelect: () => fillChannelSelect("discord-channel"),
 });
 
 // --- browsing channels ---------------------------------------------------------------------
@@ -10122,6 +10133,7 @@ const settingsSyncGlue = createSettingsSyncGlue({
       get THREAD_ORDER_KEY() { return THREAD_ORDER_KEY; },
       get THREAD_CARD_FOLD_KEY() { return THREAD_CARD_FOLD_KEY; },
       get RESUME_KEY() { return RESUME_KEY; },
+      get PICKER_HIDDEN_KEY() { return PICKER_HIDDEN_KEY; },
     },
     get microphone() { return microphoneSettings; },
     get prompts() { return cannedPrompts; },
@@ -10228,6 +10240,13 @@ const settingsSyncGlue = createSettingsSyncGlue({
     },
     threadCardFold: () => {
       setThreadCardFolded(threadCardFoldChoice.stored());
+    },
+    // `#3418 hide-channel`. Another device hid or showed a channel: the bar's picker and,
+    // where Settings stands open on one, its Hide button and facts say so here too. The
+    // channel being read doesn't move, whatever the other device hid.
+    pickerHidden: () => {
+      fillChannelSelect("discord-channel");
+      channelSettings.renderPickerHidden();
     },
   }),
 });
@@ -11501,10 +11520,16 @@ application.track(mountChannelBoxListeners({
   lookup: (id) => el(id),
   // One selector, two meanings (`#3417`): over Documents a choice scopes
   // the list and moves nothing else; anywhere else it's the channel
-  // being read, selection first as it always was.
+  // being read, selection first as it always was. The Hidden and Channels
+  // entries (`#3418`) come first of all in the listener, since a level
+  // chooses neither a channel nor a scope.
   selectChannel: () => screens.view() === "docs"
     ? documentsView.chooseChannelScope(el("discord-channel").value)
     : selectionOwner().selectChannel(el("discord-channel").value),
+  choosePickerLevel: () => choosePickerLevel(el("discord-channel").value),
+  resetPickerLevel: (force) => resetPickerLevel(force),
+  notePickerKey: (key) => notePickerKey(key),
+  notePickerPointer: () => notePickerPointer(),
   changeSelectedChannel: () => screens.view() === "docs"
     ? undefined
     : guardQuietly(changeSelectedChannel)(),
@@ -11554,6 +11579,7 @@ application.track(mountChannelBoxListeners({
   },
   directoryMore: guardQuietly(() => channelDirectoryBox.load(true)),
   directoryRetry: guardQuietly(() => channelDirectoryBox.retry()),
+  hideChannel: () => channelSettings.hideChannel(),
   removeChannel: guardQuietly(channelSettings.removeChannel),
   saveAlias: guardQuietly(channelSettings.saveAlias),
   addNoiseRule: guardQuietly(noiseSettings.add),
