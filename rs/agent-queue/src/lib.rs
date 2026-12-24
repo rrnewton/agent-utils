@@ -44,14 +44,28 @@
 //! time in nanoseconds (20 digits), `-`, and the process identifier. An item's `id` field, when
 //! present, equals its file name without `.json`.
 //!
-//! **One identifier, one phase.** An identifier exists in at most one phase directory. Enqueue
+//! **One identifier, one phase, and duplicates settle as one prompt.** Enqueue
 //! refuses an identifier present in any phase ([`queue::enqueue`]). A serialized enqueue holds the
 //! delivery lock across that check, which makes it exact against a drain moving items; an
 //! unserialized one can miss an item in the middle of a move, and is safe only for a fresh
-//! generated identifier, which the inbox's no-replace create protects. Items move between phases
-//! only by rename,
-//! never replacing a file ([`fsio::transition`]). Withdrawal deletes an inbox item, so its
-//! identifier may be queued again: the queue is not a permanent record of every identifier.
+//! generated identifier, which the inbox's no-replace create protects. An ordinary move is a
+//! no-replace rename ([`fsio::transition`]), but older writers could still leave copies of one
+//! identifier behind, so a plain rename isn't the whole story any more. A decisive settlement
+//! reads every copy, dated archives included ([`queue::queue_copies_for`],
+//! [`queue::failed_filings_for`]), and merges them into the record that can only get more
+//! careful ([`queue::merge_queue_copies`]): typing stamps join, attempt counts take their
+//! maximum, an operator's release stands, and the reach verdict keeps the answer that bars
+//! the most. Copies that disagree on the prompt itself refuse by name with nothing moved, as
+//! an unreadable duplicate does beside a readable one, while a lone torn filing stays forensic
+//! material and a lone delivery moves without a reread. Recovery and quarantine consolidate
+//! through [`queue::transition_into_failed`], a confirmed delivery removes the stale copies
+//! through [`queue::transition_into_processed`] and refuses an in-flight copy another drain
+//! may be typing, and a claim returning to a pending lane merges with the copy there. The
+//! delivery move stamps the work a settled barrier held before it deletes the tombstone or
+//! cancelled copy proving that hold, then consumes only a tombstone
+//! [`queue::tombstone_state`] calls spent. Withdrawal judges and deletes every pending copy,
+//! so its identifier may be queued again: the queue is not a permanent record of every
+//! identifier.
 //!
 //! **Lifecycle.** A drainer holds the delivery lock to claim and commit items, releasing it
 //! across its target-lock, readiness and typing waits (see the lock order below). For each
@@ -235,8 +249,14 @@
 //! exempt from the pending bound, and ordinary work takes a durable
 //! `delivery_order_held_at` stamp the first time a drainer records a
 //! barrier holding it, so releasing the barrier can't expire work whose
-//! receipt promised no deadline; expiry also recognises a barrier that
-//! settled under a build that wrote no stamp. An item's own `not_after`
+//! receipt promised no deadline. [`queue::barrier_has_held`] and
+//! [`queue::settled_barrier_held`] are the one question expiry and a receipt
+//! share for a barrier that settled under a build that wrote no stamp, so
+//! neither promises a bound the other refuses, pending or in flight; a
+//! barrier an older build withdrew leaves no artifact for either. A cancel
+//! reason keeps at most [`queue::CANCEL_REASON_MAX_BYTES`] bytes
+//! ([`queue::bounded_cancel_reason`]), above every reason a caller can
+//! validly build. An item's own `not_after`
 //! still ends it either way. Ordering items are
 //! also exempt from blocked-pass filing, pacing passes them, and they never
 //! join a batch, since a lane that is paused or blocked for a while still

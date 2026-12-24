@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.6.3] - 2026-12-24
+
+### Changed
+
+- The path constraint moves to `agent-queue` 0.2.0, whose delivery-order
+  fields and duplicate-settlement machinery belong to agentctl 0.51.0
+  through 0.51.4. Nothing here changes behaviour: this tool's only queue
+  cancel writes the short internal reason `retracted`, well inside the
+  crate's new 2,400-byte bound, and it doesn't call recovery, withdrawal
+  or a `QueueItem` literal. The patch exists because a manifest can change
+  what ships, so the version rule doesn't let the constraint ride alone.
+
 ## [0.6.2] - 2026-12-22
 
 ### Changed

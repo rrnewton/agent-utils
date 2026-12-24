@@ -5,7 +5,183 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+0.51.1 through 0.51.4 are breaking patches, which doesn't contradict that
+rule. 0.51.0 through 0.51.4 are one unlanded stack over 0.50.9, so nobody
+received an intermediate version, and the minor 0.51.0 earned already
+carries every break in the stack against the last landed version. Each
+review commit still takes its own patch and entry, because there's no
+batch exception, and each entry names its breaks as breaking against the
+commit below it. Once 0.51 lands, a breaking change needs a new minor
+again.
+
 ## [Unreleased]
+
+## [0.51.4] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. Abandoning a
+  candidate on a bare revive's own judgement beside a standing switch
+  or replace journal now refuses before anything mutates, in the dry
+  plan, restore's row and the real run alike, where a bare revive
+  could end that operation's attempt and close a pane it had opened
+  before the relaunch met the fence. An explicit `--abandon-candidate`
+  still works there, for any abandonable candidate, because it's the
+  only way past an unproven one and abandoning launches nothing: the
+  attempt is kept as evidence, the minting round after it fences the
+  journal again, and
+  the error names both halves. The opt-in recovery ladder's restart
+  and a promote needed no new fence, because 0.50.0's strict
+  pinned-record fence already refused both before either could end or
+  rewrite anything. Duplicate queue copies that disagree on the prompt
+  itself, or an unreadable duplicate beside a readable one, now refuse
+  by name with nothing moved, where recovery, a resend, proof, a
+  requeue, a delivery
+  settlement or a failed receipt could move, outrun or quietly skip one
+  copy; a requeue beside a copy in another phase refuses too, a failed
+  settlement reaches the drain instead of being swallowed, and withdrawal
+  takes every pending copy rather than one lane. A cancel reason keeps at
+  most 2,400 bytes and truncates with a marker, where an operator's note
+  travelled onto a filing uncapped. Receipt deadlines and advice change
+  where they invented an ending: ordinary work a barrier held before the
+  held stamp existed carries no pane bound pending or in flight, a journal
+  hold says the same, a failed receipt answers from every filing copy
+  merged, and an attempt-bound filing no longer invites a requeue. The
+  internal `agent-queue` crate goes to 0.2.0 for the breaking Rust API
+  below. The 0.51.1 through 0.51.3 entries now say only what those
+  commits carried, with this one's fixes named where they touch them.
+
+- A duplicate switch or replace journal closes whole, and candidate
+  abandonment meets the fence without losing its one deliberate escape
+  (owner 358 review). Moving a journal still writes the handoff copy
+  first, since the other order could lose it whole, but a copy now has
+  to prove itself rather than merely name the lane. It needs a
+  `harness_switch` object and agreement with the owned journal on the
+  whole document but for the phase and a replace's `brief_owed`, which
+  is exactly what the move and a later handoff change, and the owned
+  journal has to stand in the same strict set, so ordinary restarts
+  never qualify. The claim, the revive the rerun drives, its debt
+  amendment and the handoff rename all own that copy beside the current
+  journal, because exempting the claim alone would've left the rerun
+  refused by its own revive's minting round or its debt amendment,
+  while a second operation for the lane still refuses as a stranger.
+  Success removes only copies of the operation it finished — the
+  duplicates first, then the marker, then its own journal — so a second
+  operation that appeared during the handoff keeps its journal.
+  Removing only the exact-token copy left an `exited` leftover a switch
+  rerun couldn't even reach, while a replace rerun would exit the live,
+  already-taught lane again. A copy that won't go stops the sweep with
+  the reachable handoff and the marker still standing, and the note now
+  says its journals couldn't all be removed. The strict fences 0.50.0
+  brought already refused the recovery ladder's restart and a promote
+  before either could end or rewrite anything, so neither needed a new
+  fence here. Candidate abandonment did. The candidate is judged whole
+  before anything mutates, its failed pane included, and the stranger
+  fence runs after that judgement when no flag was given, so abandoning
+  a dead, not-ours or failed-in-its-own-pane candidate on the revive's
+  own judgement refuses in its own words in the dry plan, restore's row
+  and the real run alike, while finishing a pending revive beside a
+  stranger still refuses as a bare revive. An explicit
+  `--abandon-candidate` keeps its exception for any abandonable shape,
+  not just the unproven one, because it's the only way past an unproven
+  candidate, the owning routes pass no such flag, and abandoning
+  launches nothing. The attempt is marked failed and kept as evidence,
+  and the minting round after it fences the journal again. Its dry plan
+  blocks while saying what the flag does, and the real error says the
+  candidate went, the attempt was kept, and the relaunch then refused
+  with the rerun named, which needed the round loop to carry the
+  abandonment evidence into a later refusal. A pending revive beside a
+  restart journal still isn't an exception, because only the operation
+  that owns exactly that journal may finish the revive under it, and
+  that switch or replace rerun still abandons its own dead candidate
+  under its own journal. Python needed nothing else here, since it has
+  no ladder, no switch or replace to close a duplicate with, and no
+  abandonment at all, while its promote already refuses a pinned record.
+
+- Duplicate filings settle as one prompt (owner 358 review). Both queue
+  layers read every copy of an identifier, dated archives included, and
+  merge them into the record that can only get more careful: typing
+  stamps and possibly-submitted flags join, attempt counts take their
+  maximum, an operator's release stands, and the reach verdict keeps the
+  answer that bars the most, so a claim's paste stamp outranks a filing's
+  proven non-arrival. Copies that disagree on the text, the original
+  text, the delivery order or raw-slash provenance aren't one prompt, so
+  they refuse by name rather than lose a copy, and the error names the
+  field and every path. Recovery consolidates an ambiguous, untracked,
+  ordinary or stranded claim with `failed/` and every archive, including
+  a cancelled barrier whose tombstone and release stay, and a Rust or
+  wrapper claim returning to a pending lane merges with the copy already
+  there, stranded stamps included.
+  A confirmed delivery removes the filing, pending duplicate and
+  cancelled copy beside it in pane drains and the headless wrapper alike,
+  while an in-flight copy other than the one settling refuses, because a
+  drain may be typing it. The drain's proof scan skips that live claim
+  instead and waits for its drain. The delivery consolidation stamps the
+  work a settled barrier held before it removes the tombstone or cancelled
+  copy that proved the hold, with a tombstone recording no usable time
+  counting as now; only then does the state check consume a tombstone
+  that's spent, so a copy that arrived meanwhile keeps the tombstone it
+  still needs and live, failed-barrier and unknown tombstones stay.
+
+- A resend can't leave a copy behind to keep holding the queue (owner 358
+  review). A same-id resend rechecks the merged filing, so an archive's
+  stamps decide beside a blocked `failed/` copy, and proof and requeue
+  then move the whole set. A processed record beside a holding archive
+  needs no transcript look: the scan, a delivered resend and agentctl's
+  own internal work all settle the stale copies, which is also what keeps
+  a pending duplicate from typing the prompt again. The proof scan judges
+  every copy before it rewrites anything, where the old scan rewrote an
+  archive as queued, dropped its possibly-submitted flag and swallowed
+  the transition's failure, so no later scan would even try it. A lone
+  torn filing stays forensic material, and a lone delivery still moves
+  without a reread, because a drain may have written a stamp JSON can't
+  read back. Withdrawal judges and removes every pending copy, after
+  stamping the work a barrier held, since withdrawing it leaves no
+  artifact behind.
+
+- Receipts ask the settled-barrier question expiry asks (owner 358
+  review). One shared helper in each edition decides whether a barrier
+  held ordinary work, by its `delivery_order_held_at` stamp or by a
+  settled barrier's artifact for work queued before the stamp existed,
+  and pending, in-flight and journal-held receipts all use it. Work a
+  no-stamp build released therefore carries no pane bound, apart from its
+  own valid `not_after`, and claiming it doesn't bring one back. Python's
+  settled scan reads a tombstone as a tombstone at last, since the item
+  loader refused every one for carrying no text, and an overflowing stamp
+  can't crash a Python drain. An attempt-bound filing's resend advice now
+  says transcript proof can reclassify it delivered and nothing can
+  requeue it; beside a journal that sentence waits for the rerun, as the
+  ordinary sentences do. The watcher's residual stays: it doesn't run the
+  gate or the settled scan, so held work no pass has stamped yet — the
+  pre-stamp settled case included — can still read as ordinary in a sender
+  notice and be promised the bound, while the receipt each line names now
+  tells the truth and expiry never applies the bound to any of it. A
+  barrier an older build withdrew or deleted leaves no artifact at all,
+  so unstamped work behind that gap still expires.
+
+- Cancel reasons keep at most 2,400 bytes, cut on a character boundary
+  with a truncation marker, on the tombstone, the release stamp and the
+  set-aside detail alike. The bound sits above every reason a caller can
+  validly build, so it only ever cuts an operator's unbounded note: chat
+  retire, the longest, validates its author at 200 bytes and its reason at
+  2,000, and its tombstone adds the prefix for at most 2,238 bytes, which
+  survives whole. Truncating rather than refusing is deliberate, because
+  stopping the prompt is the point. The `agent-queue` crate goes from
+  0.1.0 to 0.2.0, the pre-1.0 minor a breaking change earns: `QueueItem`
+  grew four public delivery-order fields across this stack, which breaks
+  an exhaustive struct literal, `SendKind` grew the non-work `orientation`
+  kind, cancel, recovery and withdrawal change behaviour, and the
+  duplicate-settlement and settled-barrier machinery is new public API.
+  It's an internal library with no changelog of its own, so its
+  user-visible effects live here and in agent-teams 0.6.3, which only
+  moves its constraint. A malformed journal isn't a gap in that fence,
+  either: the strict readers refuse the whole set in both editions,
+  because nobody can say which record an unreadable document pins, while
+  the sweep won't delete what it can't parse or prove is a copy of the
+  operation it finished. The guide, matrix, quickstart, skills, queue
+  docs and CLI help say all of it, including the sparse `--to-children`
+  error the send help used to deny and the in-flight item several
+  inspection summaries left out.
 
 ## [0.51.3] - 2026-12-24
 
@@ -149,7 +325,11 @@ the change that earns it, with every version copy (manifests, runtime constants,
   when the latest barrier settled. Expiry itself never applies the
   bound to any of these, so the notice can overpromise an ending
   without the prompt ever being lost. Python has no watcher, so this
-  is the Rust edition's alone.
+  is the Rust edition's alone. (0.51.4 gives the receipt expiry's own
+  settled-barrier question, so the pre-stamp settled case doesn't read
+  ordinary there any more; the watcher's residual above stays exactly as
+  stated, because a notice still doesn't run the gate or the settled
+  scan.)
 
 ## [0.51.2] - 2026-12-24
 
@@ -209,7 +389,14 @@ the change that earns it, with every version copy (manifests, runtime constants,
   qualifies for a requeue now, in the recheck and again in the requeue
   itself: transcript proof can still reclassify it delivered, but an
   earlier attempt may have typed what the latest look can't see. A
-  never-typed filing at the same count isn't one.
+  never-typed filing at the same count isn't one. (That held for a lone
+  filing, and 0.51.4 makes it true of copies an older queue already
+  held. A resend moved the first ordinary phase and left an archive
+  holding beside a processed copy, the proof scan rewrote that archive
+  and swallowed the failure, and recovery refused its destination on
+  every drain when an ambiguous claim stood beside `failed/`, so a queue
+  cancel had released still couldn't drain. Duplicate copies settle as
+  one prompt there, or refuse by name where they aren't one.)
 
 - A handoff journal fences every row as well as every route, and
   inspection closes it (owner 358 review). The strict readers
@@ -243,7 +430,22 @@ the change that earns it, with every version copy (manifests, runtime constants,
   revive rules, which is what makes a dead legacy replace reachable at
   all. A handoff-phase journal never takes the exit path, whatever the
   marker says, with success removing the journal before the marker and
-  reporting an unlink failure instead of ignoring it.
+  reporting an unlink failure instead of ignoring it. (Candidate
+  abandonment still mutated an attempt behind that fence here, and
+  0.51.4 judges the candidate whole before anything mutates: abandoning
+  one on a bare revive's own judgement beside a switch or replace
+  journal refuses in the dry plan, restore's row and the real run alike,
+  while an explicit `--abandon-candidate` still ends any abandonable
+  candidate, since abandoning launches nothing, and the minting round
+  after it fences the journal again with an error naming both halves. A
+  crash during the journal move also left a duplicate that success,
+  removing only its own copy, could leave fencing the lane for good;
+  0.51.4 has the rerun own a copy that proves itself the same operation
+  and success remove only that operation's copies, duplicates first,
+  then the marker, then its own journal, so a second operation naming
+  the lane keeps its journal. The recovery ladder and a promote weren't
+  gaps here, because 0.50.0's strict pinned-record fence already refused
+  both before either could end or rewrite anything.)
 
 - Python refuses a fresh mark it didn't journal, the way Rust's
   headless preflight does, because its revive would resume the old
@@ -281,7 +483,11 @@ the change that earns it, with every version copy (manifests, runtime constants,
   a pending one only, because claiming work a barrier had held
   brought the pane bound back in flight. A journal also still won
   outright over the delivery order here, and a headless gate reason
-  offered the recheck no headless lane has.)
+  offered the recheck no headless lane has. Work a no-stamp build had
+  released still carried the pane bound in its receipt until expiry ran,
+  too, and an attempt-bound filing's advice still invited a requeue;
+  0.51.4 fixes both, and a duplicated id answers from the copies merged
+  rather than from whichever copy sorted first.)
 
 - The docs catch up with what the code already did, and the 0.51.1
   entry below now says only what that commit carried, with this one's
@@ -383,14 +589,18 @@ the change that earns it, with every version copy (manifests, runtime constants,
   barrier at sequence 0 in front of its undelivered brief at 1, and a
   delivered brief carries whole to `processed/` with no late barrier,
   naming `orientation_gap` in the result and its warnings. (The
-  strict fences already refused the real routes around the journal
-  here, but a live lane's dry row still read as a skip restore could
-  walk past, a stale sweep could delete the journal, a cancelled
-  teaching had no inspected escape, and a dead legacy replace
-  wedged for good; 0.51.2 blocks those rows by name and adds the
-  inspection beside the fence. Python could also resume a lane
-  carrying a fresh-revive mark and then teach that old conversation
-  as fresh, which 0.51.2 refuses.)
+  strict fences already refused the real routes around the journal here,
+  but a live lane's dry row still read as a skip restore could walk past,
+  a stale sweep could delete the journal, a cancelled teaching had no
+  inspected escape, and a dead legacy replace wedged for good; 0.51.2
+  blocks those rows by name and adds the inspection beside the fence.
+  Candidate abandonment could still end an attempt beside a switch or
+  replace journal before the relaunch met that fence, too; 0.51.4
+  refuses the automatic kind before anything mutates, while an explicit
+  `--abandon-candidate` still works, with the minting round after it
+  fencing the journal again and the error naming both halves. Python
+  could also resume a lane carrying a fresh-revive mark and then teach
+  that old conversation as fresh, which 0.51.2 refuses.)
 - Python finishes a Rust revive journal inside the journal,
   teaching included, where no restart journal or coordination
   makes the lane the Rust edition's, and a failed carry leaves the

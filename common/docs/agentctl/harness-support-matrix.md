@@ -316,16 +316,22 @@ pane editions and the wrapper scan, so a cancel, a priority or limited
 drain, or a blocked pane after the teaching lands can't expire work whose
 receipt promised no deadline. Work queued after the release keeps its
 ordinary bound, and a barrier that settled under a build that wrote no
-stamp still keeps the work it held, because expiry reads when the latest
-barrier settled and stamps it then. The receipt nulls that bound
-afterwards, in flight any more than pending, apart from a valid
-`not_after`, and a journal hold over stamped work won't promise it
-either. The watcher's sender notices judge a mixed batch line by line
-and don't promise the bound for ordering items or stamped work, naming
-the receipt for the gate detail; held work no pass has stamped yet can
-still read as ordinary in a notice, though, where the receipt runs the
-gate and only the pre-stamp settled case does, and expiry never applies
-the bound to any of it. A malformed order keeps
+stamp still keeps the work it held. Expiry and the receipt share one
+helper in each edition for that question — the stamp, or work queued no
+later than when the latest barrier settled, a released filing's tombstone
+included, which Python's scan now reads as a tombstone — so the receipt
+nulls that bound before any drain runs, pending, in flight and
+journal-held alike, apart from a valid `not_after`. A barrier an older
+build withdrew or deleted leaves no artifact for either, so unstamped
+work behind that gap still expires. The watcher's sender notices judge a
+mixed batch line by line and don't promise the bound for ordering items
+or stamped work, naming the receipt for the gate detail; held work no
+pass has stamped yet can still read as ordinary in a notice, though,
+pre-stamp settled case included, because the watcher runs neither the
+gate nor the settled scan, and expiry never applies the bound to any of
+it. A failed receipt merges every filing copy, and an attempt-bound
+filing's advice says proof can reclassify it and nothing can requeue it,
+waiting for the rerun beside a journal. A malformed order keeps
 holding after its invalid filing, from pending, in flight, failed and the
 archives in a pane queue and a wrapper queue both; the Rust cancel is the
 practical escape, since a requeue files it invalid again. A priority
@@ -849,13 +855,34 @@ and the filing still takes the release. A contended cancel answers
 Rust pane drain or wrapper scan moves onto every failed copy, stamping the
 work queued by the tombstone's time, before removing it unless a live copy
 still needs it. `queue retire --dry-run` judges a named failed barrier the
-same way, `would_retire` where the real run retires it. Acknowledging a
+same way, `would_retire` where the real run retires it. A cancel reason
+keeps at most 2,400 bytes on the tombstone, the release stamp and the
+set-aside detail alike, truncated with a marker on a character boundary;
+chat retire's longest valid tombstone reason is 2,238 bytes, so the bound
+cuts only an operator's unbounded note. Acknowledging a
 failure is tidying only and an archived barrier holds exactly as before,
-so the ack doesn't release anything — cancel does. There's no requeue
-verb: a same-id resend rechecks arrival and writes the filing it read, a
-dated archive included, so an acknowledged barrier isn't duplicated into
-`failed/`; transcript proof reclassifies the filing delivered, only proven
-non-arrival requeues, and reached or unproven work stays failed. An
+so the ack doesn't release anything — cancel does. Copies an older queue
+already holds settle as one prompt in both queue layers: the merge can
+only get more careful, so a paste stamp outranks a proven non-arrival,
+while copies that disagree on the text, the original text, the delivery
+order or raw-slash provenance refuse by name with nothing moved, as an
+unreadable duplicate does beside a readable one. Recovery consolidates a
+claim with `failed/` and every archive, cancelled barrier included, a
+Rust or wrapper claim returning to a pending lane merges with the copy
+there, and a confirmed delivery removes the stale filing, pending and
+cancelled copies after stamping the work a settled barrier held,
+consuming only a tombstone the state check calls spent. An in-flight copy
+other than the one settling refuses a delivery, while the proof scan
+skips that live claim; a lone torn filing stays forensic and a lone
+delivery moves without a reread. Withdrawal takes every pending copy.
+There's no requeue verb: a same-id resend rechecks the merged filing, so
+an archive's stamps decide beside a blocked `failed/` copy, proof and
+requeue move the whole set, a processed record beside a holding archive
+needs no transcript look, and a requeue beside another phase refuses.
+The scan judges every copy before it rewrites anything and lets a failed
+settlement reach the drain. Transcript proof reclassifies the filing
+delivered, only proven non-arrival requeues, and reached or unproven
+work stays failed. An
 attempt-bound filing never qualifies for the requeue in code, in the
 recheck and again in the requeue itself, since an earlier attempt may have
 typed what the latest look can't see; a never-typed filing at the same
@@ -1621,12 +1648,22 @@ it only reports records without a profile (owner rule 257).
   its dry plan (blocked while live, so restore and `revive --all` don't
   walk past it, and restore's `launch_failed` promote row asks the fence
   itself, since that row runs before the plan and promote honours no
-  teaching), a fresh mark, a profile refresh, and planning a new switch
-  or replace, `--dry-run` included — in every phase and whatever harness
-  the record now names, and the stale sweep won't delete it. Finishing a
-  pending revive beside it is the one exception, with the owed handoff
-  named in the result, the plan and the restore row; a team shutdown may
-  still exit the lane and says so in its row. `--orientation-inspected`
+  teaching), a fresh mark, a profile refresh, planning a new switch
+  or replace, `--dry-run` included, and the opt-in recovery ladder's
+  restart, before it ends anything — in every phase and whatever harness
+  the record now names, and the stale sweep won't delete it. A pending
+  revive beside it isn't an exception: only the operation that owns the
+  journal may finish that revive, so the bare plan, restore and a team
+  shutdown block or refuse by name, with the owed handoff named.
+  Automatic abandonment meets the same fence, so a dead, not-ours or
+  failed-in-its-own-pane candidate refuses in the dry plan, the real run
+  and restore's row alike, judged before anything mutates. An explicit
+  `--abandon-candidate` keeps its deliberate exception, since nothing
+  else gets past an unproven candidate: it marks the attempt failed,
+  launches nothing, and the minting round fences the journal again. The
+  journal's own rerun still abandons its own dead candidate, and an
+  explicit promote refuses in both editions, because it rewrites bytes
+  the journal pins, with the owed handoff and the rerun in the refusal. `--orientation-inspected`
   (it needs `--switch-profile` and conflicts with `--dry-run`) is how an
   operator who inspected the pane closes the settled filings: a teaching
   judged failed, cancelled or unknown, and a handoff notice filed failed
@@ -1635,7 +1672,15 @@ it only reports records without a profile (owner rule 257).
   a notice that couldn't be queued or any other owed work. The rerun also
   revives a lane that died after its journal was kept, under ordinary
   revive rules, and a handoff-phase journal never takes the exit path,
-  whatever the marker says. None of this turns on the harness, so no cell
+  whatever the marker says. A crash during the journal move can leave a
+  duplicate, since the handoff copy lands before the old unlink on
+  purpose. The claim, the rerun's revive and the handoff rename own a
+  copy that agrees with the current journal on everything but the phase
+  and `brief_owed`, while a second operation for the lane still refuses;
+  success removes only copies of the operation it finished, duplicates
+  first, then the marker, then its own journal, and a copy that won't go
+  leaves the reachable handoff standing. A malformed journal fails
+  closed by name in both editions. None of this turns on the harness, so no cell
   here diverges. A target profile
   naming environment variables refuses, because a same-pane launch can't
   inject them, and Claude Code targets need workspace trust proved before
@@ -1675,8 +1720,8 @@ it only reports records without a profile (owner rule 257).
   branch at the journalled plan's exact base commit. A standing replace
   journal fences new plans exactly as a switch journal does, above, and
   `--brief-inspected` covers the teaching and the brief together — the
-  settled filings only, since a pending or held item still keeps the
-  journal. That's the legacy replace's escape in particular: its brief
+  settled filings only, since a pending, held or in-flight item still
+  keeps the journal. That's the legacy replace's escape in particular: its brief
   needed a separate teaching in front of it, either filing alone kept the
   journal owed, and once the lane died nothing in either edition brought it
   back. The rerun revives a dead lane under ordinary revive rules now, so
@@ -2261,9 +2306,14 @@ journal fences every new plan for the lane, in every phase and whatever
 harness the record names — the switch and replace rows above name the
 verbs — because a published switch has already made the harnesses equal,
 and the old comparison let a plain restart overwrite the owed handoff and
-remove it on success. Finishing a pending revive beside it is the one
-exception, and its result, dry plan, restore row and team shutdown row name
-the handoff still owed. The strict journal rule is a switch or replace rule
+remove it on success. A pending revive beside it isn't an exception:
+only its owner may finish it, so the dry plan, restore row and team
+shutdown row block or refuse while naming the handoff still owed. The
+recovery ladder's restart, automatic abandonment and promote meet the
+same fence — promote rewrites pinned bytes, so its refusal names the
+rerun — an explicit `--abandon-candidate` still ends an unproven
+attempt before the minting round refuses, and Python has no ladder or
+abandonment to fence. The strict journal rule is a switch or replace rule
 alone: without an inspection flag, a teaching or brief still pending,
 cancelled or failed when the handoff is judged keeps that journal owed,
 while a missing teaching is queued again before the judging, and a missing
@@ -2279,7 +2329,10 @@ journal either way, because a drain can still land it, and other owed work
 keeps it too. The rerun revives a lane that died after its journal was kept,
 under ordinary revive rules, which is what makes a dead legacy replace
 reachable, and a handoff-phase journal never takes the exit path, with
-success removing the journal before the marker and reporting an unlink
+the rerun owning a crash copy of its own operation beside the current
+journal — the move copies the document whole before unlinking the old
+file — and success removing only that operation's copies, duplicates
+first, then the marker, then its own journal, reporting an unlink
 failure. A failed carry propagates its error with the journal standing in
 both editions, Python finishing a Rust journal included. A plain restart,
 once no switch journal stands, deletes its own journal either way once the
@@ -2292,7 +2345,9 @@ processed copy counts as done beside an operator-cancelled or released one;
 failed, expired, wrong-lane and mismatched copies error with no half pair
 and nothing carried, a non-replace fresh pair judged that way in both
 editions, while a replace brief keeps its phase for the switch journal and
-a taken brief id refuses a fresh replace.
+a taken brief id refuses a fresh replace. Archived filing copies answer
+that judging merged, and a processed item beside a stale archived filing
+settles it first.
 
 Rollback deserves its own sentence, because it's operational rather
 than per-harness: a drainer older than `delivery_order` ignores the
@@ -2305,7 +2360,10 @@ failed barrier, an older drainer doesn't know the `delivery_order_held_at`
 stamp that keeps held work past the pending bound, and an older revive may
 carry the old ordering or teach again. An older restart is worse beside a
 switch journal, because it can overwrite and remove the owed handoff
-outright, so finish or inspect those journals with a current build first. Drain the queues to completion, or stop the drainers and accept the
+outright, an older ladder can relaunch through one, and an older drainer
+moves one duplicate copy, refuses a recovery whose destination stands,
+and reads a receipt deadline from the stamp alone, so finish or inspect
+those journals with a current build first. Drain the queues to completion, or stop the drainers and accept the
 untaught backlog explicitly. An older binary also can't finish a turnover
 once the oriented prompt stands, although it leaves the bytes intact.
 
@@ -3480,7 +3538,10 @@ differential lockstep for the interactive core, but it is not identical:
   edition refuses a standing switch or replace journal the same way — its
   revive plan and `revive --all` report the lane blocked, its restart
   refuses before the session checks, and the words name the Rust rerun and
-  its inspected escape — and it refuses `--orientation-inspected` itself. Carrying isn't draining,
+  its inspected escape — and it refuses `--orientation-inspected` itself.
+  It has no recovery ladder and no candidate abandonment, a duplicate
+  journal keeps fencing it, and its explicit promote refuses while
+  naming the owed handoff and the Rust rerun. Carrying isn't draining,
   though: once a queue holds `inbox.v2/` work this edition won't drain it
   at all, the `inbox/` teaching included, and everything stays pending for
   a Rust drainer. `herdr-subagents`,

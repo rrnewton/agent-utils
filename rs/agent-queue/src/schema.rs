@@ -503,7 +503,8 @@ pub struct QueueItem {
     /// the queue it was holding. The failure and its stamps stay as filed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_order_released_at: Option<f64>,
-    /// Why the operator released a failed barrier.
+    /// Why the operator released a failed barrier. Writers keep at most
+    /// 2,400 bytes, truncating with a marker; readers accept older text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_order_release_reason: Option<String>,
     /// Unix seconds when a drainer first recorded a barrier holding
@@ -515,7 +516,7 @@ pub struct QueueItem {
     /// Why the item was set aside, when it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<CancelReason>,
-    /// Detail for the set-aside.
+    /// Detail for the set-aside, bounded as a cancel reason is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_detail: Option<String>,
     /// Unix seconds when the item was set aside.
@@ -635,7 +636,8 @@ fn extra_fields_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 pub struct Tombstone {
     /// The message identifier not to type.
     pub id: String,
-    /// Why it was cancelled.
+    /// Why it was cancelled. Writers keep at most 2,400 bytes,
+    /// truncating with a marker; readers accept older text.
     pub reason: String,
     /// Unix seconds when it was cancelled.
     pub cancelled_at: f64,

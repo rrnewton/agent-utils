@@ -2195,6 +2195,12 @@ fn optional_record_at(
 /// revive-abandon-dead-candidate). Its leading dot keeps it out of the journal scan.
 const ABANDONED: &str = ".abandoned";
 
+/// The act a switch or replace journal fences when a bare revive
+/// would abandon a pending candidate: the dry plan and the real
+/// run name it in the same words.
+const ABANDON_AND_RELAUNCH: &str =
+    "abandoning the interrupted revive's candidate and launching again";
+
 /// What an interrupted revive's candidate shows when checked independently (#899).
 #[derive(Debug)]
 enum CandidateCheck {
@@ -6779,20 +6785,90 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// document, because a debt settles before the claim runs and may
     /// only settle beside the journal this run actually judged.
     fn switch_journal_at(&self, record: &AgentRecord) -> Option<(PathBuf, Value, Vec<u8>)> {
+        self.switch_journals_at(record).into_iter().next()
+    }
+
+    /// Every switch or replace journal that same loose read finds
+    /// naming this lane, the exact-token copy first. A crash between
+    /// the handoff copy landing under the new token and the old
+    /// copy's unlink leaves both, and the rerun finds the exact copy
+    /// first, so success mayn't treat the first one as the only one
+    /// when it closes them. It's no more a fence in the plural than
+    /// it is alone: what stands, and who owns it, still comes from
+    /// the strict readers.
+    fn switch_journals_at(&self, record: &AgentRecord) -> Vec<(PathBuf, Value, Vec<u8>)> {
         let directory = self.registry.join(".restarts");
         let exact = directory.join(format!("{}.json", record.token));
-        let mut paths = vec![exact];
+        let mut paths = vec![exact.clone()];
         if let Ok(entries) = fs::read_dir(&directory) {
-            paths.extend(entries.filter_map(|e| e.ok().map(|e| e.path())));
+            let mut rest: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|path| path != &exact)
+                .collect();
+            rest.sort_unstable();
+            paths.extend(rest);
         }
-        paths.into_iter().find_map(|path| {
-            let bytes = fs::read(&path).ok()?;
-            let doc: Value = serde_json::from_slice(&bytes).ok()?;
-            ((doc["name"] == record.name
-                || doc["replace"]["new_name"].as_str() == Some(record.name.as_str()))
-                && doc.get("harness_switch").is_some())
-            .then_some((path, doc, bytes))
-        })
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let bytes = fs::read(&path).ok()?;
+                let doc: Value = serde_json::from_slice(&bytes).ok()?;
+                ((doc["name"] == record.name
+                    || doc["replace"]["new_name"].as_str() == Some(record.name.as_str()))
+                    && doc.get("harness_switch").is_some())
+                .then_some((path, doc, bytes))
+            })
+            .collect()
+    }
+
+    /// Remove every crash copy of this operation's switch or
+    /// replace journal except `current`, whose caller removes it
+    /// last. Success used to remove only the exact-token handoff
+    /// copy and clear the marker, so the `exited` copy a crash
+    /// during the journal move had left fenced everything: a switch
+    /// rerun can't even reach it past the distinctness check, and a
+    /// replace rerun exits the live, already-taught lane again. The
+    /// claim exempts exactly these copies beside the journal it
+    /// owns, which is what makes the rerun reachable at all, and
+    /// both sides judge a copy the same way: the owned document
+    /// whole, but for the phase and `brief_owed`. Naming the lane
+    /// isn't enough on either side, so a second operation that
+    /// appeared during the handoff keeps its journal and fences
+    /// the lane in its own words rather than going in this sweep.
+    /// A copy that won't go stops the sweep before the marker clears
+    /// or `current` goes, which leaves the reachable handoff journal
+    /// and the marker standing for the rerun the note names.
+    fn close_switch_journal_copies(
+        &self,
+        record: &AgentRecord,
+        current: &Path,
+    ) -> std::io::Result<()> {
+        let journals = self.switch_journals_at(record);
+        let Some((_, owned, _)) = journals.iter().find(|(path, _, _)| path == current) else {
+            // Without the owned document nobody can say which of
+            // the other files are its copies, and removing the
+            // current file over that guess could strand one.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "this run's journal won't read back, so its copies can't be told from \
+                 another operation's",
+            ));
+        };
+        let paths: Vec<PathBuf> = journals
+            .iter()
+            .filter(|(path, doc, _)| {
+                path != current && super::coordination::same_switch_operation(owned, doc)
+            })
+            .map(|(path, _, _)| path.clone())
+            .collect();
+        for path in paths {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     /// The rerun that finishes one standing switch or replace
@@ -6836,8 +6912,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// The switch or replace journals reserving `name`, through the
-    /// strict restart reader and beside exactly the journal at
-    /// `own_restart`. The loose reader above only discovers a rerun;
+    /// strict restart reader and beside the journal at
+    /// `own_restart`, a crash copy of that same operation included.
+    /// The loose reader above only discovers a rerun;
     /// a fence built on it skipped malformed documents, took the
     /// first match, and compared harnesses a published switch had
     /// already made equal. This reader refuses the whole set when
@@ -6850,10 +6927,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         own_restart: Option<&Path>,
     ) -> Result<Vec<(super::coordination::RestartJournalPin, Value)>> {
         let mut standing = Vec::new();
-        for pin in self.restart_journals()? {
+        let restarts = self.restart_journals()?;
+        for pin in &restarts {
             if !pin.names.contains(name)
                 || pin.operation == "interrupted restart"
-                || own_restart == Some(pin.path.as_path())
+                || super::coordination::restart_journal_is_own(&restarts, own_restart, pin)
             {
                 continue;
             }
@@ -6869,7 +6947,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         display_token_shapes(&pin.path.display().to_string())
                     ))
                 })?;
-            standing.push((pin, doc));
+            standing.push((pin.clone(), doc));
         }
         Ok(standing)
     }
@@ -6885,8 +6963,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// revive through it, naming it exactly as `own_restart`; a
     /// pending revive journal beside it belongs to that same rerun,
     /// so a bare revive refuses rather than publishing a lane the
-    /// owning operation didn't relaunch. An unreadable journal set
-    /// is a refusal too, in the strict reader's own words.
+    /// owning operation didn't relaunch. Abandoning that revive's
+    /// candidate on its own judgement isn't finishing it either, so
+    /// a route that would abandon automatically meets this fence
+    /// before the abandon, as the recovery ladder's restart does
+    /// before its exit; an operator's explicit `--abandon-candidate`
+    /// is the deliberate exception at the revive itself, since that
+    /// abandonment launches nothing and the minting round after it
+    /// meets this fence again. An unreadable journal set is a
+    /// refusal too, in the
+    /// strict reader's own words.
     fn switch_journal_refusal_beside(
         &self,
         name: &str,
@@ -6903,7 +6989,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .iter()
                 .map(|(pin, doc)| {
                     format!(
-                        "agent '{name}' has an {} in its {} phase; {} instead of {action}",
+                        "agent '{name}' has an {} in its {} phase, so the handoff is still \
+                         owed; {} instead of {action}",
                         pin.operation,
                         pin.phase,
                         Self::switch_journal_rerun(name, token, doc)
@@ -6994,7 +7081,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// handoff owes its reader. The strict fence refuses the bare
     /// revive, restore and shutdown routes now, so this rides the
     /// blocked or failed row they answer with, and it stands beside
-    /// exactly the journal a caller owns rather than naming that
+    /// the journal a caller owns, copies included, rather than naming that
     /// operation's own work as somebody else's debt.
     fn note_owed_switch_journal_beside(
         &self,
@@ -7019,9 +7106,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
     }
 
-    fn note_owed_switch_journal(&self, record: &AgentRecord, result: &mut Value) {
+    pub(super) fn note_owed_switch_journal(&self, record: &AgentRecord, result: &mut Value) {
         self.note_owed_switch_journal_beside(record, result, None);
     }
+
     /// The pane a fresh session may take over in place, or a refusal
     /// naming what the record actually is (#3090, #3137). Headless work
     /// that should continue under a handoff is `turnover`, and a cloud,
@@ -10152,7 +10240,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // rebind or handoff then leaves the same reachable rerun a
             // returned error does, and success deletes it below. A
             // journal this call just wrote that won't read back is an
-            // error, never a rerun printed over nothing.
+            // error, never a rerun printed over nothing. The copy
+            // lands before the old unlink on purpose, since the other
+            // order could lose the journal whole; a crash or a failed
+            // unlink between them leaves a duplicate, which the rerun
+            // reads past (the exact-token handoff comes first) and
+            // success sweeps below.
             let retry = self
                 .registry
                 .join(".restarts")
@@ -10220,7 +10313,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         // One inspection covers the settled filings this handoff
-        // made. A pending or held item still keeps the journal,
+        // made. A pending, held or in-flight item still keeps the journal,
         // because a drain can land it and inspection isn't a word
         // about work nobody has answered yet.
         let inspected =
@@ -10546,23 +10639,40 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         if notes.is_empty() {
-            let mut done = self.load(&effective)?;
-            done.extra.remove("harness_switch");
-            // Written as owner before the journal goes, so a crash
-            // between the two reruns a handoff journal that carries
-            // the facts itself and has nothing left to clear. The
-            // reverse order could strand the marker beside no
-            // journal at all, with no rerun left to name. A failed
-            // unlink stays visible all the same, rather than a
-            // clean result standing over a journal that still
-            // fences the lane.
-            self.save_as_owner(&done)?;
-            match fs::remove_file(&journal_path) {
+            // The duplicates go first, then the marker, then this
+            // run's journal, because each order the two halves used
+            // alone manufactures a shape of its own. Removing only
+            // this run's copy left the duplicate a crash during the
+            // journal move had made, fencing a lane no rerun could
+            // close, and a copy that won't go has to stop the sweep
+            // while the handoff and the marker both still stand.
+            // Clearing the marker as owner before `journal_path`
+            // goes means a crash between the two reruns a handoff
+            // journal that carries the facts itself and has nothing
+            // left to clear, where removing it first could strand
+            // the marker beside no journal at all, with no rerun
+            // left to name. A failed unlink stays visible all the
+            // same, rather than a clean result standing over a
+            // journal that still fences the lane.
+            let closed =
+                match self.close_switch_journal_copies(&self.load(&effective)?, &journal_path) {
+                    Ok(()) => {
+                        let mut done = self.load(&effective)?;
+                        done.extra.remove("harness_switch");
+                        self.save_as_owner(&done)?;
+                        match fs::remove_file(&journal_path) {
+                            Ok(()) => Ok(()),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+            match closed {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => notes.push(format!(
-                    "the handoff finished, but its journal couldn't be removed \
-                     ({error}); rerun {} to close it",
+                    "the handoff finished, but its journals couldn't all be removed \
+                     ({error}); rerun {} to close them",
                     if replace.is_some() {
                         format!("`agentctl replace {effective}` with the same brief")
                     } else {
@@ -12386,7 +12496,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     }
                 }
             }
-            let (value, finished) = self.revive_round(
+            let (value, finished) = match self.revive_round(
                 agent_name,
                 false,
                 expected_token,
@@ -12397,7 +12507,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 own_journal,
                 own_restart,
                 &attempt,
-            )?;
+            ) {
+                Ok(done) => done,
+                // A round that abandons and a minting round that then
+                // refuses are one command to the operator, and the
+                // refusal alone would read as though nothing had
+                // happened. That's the explicit escape's ordinary
+                // ending beside a standing journal, so the error
+                // says the attempt went and what still fences the
+                // relaunch, in the error's own kind.
+                Err(error) => {
+                    let Some(abandoned) = &rounds.abandoned else {
+                        return Err(error);
+                    };
+                    let reason = format!(
+                        "the interrupted revive's candidate was abandoned and the attempt \
+                         kept as evidence ({}), and the relaunch after it then refused: \
+                         {error}",
+                        abandoned["evidence"].as_str().unwrap_or_default()
+                    );
+                    return Err(match error {
+                        AgentError::Refused(_) => refused(reason),
+                        AgentError::Delivery(_) => fail(reason),
+                        other => other,
+                    });
+                }
+            };
             let outcome = match value["__revive_round"].as_str() {
                 Some("resume") => RoundOutcome::Resume,
                 Some("abandoned") => RoundOutcome::Abandoned(value["evidence"].clone()),
@@ -12549,30 +12684,40 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 let (mut old, stopped) = stopped_artifact(&self.registry, &journal)?;
                 old.lifecycle = "running".to_owned();
-                // A plan that promises a launch asks the same fence the
-                // real revive binds under its locks, as a snapshot.
-                if let Err(error) = self.refuse_stranger_journals(
-                    "revive",
-                    &[agent_name],
-                    own_restart,
-                    Some(agent_name),
-                    None,
-                ) {
-                    let error = self.named_switch_refusal(
-                        error,
-                        agent_name,
-                        &old.token,
-                        "a bare revive",
+                // A plan asks the same fence the real revive binds
+                // under its locks, as a snapshot, and it judges the
+                // candidate first for the same reason the real run
+                // does: the fence's words depend on what this revive
+                // would do. Finishing or automatically abandoning a
+                // pending revive beside a stranger both belong to
+                // the operation that owns that journal, so the row
+                // blocks by name rather than promising a launch
+                // restore would act on. An operator's explicit
+                // `--abandon-candidate` is the one exception the
+                // real run keeps, since it's the only way past an
+                // unproven candidate and the owning routes pass no
+                // such flag; that abandonment launches nothing, and
+                // the relaunch after it meets the fence again, so
+                // its plan blocks too while saying what the flag
+                // still does.
+                let stranger = self
+                    .refuse_stranger_journals(
+                        "revive",
+                        &[agent_name],
                         own_restart,
-                    );
-                    let mut plan =
-                        self.revive_plan_document(&old, "blocked", &error.to_string(), None);
+                        Some(agent_name),
+                        None,
+                    )
+                    .err();
+                let blocked = |reason: String| {
+                    let mut plan = self.revive_plan_document(&old, "blocked", &reason, None);
                     plan["transaction_phase"] = json!(journal.phase);
-                    // Restore reads this row, so the owed handoff
-                    // rides it in notes as well as in the reason.
-                    self.note_owed_switch_journal_beside(&old, &mut plan, own_restart);
-                    return Ok((plan, None));
-                }
+                    plan
+                };
+                let fenced = |error: AgentError, action: &str| {
+                    self.named_switch_refusal(error, agent_name, &old.token, action, own_restart)
+                        .to_string()
+                };
                 if let Some(check) = self.abandonable(&journal)? {
                     // Abandonment leaves the old record untouched (#1603
                     // agentctl-orphaned-harness), so its explicit fresh
@@ -12581,43 +12726,43 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     // auto-fresh relaunch plans again.
                     let fresh = fresh_revive(&old)
                         .map(|(session, _)| NativeSession::new(&old.harness, &session, "asserted"));
-                    let mut plan = match (check, abandon_candidate) {
+                    let live = matches!(check, CandidateCheck::Live(_)) && abandon_candidate;
+                    let abandon = match (check, abandon_candidate) {
                         (CandidateCheck::Dead(evidence), _)
                         | (CandidateCheck::NotOurs(evidence), _)
-                        | (CandidateCheck::Unproven(evidence), true) => self.revive_plan_document(
-                            &old,
-                            "revive",
-                            &format!(
-                                "the interrupted revive's candidate is abandoned ({evidence}): \
-                                 the attempt is kept as evidence and the agent launches again"
-                            ),
-                            fresh.as_ref(),
-                        ),
-                        (CandidateCheck::Live(evidence), true) => self.revive_plan_document(
-                            &old,
-                            "blocked",
-                            &format!(
-                                "the interrupted revive's candidate is not abandoned: {evidence}"
-                            ),
-                            None,
-                        ),
+                        | (CandidateCheck::Unproven(evidence), true) => Some(format!(
+                            "the interrupted revive's candidate is abandoned ({evidence}): \
+                             the attempt is kept as evidence and the agent launches again"
+                        )),
+                        (CandidateCheck::Live(evidence), true) => Some(format!(
+                            "the interrupted revive's candidate is not abandoned: {evidence}"
+                        )),
                         (CandidateCheck::Unproven(evidence), false) => {
-                            match self.failed_candidate_pane(&journal)? {
-                                Some(pane) => self.revive_plan_document(
-                                    &old,
-                                    "revive",
-                                    &format!(
-                                        "the interrupted revive's candidate is abandoned \
-                                         ({evidence}; its launch failed in pane {pane}, which \
-                                         this revive opened and closes): the attempt is kept as \
-                                         evidence and the agent launches again"
-                                    ),
-                                    fresh.as_ref(),
-                                ),
-                                None => self.pending_revive_plan(&journal, &old, &stopped),
-                            }
+                            self.failed_candidate_pane(&journal)?.map(|pane| {
+                                format!(
+                                    "the interrupted revive's candidate is abandoned \
+                                     ({evidence}; its launch failed in pane {pane}, which \
+                                     this revive opened and closes): the attempt is kept as \
+                                     evidence and the agent launches again"
+                                )
+                            })
                         }
-                        _ => self.pending_revive_plan(&journal, &old, &stopped),
+                        _ => None,
+                    };
+                    let mut plan = match (abandon, stranger) {
+                        (Some(reason), _) if live => blocked(reason),
+                        (Some(_), Some(error)) if abandon_candidate => blocked(format!(
+                            "`--abandon-candidate` marks the interrupted revive's candidate \
+                             failed and keeps the attempt as evidence, and the relaunch \
+                             after it then refuses: {}",
+                            fenced(error, "a bare revive")
+                        )),
+                        (Some(_), Some(error)) => blocked(fenced(error, ABANDON_AND_RELAUNCH)),
+                        (Some(reason), None) => {
+                            self.revive_plan_document(&old, "revive", &reason, fresh.as_ref())
+                        }
+                        (None, Some(error)) => blocked(fenced(error, "a bare revive")),
+                        (None, None) => self.pending_revive_plan(&journal, &old, &stopped),
                     };
                     plan["transaction_phase"] = json!(journal.phase);
                     self.note_owed_switch_journal_beside(&old, &mut plan, own_restart);
@@ -12629,6 +12774,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                          no candidate to abandon",
                         journal.phase
                     )));
+                }
+                if let Some(error) = stranger {
+                    let mut plan = blocked(fenced(error, "a bare revive"));
+                    // Restore reads this row, so the owed handoff
+                    // rides it in notes as well as in the reason.
+                    self.note_owed_switch_journal_beside(&old, &mut plan, own_restart);
+                    return Ok((plan, None));
                 }
                 let mut plan = self.pending_revive_plan(&journal, &old, &stopped);
                 self.note_owed_switch_journal_beside(&old, &mut plan, own_restart);
@@ -12748,38 +12900,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 None,
             ));
         }
-        if let Some(journal) = pending.as_ref().filter(|_| !abandon_candidate) {
-            // The pending branch fenced nothing at all, so a bare
-            // revive finished or abandoned a switch's, replace's, or
-            // restart's revive journal and left the owning operation
-            // to discover a lane it didn't relaunch. This revive owns
-            // its revive journal and exactly the restart journal its
-            // caller named. A departure stays deliberate here too: a
-            // severing replace owns its marker and checked the nonce
-            // above, and a bare revive supersedes one, with the debt
-            // amendment clearing the old set. An explicit
-            // `--abandon-candidate` is the one exception, since it's
-            // the only way past an unproven candidate and the owning
-            // routes pass no such flag: abandoning launches nothing,
-            // and the minting round after it fences the stranger
-            // again, so the operator reruns the owning route.
-            self.refuse_stranger_journals(
-                "revive",
-                &[agent_name],
-                own_restart,
-                Some(agent_name),
-                None,
-            )
-            .map_err(|error| {
-                self.named_switch_refusal(
-                    error,
-                    agent_name,
-                    &journal.old_token,
-                    "a bare revive",
-                    own_restart,
-                )
-            })?;
-        }
         if let Some(mut journal) = pending {
             // Only under the locks is the phase certain. An active old
             // record beside a ready journal returns to the loop in its
@@ -12814,7 +12934,67 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
             let queue = queue_locks_at(&old_path)?;
             let pane = self.pane_lock(&journal.proof.pane_id)?;
-            let abandoned = match self.abandonable(&journal)? {
+            // Judged whole before anything mutates, the failed
+            // pane included, because the fence's words depend on
+            // what this revive would do and a refusal mayn't leave
+            // a closed pane behind it.
+            let check = self.abandonable(&journal)?;
+            let failed_pane = match &check {
+                Some(CandidateCheck::NotOurs(_)) => self.failed_candidate_pane(&journal)?,
+                Some(CandidateCheck::Unproven(_)) if !abandon_candidate => {
+                    self.failed_candidate_pane(&journal)?
+                }
+                _ => None,
+            };
+            let would_abandon = match (&check, abandon_candidate) {
+                (Some(CandidateCheck::Dead(_) | CandidateCheck::NotOurs(_)), _) => true,
+                (Some(CandidateCheck::Unproven(_)), true) => true,
+                (Some(CandidateCheck::Unproven(_)), false) => failed_pane.is_some(),
+                _ => false,
+            };
+            if !abandon_candidate {
+                // The pending branch fenced nothing at all, so a
+                // bare revive finished or abandoned a switch's,
+                // replace's, or restart's revive journal and left
+                // the owning operation to discover a lane it didn't
+                // relaunch. This revive owns its revive journal and
+                // the restart journal its caller named, a crash copy
+                // of that operation included, and the journal's own
+                // rerun may therefore finish or abandon the
+                // candidate under it. A departure stays deliberate
+                // here too: a severing replace owns its marker and
+                // checked the nonce above, and a bare revive
+                // supersedes one, with the debt amendment clearing
+                // the old set. An explicit `--abandon-candidate` is
+                // the one exception, since it's the only way past an
+                // unproven candidate and the owning routes pass no
+                // such flag: abandoning launches nothing, and the
+                // minting round after it fences the stranger again,
+                // so the operator reruns the owning route. Automatic
+                // abandonment earns no such pass, because nobody
+                // asked this revive to end the attempt.
+                self.refuse_stranger_journals(
+                    "revive",
+                    &[agent_name],
+                    own_restart,
+                    Some(agent_name),
+                    None,
+                )
+                .map_err(|error| {
+                    self.named_switch_refusal(
+                        error,
+                        agent_name,
+                        &journal.old_token,
+                        if would_abandon {
+                            ABANDON_AND_RELAUNCH
+                        } else {
+                            "a bare revive"
+                        },
+                        own_restart,
+                    )
+                })?;
+            }
+            let abandoned = match check {
                 Some(CandidateCheck::Dead(evidence)) => {
                     Some(self.abandon_revive(&journal, &evidence, abandon_candidate)?)
                 }
@@ -12824,7 +13004,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // own launch); any other pane is foreign and never
                 // touched (#1138).
                 Some(CandidateCheck::NotOurs(evidence)) => {
-                    let evidence = match self.failed_candidate_pane(&journal)? {
+                    let evidence = match failed_pane {
                         Some(pane) => {
                             self.client.close_pane(&pane)?;
                             format!("{evidence}; pane {pane}, which this revive opened, was closed")
@@ -12836,16 +13016,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Some(CandidateCheck::Unproven(evidence)) if abandon_candidate => {
                     Some(self.abandon_revive(&journal, &evidence, true)?)
                 }
-                Some(CandidateCheck::Unproven(evidence)) => {
-                    match self.close_failed_candidate_pane(&journal)? {
-                        Some(closed) => Some(self.abandon_revive(
+                Some(CandidateCheck::Unproven(evidence)) => match failed_pane {
+                    // The launch reported that its harness never
+                    // came up, no pinned harness process is alive
+                    // and Herdr sees no agent there, so whatever
+                    // still runs in the pane is this attempt's own
+                    // (#920). Closing it ends that, which makes the
+                    // attempt as dead as #899's dead candidates.
+                    Some(pane) => {
+                        self.client.close_pane(&pane)?;
+                        Some(self.abandon_revive(
                             &journal,
-                            &format!("{evidence}; {closed}"),
+                            &format!(
+                                "{evidence}; its launch failed and its harness never came \
+                                 up in pane {pane}, which this revive opened, so that \
+                                 pane was closed"
+                            ),
                             false,
-                        )?),
-                        None => None,
+                        )?)
                     }
-                }
+                    None => None,
+                },
                 Some(CandidateCheck::Live(evidence)) if abandon_candidate => {
                     return Err(fail(format!(
                         "the interrupted revive candidate of {agent_name:?} is not abandoned: \
@@ -13711,25 +13902,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         )))
     }
 
-    /// Close the pane of an unproven candidate whose launch failed, when this revive opened that
-    /// pane itself (#920 revive-repeat-incomplete): the launch reported that its harness never
-    /// came up, no pinned harness process is alive and Herdr sees no agent there, so whatever
-    /// still runs in the pane (a wrapper that never started the harness, say) is this attempt's
-    /// own. Closing the pane ends it, which makes the attempt as dead as #899's dead candidates.
-    /// A candidate relaunched in the old pane is never closed: that pane is the old
-    /// generation's. Returns the evidence when it closed the pane.
-    fn close_failed_candidate_pane(&self, journal: &Journal) -> Result<Option<String>> {
-        let Some(pane) = self.failed_candidate_pane(journal)? else {
-            return Ok(None);
-        };
-        self.client.close_pane(&pane)?;
-        Ok(Some(format!(
-            "its launch failed and its harness never came up in pane {pane}, which this revive \
-             opened, so that pane was closed"
-        )))
-    }
-
-    /// The pane [`Self::close_failed_candidate_pane`] would close, read-only.
+    /// The pane of a candidate whose launch failed, when this revive opened
+    /// that pane itself (#920 revive-repeat-incomplete), read-only. A
+    /// candidate relaunched in the old pane is never closed: that pane is
+    /// the old generation's. The caller closes it only once every fence
+    /// has passed, so a refusal can't leave a closed pane behind it.
     fn failed_candidate_pane(&self, journal: &Journal) -> Result<Option<String>> {
         let stage_path = operation_directory(&self.registry, journal).join("new");
         let (_, candidate, _) = read_record_at(&stage_path, &journal.name)?;
@@ -15899,8 +16076,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // Every journal kind, not the revive one alone: the
         // no-live-record ending below drops the debt, and an archived
         // lane beside a restart journal would lose it silently. The
-        // one exemption is exactly the restart journal the caller
-        // proved its own, and only while its proved bytes still
+        // one exemption is the restart journal the caller proved
+        // its own, a crash copy of it included, and only while its
+        // proved bytes still
         // stand at that path: excluding it here without the
         // no-record guard below would reopen that loss, including
         // it makes the debt a restart, switch or replace just owed

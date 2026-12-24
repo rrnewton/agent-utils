@@ -1779,14 +1779,17 @@ def _standing_switch_journal(
     return _switch_journal(manager, name)
 
 
-def _switch_journal_refusal(manager: ManagedAgents, record: AgentRecord) -> str | None:
+def _switch_journal_refusal(
+        manager: ManagedAgents, record: AgentRecord,
+        action: str = "revive or restart it") -> str | None:
     document = _standing_switch_journal(manager, record.name)
     if document is None:
         return None
     what, verb = _switch_journal_what(document)
-    return (f"agent {record.name!r} has an interrupted {what}, and this edition has "
-            f"no {verb}; {_switch_journal_rerun(record, document)}; this edition "
-            "won't revive or restart it meanwhile")
+    return (f"agent {record.name!r} has an interrupted {what}, so the handoff is "
+            f"still owed, and this edition has no {verb}; "
+            f"{_switch_journal_rerun(record, document)}; this edition "
+            f"won't {action} meanwhile")
 
 
 def _note_owed_switch_journal(

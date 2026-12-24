@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace as _dataclass_replace
+from typing import cast
 
 from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, herdr_error_code
 from agentctl.errors import (
@@ -544,6 +545,17 @@ def _record_delivery_order_holds(
     return stamped
 
 
+def _finite_seconds(value: object) -> float | None:
+    """A numeric stamp as finite seconds, however large the JSON int."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return None
+    return seconds if math.isfinite(seconds) else None
+
+
 def _latest_settled_barrier(
     root: str, max_artifact_bytes: int | None = None,
 ) -> float | None:
@@ -557,9 +569,9 @@ def _latest_settled_barrier(
 
     def note(value: object) -> None:
         nonlocal latest
-        if isinstance(value, (int, float)) and not isinstance(value, bool) \
-                and math.isfinite(value):
-            latest = float(value) if latest is None else max(latest, float(value))
+        seconds = _finite_seconds(value)
+        if seconds is not None:
+            latest = seconds if latest is None else max(latest, seconds)
 
     def readable(directory: str) -> list[tuple[str, dict[str, object]]]:
         found: list[tuple[str, dict[str, object]]] = []
@@ -587,25 +599,94 @@ def _latest_settled_barrier(
                 continue
             note(document.get(DELIVERY_ORDER_RELEASED_AT))
             try:
-                note(_load(os.path.join(root, "cancel", f"{identifier}.json"),
-                           max_artifact_bytes=max_artifact_bytes).get("cancelled_at"))
+                # A tombstone isn't a queue item and carries no text,
+                # so the item loader would refuse every one of them.
+                tombstone = _read_queue_json(
+                    os.path.join(root, "cancel", f"{identifier}.json"),
+                    "queue tombstone", require_private=False,
+                    max_artifact_bytes=max_artifact_bytes)
             except (AgentDeliveryError, OSError):
                 continue
+            if isinstance(tombstone, dict):
+                note(tombstone.get("cancelled_at"))
     return latest
 
 
-def _archived_failed(
-    root: str, message_id: str, max_artifact_bytes: int | None = None,
-) -> tuple[str, dict[str, object]] | None:
-    """The acknowledged failure in a dated archive, which isn't absent."""
-    for directory in _failed_directories(root)[1:]:
-        path = os.path.join(directory, f"{message_id}.json")
-        if os.path.isfile(path):
-            try:
-                return path, _load(path, max_artifact_bytes=max_artifact_bytes)
-            except (AgentDeliveryError, OSError):
-                return None
-    return None
+def _settled_barrier_held(document: dict[str, object], settled: float | None) -> bool:
+    """Whether a barrier that settled at ``settled`` held this item.
+
+    The one question expiry and receipts share for a queue an older
+    build left without a held stamp, so a receipt can't promise a
+    bound expiry then refuses to enforce.
+    """
+    queued_at = _finite_seconds(document.get("queued_at"))
+    return (DELIVERY_ORDER not in document and settled is not None
+            and queued_at is not None and queued_at <= settled)
+
+
+def _barrier_has_held(
+    root: str, document: dict[str, object], max_artifact_bytes: int | None = None,
+) -> bool:
+    """Whether a barrier has held this ordinary item at some point.
+
+    Its durable stamp, or a settled barrier's artifact for work
+    queued before the stamp existed. A barrier standing now isn't
+    asked here, because the gate answers that with its reason.
+    """
+    return (_delivery_order_held(document)
+            or _settled_barrier_held(
+                document, _latest_settled_barrier(root, max_artifact_bytes)))
+
+
+def _record_holds_until(
+    root: str, settled_at: float, max_artifact_bytes: int | None = None,
+) -> None:
+    """Stamp pending ordinary work queued by ``settled_at``, as Rust does."""
+    for item in _standing_items(root, max_artifact_bytes=max_artifact_bytes):
+        queued_at = _finite_seconds(item.document.get("queued_at"))
+        if (item.phase != "pending" or DELIVERY_ORDER in item.document
+                or _delivery_order_held(item.document)
+                or (queued_at is not None and queued_at > settled_at)):
+            continue
+        item.document[DELIVERY_ORDER_HELD_AT] = time.time()
+        _atomic_json(item.path, item.document, max_artifact_bytes=max_artifact_bytes)
+
+
+def _record_holds_before_consolidation(
+    root: str, identifier: str, copies: list[_StandingItem],
+    max_artifact_bytes: int | None = None,
+) -> None:
+    """Stamp held work before a consolidation removes its proof.
+
+    A tombstone or a cancelled copy already ended the gate hold, so
+    recording standing holds sees nothing to stamp, and the settled
+    artifact that rescues the work at expiry is exactly what the
+    move deletes. The work queued by the latest settled barrier
+    takes its stamp first; a tombstone with no usable time counts
+    as now, as the Rust settle has it. This edition still doesn't
+    settle a failed barrier's tombstone in general, since a Rust
+    drain clears that shape; it only keeps the exemption when its
+    own consolidation is about to take the artifact away.
+    """
+    _record_delivery_order_holds(root, max_artifact_bytes)
+    settled = _latest_settled_barrier(root, max_artifact_bytes)
+    tombstone = os.path.join(root, "cancel", f"{identifier}.json")
+    if os.path.lexists(tombstone) and any(
+            copy.phase == "failed"
+            and _barrier_rank(copy.document, identifier) is not None
+            for copy in copies):
+        try:
+            document = _read_queue_json(
+                tombstone, "queue tombstone", require_private=False,
+                max_artifact_bytes=max_artifact_bytes)
+        except (AgentDeliveryError, OSError):
+            document = None
+        at = (_finite_seconds(document.get("cancelled_at"))
+              if isinstance(document, dict) else None)
+        at = time.time() if at is None else at
+        settled = at if settled is None else max(settled, at)
+    if settled is not None:
+        _record_holds_until(root, settled, max_artifact_bytes)
 
 
 def _barriers_in_order(
@@ -2241,6 +2322,7 @@ def _answer_existing_queue_only(
     """The queue-only answer for a same-id resend: the existing state (#2874)."""
     state, document, filing = existing
     if state == "delivered":
+        _settle_processed_copies(root, message_id, max_artifact_bytes)
         return QueueResult(message_id, (message_id,), (), (), None, "delivered")
     if state == "pending":
         return QueueResult(message_id, (), (), (message_id,), None, "pending")
@@ -2576,11 +2658,17 @@ def _internal_item_standing(
     if len(found) > 1:
         raise AgentDeliveryError(f"message id {item.id!r} exists in multiple queue phases")
     if not found:
-        archived = _archived_failed(root, item.id, max_artifact_bytes)
-        if archived is None:
+        try:
+            copies = _failed_filings_for(root, item.id, max_artifact_bytes)
+        except AgentDeliveryError:
+            if sum(os.path.lexists(os.path.join(directory, f"{item.id}.json"))
+                   for directory in _failed_directories(root)) > 1:
+                raise
             return False
-        state, document = "failed", archived[1]
-        path = archived[0]
+        if not copies:
+            return False
+        state, document = "failed", _merge_queue_copies(item.id, copies)
+        path = copies[0].path
     else:
         state, path = found[0]
         document = _load(path, max_artifact_bytes=max_artifact_bytes)
@@ -2674,6 +2762,10 @@ def queue_internal_items(
         _verify_queue_lock(root, directory_identity, lock_path, descriptor, "queue delivery lock")
         # Every standing copy first, so a bad rerun never leaves half a pair.
         already = [_internal_item_standing(root, item, max_artifact_bytes) for item in items]
+        # A processed item beside a stale filing is done, and the
+        # filing mustn't hold the queue this work is about to join.
+        for item in items:
+            _settle_processed_copies(root, item.id, max_artifact_bytes)
         written: list[bool] = []
         standing: list[str] = []
         for item, stands in zip(items, already, strict=True):
@@ -3747,6 +3839,278 @@ def _failed_metadata(
     )
 
 
+def _queue_copies_for(
+    root: str, message_id: str, max_artifact_bytes: int | None = None,
+) -> list[_StandingItem]:
+    """Every copy of ``message_id``, as the queue crate reads them.
+
+    Each phase in lifecycle order, then the dated failed archives.
+    Older queues can hold several copies of one identifier — a
+    resend that wrote ``failed/`` beside an archive, two archives,
+    an in-flight claim beside a filing — so a decisive settlement
+    names every copy it judged. A copy that can't be read is an
+    error rather than an absence, because a settlement that can't
+    read a duplicate mustn't delete or outrun it.
+    """
+    filename = f"{message_id}.json"
+    lanes = [
+        ("pending", os.path.join(root, "inbox")),
+        ("pending", os.path.join(root, "inbox.v2")),
+        ("inflight", os.path.join(root, "inflight")),
+        ("delivered", os.path.join(root, "processed")),
+        ("failed", os.path.join(root, "failed")),
+        ("cancelled", os.path.join(root, "cancelled")),
+    ]
+    lanes += [("failed", directory) for directory in _failed_directories(root)[1:]]
+    copies = []
+    for phase, directory in lanes:
+        path = os.path.join(directory, filename)
+        if os.path.lexists(path):
+            copies.append(_StandingItem(
+                message_id, path,
+                _load(path, max_artifact_bytes=max_artifact_bytes), phase))
+    return copies
+
+
+def _failed_filings_for(
+    root: str, message_id: str, max_artifact_bytes: int | None = None,
+) -> list[_StandingItem]:
+    """The filings of ``message_id``, ``failed/`` then the archives.
+
+    Copies in other lanes aren't read, so an unreadable item on its
+    way to quarantine keeps its own error.
+    """
+    copies = []
+    for directory in _failed_directories(root):
+        path = os.path.join(directory, f"{message_id}.json")
+        if os.path.lexists(path):
+            copies.append(_StandingItem(
+                message_id, path,
+                _load(path, max_artifact_bytes=max_artifact_bytes), "failed"))
+    return copies
+
+
+def _merge_queue_copies(message_id: str, copies: list[_StandingItem]) -> dict[str, object]:
+    """The one document several copies settle as, as in Rust.
+
+    The first copy is the base, and the rest can only make the
+    record more careful: typing stamps and possibly-submitted
+    flags join, attempt counts take their maximum, an operator's
+    release stands, and the reach verdict keeps the answer that
+    bars the most. Copies that disagree on the prompt itself
+    aren't one prompt, so they refuse rather than lose a copy.
+    """
+    if not copies:
+        raise AgentDeliveryError(f"message {message_id} has no queue copy to settle")
+    for field in ("text", "raw_text", DELIVERY_ORDER, "raw_slash"):
+        seen = [copy.document[field] for copy in copies if field in copy.document]
+        if any(value != seen[0] for value in seen[1:]):
+            raise AgentDeliveryError(
+                f"message {message_id} has duplicate queue copies that disagree on "
+                f"{field} ({', '.join(copy.path for copy in copies)}); nothing was "
+                "moved, so inspect the copies and remove the one that isn't this prompt")
+    merged = dict(copies[0].document)
+    for copy in copies[1:]:
+        for field, value in copy.document.items():
+            merged.setdefault(field, value)
+    for field in ("possibly_submitted", "typing_began", "probable_misroute",
+                  "recipient_changed"):
+        if any(copy.document.get(field) is True for copy in copies):
+            merged[field] = True
+    for field in ("delivery_attempts", "tui_delivery_attempts", "stranded_passes",
+                  "blocked_passes", "requeues"):
+        counts = [copy.document[field] for copy in copies
+                  if type(copy.document.get(field)) is int
+                  and cast(int, copy.document[field]) >= 0]
+        if counts:
+            merged[field] = max(cast(list[int], counts))
+    for field, earliest in (("queued_at", True), (DELIVERY_ORDER_HELD_AT, True),
+                            ("delivery_failed_at", False), ("requeued_at", False)):
+        times = [seconds for copy in copies
+                 if (seconds := _finite_seconds(copy.document.get(field))) is not None]
+        if times:
+            merged[field] = min(times) if earliest else max(times)
+    bounds = [copy.document["not_after"] for copy in copies
+              if type(copy.document.get("not_after")) is int
+              and cast(int, copy.document["not_after"]) >= 0]
+    if bounds:
+        merged["not_after"] = min(cast(list[int], bounds))
+    released = next((copy for copy in copies if isinstance(
+        copy.document.get(DELIVERY_ORDER_RELEASED_AT), (int, float))
+        and not isinstance(copy.document.get(DELIVERY_ORDER_RELEASED_AT), bool)), None)
+    if released is not None:
+        merged[DELIVERY_ORDER_RELEASED_AT] = released.document[DELIVERY_ORDER_RELEASED_AT]
+        if DELIVERY_ORDER_RELEASE_REASON in released.document:
+            merged[DELIVERY_ORDER_RELEASE_REASON] = (
+                released.document[DELIVERY_ORDER_RELEASE_REASON])
+        else:
+            merged.pop(DELIVERY_ORDER_RELEASE_REASON, None)
+    misroutes = [copy.document["misroutes"] for copy in copies
+                 if isinstance(copy.document.get("misroutes"), list)]
+    if misroutes:
+        merged["misroutes"] = max(cast(list[list[object]], misroutes), key=len)
+    ranks = {REACHED_PROVEN: 3, REACHED_UNPROVEN: 2, REACHED_PROVEN_NOT: 1}
+    ranked = [(ranks.get(reached_target_of(copy.document) or "", 0), -at, copy)
+              for at, copy in enumerate(copies)]
+    rank, _at, winner = max(ranked, key=lambda entry: (entry[0], entry[1]))
+    if rank:
+        for field in ("reached_target", "reached_pane", "reached_pane_evidence",
+                      "reached_other"):
+            if field in winner.document:
+                merged[field] = winner.document[field]
+            else:
+                merged.pop(field, None)
+        verdict = reached_target_of(winner.document)
+        if verdict is not None:
+            merged.setdefault("reached_target", verdict)
+            merged.setdefault(
+                "reached_pane", "no" if verdict == REACHED_PROVEN_NOT else "yes")
+        if any(reached_target_of(copy.document) is not None
+               and _is_legacy_reach(copy.document) for copy in copies):
+            merged["reached_legacy"] = True
+        else:
+            merged.pop("reached_legacy", None)
+    error = next((copy for copy in copies if str(
+        copy.document.get("delivery_error") or "").startswith("out_of_attempts:")), None)
+    if error is None:
+        error = next((copy for copy in copies
+                      if copy.document.get("possibly_submitted") is True
+                      and "delivery_error" in copy.document), None)
+    if error is not None:
+        merged["delivery_error"] = error.document["delivery_error"]
+    elif merged.get("possibly_submitted") is True:
+        merged.pop("delivery_error", None)
+    return merged
+
+
+def _remove_queue_copy(path: str) -> None:
+    """Remove one copy and its sidecar; a copy already gone is done."""
+    changed = False
+    for target in (path, path + ".error"):
+        try:
+            os.unlink(target)
+            changed = True
+        except FileNotFoundError:
+            pass
+    if changed:
+        _fsync_dir(os.path.dirname(path))
+
+
+def _transition_into_failed(
+    root: str, path: str, *, max_artifact_bytes: int | None = None,
+) -> str:
+    """File ``path`` in ``failed/``, consolidating every filing copy.
+
+    The caller wrote the final document first and holds the delivery
+    lock. A plain rename would refuse the destination forever when
+    ``failed/`` already holds the identifier, and would leave an
+    archive holding beside a new filing when it doesn't. An
+    unreadable item with no duplicate keeps the old quarantine
+    exactly, since its bytes are the record.
+    """
+    filename = os.path.basename(path)
+    message_id = filename[:-5] if filename.endswith(".json") else filename
+    destination = os.path.join(root, "failed", filename)
+    filings = [copy for copy in _failed_filings_for(root, message_id, max_artifact_bytes)
+               if copy.path != path]
+    if not filings:
+        _transition(path, destination, max_artifact_bytes=max_artifact_bytes)
+        return destination
+    source = _StandingItem(
+        message_id, path, _load(path, max_artifact_bytes=max_artifact_bytes), "failed")
+    copies = [*filings, source] if filings[0].path == destination else [source, *filings]
+    merged = _merge_queue_copies(message_id, copies)
+    if os.path.isfile(destination):
+        _atomic_json(destination, merged, max_artifact_bytes=max_artifact_bytes)
+        _remove_queue_copy(path)
+    else:
+        _atomic_json(path, merged, max_artifact_bytes=max_artifact_bytes)
+        _transition(path, destination, max_artifact_bytes=max_artifact_bytes)
+    for copy in filings:
+        if copy.path != destination:
+            _remove_queue_copy(copy.path)
+    return destination
+
+
+def _transition_into_processed(
+    root: str, path: str, *, max_artifact_bytes: int | None = None,
+) -> str:
+    """File the delivered item at ``path``, removing stale copies.
+
+    A confirmed delivery outranks a filing, a pending duplicate and
+    a cancelled copy. The copies are checked against the delivered
+    record before anything moves, though, so a duplicate that isn't
+    this prompt refuses rather than vanishing, and an in-flight
+    copy other than ``path`` refuses because a drain may be typing
+    it now. The caller holds the delivery lock.
+    """
+    filename = os.path.basename(path)
+    message_id = filename[:-5] if filename.endswith(".json") else filename
+    destination = os.path.join(root, "processed", filename)
+    # A lone delivery moves without a reread: the drain may have
+    # written a stamp JSON can't read back, and a rename never cared.
+    standing = [
+        os.path.join(directory, filename)
+        for directory in (
+            *(os.path.join(root, lane) for lane in (
+                "inbox", "inbox.v2", "inflight", "processed", "failed", "cancelled")),
+            *_failed_directories(root)[1:])
+        if os.path.lexists(os.path.join(directory, filename))]
+    if standing == [path] and not os.path.lexists(
+            os.path.join(root, "cancel", filename)):
+        _transition(path, destination, max_artifact_bytes=max_artifact_bytes)
+        return destination
+    copies = _queue_copies_for(root, message_id, max_artifact_bytes)
+    source = next((copy for copy in copies if copy.path == path), None)
+    if source is None:
+        source = _StandingItem(
+            message_id, path, _load(path, max_artifact_bytes=max_artifact_bytes),
+            "delivered")
+    inflight = next((copy for copy in copies
+                     if copy.phase == "inflight" and copy.path != path), None)
+    if inflight is not None:
+        raise AgentDeliveryError(
+            f"message {message_id} also stands in flight at {inflight.path}, so its "
+            "delivery can't settle the other copies yet; nothing was moved")
+    _merge_queue_copies(
+        message_id, [source, *[copy for copy in copies if copy.path != path]])
+    _record_holds_before_consolidation(root, message_id, copies, max_artifact_bytes)
+    if os.path.isfile(destination) and destination != path:
+        _remove_queue_copy(path)
+    elif destination != path:
+        _transition(path, destination, max_artifact_bytes=max_artifact_bytes)
+    for copy in copies:
+        if copy.path not in (path, destination):
+            _remove_queue_copy(copy.path)
+    # Only the processed record stands now, so the tombstone is
+    # spent; the state check keeps a copy that arrived meanwhile
+    # from losing its tombstone to this move.
+    _consume_spent_tombstone(root, filename)
+    return destination
+
+
+def _settle_processed_copies(
+    root: str, message_id: str, max_artifact_bytes: int | None = None,
+) -> bool:
+    """Remove stale copies beside a processed record; any stood there?
+
+    The caller holds the delivery lock, or the manager's lock where
+    this edition's send paths take that instead. An in-flight copy
+    is left to its drain.
+    """
+    copies = _queue_copies_for(root, message_id, max_artifact_bytes)
+    processed = next((copy for copy in copies if copy.phase == "delivered"), None)
+    if processed is None or any(copy.phase == "inflight" for copy in copies):
+        return False
+    stale = len(copies) > 1 or os.path.isfile(
+        os.path.join(root, "cancel", f"{message_id}.json"))
+    if stale:
+        _record_delivery_order_holds(root, max_artifact_bytes)
+        _transition_into_processed(
+            root, processed.path, max_artifact_bytes=max_artifact_bytes)
+    return stale
+
+
 def _quarantine_raw(
     path: str, failed: str, *, outcome: str, error: str, max_artifact_bytes: int | None = None,
 ) -> str:
@@ -3758,7 +4122,8 @@ def _quarantine_raw(
     )
     if max_artifact_bytes is not None:
         _serialized_json(metadata, max_artifact_bytes)
-    _transition(path, destination, max_artifact_bytes=max_artifact_bytes)
+    destination = _transition_into_failed(
+        os.path.dirname(failed), path, max_artifact_bytes=max_artifact_bytes)
     _atomic_json(destination + ".error", metadata, max_artifact_bytes=max_artifact_bytes)
     return basename[:-5] if basename.endswith(".json") else basename
 
@@ -4272,10 +4637,8 @@ def _recover_inflight(inflight: str, failed: str, *, max_artifact_bytes: int | N
         if _claim_owner_alive(inflight, name):
             # A live claim by a concurrent drain (#1480): leave it for its owner.
             continue
-        destination = os.path.join(failed, name)
-        _transition(source, destination, max_artifact_bytes=max_artifact_bytes)
         try:
-            document = _load(destination, max_artifact_bytes=max_artifact_bytes)
+            document = _load(source, max_artifact_bytes=max_artifact_bytes)
         except AgentDeliveryError:
             document = None
         if document is not None:
@@ -4294,11 +4657,15 @@ def _recover_inflight(inflight: str, failed: str, *, max_artifact_bytes: int | N
                           "delivery_claimed_at"):
                 document.pop(field, None)
             try:
-                _atomic_json(destination, document, max_artifact_bytes=max_artifact_bytes)
+                _atomic_json(source, document, max_artifact_bytes=max_artifact_bytes)
             except AgentDeliveryError:
                 # The quarantine stands on its sidecar alone when the record cannot
                 # be rewritten within the artifact bound.
                 pass
+        # A filing an older queue already holds merges with the claim
+        # instead of refusing its destination on every drain.
+        destination = _transition_into_failed(
+            os.path.dirname(inflight), source, max_artifact_bytes=max_artifact_bytes)
         _failed_metadata(
             destination, outcome="possibly_submitted",
             error="recovered an inflight prompt after process restart; refusing automatic resubmission",
@@ -4339,9 +4706,9 @@ def existing_id(
     """Where an explicit id already stands: ``(state, document, path)`` or ``None``.
 
     The path travels with the document because an acknowledged barrier
-    sits in a dated archive, and a recheck that wrote ``failed/`` from
-    the identifier alone would leave the archived copy holding beside
-    whatever the recheck made (#2874).
+    sits in a dated archive, and the merge travels too because an
+    older queue can hold several filing copies whose stamps have to
+    decide the recheck together (#2874).
     """
     if _MESSAGE_ID.fullmatch(message_id) is None:
         raise AgentDeliveryError(
@@ -4351,12 +4718,24 @@ def existing_id(
     found = _phase_paths(root, message_id)
     if not found:
         # An acknowledged barrier still holds its queue, so a same-id
-        # resend answers that filing rather than queue a second teaching.
-        archived = _archived_failed(root, message_id, max_artifact_bytes)
-        if archived is not None and _barrier_rank(archived[1], message_id) is not None:
-            return "failed", archived[1], archived[0]
+        # resend answers that filing rather than queue a second
+        # teaching. Ordinary archives stay acknowledged, and several
+        # barrier archives answer as the one filing they are.
+        try:
+            copies = _failed_filings_for(root, message_id, max_artifact_bytes)
+        except AgentDeliveryError:
+            # A lone torn archive stays forensic; a duplicate refuses.
+            if sum(os.path.lexists(os.path.join(directory, f"{message_id}.json"))
+                   for directory in _failed_directories(root)) > 1:
+                raise
+            return None
+        if any(_barrier_rank(copy.document, message_id) is not None for copy in copies):
+            return "failed", _merge_queue_copies(message_id, copies), copies[0].path
         return None
     state, path = found[0]
+    if state == "failed":
+        copies = _failed_filings_for(root, message_id, max_artifact_bytes)
+        return "failed", _merge_queue_copies(message_id, copies), copies[0].path
     return state, _load(path, max_artifact_bytes=max_artifact_bytes), path
 
 
@@ -4539,7 +4918,11 @@ def _receipt_document(
             RECEIPT_UNKNOWN, None,
         )
     state, path = found[0]
-    document = _load(path, max_artifact_bytes=max_artifact_bytes)
+    # A failed answer merges every filing copy, as the recheck does.
+    document = (_merge_queue_copies(
+        message_id, _failed_filings_for(root, message_id, max_artifact_bytes))
+        if state == "failed"
+        else _load(path, max_artifact_bytes=max_artifact_bytes))
     receipt: dict[str, object] = {
         "message_id": message_id,
         "sender": _sender_of(document),
@@ -4580,7 +4963,7 @@ def _receipt_document(
             # there is a hand edit.
             "deadline": (not_after / 1000.0 if not_after is not None else None)
             if DELIVERY_ORDER in document or gate is not None
-            or _delivery_order_held(document) else deadline,
+            or _barrier_has_held(root, document, max_artifact_bytes) else deadline,
             "resend": ("no: it is held untyped by a delivery order, and a drain types "
                        "it when that order allows; the reason names what has to "
                        "change first" if gate is not None
@@ -4590,14 +4973,13 @@ def _receipt_document(
     if state == "inflight":
         receipt.update({
             "state": "inflight", "queued_at": queued_at,
-            # An exemption doesn't end when a drain claims the
-            # prompt, so an in-flight barrier and stamped ordinary
-            # work carry no bound the pending copy wouldn't have
-            # promised either. The claim keeps the stamp and expiry
-            # honours it; this reader was the only one that forgot.
+            # An exemption doesn't end when a drain claims the item:
+            # an in-flight barrier, and ordinary work a barrier has
+            # held, carry no bound the pending receipt wouldn't have
+            # promised them either.
             "deadline": (not_after / 1000.0 if not_after is not None else None)
-            if DELIVERY_ORDER in document or _delivery_order_held(document)
-            else deadline,
+            if DELIVERY_ORDER in document
+            or _barrier_has_held(root, document, max_artifact_bytes) else deadline,
             "resend": "no: a drain is typing it now",
         })
         return receipt, RECEIPT_IN_TRANSIT, None
@@ -4669,7 +5051,20 @@ def _receipt_document(
             "reached_target": verdict,
             "reached_other": document.get("reached_other"),
             "reached_pane_evidence": document.get("reached_pane_evidence"),
-            "resend": _failed_resend(root, message_id, resends.get(verdict or "", bare),
+            "resend": _failed_resend(root, message_id, (
+                # The recheck can still prove arrival here, but never
+                # non-arrival, so don't invite a requeue that won't happen.
+                # Beside a journal it waits for the rerun, as the
+                # ordinary sentences do.
+                ("not yet: this filing reached the delivery-attempt bound, so once the "
+                 "journal completes, a same-id resend can only reclassify it delivered "
+                 "on transcript proof, never requeue it, and never send it under a "
+                 "new id" if journal else
+                 "not yet: this filing reached the delivery-attempt bound, so a same-id "
+                 "resend can only reclassify it delivered on transcript proof, never "
+                 "requeue it, and never send it under a new id")
+                if _attempt_bound_filing(document) and verdict != REACHED_PROVEN
+                else resends.get(verdict or "", bare)),
                                      max_artifact_bytes, context),
         })
         return receipt, RECEIPT_FAILED, None
@@ -4693,11 +5088,25 @@ def requeue_failed_id(
     Only a same-id resend whose recheck proved non-arrival calls this. The caller
     holds the queue's delivery lock (the send paths serialize explicit ids).
     """
-    # The caller names the filing it rechecked, archive included:
-    # deriving failed/ from the identifier could move a different copy.
-    failed_path = filing
+    # The caller names the filing it rechecked, archive included,
+    # and every filing copy settles with it. A copy in another phase
+    # refuses by name instead, because each one contradicts the
+    # proven non-arrival in its own way.
     _record_delivery_order_holds(root, max_artifact_bytes)
-    document = _load(failed_path, max_artifact_bytes=max_artifact_bytes)
+    copies = _queue_copies_for(root, message_id, max_artifact_bytes)
+    filings = [copy for copy in copies if copy.phase == "failed"]
+    other = [copy for copy in copies if copy.phase != "failed"]
+    if other:
+        raise AgentDeliveryError(
+            f"message {message_id} also stands outside its failed filings "
+            f"({', '.join(copy.path for copy in other)}), so it will not be "
+            "requeued until those copies are settled; nothing was moved")
+    if not any(copy.path == filing for copy in filings):
+        raise AgentDeliveryError(
+            f"message {message_id} has no failed filing at {filing}, so nothing "
+            "was requeued")
+    failed_path = filings[0].path
+    document = _merge_queue_copies(message_id, filings)
     if "raw_slash" in document:
         # #2838, defence in depth beside arrival_recheck: stripping a typed
         # filing's stamps here would hand a later Rust drain a command to
@@ -4743,6 +5152,10 @@ def requeue_failed_id(
     destination = os.path.join(root, lane, f"{message_id}.json")
     os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
     _atomic_json(failed_path, document, max_artifact_bytes=max_artifact_bytes)
+    # The cleaned record is durable on the canonical copy before the
+    # duplicates go, so a crash here leaves a set a rerun can finish.
+    for copy in filings[1:]:
+        _remove_queue_copy(copy.path)
     _transition(failed_path, destination, max_artifact_bytes=max_artifact_bytes)
     try:
         os.unlink(failed_path + ".error")
@@ -4757,12 +5170,29 @@ def reclassify_failed_delivered(
     """Reclassify a failed filing as delivered on transcript proof (#2875)."""
     if not os.path.isfile(filing):
         return False
-    # The filing the caller proved, never a same-id copy derived from
-    # the identifier. The work it held takes its exemption first, since
-    # proof can release a queue without any drain running.
-    failed_path = filing
+    # The work the filing held takes its exemption first, since proof
+    # can release a queue without any drain running. Every copy is
+    # then judged before anything is rewritten: the old scan rewrote
+    # an archive as queued, dropped its possibly-submitted flag, and
+    # swallowed the duplicate transition's failure, so no later scan
+    # would even try it.
     _record_delivery_order_holds(root, max_artifact_bytes)
-    document = _load(failed_path, max_artifact_bytes=max_artifact_bytes)
+    copies = _queue_copies_for(root, message_id, max_artifact_bytes)
+    filings = [copy for copy in copies if copy.phase == "failed"]
+    if not any(copy.path == filing for copy in filings):
+        return False
+    _merge_queue_copies(message_id, copies)
+    if any(copy.phase == "delivered" for copy in copies):
+        # The processed record is the proof, and the filings beside
+        # it are stale.
+        return _settle_processed_copies(root, message_id, max_artifact_bytes)
+    inflight = next((copy for copy in copies if copy.phase == "inflight"), None)
+    if inflight is not None:
+        raise AgentDeliveryError(
+            f"message {message_id} also stands in flight at {inflight.path}, so "
+            "transcript proof can't settle its filings yet; nothing was moved")
+    failed_path = filings[0].path
+    document = _merge_queue_copies(message_id, filings)
     if "raw_slash" in document:
         return False  # #2838: an echo never reclassifies a bare slash command
     document["transcript_proof"] = proof
@@ -4776,22 +5206,65 @@ def reclassify_failed_delivered(
     document.pop("recipient_changed", None)
     _record_reach(document, REACHED_PROVEN, proof, pane)
     _atomic_json(failed_path, document, max_artifact_bytes=max_artifact_bytes)
-    _transition(
-        failed_path, os.path.join(root, "processed", f"{message_id}.json"),
-        max_artifact_bytes=max_artifact_bytes,
-    )
-    try:
-        os.unlink(failed_path + ".error")
-    except OSError:
-        pass
+    # The other filings, a pending duplicate and a cancelled copy go
+    # with the move, so proof can't leave a barrier holding beside
+    # the processed record it just made.
+    _transition_into_processed(root, failed_path, max_artifact_bytes=max_artifact_bytes)
     return True
+
+
+def _has_reclassification_work(root: str, max_artifact_bytes: int | None) -> bool:
+    """Whether ``reclassify_unproven`` could act on anything standing here.
+
+    The candidates are the ones that scan reads: the failed lane plus
+    the holding barriers an archive may have taken out of it. A
+    possibly-submitted filing may earn transcript proof, and any
+    identifier standing in more than one copy may need the processed
+    record's settlement or the duplicates' refusal, torn and
+    disagreeing copies included. A lone filing that wasn't possibly
+    submitted is the one candidate reclassification always passes
+    over, malformed filings included: one bad file that listdir
+    happens to return first must not hide the work beside it (#3412).
+    """
+    failed = os.path.join(root, "failed")
+    paths = [os.path.join(failed, name) for name in sorted(os.listdir(failed))
+             if name.endswith(".json")] if os.path.isdir(failed) else []
+    barriers = _holding_failed_barriers(root, max_artifact_bytes)
+    if any(barrier.document.get("possibly_submitted") is True for barrier in barriers):
+        return True
+    for path in paths:
+        try:
+            filing = _load(path, max_artifact_bytes=max_artifact_bytes)
+        except (AgentDeliveryError, OSError):
+            continue
+        if filing.get("possibly_submitted") is True:
+            return True
+    paths += [barrier.path for barrier in barriers if barrier.path not in paths]
+    identifiers: list[str] = []
+    for path in paths:
+        identifier = os.path.basename(path)[:-5]
+        if identifier not in identifiers:
+            identifiers.append(identifier)
+    directories = [os.path.join(root, lane) for lane in (
+        "inbox", "inbox.v2", "inflight", "processed", "failed", "cancelled")]
+    directories += _failed_directories(root)[1:]
+    return any(
+        sum(os.path.lexists(os.path.join(directory, f"{identifier}.json"))
+            for directory in directories) > 1
+        for identifier in identifiers)
 
 
 def reclassify_unproven(
     client: HerdrClient, info: AgentPaneInfo, root: str, *,
     max_artifact_bytes: int | None = None,
 ) -> list[str]:
-    """Reclassify filings the target's transcript region now proves delivered (#2875)."""
+    """Reclassify filings the target's transcript region now proves delivered (#2875).
+
+    A filing that can't be read or proved stays filed, and one beside
+    a live claim waits for its drain. A settlement that starts and
+    then fails raises instead, because the copies were judged whole
+    before anything moved.
+    """
     reclassified: list[str] = []
     failed = os.path.join(root, "failed")
     paths = [os.path.join(failed, name) for name in sorted(os.listdir(failed))
@@ -4800,12 +5273,43 @@ def reclassify_unproven(
     # still be able to release it; ordinary archives stay acknowledged.
     paths += [barrier.path for barrier in _holding_failed_barriers(root, max_artifact_bytes)
               if barrier.path not in paths]
+    identifiers: list[str] = []
     for path in paths:
-        name = os.path.basename(path)
+        identifier = os.path.basename(path)[:-5]
+        if identifier not in identifiers:
+            identifiers.append(identifier)
+    for identifier in identifiers:
         try:
-            document = _load(path, max_artifact_bytes=max_artifact_bytes)
+            copies = _queue_copies_for(root, identifier, max_artifact_bytes)
         except AgentDeliveryError:
+            # A lone torn filing stays filed. An unreadable duplicate
+            # beside a readable one refuses by name instead, because
+            # proof mustn't outrun it.
+            standing = sum(
+                os.path.lexists(os.path.join(directory, f"{identifier}.json"))
+                for directory in (
+                    os.path.join(root, lane) for lane in (
+                        "inbox", "inbox.v2", "inflight", "processed", "failed",
+                        "cancelled")))
+            standing += sum(
+                os.path.lexists(os.path.join(directory, f"{identifier}.json"))
+                for directory in _failed_directories(root)[1:])
+            if standing > 1:
+                raise
             continue
+        if any(copy.phase == "inflight" for copy in copies):
+            continue
+        filings = [copy for copy in copies if copy.phase == "failed"]
+        if not filings:
+            continue
+        if any(copy.phase == "delivered" for copy in copies):
+            if reclassify_failed_delivered(
+                    root, identifier, filings[0].path,
+                    "the processed record already proves delivery", info.pane_id,
+                    max_artifact_bytes=max_artifact_bytes):
+                reclassified.append(identifier)
+            continue
+        document = _merge_queue_copies(identifier, filings)
         if document.get("possibly_submitted") is not True:
             continue
         try:
@@ -4815,11 +5319,11 @@ def reclassify_unproven(
             # it never aborts the drain that asked.
             continue
         if proof and reclassify_failed_delivered(
-            root, name[:-5], path, proof, info.pane_id, max_artifact_bytes=max_artifact_bytes,
+            root, identifier, filings[0].path, proof, info.pane_id,
+            max_artifact_bytes=max_artifact_bytes,
         ):
-            reclassified.append(name[:-5])
+            reclassified.append(identifier)
     return reclassified
-
 
 #: Consecutive drain passes recording the same permanent blocked class with the
 #: screen settled between passes after which the prompt is filed failed (#2874).
@@ -5032,8 +5536,8 @@ def _file_blocked(
                   "delivery_claimed_at", "inflight_at"):
         document.pop(field, None)
     _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
-    failed_path = os.path.join(root, "failed", os.path.basename(path))
-    _transition(path, failed_path, max_artifact_bytes=max_artifact_bytes)
+    failed_path = _transition_into_failed(
+        root, path, max_artifact_bytes=max_artifact_bytes)
     _failed_metadata(
         failed_path, outcome="possibly_submitted", error=filed_detail,
         max_artifact_bytes=max_artifact_bytes,
@@ -5104,8 +5608,7 @@ def expire_pending(
                 if not settled_read:
                     settled = _latest_settled_barrier(root, max_artifact_bytes)
                     settled_read = True
-                if settled is not None and isinstance(queued_at, (int, float)) \
-                        and float(queued_at) <= settled:
+                if _settled_barrier_held(document, settled):
                     document[DELIVERY_ORDER_HELD_AT] = now_seconds
                     _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
                     continue
@@ -5618,8 +6121,8 @@ def _file_invalid_order(
     if typing_began:
         document["typing_began"] = True
     _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
-    failed_path = os.path.join(failed, os.path.basename(path))
-    _transition(path, failed_path, max_artifact_bytes=max_artifact_bytes)
+    failed_path = _transition_into_failed(
+        os.path.dirname(failed), path, max_artifact_bytes=max_artifact_bytes)
     _failed_metadata(failed_path, outcome="invalid_message", error=detail,
                      max_artifact_bytes=max_artifact_bytes)
     return detail
@@ -5667,8 +6170,8 @@ def _file_out_of_attempts(
     if typing_began:
         document["typing_began"] = True
     _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
-    failed_path = os.path.join(failed, os.path.basename(path))
-    _transition(path, failed_path, max_artifact_bytes=max_artifact_bytes)
+    failed_path = _transition_into_failed(
+        os.path.dirname(failed), path, max_artifact_bytes=max_artifact_bytes)
     _failed_metadata(failed_path, outcome="possibly_submitted", error=detail,
                      max_artifact_bytes=max_artifact_bytes)
 
@@ -5868,45 +6371,26 @@ def _drain(
             cancelled.extend(expire_pending(
                 root, pending_expiry, time.time(), max_artifact_bytes=max_artifact_bytes))
         try:
-            # A queue with no possibly-submitted filing has nothing to
-            # reclassify, and resolving the pane costs several Herdr calls
-            # under the locks. The failed lane plus the holding barriers
-            # an archive may have taken out of it, read under delivery,
-            # decide that exactly. A malformed filing skips on its own,
-            # as it does in reclassify_unproven itself: one bad file that
-            # listdir happens to return first must not skip the proof work
-            # for a good filing beside it (#3412).
-            failed_dir = os.path.join(root, "failed")
-            possibly = False
-            if os.path.isdir(failed_dir):
-                for name in os.listdir(failed_dir):
-                    if not name.endswith(".json"):
-                        continue
-                    try:
-                        filing = _load(os.path.join(failed_dir, name),
-                                       max_artifact_bytes=max_artifact_bytes)
-                    except (AgentDeliveryError, OSError):
-                        continue
-                    if filing.get("possibly_submitted") is True:
-                        possibly = True
-                        break
-            if not possibly:
-                possibly = any(
-                    barrier.document.get("possibly_submitted") is True
-                    for barrier in _holding_failed_barriers(root, max_artifact_bytes))
-            if possibly:
-                reclassified.extend(reclassify_unproven(
-                    client, resolve_target(client, target), root,
-                    max_artifact_bytes=max_artifact_bytes))
-                # An item recovery had just quarantined leaves that list
-                # too, because it isn't retained in failed/ any more.
-                quarantined[:] = [i for i in quarantined if i not in reclassified]
-                delivered.extend(reclassified)
+            # A queue whose filings reclassification couldn't touch has
+            # nothing for it to do, and resolving the pane costs several
+            # Herdr calls under the locks (#3412). Only the scan and the
+            # resolve are best-effort here; the settlement below isn't.
+            proof_info = (resolve_target(client, target)
+                          if _has_reclassification_work(root, max_artifact_bytes)
+                          else None)
         except Exception:
-            # Reclassification is best-effort proof work (#2874/#2875): a
-            # target or screen that cannot be read leaves filings as they
-            # stand and never aborts the drain.
-            pass
+            # A target that cannot be read proves nothing and leaves
+            # filings as they stand (#2874/#2875). A settlement that
+            # starts is another matter: its failure reaches the drain
+            # rather than leaving a rewritten archive nobody retries.
+            proof_info = None
+        if proof_info is not None:
+            reclassified.extend(reclassify_unproven(
+                client, proof_info, root, max_artifact_bytes=max_artifact_bytes))
+            # An item recovery had just quarantined leaves that list
+            # too, because it isn't retained in failed/ any more.
+            quarantined[:] = [i for i in quarantined if i not in reclassified]
+            delivered.extend(reclassified)
         # Recovery, expiry and reclassification above can each settle
         # the last copy a tombstone named, and an older revive could
         # leave one standing beside a settled copy outright. The
@@ -6382,10 +6866,7 @@ def _drain(
                                 document["confirmed_at"] = time.time()
                                 document["delivery_pane"] = info.pane_id
                                 _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                                _transition(
-                                    inflight_path, os.path.join(processed, os.path.basename(path)),
-                                    max_artifact_bytes=max_artifact_bytes,
-                                )
+                                _transition_into_processed(root, inflight_path, max_artifact_bytes=max_artifact_bytes)
                                 delivered.append(identifier)
                                 break
                             attempts += 1
@@ -6404,8 +6885,8 @@ def _drain(
                                 typing_began=True,
                             )
                             _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                            failed_path = os.path.join(failed, os.path.basename(path))
-                            _transition(inflight_path, failed_path, max_artifact_bytes=max_artifact_bytes)
+                            failed_path = _transition_into_failed(
+                                root, inflight_path, max_artifact_bytes=max_artifact_bytes)
                             retained_path = failed_path
                             _failed_metadata(
                                 failed_path, outcome="possibly_submitted", error=str(misroute_error),
@@ -6456,10 +6937,7 @@ def _drain(
                             document["confirmed_at"] = time.time()
                             document["delivery_pane"] = info.pane_id
                             _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                            _transition(
-                                inflight_path, os.path.join(processed, os.path.basename(path)),
-                                max_artifact_bytes=max_artifact_bytes,
-                            )
+                            _transition_into_processed(root, inflight_path, max_artifact_bytes=max_artifact_bytes)
                             delivered.append(identifier)
                             break
                         attempts += 1
@@ -6490,8 +6968,8 @@ def _drain(
                                       "delivery_claimed_at"):
                             document.pop(field, None)
                         _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                        failed_path = os.path.join(failed, os.path.basename(path))
-                        _transition(inflight_path, failed_path, max_artifact_bytes=max_artifact_bytes)
+                        failed_path = _transition_into_failed(
+                            root, inflight_path, max_artifact_bytes=max_artifact_bytes)
                         retained_path = failed_path
                         _failed_metadata(
                             failed_path, outcome="possibly_submitted", error=str(submitted_error),
@@ -6514,10 +6992,7 @@ def _drain(
                         document["confirmed_at"] = time.time()
                         document["delivery_pane"] = info.pane_id
                         _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                        _transition(
-                            inflight_path, os.path.join(processed, os.path.basename(path)),
-                            max_artifact_bytes=max_artifact_bytes,
-                        )
+                        _transition_into_processed(root, inflight_path, max_artifact_bytes=max_artifact_bytes)
                         delivered.append(identifier)
                         break
                     else:
@@ -6767,6 +7242,7 @@ def _answer_existing_id(
     rechecked and requeued under the same id only on proven non-arrival."""
     state, document, filing = existing
     if state == "delivered":
+        _settle_processed_copies(root, message_id, max_artifact_bytes)
         return QueueResult(message_id, (message_id,), (), (), None, "delivered")
     if state == "pending":
         result = drain(client, target, root, **drain_kwargs)  # type: ignore[arg-type]
@@ -6822,9 +7298,13 @@ def _answer_existing_id(
         _record_reach(updated, verdict, evidence, info.pane_id,
                       reached_other=_fresh_peer_in(str(document.get("delivery_error") or "")),
                       typing_began=True, legacy=_is_legacy_reach(document))
-        # The filing the recheck read: writing failed/ for an archived
-        # barrier would duplicate it and leave the archive holding.
+        # The merged record lands on the canonical copy and the
+        # duplicates it absorbed go, so a later look can't read an
+        # archive's older verdict back in.
         _atomic_json(filing, updated, max_artifact_bytes=max_artifact_bytes)
+        for copy in _failed_filings_for(root, message_id, max_artifact_bytes):
+            if copy.path != filing:
+                _remove_queue_copy(copy.path)
     raise _failed_existing_error(
         filing, message_id, document, (verdict, evidence), max_artifact_bytes)
 

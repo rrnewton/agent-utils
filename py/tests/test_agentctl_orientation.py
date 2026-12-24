@@ -2272,3 +2272,230 @@ def test_a_receipt_between_archive_and_publication_names_the_journal(
     _stand_rename_journal(other)
     with pytest.raises(AgentDeliveryError, match="cannot receipt prompt old-1 for reviewer"):
         other.receipt("reviewer", "old-1")
+
+
+def _case(tmp_path: Path, label: str) -> Path:
+    path = tmp_path / label
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _duplicate(queue: Path, lane: str, identifier: str = "teach-1") -> Path:
+    directory = queue / lane
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / f"{identifier}.json"
+    path.write_bytes((queue / "failed" / f"{identifier}.json").read_bytes())
+    return path
+
+
+def test_recovery_and_proof_settle_every_duplicate_filing_copy(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # An untracked claim beside failed/ and an archive used to kill
+    # every drain on the same refused destination, ordinary items
+    # included. Recovery consolidates the set instead, and the
+    # claim's stamps outrank a filing's proven non-arrival.
+    manager, fake = setup(_case(tmp_path, "recover"), monkeypatch)
+    queue = _failed_teaching(manager, fake, monkeypatch, tmp_path / "recover")
+    _duplicate(queue, _ACKED)
+    _duplicate(queue, "inflight")
+    _edit(queue / "inflight" / "teach-1.json", paste_written_at=2.0)
+    result = manager.drain("worker")
+    assert _copies(queue, "teach-1") == [queue / "failed" / "teach-1.json"], result
+    assert manager.drain("worker").delivered == ()  # held, not dying
+
+    queue = tmp_path / "ordinary" / "queue"
+    delivery.enqueue(str(queue), "work", message_id="w-1")
+    (queue / "failed").mkdir(mode=0o700, parents=True, exist_ok=True)
+    (queue / "inflight").mkdir(mode=0o700, parents=True, exist_ok=True)
+    document = json.loads((queue / "inbox" / "w-1.json").read_text())
+    (queue / "inbox" / "w-1.json").unlink()
+    filed = {**document, "reached_target": "proven_not", "reached_pane": "no",
+             "delivery_error": "blocked: nothing was typed"}
+    delivery._atomic_json(str(queue / "failed" / "w-1.json"), filed)
+    delivery._atomic_json(str(queue / "inflight" / "w-1.json"),
+                          {**document, "paste_written_at": 2.0})
+    assert delivery._recover_inflight(str(queue / "inflight"), str(queue / "failed")) == ["w-1"]
+    merged = json.loads((queue / "failed" / "w-1.json").read_text())
+    assert merged["reached_target"] == "proven" and merged["possibly_submitted"] is True
+    assert _copies(queue, "w-1") == [queue / "failed" / "w-1.json"]
+
+    # The drain's proof scan judges the whole set before it rewrites
+    # anything: it used to rewrite the archive as queued, drop its
+    # possibly-submitted flag, and swallow the failure, so no later
+    # scan would even try the barrier it left holding.
+    manager, fake = setup(_case(tmp_path, "proof"), monkeypatch)
+    queue = _failed_teaching(manager, fake, monkeypatch, tmp_path / "proof", aged=True)
+    _duplicate(queue, _ACKED)
+    pane = manager.get("worker").pane_id
+    assert pane is not None
+    fake.transcripts.setdefault(pane, []).append("the teaching")
+    monkeypatch.setattr(fake, "read_screen", fake.read_scrollback)
+    result = manager.drain("worker")
+    assert _copies(queue, "teach-1") == [queue / "processed" / "teach-1.json"], result
+    assert "old-1" in result.delivered and fake.submitted == ["carried work"], result
+
+    # A processed record beside a holding archive needs no transcript
+    # look at all.
+    manager, fake = setup(_case(tmp_path, "processed"), monkeypatch)
+    queue = _failed_teaching(manager, fake, monkeypatch, tmp_path / "processed")
+    _duplicate(queue, _ACKED)
+    os.replace(queue / "failed" / "teach-1.json", queue / "processed" / "teach-1.json")
+    result = manager.drain("worker")
+    assert _copies(queue, "teach-1") == [queue / "processed" / "teach-1.json"], result
+    assert fake.submitted == ["carried work"], result
+
+
+def test_two_archives_requeue_as_one_and_a_conflict_refuses_unwritten(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, fake = setup(_case(tmp_path, "requeue"), monkeypatch)
+    queue = _failed_teaching(manager, fake, monkeypatch, tmp_path / "requeue")
+    for lane in (_ACKED, "failed-archive-2026-12-17"):
+        path = _duplicate(queue, lane)
+        _edit(path, delivery_attempts=1, tui_delivery_attempts=1,
+              delivery_error="blocked", reached_target="proven_not",
+              reached_pane="no", typing_began=False)
+    (queue / "failed" / "teach-1.json").unlink()
+    found = delivery.existing_id(str(queue), "teach-1")
+    assert found is not None and found[0] == "failed"
+    delivery.requeue_failed_id(str(queue), "teach-1", found[2])
+    assert _copies(queue, "teach-1") == [queue / "inbox" / "teach-1.json"]
+    assert manager.drain("worker").delivered == ("teach-1", "old-1")
+
+    # Copies that aren't one prompt refuse by name, with nothing
+    # rewritten: a later scan can try the archive once an operator
+    # has settled the pair.
+    manager, fake = setup(_case(tmp_path, "conflict"), monkeypatch)
+    queue = _failed_teaching(manager, fake, monkeypatch, tmp_path / "conflict")
+    archive = _duplicate(queue, _ACKED)
+    _edit(archive, text="a different prompt")
+    pane = manager.get("worker").pane_id
+    assert pane is not None
+    fake.transcripts.setdefault(pane, []).append("the teaching")
+    with pytest.raises(AgentDeliveryError, match="disagree on text"):
+        manager.drain("worker")
+    stored = json.loads(archive.read_text())
+    assert stored["possibly_submitted"] is True and "transcript_proof" not in stored
+    assert not (queue / "processed" / "teach-1.json").exists()
+    # A requeue beside a pending copy refuses in the same way.
+    _queue_ordered(manager, "worker", "w-1", "work")
+    delivery._atomic_json(str(queue / "failed" / "w-1.json"),
+                          json.loads((queue / "inbox" / "w-1.json").read_text()))
+    with pytest.raises(AgentDeliveryError, match="outside its failed filings"):
+        delivery.requeue_failed_id(str(queue), "w-1", str(queue / "failed" / "w-1.json"))
+
+
+def test_receipts_ask_the_settled_barrier_question_expiry_asks(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Legacy unstamped work, settled by a tombstone alone: a tombstone
+    # carries no text, so this edition's scan used to skip every one
+    # and its receipt promised a bound expiry would rescue.
+    queue = tmp_path / "queue"
+    delivery.enqueue(str(queue), "carried work", message_id="legacy")
+    delivery.enqueue(str(queue), "later work", message_id="later")
+    _edit(queue / "inbox" / "legacy.json", queued_at=1000.0)
+    _edit(queue / "inbox" / "later.json", queued_at=6000.0)
+    (queue / "failed").mkdir(mode=0o700, exist_ok=True)
+    (queue / "cancel").mkdir(mode=0o700, exist_ok=True)
+    delivery._atomic_json(str(queue / "failed" / "teach-1.json"), {
+        "id": "teach-1", "text": "the teaching", "queued_at": 900.0,
+        "delivery_attempts": 3, "possibly_submitted": True,
+        "delivery_error": "out_of_attempts: it will not be retried",
+        "reached_target": "unproven",
+        "delivery_order": {"kind": "barrier", "sequence": 0}})
+    delivery._atomic_json(str(queue / "cancel" / "teach-1.json"), {
+        "id": "teach-1", "reason": "not wanted", "cancelled_at": 5000.0})
+    assert delivery.receipt_document(str(queue), "legacy")[0]["deadline"] is None
+    assert isinstance(delivery.receipt_document(str(queue), "later")[0]["deadline"], float)
+    # Expiry agrees, which is the point of sharing the question.
+    assert delivery.expire_pending(str(queue), 60.0, 100000.0) == ["later"]
+    assert (queue / "inbox" / "legacy.json").exists()
+
+    # The exemption doesn't end at the claim, stamped or legacy, and
+    # an attempt-bound filing's resend can prove arrival and no more.
+    (queue / "inflight").mkdir(mode=0o700, exist_ok=True)
+    for identifier, queued_at, stamped in (("claimed-stamped", 6000.0, True),
+                                           ("claimed-legacy", 1000.0, False),
+                                           ("claimed-later", 6000.0, False)):
+        document: dict[str, object] = {
+            "id": identifier, "text": "work", "queued_at": queued_at}
+        if stamped:
+            document["delivery_order_held_at"] = 6500.0
+        delivery._atomic_json(str(queue / "inflight" / f"{identifier}.json"), document)
+    assert delivery.receipt_document(str(queue), "claimed-stamped")[0]["deadline"] is None
+    assert delivery.receipt_document(str(queue), "claimed-legacy")[0]["deadline"] is None
+    assert isinstance(
+        delivery.receipt_document(str(queue), "claimed-later")[0]["deadline"], float)
+    resend = str(delivery.receipt_document(str(queue), "teach-1")[0]["resend"])
+    assert "never requeue it" in resend, resend
+
+    # A journal hold follows the same answer, so it can't promise
+    # legacy work an ending the queue reader refuses.
+    manager, _fake = setup(_case(tmp_path, "journal"), monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _queue_ordered(manager, "worker", "old-1", "carried work")
+    live = Path(cast(Sessions, manager)._queue("worker"))
+    _edit(live / "inbox" / "old-1.json", queued_at=1000.0)
+    (live / "processed").mkdir(mode=0o700, exist_ok=True)
+    delivery._atomic_json(str(live / "processed" / "teach-1.json"), {
+        "id": "teach-1", "text": "the teaching", "queued_at": 900.0,
+        "confirmed_at": 5000.0,
+        "delivery_order": {"kind": "barrier", "sequence": 0}})
+    record = manager.get("worker")
+    manager._write_rename_journal({
+        "schema": "agentctl-rename/v1", "token": record.token, "old": "worker",
+        "new": "reviewer", "adapter": record.adapter, "pane_id": record.pane_id,
+        "tab_id": record.tab_id, "terminal_id": record.terminal_id,
+        "workspace_id": record.workspace_id, "journal_id": "0" * 32,
+        "started_at": time.time()})
+    held = manager.receipt("worker", "old-1")[0]
+    assert held["deadline"] is None, held
+    assert "pending bound won't set it aside" in str(held["resend"]), held
+
+
+def test_consolidation_stamps_held_work_and_journal_attempt_bound_waits(
+        tmp_path: Path) -> None:
+    # A same-id resend settling stale copies beside an older
+    # processed record runs no drain first, and this edition
+    # doesn't settle a failed barrier's tombstone in general. The
+    # tombstone or cancelled copy is still the artifact that
+    # rescues the work it held, so the consolidation stamps that
+    # work before it takes the artifact away.
+    for label in ("tombstone", "cancelled"):
+        queue = _case(tmp_path, label) / "queue"
+        for lane in ("inbox", "processed", _ACKED, "cancel", "cancelled"):
+            (queue / lane).mkdir(mode=0o700, parents=True, exist_ok=True)
+        teach: dict[str, object] = {
+            "id": "teach-1", "text": "the teaching", "queued_at": 1000.0,
+            "delivery_attempts": 3, "possibly_submitted": True,
+            "delivery_error": "out_of_attempts: it will not be retried",
+            "reached_target": "unproven",
+            "delivery_order": {"kind": "barrier", "sequence": 0}}
+        delivery._atomic_json(str(queue / "processed" / "teach-1.json"),
+                              {**teach, "confirmed_at": 2000.0})
+        delivery._atomic_json(str(queue / _ACKED / "teach-1.json"), teach)
+        if label == "tombstone":
+            delivery._atomic_json(str(queue / "cancel" / "teach-1.json"), {
+                "id": "teach-1", "reason": "lifted", "cancelled_at": 4000.0})
+            # The attempt-bound advice waits for a journal, as the
+            # ordinary recheck sentences do.
+            bound = _case(tmp_path, "bound") / "queue"
+            (bound / "failed").mkdir(mode=0o700, parents=True, exist_ok=True)
+            delivery._atomic_json(str(bound / "failed" / "bound-1.json"),
+                                  {**teach, "id": "bound-1"})
+            resend = str(delivery.receipt_document(
+                str(bound), "bound-1", context="journal")[0]["resend"])
+            assert "once the journal completes" in resend, resend
+            assert "never requeue it" in resend, resend
+        else:
+            delivery._atomic_json(str(queue / "cancelled" / "teach-1.json"),
+                                  {**teach, "cancelled_at": 4000.0})
+        for identifier, at in (("older", 3000.0), ("later", 5000.0)):
+            delivery._atomic_json(str(queue / "inbox" / f"{identifier}.json"), {
+                "id": identifier, "text": "work", "queued_at": at})
+        assert delivery._settle_processed_copies(str(queue), "teach-1")
+        older = json.loads((queue / "inbox" / "older.json").read_text())
+        later = json.loads((queue / "inbox" / "later.json").read_text())
+        assert isinstance(older.get("delivery_order_held_at"), float), older
+        assert "delivery_order_held_at" not in later, later
+        assert _copies(queue, "teach-1") == [queue / "processed" / "teach-1.json"]
+        assert not (queue / "cancel" / "teach-1.json").exists()

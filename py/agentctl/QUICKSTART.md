@@ -80,11 +80,18 @@ while keeping their terminals available for direct inspection.
    or rename journal doesn't fence that cancel, so cancelling the failed
    teaching and rerunning is a real escape, though a busy lifecycle lock
    defers the cancel and the window between archive and publication
-   refuses it by name. A lane with a standing
-   switch or replace journal won't revive this way at all, live or dead:
+   refuses it by name. Duplicate copies an older queue left behind settle
+   as one prompt there, or refuse by name where they disagree on the
+   prompt itself, so recovery and a resend can't leave an archive holding
+   beside the record they just made. A lane with a standing
+   switch or replace journal won't start a new plan this way, live or dead:
    the plan is blocked and names the rerun that finishes its handoff, with
    the inspected escape for a teaching or brief an operator already
-   answered, and that rerun is what brings a dead lane back:
+   answered, and that rerun is what brings a dead lane back. A pending
+   revive beside the journal isn't an exception, since only its owner may
+   finish it, and automatic abandonment and the recovery ladder's restart
+   refuse before anything changes; an explicit `--abandon-candidate` still
+   ends an unproven attempt, and the relaunch after it then refuses:
 
    ```sh
    agentctl revive reviewer --dry-run

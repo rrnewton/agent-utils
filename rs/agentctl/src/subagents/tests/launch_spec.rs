@@ -5155,9 +5155,9 @@ fn a_switch_handoff_rerun_judges_a_cancelled_or_failed_barrier() {
             agent::atomic_json(&queue.join(format!("failed/{id}.json")), &document).unwrap();
             fs::remove_file(queue.join(format!("inbox/{id}.json"))).unwrap();
         }
-        let mut record = fixture.manager().load("worker").unwrap();
-        record.paused = false;
-        fixture.manager().save(&record).unwrap();
+        // The operator's resume is the one write a handoff journal
+        // allows beside it; a guarded save would refuse the pin.
+        fixture.manager().pause("worker", false).unwrap();
         let result = fixture
             .manager()
             .harness_switch(
@@ -5653,9 +5653,9 @@ fn a_switch_handoff_rerun_types_nothing_behind_a_failed_barrier() {
         json!({"id": "arrival-1", "text": "an owner prompt behind the teaching",
                "queued_at": agent_queue::queue::unix_seconds() - 10.0}),
     );
-    let mut record = fixture.manager().load("worker").unwrap();
-    record.paused = false;
-    fixture.manager().save(&record).unwrap();
+    // The operator's resume is the one write a handoff journal
+    // allows beside it; a guarded save would refuse the pin.
+    fixture.manager().pause("worker", false).unwrap();
     forget_typed(&fixture);
     let result = fixture
         .manager()
@@ -5931,9 +5931,9 @@ fn a_plain_restart_refuses_a_published_switch_journal() {
         .manager()
         .cancel_message("worker", &id, "the operator set it aside")
         .unwrap();
-    let mut record = fixture.manager().load("worker").unwrap();
-    record.paused = false;
-    fixture.manager().save(&record).unwrap();
+    // The operator's resume is the one write a handoff journal
+    // allows beside it; a guarded save would refuse the pin.
+    fixture.manager().pause("worker", false).unwrap();
     let result = fixture
         .manager()
         .harness_switch(
@@ -6041,9 +6041,9 @@ fn owed_switch() -> (Fixture, AgentRecord, PathBuf) {
         .manager()
         .cancel_message("worker", &id, "the operator set it aside")
         .unwrap();
-    let mut record = fixture.manager().load("worker").unwrap();
-    record.paused = false;
-    fixture.manager().save(&record).unwrap();
+    // The operator's resume is the one write a handoff journal
+    // allows beside it; a guarded save would refuse the pin.
+    fixture.manager().pause("worker", false).unwrap();
     let result = switch_rerun(&fixture, &after.token, false).unwrap();
     assert!(
         result["notes"].to_string().contains("not delivered"),
@@ -6082,9 +6082,9 @@ fn an_inspected_switch_closes_its_journal_and_a_pending_teaching_keeps_it() {
     // A teaching nobody has answered still keeps the journal,
     // inspected or not, because a drain can land it.
     let (fixture, _before, _result, after) = switch_to_capture_slot("codex", "reported", true);
-    let mut record = fixture.manager().load("worker").unwrap();
-    record.paused = false;
-    fixture.manager().save(&record).unwrap();
+    // The operator's resume is the one write a handoff journal
+    // allows beside it; a guarded save would refuse the pin.
+    fixture.manager().pause("worker", false).unwrap();
     *fixture.client.status.lock().unwrap() = Some("blocked".to_owned());
     let result = switch_rerun(&fixture, &after.token, true).unwrap();
     assert!(
@@ -6499,12 +6499,434 @@ fn a_handoff_journal_beside_a_cleared_marker_never_exits_the_lane() {
     let (fixture, _before, _result, after) = switch_to_capture_slot("codex", "reported", true);
     let mut record = fixture.manager().load("worker").unwrap();
     record.extra.remove("harness_switch");
-    record.paused = false;
-    fixture.manager().save(&record).unwrap();
+    // The crash this stands for cleared the marker as the journal's
+    // owner, and the operator's resume is the one later write a
+    // handoff journal allows.
+    fixture.manager().save_as_owner(&record).unwrap();
+    fixture.manager().pause("worker", false).unwrap();
     forget_typed(&fixture);
     let result = switch_rerun(&fixture, &after.token, false).unwrap();
     assert_eq!(result["notes"], json!([]), "{result}");
     assert_eq!(result["orientation"]["delivered"], true, "{result}");
     assert_eq!(fixture.manager().load("worker").unwrap().token, after.token);
     assert_nothing_typed(&fixture, &["/exit"]);
+}
+
+/// The `exited` copy a crash between the handoff copy and the old
+/// unlink leaves, under the earlier token, as the move wrote it:
+/// the same document, one phase behind.
+fn crash_duplicate(fixture: &Fixture, journal: &Path, old_token: &str) -> PathBuf {
+    let mut old = agent::read_private_json(journal).unwrap();
+    old["phase"] = json!("exited");
+    let path = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{old_token}.json"));
+    agent::atomic_json(&path, &old).unwrap();
+    path
+}
+
+#[test]
+fn a_duplicate_switch_journal_closes_whole_on_success() {
+    // A crash between the atomic handoff copy and the old unlink.
+    // Success used to remove only the exact-token copy and clear
+    // the marker, so the leftover `exited` copy fenced everything
+    // while its own rerun couldn't even reach it past the
+    // distinctness check: only a hand deletion recovered the lane.
+    let (fixture, after, journal) = owed_switch();
+    let old = crash_duplicate(&fixture, &journal, "oldtokenprobe123");
+    forget_typed(&fixture);
+    let result = switch_rerun(&fixture, &after.token, true).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists(), "{result}");
+    assert!(!old.exists(), "the duplicate stands: {result}");
+    assert_eq!(
+        fs::read_dir(fixture.root.join("registry/.restarts"))
+            .map(|entries| entries.count())
+            .unwrap_or_default(),
+        0,
+        "{result}"
+    );
+    let done = fixture.manager().load("worker").unwrap();
+    assert!(!done.extra.contains_key("harness_switch"), "{done:?}");
+    assert_eq!(done.token, after.token);
+    assert_nothing_typed(&fixture, &["/exit"]);
+    // Ordinary again, which is what the leftover used to refuse.
+    let restarted = fixture
+        .manager()
+        .restart("worker", false, TIMEOUT, TIMEOUT)
+        .unwrap();
+    assert_eq!(restarted["action"], "restarted", "{restarted}");
+}
+
+#[test]
+fn a_duplicate_switch_journal_lets_its_rerun_revive_a_dead_lane() {
+    // The claim isn't the only fence a copy has to pass. A lane
+    // that died after the crash comes back through the rerun's own
+    // revive, whose minting round fences strangers again, and its
+    // debt amendment reads the same set; exempting the copy at the
+    // claim alone would still leave the rerun refused one step in.
+    let (fixture, after, journal) = owed_switch();
+    let old = crash_duplicate(&fixture, &journal, "oldtokenprobe321");
+    kill_lane(&fixture, &after);
+    let result = switch_rerun(&fixture, &after.token, true).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists() && !old.exists(), "{result}");
+    assert_eq!(
+        fs::read_dir(fixture.root.join("registry/.restarts"))
+            .map(|entries| entries.count())
+            .unwrap_or_default(),
+        0,
+        "{result}"
+    );
+    let live = fixture.manager().load("worker").unwrap();
+    assert_ne!(live.token, after.token, "the dead lane wasn't revived");
+    assert!(!live.extra.contains_key("harness_switch"), "{live:?}");
+}
+
+#[test]
+fn a_second_switch_operation_is_no_crash_copy() {
+    // Naming the lane isn't what earns the exemption. A journal
+    // for another session is a second operation, whatever phase
+    // it stands in, so the claim refuses it and success can't
+    // sweep it away beside the operation it did finish.
+    let (fixture, after, journal) = owed_switch();
+    let mut other = agent::read_private_json(&journal).unwrap();
+    other["phase"] = json!("exited");
+    other["session"] = json!("another-fresh-session");
+    other["harness_switch"]["session"] = json!("another-fresh-session");
+    let stranger = fixture
+        .root
+        .join("registry/.restarts")
+        .join("othertokenprobe9.json");
+    agent::atomic_json(&stranger, &other).unwrap();
+    let owed = fs::read(&journal).unwrap();
+    let error = switch_rerun(&fixture, &after.token, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert!(error.contains("doesn't own"), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), owed);
+    assert!(stranger.exists(), "the stranger went in a sweep");
+}
+
+#[test]
+fn a_duplicate_replace_journal_never_exits_the_taught_lane_again() {
+    // The replace half is worse in kind: distinctness doesn't
+    // refuse a replace and no idle check runs for a prior journal,
+    // so the leftover `exited` copy took the exit path and
+    // replaced the live, already-taught lane a second time.
+    let fixture = finished_muse("mu-worker");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let brief = composed_brief("mu-worker", "New work");
+    let journal = standing_replace_journal(
+        &fixture,
+        &record,
+        "handoff",
+        "11111111-1111-4111-8111-111111111111",
+        &brief,
+        "New work",
+        "brief-1",
+    );
+    let old = crash_duplicate(&fixture, &journal, "oldtokenprobe456");
+    let queue = fixture.manager().queue("mu-worker").unwrap();
+    queue_item(
+        &queue,
+        "processed",
+        "brief-1",
+        json!({"id": "brief-1", "text": brief, "queued_at": 1.0,
+               "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    );
+    forget_typed(&fixture);
+    let result = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists(), "{result}");
+    assert!(!old.exists(), "the duplicate stands: {result}");
+    assert_eq!(
+        fs::read_dir(fixture.root.join("registry/.restarts"))
+            .map(|entries| entries.count())
+            .unwrap_or_default(),
+        0,
+        "{result}"
+    );
+    let done = fixture.manager().load("mu-worker").unwrap();
+    assert_eq!(done.token, record.token);
+    assert!(!done.extra.contains_key("harness_switch"), "{done:?}");
+    assert_nothing_typed(&fixture, &["/exit", "## Your task"]);
+    assert!(
+        fixture.client.ended.lock().unwrap().is_empty(),
+        "the taught lane was ended again"
+    );
+}
+
+#[test]
+fn a_journal_copy_that_wont_go_leaves_the_handoff_reachable() {
+    // The sweep removes duplicates first and this run's journal
+    // last, so a copy that won't go leaves the exact-token handoff
+    // and the marker standing for the rerun the note names, rather
+    // than manufacturing the leftover-alone shape on its own.
+    use std::os::unix::fs::PermissionsExt as _;
+    let (fixture, after, journal) = owed_switch();
+    let old = crash_duplicate(&fixture, &journal, "oldtokenprobe789");
+    let directory = fixture.root.join("registry/.restarts");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = switch_rerun(&fixture, &after.token, true);
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = result.unwrap();
+    assert!(
+        result["notes"]
+            .to_string()
+            .contains("journals couldn't all be removed"),
+        "{result}"
+    );
+    assert!(journal.exists() && old.exists(), "{result}");
+    assert!(
+        fixture
+            .manager()
+            .load("worker")
+            .unwrap()
+            .extra
+            .contains_key("harness_switch"),
+        "the marker went beside journals that stand"
+    );
+    let result = switch_rerun(&fixture, &after.token, true).unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists() && !old.exists(), "{result}");
+}
+
+#[test]
+fn the_recovery_ladder_refuses_a_switch_journal_before_ending_anything() {
+    // An unattended watcher calls the ladder, which is when
+    // nobody's looking. It used to TERM the harness tree and
+    // relaunch in the same pane without asking the fence, so the
+    // lane came back untaught beside a journal that still stood.
+    let (fixture, after, journal) = owed_switch();
+    let owed = fs::read(&journal).unwrap();
+    forget_typed(&fixture);
+    let environments = fixture.client.environments.lock().unwrap().len();
+    let error = fixture
+        .manager()
+        .restart_with_resume("worker")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert!(
+        error.contains("instead of the recovery ladder's restart"),
+        "{error}"
+    );
+    assert!(error.contains("--orientation-inspected"), "{error}");
+    assert!(
+        fixture.client.ended.lock().unwrap().is_empty(),
+        "the ladder ended the harness behind its refusal"
+    );
+    assert_eq!(
+        fixture.client.environments.lock().unwrap().len(),
+        environments
+    );
+    assert_eq!(fs::read(&journal).unwrap(), owed);
+    assert_eq!(fixture.manager().load("worker").unwrap().token, after.token);
+    assert_nothing_typed(&fixture, &["/exit"]);
+}
+
+#[test]
+fn a_switch_rerun_still_abandons_its_own_dead_candidate() {
+    // The fence on abandonment is for a bare revive. The switch
+    // that wrote the journal may abandon its own dead candidate
+    // and launch again under that journal, or the rerun every
+    // refusal names couldn't finish anything either.
+    let fixture = finished_muse_to_claude("worker");
+    let before = fixture.manager().load("worker").unwrap();
+    super::super::revive::fail_once("launched");
+    assert!(fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "claude-fast",
+            &before.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .is_err());
+    let registry = fixture.root.join("registry");
+    let candidate = agent::read_private_json(
+        &registry
+            .join(".revives")
+            .join(&before.token)
+            .join("new/agent.json"),
+    )
+    .unwrap();
+    let pane = candidate["pane_id"].as_str().unwrap().to_owned();
+    fixture.client.dead_panes.lock().unwrap().insert(pane);
+    fixture
+        .client
+        .started
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    // A bare revive won't abandon it, in a plan or for real.
+    let plan = fixture
+        .manager()
+        .revive("worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("abandoning the interrupted revive's candidate"),
+        "{plan}"
+    );
+    let error = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert!(
+        registry
+            .join(".revives")
+            .join(format!("{}.json", before.token))
+            .exists(),
+        "the bare revive destroyed the attempt behind its refusal"
+    );
+    assert!(!registry.join(".revives/.abandoned").exists());
+    // The switch's own rerun does, and finishes the handoff.
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "claude-fast",
+            &before.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(registry.join(".revives/.abandoned").is_dir(), "{result}");
+    assert_eq!(
+        fs::read_dir(registry.join(".restarts"))
+            .map(|entries| entries.count())
+            .unwrap_or_default(),
+        0,
+        "{result}"
+    );
+    let live = fixture.manager().load("worker").unwrap();
+    assert_ne!(live.token, before.token);
+    assert_eq!(live.harness, "claude");
+    assert!(!live.extra.contains_key("harness_switch"), "{live:?}");
+}
+
+/// One standing switch or replace journal for a promote to name.
+fn promote_journal(fixture: &Fixture, record: &AgentRecord, extra: Value) -> PathBuf {
+    let restarts = fixture.root.join("registry/.restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    let path = restarts.join(format!("{}.json", record.token));
+    let mut document = json!({
+        "schema": "agentctl-restart/v1", "name": record.name,
+        "token": record.token, "phase": "handoff", "session": "fresh-session",
+        "harness_switch": {"from": "muse", "harness": record.harness,
+                           "profile": "fast", "session": "fresh-session"},
+    });
+    if let (Some(document), Some(extra)) = (document.as_object_mut(), extra.as_object()) {
+        document.extend(extra.clone());
+    }
+    agent::atomic_json(&path, &document).unwrap();
+    path
+}
+
+#[test]
+fn an_explicit_promote_refuses_a_pinned_record_and_names_the_owed_handoff() {
+    // Promote launches and resumes nothing, but it rewrites the
+    // record, and the journal pins those exact bytes until its
+    // rerun completes. The pin wins in both shapes, and the
+    // refusal names the owed handoff and that rerun rather than
+    // a generic journal, since a clean promotion used to be the
+    // last anyone heard of the handoff and a bare pin would be
+    // no more help.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fail_ready_once
+        .store(true, Ordering::Relaxed);
+    assert!(fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "muse".to_owned(),
+                ..StartOptions::default()
+            },
+        )
+        .is_err());
+    let record = fixture.manager().load("worker").unwrap();
+    assert_eq!(record.lifecycle, "launch_failed");
+    let journal = promote_journal(&fixture, &record, json!({}));
+    let owed = fs::read(&journal).unwrap();
+    let error = fixture
+        .manager()
+        .promote("worker", None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("promote refused"), "{error}");
+    assert!(error.contains("handoff is still owed"), "{error}");
+    assert!(error.contains("--switch-profile fast"), "{error}");
+    assert!(error.contains("--orientation-inspected"), "{error}");
+    assert!(error.contains("instead of promoting it"), "{error}");
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), owed);
+    assert_eq!(
+        fixture.manager().load("worker").unwrap().lifecycle,
+        "launch_failed",
+        "the refusal promoted the lane behind its journal"
+    );
+    // The fence keys on the journal alone, so the lane still
+    // blocks a new plan by name.
+    let plan = fixture
+        .manager()
+        .revive("worker", true, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted harness switch"),
+        "{plan}"
+    );
+
+    // The relay shape, beside a replace.
+    let (fixture, mut record) = relay_worker();
+    record.lifecycle = "launch_failed".to_owned();
+    record.error = Some("timed out".to_owned());
+    record.pane_reported_by_agentctl = false;
+    fixture.manager().save(&record).unwrap();
+    let journal = promote_journal(
+        &fixture,
+        &record,
+        json!({"replace": {"brief": "b", "message_id": "brief-1"}}),
+    );
+    let owed = fs::read(&journal).unwrap();
+    let error = fixture
+        .manager()
+        .promote("worker", Some(&record.token))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("promote refused"), "{error}");
+    assert!(error.contains("interrupted replace"), "{error}");
+    assert!(error.contains("handoff is still owed"), "{error}");
+    assert!(error.contains("agentctl replace worker"), "{error}");
+    assert!(error.contains("--brief-inspected"), "{error}");
+    assert_eq!(fs::read(&journal).unwrap(), owed);
+    assert_eq!(
+        fixture.manager().load("worker").unwrap().lifecycle,
+        "launch_failed"
+    );
 }

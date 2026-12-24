@@ -216,7 +216,9 @@ when no check failed; a held or skipped check is not a pass.
   It refuses — journal retained — when the live session differs or cannot be proved; only then fall
   back to the manual pins (`retire-stale-registration --expected-revive-sha256 … --replacement-pane …
   --replacement-session …`, then `adopt`). `--abandon-candidate` stays refused while a harness runs
-  for the candidate.
+  for the candidate, and beside a standing switch or replace journal every candidate
+  abandonment refuses before anything changes, restore's row included — finishing the
+  candidate is the fence's one exception, so rerun the journal's own switch or replace.
 - **A lane came back at a lower effort level:** its profile's launch environment wasn't replayed. Restart
   it with stop + `start --profile P --resume SESSION` at a safe point (no gate running).
 - **`agentctl list` fails or the watcher reports an odd agent:** a non-agent directory under `agents/` (for

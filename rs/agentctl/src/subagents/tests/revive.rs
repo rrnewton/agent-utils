@@ -3567,6 +3567,211 @@ fn an_unprovable_candidate_is_abandoned_only_when_the_operator_asks() {
         .contains("no interrupted revive candidate"));
 }
 
+/// The switch journal whose revive stands interrupted at `launching`.
+fn standing_switch_journal(fixture: &Fixture, old: &AgentRecord) {
+    let restarts = fixture.root.join("registry/.restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    agent::atomic_json(
+        &restarts.join(format!("{}.json", old.token)),
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "worker",
+            "token": old.token, "phase": "exited", "session": "fresh-session",
+            "harness_switch": {"from": "muse", "harness": old.harness,
+                               "profile": "fast", "session": "fresh-session"},
+        }),
+    )
+    .unwrap();
+}
+
+/// A bare revive that would abandon this candidate on its own
+/// judgement refuses in the plan and for real, having changed
+/// nothing on disk, closed no pane and launched nothing.
+fn assert_abandon_fenced(fixture: &Fixture, old: &AgentRecord, label: &str) {
+    standing_switch_journal(fixture, old);
+    let before = files(&fixture.root.join("registry"));
+    let closed = fixture.client.closed.lock().unwrap().clone();
+    let environments = fixture.client.environments.lock().unwrap().len();
+    let plan = fixture
+        .manager()
+        .revive_with("worker", true, None, TIMEOUT, false)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{label}: {plan}");
+    let reason = plan["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("interrupted harness switch"),
+        "{label}: {reason}"
+    );
+    assert!(
+        reason.contains(
+            "instead of abandoning the interrupted revive's candidate and launching again"
+        ),
+        "{label}: {reason}"
+    );
+    assert!(
+        reason.contains("--switch-profile fast"),
+        "{label}: {reason}"
+    );
+    let error = fixture
+        .manager()
+        .revive_with("worker", false, None, TIMEOUT, false)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, reason, "{label}");
+    assert_eq!(
+        files(&fixture.root.join("registry")),
+        before,
+        "{label}: the refusal mutated the registry"
+    );
+    assert_eq!(*fixture.client.closed.lock().unwrap(), closed, "{label}");
+    assert_eq!(
+        fixture.client.environments.lock().unwrap().len(),
+        environments,
+        "{label}"
+    );
+    assert!(journal_path(fixture, old).exists(), "{label}");
+    assert!(
+        !fixture.root.join("registry/.revives/.abandoned").exists(),
+        "{label}"
+    );
+}
+
+#[test]
+fn a_switch_journal_fences_automatic_abandonment_and_keeps_the_explicit_escape() {
+    // A pending revive beside a switch journal belongs to that
+    // switch's rerun, finishing it included, and abandoning the
+    // candidate on a bare revive's own judgement is the new plan
+    // the fence exists to refuse: the dry row used to answer
+    // `revive` with an owed note, which restore acted on, and the
+    // real run closed the candidate's pane where it owned one,
+    // ended the attempt, then refused the relaunch. An operator's
+    // explicit flag keeps the exception the strict fence
+    // deliberately left it, below.
+    let (fixture, old, candidate) = interrupted_after_launch("claude");
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(candidate.pane_id.clone().unwrap());
+    assert_abandon_fenced(&fixture, &old, "dead");
+
+    // The candidate's pane holds a different conversation, and the
+    // revive opened that pane itself, so abandonment would close it.
+    let (fixture, old) = recoverable("claude", true);
+    *fixture.client.session_override.lock().unwrap() =
+        Some((Some("claude".to_owned()), Some("different".to_owned())));
+    assert!(fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .is_err());
+    assert_abandon_fenced(&fixture, &old, "not ours");
+
+    // No pane recorded at all, which only --abandon-candidate
+    // answers, and the owning routes pass no such flag. The flag
+    // therefore has to work beside the journal or nothing can
+    // ever get past this candidate: it marks the attempt failed
+    // and launches nothing, and the minting round after it fences
+    // the switch again, so the operator reruns the owning route
+    // on a lane with no candidate left in the way.
+    let (fixture, old) = recoverable("claude", false);
+    super::super::revive::fail_once("launching");
+    assert!(fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .is_err());
+    standing_switch_journal(&fixture, &old);
+    let switch = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{}.json", old.token));
+    let owed = fs::read(&switch).unwrap();
+    let before = files(&fixture.root.join("registry"));
+    let closed = fixture.client.closed.lock().unwrap().clone();
+    let environments = fixture.client.environments.lock().unwrap().len();
+    // The plan promises no launch, and it says what the flag does
+    // before the fence stops the relaunch.
+    let plan = fixture
+        .manager()
+        .revive_with("worker", true, None, TIMEOUT, true)
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    let reason = plan["reason"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        reason.contains("`--abandon-candidate` marks the interrupted revive's candidate failed"),
+        "{reason}"
+    );
+    assert!(reason.contains("handoff is still owed"), "{reason}");
+    assert!(reason.contains("--switch-profile fast"), "{reason}");
+    assert_eq!(
+        files(&fixture.root.join("registry")),
+        before,
+        "the plan mutated"
+    );
+    let error = fixture
+        .manager()
+        .revive_with("worker", false, None, TIMEOUT, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("candidate was abandoned and the attempt kept as evidence"),
+        "{error}"
+    );
+    assert!(error.contains("relaunch after it then refused"), "{error}");
+    assert!(error.contains("interrupted harness switch"), "{error}");
+    assert!(error.contains("handoff is still owed"), "{error}");
+    assert!(error.contains("--switch-profile fast"), "{error}");
+    assert!(error.contains("instead of a bare revive"), "{error}");
+    assert!(
+        !journal_path(&fixture, &old).exists(),
+        "the escape left the revive journal standing"
+    );
+    let abandoned: Vec<_> = fs::read_dir(fixture.root.join("registry/.revives/.abandoned"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(abandoned.len(), 1, "{abandoned:?}");
+    assert_eq!(
+        agent::read_private_json(&abandoned[0].join("abandoned.json")).unwrap()["explicit"],
+        true
+    );
+    assert_eq!(
+        fs::read(&switch).unwrap(),
+        owed,
+        "the switch journal changed"
+    );
+    assert_eq!(*fixture.client.closed.lock().unwrap(), closed);
+    assert_eq!(
+        fixture.client.environments.lock().unwrap().len(),
+        environments,
+        "the escape launched something"
+    );
+    // And the lane is the switch's alone now, with no candidate
+    // for a second flag to abandon.
+    let error = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--switch-profile fast"), "{error}");
+
+    // A failed launch in the revive's own pane, which abandonment
+    // closes without anyone asking it to.
+    let (fixture, old) = recoverable("codex", true);
+    fixture
+        .client
+        .fail_start_once
+        .store(true, Ordering::Relaxed);
+    assert!(fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .is_err());
+    fixture
+        .client
+        .custom_at_idle_shell
+        .store(false, Ordering::Relaxed);
+    assert_abandon_fenced(&fixture, &old, "failed in its own pane");
+}
+
 #[test]
 fn revive_launch_once_latch_refuses_unanchored_interruption_and_gates_ordinary_controls() {
     let (fixture, old) = recoverable("claude", false);

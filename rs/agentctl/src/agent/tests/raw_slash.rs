@@ -635,11 +635,20 @@ fn a_rebind_cancel_holding_the_lock_never_sets_a_typed_slash_aside_untyped() {
             assert_eq!(kept["paste_started_at"], 123.0, "{kept}");
         }
     }
-    // An untyped command still sets aside at once under the held lock.
+    // An untyped command still sets aside at once under the held
+    // lock, every pending copy of it: one lane alone would report
+    // SetAside for an id the other lane still holds.
+    fs::copy(
+        root.join("inbox.v2/untyped.json"),
+        root.join("inbox/untyped.json"),
+    )
+    .unwrap();
     assert_eq!(
         cancel_holding_delivery(root, "untyped", "rebound to a new conversation").unwrap(),
         CancelOutcome::SetAside
     );
+    assert!(!root.join("inbox/untyped.json").exists());
+    assert!(!root.join("inbox.v2/untyped.json").exists());
     assert_eq!(
         message_state(root, "untyped").unwrap(),
         Some(QueueMessageState::Cancelled)

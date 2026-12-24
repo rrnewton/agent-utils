@@ -114,23 +114,32 @@ barrier heads the queue and acknowledging its digest doesn't change that. There'
 verb: a same-id resend requeues only on proven non-arrival, transcript proof reclassifies the
 filing delivered, and `agentctl adv delivery cancel NAME ID` in the Rust edition is the
 guaranteed escape, filed headless barriers included, and a holding filing gets released beside
-any other copy. An attempt-bound filing never requeues, so don't promise a resend there. Work a
-barrier holds or has held doesn't expire under the pending bound, because the queue stamps that
-exemption before anything can settle the barrier, though its own valid `not_after` still ends it,
-and writers can't set one on an ordering item. A standing switch or replace journal fences every
-new plan for the lane, so a plain restart, a bare revive, restore and `revive --all` refuse it by
-name instead of destroying or walking past the owed handoff; finishing a pending revive beside it
-is the exception, and its result says the handoff is still owed. Inspect the pane and rerun that
-switch with `--orientation-inspected`, or that replace with `--brief-inspected`, which covers the
-teaching and the brief together. Only settled filings close that way, since a pending or held one
-can still land, and the rerun revives a lane that died meanwhile. Python refuses the journal and a
+any other copy, with at most 2,400 bytes of reason kept. Copies an older queue left behind
+settle as one prompt in recovery, a resend, proof and delivery, or refuse by name where they
+disagree on the prompt itself, so don't hand-delete one to make a drain pass. An attempt-bound
+filing never requeues, and its receipt says proof can only reclassify it, so don't promise a
+resend there. Work a barrier holds or has held doesn't expire under the pending bound, because
+the queue stamps that exemption before anything can settle the barrier and the receipt shares
+expiry's settled-artifact question for work queued before the stamp existed, though its own
+valid `not_after` still ends it and writers can't set one on an ordering item. A watcher notice
+can still read unstamped held work as ordinary, so trust the receipt it names. A standing
+switch or replace journal fences every new plan for the lane, so a plain restart, a bare revive,
+restore, `revive --all`, the recovery ladder's restart and automatic candidate abandonment
+refuse it by name instead of destroying or walking past the owed handoff; only the journal's
+owner may finish a pending revive under it, an explicit `--abandon-candidate` still ends an
+unproven attempt before the relaunch refuses, promote refuses pinned bytes while naming the
+rerun, and a crash during the journal move leaves a copy of that same operation the rerun owns
+and closes whole. Inspect the pane and
+rerun that switch with `--orientation-inspected`, or that replace with `--brief-inspected`,
+which covers the teaching and the brief together. Only settled filings close that way, since a
+pending, held or in-flight one can still land, and the rerun revives a lane that died meanwhile. Python refuses the journal and a
 fresh-revive mark it didn't journal, naming the Rust command that works, so don't hand-edit either
 one away. Read `agentctl adv delivery receipt NAME ID` before you conclude a lane is
 merely backlogged: it says `held` and names the journal and the order where both apply, with each queue's own escape, for a headless wrapper lane as well as a
 pane; beside an incomplete revive or rename journal the Rust cancel works, so cancel the failed barrier and rerun, while a receipt for a name that isn't live under such a journal errors rather than answering from an archive. Don't roll a bridge, watcher or wrapper back over a registry that still holds ordering
 items, either. Drain the queues to completion, or stop the drainers and accept explicitly that
-an older one will type the backlog untaught; cancelling the ordering items first isn't a safe
-shortcut.
+an older one will type the backlog untaught, move one duplicate copy and leave the rest, or
+relaunch through a switch journal; cancelling the ordering items first isn't a safe shortcut.
 
 What it teaches is short. When an agent stops working on an assignment, its reply opens with one
 word for the state, and progress notes while it's still working need no such line. Other agents

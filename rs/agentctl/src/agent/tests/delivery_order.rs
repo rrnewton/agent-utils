@@ -1392,3 +1392,306 @@ fn an_attempt_bound_filing_never_qualifies_for_a_requeue() {
     );
     assert!(root.join("processed/teach.json").exists());
 }
+
+#[test]
+fn proof_and_requeue_settle_every_duplicate_filing_copy() {
+    // Failed beside an archive, proved by the drain's own scan: the
+    // scan used to rewrite the archive as queued, drop its
+    // possibly-submitted flag, and swallow the transition's failure,
+    // so the barrier held beside the processed record forever.
+    let directory = TestDirectory::new("order-duplicate-proof");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older carried work", None);
+    put_failed(root, "failed", "teach", "the orientation", barrier(0));
+    put_failed(
+        root,
+        "failed-archive-2026-12-16",
+        "teach",
+        "the orientation",
+        barrier(0),
+    );
+    for path in [
+        root.join("failed/teach.json"),
+        root.join("failed-archive-2026-12-16/teach.json"),
+    ] {
+        let mut document = load_message(&path).unwrap();
+        document.insert("typing_began".to_owned(), json!(true));
+        document.insert("inflight_at".to_owned(), json!(1.0));
+        atomic_json(&path, &Value::Object(document)).unwrap();
+    }
+    let (fake, target) = claude_order_fake("w1:p-order-duplicate-proof");
+    fake.state.lock().unwrap().transcript_proof =
+        Some("the fake transcript records the prompt".to_owned());
+    let result =
+        drain_with_runtime(&fake, &target, root, quick(), &FakeRuntime::default()).unwrap();
+    assert!(result.delivered.contains(&"teach".to_owned()), "{result:?}");
+    assert!(result.delivered.contains(&"older".to_owned()), "{result:?}");
+    assert_eq!(
+        agent_queue::queue::queue_copies_for(&QueueDirectories::new(root), "teach")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(root.join("processed/teach.json").exists());
+
+    // Two archives requeue as the one filing they are, and the drain
+    // behind the requeue isn't held by the copy it left.
+    let directory = TestDirectory::new("order-duplicate-requeue");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older carried work", None);
+    for lane in ["failed-archive-2026-12-16", "failed-archive-2026-12-17"] {
+        let directory = root.join(lane);
+        fs::create_dir_all(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut document = json!({
+            "id": "teach", "text": "the orientation", "queued_at": 2.0,
+            "delivery_attempts": 1, "delivery_error": "blocked",
+            "possibly_submitted": true, "reached_target": "proven_not",
+            "reached_pane": "no",
+        });
+        document["delivery_order"] = barrier(0).unwrap();
+        fs::write(directory.join("teach.json"), document.to_string()).unwrap();
+    }
+    let Some(ExistingId::Failed { path, .. }) = existing_id(root, "teach").unwrap() else {
+        panic!("two archives answer as one filing");
+    };
+    requeue_failed_id(root, "teach", &path, &SystemRuntime::default()).unwrap();
+    assert_eq!(
+        agent_queue::queue::queue_copies_for(&QueueDirectories::new(root), "teach")
+            .unwrap()
+            .len(),
+        1
+    );
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-duplicate-requeue");
+    assert_eq!(
+        drain(&fake, "w1:p-order-duplicate-requeue", root, quick()).delivered,
+        ["teach", "older"]
+    );
+
+    // A processed record beside a holding archive needs no transcript
+    // look: a resend clears the stale filing, and a pending duplicate
+    // beside a proved filing isn't typed again.
+    let directory = TestDirectory::new("order-duplicate-processed");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older carried work", None);
+    put_failed(root, "processed", "teach", "the orientation", barrier(0));
+    put_failed(
+        root,
+        "failed-archive-2026-12-16",
+        "teach",
+        "the orientation",
+        barrier(0),
+    );
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-duplicate-processed");
+    assert_eq!(
+        drain(&fake, "w1:p-order-duplicate-processed", root, quick()).delivered,
+        ["teach", "older"]
+    );
+    assert_eq!(
+        agent_queue::queue::queue_copies_for(&QueueDirectories::new(root), "teach")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A same-id resend's proof settles the set in the same way.
+    let directory = TestDirectory::new("order-duplicate-resend");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put_failed(root, "failed", "teach", "the orientation", barrier(0));
+    put_failed(
+        root,
+        "failed-archive-2026-12-16",
+        "teach",
+        "the orientation",
+        barrier(0),
+    );
+    for path in [
+        root.join("failed/teach.json"),
+        root.join("failed-archive-2026-12-16/teach.json"),
+    ] {
+        let mut document = load_message(&path).unwrap();
+        document.insert("typing_began".to_owned(), json!(true));
+        document.insert("inflight_at".to_owned(), json!(1.0));
+        atomic_json(&path, &Value::Object(document)).unwrap();
+    }
+    let (fake, target) = claude_order_fake("w1:p-order-duplicate-resend");
+    fake.state.lock().unwrap().transcript_proof =
+        Some("the fake transcript records the prompt".to_owned());
+    assert_eq!(
+        send_identified_with_runtime(
+            &fake,
+            &target,
+            root,
+            "the orientation",
+            quick(),
+            &FakeRuntime::default(),
+            Some("teach"),
+        )
+        .unwrap()
+        .delivered,
+        ["teach"]
+    );
+    assert_eq!(
+        agent_queue::queue::queue_copies_for(&QueueDirectories::new(root), "teach")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let directory = TestDirectory::new("order-duplicate-pending-proof");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "older", 1.0, "older carried work", None);
+    put(root, "teach", 2.0, "the orientation", barrier(0));
+    put_failed(
+        root,
+        "failed-archive-2026-12-16",
+        "teach",
+        "the orientation",
+        barrier(0),
+    );
+    let archive = root.join("failed-archive-2026-12-16/teach.json");
+    let mut document = load_message(&archive).unwrap();
+    document.insert("typing_began".to_owned(), json!(true));
+    document.insert("inflight_at".to_owned(), json!(1.0));
+    atomic_json(&archive, &Value::Object(document)).unwrap();
+    let (fake, target) = claude_order_fake("w1:p-order-duplicate-pending");
+    fake.state.lock().unwrap().transcript_proof =
+        Some("the fake transcript records the prompt".to_owned());
+    let result =
+        drain_with_runtime(&fake, &target, root, quick(), &FakeRuntime::default()).unwrap();
+    assert!(result.delivered.contains(&"older".to_owned()), "{result:?}");
+    assert!(
+        !fake
+            .runs()
+            .iter()
+            .any(|run| run.contains("the orientation")),
+        "proved work isn't typed again: {:?}",
+        fake.runs()
+    );
+    assert!(root.join("processed/teach.json").exists());
+    assert!(!root.join("inbox/teach.json").exists());
+}
+
+#[test]
+fn a_proof_settlement_that_refuses_leaves_every_copy_unwritten() {
+    let directory = TestDirectory::new("order-duplicate-conflict");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put_failed(root, "failed", "teach", "the orientation", barrier(0));
+    put_failed(
+        root,
+        "failed-archive-2026-12-16",
+        "teach",
+        "a different prompt",
+        barrier(0),
+    );
+    let fake = FakeAgent::with_pane(&["idle"], "w1:p-order-duplicate-conflict");
+    fake.state.lock().unwrap().transcript_proof =
+        Some("the fake transcript records the prompt".to_owned());
+    let error = drain_with_runtime(
+        &fake,
+        &target_for("w1:p-order-duplicate-conflict"),
+        root,
+        quick(),
+        &FakeRuntime::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("disagree on text"), "{error}");
+    // Wholesale, before a rewrite: the archive still says what it said,
+    // so a later scan can try it once an operator settles the pair.
+    let archive = load_message(&root.join("failed-archive-2026-12-16/teach.json")).unwrap();
+    assert_eq!(archive["possibly_submitted"], true);
+    assert!(!archive.contains_key("transcript_proof"));
+    assert!(!root.join("processed/teach.json").exists());
+
+    // A requeue beside a pending copy refuses by name in the same way.
+    let directory = TestDirectory::new("order-duplicate-requeue-refusal");
+    let root = directory.path();
+    prepare(root).unwrap();
+    put(root, "teach", 2.0, "the orientation", barrier(0));
+    put_failed(root, "failed", "teach", "the orientation", barrier(0));
+    let error = requeue_failed_id(
+        root,
+        "teach",
+        &root.join("failed/teach.json"),
+        &SystemRuntime::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("outside its failed filings"),
+        "{error}"
+    );
+}
+
+#[test]
+fn receipts_ask_the_settled_barrier_question_expiry_asks() {
+    let directory = TestDirectory::new("order-legacy-receipt");
+    let root = directory.path();
+    prepare(root).unwrap();
+    // A barrier settled before held stamps existed, with unstamped
+    // work queued on both sides of it.
+    let mut settled = json!({
+        "id": "teach", "text": "the orientation", "queued_at": 900.0,
+        "confirmed_at": 5000.0,
+    });
+    settled["delivery_order"] = barrier(0).unwrap();
+    fs::write(root.join("processed/teach.json"), settled.to_string()).unwrap();
+    put(root, "legacy", 1000.0, "carried work", None);
+    put(root, "later", 6000.0, "later work", None);
+    assert_eq!(
+        receipt(root, "legacy").unwrap().0["deadline"],
+        Value::Null,
+        "expiry would rescue it, so the receipt promises no bound"
+    );
+    assert!(receipt(root, "later").unwrap().0["deadline"].is_number());
+
+    // The exemption doesn't end at the claim, stamped or legacy.
+    for (id, queued_at, stamped) in [
+        ("claimed-stamped", 6000.0, true),
+        ("claimed-legacy", 1000.0, false),
+        ("claimed-later", 6000.0, false),
+    ] {
+        let mut document = json!({
+            "id": id, "text": "work", "queued_at": queued_at,
+            "inflight_from": "inbox", "paste_tracking": true,
+        });
+        if stamped {
+            document["delivery_order_held_at"] = json!(6500.0);
+        }
+        fs::write(
+            root.join(format!("inflight/{id}.json")),
+            document.to_string(),
+        )
+        .unwrap();
+        let deadline = &receipt(root, id).unwrap().0["deadline"];
+        if id == "claimed-later" {
+            assert!(deadline.is_number(), "{id}");
+        } else {
+            assert_eq!(*deadline, Value::Null, "{id}");
+        }
+    }
+
+    // An attempt-bound filing's resend can prove arrival and no more.
+    put_failed(root, "failed", "bound", "bound work", barrier(0));
+    let (bound, _) = receipt(root, "bound").unwrap();
+    let resend = bound["resend"].as_str().unwrap();
+    assert!(
+        resend.contains("never requeue it") && resend.contains("cancel verb"),
+        "{resend}"
+    );
+    // Beside a journal that recheck waits for the rerun, while the
+    // cancel in the holding suffix still works.
+    let (bound, _, _) = receipt_for(root, "bound", ReceiptContext::Journal).unwrap();
+    let resend = bound["resend"].as_str().unwrap();
+    assert!(
+        resend.contains("once the journal completes, a same-id resend can only")
+            && resend.contains("never requeue it")
+            && resend.contains("works beside the journal"),
+        "{resend}"
+    );
+}

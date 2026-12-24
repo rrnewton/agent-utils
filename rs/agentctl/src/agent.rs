@@ -3460,11 +3460,11 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     let mut reclassified = Vec::new();
     // Resolving a Muse pane costs several Herdr subprocesses, and most
     // probes need neither result: pacing is off outside the watcher, and a
-    // queue with no possibly-submitted filing has nothing to reclassify.
-    // Reading the failed lane and the holding barriers under the delivery
-    // lock decides that exactly, so skipping the resolve cannot skip a
-    // reclassification.
-    let needs_prelude = options.pace_messages || has_possibly_submitted(&directories);
+    // queue whose filings reclassification couldn't touch has nothing
+    // for it to do. Reading the failed lane and the holding barriers
+    // under the delivery lock decides that exactly, so skipping the
+    // resolve cannot skip a reclassification or a duplicate's refusal.
+    let needs_prelude = options.pace_messages || has_reclassification_work(&directories);
     let prelude = if needs_prelude {
         resolve_target(client, target).ok()
     } else {
@@ -3474,7 +3474,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         // Tier0's idle gate rests on the pane this drain resolved,
         // not the watcher's earlier observation (#3131).
         options.pacing_recipient_idle = matches!(info.status.as_str(), "idle" | "done");
-        reclassified = reclassify_unproven_locked(client, &info, root, runtime);
+        reclassified = reclassify_unproven_locked(client, &info, root, runtime)?;
         quarantined.retain(|id| !reclassified.contains(id));
         delivered.extend(reclassified.iter().cloned());
     }
@@ -4490,14 +4490,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     document
                                         .insert("delivery_pane".to_owned(), json!(info.pane_id));
                                     atomic_json(inflight, &Value::Object(document.clone()))?;
-                                    transition(
+                                    agent_queue::queue::transition_into_processed(
+                                        &directories,
                                         inflight,
-                                        &directories.processed.join(
-                                            member
-                                                .0
-                                                .file_name()
-                                                .expect("validated queued filename"),
-                                        ),
                                     )?;
                                     delivered.push(member.3.clone());
                                     batched.insert(member.0.clone());
@@ -4578,14 +4573,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                             json!(info.pane_id),
                                         );
                                         atomic_json(inflight, &Value::Object(document.clone()))?;
-                                        transition(
+                                        agent_queue::queue::transition_into_processed(
+                                            &directories,
                                             inflight,
-                                            &directories.processed.join(
-                                                member
-                                                    .0
-                                                    .file_name()
-                                                    .expect("validated queued filename"),
-                                            ),
                                         )?;
                                         runtime.prompt_printed(&member.3);
                                         delivered.push(member.3.clone());
@@ -4613,13 +4603,11 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                             .record(document, &info.pane_id);
                                         strip_paste_stamps(document);
                                         atomic_json(inflight, &Value::Object(document.clone()))?;
-                                        let failed_path = directories.failed.join(
-                                            member
-                                                .0
-                                                .file_name()
-                                                .expect("validated queued filename"),
-                                        );
-                                        transition(inflight, &failed_path)?;
+                                        let failed_path =
+                                            agent_queue::queue::transition_into_failed(
+                                                &directories,
+                                                inflight,
+                                            )?;
                                         failed_metadata(
                                             &failed_path,
                                             "possibly_submitted",
@@ -4722,10 +4710,10 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     );
                                     strip_paste_stamps(document);
                                     atomic_json(inflight, &Value::Object(document.clone()))?;
-                                    let failed_path = directories.failed.join(
-                                        member.0.file_name().expect("validated queued filename"),
-                                    );
-                                    transition(inflight, &failed_path)?;
+                                    let failed_path = agent_queue::queue::transition_into_failed(
+                                        &directories,
+                                        inflight,
+                                    )?;
                                     failed_metadata(&failed_path, "possibly_submitted", &detail)?;
                                     quarantined.push(member.3.clone());
                                     batched.insert(member.0.clone());
@@ -5037,11 +5025,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
                             document.insert("delivery_pane".to_owned(), json!(info.pane_id));
                             atomic_json(&inflight_path, &Value::Object(document))?;
-                            transition(
+                            agent_queue::queue::transition_into_processed(
+                                &directories,
                                 &inflight_path,
-                                &directories
-                                    .processed
-                                    .join(path.file_name().expect("validated queued filename")),
                             )?;
                             runtime.prompt_printed(&identifier);
                             delivered.push(identifier.clone());
@@ -5062,10 +5048,10 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         .record(&mut document, &info.pane_id);
                         strip_paste_stamps(&mut document);
                         atomic_json(&inflight_path, &Value::Object(document))?;
-                        let failed_path = directories
-                            .failed
-                            .join(path.file_name().expect("validated queued filename"));
-                        transition(&inflight_path, &failed_path)?;
+                        let failed_path = agent_queue::queue::transition_into_failed(
+                            &directories,
+                            &inflight_path,
+                        )?;
                         failed_metadata(&failed_path, "possibly_submitted", &detail)?;
                         quarantined.push(identifier.clone());
                         break 'retry;
@@ -5182,11 +5168,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
                             document.insert("delivery_pane".to_owned(), json!(info.pane_id));
                             atomic_json(&inflight_path, &Value::Object(document))?;
-                            transition(
+                            agent_queue::queue::transition_into_processed(
+                                &directories,
                                 &inflight_path,
-                                &directories
-                                    .processed
-                                    .join(path.file_name().expect("validated queued filename")),
                             )?;
                             runtime.prompt_printed(&identifier);
                             delivered.push(identifier);
@@ -5211,10 +5195,10 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         .record(&mut document, &info.pane_id);
                         strip_paste_stamps(&mut document);
                         atomic_json(&inflight_path, &Value::Object(document))?;
-                        let failed_path = directories
-                            .failed
-                            .join(path.file_name().expect("validated queued filename"));
-                        transition(&inflight_path, &failed_path)?;
+                        let failed_path = agent_queue::queue::transition_into_failed(
+                            &directories,
+                            &inflight_path,
+                        )?;
                         failed_metadata(&failed_path, "possibly_submitted", &detail)?;
                         quarantined.push(identifier);
                         break 'retry;
@@ -5303,12 +5287,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     // The recipient, recorded with the delivery (#2874).
                     document.insert("delivery_pane".to_owned(), json!(info.pane_id));
                     atomic_json(&inflight_path, &Value::Object(document))?;
-                    transition(
-                        &inflight_path,
-                        &directories
-                            .processed
-                            .join(path.file_name().expect("validated queued filename")),
-                    )?;
+                    agent_queue::queue::transition_into_processed(&directories, &inflight_path)?;
                     delivered.push(identifier);
                 }
                 Err(Undelivered {
@@ -5364,10 +5343,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     .record(&mut document, &info.pane_id);
                     strip_paste_stamps(&mut document);
                     atomic_json(&inflight_path, &Value::Object(document))?;
-                    let failed_path = directories
-                        .failed
-                        .join(path.file_name().expect("validated queued filename"));
-                    transition(&inflight_path, &failed_path)?;
+                    let failed_path =
+                        agent_queue::queue::transition_into_failed(&directories, &inflight_path)?;
                     failed_metadata(&failed_path, "possibly_submitted", &detail)?;
                     quarantined.push(identifier);
                 }
@@ -5613,15 +5590,15 @@ pub(crate) enum ExistingId {
     Pending,
     /// A drain is typing it now.
     Inflight,
-    /// Filed failed, with the file that holds the filing and its
-    /// record. The path travels with the document because an
-    /// acknowledged barrier sits in a dated archive, and a recheck
-    /// that wrote `failed/` from the identifier alone would leave
-    /// the archived copy holding beside whatever the recheck made.
+    /// Filed failed, with the canonical filing and the record every
+    /// filing copy merges into. The path travels with the document
+    /// because an acknowledged barrier sits in a dated archive, and
+    /// the merge travels too because an older queue can hold several
+    /// copies whose stamps have to decide the recheck together.
     Failed {
-        /// `failed/<id>.json`, or the dated archive copy.
+        /// `failed/<id>.json`, or the first dated archive copy.
         path: PathBuf,
-        /// The filing as read from `path`.
+        /// Every filing copy, merged by `merge_queue_copies`.
         document: Map<String, Value>,
     },
     /// Set aside untyped, with its record.
@@ -5633,30 +5610,128 @@ pub(crate) enum ExistingId {
 pub(crate) fn existing_id(root: &Path, message_id: &str) -> AgentResult<Option<ExistingId>> {
     use agent_queue::queue::MessageState;
     let directories = QueueDirectories::new(root);
+    // Every filing copy decides a failed answer together: the
+    // recheck must see an archive's typing stamps beside a blocked
+    // `failed/` copy, and the settlement then moves the whole set.
+    let failed = |copies: Vec<agent_queue::queue::QueueCopy>| -> AgentResult<Option<ExistingId>> {
+        let Some(first) = copies.first() else {
+            return Ok(None);
+        };
+        Ok(Some(ExistingId::Failed {
+            path: first.path.clone(),
+            document: agent_queue::queue::merge_queue_copies(message_id, &copies)?,
+        }))
+    };
     let Some(state) = agent_queue::queue::message_state(root, message_id)? else {
         // An acknowledged barrier still holds its queue, so a same-id
         // resend must answer (and possibly requeue) that filing rather
-        // than queue a second teaching beside it.
-        return Ok(
-            agent_queue::queue::archived_failed(&directories, message_id)
-                .filter(|(_, document)| barrier_rank(document, message_id).is_some())
-                .map(|(path, document)| ExistingId::Failed { path, document }),
-        );
+        // than queue a second teaching beside it. Ordinary archives
+        // stay acknowledged, and several barrier archives answer as
+        // the one filing they are.
+        let copies = match agent_queue::queue::failed_filings_for(&directories, message_id) {
+            Ok(copies) => copies,
+            Err(error) => {
+                // A lone torn archive stays acknowledged forensic
+                // material; an unreadable duplicate refuses by name.
+                let standing = agent_queue::queue::failed_directories(&directories)
+                    .into_iter()
+                    .filter(|directory| {
+                        fs::symlink_metadata(directory.join(format!("{message_id}.json"))).is_ok()
+                    })
+                    .count();
+                if standing > 1 {
+                    return Err(error.into());
+                }
+                return Ok(None);
+            }
+        };
+        if !copies
+            .iter()
+            .any(|copy| barrier_rank(&copy.document, message_id).is_some())
+        {
+            return Ok(None);
+        }
+        return failed(copies);
     };
+    if state == MessageState::Failed {
+        return failed(agent_queue::queue::failed_filings_for(
+            &directories,
+            message_id,
+        )?);
+    }
     let filename = format!("{message_id}.json");
-    let load = |directory: &Path| -> AgentResult<Map<String, Value>> {
-        Ok(load_message(&directory.join(&filename))?)
-    };
     Ok(Some(match state {
         MessageState::Processed => ExistingId::Delivered,
         MessageState::Pending => ExistingId::Pending,
         MessageState::Inflight => ExistingId::Inflight,
-        MessageState::Failed => ExistingId::Failed {
-            path: directories.failed.join(&filename),
-            document: load(&directories.failed)?,
-        },
-        MessageState::Cancelled => ExistingId::Cancelled(load(&directories.cancelled)?),
+        MessageState::Failed => unreachable!("failed answered above"),
+        MessageState::Cancelled => {
+            ExistingId::Cancelled(load_message(&directories.cancelled.join(&filename))?)
+        }
     }))
+}
+
+/// Remove the stale copies beside a processed record, with the
+/// delivery lock held, and say whether any stood there. A processed
+/// copy already proves the delivery, so a filing beside it mustn't
+/// keep holding the queue for want of a transcript look, and a
+/// pending duplicate mustn't type the prompt again. An in-flight
+/// copy is left to its drain instead.
+fn settle_processed_copies_locked(
+    directories: &QueueDirectories,
+    message_id: &str,
+) -> AgentResult<bool> {
+    let copies = agent_queue::queue::queue_copies_for(directories, message_id)?;
+    let Some(processed) = copies
+        .iter()
+        .find(|copy| copy.state == agent_queue::queue::MessageState::Processed)
+    else {
+        return Ok(false);
+    };
+    if copies
+        .iter()
+        .any(|copy| copy.state == agent_queue::queue::MessageState::Inflight)
+    {
+        return Ok(false);
+    }
+    let stale = copies.len() > 1
+        || directories
+            .cancel
+            .join(format!("{message_id}.json"))
+            .is_file();
+    if stale {
+        agent_queue::queue::record_delivery_order_holds(directories)?;
+        agent_queue::queue::transition_into_processed(directories, &processed.path.clone())?;
+    }
+    Ok(stale)
+}
+
+/// [`settle_processed_copies_locked`] under the delivery lock, for a
+/// resend that found the prompt already delivered.
+fn settle_processed_copies(
+    root: &Path,
+    message_id: &str,
+    runtime: &dyn AgentRuntime,
+) -> AgentResult<()> {
+    let directories = QueueDirectories::new(root);
+    // The common delivered resend takes no lock at all.
+    let copies = agent_queue::queue::queue_copies_for(&directories, message_id)?;
+    if copies.len() <= 1
+        && !directories
+            .cancel
+            .join(format!("{message_id}.json"))
+            .is_file()
+    {
+        return Ok(());
+    }
+    let waiter = RuntimeWaiter(runtime);
+    let _lock = agent_queue::queue::lock_delivery(
+        root,
+        agent_queue::queue::directory_identity(root)?,
+        &waiter,
+    )?;
+    settle_processed_copies_locked(&directories, message_id)?;
+    Ok(())
 }
 
 /// Refuse a raw slash send naming an id another item already holds (#2838):
@@ -5905,12 +5980,36 @@ pub(crate) fn requeue_failed_id(
         &waiter,
     )?;
     let filename = format!("{message_id}.json");
-    // The caller names the filing it rechecked, archive included:
-    // deriving `failed/` from the identifier here could move a
-    // different copy and leave the rechecked one holding.
-    let failed_path = filing.to_owned();
+    // The caller names the filing it rechecked, archive included,
+    // and every filing copy settles with it: moving one copy alone
+    // left the rest holding the queue the requeue meant to release.
+    // A copy in another phase refuses by name instead, because a
+    // pending, in-flight, processed or cancelled duplicate each
+    // contradicts the proven non-arrival in its own way.
     agent_queue::queue::record_delivery_order_holds(&directories)?;
-    let mut document = load_message(&failed_path)?;
+    let copies = agent_queue::queue::queue_copies_for(&directories, message_id)?;
+    let (filings, other): (Vec<_>, Vec<_>) = copies
+        .into_iter()
+        .partition(|copy| copy.state == agent_queue::queue::MessageState::Failed);
+    if !other.is_empty() {
+        return Err(AgentError::delivery(format!(
+            "message {message_id} also stands outside its failed filings ({}), so it will \
+             not be requeued until those copies are settled; nothing was moved",
+            other
+                .iter()
+                .map(|copy| copy.path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    if !filings.iter().any(|copy| copy.path == filing) {
+        return Err(AgentError::delivery(format!(
+            "message {message_id} has no failed filing at {}, so nothing was requeued",
+            filing.display()
+        )));
+    }
+    let failed_path = filings[0].path.clone();
+    let mut document = agent_queue::queue::merge_queue_copies(message_id, &filings)?;
     // #2838, weighed before the stamps below are cleared: a slash command
     // typing may have reached is never requeued, whatever verdict a caller
     // brought. One never typed goes back to `inbox.v2/` with its provenance.
@@ -5989,6 +6088,12 @@ pub(crate) fn requeue_failed_id(
     } else {
         &directories.inbox
     };
+    // The cleaned record is durable on the canonical copy before
+    // the duplicates go, so a crash here leaves a set a rerun can
+    // still merge and finish.
+    for copy in &filings[1..] {
+        agent_queue::queue::remove_queue_copy(&copy.path)?;
+    }
     transition(&failed_path, &lane.join(&filename))?;
     let _ = fs::remove_file(failed_path.with_extension("json.error"));
     Ok(())
@@ -6023,18 +6128,46 @@ fn reclassify_failed_delivered_locked(
     pane: &str,
 ) -> AgentResult<bool> {
     let directories = QueueDirectories::new(root);
-    let filename = format!("{message_id}.json");
     if !filing.is_file() {
         return Ok(false);
     }
-    // The filing the caller proved, never a same-id copy derived
-    // from the identifier: moving the wrong copy would leave the
-    // proved archived barrier holding beside a processed record.
-    // The work it held takes its exemption first, since proof can
-    // release a queue without any drain running.
-    let failed_path = filing.to_owned();
+    // The work the filing held takes its exemption first, since
+    // proof can release a queue without any drain running. Every
+    // copy is then judged before anything is rewritten: the old
+    // scan rewrote an archive as queued, dropped its
+    // possibly-submitted flag, and swallowed the duplicate
+    // transition's failure, so no later scan would even try it.
     agent_queue::queue::record_delivery_order_holds(&directories)?;
-    let mut document = load_message(&failed_path)?;
+    let copies = agent_queue::queue::queue_copies_for(&directories, message_id)?;
+    let filings: Vec<_> = copies
+        .iter()
+        .filter(|copy| copy.state == agent_queue::queue::MessageState::Failed)
+        .cloned()
+        .collect();
+    if !filings.iter().any(|copy| copy.path == filing) {
+        return Ok(false);
+    }
+    agent_queue::queue::merge_queue_copies(message_id, &copies)?;
+    if copies
+        .iter()
+        .any(|copy| copy.state == agent_queue::queue::MessageState::Processed)
+    {
+        // The processed record is the proof, whatever look brought
+        // the caller here, and the filings beside it are stale.
+        return settle_processed_copies_locked(&directories, message_id);
+    }
+    if let Some(inflight) = copies
+        .iter()
+        .find(|copy| copy.state == agent_queue::queue::MessageState::Inflight)
+    {
+        return Err(AgentError::delivery(format!(
+            "message {message_id} also stands in flight at {}, so transcript proof can't \
+             settle its filings yet; nothing was moved",
+            inflight.path.display()
+        )));
+    }
+    let failed_path = filings[0].path.clone();
+    let mut document = agent_queue::queue::merge_queue_copies(message_id, &filings)?;
     if document.contains_key("raw_slash") {
         // #2838: a transcript never reclassifies a slash command.
         return Ok(false);
@@ -6052,21 +6185,25 @@ fn reclassify_failed_delivered_locked(
     agent_queue::queue::ReachedTarget::Proven.record(&mut document, proof);
     strip_paste_stamps(&mut document);
     atomic_json(&failed_path, &Value::Object(document))?;
-    transition(&failed_path, &directories.processed.join(&filename))?;
-    let _ = fs::remove_file(failed_path.with_extension("json.error"));
+    // The other filings, a pending duplicate and a cancelled copy
+    // go with the move, so proof can't leave a barrier holding
+    // beside the processed record it just made.
+    agent_queue::queue::transition_into_processed(&directories, &failed_path)?;
     Ok(true)
 }
 
 /// Reclassify every failed filing in `root` whose prompt the harness transcript now proves
 /// delivered (#2875): unproven filings above all, whose proof may only appear once the
-/// busy target's turn reaches the prompt. Returns the identifiers reclassified. Best
-/// effort per filing: one that cannot be read or proved stays filed.
+/// busy target's turn reaches the prompt. Returns the identifiers reclassified. A filing
+/// that cannot be read or proved stays filed, and one beside a live claim waits for its
+/// drain; a settlement that starts and then fails is an error, never a silent skip,
+/// because the copies were judged whole before anything moved.
 pub(crate) fn reclassify_unproven<A: AgentApi + ?Sized>(
     client: &A,
     info: &AgentPaneInfo,
     root: &Path,
     runtime: &dyn AgentRuntime,
-) -> Vec<String> {
+) -> AgentResult<Vec<String>> {
     reclassify_unproven_with(
         client,
         info,
@@ -6085,7 +6222,7 @@ fn reclassify_unproven_locked<A: AgentApi + ?Sized>(
     info: &AgentPaneInfo,
     root: &Path,
     runtime: &dyn AgentRuntime,
-) -> Vec<String> {
+) -> AgentResult<Vec<String>> {
     reclassify_unproven_with(
         client,
         info,
@@ -6103,7 +6240,7 @@ fn reclassify_unproven_with<A: AgentApi + ?Sized>(
     root: &Path,
     runtime: &dyn AgentRuntime,
     reclassify: impl Fn(&Path, &str, &Path, &str, &str) -> AgentResult<bool>,
-) -> Vec<String> {
+) -> AgentResult<Vec<String>> {
     let directories = QueueDirectories::new(root);
     let mut paths = agent_queue::queue::json_paths(&directories.failed).unwrap_or_default();
     // An acknowledged barrier keeps holding, so proof it arrived must
@@ -6113,25 +6250,87 @@ fn reclassify_unproven_with<A: AgentApi + ?Sized>(
             paths.push(barrier.path);
         }
     }
+    // One look per identifier, however many filing copies it holds:
+    // the merged record decides the proof, and the settlement moves
+    // the whole set or refuses it by name.
+    let mut identifiers: Vec<String> = Vec::new();
+    for path in &paths {
+        if let Ok(identifier) = message_id_from_path(path) {
+            if !identifiers.contains(&identifier) {
+                identifiers.push(identifier);
+            }
+        }
+    }
     let mut reclassified = Vec::new();
-    for path in paths {
-        let Ok(document) = load_message(&path) else {
+    for identifier in identifiers {
+        let copies = match agent_queue::queue::queue_copies_for(&directories, &identifier) {
+            Ok(copies) => copies,
+            Err(error) => {
+                // A lone torn filing stays filed, as it always has. An
+                // unreadable duplicate beside a readable one refuses
+                // by name instead, because proof mustn't outrun it.
+                let filename = format!("{identifier}.json");
+                let standing = directories
+                    .states()
+                    .iter()
+                    .map(|(directory, _)| directory.join(&filename))
+                    .chain(
+                        agent_queue::queue::failed_directories(&directories)
+                            .into_iter()
+                            .skip(1)
+                            .map(|directory| directory.join(&filename)),
+                    )
+                    .filter(|path| fs::symlink_metadata(path).is_ok())
+                    .count();
+                if standing > 1 {
+                    return Err(error.into());
+                }
+                continue;
+            }
+        };
+        if copies
+            .iter()
+            .any(|copy| copy.state == agent_queue::queue::MessageState::Inflight)
+        {
+            continue;
+        }
+        let filings: Vec<_> = copies
+            .iter()
+            .filter(|copy| copy.state == agent_queue::queue::MessageState::Failed)
+            .cloned()
+            .collect();
+        let Some(filing) = filings.first() else {
             continue;
         };
+        if copies
+            .iter()
+            .any(|copy| copy.state == agent_queue::queue::MessageState::Processed)
+        {
+            // No transcript look is owed: the processed record proves
+            // the delivery, and the filing beside it is what's stale.
+            if reclassify(
+                root,
+                &identifier,
+                &filing.path,
+                "the processed record already proves delivery",
+                &info.pane_id,
+            )? {
+                reclassified.push(identifier);
+            }
+            continue;
+        }
+        let document = agent_queue::queue::merge_queue_copies(&identifier, &filings)?;
         if document.get("possibly_submitted") != Some(&Value::Bool(true)) {
             continue;
         }
-        let Ok(identifier) = message_id_from_path(&path) else {
-            continue;
-        };
         let (proof, _) = arrival_recheck(client, info, &document, runtime);
         if let Some(proof) = proof {
-            if reclassify(root, &identifier, &path, &proof, &info.pane_id).unwrap_or(false) {
+            if reclassify(root, &identifier, &filing.path, &proof, &info.pane_id)? {
                 reclassified.push(identifier);
             }
         }
     }
-    reclassified
+    Ok(reclassified)
 }
 
 /// Queue one prompt and return at once, without draining it (#746 restore-im-back).
@@ -6162,7 +6361,7 @@ pub(crate) fn queue_identified_managed(
     if let Some(identifier) = message_id {
         refuse_raw_slash_id_mismatch(root, identifier, text, stamps)?;
         if let Some(existing) = existing_id(root, identifier)? {
-            return answer_existing_queue_only(root, identifier, existing);
+            return answer_existing_queue_only(root, identifier, existing, &runtime);
         }
     }
     let enqueued = enqueue_internal(
@@ -6220,8 +6419,32 @@ fn internal_item_standing(
         Some(found) => Some(found),
         // An acknowledged failure isn't absent: queueing the item again
         // beside it would leave two teachings, one of them holding.
-        None => agent_queue::queue::archived_failed(directories, item.id)
-            .map(|(_, document)| (MessageState::Failed, document)),
+        None => {
+            let copies = match agent_queue::queue::failed_filings_for(directories, item.id) {
+                Ok(copies) => copies,
+                Err(error) => {
+                    let standing = agent_queue::queue::failed_directories(directories)
+                        .into_iter()
+                        .filter(|directory| {
+                            fs::symlink_metadata(directory.join(format!("{}.json", item.id)))
+                                .is_ok()
+                        })
+                        .count();
+                    if standing > 1 {
+                        return Err(error.into());
+                    }
+                    Vec::new()
+                }
+            };
+            if copies.is_empty() {
+                None
+            } else {
+                Some((
+                    MessageState::Failed,
+                    agent_queue::queue::merge_queue_copies(item.id, &copies)?,
+                ))
+            }
+        }
     };
     let Some((state, document)) = found else {
         return Ok(false);
@@ -6350,6 +6573,11 @@ pub(crate) fn queue_internal_items(
         .iter()
         .map(|item| internal_item_standing(root, &directories, item))
         .collect::<AgentResult<_>>()?;
+    // A processed item beside a stale filing is done, and the
+    // filing mustn't hold the queue this work is about to join.
+    for item in items {
+        settle_processed_copies_locked(&directories, item.id)?;
+    }
     let mut written = Vec::new();
     let mut standing: Vec<&str> = Vec::new();
     for (item, already) in items.iter().zip(already) {
@@ -6418,9 +6646,13 @@ fn answer_existing_queue_only(
     root: &Path,
     message_id: &str,
     existing: ExistingId,
+    runtime: &dyn AgentRuntime,
 ) -> AgentResult<QueueResult> {
     match existing {
-        ExistingId::Delivered => Ok(delivered_result(message_id)),
+        ExistingId::Delivered => {
+            settle_processed_copies(root, message_id, runtime)?;
+            Ok(delivered_result(message_id))
+        }
         ExistingId::Pending => Ok(QueueResult {
             message_id: message_id.to_owned(),
             delivered: Vec::new(),
@@ -6552,7 +6784,10 @@ fn answer_existing_id<A: AgentApi + ?Sized>(
     priority: bool,
 ) -> AgentResult<QueueResult> {
     match existing {
-        ExistingId::Delivered => Ok(delivered_result(message_id)),
+        ExistingId::Delivered => {
+            settle_processed_copies(root, message_id, runtime)?;
+            Ok(delivered_result(message_id))
+        }
         ExistingId::Pending => {
             let result = drain_with_runtime_binding(
                 client,
@@ -6627,7 +6862,24 @@ fn answer_existing_id<A: AgentApi + ?Sized>(
             if agent_queue::queue::ReachedTarget::from_document(&document) != Some(reach.verdict) {
                 let mut updated = document.clone();
                 reach.record(&mut updated, &info.pane_id);
-                let _ = atomic_json(&path, &Value::Object(updated));
+                // The merged record lands on the canonical copy and
+                // the duplicates it absorbed go, so a later look
+                // can't read an archive's older verdict back in.
+                let locked = agent_queue::queue::directory_identity(root).and_then(|identity| {
+                    agent_queue::queue::lock_delivery(root, identity, &RuntimeWaiter(runtime))
+                });
+                if let Ok(_lock) = locked {
+                    if atomic_json(&path, &Value::Object(updated)).is_ok() {
+                        if let Ok(copies) = agent_queue::queue::failed_filings_for(
+                            &QueueDirectories::new(root),
+                            message_id,
+                        ) {
+                            for copy in copies.iter().filter(|copy| copy.path != path) {
+                                let _ = agent_queue::queue::remove_queue_copy(&copy.path);
+                            }
+                        }
+                    }
+                }
             }
             Err(failed_existing_error(
                 &path,
@@ -7500,13 +7752,9 @@ fn expire_pending_locked(
             .as_deref()
             .is_some_and(|detail| detail.starts_with("pending_expiry:"))
         {
-            let queued_at = document.get("queued_at").and_then(Value::as_f64);
             let latest = *settled
                 .get_or_insert_with(|| agent_queue::queue::latest_settled_barrier(directories));
-            if queued_at
-                .zip(latest)
-                .is_some_and(|(queued_at, settled_at)| queued_at <= settled_at)
-            {
+            if agent_queue::queue::settled_barrier_held(&document, latest) {
                 document.insert(
                     agent_queue::queue::DELIVERY_ORDER_HELD_AT.to_owned(),
                     json!(now_millis as f64 / 1000.0),
@@ -7612,7 +7860,15 @@ pub(crate) fn receipt_for(
             None,
         ));
     };
-    let document = load_message(&path)?;
+    // A failed answer merges every filing copy, as the recheck
+    // does, so an archive's stamps can't hide behind a blocked
+    // `failed/` copy or the other way round.
+    let document = if state == QueueMessageState::Failed {
+        let copies = agent_queue::queue::failed_filings_for(&directories, message_id)?;
+        agent_queue::queue::merge_queue_copies(message_id, &copies)?
+    } else {
+        load_message(&path)?
+    };
     let text_field = |key: &str| document.get(key).and_then(Value::as_str).map(str::to_owned);
     let text = agent_queue::text::original(&document).unwrap_or_default();
     // The recipient recorded at enqueue (#2874); the managed receipt fills the token marker
@@ -7668,10 +7924,12 @@ pub(crate) fn receipt_for(
             receipt["deadline"] =
                 json!(if document.contains_key(agent_queue::queue::DELIVERY_ORDER)
                     || gate.is_some()
-                    || agent_queue::queue::delivery_order_held(&document)
+                    || (context != ReceiptContext::Headless
+                        && agent_queue::queue::barrier_has_held(&directories, &document))
                 {
                     // The pending bound never ends an ordering item or work
-                    // a barrier holds or has held, so neither has a
+                    // a barrier holds or has held — the settled-barrier
+                    // question expiry asks included — so neither has a
                     // deadline to promise
                     // except a valid `not_after` on ordinary held work. Writers can't
                     // set one on an ordering item, so that shape there is a hand edit.
@@ -7690,14 +7948,14 @@ pub(crate) fn receipt_for(
         QueueMessageState::Inflight => {
             receipt["state"] = json!("inflight");
             receipt["queued_at"] = document.get("queued_at").cloned().unwrap_or(Value::Null);
-            // An exemption doesn't end when a drain claims the prompt,
-            // so an in-flight barrier and stamped ordinary work carry
-            // no bound the pending copy wouldn't have promised either.
-            // The claim keeps the stamp and expiry honours it; this
-            // reader was the only one that forgot.
+            // An exemption doesn't end when a drain claims the
+            // item: an in-flight barrier, and ordinary work a
+            // barrier has held, carry no bound the pending receipt
+            // wouldn't have promised them either.
             receipt["deadline"] =
                 json!(if document.contains_key(agent_queue::queue::DELIVERY_ORDER)
-                    || agent_queue::queue::delivery_order_held(&document)
+                    || (context != ReceiptContext::Headless
+                        && agent_queue::queue::barrier_has_held(&directories, &document))
                 {
                     writer_bound
                 } else {
@@ -7766,35 +8024,55 @@ pub(crate) fn receipt_for(
             // archived copies get their own words from the managed
             // receipt, which is why only the journal differs here.
             let journal = context == ReceiptContext::Journal;
-            let advice = match verdict {
-                Some(agent_queue::queue::ReachedTarget::Proven) => {
-                    "no: it reached the target pane, so sending it again would duplicate it"
+            let advice = if attempt_bound_filing(&document)
+                && verdict != Some(agent_queue::queue::ReachedTarget::Proven)
+            {
+                // The recheck can still prove arrival, but it can
+                // never prove non-arrival here, so the ordinary
+                // sentence would invite a requeue that won't happen.
+                // Beside a journal it waits for the rerun, as the
+                // ordinary sentences do.
+                if journal {
+                    "not yet: this filing reached the delivery-attempt bound, so once the \
+                     journal completes, a same-id resend can only reclassify it delivered \
+                     on transcript proof, never requeue it, and never send it under a \
+                     new id"
+                } else {
+                    "not yet: this filing reached the delivery-attempt bound, so a same-id \
+                     resend can only reclassify it delivered on transcript proof, never \
+                     requeue it, and never send it under a new id"
                 }
-                Some(agent_queue::queue::ReachedTarget::ProvenNot) if journal => {
-                    "yes, once the journal completes: it never reached the target \
+            } else {
+                match verdict {
+                    Some(agent_queue::queue::ReachedTarget::Proven) => {
+                        "no: it reached the target pane, so sending it again would duplicate it"
+                    }
+                    Some(agent_queue::queue::ReachedTarget::ProvenNot) if journal => {
+                        "yes, once the journal completes: it never reached the target \
                      pane; send it again under this same id"
-                }
-                Some(agent_queue::queue::ReachedTarget::ProvenNot) => {
-                    "yes: it never reached the target pane; send it again under this same id"
-                }
-                Some(agent_queue::queue::ReachedTarget::Unproven) if journal => {
-                    "not yet: whether it reached the target pane is unproven; once the \
+                    }
+                    Some(agent_queue::queue::ReachedTarget::ProvenNot) => {
+                        "yes: it never reached the target pane; send it again under this same id"
+                    }
+                    Some(agent_queue::queue::ReachedTarget::Unproven) if journal => {
+                        "not yet: whether it reached the target pane is unproven; once the \
                      journal completes, send it again under this same id, which \
                      rechecks arrival before requeueing, never under a new id"
-                }
-                Some(agent_queue::queue::ReachedTarget::Unproven) => {
-                    "not yet: whether it reached the target pane is unproven; send it again \
+                    }
+                    Some(agent_queue::queue::ReachedTarget::Unproven) => {
+                        "not yet: whether it reached the target pane is unproven; send it again \
                      under this same id, which rechecks arrival before requeueing, never under \
                      a new id"
-                }
-                None if journal => {
-                    "not yet: this filing records no reach verdict; once the journal \
+                    }
+                    None if journal => {
+                        "not yet: this filing records no reach verdict; once the journal \
                      completes, send it again under this same id, which rechecks \
                      arrival before requeueing, never under a new id"
-                }
-                None => {
-                    "not yet: this filing records no reach verdict; send it again under this \
+                    }
+                    None => {
+                        "not yet: this filing records no reach verdict; send it again under this \
                      same id, which rechecks arrival before requeueing, never under a new id"
+                    }
                 }
             };
             receipt["resend"] = json!(if holding && journal {
@@ -7930,8 +8208,21 @@ pub(crate) fn cancel_holding_delivery(
             waiting.push((item, document));
         }
     }
-    if let Some((item, document)) = waiting.into_iter().next() {
-        agent_queue::queue::set_aside(root, &directories, &item, document, "cancelled", reason)?;
+    if !waiting.is_empty() {
+        // Every copy, as the queue's own cancel does with the lock
+        // free: one lane set aside alone would report SetAside for
+        // an id the other lane still holds. A barrier filing beside
+        // them keeps the tombstone, since only a spent one goes.
+        for (item, document) in waiting {
+            agent_queue::queue::set_aside(
+                root,
+                &directories,
+                &item,
+                document,
+                "cancelled",
+                reason,
+            )?;
+        }
         return Ok(CancelOutcome::SetAside);
     }
     Ok(outcome)
@@ -8123,21 +8414,57 @@ fn refuse_typing_into_blocked_screen<A: AgentApi + ?Sized>(
     Ok(())
 }
 
-/// Whether this queue holds a filing reclassification could rescue,
-/// judged by the same field `reclassify_unproven_with` filters on and
-/// over the same copies: the failed lane, plus the holding barriers an
-/// archive may have taken out of it.
-fn has_possibly_submitted(directories: &QueueDirectories) -> bool {
+/// Whether this queue holds anything `reclassify_unproven_with` could
+/// act on, over the same candidates it reads: the failed lane, plus
+/// the holding barriers an archive may have taken out of it. A
+/// possibly-submitted filing may earn transcript proof, and any
+/// identifier standing in more than one copy may need the processed
+/// record's settlement or the duplicates' refusal, torn and
+/// disagreeing copies included. A lone filing that wasn't possibly
+/// submitted is the one candidate reclassification always passes over.
+fn has_reclassification_work(directories: &QueueDirectories) -> bool {
     let possibly = |document: &Map<String, Value>| {
         document.get("possibly_submitted") == Some(&Value::Bool(true))
     };
-    agent_queue::queue::json_paths(&directories.failed).is_ok_and(|paths| {
-        paths
-            .iter()
-            .any(|path| load_message(path).is_ok_and(|document| possibly(&document)))
-    }) || agent_queue::queue::holding_failed_barriers(directories)
+    let barriers = agent_queue::queue::holding_failed_barriers(directories);
+    if barriers.iter().any(|barrier| possibly(&barrier.document)) {
+        return true;
+    }
+    let mut paths = agent_queue::queue::json_paths(&directories.failed).unwrap_or_default();
+    if paths
         .iter()
-        .any(|barrier| possibly(&barrier.document))
+        .any(|path| load_message(path).is_ok_and(|document| possibly(&document)))
+    {
+        return true;
+    }
+    for barrier in &barriers {
+        if !paths.contains(&barrier.path) {
+            paths.push(barrier.path.clone());
+        }
+    }
+    let mut identifiers: Vec<String> = Vec::new();
+    for path in &paths {
+        if let Ok(identifier) = message_id_from_path(path) {
+            if !identifiers.contains(&identifier) {
+                identifiers.push(identifier);
+            }
+        }
+    }
+    let archives: Vec<_> = agent_queue::queue::failed_directories(directories)
+        .into_iter()
+        .skip(1)
+        .collect();
+    identifiers.iter().any(|identifier| {
+        let filename = format!("{identifier}.json");
+        directories
+            .states()
+            .iter()
+            .map(|(directory, _)| directory.join(&filename))
+            .chain(archives.iter().map(|directory| directory.join(&filename)))
+            .filter(|path| fs::symlink_metadata(path).is_ok())
+            .count()
+            > 1
+    })
 }
 
 /// Whether `detail` names a composer-unreadable refusal, alone or wrapped
@@ -9329,8 +9656,7 @@ fn file_blocked(
         .file_name()
         .expect("validated queued filename")
         .to_owned();
-    let failed_path = directories.failed.join(&filename);
-    transition(path, &failed_path)?;
+    let failed_path = agent_queue::queue::transition_into_failed(directories, path)?;
     failed_metadata(&failed_path, "possibly_submitted", &filed_detail)?;
     agent_queue::queue::remove_claim_lock(directories, &filename);
     Ok(())
@@ -10563,8 +10889,7 @@ fn file_undelivered(
             ))
         })?
         .to_owned();
-    let failed_path = directories.failed.join(&filename);
-    transition(path, &failed_path)?;
+    let failed_path = agent_queue::queue::transition_into_failed(directories, path)?;
     failed_metadata(&failed_path, outcome, detail)?;
     agent_queue::queue::remove_claim_lock(directories, &filename);
     Ok(())

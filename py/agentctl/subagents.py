@@ -8194,13 +8194,27 @@ class ManagedAgents:
         without touching the tab, the pane, or the process. Every identity the launch recorded
         must still hold: the pane, tab, workspace and working directory, the Herdr agent name,
         the harness kind as the pane's only foreground process, and any native session.
+
+        Promote launches and resumes nothing, but it rewrites the record,
+        and a journal pins that record's exact bytes until the operation
+        that wrote it completes. The pin therefore wins here as it does
+        for every other non-owner writer, in both editions: promoting
+        behind a switch journal would make its rerun refuse bytes it can
+        no longer prove. The refusal names the owed handoff and the Rust
+        rerun, since this edition has neither verb.
         """
-        from agentctl.revive import refuse_pending
+        from agentctl.revive import _switch_journal_refusal, refuse_pending
         _name(name)
         with self._lock(name), self._identity_transaction():
             refuse_pending(self, (name,))
             self._refuse_pending_rename(name)
             record = self._load_expected(name, expected_token)
+            # The switch wording sits beside the pin rather than after
+            # it: the strict reader decides whether one stands,
+            # malformed journals included, and the pin below still
+            # catches an ordinary restart journal and a departure.
+            if (refusal := _switch_journal_refusal(self, record, "promote it")) is not None:
+                raise AgentRefused(f"promote refused: {refusal}; nothing was changed")
             self._refuse_pinned_record("promote", record)
             if record.lifecycle != "launch_failed":
                 raise AgentDeliveryError(
@@ -9660,7 +9674,10 @@ class ManagedAgents:
                         try:
                             item = agent._load(record_path)
                             ordered = ordered or agent.DELIVERY_ORDER in item
-                            held = agent._delivery_order_held(item)
+                            # The stamp or settled-barrier question
+                            # the queue reader and expiry ask, whole.
+                            held = agent._barrier_has_held(
+                                str(directory / "queue"), item)
                         except Exception:
                             pass
 

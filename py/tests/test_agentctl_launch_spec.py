@@ -916,6 +916,64 @@ def test_promote_marks_a_failed_relay_launch_running_when_its_pinned_harness_run
 
 
 
+def _promote_journal(sessions: Sessions, record: AgentRecord, **extra: object) -> Path:
+    restarts = sessions.registry / ".restarts"
+    restarts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = restarts / f"{record.token}.json"
+    path.write_text(json.dumps({
+        "schema": "agentctl-restart/v1", "name": record.name,
+        "token": record.token, "phase": "handoff", "session": "fresh-session",
+        "harness_switch": {"from": "muse", "harness": record.harness,
+                           "profile": "fast", "session": "fresh-session"},
+        **extra}), encoding="utf-8")
+    return path
+
+
+def test_an_explicit_promote_refuses_a_pinned_record_and_names_the_owed_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Promote launches and resumes nothing, but it rewrites the
+    # record, and the journal pins those exact bytes until its
+    # rerun completes. The pin wins in both shapes, and this
+    # edition has neither verb either way, so its refusal names
+    # the owed handoff and the Rust rerun rather than a generic
+    # journal.
+    (tmp_path / "native").mkdir()
+    sessions, _fake, record = failed_codex_launch(tmp_path / "native", monkeypatch)
+    journal = _promote_journal(sessions, record)
+    owed = journal.read_bytes()
+    with pytest.raises(AgentDeliveryError) as refused:
+        sessions.promote("liteinst", expected_token=record.token)
+    error = str(refused.value)
+    assert "promote refused" in error and "handoff is still owed" in error, error
+    assert "--switch-profile fast" in error and "Rust edition" in error, error
+    assert "--orientation-inspected" in error, error
+    assert "nothing was changed" in error, error
+    assert journal.read_bytes() == owed
+    assert sessions.get("liteinst").lifecycle == "launch_failed"
+    with pytest.raises(AgentDeliveryError, match="interrupted harness switch"):
+        sessions.restart("liteinst")
+
+    (tmp_path / "relay").mkdir()
+    sessions, _fake, _identity = relay_worker(tmp_path / "relay", monkeypatch)
+    record = sessions.get("worker")
+    record.lifecycle, record.error, record.pane_reported_by_agentctl = (
+        "launch_failed", "timed out", False)
+    sessions._save(record)
+    journal = _promote_journal(
+        sessions, record, replace={"brief": "b", "message_id": "brief-1"})
+    owed = journal.read_bytes()
+    with pytest.raises(AgentDeliveryError) as refused:
+        sessions.promote("worker", expected_token=record.token)
+    error = str(refused.value)
+    assert "promote refused" in error and "interrupted replace" in error, error
+    assert "handoff is still owed" in error, error
+    assert "agentctl replace worker" in error and "Rust edition" in error, error
+    assert "--brief-inspected" in error, error
+    assert journal.read_bytes() == owed
+    assert sessions.get("worker").lifecycle == "launch_failed"
+
+
 def test_deliver_while_working_reaches_a_working_claude_behind_a_root_slot_relay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

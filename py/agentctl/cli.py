@@ -781,13 +781,18 @@ def parser() -> argparse.ArgumentParser:
         "stays in flight, since it's claimed and may have typed, with the journal in its reason. "
         "An ordering item is exempt from the pending bound and blocked-pass filing and writers "
         "can't give it a not_after, so its deadline is null in flight any more than pending; ordinary work an order holds is exempt "
-        "from that bound too, though its own not_after still ends it, and work carrying a "
-        "delivery_order_held_at stamp keeps that exemption for good, so its deadline stays null "
-        "in flight any more than pending, and after the barrier that held it is released too, apart from its own "
-        "not_after. There's no requeue verb and this "
+        "from that bound too, though its own not_after still ends it, and work a barrier has held "
+        "keeps that exemption for good — its delivery_order_held_at stamp, or work queued no later "
+        "than when the latest barrier settled under a build that wrote no stamp, the question this "
+        "receipt and expiry share — so its deadline stays null in flight any more than pending, "
+        "after the release too, apart from its own not_after. Every failed filing copy answers "
+        "merged, copies that disagree on the prompt itself error by name, and an attempt-bound "
+        "filing's advice says proof can reclassify it delivered and nothing can requeue it, "
+        "waiting for the rerun beside a journal. There's no requeue verb and this "
         "edition has no cancel or failed ack either: the Rust edition's `agentctl cancel` always "
         "releases a holding failed or archived barrier, a processed copy beside it included, "
-        "keeping the tombstone a live copy still needs, while a same-id resend only requeues on proven non-arrival and "
+        "keeping the tombstone a live copy still needs and at most 2400 bytes of its reason, while a "
+        "same-id resend rechecks the merged filing, only requeues on proven non-arrival and "
         "reclassifies it delivered on transcript proof, and acknowledging a filing doesn't release "
         "anything. `agentctl status NAME --message ID` prints "
         "the same document with the same exit status, and a stopped agent's prompts answer from its newest archive "
@@ -912,7 +917,9 @@ def parser() -> argparse.ArgumentParser:
     promote = command("promote", "Mark a launch_failed record running when its harness is in fact live: Herdr reports "
         "the launched harness in the recorded pane, tab, workspace and cwd, the Herdr agent name still points there, and "
         "the harness is the pane's only foreground process. Pins that process and terminal; never touches the tab, pane, "
-        "or process. Use it when a readiness wait timed out on a harness that runs fine.",
+        "or process. Use it when a readiness wait timed out on a harness that runs fine. A standing "
+        "switch or replace journal fences it, because promote rewrites bytes that journal "
+        "pins, and the refusal names the owed handoff and the Rust rerun.",
         "agentctl promote reviewer", named=True)
     promote.add_argument("--expected-token", metavar="TOKEN", help="require this record generation")
 

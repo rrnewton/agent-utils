@@ -1005,6 +1005,107 @@ def _agent_orientation(harness: Harness, report: Report) -> None:
             for root in (barrier.python_root, barrier.rust_root)),
         "the queue didn't go in order once the operator cancelled the barrier")
 
+    # Duplicate filing copies an older queue already holds: a claim
+    # beside failed/ and an archive used to kill every drain on the
+    # same refused destination. Both editions consolidate the set,
+    # keep holding, and release on the operator's cancel.
+    duplicate = harness.case("primary-agent-orientation-duplicate", state=quiet)
+    _pair(harness, report, duplicate, "primary/orientation/duplicate-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--resume", "session-duplicate", *_COMMON))
+    _pair(harness, report, duplicate, "primary/orientation/duplicate-carried", (
+        "send", "worker", "carried work", "--message-id", "old-1",
+        "--queue-only", *_COMMON))
+    for root in (duplicate.python_root, duplicate.rust_root):
+        queue = root / "registry/agents/worker/queue"
+        carried = json.loads((queue / "inbox/old-1.json").read_text(encoding="utf-8"))
+        carried["queued_at"] = 1700000000.0
+        (queue / "inbox/old-1.json").write_text(json.dumps(carried), encoding="utf-8")
+        teaching = {
+            "id": "teach-1", "text": "the teaching", "queued_at": 2000000000.0,
+            "delivery_attempts": 3, "possibly_submitted": True,
+            "delivery_error": "out_of_attempts: it will not be retried",
+            "reached_target": "unproven", "reached_pane": "yes", "delivery_pane": "w1:p1",
+            "delivery_order": {"kind": "barrier", "sequence": 0}}
+        for lane in ("failed", "failed-archive-2026-12-16", "inflight"):
+            (queue / lane).mkdir(mode=0o700, parents=True, exist_ok=True)
+            document = {**teaching, "paste_written_at": 2.0} if lane == "inflight" else teaching
+            (queue / lane / "teach-1.json").write_text(
+                json.dumps(document), encoding="utf-8")
+            os.chmod(queue / lane / "teach-1.json", 0o600)
+    drained = harness.invoke(duplicate, ("drain", "worker", *_COMMON))
+    report.require(
+        "primary/orientation/duplicate-recovered",
+        all(outcome.returncode in (75, 76) for outcome in drained)
+        and all(_submitted(root) == []
+                and sorted(path.parent.name for path in
+                           (root / "registry/agents/worker/queue").glob("*/teach-1.json"))
+                == ["failed"]
+                for root in (duplicate.python_root, duplicate.rust_root)),
+        f"a claim beside every filing copy didn't consolidate: {drained!r}")
+    _pair(harness, report, duplicate, "primary/orientation/duplicate-receipt", (
+        "adv", "delivery", "receipt", "worker", "teach-1", *_COMMON), 76)
+    cancels = tuple(
+        harness._invoke_one(harness.rust, root, (
+            "cancel", "worker", "teach-1", "--reason", "operator said go", *_COMMON))
+        for root in (duplicate.python_root, duplicate.rust_root))
+    report.require(
+        "primary/orientation/duplicate-cancel",
+        all(outcome.returncode == 0 for outcome in cancels),
+        f"cancelling the consolidated barrier didn't release it: {cancels!r}")
+    _pair(harness, report, duplicate, "primary/orientation/duplicate-drain", (
+        "drain", "worker", *_COMMON))
+    report.require(
+        "primary/orientation/duplicate-released",
+        all(_submitted(root) == ["carried work"]
+            for root in (duplicate.python_root, duplicate.rust_root)),
+        "the carried work didn't drain once the operator cancelled the barrier")
+
+    # Legacy unstamped work: receipts ask expiry's settled-barrier
+    # question in both editions, in flight included, and an
+    # attempt-bound filing invites proof rather than a requeue.
+    legacy = harness.case("primary-agent-orientation-legacy-receipt", state=quiet)
+    _pair(harness, report, legacy, "primary/orientation/legacy-start", (
+        "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--resume", "session-legacy", *_COMMON))
+    for root in (legacy.python_root, legacy.rust_root):
+        queue = root / "registry/agents/worker/queue"
+        for lane in ("inbox", "inflight", "processed", "failed"):
+            (queue / lane).mkdir(mode=0o700, parents=True, exist_ok=True)
+        plants = (
+            ("processed", "teach-1", {"queued_at": 900.0, "confirmed_at": 5000.0,
+                                      "delivery_order": {"kind": "barrier", "sequence": 0}}),
+            ("inbox", "legacy-1", {"queued_at": 1000.0}),
+            ("inbox", "later-1", {"queued_at": 6000.0}),
+            ("inflight", "claimed-legacy", {"queued_at": 1000.0}),
+            ("inflight", "claimed-stamped",
+             {"queued_at": 6000.0, "delivery_order_held_at": 6500.0}),
+            ("failed", "bound-1",
+             {"queued_at": 6000.0, "delivery_attempts": 3,
+              "possibly_submitted": True,
+              "delivery_error": "out_of_attempts: it will not be retried",
+              "reached_target": "unproven", "reached_pane": "yes"}),
+        )
+        for lane, identifier, fields in plants:
+            (queue / lane / f"{identifier}.json").write_text(json.dumps({
+                "id": identifier, "text": "work", "delivery_attempts": 0, **fields}),
+                encoding="utf-8")
+            os.chmod(queue / lane / f"{identifier}.json", 0o600)
+    for identifier, code in (("legacy-1", 75), ("later-1", 75),
+                             ("claimed-legacy", 75), ("claimed-stamped", 75),
+                             ("bound-1", 76)):
+        outcomes = _pair(
+            harness, report, legacy, f"primary/orientation/legacy-{identifier}", (
+                "adv", "delivery", "receipt", "worker", identifier, *_COMMON), code)
+        report.require(
+            f"primary/orientation/legacy-{identifier}-honest",
+            all(isinstance(_json(outcome), dict) for outcome in outcomes)
+            and (cast(dict[str, object], _json(outcomes[0])).get("deadline") is not None)
+            == (identifier == "later-1")
+            and (identifier != "bound-1" or "never requeue it" in str(
+                cast(dict[str, object], _json(outcomes[0])).get("resend"))),
+            f"the {identifier} receipt promised the wrong ending: {outcomes!r}")
+
     # A tab after the command is still a command in both editions.
     tabbed = harness.case("primary-agent-orientation-tab", state=quiet)
     _pair(harness, report, tabbed, "primary/orientation/tab-start", (

@@ -3232,7 +3232,7 @@ def test_receipt_answers_from_the_archive_after_stop(
     assert document["state"] == "failed"
     assert document["archived"] is True
     assert document["reached_pane"] == "unproven"
-    assert "same id" in str(document["resend"])
+    assert "no cancel or same-id recheck can run against it" in str(document["resend"])
 
 
 def test_pending_expiry_sets_aside_an_old_prompt_untyped(

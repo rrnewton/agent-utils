@@ -12864,3 +12864,83 @@ fn restore_refuses_to_promote_a_launch_failed_lane_whose_handoff_is_owed() {
         assert_eq!(after.token, record.token);
     }
 }
+
+#[test]
+fn restore_refuses_a_dead_candidate_it_would_have_to_abandon() {
+    // Restore acts on the dry revive plan, and that plan used to
+    // answer `revive` for a dead candidate beside a switch
+    // journal, with the handoff merely noted as owed. The real
+    // run then abandoned the attempt before it met the fence on
+    // the relaunch. Abandon-and-relaunch isn't finishing the
+    // pending revive, so the row refuses in a dry run and a real
+    // one alike, with both journals where they stood.
+    let fixture = Fixture::new();
+    let record = dead_agent(&fixture);
+    super::super::revive::fail_once("launched");
+    assert!(fixture
+        .manager()
+        .revive("lane", false, None, Duration::from_secs(30))
+        .is_err());
+    let registry = fixture.root.join("registry");
+    let candidate = agent::read_private_json(
+        &registry
+            .join(".revives")
+            .join(&record.token)
+            .join("new/agent.json"),
+    )
+    .unwrap();
+    let pane = candidate["pane_id"].as_str().unwrap().to_owned();
+    fixture.client.dead_panes.lock().unwrap().insert(pane);
+    fixture.client.started.store(false, Ordering::Relaxed);
+    let restarts = registry.join(".restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    let journal = restarts.join(format!("{}.json", record.token));
+    agent::atomic_json(
+        &journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "lane",
+            "token": record.token, "phase": "exited", "session": "fresh",
+            "harness_switch": {"from": "muse", "harness": "codex",
+                               "profile": "codex-fast", "session": "fresh"},
+        }),
+    )
+    .unwrap();
+    let revive_journal = registry
+        .join(".revives")
+        .join(format!("{}.json", record.token));
+    let owed = fs::read(&journal).unwrap();
+    let pending = fs::read(&revive_journal).unwrap();
+    let closed = fixture.client.closed.lock().unwrap().clone();
+    let environments = fixture.client.environments.lock().unwrap().len();
+    let host = ScriptedHost::new();
+    let config = config(&fixture, None);
+    for dry_run in [true, false] {
+        let report = restore(
+            &fixture.client,
+            &registry,
+            &host,
+            &config,
+            &RestoreOptions {
+                dry_run,
+                ..options(None)
+            },
+        )
+        .unwrap();
+        let row = agent_row(&report, "lane");
+        assert_eq!(row["action"], "refused", "dry_run={dry_run}: {report}");
+        let reason = row["reason"].as_str().unwrap_or_default();
+        assert!(reason.contains("interrupted harness switch"), "{reason}");
+        assert!(
+            reason.contains("abandoning the interrupted revive's candidate"),
+            "{reason}"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), owed);
+        assert_eq!(fs::read(&revive_journal).unwrap(), pending);
+        assert!(!registry.join(".revives/.abandoned").exists());
+        assert_eq!(*fixture.client.closed.lock().unwrap(), closed);
+        assert_eq!(
+            fixture.client.environments.lock().unwrap().len(),
+            environments
+        );
+    }
+}

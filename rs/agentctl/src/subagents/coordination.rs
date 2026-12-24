@@ -3739,6 +3739,7 @@ enum RehomeSubject {
 /// matters beside the names, because a `handoff` journal owes
 /// only work beside a live harness, where every earlier phase
 /// still has a target or an exit to finish from the record.
+#[derive(Clone)]
 pub(super) struct RestartJournalPin {
     pub(super) names: BTreeSet<String>,
     pub(super) phase: String,
@@ -3749,6 +3750,64 @@ pub(super) struct RestartJournalPin {
     /// Which operation the journal belongs to, for a refusal that
     /// names the rerun that finishes it.
     pub(super) operation: &'static str,
+    /// The document the strict reader judged, so a fence can tell
+    /// a crash copy of the operation its caller owns from a second
+    /// operation reserving the same lane.
+    pub(super) document: Value,
+}
+
+/// Whether two restart journals are copies of one switch or
+/// replace. The move under the token a revive minted copies the
+/// document whole and changes only the phase, then unlinks the
+/// old file, and a later handoff records or clears `brief_owed`
+/// in the current copy alone. A crash between the copy and the
+/// unlink therefore leaves documents that agree on everything
+/// else: the lane, the old token and record, the fresh session,
+/// the target, the brief, the departure and when the operation
+/// started. A second operation for the same lane can't agree on
+/// all of that, so it stays a stranger however it names itself.
+/// Ordinary restarts make no such copy and never qualify.
+pub(super) fn same_switch_operation(a: &Value, b: &Value) -> bool {
+    fn normalized(document: &Value) -> Option<Value> {
+        if !document.get("harness_switch").is_some_and(Value::is_object) {
+            return None;
+        }
+        let mut document = document.clone();
+        if let Some(document) = document.as_object_mut() {
+            document.remove("phase");
+            if let Some(replace) = document.get_mut("replace").and_then(Value::as_object_mut) {
+                replace.remove("brief_owed");
+            }
+        }
+        Some(document)
+    }
+    match (normalized(a), normalized(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether `journal` is the restart journal at `own_restart` or a
+/// crash copy of that same operation under another token. The
+/// exemption needs the owned journal in the same strict set, so
+/// a path whose journal finished or moved on exempts nothing,
+/// and a copy has to prove itself against the owned document
+/// rather than merely naming the same lane.
+pub(super) fn restart_journal_is_own(
+    journals: &[RestartJournalPin],
+    own_restart: Option<&Path>,
+    journal: &RestartJournalPin,
+) -> bool {
+    let Some(own) = own_restart else {
+        return false;
+    };
+    if journal.path == own {
+        return true;
+    }
+    journals
+        .iter()
+        .find(|candidate| candidate.path == own)
+        .is_some_and(|owned| same_switch_operation(&owned.document, &journal.document))
 }
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
@@ -3772,8 +3831,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         self.pending_journal_names_beside(None)
     }
 
-    // [`Self::pending_journal_names`] without exactly the restart
-    // journal at `own_restart`. The path alone isn't the proof
+    // [`Self::pending_journal_names`] without the restart journal
+    // at `own_restart` and any crash copy of that same operation.
+    // The path alone isn't the proof
     // here, and treating it as one was the bug: the debt amendment
     // hands this only a path whose journal its caller already
     // proved the lane's own, with the proved bytes rechecked under
@@ -3783,8 +3843,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     // same: the revive a restart, switch or replace drives
     // finishes under that operation's own journal, so the whole
     // set reads its own pin as a stranger's and the debt it just
-    // owed can never amend, while a second journal reserving
-    // either name still stands in the set and still wins.
+    // owed can never amend, and a copy a crash left between the
+    // journal move and the old unlink would block it just as
+    // surely. A second operation reserving either name still
+    // stands in the set and still wins, because a copy has to
+    // agree with the owned document on everything but the phase
+    // and `brief_owed`.
     pub(super) fn pending_journal_names_beside(
         &self,
         own_restart: Option<&Path>,
@@ -3797,11 +3861,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             names.insert(journal.old);
             names.insert(journal.new);
         }
+        let restarts = self.restart_journals()?;
         names.extend(
-            self.restart_journals()?
-                .into_iter()
-                .filter(|journal| own_restart != Some(journal.path.as_path()))
-                .flat_map(|journal| journal.names),
+            restarts
+                .iter()
+                .filter(|journal| !restart_journal_is_own(&restarts, own_restart, journal))
+                .flat_map(|journal| journal.names.iter().cloned()),
         );
         Ok(names)
     }
@@ -3961,6 +4026,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 } else {
                     "interrupted restart"
                 },
+                document,
             });
         }
         Ok(journals)

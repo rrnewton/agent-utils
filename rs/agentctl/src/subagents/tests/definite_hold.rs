@@ -702,3 +702,42 @@ fn the_watchers_probe_carries_the_pending_bound_exemptions() {
         );
     }
 }
+
+#[test]
+fn a_journal_hold_follows_the_settled_barrier_question_for_legacy_work() {
+    // Unstamped work queued before held stamps existed: expiry
+    // rescues it by the settled barrier's artifact, so the journal
+    // sentence can't promise the pending bound it won't meet.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let queue = fixture.manager().queue("worker").unwrap();
+    agent_queue::queue::prepare(&queue).unwrap();
+    agent::atomic_json(
+        &queue.join("inbox/old-1.json"),
+        &json!({"id": "old-1", "text": "carried work", "queued_at": 1000.0,
+                "delivery_attempts": 0}),
+    )
+    .unwrap();
+    agent::atomic_json(
+        &queue.join("processed/teach-1.json"),
+        &json!({"id": "teach-1", "text": "the teaching", "queued_at": 900.0,
+                "confirmed_at": 5000.0,
+                "delivery_order": {"kind": "barrier", "sequence": 0}}),
+    )
+    .unwrap();
+    FAIL_RENAME_DIRECTORY_MOVE.with(|fail_once| fail_once.set(true));
+    fixture
+        .manager()
+        .rename("worker", "reviewer")
+        .expect_err("injected crash");
+    let (held, _) = fixture.manager().receipt("worker", "old-1").unwrap();
+    assert_eq!(held["state"], "held", "{held}");
+    assert_eq!(held["deadline"], Value::Null, "{held}");
+    assert!(
+        held["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pending bound won't set it aside"),
+        "{held}"
+    );
+}

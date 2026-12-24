@@ -12,7 +12,7 @@
       "type": "string"
     },
     "reason": {
-      "description": "Why it was cancelled.",
+      "description": "Why it was cancelled. Writers keep at most 2,400 bytes,\ntruncating with a marker; readers accept older text.",
       "type": "string"
     }
   },

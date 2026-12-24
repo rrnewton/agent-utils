@@ -93,10 +93,14 @@ Use the installed command as the authority:
   blocking send that the harness can move to its background and leave counted as running after it
   has ended (#2045 agentctl-muse-phantom-background-send). Use the blocking form above when you
   need delivery proof in this turn. Its JSON names the recipient (`agent`, `pane`) and the
-  `receipt` command (printed in the old spelling, as printed commands are); `agentctl adv delivery receipt NAME ID` later says delivered, pending, held (with the journal and the delivery order that hold it, both where both apply, the journal first), failed (with
+  `receipt` command (printed in the old spelling, as printed commands are); `agentctl adv delivery receipt NAME ID` later says delivered, pending, held (with the journal and the delivery order that hold it, both where both apply, the journal first), inflight, failed (with
   `reached_pane`: `yes` never resend, `no` resend under the same id, `unproven` resend under
   the same id only to recheck arrival, since there's no requeue verb and only proven non-arrival
-  requeues, while transcript proof reclassifies a filing delivered) or set aside. A failed
+  requeues, while transcript proof reclassifies a filing delivered; an attempt-bound filing
+  can only be reclassified that way, and its receipt says so) or set aside. Duplicate copies
+  an older queue left behind settle as one prompt in recovery, a resend, proof and delivery,
+  or refuse by name where they disagree on the prompt itself, so don't hand-delete one to make
+  a drain pass — read the error, which names the field and every path. A failed
   teaching barrier keeps holding its queue, archived or not and beside any other copy, an
   attempt-bound filing never requeues, and `agentctl adv delivery cancel
   NAME ID` in the Rust edition is the escape, and it works beside an incomplete revive or
@@ -104,10 +108,17 @@ Use the installed command as the authority:
   defers that cancel, between archive and publication it refuses by name, and a same-id
   recheck under a journal waits for the rerun. A name whose directory isn't live while such
   a journal stands errors instead of answering a receipt from an archive. Work a barrier has
-  held keeps its pending-bound exemption after the release, so cancelling won't expire the backlog behind it. A standing
-  switch or replace journal fences restart, bare revive, restore and `revive --all` by name;
-  inspect the pane and rerun that switch with `--orientation-inspected` or that replace with
-  `--brief-inspected`, which covers the pair and closes settled filings only. The watcher tells you once if
+  held keeps its pending-bound exemption after the release, stamp or settled artifact alike,
+  so cancelling won't expire the backlog behind it and its receipt won't invent a deadline;
+  a watcher notice can still read unstamped held work as ordinary, so trust the receipt it
+  names. A cancel reason truncates at 2,400 bytes. A standing
+  switch or replace journal fences restart, bare revive, restore, `revive --all`, the recovery
+  ladder's restart and automatic candidate abandonment, all by name and before anything
+  changes; only the journal's owner may finish a pending revive under it, an explicit
+  `--abandon-candidate` still ends an unproven attempt before the relaunch refuses, and
+  promote refuses pinned bytes while naming the owed handoff. Inspect the pane and rerun that switch with `--orientation-inspected` or that replace with
+  `--brief-inspected`, which covers the pair and closes settled filings only, since a pending,
+  held or in-flight item can still land. The watcher tells you once if
   it is filed failed (#2874 agentctl-send-pending-no-recipient). Where `watch-agents` runs, send
   no completion message at all (#3014 agentctl-notice-digest): your verdict, reply, and handoff
   are the report, with the idle episode as backstop; still send for a question, or when no

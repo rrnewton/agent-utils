@@ -162,7 +162,7 @@
   "description": "A queue item: the JSON object in one phase file of a queue.\n\nOnly `text` is required. The writers in [`crate::queue`] add `id`,\n`queued_at` and `delivery_attempts` at enqueue; drainers add the\ndelivery fields. Sender fields not listed here are allowed and\nignored by readers, so the schema allows additional properties.",
   "properties": {
     "cancel_detail": {
-      "description": "Detail for the set-aside.",
+      "description": "Detail for the set-aside, bounded as a cancel reason is.",
       "type": [
         "string",
         "null"
@@ -247,7 +247,7 @@
       ]
     },
     "delivery_order_release_reason": {
-      "description": "Why the operator released a failed barrier.",
+      "description": "Why the operator released a failed barrier. Writers keep at most\n2,400 bytes, truncating with a marker; readers accept older text.",
       "type": [
         "string",
         "null"

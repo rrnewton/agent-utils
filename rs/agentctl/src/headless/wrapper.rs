@@ -1678,8 +1678,30 @@ impl Wrapper {
                     // leaves the item pending with claim stamps the next claim overwrites,
                     // never stamp-less in inflight/ where only quarantine could take it.
                     let destination = lane.join(&filename);
-                    transition(&path, &destination)?;
-                    atomic_json(&destination, &Value::Object(document))?;
+                    if destination.is_file() {
+                        // A pending copy an older queue holds merges
+                        // with the claim instead of refusing it.
+                        let merged = queue::merge_queue_copies(
+                            &queue_id,
+                            &[
+                                queue::QueueCopy {
+                                    state: queue::MessageState::Pending,
+                                    document: queue::load_message(&destination)?,
+                                    path: destination.clone(),
+                                },
+                                queue::QueueCopy {
+                                    state: queue::MessageState::Pending,
+                                    document,
+                                    path: path.clone(),
+                                },
+                            ],
+                        )?;
+                        atomic_json(&destination, &Value::Object(merged))?;
+                        queue::remove_queue_copy(&path)?;
+                    } else {
+                        transition(&path, &destination)?;
+                        atomic_json(&destination, &Value::Object(document))?;
+                    }
                     queue::remove_claim_lock(&self.directories, &filename);
                     self.emit(
                         "input.repended",
@@ -1706,8 +1728,7 @@ impl Wrapper {
             document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
             document.insert("recovered".to_owned(), json!("transcript"));
             atomic_json(&path, &Value::Object(document))?;
-            let filename = path.file_name().expect("listed path has a file name");
-            transition(&path, &self.directories.processed.join(filename))?;
+            queue::transition_into_processed(&self.directories, &path)?;
             self.emit(
                 "input.started",
                 Some(&queue_id),
@@ -2396,20 +2417,12 @@ impl Wrapper {
                 {
                     let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
                     atomic_json(&current.inflight, &Value::Object(current.document.clone()))?;
-                    let filename = current
-                        .inflight
-                        .file_name()
-                        .expect("inflight path has a file name")
-                        .to_owned();
                     let filename_ref = current
                         .inflight
                         .file_name()
                         .expect("inflight path has a file name")
                         .to_owned();
-                    transition(
-                        &current.inflight,
-                        &self.directories.processed.join(filename),
-                    )?;
+                    queue::transition_into_processed(&self.directories, &current.inflight)?;
                     queue::remove_claim_lock(&self.directories, &filename_ref);
                     // Settle every other member of a combined input (#1479).
                     for member in &mut current.batch {
@@ -2432,7 +2445,7 @@ impl Wrapper {
                             .file_name()
                             .expect("inflight path has a file name")
                             .to_owned();
-                        transition(&member.inflight, &self.directories.processed.join(&name))?;
+                        queue::transition_into_processed(&self.directories, &member.inflight)?;
                         queue::remove_claim_lock(&self.directories, &name);
                     }
                 }
@@ -3957,8 +3970,7 @@ impl Wrapper {
         document.insert("consumed".to_owned(), json!("approval"));
         document.insert("approval_id".to_owned(), json!(approval_id));
         atomic_json(path, &Value::Object(document))?;
-        let filename = path.file_name().expect("queued path has a file name");
-        transition(path, &self.directories.processed.join(filename))?;
+        queue::transition_into_processed(&self.directories, path)?;
         self.emit(
             "input.consumed",
             Some(queue_id),
@@ -4069,13 +4081,7 @@ impl Wrapper {
         {
             let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
             atomic_json(&current.inflight, &Value::Object(current.document.clone()))?;
-            let filename = current
-                .inflight
-                .file_name()
-                .expect("inflight path has a file name")
-                .to_owned();
-            let failed = self.directories.failed.join(filename);
-            transition(&current.inflight, &failed)?;
+            let failed = queue::transition_into_failed(&self.directories, &current.inflight)?;
             queue::failed_metadata(&failed, "possibly_submitted", error)?;
             // The whole group shares the head's fate (#2668 review): members left
             // inflight would look provably unread to recovery although the group was
@@ -4089,13 +4095,7 @@ impl Wrapper {
                     .document
                     .insert("delivery_error".to_owned(), json!(error));
                 atomic_json(&member.inflight, &Value::Object(member.document.clone()))?;
-                let name = member
-                    .inflight
-                    .file_name()
-                    .expect("inflight path has a file name")
-                    .to_owned();
-                let failed = self.directories.failed.join(name);
-                transition(&member.inflight, &failed)?;
+                let failed = queue::transition_into_failed(&self.directories, &member.inflight)?;
                 queue::failed_metadata(&failed, "possibly_submitted", error)?;
             }
         }

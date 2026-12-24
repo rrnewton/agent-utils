@@ -8,7 +8,8 @@ enqueues, a status reader) share one on-disk format:
 
 - `queue`: the queue directory and its phases (`inbox/`, `inflight/`,
   `processed/`, `failed/`), message identifiers, enqueue with a duplicate check
-  across every phase, state lookup, withdrawal, queue order and quarantine.
+  across every phase, state lookup, withdrawal, queue order, quarantine, and
+  the settlement that consolidates duplicate copies an older queue may hold.
 - `fsio`: owner-only directories and locks, crash-safe JSON writes, and renames
   that never replace a file.
 - `identity`: the identity of a process generation (`boot_id`, `pid`,
@@ -21,6 +22,31 @@ enqueues, a status reader) share one on-disk format:
 
 An item moves to `inflight/` before it is typed, so a crash can never cause a
 second paste: an item found there afterwards is quarantined, not replayed.
+
+One identifier should stand in one phase, and enqueue refuses a second one,
+but older writers could leave copies behind — a resend that wrote `failed/`
+beside a dated archive, two archives, an in-flight claim beside a filing.
+A decisive settlement therefore reads every copy (`queue_copies_for`,
+`failed_filings_for`) and merges them into the record that can only get more
+careful (`merge_queue_copies`): typing stamps and possibly-submitted flags
+join, attempt counts take their maximum, an operator's release stands, and
+the reach verdict keeps the answer that bars the most. Copies that disagree
+on the prompt itself — its text, its original text, its delivery order, or
+its raw-slash provenance — refuse by name with nothing moved, as an unreadable
+duplicate does beside a readable one. Recovery consolidates a claim with
+`failed/` and every archive through `transition_into_failed` instead of
+refusing its destination on every drain, a claim returning to a pending lane
+merges with the copy there, and `transition_into_processed` removes the stale
+filing, pending and cancelled copies beside a confirmed delivery, refusing an
+in-flight copy another drain may be typing. Before that move deletes anything
+it stamps the work a settled barrier held, since the tombstone or cancelled
+copy proving the hold is what the move takes away, and only a tombstone the
+state check calls spent goes with it. A lone torn filing stays forensic
+material, a lone delivery moves without a reread, and withdrawal judges and
+removes every pending copy. The crate is at 0.2.0 for this stack: `QueueItem`
+grew public delivery-order fields, cancel, recovery and withdrawal changed
+behaviour, and this machinery is new public API. It's an internal library, so
+it keeps no changelog of its own and its consumers record the effects.
 
 Prompts can also expire, be cancelled, or supersede an older copy. An item in
 the second pending directory, `inbox.v2/`, may carry `not_after`; a tombstone
@@ -65,9 +91,18 @@ expiry or typing can settle the barrier, and `latest_settled_barrier` for a
 queue whose barrier settled under a build that wrote no stamp. That stamp is
 the item's durable exemption from a pending bound, so releasing the barrier
 can't expire the work it was meant to release; work queued after the release
-keeps its ordinary bound, and an item's own `not_after` still ends it. The
-attempt bound and the arrival recheck aren't the crate's, since they need a
-pane, so the consuming program's guide states which filings may requeue.
+keeps its ordinary bound, and an item's own `not_after` still ends it.
+`barrier_has_held` and `settled_barrier_held` are the one question expiry and
+a receipt share for work queued before the stamp existed, so a receipt can't
+promise a bound expiry then refuses to enforce, pending or in flight. A
+barrier an older build withdrew or deleted leaves no artifact for either of
+them, though. Cancel reasons keep at most 2,400 bytes
+(`CANCEL_REASON_MAX_BYTES`, `bounded_cancel_reason`), truncated with a marker
+on a character boundary on the tombstone, the release stamp and the set-aside
+detail alike; the longest reason a caller can validly build is 2,238 bytes,
+so the bound cuts only an operator's unbounded note. The attempt bound and
+the arrival recheck aren't the crate's, since they need a pane, so the
+consuming program's guide states which filings may requeue.
 
 The queue item, cancellation tombstone and quarantine sidecar formats are
 defined once by the types in `src/schema.rs`; the JSON Schemas generated

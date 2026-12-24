@@ -12669,13 +12669,23 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// slot and rename work, a malformed document, and a second
     /// journal beside the first all walked through it. This reads
     /// the three strict readers, malformed documents included,
-    /// skips exactly the restart journal at `own_restart` and
-    /// exactly the revive journal for `own_revive` (the strict
-    /// reader refuses two revive journals for one name, so the
-    /// name names it whole), and exactly the rename journal whose
-    /// token `own_rename` names (its parser pins it to that token's
-    /// file), and refuses everything else. Only a rename rerun
-    /// owns a rename journal; every other route passes `None`.
+    /// skips the restart journal at `own_restart` together with a
+    /// crash copy of that same operation, and exactly the revive
+    /// journal for `own_revive` (the strict reader refuses two
+    /// revive journals for one name, so the name names it whole),
+    /// and exactly the rename journal whose token `own_rename`
+    /// names (its parser pins it to that token's file), and
+    /// refuses everything else. A copy isn't a second journal in
+    /// the sense that matters here: the journal move copies the
+    /// document whole under the new token before unlinking the old
+    /// file, so a crash in between leaves one operation in two
+    /// files, and treating the older file as a stranger would
+    /// refuse the very rerun every fence names, leaving a hand
+    /// deletion as the only way back. The copy still has to agree
+    /// with the owned document on everything but the phase and
+    /// `brief_owed`, so a second operation for the lane refuses.
+    /// Only a rename rerun owns a rename journal; every other route
+    /// passes `None`.
     ///
     /// The check binds only under the locks that exclude the other
     /// claimants, which is why each route calls it inside the lock
@@ -12713,8 +12723,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 ));
             }
         }
-        for journal in self.restart_journals()? {
-            if own_restart == Some(journal.path.as_path()) {
+        let restarts = self.restart_journals()?;
+        for journal in &restarts {
+            if coordination::restart_journal_is_own(&restarts, own_restart, journal) {
                 continue;
             }
             if let Some(name) = names.iter().find(|name| journal.names.contains(**name)) {
@@ -14203,6 +14214,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Mark a `launch_failed` record running when its harness is in fact live and ours.
     ///
+    /// Promote launches and resumes nothing, but it rewrites the record,
+    /// and a journal pins that record's exact bytes until the operation
+    /// that wrote it completes. The pin therefore wins here as it does
+    /// for every other non-owner writer: promoting behind a switch
+    /// journal would make its rerun refuse bytes it can no longer prove,
+    /// whatever the pane shows. The refusal names the owed handoff and
+    /// the rerun that finishes it, since a generic pin would leave the
+    /// operator without the profile, token or inspected escape.
+    ///
     /// A readiness barrier can time out while the harness runs fine, for example a resumed Codex
     /// that starts working on its goal at once. This pins the live harness and terminal without
     /// touching the tab, the pane, or the process. Every identity the launch recorded must still
@@ -14213,6 +14233,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let _lock = self.lock(agent_name)?;
         let _identity_lock = self.identity_lock()?;
         let record = self.load(agent_name)?;
+        // The switch wording sits beside the pin rather than after
+        // it, as the ladder's does: the strict reader decides
+        // whether one stands, malformed journals included, and the
+        // pin below still catches a revive, rename or ordinary
+        // restart journal and a departure.
+        if let Some(reason) = self.switch_journal_refusal(&record, "promoting it") {
+            return Err(refused(format!(
+                "promote refused: {reason}; nothing was changed"
+            )));
+        }
         self.refuse_pinned_record("promote", &record)?;
         if expected_token.is_some_and(|token| !token_matches(token, &record.token)) {
             return Err(fail(format!(
@@ -14391,8 +14421,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// The rename a replace owes its own handoff. The replace
     /// journal reserves both names for exactly this move, so the
     /// ordinary fence would leave the rename owed for ever; this
-    /// form owns exactly the restart journal at `own_restart` and
-    /// still refuses a revive journal, a second restart journal,
+    /// form owns the restart journal at `own_restart`, a crash
+    /// copy of that same operation included, and still refuses a
+    /// revive journal, a second operation's restart journal,
     /// or a departure, which no replace owns. Only the replace
     /// route that proved its journal may call it, and the path by
     /// then is the handoff journal under the live token: the path
@@ -14720,7 +14751,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
             // This rerun owns its rename journal, and a handoff
             // rename owns its replace journal too. Nothing else: a
-            // revive journal, a second restart journal, or a
+            // revive journal, a second operation's journal, or a
             // departure that landed beside either refuses here,
             // because finishing the rename would move the record
             // out from under that route without saying anything
@@ -22207,10 +22238,17 @@ its drain would also type, so it was not queued",
     pub fn restart_with_resume(&self, agent_name: &str) -> Result<String> {
         let _lock = self.lock(agent_name)?;
         let record = self.load(agent_name)?;
+        // An unattended watcher calls this, which is when nobody's
+        // looking: it plans a new launch like every other restart,
+        // so a switch or replace journal fences it before anything
+        // is ended, naming the rerun that finishes the handoff,
+        // rather than leaving the lane relaunched untaught beside
+        // the journal that still stands.
+        self.refuse_switch_journal(&record, "the recovery ladder's restart")?;
         // This restart writes no journal of its own, so it owns no
-        // standing pin: a switch, replace, or departure beside it
-        // refuses before the harness ends, and its saves below
-        // stay guarded.
+        // standing pin either: a revive, rename or ordinary restart
+        // journal, or a departure beside it, likewise refuses before
+        // the harness ends, and its saves below stay guarded.
         self.refuse_pinned_record("restart --resume", &record)?;
         // This path plans no revive and reads the flat fields before
         // the launch spec, the opposite order from revive, so a
@@ -23979,13 +24017,25 @@ its drain would also type, so it was not queued",
             agent_queue::queue::delivery_order(item.as_object()?)
         };
         // Ordinary work a barrier has held keeps its pending-bound
-        // exemption on the item itself, after the barrier settles.
+        // exemption after the barrier settles, by the same stamp or
+        // settled-barrier question the queue reader and expiry ask,
+        // so a journal hold can't promise an ending they refuse.
         let receipt_delivery_held = |document: &Value| {
-            document["record"]
-                .as_str()
-                .and_then(|path| agent::read_private_json(Path::new(path)).ok())
+            let Some(path) = document["record"].as_str().map(Path::new) else {
+                return false;
+            };
+            let Some(root) = path.parent().and_then(Path::parent) else {
+                return false;
+            };
+            agent::read_private_json(path)
+                .ok()
                 .and_then(|item| item.as_object().cloned())
-                .is_some_and(|item| agent_queue::queue::delivery_order_held(&item))
+                .is_some_and(|item| {
+                    agent_queue::queue::barrier_has_held(
+                        &agent_queue::queue::QueueDirectories::new(root),
+                        &item,
+                    )
+                })
         };
         let effective = match self.resolve_alias(agent_name)? {
             Some((resolved, alias)) => {
