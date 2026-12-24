@@ -10,6 +10,12 @@ prints one receipt per drill. What each one really does:
   store stays readable.
 - outbox replay, merge conflict resolved by a coordinator, rollback without
   assignments: run as named.
+- cycle hold: two copies of a store each admit one edge of a cycle (one store
+  alone refuses the second edge at the door, which the drill shows), and then
+  merge. Both edges stand, so neither member is ready, doctor exits 3 naming
+  the cycle and who wrote each edge, and every claim is refused naming the
+  cycle, in both stores. Removing exactly one edge ends it: the other member
+  then waits on an open blocker, and the other store agrees after the merge.
 - moved store: a redaction DRY RUN (it writes nothing) and a recycle PLAN over
   live work (it keeps everything), then the store is moved to a new directory.
   Neither of those interrupts anything. An earlier version of this docstring
@@ -70,7 +76,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 T0 = "2026-12-23T12:00:00Z"
@@ -80,7 +86,7 @@ LATER = "2026-12-23T14:00:00Z"
 #: Receipts the drills print when every tool is present, and which of the
 #: drills may be skipped (and why) when one isn't. The test holds the output
 #: to these, so a drill can't be dropped or skipped silently.
-RECEIPTS = 12
+RECEIPTS = 13
 SKIPPABLE = ("interrupted_recycle", "pid_namespace", "masked_proc_namespace")
 
 #: How long a stalled syscall sleeps. It is not a timing the drills depend
@@ -124,7 +130,8 @@ def host_skips() -> tuple[str, ...]:
     return tuple(skips)
 
 
-def wait_for(what: str, ready, proc: subprocess.Popen | None = None,
+def wait_for(what: str, ready: Callable[[], bool],
+             proc: subprocess.Popen[bytes] | None = None,
              patience: float = 120.0) -> None:
     """Poll for an event. The patience only bounds a drill that is broken;
     nothing passes or fails on how long the event took."""
@@ -134,6 +141,19 @@ def wait_for(what: str, ready, proc: subprocess.Popen | None = None,
             f"the process ended before {what}"
         assert time.monotonic() < deadline, f"{what} never happened"
         time.sleep(0.005)
+
+
+def dig(value: object, *path: str | int) -> object:
+    """Walk a parsed JSON value by keys and indexes. A step the value doesn't
+    have fails by naming the path, which a bare subscript wouldn't."""
+    for step in path:
+        if isinstance(step, int):
+            assert isinstance(value, list), f"{path}: {value!r} isn't a list"
+            value = value[step]
+        else:
+            assert isinstance(value, dict), f"{path}: {value!r} isn't an object"
+            value = value[step]
+    return value
 
 
 def children_of(parent: int) -> list[int]:
@@ -152,15 +172,15 @@ def children_of(parent: int) -> list[int]:
     return found
 
 
-def traced_child(strace: subprocess.Popen) -> int:
+def traced_child(strace: subprocess.Popen[bytes]) -> int:
     """The process `strace -f` is tracing, found by its parent rather than by
     running pgrep after the event, so the kill has nothing to race."""
     wait_for("strace started its tracee",
-             lambda: children_of(strace.pid), strace)
+             lambda: bool(children_of(strace.pid)), strace)
     return children_of(strace.pid)[0]
 
 
-def kill_traced(strace: subprocess.Popen) -> None:
+def kill_traced(strace: subprocess.Popen[bytes]) -> None:
     """SIGKILL the traced process, then the tracer. `strace` keeps sleeping
     out an injected delay after its tracee dies, so it can't be waited on:
     the tracee is killed first and seen dead, and only then is the tracer
@@ -331,6 +351,128 @@ class Drill:
         self.receipt("rollback", "core passes without assignments; "
                      "prototype rollback, not a downgrade promise")
 
+    def journal(self, store: Path) -> dict[str, bytes]:
+        """Every file a git merge of two clones would have to reconcile: the
+        event journal and the claim pointers, by path under `assignments/`."""
+        found = {}
+        for sub in ("records", "claims"):
+            root = store / "assignments" / sub
+            for path in root.rglob("*.json"):
+                found[f"{sub}/{path.relative_to(root)}"] = path.read_bytes()
+        return found
+
+    def pull(self, src: Path, dst: Path) -> None:
+        """Merge `src`'s journal into `dst` the way git merges two clones: a
+        file only `src` has appears, and one both have must agree byte for
+        byte, since a difference would be a text conflict git can't settle."""
+        have = self.journal(dst)
+        for rel, body in self.journal(src).items():
+            if rel in have:
+                assert have[rel] == body, f"{rel} differs between the stores"
+                continue
+            target = dst / "assignments" / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(body)
+
+    def ready(self, store: Path) -> list[str]:
+        shown = self.run(store, "assignment", "ready", "--json").stdout
+        return sorted(item["assignment_id"] for item in json.loads(shown))
+
+    def doctor_cycles(self, store: Path
+                      ) -> tuple[int, list[dict[str, str]]]:
+        """Doctor's exit code, and its `cyclic-dependency` conflicts. Doctor
+        exits 3 when live trouble needs a person, so the code is the verdict
+        and not a failure of the command."""
+        proc = self.run(store, "assignment", "doctor", "--json", expect=None)
+        conflicts = json.loads(proc.stdout)["conflicts"]
+        return proc.returncode, [c for c in conflicts
+                                 if c["name"] == "cyclic-dependency"]
+
+    def cycle_hold(self) -> None:
+        a = self.fresh("cycle-a")
+        self.dispatch(a, "x")
+        self.dispatch(a, "y")
+        b_work = self.root / "cycle-b"
+        shutil.copytree(a.parent, b_work)
+        b = b_work / ".minibeads"
+        # Each machine checks for a cycle under a lock that can't see the
+        # other's edge, so each admits one and neither store is in trouble.
+        # Their plans are opposite, and each is sound on what it can see.
+        self.run(a, "assignment", "dep", "add", "x", "y", "--op", "e-xy")
+        door_work = self.root / "cycle-door"
+        shutil.copytree(a.parent, door_work)
+        self.run(b, "assignment", "dep", "add", "y", "x", "--op", "e-yx")
+        for store, plan in ((a, ["y"]), (b, ["x"])):
+            assert self.ready(store) == plan, (store, self.ready(store))
+            code, cycles = self.doctor_cycles(store)
+            assert code == 0 and cycles == [], (store, code, cycles)
+        # The premise: one store can't admit the second edge, so the cycle
+        # can only come from two stores merging.
+        door = self.run(door_work / ".minibeads", "assignment", "dep", "add",
+                        "y", "x", "--op", "e-yx", expect=1)
+        assert "would close a cycle" in self.said(door), self.said(door)
+        self.pull(b, a)
+        self.pull(a, b)
+        assert self.journal(a) == self.journal(b), "the merge didn't converge"
+        for store, tag in ((a, "a"), (b, "b")):
+            # Both edges stand, so neither member is ready. Neither edge was
+            # kept over the other by the order of their event ids.
+            assert self.ready(store) == [], (tag, self.ready(store))
+            code, cycles = self.doctor_cycles(store)
+            assert code == 3 and len(cycles) == 1, (tag, code, cycles)
+            detail = cycles[0]["detail"]
+            assert "x, y wait on each other" in detail, detail
+            assert ("x waits on y (op e-xy by drill/coord)" in detail
+                    and "y waits on x (op e-yx by drill/coord)" in detail), detail
+            assert "dep remove" in detail, detail
+            assert cycles[0]["holder"] == "drill/coord", cycles[0]
+            # Every claim is refused by naming the cycle, and writes none.
+            for member, lane in (("x", "w1"), ("y", "w2")):
+                refused = self.run(store, "assignment", "claim", member,
+                                   "--op", f"k-{member}-{tag}", lane=lane,
+                                   expect=1)
+                said = self.said(refused)
+                assert (f"claim-refused: {member} sits in a dependency cycle"
+                        in said and "x waits on y" in said
+                        and "y waits on x" in said), said
+                assert self.claim_events(store, member) == [], \
+                    f"{member} was claimed inside the cycle"
+        # Settled on one machine: removing exactly one edge ends it.
+        self.run(a, "assignment", "dep", "remove", "x", "y", "--op", "rm-xy")
+        settled = self.journal(a)
+        self.run(a, "assignment", "dep", "remove", "x", "y", "--op", "rm-xy2")
+        assert self.journal(a) == settled, "removing an absent edge wrote"
+        code, cycles = self.doctor_cycles(a)
+        assert code == 0 and cycles == [], (code, cycles)
+        assert self.ready(a) == ["x"], self.ready(a)
+        # The other member waits on an open blocker now, not on a cycle.
+        waits = self.run(a, "assignment", "claim", "y", "--op", "k-y-2",
+                         lane="w2", expect=1)
+        assert ("y waits on x" in self.said(waits)
+                and "cycle" not in self.said(waits)), self.said(waits)
+        self.run(a, "assignment", "claim", "x", "--op", "k-x-2", lane="w1")
+        # The resolution is a journal file like any other: after the merge the
+        # other store agrees, with the same claim and nothing left to settle.
+        self.pull(a, b)
+        self.pull(b, a)
+        assert self.journal(a) == self.journal(b), "the merge didn't converge"
+        code, cycles = self.doctor_cycles(b)
+        assert code == 0 and cycles == [], (code, cycles)
+        shown = json.loads(self.run(b, "assignment", "show", "x",
+                                    "--json").stdout)
+        assert shown["state"] == "working", shown["state"]
+        assert shown["claim"]["holder"]["lane"] == "w1", shown["claim"]
+        assert self.ready(b) == [], self.ready(b)
+        self.receipt("cycle hold",
+                     "two stores each admitted one edge of x and y (a lone "
+                     "store refused the second at the door); after the merge "
+                     "both held both members: nothing ready, doctor exit 3 "
+                     "naming the cycle and each edge's writer, every claim "
+                     "refused by naming the cycle. Removing one edge ended "
+                     "it (a second removal wrote nothing), the other member "
+                     "then waited on an open blocker instead, x claimed, and "
+                     "the other store agreed after the merge")
+
     def interrupted_and_moved(self) -> None:
         store = self.fresh("moved")
         self.dispatch(store)
@@ -388,9 +530,11 @@ class Drill:
                         "--reason", reason, *prefixes, lane=lane,
                         expect=expect)
 
-    def view(self, store: Path) -> dict:
-        return json.loads(
+    def view(self, store: Path) -> dict[str, object]:
+        shown: object = json.loads(
             self.run(store, "assignment", "show", "a", "--json").stdout)
+        assert isinstance(shown, dict), shown
+        return {str(key): value for key, value in shown.items()}
 
     @staticmethod
     def said(proc: subprocess.CompletedProcess[str]) -> str:
@@ -422,12 +566,13 @@ class Drill:
                           "--add-prefix", "Cargo.lock").stdout
         assert "writable-set-amended=1" in line and "drill/w1" in line, line
         widened = self.view(store)
-        assert widened["facts"]["writable_set"]["prefixes"] == [
-            "src", "Cargo.lock"], widened["facts"]["writable_set"]
-        amendment = widened["writable_amendments"][0]
-        assert amendment["added"] == ["Cargo.lock"], amendment
-        assert amendment["reason"] == reason, amendment
-        assert widened["claim"]["generation"] == 1, "the lane lost its claim"
+        writable = dig(widened, "facts", "writable_set")
+        assert dig(writable, "prefixes") == ["src", "Cargo.lock"], writable
+        amendment = dig(widened, "writable_amendments", 0)
+        assert dig(amendment, "added") == ["Cargo.lock"], amendment
+        assert dig(amendment, "reason") == reason, amendment
+        assert dig(widened, "claim", "generation") == 1, \
+            "the lane lost its claim"
         # The coordinator moved the bound, not the lane: it is still blocked
         # until it resumes itself.
         assert widened["state"] == "blocked-actor", widened["state"]
@@ -472,8 +617,9 @@ class Drill:
                                  prefix, expect=1)
             assert words in self.said(refusal), self.said(refusal)
         view = self.view(store)
-        assert view["facts"]["writable_set"]["prefixes"] == ["src"], view
-        assert len(view["writable_amendments"]) == 2, view
+        assert dig(view, "facts", "writable_set", "prefixes") == ["src"], view
+        amendments = dig(view, "writable_amendments")
+        assert isinstance(amendments, list) and len(amendments) == 2, view
         # The set reads as the dispatch wrote it, yet the pass on the wider
         # one still doesn't carry the finish: amending retires it, not a
         # comparison of sets.
@@ -513,8 +659,9 @@ class Drill:
         return store
 
     def recycled(self, store: Path) -> list[str]:
-        shown = self.run(store, "assignment", "show", "a", "--json").stdout
-        return json.loads(shown)["recycled_allocations"]
+        recycled = dig(self.view(store), "recycled_allocations")
+        assert isinstance(recycled, list), recycled
+        return [str(allocation) for allocation in recycled]
 
     def interrupted_recycle(self) -> None:
         if "interrupted_recycle" in host_skips():
@@ -615,7 +762,7 @@ class Drill:
                 found.append(body["actor"]["lane"])
         return found
 
-    def stalled_holder(self, store: Path) -> subprocess.Popen:
+    def stalled_holder(self, store: Path) -> subprocess.Popen[bytes]:
         """A real holder, inside its critical section and held there.
 
         The staged lock file's fsync is the first and the journal write's the
@@ -653,7 +800,7 @@ class Drill:
             env=self.env("h2", MB_LOCK_WAIT_MS="1200"))
 
     def contended_then_reclaimed(self, store: Path,
-                                 holder: subprocess.Popen,
+                                 holder: subprocess.Popen[bytes],
                                  contender: subprocess.CompletedProcess[str]
                                  ) -> None:
         """What both namespace drills assert once the contender is back."""
@@ -717,6 +864,7 @@ class Drill:
     def run_all(self) -> int:
         for drill in (self.expired_holder, self.torn_and_pending,
                       self.outbox_replay, self.merge_and_rollback,
+                      self.cycle_hold,
                       self.interrupted_and_moved, self.amend_widens,
                       self.amend_narrows, self.interrupted_recycle,
                       self.lock_identity, self.pid_namespace,

@@ -1,0 +1,49 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-5bcdca0f4934b2929c309db33a4b86a48f2a2f7e5d8af9544d398b93ab8fc9a4",
+  "op_id": "op-cdrill-create",
+  "op_fingerprint": "5b4fcf687bc75b076cac3cb5459d9817bcdeb6ffe8539f91c7b42d18cec48eac",
+  "assignment_id": "suite10-cycledrill",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 287,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T17:36:51.101778352Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Cycle hold drill and validation step proof",
+        "parent": "suite10-round4",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "cycle-drill"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "scripts/suite10_drills.py",
+            "py/tests/test_suite10_drills.py"
+          ]
+        },
+        "allocations": [
+          "cdrill-scratch"
+        ],
+        "dependencies": []
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "ccc419b33c0181e1af1e661211af878f833333eba2536296ed2baaefa52bcdea"
+}
