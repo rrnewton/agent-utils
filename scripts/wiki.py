@@ -775,10 +775,15 @@ _WIKI_FIELDS = frozenset({"status", "updated", "sources", "supersedes"})
 def check_wiki(root: Path) -> list[str]:
     """Every way the wiki breaks SCHEMA.md, INDEX.md drift included.
 
-    Repository hygiene runs this on every change, because the failure it
-    prevents is silent: a page with ``status: currentt`` would enter the
-    window but vanish from INDEX.md, which is exactly the divergence the
-    generated index exists to make visible. Only ``ai_docs/wiki/`` is
+    Repository hygiene runs this on every change, and it has to.
+    ``ai_docs/`` selects no other validation group, so a wiki-only edit
+    would otherwise run no check at all, and a page may cite a path
+    anywhere in the tree, so renaming a source under ``common/docs/`` or
+    ``skills/`` can break it from a change that never touches the wiki --
+    the same reason the website checker is always-on. The failure it
+    prevents is also silent: a page with ``status: currentt`` would enter
+    the window but vanish from INDEX.md, which is exactly the divergence
+    the generated index exists to make visible. Only ``ai_docs/wiki/`` is
     read (plus existence for cited paths), so the check stays cheap and
     doesn't need the corpus, git, or FTS5.
     """
