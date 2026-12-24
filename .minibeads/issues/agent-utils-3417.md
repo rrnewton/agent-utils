@@ -72,14 +72,20 @@ it one choice away in the selector standing right there.
   at 375px while Fetch stands in it, and the selector needs 80px at
   its floor, so no arrangement keeps every old placement and a stable
   selector. Fetch takes the filter row's right end on a phone, still
-  visible and one tap away, and the chips reserve its width. That
-  choice is what makes the box exact: Downloaded plus Starred cost
-  what Channel's thread icon plus Discuss cost, gaps included, so the
-  selector lands at the same left edge and width in both views at every
-  phone width. The pair the owner placed in #2001 doesn't move, and
-  neither does anything on a desktop, where the pack has room to spare.
-  Fetch's menu and its since prompt open above the row Fetch now stands
-  in, in either bar placement.
+  visible and one tap away, and the chips reserve its measured width, busy labels
+  included, so a counted run shrinks their scroller instead of covering
+  it. That choice is what makes the box exact: Downloaded plus Starred
+  cost what Channel's thread icon plus Discuss cost, gaps included, so
+  the selector lands at the same left edge and width in both views at
+  the priced phone widths, in the dock and in the header alike — the
+  header pays the dock's tighter edge while the bar stands there. At
+  360px both views draw the selector's floor and the pack scrolls, so
+  the equality doesn't promise that width a fit. The pair the owner
+  placed in #2001 doesn't move. A desk keeps Fetch in the bar, though
+  the selector standing in the pack still moves what sits beside it,
+  and a coarse-pointer tablet takes the phone trade even where the row
+  had room. Fetch's menu and its since prompt open above the row Fetch
+  now stands in, in either bar placement.
 
 # Acceptance Criteria
 
@@ -114,6 +120,13 @@ picker's options and the fit arithmetic to need a look together. The
 scope already falls back to All when its channel leaves the picker,
 which is the behaviour a hidden scoped channel wants unless #3418's
 submenu makes it reachable again.
+
+The cold review's successor closes the two scope races it found — a
+page started just after a scope change, and an overlapping refresh
+clobbering the fresh landing — gives the header placement the dock's
+edge with a priced case, and reserves Fetch's busy width by measure. A
+document link no longer spends the first visit, since the reader hides
+the selector it would have met.
 
 Two limits are worth stating. A document's reader still shows every
 channel's mentions once it's open by link, because the document is the

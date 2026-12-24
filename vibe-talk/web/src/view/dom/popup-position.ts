@@ -24,18 +24,26 @@ export function centrePopupOver(popup: HTMLElement, button: HTMLElement): void {
   try {
     if (typeof popup.getBoundingClientRect !== "function") return;
     const parent = popup.offsetParent as HTMLElement | null;
-    if (parent === null || typeof parent.getBoundingClientRect !== "function") return;
+    // A fixed popup has no offset parent, and its left is already in
+    // viewport coordinates (`#3417`: Fetch's menu and since prompt with
+    // the bar in the header). Returning here left a stale inline left
+    // from an earlier bottom opening standing across the move.
+    const position = popup.ownerDocument?.defaultView?.getComputedStyle?.(popup)?.position;
+    if (parent === null && position !== "fixed") return;
+    if (parent !== null && typeof parent.getBoundingClientRect !== "function") return;
     const buttonRect = button.getBoundingClientRect();
     const popupRect = popup.getBoundingClientRect();
+    if (!Number.isFinite(popupRect.width) || popupRect.width <= 0
+      || !Number.isFinite(buttonRect.left) || !Number.isFinite(buttonRect.width)) return;
     const viewportWidth = popup.ownerDocument?.documentElement?.clientWidth ?? popupRect.right;
     const left = centredPopupLeft(
       buttonRect.left + buttonRect.width / 2,
       popupRect.width,
       viewportWidth,
     );
-    const parentRect = parent.getBoundingClientRect();
+    const parentLeft = parent === null ? 0 : parent.getBoundingClientRect().left;
     popup.style.right = "auto";
-    popup.style.left = `${left - parentRect.left}px`;
+    popup.style.left = `${left - parentLeft}px`;
   } catch {
     // A host that cannot measure keeps the stylesheet's placement.
   }

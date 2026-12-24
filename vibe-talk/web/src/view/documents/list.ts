@@ -46,9 +46,12 @@ export interface DocumentsList {
   /**
    * Redraw from the server. With `place`, land there after the rows render
    * (the bottom where `follow`, else exactly `top`); without it, keep the
-   * scroller's current place by the same rule.
+   * scroller's current place by the same rule. Says whether this read is
+   * the one that painted: a refresh or scope change that started later
+   * supersedes it, and its caller mustn't apply a landing or clear a
+   * flag on the strength of an answer that painted nothing (`#3417`).
    */
-  refresh(place?: DocumentsListPlace): Promise<void>;
+  refresh(place?: DocumentsListPlace): Promise<boolean>;
   /** Fetch the unfetched rows whose cards are on screen, newest first; how many arrived. */
   fetchVisible(progress?: (done: number, total: number) => unknown): Promise<number>;
   /** Fetch unfetched rows last mentioned at or after `cutoffMs`. */
@@ -813,6 +816,12 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   }
 
   async function loadOlder(): Promise<void> {
+    // The held rows belong to another scope (`#3417`): the trigger read
+    // their count and total, but their oldest row is a foreign cursor, and
+    // a page started just after the change captures the fresh refresh's
+    // own generation, so no later guard would stop it splicing the new
+    // channel's older documents onto the old window.
+    if (rowsChannel !== channelScope) return;
     const oldest = rowsNow.reduce<number | null>(
       (min, row) => (row.last_mentioned_ms !== null && (min === null || row.last_mentioned_ms < min) ? row.last_mentioned_ms : min),
       null,
@@ -1206,7 +1215,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     deps.onOpen(row.key);
   }
 
-  async function refresh(place?: DocumentsListPlace): Promise<void> {
+  async function refresh(place?: DocumentsListPlace): Promise<boolean> {
     // Keep the reader's place across the redraw, as the message views do: a reader parked
     // at the bottom follows newly appended documents there (which is also how entering the
     // list at its newest end lands at the bottom); anyone else stays where they were.
@@ -1235,7 +1244,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     );
     const firstPath = listPath(heldCount >= 100 ? Math.min(500, heldCount * 2) : 100, scope);
     const answer = (await deps.api(firstPath)) as DocumentsListAnswer;
-    if (generation !== refreshGeneration) return;
+    if (generation !== refreshGeneration) return false;
     totalNow = typeof answer?.total === "number" ? answer.total : 0;
     let fresh: readonly DocumentRow[] = Array.isArray(answer?.documents) ? answer.documents : [];
     // `#3206 vibe-talk-paint-landed-pages`: each page paints as it lands, fresh merged over
@@ -1260,7 +1269,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       if (more()) paintPartial();
       while (more()) {
         const page = (await deps.api(listPath(100, scope, oldest!))) as DocumentsListAnswer;
-        if (generation !== refreshGeneration) return;
+        if (generation !== refreshGeneration) return false;
         const older = Array.isArray(page?.documents) ? page.documents : [];
         if (older.length === 0) break;
         const heldBefore = dedupeDocumentRows(fresh).length;
@@ -1281,6 +1290,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       // would undo it wherever a card above changed height (`#1999`).
       else if (place || !anchoredOnRender) deps.toPosition(scroller, top);
     }
+    return true;
   }
 
   /**
