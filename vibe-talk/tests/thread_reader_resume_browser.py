@@ -10,7 +10,8 @@ reading. It's okay if we reread the smallest chunk if that's necessary."
 It serves the checked-out page and a small fake API from one loopback origin, over a space
 whose reply 205 heads a five-reply thread, read by the device voice (a `speechSynthesis` put
 in before the page loads: each utterance recorded with its text, and when it started and
-ended, one sentence an utterance as the page chunks it). At 412x915 by touch and 1280x800
+ended, one sentence an utterance as the page chunks it, and no utterance ending until the
+walk ends it or the page cancels it, `#2476`). At 412x915 by touch and 1280x800
 with a mouse, in the dark scheme:
 
   in All, the long reply 205 is placed at a measured offset and read; mid-way through its
@@ -78,11 +79,30 @@ NEXT_TEXT = (
     "Following reply part three agrees to watch the lane tonight."
 )
 
-# A `speechSynthesis` with a clock: each utterance recorded with its text, and when it
-# started and ended (`#540`'s stub, 12 ms a character).
+# A `speechSynthesis` the walk conducts (`#2476
+# thread-reader-resume-timer-speech`). Each utterance is recorded with its
+# text and when it started and ended, and it ends only when the walk ends it,
+# through `window.deviceSpeechEnd(index)`, or when the page cancels it. The
+# stub used to end an utterance 12 ms a character after it started, about
+# 0.7 s for a reply part, so on a loaded host the walk's tap, waits and click
+# could easily outlast the utterance they meant to interrupt. The read had
+# then moved on, and the resume named a different chunk than the one under
+# assertion. There's no timer to outrun now: the utterance the walk interrupts
+# is the one still speaking, however long the host takes to get there.
 DEVICE_VOICE = """(() => {
   const spoken = [];
+  // The utterances themselves stay in the closure: `deviceSpeech` is read
+  // back whole, and an utterance carries its voice and its handlers.
+  const utterances = [];
   window.deviceSpeech = spoken;
+  window.deviceSpeechEnd = (index) => {
+    const entry = spoken[index];
+    if (!entry || entry.ended !== null || entry.cancelled) return false;
+    entry.ended = performance.now();
+    const utterance = utterances[index];
+    if (utterance && utterance.onend) utterance.onend({});
+    return true;
+  };
   const voice = {name: 'Check voice', lang: 'en-US', localService: true, default: true, voiceURI: 'check'};
   const engine = {
     paused: false, speaking: false, pending: false,
@@ -92,12 +112,8 @@ DEVICE_VOICE = """(() => {
       // utterance is started when it is spoken unless it was already cancelled.
       const entry = {text: String(utterance.text), started: performance.now(), ended: null, cancelled: false};
       spoken.push(entry);
+      utterances.push(utterance);
       if (utterance.onstart) utterance.onstart({});
-      setTimeout(() => {
-        if (entry.cancelled) return;
-        entry.ended = performance.now();
-        if (utterance.onend) utterance.onend({});
-      }, %d * entry.text.length);
     },
     cancel() { for (const entry of spoken) if (entry.ended === null) entry.cancelled = true; },
     pause() { this.paused = true; },
@@ -105,7 +121,7 @@ DEVICE_VOICE = """(() => {
   };
   Object.defineProperty(window, 'speechSynthesis', {value: engine, configurable: true});
   window.SpeechSynthesisUtterance = function (text) { this.text = text; };
-})();""" % 12
+})();"""
 
 
 def thread(thread_id: str, root: str, replies: int | None, is_root: bool = True) -> Json:
@@ -348,6 +364,58 @@ class Walk:
         assert isinstance(found, list)
         return found
 
+    def end_utterance(self, index: int, what: str) -> None:
+        """End utterance `index`, the only way one ends short of the page cancelling it."""
+        self.check(bool(self.page.evaluate("(i) => window.deviceSpeechEnd(i)", index)),
+                   f"{what}: utterance {index} wasn't speaking to end: {self.spoken()}")
+
+    def speaking(self, what: str, text: str | None = None,
+                 since: int | None = None) -> tuple[list[dict[str, object]], int]:
+        """The speech record and the index of its one utterance still speaking.
+
+        An index is found here, never assumed. Turning Read on already
+        starts the first message with a meaningful part on screen, so the
+        anchor the walk taps next isn't utterance 0: the farm's record has
+        a cancelled "Notes" there and chunk one speaking behind it, and
+        which message leads depends on the viewport besides. With `text`,
+        that live utterance must be saying it, which also keeps a baseline
+        taken from this record from standing on a read already cancelled;
+        with `since`, it must stand at or past that baseline, so a resume
+        that was cancelled again can't leave the utterance it replaced
+        speaking in its place and still pass.
+        """
+        spoken = self.spoken()
+        live = [at for at, one in enumerate(spoken)
+                if one["ended"] is None and not one["cancelled"]]
+        self.check(len(live) == 1,
+                   f"{what}: {len(live)} utterances speaking, not one: {spoken}")
+        if text is not None:
+            self.check(spoken[live[0]]["text"] == text,
+                       f"{what}: {spoken[live[0]]['text']!r} is speaking, not {text!r}: {spoken}")
+        if since is not None:
+            self.check(live[0] >= since,
+                       f"{what}: utterance {live[0]} speaking came before the baseline {since}: {spoken}")
+        return spoken, live[0]
+
+    def play_on_to(self, text: str, what: str) -> None:
+        """End each utterance in turn until `text` is the one speaking, and leave it speaking.
+
+        Every step waits for the next utterance itself, so an advance that
+        waits on the archive's answer takes as long as it takes. The bound
+        counts utterances rather than time, because a read that loops would
+        otherwise keep producing them forever; the anchor and the reply
+        between them don't hold anywhere near this many chunks.
+        """
+        for _ in range(16):
+            spoken, live = self.speaking(what)
+            if spoken[live]["text"] == text:
+                return
+            before = len(spoken)
+            self.end_utterance(live, what)
+            self.wait_for(f"() => window.deviceSpeech.length > {before}",
+                          f"{what}: nothing was said after {spoken[live]['text']!r}")
+        self.check(False, f"{what}: the read never reached {text!r}: {self.spoken()}")
+
     def tap_badge(self, msg_id: str) -> None:
         locator = self.page.locator(
             f"#discord-log > li[data-ids~=\"{msg_id}\"] .thread-badge").first
@@ -395,32 +463,52 @@ def reader_resume_walk(walk: Walk) -> None:
     page.click("#read-aloud")
     walk.wait_for("() => document.getElementById('read-aloud').getAttribute('data-active') === 'true'",
                   "Read did not turn on")
+    # Read starts at the first message with a meaningful part on screen, and
+    # the anchor was placed 300px down, so something above it is already
+    # speaking here. The old wait asked whether utterance 0 had started,
+    # which that earlier message satisfied before the anchor said a word;
+    # the chunk the tap starts is waited for by name, past a baseline taken
+    # before it, instead. One sentence is one utterance, so the anchor's
+    # first two chunks are its first two sentences.
+    chunks = [one + "." for one in ANCHOR_TEXT.split(". ")[:2]]
+    said_before_anchor = len(walk.spoken())
     walk.tap_row(ANCHOR)
-    walk.wait_for("() => window.deviceSpeech.length >= 1 && window.deviceSpeech[0].started !== null",
-                  "the device voice did not start the long reply")
+    walk.wait_for(STARTED_JS, "the device voice did not start the long reply",
+                  {"from": said_before_anchor, "texts": [chunks[0]]})
     page.click("#read-autoplay")
     walk.wait_for("() => document.getElementById('read-autoplay').getAttribute('aria-pressed') === 'true'",
                   "Autoplay did not turn on")
     walk.shot("1-all-reading")
-    # Mid-message: the second chunk is being said.
-    walk.wait_for("() => window.deviceSpeech.length >= 2 && window.deviceSpeech[1].started !== null"
-                  " && window.deviceSpeech[1].ended === null",
+    # Mid-message: the walk ends the utterance it finds speaking chunk one,
+    # wherever in the record that stands, and chunk two then stands speaking
+    # for as long as the tap below needs on this host. `chunks` holds those
+    # two alone. Built from the whole record, as it used to be, its first
+    # entries were the cancelled message above and chunk one, so the resume
+    # below would have been judged against the wrong pair even once the
+    # index to end was right.
+    spoken, first = walk.speaking("the long reply isn't the read in All", chunks[0],
+                                  since=said_before_anchor)
+    walk.end_utterance(first, "the read never left its first chunk")
+    walk.wait_for(f"() => window.deviceSpeech.length > {len(spoken)}",
                   "the read never reached its second chunk")
-    chunks = [str(one["text"]) for one in walk.spoken()]
-    walk.check(len(chunks) >= 2, "the long reply was not chunked")
-    said_at_tap = len(walk.spoken())
+    walk.speaking("the read never reached its second chunk", chunks[1], since=len(spoken))
 
     # Tap Thread mid-chunk: the thread opens on the anchor, still playing that chunk.
+    # The baseline comes after the settle, from the same record that shows chunk
+    # two still speaking, so nothing said in between can pass as the resume.
+    walk.settled()
+    said_at_tap = len(walk.speaking("chunk two stopped before the Thread tap", chunks[1])[0])
     walk.tap_badge(ANCHOR)
     walk.wait_for("() => !document.getElementById('thread-heading').hidden", "the thread did not open")
     walk.wait_for(WITHIN_JS, "the thread did not open with the clicked reply at its All offset",
                   {"id": ANCHOR, "before": before, "tolerance": TOLERANCE})
     walk.wait_for(STARTED_JS, "the reader did not resume in the thread",
-                  {"from": said_at_tap, "texts": chunks[:2]})
+                  {"from": said_at_tap, "texts": chunks})
     walk.settled()
-    resumed = walk.spoken()[said_at_tap:]
+    spoken, live = walk.speaking("the resumed read isn't speaking in the thread", since=said_at_tap)
+    resumed = spoken[said_at_tap:]
     first_resumed = next((str(one["text"]) for one in resumed if one["started"] is not None), "")
-    walk.check(first_resumed in chunks[:2],
+    walk.check(first_resumed in chunks and spoken[live]["text"] in chunks,
                f"the thread resumed on {first_resumed!r}, not the chunk being read {chunks[1]!r} or the one before")
     walk.check(page.evaluate("() => document.getElementById('read-aloud').getAttribute('data-active')") == "true",
                "Read mode was left by the drill-in")
@@ -432,17 +520,24 @@ def reader_resume_walk(walk: Walk) -> None:
                       f"at the anchor's {before:.0f}px place")
 
     # The read goes on to the thread's next reply, as Read with Autoplay does in this view.
+    # The walk ends the anchor's remaining chunks one at a time, waiting for
+    # each utterance that follows, and leaves the next reply's first part
+    # speaking: that's the part Back has to carry, not whichever part a
+    # timer would have reached by then.
     next_first = NEXT_TEXT.split(". ")[0] + "."
-    walk.wait_for(STARTED_JS, "the read did not go on to the thread's next reply",
+    walk.play_on_to(next_first, "the read did not go on to the thread's next reply")
+    walk.wait_for(STARTED_JS, "the next reply is not playing",
                   {"from": said_at_tap, "texts": [next_first]})
-    walk.wait_for("() => { const last = window.deviceSpeech[window.deviceSpeech.length - 1];"
-                  " return last && last.started !== null && last.ended === null"
-                  f" && last.text.startsWith({json.dumps('Following reply')}); }}",
-                  "the next reply is not playing")
     walk.shot("3-thread-next")
 
-    # Back out while it plays: the same reply is said again in All.
-    said_at_back = len(walk.spoken())
+    # Back out while it plays: the same reply is said again in All. Every
+    # baseline from here comes from the record that shows the expected part
+    # still speaking past the last one, as `said_at_tap` does: each switch
+    # resumes the read exactly once, in one of its exclusive branches, and
+    # nothing ends by itself, so no utterance can slip between a baseline
+    # and the act it measures.
+    said_at_back = len(walk.speaking("the next reply stopped before Back", next_first,
+                                     since=said_at_tap)[0])
     page.click("#thread-back")
     walk.wait_for("() => document.getElementById('thread-heading').hidden", "Back did not leave the thread")
     walk.wait_for(STARTED_JS, "the reader did not resume on Back",
@@ -451,19 +546,28 @@ def reader_resume_walk(walk: Walk) -> None:
     walk.shot("4-all-resumed")
 
     # Drill in once more (the read resumes), then switch to Main, which does not show the
-    # reply: the read stops cleanly and says so in place.
+    # reply: the read stops cleanly and says so in place. The reopening's own
+    # resume is waited for by name, because the heading can draw before the
+    # read is restored; the old walk sampled the utterance count here and
+    # then had to allow one extra utterance it couldn't account for.
+    walk.settled()
+    said_before_reopen = len(walk.speaking("the next reply stopped in All before the reopening",
+                                           next_first, since=said_at_back)[0])
     walk.tap_badge(NEXT)
     walk.wait_for("() => !document.getElementById('thread-heading').hidden", "the thread did not reopen")
-    said_at_picker = len(walk.spoken())
+    walk.wait_for(STARTED_JS, "the reader did not resume when the thread reopened",
+                  {"from": said_before_reopen, "texts": [next_first]})
+    said_at_picker = len(walk.speaking("the reopening's resume isn't speaking", next_first,
+                                       since=said_before_reopen)[0])
     page.select_option("#thread-select", "main")
     walk.wait_for("() => (document.getElementById('status')?.textContent || '')"
                   ".includes('not in this view')",
                   "the fail-safe did not say the message is not in this view")
+    walk.wait_for("() => document.getElementById('read-aloud').getAttribute('data-active') !== 'true'",
+                  "Read mode stayed on after the fail-safe stop")
     walk.settled()
-    walk.check(len(walk.spoken()) <= said_at_picker + 1,
+    walk.check(len(walk.spoken()) == said_at_picker,
                "a read started on a message Main does not show")
-    walk.check(page.evaluate("() => document.getElementById('read-aloud').getAttribute('data-active')") != "true",
-               "Read mode stayed on after the fail-safe stop")
     walk.shot("5-main-stopped")
     walk.notes.append("switching to Main without the reply stopped the read and said so in place")
 
