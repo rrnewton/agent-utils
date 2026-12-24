@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - ui
 created_at: 2026-12-24T05:30:00+00:00
-updated_at: 2026-12-24T06:32:05+00:00
+updated_at: 2026-12-24T06:34:23+00:00
 ---
 
 # Description
@@ -30,7 +30,7 @@ selector cuts the last letter of "lead team" rather than eliding it.
 # Notes
 
 The probe measured every clip in its own frame at 8b20378e, and vibe-talk
-0.22.4 carries the fixes after two cold reviews — the first found the
+0.22.5 carries the fixes after three cold reviews — the first found the
 opening cut trading the photographed clips for the same clips one size
 over, and the second found the boundaries the new sweeps stepped over. What's still owed
 is the farm run that redraws the stills, so this stays open until somebody
@@ -116,7 +116,10 @@ catches a border, a padding or a margin the manager didn't charge for. At
 192px it also scrolls to the end and finds a full window of the kept pane's
 body showing, and the walk opens a search, focuses a summary at a short cap
 and drags a collapsed timeline open where its open floor doesn't fit beside
-the rest. Scenes 74
+the rest. Every sweep walks back up besides down, because relaxing is its
+own transition: the solo height a pane took at 192px didn't clear until a
+second pane fit beside it, so the panel went on scrolling at a cap whose
+layout should fit, and 270px now asserts that middle state directly. Scenes 74
 and 76 assert the same in their frames, with the phone's keyboard-up sheet
 fitting as its own claim, and their fade check reads which edges the gradient
 is transparent at rather than asking only that a gradient exists. Unit tests

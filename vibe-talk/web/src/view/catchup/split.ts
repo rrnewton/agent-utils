@@ -720,13 +720,19 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     }
     asking.sort((a, b) => Number(b.urgent) - Number(a.urgent) || order.indexOf(a.id) - order.indexOf(b.id));
     const standing = new Set(panesThatFit(content - fixed, asking));
+    const kept = asking.find((pane) => standing.has(pane.id));
+    // A solo height stands only while the panel overflows around that pane. A panel
+    // relaxing a little — the channel composer's lift falling as the channel scrolls —
+    // fits the pane normally long before a second pane fits beside it, and a mark left
+    // standing there would keep the panel scrolling at a cap whose layout should fit.
+    const solo = kept !== undefined && standing.size === 1 && fixed + kept.floor > content + 1 ? kept : undefined;
     for (const pane of asking) {
       const gone = !standing.has(pane.id);
       if ((pane.node.getAttribute("data-room-gone") !== null) !== gone) {
         if (gone) pane.node.setAttribute("data-room-gone", "");
         else pane.node.removeAttribute?.("data-room-gone");
       }
-      if (gone || standing.size !== 1) {
+      if (pane !== solo) {
         pane.node.removeAttribute?.("data-room-solo");
         pane.node.style?.removeProperty?.("--discuss-solo-height");
       }
@@ -737,8 +743,7 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     // scroll position. The window between the sticky head and composer, plus that header,
     // is the least that lets the panel scroll a full window of body into view, and the
     // pane's own content is the most it can use.
-    const solo = asking.find((pane) => standing.has(pane.id));
-    if (solo === undefined || standing.size !== 1 || fixed + solo.floor <= content + 1) return;
+    if (solo === undefined) return;
     const headRect = rectOf(el("discuss-head"));
     const compose = panel.querySelector?.(".discuss-compose") as SplitElement | null | undefined;
     const composeRect = rectOf(compose ?? null);

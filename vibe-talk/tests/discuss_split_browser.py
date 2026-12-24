@@ -53,6 +53,7 @@ class PaneState(TypedDict):
     bottom: float
     head: float
     roomGone: bool
+    solo: bool
 
 
 class PanelState(TypedDict):
@@ -261,7 +262,8 @@ PANE_SWEEP = """() => {
     const h = gone ? null : el.querySelector(head);
     panes[id] = { gone, height: r ? r.height : 0, top: r ? r.top : 0, bottom: r ? r.bottom : 0,
                   head: h ? h.getBoundingClientRect().height : 0,
-                  roomGone: !!(el && el.hasAttribute('data-room-gone')) };
+                  roomGone: !!(el && el.hasAttribute('data-room-gone')),
+                  solo: !!(el && el.hasAttribute('data-room-solo')) };
   }
   const rows = [panel.querySelector('.discuss-status-row'),
     ...['discuss-search', 'discuss-status-detail', 'discuss-current-section',
@@ -380,6 +382,21 @@ class Walk:
                   and visible >= window_px - 2,
                   f"{self.tag}: the pane a 192px panel kept isn't readable at its scroll end: {json.dumps(state)}")
             page.evaluate("() => { document.getElementById('discuss-panel').scrollTop = 0; }")
+            # And back up, because relaxing is its own transition: a cap that fits the
+            # solo pane normally arrives well before one that fits a second pane beside
+            # it, and a solo height left standing there keeps the panel scrolling at a
+            # cap whose layout should fit. 270px is that middle state in this walk.
+            for cap in (210, 230, 250, 270, 300, 340, 360, 380, 420, 448, 460, 481):
+                self.lift_to(cap)
+                state = self.pane_state(f"floating cap {cap}px ascending")
+                check(abs(float(state["panel"]["height"]) - cap) <= 1,
+                      f"{self.tag}: the lift left a {state['panel']['height']}px panel, not {cap}px")
+                seen[f"{cap}-up"] = {pane_id: ("gone" if pane["gone"] else round(float(pane["height"]), 1))
+                                     for pane_id, pane in state["panes"].items()}
+                if cap == 270:
+                    check(not any(pane["solo"] for pane in state["panes"].values())
+                          and int(state["panel"]["scrollHeight"]) <= int(state["panel"]["clientHeight"]) + 1,
+                          f"{self.tag}: a solo height survived into a cap that fits its pane: {json.dumps(state)}")
         finally:
             page.evaluate("""(held) => { ['discuss-panel', 'discuss-current-section'].forEach((id, at) => {
               const style = document.getElementById(id).style;
@@ -392,12 +409,16 @@ class Walk:
         """The same invariant where the window's height is what sizes the panel."""
         page = self.page
         seen: dict[str, object] = {}
-        for height_px in heights:
+        # Down and back up: a solo height or a room mark that only clears where several
+        # panes stand survives exactly the middle heights an ascending walk passes through.
+        for at, height_px in enumerate(heights + tuple(reversed(heights[:-1]))):
             page.set_viewport_size({"width": width, "height": height_px})
             page.wait_for_function(f"() => window.innerHeight === {height_px}")
-            state = self.pane_state(f"{what} at {height_px}px")
-            seen[str(height_px)] = {pane_id: ("gone" if pane["gone"] else round(float(pane["height"]), 1))
-                                    for pane_id, pane in state["panes"].items()}
+            up = " ascending" if at >= len(heights) else ""
+            state = self.pane_state(f"{what} at {height_px}px{up}")
+            seen[f"{height_px}{'-up' if up else ''}"] = {
+                pane_id: ("gone" if pane["gone"] else round(float(pane["height"]), 1))
+                for pane_id, pane in state["panes"].items()}
         self.sidecar[what.replace(' ', '_')] = seen
 
     def lift_to(self, cap: int) -> None:
@@ -805,7 +826,7 @@ def walk(page: Page, phone: bool, shots: Path | None, tag: str, whole: bool = Tr
                 # The half sheet at every height a keyboard or a short phone leaves it,
                 # 601px included: a viewport tier at 600 would have changed the rules
                 # exactly where the sheet was still too short for them.
-                drive.sweep_heights("half sheet", (915, 800, 700, 650, 601, 579, 560, 500, 400, 331, 915), 412)
+                drive.sweep_heights("half sheet", (915, 800, 700, 650, 601, 579, 560, 500, 400, 331), 412)
                 drive.fits("the half sheet restored")
             if not whole:
                 # The other theme's phone corner: the two-lines bar at the half-sheet default
@@ -828,9 +849,9 @@ def walk(page: Page, phone: bool, shots: Path | None, tag: str, whole: bool = Tr
             "() => document.getElementById('discuss-timeline-section').getAttribute('data-collapsed') === 'false'")
         check(bool(page.evaluate(TOP_ROW_WHOLE)), f"{tag}: the timeline's top row stands with its first line cut off")
         if phone:
-            drive.sweep_heights("full sheet", (915, 700, 601, 579, 470, 400, 360, 915), 412)
+            drive.sweep_heights("full sheet", (915, 700, 601, 579, 470, 400, 360), 412)
         else:
-            drive.sweep_heights("docked column", (800, 700, 620, 601, 579, 500, 430, 380, 340, 800), 1280)
+            drive.sweep_heights("docked column", (800, 700, 620, 601, 579, 500, 430, 380, 340), 1280)
         drive.boundary()
         drive.keys()
         drive.collapse_and_hint()

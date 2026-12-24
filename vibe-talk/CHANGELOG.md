@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.22.5 — 2026-12-24
+
+A Discuss panel that relaxes settles back into the layout its cap calls for. The solo height a pane took in an overflowing panel didn't clear until a second pane fit beside it, so a panel squeezed to 192px and then relaxed a little went on scrolling at a cap whose layout should fit; the mark stands only while the panel overflows around that pane now. The split browser test walks its floating caps back up besides down, checking the middle cap where the solo pane fits normally and nothing fits beside it, and the half sheet, full sheet and docked column ascend through their heights the same way. (#3433 clipped-stills)
+
 ## 0.22.4 — 2026-12-24
 
 The one pane a 192px Discuss panel keeps is readable now, rather than standing at its header and about a pixel with the answer unreachable at any scroll position. Standing alone in a panel whose fixed rows overflow it, a pane takes the window between the sticky head and composer plus its own header, capped at its content, so the panel can scroll a full window of body into view and the caps that share a roomy panel don't apply. Observer refreshes land an animation frame later too, since a resize callback that hides a pane can shrink the panel it watches and Chromium reports that loop as a page error; the same frame coalesces the channel composer's lift while the channel scrolls. The manager counts floors by their computed sizing — the stylesheet is border-box, so a floor already carries its padding and border, and a content-box pane would be charged for both — and the browser test now says a panel keeping more than one pane fits, which is the check that would have caught miscounted accounting. A boundary drag and a block being read aloud keep their pane as the focus does, a reopened search can't lose its field's focus to a stale room mark, and a short Latest answer no longer reserves two lines it hasn't got. (#3433 clipped-stills)
